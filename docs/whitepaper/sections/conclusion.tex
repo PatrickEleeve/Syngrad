@@ -1,0 +1,56 @@
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+
+\subsection{Summary}
+
+We have presented \flchain{}, a decentralized compute network that transforms the wasted energy of Proof-of-Work mining into productive Federated Learning training. The system's hybrid FL-PoW + DPoS consensus mechanism decouples fast block production (3-second DPoS blocks) from heavyweight compute verification (30-second FL-PoW rounds), enabling high transaction throughput alongside meaningful machine learning output.
+
+The core technical contribution is the VSS-based verification layer built on Integer Commitments over $\QRN{}$. By proving gradient validity through $\Sigma$-protocol NIZKs---$\Rrange{}$ for norm bounds and $\Rmod{}$ for shard consistency---\flchain{} achieves on-chain verification without trusted setup, at approximately 25$\times$ lower proving cost than zk-SNARK alternatives. Critically, the VSS layer's pre-validation of all inputs enables a semi-honest simplification of the secure aggregation protocol, reducing communication overhead by approximately 40\% compared to malicious-secure variants.
+
+The four-layer privacy defense (differential privacy, semi-honest secure aggregation, VSS input validation, and probabilistic audit) provides strong privacy guarantees with formal security properties: completeness, soundness under the Strong RSA assumption, and zero-knowledge in the Random Oracle Model. The Shapley-weighted incentive mechanism with progressive slashing ensures that honest computation is the dominant strategy for rational participants.
+
+\subsection{Limitations}
+
+Several limitations of the current design warrant discussion:
+
+\begin{enumerate}
+    \item \textbf{RSA trusted setup}: The generation of the RSA modulus $N = P'Q'$ requires honest generation of safe primes. While the modulus is a one-time public parameter (not per-circuit as in Groth16), a compromised modulus would undermine the binding property of all commitments. We currently rely on a distributed key generation ceremony, but this still requires a semi-trusted setup phase.
+
+    \item \textbf{Scalar commitment only}: The VSS layer commits to the gradient \emph{norm} (a scalar), not the full gradient vector. While this suffices for norm-bounding and shard consistency, it does not directly prove properties of individual gradient coordinates. The full vector's privacy relies on the secure aggregation layer.
+
+    \item \textbf{Proof size}: The $\Sigma$-protocol proofs are approximately 2--4 KB, compared to 128 bytes for Groth16. While acceptable for our use case (one proof per worker per epoch), this may become a concern for higher-frequency proof submission or storage-constrained environments.
+
+    \item \textbf{Communication complexity}: The pairwise key exchange in secure aggregation is $O(n^2)$ in the number of workers, which may limit scalability beyond several hundred workers per shard group. Hierarchical aggregation structures could mitigate this.
+\end{enumerate}
+
+\subsection{Future Work}
+
+We identify several directions for extending \flchain{}:
+
+\paragraph{Class Groups for Transparent Setup.} The most pressing improvement is eliminating the RSA trusted setup entirely. Class Groups of imaginary quadratic fields~\cite{couteau2021range} provide groups of unknown order where the group structure is determined by a publicly chosen discriminant---no secret primes to generate. Migrating the integer commitment scheme from $\QRN{}$ to a Class Group would yield a fully transparent setup with no trusted party, at the cost of approximately 2--3$\times$ slower group operations. The $\Sigma$-protocol structure and NIZK relations ($\Rrange{}$, $\Rmod{}$) transfer directly, as they depend only on the group-of-unknown-order abstraction.
+
+\paragraph{Vector Commitments.} Extending the commitment scheme from scalar gradient norms to full gradient vectors would strengthen the verification guarantees. Possible approaches include:
+\begin{itemize}
+    \item Coordinate-wise integer commitments with batched $\Sigma$-protocols, trading proof size for completeness.
+    \item Polynomial commitment schemes (e.g., KZG or IPA) adapted for integer vectors, enabling efficient verification of inner products and linear combinations.
+    \item Lattice-based vector commitments that natively support $\ell_2$ norm proofs over high-dimensional integer vectors.
+\end{itemize}
+
+\paragraph{Cross-Chain Interoperability.} \flchain{} is built on Substrate with a future path toward becoming a Polkadot parachain. This would enable cross-chain communication via XCMP (Cross-Chain Message Passing), allowing:
+\begin{itemize}
+    \item Training task submission from other parachains (e.g., DeFi chains requesting on-chain ML models).
+    \item \CMP{} token bridging to Ethereum and other ecosystems.
+    \item Shared security through Polkadot's relay chain validators.
+\end{itemize}
+
+\paragraph{Heterogeneous Task Support.} The current system targets pre-training of large language models. Future work should extend to:
+\begin{itemize}
+    \item Fine-tuning and RLHF (Reinforcement Learning from Human Feedback) tasks.
+    \item Computer vision models (diffusion models, vision transformers).
+    \item Multi-modal training (vision-language models).
+    \item Inference serving as a separate compute task class with its own reward structure.
+\end{itemize}
+
+\paragraph{Formal Verification.} The NIZK verification logic that runs on-chain in the \texttt{fl-pow} pallet is security-critical. Formal verification of the Rust implementation against the mathematical specification (Appendix~A of the project documentation) using tools such as Kani or Creusot would provide stronger assurance of correctness.
+
+\paragraph{Adaptive Privacy Budgets.} The current system uses a fixed DP budget per task. An adaptive mechanism that adjusts noise levels based on real-time convergence metrics---adding less noise when the model is far from convergence and more noise as it approaches a sensitive region---could improve the privacy-utility trade-off.

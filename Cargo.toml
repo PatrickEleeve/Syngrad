@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "privacy",
+    "privacy/python",
+    "chain/pallets/fl-pow",
+    "chain/pallets/task-registry",
+    "chain/pallets/rewards",
+    "chain/pallets/dpos",
+    "chain/runtime",
+    "chain/node",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+codec = { package = "parity-scale-codec", version = "3.7.5", default-features = false, features = ["derive"] }
+frame-executive = { version = "45.0.1", default-features = false }
+frame-support = { version = "45.0.0", default-features = false }
+frame-system = { version = "45.0.0", default-features = false }
+frame-system-rpc-runtime-api = { version = "40.0.0", default-features = false }
+num-bigint = { version = "0.4", default-features = false, features = ["serde"] }
+num-integer = { version = "0.1", default-features = false }
+num-traits = { version = "0.2", default-features = false }
+pallet-sudo = { version = "45.0.0", default-features = false }
+rand = { version = "0.9", default-features = false, features = ["std", "std_rng"] }
+scale-info = { version = "2.11.6", default-features = false, features = ["derive"] }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }
+sp-api = { version = "40.0.0", default-features = false }
+sp-block-builder = { version = "40.0.0", default-features = false }
+sp-core = { version = "39.0.0", default-features = false }
+sp-genesis-builder = { version = "0.21.0", default-features = false }
+sp-inherents = { version = "40.0.0", default-features = false }
+sp-io = { version = "44.0.0", default-features = false }
+sp-runtime = { version = "45.0.0", default-features = false }
+sp-session = { version = "42.0.0", default-features = false }
+sp-std = { version = "14.0.0", default-features = false }
+sp-transaction-pool = { version = "40.0.0", default-features = false }
+sp-version = { version = "43.0.0", default-features = false }
+substrate-wasm-builder = "31.1.0"
+pyo3 = { version = "0.24", features = ["extension-module"] }
+thiserror = { version = "2", default-features = false }

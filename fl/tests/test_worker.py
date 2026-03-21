@@ -1,0 +1,67 @@
+import pytest
+
+from flchain_fl import FLConfig, FLWorker, InMemoryChainClient, LocalTrainer, TrainerConfig
+
+
+def test_worker_submits_commitment():
+    client = InMemoryChainClient()
+    worker = FLWorker(FLConfig(), client)
+
+    result = worker.process_round(gradient_norm=1.2, shard_index=0, num_samples=32, epoch=1)
+
+    assert result.submission_index == 0
+    assert result.bundle.verify(worker.params)
+    submissions = client.list_commitments(1)
+    assert len(submissions) == 1
+    assert submissions[0]["worker_id"] == "worker-1"
+
+
+def test_worker_trains_then_submits_commitment():
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
+
+    config = FLConfig()
+    config.worker.local_steps = 3
+    client = InMemoryChainClient()
+    worker = FLWorker(config, client)
+
+    x = torch.randn(32, 4)
+    y = x @ torch.randn(4, 1) + 0.01 * torch.randn(32, 1)
+    batches = [
+        {"input": x[i : i + 8], "target": y[i : i + 8]}
+        for i in range(0, len(x), 8)
+    ]
+
+    class DemoModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.linear = nn.Linear(4, 1)
+
+        def forward(self, input, **kwargs):  # noqa: A002
+            return self.linear(input)
+
+    model = DemoModel()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+
+    def loss_fn(output, batch):
+        return nn.functional.mse_loss(output, batch["target"])
+
+    trainer = LocalTrainer(
+        model=model,
+        optimizer=optimizer,
+        data_loader=batches,
+        loss_fn=loss_fn,
+        config=TrainerConfig(max_grad_norm=10.0),
+    )
+
+    result = worker.process_training_round(trainer, shard_index=0, epoch=2)
+
+    assert result.num_steps == 3
+    assert result.num_samples > 0
+    assert result.loss >= 0.0
+    assert result.bundle.verify(worker.params)
+
+    submissions = client.list_commitments(1)
+    assert len(submissions) == 1
+    assert submissions[0]["num_steps"] == 3
+    assert submissions[0]["epoch"] == 2

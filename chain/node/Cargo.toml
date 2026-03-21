@@ -1,0 +1,33 @@
+[package]
+name = "flchain-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "flchain-node"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+flchain-runtime = { path = "../runtime" }
+futures = "0.3.31"
+jsonrpsee = { version = "0.24.10", features = ["server"] }
+log = "0.4.22"
+sc-basic-authorship = "0.53.0"
+sc-cli = { version = "0.57.0", default-features = false }
+sc-client-api = "44.0.0"
+sc-consensus = "0.54.0"
+sc-consensus-manual-seal = "0.56.0"
+sc-executor = "0.47.0"
+sc-network = "0.55.0"
+sc-service = { version = "0.56.0", default-features = false }
+sc-transaction-pool = "44.0.0"
+serde_json.workspace = true
+sp-api.workspace = true
+sp-blockchain = "43.0.0"
+sp-core.workspace = true
+sp-genesis-builder.workspace = true
+sp-io.workspace = true
+sp-runtime.workspace = true
+sp-version.workspace = true

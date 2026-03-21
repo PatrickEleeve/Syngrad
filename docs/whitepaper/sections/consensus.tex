@@ -1,0 +1,136 @@
+\section{Consensus Protocol: FL-PoW + DPoS Hybrid}
+\label{sec:consensus}
+
+\flchain{} employs a dual-track consensus mechanism that separates the concerns of block production (fast, lightweight) from compute verification (slow, heavyweight). The two tracks run asynchronously and synchronize at epoch boundaries.
+
+\subsection{Design Rationale}
+
+A pure FL-PoW consensus would limit the chain's transaction throughput to the cadence of training rounds ($\sim$1 block per 30 seconds), which is insufficient for the high-frequency operations required by task dispatch, reward settlement, staking, and governance. Conversely, a pure DPoS chain provides fast finality but has no mechanism to verify useful computation.
+
+Our hybrid design assigns each track to its strength:
+
+\begin{table}[htbp]
+\centering
+\caption{Comparison of the two consensus tracks.}
+\label{tab:consensus-tracks}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Property} & \textbf{DPoS Track} & \textbf{FL-PoW Track} \\
+\midrule
+Purpose & Block production, tx ordering & Compute contribution proof \\
+Cycle time & $\sim$3 seconds (block) & $\sim$30 seconds (training round) \\
+Participants & 21 elected delegates & All registered workers \\
+Finality & Instant (GRANDPA BFT) & Per-epoch aggregation \\
+Output & Finalized block & Verified gradient commitment \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Epoch Structure}
+
+Time in \flchain{} is divided into \emph{epochs}, each spanning 200 blocks ($\sim$10 minutes at 3-second block intervals). An epoch is the fundamental unit of FL training coordination. The lifecycle of epoch $n$ proceeds as follows:
+
+\begin{algorithm}[htbp]
+\SetAlgoLined
+\KwIn{Epoch $n$, current global model $\mathcal{M}_{n-1}$, registered workers $\mathcal{W}$}
+\KwOut{Updated model $\mathcal{M}_n$, reward distribution $\mathbf{R}$}
+
+\tcp{DPoS Track: Delegate Election}
+$\mathcal{D} \leftarrow \textsc{ElectDelegates}(\text{stake-weighted top-}21)$\;
+Begin round-robin block production at 3s intervals\;
+
+\tcp{FL-PoW Track: Task Assignment}
+$\mathcal{A} \leftarrow \textsc{AssignShards}(\mathcal{W}, \text{task.shard\_config})$\;
+Broadcast shard assignments and minimum training steps $k$\;
+
+\tcp{FL-PoW Track: Local Training}
+\ForEach{worker $w_i \in \mathcal{W}$}{
+    $g_i \leftarrow \textsc{TrainLocal}(\mathcal{M}_{n-1}[\text{shard}_{w_i}], \mathcal{D}_i^{\text{local}}, k)$ with DP-SGD\;
+    $S_i \leftarrow \textsc{Quantize}(\|g_i\|_2)$ \tcp*{Fixed-point integer}
+    $(C_{S_i}, \pi_{\text{range}}, \pi_{\text{mod}}) \leftarrow \textsc{VSSCommit}(S_i, \text{shard}_{w_i})$\;
+    Submit $\langle C_{S_i}, \pi_{\text{range}}, \pi_{\text{mod}}, \text{metadata} \rangle$ to chain\;
+}
+
+\tcp{On-Chain Verification}
+\ForEach{submitted commitment}{
+    Verify $\Rrange{}$: $0 \leq S_i < P_{\min}$ via Boudot decomposition\;
+    Verify $\Rmod{}$: $S_i \equiv s_{i,j} \pmod{p_j}$ for assigned shard $j$\;
+    \If{VRF audit selected (5\% probability)}{
+        Schedule off-chain re-execution audit\;
+    }
+}
+
+\tcp{Secure Aggregation (Semi-Honest)}
+$\bar{g} \leftarrow \textsc{SecureAggregate}(\{g_i\}_{i \in \text{verified}})$ \tcp*{Masks cancel}
+$\mathcal{M}_n \leftarrow \mathcal{M}_{n-1} - \eta \cdot \bar{g}$\;
+
+\tcp{Rewards}
+$\mathbf{R} \leftarrow \textsc{ShapleyRewards}(\{w_i\}, \Delta\mathcal{L})$\;
+Upload $\mathcal{M}_n$ checkpoint to IPFS\;
+
+\Return{$\mathcal{M}_n, \mathbf{R}$}
+\caption{Epoch lifecycle in \flchain{}.}
+\label{alg:epoch}
+\end{algorithm}
+
+\subsection{DPoS Block Production}
+
+The DPoS track uses a stake-weighted election to select the top 21 delegates at the start of each epoch. Delegates produce blocks in a deterministic round-robin order with 3-second slots, yielding approximately 200 blocks per epoch.
+
+Finality is achieved through GRANDPA (GHOST-based Recursive Ancestor Deriving Prefix Agreement), providing Byzantine fault tolerance as long as fewer than $1/3$ of delegates are malicious. Since DPoS delegates are economically bonded through staking, the cost of a finality attack scales linearly with the total staked value.
+
+DPoS blocks contain standard transactions (token transfers, staking operations, governance votes) as well as FL-PoW gradient commitment extrinsics. The gradient commitments are included in blocks as they arrive, but their semantic verification (NIZK proof checking) is performed asynchronously by the validator pool.
+
+\subsection{FL-PoW Compute Verification}
+
+The FL-PoW track operates at a coarser granularity than block production. Each FL-PoW ``round'' corresponds to one training iteration across all active workers and takes approximately 30 seconds, encompassing:
+
+\begin{enumerate}
+    \item \textbf{Local training} ($\sim$20s): Each worker performs $k$ steps of SGD on its local data shard with DP-SGD (per-sample clipping + Gaussian noise).
+    \item \textbf{Commitment generation} ($\sim$200ms): The worker quantizes its gradient norm to a fixed-point integer, generates the VSS integer commitment $C_S$, and produces NIZK proofs $\pi_{\text{range}}$ and $\pi_{\text{mod}}$.
+    \item \textbf{On-chain submission and verification} ($\sim$5s): The commitment is submitted as a blockchain extrinsic. Validators verify the NIZK proofs on-chain ($\sim$50ms per proof).
+    \item \textbf{Secure aggregation} ($\sim$5s): Verified workers participate in the four-phase Bonawitz protocol to compute the aggregate gradient without revealing individual contributions.
+\end{enumerate}
+
+\subsection{Adaptive Difficulty}
+
+The minimum number of training steps $k$ serves as \flchain{}'s analog of Bitcoin's mining difficulty. It is adjusted at each epoch boundary to target a 30-second FL-PoW round time:
+
+\begin{equation}
+\label{eq:difficulty}
+k_{n+1} = \text{clamp}\!\left(k_n \cdot \frac{t_{\text{actual}}}{t_{\text{target}}},\; k_{\min},\; k_{\max}\right)
+\end{equation}
+
+where $t_{\text{actual}}$ is the measured round time for epoch $n$, $t_{\text{target}} = 30\,\text{s}$, $k_{\min} = 50$, and $k_{\max} = 500$. The adjustment ratio is clamped to $[0.75, 1.25]$ per epoch to prevent oscillation. This ensures that as the network's aggregate compute power grows, workers perform more training per round, directly increasing the useful ML output of the network.
+
+\subsection{VRF-Based Probabilistic Audit}
+
+Full re-execution of every gradient submission is computationally infeasible ($O(n \cdot k)$ training cost per epoch). Instead, \flchain{} uses a Verifiable Random Function (VRF) to select 5\% of submissions for off-chain re-execution audit.
+
+The audit process works as follows:
+
+\begin{enumerate}
+    \item Each commitment includes a VRF output computed from the worker's private key and the current block hash.
+    \item The VRF output is deterministic and publicly verifiable, preventing workers from selectively avoiding audits.
+    \item Selected commitments are re-executed by the validator pool using a deterministic seed (derived from the VRF output) and a sample of 64 data points.
+    \item The cosine similarity between the re-executed gradient statistics and the submitted values must exceed a threshold $\tau = 0.95$.
+    \item Failed audits trigger slashing of the worker's staked tokens (15\% penalty).
+\end{enumerate}
+
+The audit probability is calibrated so that the expected slashing loss from cheating exceeds the expected reward from submitting fabricated gradients, making honest computation the dominant strategy for rational workers.
+
+\subsection{Gradient Commitment Structure}
+
+Each gradient commitment submitted to the chain contains:
+
+\begin{itemize}
+    \item \textbf{Identity}: worker account, task ID, shard index, epoch number.
+    \item \textbf{VSS commitment}: $C_S = g^S \cdot h^r \bmod N$, the integer commitment to the quantized gradient norm.
+    \item \textbf{Range proof} ($\pi_{\text{range}}$): Boudot square decomposition proving $0 \leq S < P_{\min}$.
+    \item \textbf{Mod proof} ($\pi_{\text{mod}}$): Shifted-base $\Sigma$-protocol proving $S \equiv s_i \pmod{p_i}$ for the assigned shard.
+    \item \textbf{Statistics}: quantized norm $S$, local sample count, actual training steps.
+    \item \textbf{DP attestation}: $H(\text{noise\_seed} \| \sigma)$ committing to the DP noise parameters.
+    \item \textbf{Audit data}: VRF output for probabilistic audit selection.
+\end{itemize}
+
+The total on-chain footprint per commitment is approximately 4--6 KB, dominated by the NIZK proofs. At 200 workers per epoch, this amounts to $\sim$1 MB of commitment data per epoch, well within the capacity of a Substrate chain producing 200 blocks per epoch.

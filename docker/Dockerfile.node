@@ -1,0 +1,35 @@
+# FLChain Substrate node image for the deployable dev stack.
+
+FROM rust:1.93-bookworm AS builder
+
+RUN apt-get update && apt-get install -y \
+    clang \
+    cmake \
+    libclang-dev \
+    protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add wasm32v1-none
+
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY chain/ chain/
+COPY privacy/ privacy/
+
+RUN cargo build -p flchain-node --release
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/target/release/flchain-node /usr/local/bin/flchain-node
+
+VOLUME ["/data"]
+
+EXPOSE 9944 30333
+
+ENTRYPOINT ["flchain-node"]
+CMD ["--chain", "dev", "--tmp", "--alice", "--unsafe-force-node-key-generation", "--rpc-external", "--rpc-cors=all", "--rpc-methods", "Unsafe", "--rpc-port", "9944", "--base-path", "/data"]

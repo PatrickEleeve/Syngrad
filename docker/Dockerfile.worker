@@ -1,0 +1,52 @@
+# FLChain worker image with Rust VSS bindings.
+
+FROM python:3.13-slim-bookworm AS privacy-builder
+
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    clang \
+    cmake \
+    curl \
+    libclang-dev \
+    protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain 1.93.1 --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+RUN pip install --no-cache-dir maturin
+
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY privacy/ privacy/
+
+RUN maturin build -m privacy/python/Cargo.toml --release -o /dist
+
+FROM python:3.13-slim-bookworm
+
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY fl/ fl/
+COPY --from=privacy-builder /dist/*.whl /tmp/privacy/
+
+RUN pip install --no-cache-dir /tmp/privacy/*.whl && \
+    pip install --no-cache-dir -e './fl[substrate,torch]'
+
+ENV PYTHONPATH=/app/fl
+ENV CHAIN_BACKEND=substrate
+ENV CHAIN_RPC_URL=ws://node:9944
+ENV CHAIN_SIGNER_URI=//Alice
+ENV CHAIN_SUDO_URI=//Alice
+ENV TASK_ID=0
+ENV USE_RUST_VSS=1
+ENV AGGREGATOR_URL=aggregator:8080
+ENV WORKER_ID=worker-0
+ENV LOCAL_STEPS=50
+ENV MAX_ROUNDS=0
+ENV ROUND_INTERVAL_SECONDS=5
+
+ENTRYPOINT ["python", "-m", "flchain_fl.worker"]

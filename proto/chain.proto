@@ -1,0 +1,171 @@
+syntax = "proto3";
+
+package flchain.v1;
+
+import "flchain.proto";
+
+// ============================================================================
+// Chain ↔ FL bridge: on-chain state queries and extrinsic submission
+// ============================================================================
+
+service ChainService {
+  // Submit a gradient commitment (calls fl-pow pallet extrinsic)
+  rpc SubmitCommitment(SubmitCommitmentRequest) returns (SubmitCommitmentResponse);
+
+  // Query verified commitments for a task
+  rpc GetVerifiedCommitments(GetVerifiedCommitmentsRequest) returns (GetVerifiedCommitmentsResponse);
+
+  // Query worker record (historical stats)
+  rpc GetWorkerRecord(GetWorkerRecordRequest) returns (GetWorkerRecordResponse);
+
+  // Register worker on-chain
+  rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+
+  // Query reward balance
+  rpc GetRewardBalance(GetRewardBalanceRequest) returns (GetRewardBalanceResponse);
+
+  // Query reputation score
+  rpc GetReputation(GetReputationRequest) returns (GetReputationResponse);
+
+  // Query DPoS delegate info
+  rpc GetDelegates(GetDelegatesRequest) returns (GetDelegatesResponse);
+
+  // Subscribe to chain events (streaming)
+  rpc SubscribeEvents(SubscribeEventsRequest) returns (stream ChainEvent);
+}
+
+// --- Submit Commitment ---
+
+message SubmitCommitmentRequest {
+  GradientCommitment commitment = 1;
+}
+
+message SubmitCommitmentResponse {
+  bool accepted = 1;
+  VerificationResult verification = 2;
+  string tx_hash = 3;
+}
+
+// --- Verified Commitments ---
+
+message GetVerifiedCommitmentsRequest {
+  uint64 task_id = 1;
+  uint32 epoch = 2;                        // 0 = all epochs
+}
+
+message GetVerifiedCommitmentsResponse {
+  repeated GradientCommitment commitments = 1;
+}
+
+// --- Worker Record ---
+
+message GetWorkerRecordRequest {
+  string worker_id = 1;
+}
+
+message GetWorkerRecordResponse {
+  string worker_id = 1;
+  uint64 avg_norm_quantized = 2;
+  uint64 std_norm_quantized = 3;
+  uint32 total_submissions = 4;
+  uint32 successful_audits = 5;
+}
+
+// --- Register Worker ---
+
+message RegisterWorkerRequest {
+  WorkerCapability capability = 1;
+  uint64 stake_amount = 2;
+}
+
+message RegisterWorkerResponse {
+  bool accepted = 1;
+  string reason = 2;
+}
+
+// --- Reward Balance ---
+
+message GetRewardBalanceRequest {
+  string worker_id = 1;
+}
+
+message GetRewardBalanceResponse {
+  string worker_id = 1;
+  uint64 balance = 2;
+  uint32 reputation = 3;
+  uint32 slash_count = 4;
+}
+
+// --- Reputation ---
+
+message GetReputationRequest {
+  string worker_id = 1;
+}
+
+message GetReputationResponse {
+  string worker_id = 1;
+  uint32 reputation = 2;
+}
+
+// --- Delegates ---
+
+message GetDelegatesRequest {}
+
+message GetDelegatesResponse {
+  repeated DelegateInfo delegates = 1;
+  uint32 election_round = 2;
+}
+
+message DelegateInfo {
+  string delegate_id = 1;
+  uint64 stake = 2;
+  uint32 reputation = 3;
+}
+
+// --- Event Subscription ---
+
+message SubscribeEventsRequest {
+  repeated string event_types = 1;         // Filter: ["CommitmentVerified", "TaskAssigned", ...]
+}
+
+message ChainEvent {
+  string event_type = 1;
+  uint32 block_number = 2;
+  string extrinsic_hash = 3;
+  oneof payload {
+    CommitmentVerifiedEvent commitment_verified = 4;
+    TaskAssignedEvent task_assigned = 5;
+    RewardDistributedEvent reward_distributed = 6;
+    AccountSlashedEvent account_slashed = 7;
+    ElectionExecutedEvent election_executed = 8;
+  }
+}
+
+message CommitmentVerifiedEvent {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  double audit_score = 3;
+}
+
+message TaskAssignedEvent {
+  uint64 task_id = 1;
+  uint32 num_assignments = 2;
+}
+
+message RewardDistributedEvent {
+  string worker_id = 1;
+  uint64 amount = 2;
+  uint32 new_reputation = 3;
+}
+
+message AccountSlashedEvent {
+  string worker_id = 1;
+  uint64 amount = 2;
+  uint32 applied_bps = 3;
+  SlashReason reason = 4;
+}
+
+message ElectionExecutedEvent {
+  uint32 round = 1;
+  uint32 num_delegates = 2;
+}

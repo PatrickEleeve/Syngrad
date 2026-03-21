@@ -1,0 +1,89 @@
+\documentclass[11pt,a4paper]{article}
+
+% --- Packages ---
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage[ruled,vlined,linesnumbered]{algorithm2e}
+\usepackage{listings}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{geometry}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usepackage{cite}
+
+\geometry{margin=1in}
+
+% --- Hyperref setup ---
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!70!black,
+    citecolor=green!50!black,
+    urlcolor=blue!60!black,
+    pdftitle={FLChain: A Decentralized Federated Learning Blockchain with VSS-Verified Compute Consensus},
+    pdfauthor={Research Team},
+}
+
+% --- Listings setup ---
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    captionpos=b,
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    keywordstyle=\color{blue!70!black},
+    commentstyle=\color{green!50!black},
+    stringstyle=\color{red!60!black},
+}
+
+% --- Custom commands ---
+\newcommand{\QRN}{\mathrm{QR}_N}
+\newcommand{\Zp}{\mathbb{Z}_p}
+\newcommand{\Rrange}{\mathcal{R}_{\mathrm{range}}}
+\newcommand{\Rmod}{\mathcal{R}_{\mathrm{mod}}}
+\newcommand{\CMP}{\textsc{\$CMP}}
+\newcommand{\flchain}{\textsc{FLChain}}
+
+% --- Title ---
+\title{
+    \textbf{FLChain: A Decentralized Federated Learning Blockchain \\
+    with VSS-Verified Compute Consensus}
+}
+
+\author{
+    Research Team \\
+    \texttt{research@flchain.network}
+}
+
+\date{\today}
+
+% --- Document ---
+\begin{document}
+
+\maketitle
+
+\input{sections/abstract}
+
+\newpage
+\tableofcontents
+\newpage
+
+\input{sections/introduction}
+\input{sections/architecture}
+\input{sections/consensus}
+\input{sections/privacy}
+\input{sections/incentives}
+\input{sections/evaluation}
+\input{sections/conclusion}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

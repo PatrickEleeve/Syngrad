@@ -1,0 +1,99 @@
+"""Tests for DHMaskingProtocol in flchain_fl.secure_agg."""
+
+import pytest
+
+# DHMaskingProtocol requires the cryptography package.
+pytest.importorskip("cryptography")
+
+from flchain_fl.secure_agg import DHMaskingProtocol
+
+
+class TestDHKeypairGeneration:
+    """Key generation should produce valid X25519 keys."""
+
+    def test_dh_keypair_generation(self):
+        private_key, public_key_bytes = DHMaskingProtocol.generate_keypair()
+        assert private_key is not None
+        assert isinstance(public_key_bytes, bytes)
+        assert len(public_key_bytes) == 32
+
+    def test_distinct_keypairs(self):
+        _, pk1 = DHMaskingProtocol.generate_keypair()
+        _, pk2 = DHMaskingProtocol.generate_keypair()
+        # Extremely unlikely to collide.
+        assert pk1 != pk2
+
+
+class TestDHMasksCancel:
+    """Sum of masked values across all participants must equal sum of originals."""
+
+    def test_dh_masks_cancel(self):
+        # Generate keypairs for 3 workers.
+        sk_a, pk_a = DHMaskingProtocol.generate_keypair()
+        sk_b, pk_b = DHMaskingProtocol.generate_keypair()
+        sk_c, pk_c = DHMaskingProtocol.generate_keypair()
+
+        round_id = 42
+        values = {"alice": 100, "bob": 200, "carol": 300}
+
+        # Each worker masks their value using the other two workers' public keys.
+        masked_a = DHMaskingProtocol.mask_value(
+            "alice", sk_a, {"bob": pk_b, "carol": pk_c}, round_id, values["alice"]
+        )
+        masked_b = DHMaskingProtocol.mask_value(
+            "bob", sk_b, {"alice": pk_a, "carol": pk_c}, round_id, values["bob"]
+        )
+        masked_c = DHMaskingProtocol.mask_value(
+            "carol", sk_c, {"alice": pk_a, "bob": pk_b}, round_id, values["carol"]
+        )
+
+        # Masks cancel: sum of masked values == sum of original values.
+        assert masked_a + masked_b + masked_c == sum(values.values())
+
+    def test_dh_masks_cancel_two_workers(self):
+        sk_a, pk_a = DHMaskingProtocol.generate_keypair()
+        sk_b, pk_b = DHMaskingProtocol.generate_keypair()
+
+        round_id = 7
+        val_a, val_b = 42, 58
+
+        masked_a = DHMaskingProtocol.mask_value("a", sk_a, {"b": pk_b}, round_id, val_a)
+        masked_b = DHMaskingProtocol.mask_value("b", sk_b, {"a": pk_a}, round_id, val_b)
+
+        assert masked_a + masked_b == val_a + val_b
+
+    def test_dh_masks_cancel_five_workers(self):
+        workers = ["w0", "w1", "w2", "w3", "w4"]
+        keypairs = {w: DHMaskingProtocol.generate_keypair() for w in workers}
+        values = {w: (i + 1) * 111 for i, w in enumerate(workers)}
+
+        round_id = 99
+        masked_sum = 0
+        for w in workers:
+            sk, _ = keypairs[w]
+            peer_keys = {p: keypairs[p][1] for p in workers if p != w}
+            masked = DHMaskingProtocol.mask_value(w, sk, peer_keys, round_id, values[w])
+            masked_sum += masked
+
+        assert masked_sum == sum(values.values())
+
+
+class TestDHDifferentRoundsDifferentMasks:
+    """Same peers with different round_ids should produce different masks."""
+
+    def test_dh_different_rounds_different_masks(self):
+        sk_a, pk_a = DHMaskingProtocol.generate_keypair()
+        sk_b, pk_b = DHMaskingProtocol.generate_keypair()
+
+        value = 1000
+
+        masked_round_1 = DHMaskingProtocol.mask_value(
+            "alice", sk_a, {"bob": pk_b}, 1, value
+        )
+        masked_round_2 = DHMaskingProtocol.mask_value(
+            "alice", sk_a, {"bob": pk_b}, 2, value
+        )
+
+        # Different rounds should produce different masked values
+        # (the underlying mask changes with round_id).
+        assert masked_round_1 != masked_round_2

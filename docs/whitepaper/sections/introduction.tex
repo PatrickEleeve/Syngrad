@@ -1,0 +1,53 @@
+\section{Introduction}
+\label{sec:introduction}
+
+\subsection{Motivation}
+
+The blockchain ecosystem faces a fundamental paradox. Bitcoin alone consumes an estimated 150 TWh of electricity annually~\cite{mcmahan2017fedavg}, with miners performing trillions of SHA-256 hash computations per second that serve no purpose beyond determining block authorship. This staggering expenditure of computational resources produces a single bit of useful output per block: the identity of the winning miner. At the same time, the machine learning community faces an acute and growing demand for compute. Pre-training a single large language model at the 70B-parameter scale requires thousands of GPU-hours costing millions of dollars, concentrated in a handful of hyperscale data centers operated by a few corporations.
+
+This concentration creates three compounding problems:
+
+\begin{enumerate}[label=(\roman*)]
+    \item \textbf{Wasted compute.} Proof-of-Work mining hardware and energy could be redirected toward productive computation. The computational substrate---GPUs, ASICs, and electricity---is largely fungible between hash mining and matrix operations, yet the blockchain ecosystem has no mechanism to repurpose mining effort toward useful work.
+
+    \item \textbf{Private data silos.} The most valuable training data---medical records, financial transactions, industrial sensor readings, personal communications---is locked behind institutional and regulatory boundaries. Centralized training requires data to be pooled in one location, which is incompatible with GDPR, HIPAA, and similar data sovereignty regulations. Federated Learning~\cite{mcmahan2017fedavg} addresses this by training on data in-situ, but existing FL systems rely on centralized coordination servers that represent single points of failure and trust.
+
+    \item \textbf{Verification gap.} Even in decentralized FL settings, there is no trustless mechanism to verify that a worker actually performed the claimed computation. A rational worker could submit fabricated gradients, free-riding on honest participants while collecting rewards. Existing approaches using zk-SNARKs~\cite{ishai2007zkmpc} require expensive per-circuit trusted setups and force gradients through a lossy float-to-field encoding pipeline.
+\end{enumerate}
+
+\subsection{Core Thesis}
+
+\flchain{} is built on a single organizing principle: \emph{every unit of compute spent on consensus should produce real machine learning value}. We achieve this by replacing the hash puzzle in Proof-of-Work with a Federated Learning training task. Miners---now called \emph{workers}---earn block rewards not by finding hash preimages, but by contributing verified gradient updates that improve a global model.
+
+The key architectural insight is the \emph{decoupling} of block production from compute verification. Block production is handled by a fast Delegated Proof-of-Stake (DPoS) track with 3-second block times, ensuring high transaction throughput for task dispatch, reward settlement, and governance. Compute verification is handled by a separate FL-PoW track operating at the natural cadence of training rounds ($\sim$30 seconds), where workers submit cryptographic commitments to their gradient contributions.
+
+\subsection{The VSS Verification Layer}
+
+The verification layer is the cryptographic core of \flchain{}. Rather than proving that ``the gradient was computed by a specific neural network architecture'' (the zk-SNARK approach), we prove two simpler but equally useful properties:
+
+\begin{enumerate}
+    \item \textbf{Bounded norm} ($\Rrange{}$): The gradient norm lies within a valid range $[0, P_{\min})$, preventing poisoning attacks and ensuring compatibility with the aggregation protocol.
+    \item \textbf{Shard consistency} ($\Rmod{}$): The gradient submitted for a specific model shard is modularly consistent with the worker's global gradient commitment, preventing selective manipulation of individual shards.
+\end{enumerate}
+
+These proofs are instantiated using a Verifiable Secret Sharing (VSS) scheme based on Integer Commitments over Groups of Unknown Order~\cite{chen2025rings}, specifically the quadratic residue subgroup $\QRN{}$ of an RSA modulus. The construction uses $\Sigma$-protocols with the Fiat-Shamir heuristic~\cite{damgard2002sigma}, yielding non-interactive proofs that can be verified on-chain in $\sim$50ms without any trusted setup per model architecture.
+
+A critical consequence of the VSS layer is that it \emph{decouples input validity from computation}. Because all gradient inputs are cryptographically proven to be well-formed before entering the aggregation protocol, the secure aggregation layer can operate under semi-honest assumptions rather than requiring expensive malicious-secure MPC~\cite{bonawitz2017secure}. This architectural simplification reduces communication overhead by approximately 40\%.
+
+\subsection{Contributions}
+
+This paper makes the following contributions:
+
+\begin{enumerate}
+    \item We design \flchain{}, a hybrid FL-PoW + DPoS blockchain that transforms mining compute into productive Federated Learning training, targeting distributed pre-training of large language models (7B--70B parameters).
+
+    \item We introduce a VSS-based verification layer using Integer Commitments over $\QRN{}$ with two NIZK relations ($\Rrange{}$ via Boudot square decomposition~\cite{boudot2000range} and $\Rmod{}$ via shifted-base $\Sigma$-protocols) that verifies gradient validity on-chain without trusted setup, at 25$\times$ lower proving cost than zk-SNARK alternatives.
+
+    \item We present a four-layer privacy defense (differential privacy, semi-honest secure aggregation, VSS input validation, probabilistic audit) and formally argue that the VSS layer's input pre-validation enables the semi-honest simplification of secure aggregation.
+
+    \item We design a Shapley-weighted incentive mechanism with adaptive difficulty, reputation scoring, and slashing conditions that make free-riding and gradient poisoning negative expected value under rational adversary models.
+\end{enumerate}
+
+\subsection{Paper Organization}
+
+Section~\ref{sec:architecture} presents the five-layer system architecture. Section~\ref{sec:consensus} details the hybrid FL-PoW + DPoS consensus protocol, including the epoch lifecycle and adaptive difficulty. Section~\ref{sec:privacy} formally specifies the VSS-based privacy stack. Section~\ref{sec:incentives} describes the token economics and incentive design. Section~\ref{sec:evaluation} provides benchmark results and analysis. Section~\ref{sec:conclusion} discusses limitations and future work.

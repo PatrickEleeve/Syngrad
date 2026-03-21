@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+package flchain.v1;
+
+import "flchain.proto";
+
+// ============================================================================
+// Task submission & lifecycle management
+// ============================================================================
+
+service TaskService {
+  // Submit a new training task
+  rpc CreateTask(CreateTaskRequest) returns (CreateTaskResponse);
+
+  // Query task status
+  rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
+
+  // List all tasks (with optional status filter)
+  rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
+
+  // Trigger shard assignment for a task
+  rpc AssignTask(AssignTaskRequest) returns (AssignTaskResponse);
+
+  // Mark task as completed
+  rpc CompleteTask(CompleteTaskRequest) returns (CompleteTaskResponse);
+
+  // Get current epoch info
+  rpc GetEpochInfo(GetEpochInfoRequest) returns (GetEpochInfoResponse);
+}
+
+// --- Create Task ---
+
+message CreateTaskRequest {
+  string model_hash = 1;
+  ModelSpec model_spec = 2;
+  uint32 num_shards = 3;
+  uint32 min_train_steps = 4;
+  repeated uint64 crt_primes = 5;
+  uint32 num_epochs = 6;
+}
+
+message CreateTaskResponse {
+  bool accepted = 1;
+  uint64 task_id = 2;
+  string reason = 3;                       // Rejection reason if not accepted
+}
+
+// --- Get Task ---
+
+message GetTaskRequest {
+  uint64 task_id = 1;
+}
+
+message GetTaskResponse {
+  TrainingTask task = 1;
+  repeated ShardAssignment assignments = 2;
+  uint32 verified_commitments = 3;
+}
+
+// --- List Tasks ---
+
+message ListTasksRequest {
+  TaskStatus status_filter = 1;            // 0 = all statuses
+  uint32 limit = 2;
+  uint32 offset = 3;
+}
+
+message ListTasksResponse {
+  repeated TrainingTask tasks = 1;
+  uint32 total = 2;
+}
+
+// --- Assign Task ---
+
+message AssignTaskRequest {
+  uint64 task_id = 1;
+}
+
+message AssignTaskResponse {
+  bool accepted = 1;
+  repeated ShardAssignment assignments = 2;
+}
+
+// --- Complete Task ---
+
+message CompleteTaskRequest {
+  uint64 task_id = 1;
+}
+
+message CompleteTaskResponse {
+  bool accepted = 1;
+  AggregatedResult result = 2;
+}
+
+// --- Epoch Info ---
+
+message GetEpochInfoRequest {}
+
+message GetEpochInfoResponse {
+  uint32 current_epoch = 1;
+  uint32 blocks_in_epoch = 2;
+  uint32 blocks_remaining = 3;
+  uint32 active_delegates = 4;
+  uint32 registered_workers = 5;
+  uint32 active_tasks = 6;
+  uint32 current_difficulty_k = 7;
+}

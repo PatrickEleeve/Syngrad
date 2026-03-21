@@ -1,0 +1,97 @@
+\section{Architecture}
+\label{sec:architecture}
+
+\flchain{} is organized as a five-layer stack, where each layer provides well-defined interfaces to the layers above and below. This separation of concerns allows independent evolution of the blockchain consensus, privacy infrastructure, and machine learning components.
+
+\subsection{Layer Overview}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+    layer/.style={draw, minimum width=12cm, minimum height=1.2cm, align=center, font=\small},
+    label/.style={font=\footnotesize\itshape, text=gray},
+]
+    \node[layer, fill=blue!8] (l4) at (0, 5.0) {\textbf{Layer 4: Application} \\ Task submission $\cdot$ Model marketplace $\cdot$ REST/gRPC API};
+    \node[layer, fill=green!8] (l3) at (0, 3.4) {\textbf{Layer 3: Coordination} \\ Task scheduler $\cdot$ Secure aggregator $\cdot$ Validator pool};
+    \node[layer, fill=orange!8] (l2) at (0, 1.8) {\textbf{Layer 2: Blockchain} \\ FL-PoW consensus $\cdot$ Smart contracts $\cdot$ State ledger};
+    \node[layer, fill=red!8] (l1) at (0, 0.2) {\textbf{Layer 1: Compute Nodes} \\ GPU workers $\cdot$ CPU workers $\cdot$ Edge devices $\cdot$ Storage};
+    \node[layer, fill=purple!8] (l0) at (0, -1.4) {\textbf{Layer 0: Private Data Silos} \\ Hospitals $\cdot$ Banks $\cdot$ IoT $\cdot$ Enterprises (data in-situ)};
+\end{tikzpicture}
+\caption{Five-layer architecture of \flchain{}. Data never leaves Layer~0; only gradient commitments and proofs flow upward through the stack.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Layer 0: Private Data Silos}
+
+The foundation of \flchain{} is the recognition that the most valuable training data cannot---and should not---be moved. Layer~0 represents the physical locations where data resides: hospital electronic health record systems, bank transaction databases, IoT sensor networks, and enterprise data warehouses. \flchain{} makes a hard architectural guarantee: \emph{raw data never crosses a Layer~0 boundary}. Only gradient updates, protected by differential privacy noise and masked by the secure aggregation protocol, leave the data silo.
+
+Each data silo runs a lightweight \flchain{} agent that handles local data loading, preprocessing, and privacy-preserving batch sampling. The agent exposes a standardized interface to the worker daemon at Layer~1, abstracting away the heterogeneity of underlying data storage systems.
+
+\subsection{Layer 1: Compute Nodes}
+
+Compute nodes are the workers of the \flchain{} network. They range from high-end GPU servers in data centers to consumer-grade machines and edge devices. Each compute node runs:
+
+\begin{itemize}
+    \item A \textbf{worker daemon} that manages the training loop, gradient computation, and commitment generation.
+    \item A \textbf{VSS prover} module that quantizes gradient norms to fixed-point integers and generates the integer commitment $C_S = g^S \cdot h^r \bmod N$ along with NIZK proofs ($\pi_{\mathrm{range}}$ and $\pi_{\mathrm{mod}}$).
+    \item A \textbf{secure aggregation client} that participates in the pairwise masking protocol for privacy-preserving gradient summation.
+    \item A \textbf{chain client} that communicates with the blockchain via RPC for task assignment, commitment submission, and reward collection.
+\end{itemize}
+
+Workers register on-chain by staking \CMP{} tokens, which serves both as a Sybil defense and as collateral for slashing in case of misbehavior. The minimum stake requirement is a protocol parameter adjustable through governance.
+
+\subsection{Layer 2: Blockchain}
+
+The blockchain layer provides the trust anchor for the entire system. It is implemented as a Substrate-based chain with four custom pallets:
+
+\begin{description}
+    \item[\texttt{fl-pow}] Manages gradient commitment storage, on-chain NIZK verification ($\Rrange{}$ and $\Rmod{}$), adaptive difficulty adjustment, and VRF-based probabilistic audits.
+    \item[\texttt{task-registry}] Handles the lifecycle of training tasks: creation, shard-to-worker assignment, progress tracking, and completion.
+    \item[\texttt{rewards}] Implements Shapley-weighted reward distribution, reputation scoring, and slashing execution.
+    \item[\texttt{dpos}] Manages delegate election via stake-weighted voting, round-robin block authoring among the top 21 delegates, and epoch transitions.
+\end{description}
+
+The chain uses GRANDPA for BFT finality and custom BABE-derived slot assignment for block production. The WASM runtime enables forkless upgrades, which is critical for a research chain where consensus parameters and verification logic evolve rapidly.
+
+\subsection{Layer 3: Coordination}
+
+The coordination layer orchestrates the interaction between workers and the blockchain. Its primary components are:
+
+\begin{description}
+    \item[Task Scheduler] Assigns model shards to workers based on GPU memory capacity, network bandwidth, and on-chain reputation scores. The scheduler uses a capacity-aware algorithm that ensures each shard has sufficient redundancy (multiple workers per shard) for dropout tolerance.
+
+    \item[Secure Aggregator] Runs the four-phase Bonawitz secure aggregation protocol~\cite{bonawitz2017secure}: registration, key exchange, masked input collection, and unmasking. Because the VSS layer at Layer~2 has already validated all inputs, the aggregator operates under semi-honest assumptions without malicious-input consistency checks.
+
+    \item[Validator Pool] Maintains the set of active validators that verify gradient commitments on-chain. Validators execute the NIZK verification pipeline (structural checks, $\Rrange{}$ verification, $\Rmod{}$ verification) and optionally perform probabilistic re-execution audits.
+\end{description}
+
+\subsection{Layer 4: Application}
+
+The application layer exposes \flchain{}'s capabilities to end users through:
+
+\begin{itemize}
+    \item A \textbf{task submission API} (REST and gRPC) for creating training tasks, specifying model architectures, datasets, hyperparameters, and privacy budgets.
+    \item A \textbf{model marketplace} where trained model checkpoints (stored on IPFS) can be published, licensed, and monetized.
+    \item A \textbf{monitoring dashboard} providing real-time visibility into training progress, privacy budget consumption, worker participation, and chain health.
+\end{itemize}
+
+\subsection{Cross-Layer Data Flow}
+
+The critical invariant of the architecture is the \emph{information gradient}: raw data flows only within Layer~0, gradient vectors (protected by DP noise and secure aggregation masks) flow between Layers~0--3, and only scalar commitments with cryptographic proofs reach the blockchain at Layer~2. This ensures that the on-chain verification burden is minimal ($\sim$50ms per commitment) while the privacy guarantees are maximal (no party sees any other party's raw gradients).
+
+\begin{table}[htbp]
+\centering
+\caption{Data types crossing each layer boundary.}
+\label{tab:data-flow}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Boundary} & \textbf{Upward Data} & \textbf{Downward Data} \\
+\midrule
+L0 $\to$ L1 & Mini-batches (local only) & Model weights (from IPFS) \\
+L1 $\to$ L2 & Commitments + NIZK proofs & Shard assignments, difficulty $k$ \\
+L1 $\to$ L3 & Masked gradients & Aggregated global gradient \\
+L2 $\to$ L3 & Verification results & Task parameters \\
+L3 $\to$ L4 & Model checkpoints (IPFS CIDs) & Task specifications \\
+\bottomrule
+\end{tabular}
+\end{table}

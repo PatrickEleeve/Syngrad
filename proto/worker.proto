@@ -1,0 +1,98 @@
+syntax = "proto3";
+
+package flchain.v1;
+
+import "flchain.proto";
+
+// ============================================================================
+// Worker ↔ Aggregator communication
+// ============================================================================
+
+service WorkerService {
+  // Worker registers with aggregator for an epoch
+  rpc Register(WorkerRegisterRequest) returns (WorkerRegisterResponse);
+
+  // Worker sends heartbeat during training
+  rpc Heartbeat(WorkerHeartbeat) returns (HeartbeatAck);
+
+  // Worker submits masked gradient for secure aggregation
+  rpc SubmitMaskedGradient(MaskedGradientRequest) returns (MaskedGradientResponse);
+
+  // Worker shares DH public key for pairwise masking
+  rpc ShareKey(KeyShareRequest) returns (KeyShareResponse);
+
+  // Worker reveals unmask shares for dropped peers
+  rpc RevealUnmaskShares(UnmaskRequest) returns (UnmaskResponse);
+}
+
+// --- Registration ---
+
+message WorkerRegisterRequest {
+  string worker_id = 1;
+  uint32 epoch = 2;
+  WorkerCapability capability = 3;
+}
+
+message WorkerRegisterResponse {
+  bool accepted = 1;
+  ShardAssignment assignment = 2;
+  repeated string peer_worker_ids = 3;     // Peers in this epoch for key exchange
+  PublicParams public_params = 4;
+}
+
+// --- Heartbeat ---
+
+message WorkerHeartbeat {
+  string worker_id = 1;
+  uint32 epoch = 2;
+  uint32 current_step = 3;
+  uint32 gpu_memory_gb = 4;
+  uint32 bandwidth_mbps = 5;
+  float gpu_utilization = 6;
+}
+
+message HeartbeatAck {
+  bool continue_training = 1;
+  uint32 updated_min_steps = 2;            // Aggregator can increase k mid-epoch
+}
+
+// --- Secure Aggregation: Key Exchange (Phase 1) ---
+
+message KeyShareRequest {
+  string worker_id = 1;
+  uint32 epoch = 2;
+  bytes dh_public_key = 3;                 // Curve25519 public key
+}
+
+message KeyShareResponse {
+  bool accepted = 1;
+  map<string, bytes> peer_public_keys = 2; // peer_id → DH public key
+}
+
+// --- Secure Aggregation: Masked Input (Phase 2) ---
+
+message MaskedGradientRequest {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+  uint64 masked_norm = 4;                  // gradient_norm + Σ PRG(shared_keys)
+  uint32 num_samples = 5;
+  GradientCommitment commitment = 6;       // On-chain commitment (with NIZK proofs)
+}
+
+message MaskedGradientResponse {
+  bool accepted = 1;
+  uint32 total_received = 2;
+}
+
+// --- Secure Aggregation: Unmask (Phase 3) ---
+
+message UnmaskRequest {
+  string worker_id = 1;
+  uint32 epoch = 2;
+  map<string, bytes> unmask_seeds = 3;     // dropped_peer_id → seed
+}
+
+message UnmaskResponse {
+  bool accepted = 1;
+}

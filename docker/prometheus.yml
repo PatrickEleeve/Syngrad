@@ -1,0 +1,21 @@
+# Prometheus configuration for FLChain monitoring
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "substrate-nodes"
+    static_configs:
+      - targets:
+          - "node-alice:9615"
+          - "node-bob:9615"
+          - "node-charlie:9615"
+          - "node-dave:9615"
+    metrics_path: /metrics
+
+  - job_name: "aggregator"
+    static_configs:
+      - targets:
+          - "aggregator:8080"
+    metrics_path: /metrics

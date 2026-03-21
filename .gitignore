@@ -1,0 +1,13 @@
+__pycache__/
+.pytest_cache/
+.venv/
+dist/
+build/
+target/
+.run/
+.claude/
+.hypothesis/
+*.pyc
+*.pyo
+*.pyd
+.DS_Store

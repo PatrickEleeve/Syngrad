@@ -1,0 +1,580 @@
+use num_bigint::BigUint;
+use num_traits::One;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList};
+
+// Use `::` prefix to disambiguate from the pymodule-generated `flchain_privacy` name.
+use ::flchain_privacy::{
+    IntegerCommitment, ModProof, PublicParams, RangeProof, RdpAccountant, ShardShare, VssBundle,
+    commit_integer, generate_mod_proof, generate_range_proof, prove_secret, reconstruct_secret,
+    verify_bundle, verify_mod_proof, verify_range_proof,
+};
+use ::flchain_privacy::nizk::{AuxiliaryCommitment, SquareProof};
+
+// ---------------------------------------------------------------------------
+// Helpers: BigUint <-> Python bytes
+// ---------------------------------------------------------------------------
+
+fn biguint_to_pybytes(py: Python<'_>, v: &BigUint) -> Py<PyBytes> {
+    let bytes = v.to_bytes_be();
+    PyBytes::new(py, if bytes.is_empty() { &[0u8] } else { &bytes }).unbind()
+}
+
+fn pybytes_to_biguint(obj: &Bound<'_, PyBytes>) -> BigUint {
+    BigUint::from_bytes_be(obj.as_bytes())
+}
+
+fn extract_biguint(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<BigUint> {
+    let item = dict
+        .get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("missing key: {key}")))?;
+    let py_bytes: Bound<'_, PyBytes> = item.downcast_into()?;
+    Ok(pybytes_to_biguint(&py_bytes))
+}
+
+fn extract_u64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<u64> {
+    let item = dict
+        .get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("missing key: {key}")))?;
+    item.extract::<u64>()
+}
+
+// ---------------------------------------------------------------------------
+// PyPublicParams
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "PublicParams")]
+#[derive(Clone)]
+struct PyPublicParams {
+    inner: PublicParams,
+}
+
+#[pymethods]
+impl PyPublicParams {
+    #[classmethod]
+    #[pyo3(signature = (crt_primes, threshold = None))]
+    fn demo(
+        _cls: &Bound<'_, pyo3::types::PyType>,
+        crt_primes: Vec<u64>,
+        threshold: Option<usize>,
+    ) -> PyResult<Self> {
+        let n = crt_primes.len();
+        if n == 0 {
+            return Err(PyValueError::new_err("crt_primes must be non-empty"));
+        }
+        let t = threshold.unwrap_or(n);
+        if t == 0 || t > n {
+            return Err(PyValueError::new_err("invalid threshold"));
+        }
+        let mut smallest = crt_primes.clone();
+        smallest.sort_unstable();
+        let p_min = smallest
+            .iter()
+            .take(t)
+            .fold(BigUint::one(), |acc, prime| acc * BigUint::from(*prime));
+        let pp = PublicParams {
+            rsa_modulus: BigUint::parse_bytes(
+                b"9516311845790656153499716760847001433441357",
+                10,
+            )
+            .expect("valid demo modulus"),
+            generator_g: BigUint::from(5u32),
+            generator_h: BigUint::from(7u32),
+            lift_prime: 53,
+            crt_primes,
+            threshold: t,
+            p_min,
+            randomness_bound_l: 1_000_000,
+        };
+        Ok(PyPublicParams { inner: pp })
+    }
+
+    #[getter]
+    fn rsa_modulus<'py>(&self, py: Python<'py>) -> Py<PyBytes> {
+        biguint_to_pybytes(py, &self.inner.rsa_modulus)
+    }
+
+    #[getter]
+    fn generator_g<'py>(&self, py: Python<'py>) -> Py<PyBytes> {
+        biguint_to_pybytes(py, &self.inner.generator_g)
+    }
+
+    #[getter]
+    fn generator_h<'py>(&self, py: Python<'py>) -> Py<PyBytes> {
+        biguint_to_pybytes(py, &self.inner.generator_h)
+    }
+
+    #[getter]
+    fn p_min<'py>(&self, py: Python<'py>) -> Py<PyBytes> {
+        biguint_to_pybytes(py, &self.inner.p_min)
+    }
+
+    #[getter]
+    fn crt_primes(&self) -> Vec<u64> {
+        self.inner.crt_primes.clone()
+    }
+
+    #[getter]
+    fn threshold(&self) -> usize {
+        self.inner.threshold
+    }
+
+    #[getter]
+    fn lift_prime(&self) -> u64 {
+        self.inner.lift_prime
+    }
+
+    #[getter]
+    fn randomness_bound_l(&self) -> u64 {
+        self.inner.randomness_bound_l
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PyIntegerCommitment
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "IntegerCommitment")]
+#[derive(Clone)]
+struct PyIntegerCommitment {
+    inner: IntegerCommitment,
+}
+
+#[pymethods]
+impl PyIntegerCommitment {
+    #[classmethod]
+    fn create(
+        _cls: &Bound<'_, pyo3::types::PyType>,
+        params: &PyPublicParams,
+        secret: &Bound<'_, PyBytes>,
+        randomness: &Bound<'_, PyBytes>,
+    ) -> Self {
+        let s = pybytes_to_biguint(secret);
+        let r = pybytes_to_biguint(randomness);
+        let inner = commit_integer(&params.inner, &s, &r);
+        PyIntegerCommitment { inner }
+    }
+
+    #[getter]
+    fn value<'py>(&self, py: Python<'py>) -> Py<PyBytes> {
+        biguint_to_pybytes(py, &self.inner.value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commitment helper
+// ---------------------------------------------------------------------------
+
+#[pyfunction]
+fn py_commit_integer(
+    params: &PyPublicParams,
+    secret: &Bound<'_, PyBytes>,
+    randomness: &Bound<'_, PyBytes>,
+) -> PyIntegerCommitment {
+    let s = pybytes_to_biguint(secret);
+    let r = pybytes_to_biguint(randomness);
+    PyIntegerCommitment {
+        inner: commit_integer(&params.inner, &s, &r),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Range proof  (Boudot square-decomposition)
+//
+// RangeProof { claimed_value, lower: Vec<AuxiliaryCommitment>,
+//              upper: Vec<AuxiliaryCommitment> }
+// AuxiliaryCommitment { value, square_proof: SquareProof }
+// SquareProof { root_commitment, t_root, t_consistency, z_w, z_r }
+// ---------------------------------------------------------------------------
+
+fn square_proof_to_dict<'py>(
+    py: Python<'py>,
+    sp: &SquareProof,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("root_commitment", biguint_to_pybytes(py, &sp.root_commitment))?;
+    dict.set_item("t_root", biguint_to_pybytes(py, &sp.t_root))?;
+    dict.set_item("t_consistency", biguint_to_pybytes(py, &sp.t_consistency))?;
+    dict.set_item("z_w", biguint_to_pybytes(py, &sp.z_w))?;
+    dict.set_item("z_r", biguint_to_pybytes(py, &sp.z_r))?;
+    Ok(dict)
+}
+
+fn dict_to_square_proof(dict: &Bound<'_, PyDict>) -> PyResult<SquareProof> {
+    Ok(SquareProof {
+        root_commitment: extract_biguint(dict, "root_commitment")?,
+        t_root: extract_biguint(dict, "t_root")?,
+        t_consistency: extract_biguint(dict, "t_consistency")?,
+        z_w: extract_biguint(dict, "z_w")?,
+        z_r: extract_biguint(dict, "z_r")?,
+    })
+}
+
+fn aux_commitment_to_dict<'py>(
+    py: Python<'py>,
+    aux: &AuxiliaryCommitment,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("value", biguint_to_pybytes(py, &aux.value))?;
+    dict.set_item("square_proof", square_proof_to_dict(py, &aux.square_proof)?)?;
+    Ok(dict)
+}
+
+fn dict_to_aux_commitment(dict: &Bound<'_, PyDict>) -> PyResult<AuxiliaryCommitment> {
+    let value = extract_biguint(dict, "value")?;
+    let sp_item = dict
+        .get_item("square_proof")?
+        .ok_or_else(|| PyValueError::new_err("missing key: square_proof"))?;
+    let sp_dict: Bound<'_, PyDict> = sp_item.downcast_into()?;
+    Ok(AuxiliaryCommitment {
+        value,
+        square_proof: dict_to_square_proof(&sp_dict)?,
+    })
+}
+
+fn aux_list_to_pylist<'py>(
+    py: Python<'py>,
+    auxs: &[AuxiliaryCommitment],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for aux in auxs {
+        list.append(aux_commitment_to_dict(py, aux)?)?;
+    }
+    Ok(list)
+}
+
+fn pylist_to_aux_vec(list: &Bound<'_, PyList>) -> PyResult<Vec<AuxiliaryCommitment>> {
+    let mut out = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        let dict: Bound<'_, PyDict> = item.downcast_into()?;
+        out.push(dict_to_aux_commitment(&dict)?);
+    }
+    Ok(out)
+}
+
+fn range_proof_to_dict<'py>(
+    py: Python<'py>,
+    proof: &RangeProof,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("claimed_value", biguint_to_pybytes(py, &proof.claimed_value))?;
+    dict.set_item("lower", aux_list_to_pylist(py, &proof.lower)?)?;
+    dict.set_item("upper", aux_list_to_pylist(py, &proof.upper)?)?;
+    Ok(dict)
+}
+
+fn dict_to_range_proof(dict: &Bound<'_, PyDict>) -> PyResult<RangeProof> {
+    let claimed_value = extract_biguint(dict, "claimed_value")?;
+
+    let lower_item = dict
+        .get_item("lower")?
+        .ok_or_else(|| PyValueError::new_err("missing key: lower"))?;
+    let lower_list: Bound<'_, PyList> = lower_item.downcast_into()?;
+    let lower = pylist_to_aux_vec(&lower_list)?;
+
+    let upper_item = dict
+        .get_item("upper")?
+        .ok_or_else(|| PyValueError::new_err("missing key: upper"))?;
+    let upper_list: Bound<'_, PyList> = upper_item.downcast_into()?;
+    let upper = pylist_to_aux_vec(&upper_list)?;
+
+    Ok(RangeProof {
+        claimed_value,
+        lower,
+        upper,
+    })
+}
+
+#[pyfunction]
+fn py_generate_range_proof<'py>(
+    py: Python<'py>,
+    params: &PyPublicParams,
+    commitment: &PyIntegerCommitment,
+    claimed_value: &Bound<'_, PyBytes>,
+    randomness: &Bound<'_, PyBytes>,
+    blinding: &Bound<'_, PyBytes>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let cv = pybytes_to_biguint(claimed_value);
+    let r = pybytes_to_biguint(randomness);
+    let b = pybytes_to_biguint(blinding);
+    let proof = generate_range_proof(&params.inner, &commitment.inner, &cv, &r, &b);
+    range_proof_to_dict(py, &proof)
+}
+
+#[pyfunction]
+fn py_verify_range_proof(
+    params: &PyPublicParams,
+    commitment: &PyIntegerCommitment,
+    range_proof_dict: &Bound<'_, PyDict>,
+) -> PyResult<bool> {
+    let proof = dict_to_range_proof(range_proof_dict)?;
+    Ok(verify_range_proof(&params.inner, &commitment.inner, &proof))
+}
+
+// ---------------------------------------------------------------------------
+// Mod proof
+// ---------------------------------------------------------------------------
+
+fn mod_proof_to_dict<'py>(
+    py: Python<'py>,
+    proof: &ModProof,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("claimed_value", biguint_to_pybytes(py, &proof.claimed_value))?;
+    dict.set_item("shard_prime", proof.shard_prime)?;
+    dict.set_item("shard_residue", proof.shard_residue)?;
+    dict.set_item("commitment_t", biguint_to_pybytes(py, &proof.commitment_t))?;
+    dict.set_item("response_zk", biguint_to_pybytes(py, &proof.response_zk))?;
+    dict.set_item("response_zr", biguint_to_pybytes(py, &proof.response_zr))?;
+    Ok(dict)
+}
+
+fn dict_to_mod_proof(dict: &Bound<'_, PyDict>) -> PyResult<ModProof> {
+    Ok(ModProof {
+        claimed_value: extract_biguint(dict, "claimed_value")?,
+        shard_prime: extract_u64(dict, "shard_prime")?,
+        shard_residue: extract_u64(dict, "shard_residue")?,
+        commitment_t: extract_biguint(dict, "commitment_t")?,
+        response_zk: extract_biguint(dict, "response_zk")?,
+        response_zr: extract_biguint(dict, "response_zr")?,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (params, commitment, claimed_value, randomness, shard_prime, blinding_k, blinding_r))]
+fn py_generate_mod_proof<'py>(
+    py: Python<'py>,
+    params: &PyPublicParams,
+    commitment: &PyIntegerCommitment,
+    claimed_value: &Bound<'_, PyBytes>,
+    randomness: &Bound<'_, PyBytes>,
+    shard_prime: u64,
+    blinding_k: &Bound<'_, PyBytes>,
+    blinding_r: &Bound<'_, PyBytes>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let cv = pybytes_to_biguint(claimed_value);
+    let r = pybytes_to_biguint(randomness);
+    let bk = pybytes_to_biguint(blinding_k);
+    let br = pybytes_to_biguint(blinding_r);
+    let proof = generate_mod_proof(
+        &params.inner,
+        &commitment.inner,
+        &cv,
+        &r,
+        shard_prime,
+        &bk,
+        &br,
+    )
+    .ok_or_else(|| PyValueError::new_err("mod proof generation failed"))?;
+    mod_proof_to_dict(py, &proof)
+}
+
+#[pyfunction]
+fn py_verify_mod_proof(
+    params: &PyPublicParams,
+    commitment: &PyIntegerCommitment,
+    mod_proof_dict: &Bound<'_, PyDict>,
+) -> PyResult<bool> {
+    let proof = dict_to_mod_proof(mod_proof_dict)?;
+    Ok(verify_mod_proof(&params.inner, &commitment.inner, &proof))
+}
+
+// ---------------------------------------------------------------------------
+// VSS high-level
+// ---------------------------------------------------------------------------
+
+fn shard_share_to_dict<'py>(
+    py: Python<'py>,
+    share: &ShardShare,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("shard_index", share.shard_index)?;
+    dict.set_item("prime", share.prime)?;
+    dict.set_item("residue", share.residue)?;
+    Ok(dict)
+}
+
+fn dict_to_shard_share(dict: &Bound<'_, PyDict>) -> PyResult<ShardShare> {
+    let shard_index = dict
+        .get_item("shard_index")?
+        .ok_or_else(|| PyValueError::new_err("missing key: shard_index"))?
+        .extract::<usize>()?;
+    let prime = extract_u64(dict, "prime")?;
+    let residue = extract_u64(dict, "residue")?;
+    Ok(ShardShare {
+        shard_index,
+        prime,
+        residue,
+    })
+}
+
+fn vss_bundle_to_dict<'py>(
+    py: Python<'py>,
+    bundle: &VssBundle,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("secret", biguint_to_pybytes(py, &bundle.secret))?;
+    dict.set_item("randomness", biguint_to_pybytes(py, &bundle.randomness))?;
+
+    // commitment as bytes
+    dict.set_item(
+        "commitment_value",
+        biguint_to_pybytes(py, &bundle.commitment.value),
+    )?;
+
+    // range_proof as a sub-dict
+    let rp = range_proof_to_dict(py, &bundle.range_proof)?;
+    dict.set_item("range_proof", rp)?;
+
+    // mod_proofs as a list of dicts
+    let mp_list = PyList::empty(py);
+    for mp in &bundle.mod_proofs {
+        let mp_dict = mod_proof_to_dict(py, mp)?;
+        mp_list.append(mp_dict)?;
+    }
+    dict.set_item("mod_proofs", mp_list)?;
+
+    // shares as a list of dicts
+    let shares_list = PyList::empty(py);
+    for share in &bundle.shares {
+        let sd = shard_share_to_dict(py, share)?;
+        shares_list.append(sd)?;
+    }
+    dict.set_item("shares", shares_list)?;
+
+    Ok(dict)
+}
+
+fn dict_to_vss_bundle(dict: &Bound<'_, PyDict>) -> PyResult<VssBundle> {
+    let secret = extract_biguint(dict, "secret")?;
+    let randomness = extract_biguint(dict, "randomness")?;
+    let commitment_value = extract_biguint(dict, "commitment_value")?;
+    let commitment = IntegerCommitment {
+        value: commitment_value,
+    };
+
+    let rp_item = dict
+        .get_item("range_proof")?
+        .ok_or_else(|| PyValueError::new_err("missing key: range_proof"))?;
+    let rp_dict: Bound<'_, PyDict> = rp_item.downcast_into()?;
+    let range_proof = dict_to_range_proof(&rp_dict)?;
+
+    let mp_item = dict
+        .get_item("mod_proofs")?
+        .ok_or_else(|| PyValueError::new_err("missing key: mod_proofs"))?;
+    let mp_list: Bound<'_, PyList> = mp_item.downcast_into()?;
+    let mut mod_proofs = Vec::with_capacity(mp_list.len());
+    for item in mp_list.iter() {
+        let mp_dict: Bound<'_, PyDict> = item.downcast_into()?;
+        mod_proofs.push(dict_to_mod_proof(&mp_dict)?);
+    }
+
+    let shares_item = dict
+        .get_item("shares")?
+        .ok_or_else(|| PyValueError::new_err("missing key: shares"))?;
+    let shares_list: Bound<'_, PyList> = shares_item.downcast_into()?;
+    let mut shares = Vec::with_capacity(shares_list.len());
+    for item in shares_list.iter() {
+        let sd: Bound<'_, PyDict> = item.downcast_into()?;
+        shares.push(dict_to_shard_share(&sd)?);
+    }
+
+    Ok(VssBundle {
+        secret,
+        randomness,
+        commitment,
+        range_proof,
+        mod_proofs,
+        shares,
+    })
+}
+
+#[pyfunction]
+fn py_prove_secret<'py>(
+    py: Python<'py>,
+    params: &PyPublicParams,
+    secret: &Bound<'_, PyBytes>,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let s = pybytes_to_biguint(secret);
+    let bundle = prove_secret(&params.inner, s, seed);
+    vss_bundle_to_dict(py, &bundle)
+}
+
+#[pyfunction]
+fn py_verify_bundle(
+    params: &PyPublicParams,
+    bundle_dict: &Bound<'_, PyDict>,
+) -> PyResult<bool> {
+    let bundle = dict_to_vss_bundle(bundle_dict)?;
+    Ok(verify_bundle(&params.inner, &bundle))
+}
+
+#[pyfunction]
+fn py_reconstruct_secret<'py>(
+    py: Python<'py>,
+    shares_list: &Bound<'_, PyList>,
+) -> PyResult<Py<PyBytes>> {
+    let mut shares = Vec::with_capacity(shares_list.len());
+    for item in shares_list.iter() {
+        let sd: Bound<'_, PyDict> = item.downcast_into()?;
+        shares.push(dict_to_shard_share(&sd)?);
+    }
+    let result = reconstruct_secret(&shares)
+        .map_err(|e| PyValueError::new_err(format!("reconstruction failed: {e}")))?;
+    Ok(biguint_to_pybytes(py, &result))
+}
+
+// ---------------------------------------------------------------------------
+// RDP Accountant
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "RdpAccountant")]
+struct PyRdpAccountant {
+    inner: RdpAccountant,
+}
+
+#[pymethods]
+impl PyRdpAccountant {
+    #[new]
+    fn new() -> Self {
+        PyRdpAccountant {
+            inner: RdpAccountant::new(),
+        }
+    }
+
+    fn record_step(&mut self, eps: f64) {
+        self.inner.record_step(eps);
+    }
+
+    fn epsilon_spent(&self) -> f64 {
+        self.inner.epsilon_spent()
+    }
+
+    fn steps(&self) -> u32 {
+        self.inner.steps()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Module
+// ---------------------------------------------------------------------------
+
+#[pymodule]
+fn flchain_privacy(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyPublicParams>()?;
+    m.add_class::<PyIntegerCommitment>()?;
+    m.add_class::<PyRdpAccountant>()?;
+
+    m.add_function(wrap_pyfunction!(py_commit_integer, m)?)?;
+    m.add_function(wrap_pyfunction!(py_generate_range_proof, m)?)?;
+    m.add_function(wrap_pyfunction!(py_verify_range_proof, m)?)?;
+    m.add_function(wrap_pyfunction!(py_generate_mod_proof, m)?)?;
+    m.add_function(wrap_pyfunction!(py_verify_mod_proof, m)?)?;
+    m.add_function(wrap_pyfunction!(py_prove_secret, m)?)?;
+    m.add_function(wrap_pyfunction!(py_verify_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(py_reconstruct_secret, m)?)?;
+
+    Ok(())
+}

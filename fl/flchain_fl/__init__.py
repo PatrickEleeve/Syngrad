@@ -1,0 +1,81 @@
+from __future__ import annotations
+
+from importlib import import_module
+
+__all__ = [
+    "AggregatedResult",
+    "AggregatorClient",
+    "AggregatorGrpcServer",
+    "ChainConfig",
+    "CommitmentBundle",
+    "DHMaskingProtocol",
+    "DifferentialPrivacy",
+    "FLConfig",
+    "FLWorker",
+    "FedAvgChainStrategy",
+    "GradientQuantizer",
+    "IPFSClient",
+    "InMemoryChainClient",
+    "LocalBatchLoader",
+    "LocalFileStorage",
+    "build_demo_trainer",
+    "LocalTrainer",
+    "PairwiseMaskingProtocol",
+    "PrivacyConfig",
+    "PublicParams",
+    "RDPAccountant",
+    "SecureAggregator",
+    "SimpleMaskingProtocol",
+    "SubstrateRPCClient",
+    "TorchDataLoader",
+    "TrainResult",
+    "TrainerConfig",
+    "VSSConfig",
+    "VSSProver",
+    "WorkerConfig",
+    "WorkerResult",
+]
+
+_EXPORTS = {
+    "AggregatedResult": (".aggregator", "AggregatedResult"),
+    "AggregatorClient": (".worker", "AggregatorClient"),
+    "AggregatorGrpcServer": (".aggregator", "AggregatorGrpcServer"),
+    "ChainConfig": (".config", "ChainConfig"),
+    "CommitmentBundle": (".vss_prover", "CommitmentBundle"),
+    "DHMaskingProtocol": (".secure_agg", "DHMaskingProtocol"),
+    "DifferentialPrivacy": (".dp", "DifferentialPrivacy"),
+    "FLConfig": (".config", "FLConfig"),
+    "FLWorker": (".worker", "FLWorker"),
+    "FedAvgChainStrategy": (".strategy", "FedAvgChainStrategy"),
+    "GradientQuantizer": (".gradient_quantizer", "GradientQuantizer"),
+    "IPFSClient": (".ipfs_client", "IPFSClient"),
+    "InMemoryChainClient": (".chain_client", "InMemoryChainClient"),
+    "LocalBatchLoader": (".data_loader", "LocalBatchLoader"),
+    "LocalFileStorage": (".ipfs_client", "LocalFileStorage"),
+    "build_demo_trainer": (".worker", "build_demo_trainer"),
+    "LocalTrainer": (".trainer", "LocalTrainer"),
+    "PairwiseMaskingProtocol": (".secure_agg", "PairwiseMaskingProtocol"),
+    "PrivacyConfig": (".config", "PrivacyConfig"),
+    "PublicParams": (".vss_prover", "PublicParams"),
+    "RDPAccountant": (".dp", "RDPAccountant"),
+    "SecureAggregator": (".aggregator", "SecureAggregator"),
+    "SimpleMaskingProtocol": (".secure_agg", "SimpleMaskingProtocol"),
+    "SubstrateRPCClient": (".chain_client", "SubstrateRPCClient"),
+    "TorchDataLoader": (".data_loader", "TorchDataLoader"),
+    "TrainResult": (".trainer", "TrainResult"),
+    "TrainerConfig": (".trainer", "TrainerConfig"),
+    "VSSConfig": (".vss_prover", "VSSConfig"),
+    "VSSProver": (".vss_prover", "VSSProver"),
+    "WorkerConfig": (".config", "WorkerConfig"),
+    "WorkerResult": (".worker", "WorkerResult"),
+}
+
+
+def __getattr__(name: str):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    module_name, attr_name = _EXPORTS[name]
+    value = getattr(import_module(module_name, __name__), attr_name)
+    globals()[name] = value
+    return value

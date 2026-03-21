@@ -1,0 +1,15 @@
+[package]
+name = "flchain-privacy-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+name = "flchain_privacy"
+
+[dependencies]
+flchain-privacy = { path = "..", features = ["std"] }
+num-bigint.workspace = true
+num-traits.workspace = true
+pyo3 = { workspace = true, features = ["extension-module"] }

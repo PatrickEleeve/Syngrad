@@ -1,0 +1,19 @@
+# FLChain aggregator image.
+
+FROM python:3.13-slim-bookworm
+
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY fl/ fl/
+
+RUN pip install --no-cache-dir -e ./fl
+
+ENV PYTHONPATH=/app/fl
+ENV AGGREGATOR_HOST=0.0.0.0
+ENV AGGREGATOR_PORT=8080
+
+ENTRYPOINT ["python", "-m", "flchain_fl.aggregator"]

@@ -1,0 +1,142 @@
+\section{Incentive Design and Token Economics}
+\label{sec:incentives}
+
+A decentralized compute network requires carefully designed incentives to ensure that rational participants find honest behavior more profitable than free-riding, gradient poisoning, or collusion. \flchain{} implements a three-token system with Shapley-weighted rewards, reputation scoring, and progressive slashing.
+
+\subsection{Token Types}
+
+\begin{table}[htbp]
+\centering
+\caption{Token types in the \flchain{} ecosystem.}
+\label{tab:tokens}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Token} & \textbf{Symbol} & \textbf{Transferable} & \textbf{Purpose} \\
+\midrule
+Compute Token & \CMP{} & Yes & Payment for training tasks; worker rewards \\
+Reputation Score & REP & No & On-chain credit; influences shard assignment \\
+Governance Token & \$GOV & Yes (vesting) & Protocol parameter voting \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\CMP{} tokens are the primary medium of exchange. Task submitters pay \CMP{} to create training tasks; workers earn \CMP{} for verified gradient contributions. REP is a non-transferable score that reflects a worker's historical reliability and contribution quality. \$GOV tokens are earned through long-term staking and grant voting rights on protocol parameters such as audit probability, slashing fractions, and epoch duration.
+
+\subsection{Reward Formula}
+
+The reward for worker $w_i$ at epoch $n$ is:
+
+\begin{equation}
+\label{eq:reward}
+R_i = \alpha \cdot \Delta\mathcal{L}_i + \beta \cdot \text{Rep}_i + \gamma \cdot \text{Stake}_i
+\end{equation}
+
+where:
+\begin{itemize}
+    \item $\Delta\mathcal{L}_i$ is the normalized marginal loss reduction attributable to worker $i$'s gradient (Shapley value approximation), scaled to $[0, 1]$.
+    \item $\text{Rep}_i$ is the normalized reputation score, $\text{Rep}_i \in [0, 1]$.
+    \item $\text{Stake}_i$ is the normalized staked amount, $\text{Stake}_i \in [0, 1]$.
+    \item $\alpha = 0.6$, $\beta = 0.2$, $\gamma = 0.2$ are weight parameters (governance-adjustable).
+\end{itemize}
+
+The dominance of the $\alpha$ term ensures that reward is primarily tied to useful work: a worker who contributes a high-quality gradient that significantly reduces the training loss earns more than a highly-reputed, heavily-staked worker who contributes a marginal gradient.
+
+\subsection{Shapley Value Approximation}
+
+The exact Shapley value requires evaluating the marginal contribution of each worker across all possible coalition orderings, which is $O(n!)$ and intractable for $n > 20$ workers. We use the Monte Carlo permutation sampling approximation~\cite{bonawitz2017secure}:
+
+\begin{algorithm}[htbp]
+\SetAlgoLined
+\KwIn{Workers $\mathcal{W} = \{w_1, \ldots, w_n\}$, loss function $\mathcal{L}$, number of permutations $M = 100$}
+\KwOut{Approximate Shapley values $\{\phi_i\}_{i=1}^{n}$}
+
+Initialize $\phi_i \leftarrow 0$ for all $i$\;
+\For{$m = 1$ \KwTo $M$}{
+    $\pi \leftarrow$ random permutation of $\{1, \ldots, n\}$\;
+    $S \leftarrow \emptyset$\;
+    \For{$j = 1$ \KwTo $n$}{
+        $i \leftarrow \pi(j)$\;
+        $\phi_i \leftarrow \phi_i + \mathcal{L}(S \cup \{i\}) - \mathcal{L}(S)$\;
+        $S \leftarrow S \cup \{i\}$\;
+    }
+}
+$\phi_i \leftarrow \phi_i / M$ for all $i$\;
+Normalize: $\Delta\mathcal{L}_i \leftarrow \phi_i / \sum_j \phi_j$\;
+\Return{$\{\Delta\mathcal{L}_i\}$}
+\caption{Monte Carlo Shapley value approximation.}
+\label{alg:shapley}
+\end{algorithm}
+
+In practice, $\mathcal{L}(S)$ is evaluated by aggregating only the gradients from workers in $S$ and measuring the resulting validation loss. For efficiency, we use a held-out validation set maintained by the aggregator (not derived from any worker's private data).
+
+\subsection{Reputation System}
+
+Each worker maintains an on-chain reputation score that is updated at the end of each epoch:
+
+\begin{equation}
+\text{Rep}_i^{(n)} = \lambda_r \cdot \text{Rep}_i^{(n-1)} + (1 - \lambda_r) \cdot q_i^{(n)}
+\end{equation}
+
+where $\lambda_r = 0.9$ is an exponential moving average decay factor and $q_i^{(n)} \in [0, 1]$ is the quality score for epoch $n$, computed as:
+
+\begin{equation}
+q_i^{(n)} = \begin{cases}
+    1.0 & \text{if commitment verified, no anomalies} \\
+    0.5 & \text{if commitment verified, minor statistical deviation} \\
+    0.0 & \text{if missed epoch or failed verification} \\
+    -\text{Rep}_i^{(n-1)} & \text{if slashed (reputation reset to 0)}
+\end{cases}
+\end{equation}
+
+Reputation influences several protocol aspects:
+\begin{itemize}
+    \item \textbf{Shard assignment priority}: Higher-reputation workers are assigned to more critical model shards (e.g., attention layers in transformer models).
+    \item \textbf{Audit frequency}: Workers with consistently high reputation may have reduced audit probability (down to 2\%), while new or low-reputation workers face higher audit rates (up to 10\%).
+    \item \textbf{Reward bonus}: The $\beta$ term in Equation~\ref{eq:reward} provides a direct reward bonus proportional to reputation.
+\end{itemize}
+
+\subsection{Slashing Conditions}
+
+Misbehavior is penalized by slashing a fraction of the worker's staked \CMP{} tokens. The slashing fraction depends on the severity of the offense:
+
+\begin{table}[htbp]
+\centering
+\caption{Slashing conditions and penalties.}
+\label{tab:slashing}
+\begin{tabular}{@{}lrl@{}}
+\toprule
+\textbf{Offense} & \textbf{Slash \%} & \textbf{Description} \\
+\midrule
+Invalid $\Rrange{}$ proof & 20\% & Gradient norm out of valid bounds \\
+Invalid $\Rmod{}$ proof & 20\% & Shard inconsistent with global commitment \\
+Gradient norm violation & 10\% & Pre-proof structural check failure \\
+Audit failure & 15\% & Re-execution mismatch ($\cos < 0.95$) \\
+Statistical anomaly & 5\% & Gradient stats deviate from historical pattern \\
+Missed epoch & 2\% & Worker offline during assigned epoch \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The slashing amounts are calibrated using a game-theoretic analysis. For each offense type, we model the worker's decision as a one-shot game between ``honest'' and ``cheat'' strategies. The slashing fraction is set so that:
+
+\begin{equation}
+\mathbb{E}[\text{reward} \mid \text{cheat}] - \Pr[\text{caught}] \cdot \text{slash} < \mathbb{E}[\text{reward} \mid \text{honest}]
+\end{equation}
+
+For example, with 5\% audit probability and 15\% slashing for audit failure, a worker with 1000 \CMP{} staked and expected epoch reward of 10 \CMP{} faces:
+\begin{align}
+\mathbb{E}[\text{cheat}] &= 10 - 0.05 \times 0.15 \times 1000 = 10 - 7.5 = 2.5 \text{ \CMP{}} \\
+\mathbb{E}[\text{honest}] &= 10 \text{ \CMP{}}
+\end{align}
+
+Thus honest behavior yields $4\times$ higher expected return.
+
+\subsection{Emission Schedule}
+
+\CMP{} tokens follow a deflationary emission schedule inspired by Bitcoin's halving mechanism but tied to training milestones rather than block height:
+
+\begin{equation}
+\text{emission}(n) = R_0 \cdot 2^{-\lfloor n / H \rfloor}
+\end{equation}
+
+where $R_0$ is the initial per-epoch reward pool, $n$ is the epoch number, and $H$ is the halving interval (measured in epochs). Additionally, a fraction of task submission fees is burned, creating deflationary pressure as network utilization increases.

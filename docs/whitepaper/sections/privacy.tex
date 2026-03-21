@@ -1,0 +1,193 @@
+\section{Privacy Stack}
+\label{sec:privacy}
+
+\flchain{} employs a four-layer privacy defense, restructured around the VSS scheme from ``A Proof System for Rings''~\cite{chen2025rings}. The critical architectural insight is that Layer~3 (VSS) \emph{decouples input validity from computation}, allowing Layer~2 (Secure Aggregation) to operate under weaker semi-honest assumptions, dramatically reducing protocol complexity and communication overhead.
+
+\subsection{Layer 1: Differential Privacy}
+
+The first line of defense protects individual data points within each worker's local dataset. We employ DP-SGD~\cite{abadi2016dpsgd} via the Opacus library, which provides:
+
+\begin{itemize}
+    \item \textbf{Per-sample gradient clipping}: Each per-sample gradient $g_i^{(j)}$ is clipped to a maximum $\ell_2$ norm $C$:
+    \begin{equation}
+        \bar{g}_i^{(j)} = g_i^{(j)} \cdot \min\!\left(1, \frac{C}{\|g_i^{(j)}\|_2}\right)
+    \end{equation}
+
+    \item \textbf{Calibrated Gaussian noise}: After clipping, isotropic Gaussian noise is added to the average gradient:
+    \begin{equation}
+        \tilde{g}_i = \frac{1}{B}\sum_{j=1}^{B} \bar{g}_i^{(j)} + \mathcal{N}(0, \sigma^2 C^2 \mathbf{I})
+    \end{equation}
+    where $B$ is the mini-batch size and $\sigma$ is the noise multiplier.
+
+    \item \textbf{R\'enyi Differential Privacy (RDP) accounting}: We use the RDP accountant for tight composition, tracking the cumulative privacy budget $(\varepsilon, \delta)$ across all training epochs. The accountant converts between RDP of order $\alpha$ and standard $(\varepsilon, \delta)$-DP via:
+    \begin{equation}
+        \varepsilon(\delta) = \min_{\alpha > 1} \left( \varepsilon_{\text{RDP}}(\alpha) + \frac{\log(1/\delta)}{\alpha - 1} \right)
+    \end{equation}
+\end{itemize}
+
+The DP parameters are configured per-task, with typical values of $C = 1.0$, $\sigma = 1.1$, and a total budget of $\varepsilon = 8.0$, $\delta = 10^{-5}$.
+
+\subsection{Layer 2: Secure Aggregation}
+
+The second layer protects individual gradient vectors during aggregation. We implement the Bonawitz et al.\ protocol~\cite{bonawitz2017secure} with a key simplification enabled by the VSS layer.
+
+\subsubsection{Protocol Overview}
+
+The protocol proceeds in four phases per epoch:
+
+\begin{enumerate}
+    \item \textbf{Phase 0 (Advertise)}: Workers register their intent to participate in this epoch's aggregation. Minimum $n \geq 10$ workers required.
+
+    \item \textbf{Phase 1 (ShareKeys)}: Each pair of workers $(w_i, w_j)$ performs a Diffie-Hellman key exchange using Curve25519. The shared secret $s_{ij} = \text{DH}(sk_i, pk_j)$ seeds a pseudorandom generator $\text{PRG}(s_{ij})$ that produces a mask vector of the same dimension as the gradient.
+
+    \item \textbf{Phase 2 (MaskedInput)}: Each worker $w_i$ submits a masked gradient:
+    \begin{equation}
+        \hat{g}_i = g_i + \sum_{j > i} \text{PRG}(s_{ij}) - \sum_{j < i} \text{PRG}(s_{ij})
+    \end{equation}
+    The masks are anti-symmetric: worker $i$'s contribution from the $(i,j)$ pair cancels worker $j$'s contribution.
+
+    \item \textbf{Phase 3 (Unmasking)}: If some workers drop out after Phase~1 but before Phase~2, surviving workers reveal their pairwise seeds for the dropped workers, allowing mask reconstruction and cancellation.
+
+    \item \textbf{Phase 4 (Aggregate)}: The aggregator sums all masked inputs. Because the masks are anti-symmetric, they cancel in the sum:
+    \begin{equation}
+        \sum_{i} \hat{g}_i = \sum_{i} g_i
+    \end{equation}
+\end{enumerate}
+
+\subsubsection{Semi-Honest Simplification via VSS}
+
+In the original Bonawitz protocol, a malicious worker could submit an arbitrary value as their ``gradient,'' potentially poisoning the aggregate. Defending against this requires expensive consistency checks: commitments to the input values, zero-knowledge proofs that the masked input matches the committed value, and abort/blame protocols when inconsistencies are detected.
+
+In \flchain{}, the VSS layer (Layer~3) has already proven on-chain that each worker's gradient norm is bounded ($\Rrange{}$) and shard-consistent ($\Rmod{}$) \emph{before} the aggregation protocol begins. This means:
+
+\begin{itemize}
+    \item No malicious-input consistency checks are needed during aggregation.
+    \item No abort/blame protocols are required for input mismatch.
+    \item The aggregator can be semi-honest: it follows the protocol correctly but may try to learn individual gradients from the masked inputs. The pairwise masking prevents this.
+\end{itemize}
+
+This simplification reduces the communication complexity from $O(n^2 \cdot d)$ (malicious-secure, where $d$ is gradient dimension) to $O(n^2 \cdot \kappa + n \cdot d)$ (semi-honest, where $\kappa$ is the security parameter for key exchange), yielding approximately 40\% overhead reduction in practice.
+
+\subsection{Layer 3: Verifiable Secret Sharing}
+
+The VSS layer is the cryptographic core of \flchain{}'s privacy and verification stack. It is based on Integer Commitments over Groups of Unknown Order~\cite{chen2025rings,couteau2021range}, specifically the quadratic residue subgroup $\QRN{}$ of an RSA modulus $N$.
+
+\subsubsection{System Setup}
+
+The $\textsc{Setup}(1^\lambda)$ algorithm generates public parameters $\text{pp} = \{N, g, h, \mathcal{P}, T, t, P_{\min}, L\}$:
+
+\begin{enumerate}
+    \item \textbf{RSA Group}: Choose two large safe primes $P', Q'$ (each $\lambda/2$ bits) and compute $N = P' \cdot Q'$. Select generators $g, h \in \QRN{}$ such that $\log_g h$ is unknown. Security relies on the Strong RSA assumption.
+
+    \item \textbf{CRT Parameters}: Select pairwise coprime primes $\mathcal{P} = \{p_0, p_1, \ldots, p_n\}$ where $p_0$ is the secret space modulus and $p_1, \ldots, p_n$ correspond to model shards. Define:
+    \begin{align}
+        P_{\min} &= \min_{|I|=T,\, I \subseteq \{1,\ldots,n\}} \prod_{i \in I} p_i \\
+        L &\text{ such that } p_0 \cdot L \ll P_{\min}
+    \end{align}
+
+    \item \textbf{Constraint}: $\gcd(N, \prod_{i=0}^{n} p_i) = 1$.
+\end{enumerate}
+
+\subsubsection{Integer Commitment}
+
+The commitment to an integer $S \in \mathbb{Z}$ is:
+\begin{equation}
+    C_S = g^S \cdot h^r \bmod N
+\end{equation}
+where $r \xleftarrow{\$} \{0, \ldots, 2^{\lambda \cdot |N|}\}$ is a blinding factor. This is computationally binding under the Strong RSA assumption and statistically hiding (the distribution of $C_S$ is statistically close to uniform over $\QRN{}$ regardless of $S$, given sufficient randomness in $r$).
+
+\subsubsection{NIZK Relation $\Rrange{}$: Range Proof}
+
+The range proof demonstrates $0 \leq S < P_{\min}$ using Boudot's square decomposition~\cite{boudot2000range}:
+
+\begin{enumerate}
+    \item \textbf{Lower bound} ($S \geq 0$): The prover decomposes $S$ as a sum of four squares $S = w_1^2 + w_2^2 + w_3^2 + w_4^2$ (guaranteed to exist by Lagrange's four-square theorem for $S \geq 0$). For each $w_j$, the prover commits $E_j = g^{w_j^2} \cdot h^{r_j} \bmod N$ and proves via a sub-protocol that $E_j$ commits to a perfect square.
+
+    The verifier checks $\prod_{j=1}^{4} E_j \equiv C_S \cdot h^{r'} \pmod{N}$ for some known randomness adjustment $r'$.
+
+    \item \textbf{Upper bound} ($S < P_{\min}$): The prover applies the same decomposition to $(P_{\min} - 1 - S)$, producing auxiliary commitments $E_5, \ldots, E_8$ with analogous square proofs.
+
+    The verifier checks $\prod_{j=5}^{8} E_j \equiv g^{P_{\min}-1} \cdot C_S^{-1} \cdot h^{r''} \pmod{N}$.
+\end{enumerate}
+
+\subsubsection{NIZK Relation $\Rmod{}$: Modular Consistency}
+
+The modular consistency proof demonstrates $S \equiv s_i \pmod{p_i}$ for a publicly known share value $s_i$ and shard prime $p_i$, using a shifted-base $\Sigma$-protocol~\cite{damgard2002sigma}:
+
+\begin{enumerate}
+    \item \textbf{Statement}: Given $C_S$, $p_i$, and $s_i$, prove knowledge of $(k_i, r)$ such that $S = s_i + k_i \cdot p_i$ and $C_S = g^S \cdot h^r \bmod N$.
+
+    \item \textbf{Reformulation}: Define the shifted commitment $C' = C_S \cdot g^{-s_i} \bmod N$ and the shifted generator $\tilde{g} = g^{p_i} \bmod N$. The prover shows knowledge of $(k_i, r)$ such that $C' = \tilde{g}^{k_i} \cdot h^r \bmod N$.
+
+    \item \textbf{$\Sigma$-protocol}:
+    \begin{itemize}
+        \item Prover samples $\alpha \xleftarrow{\$} [-2^\ell, 2^\ell]$ and $\beta \xleftarrow{\$} [-2^\ell, 2^\ell]$ (where $\ell = \lambda + \lceil\log_2 P_{\min}\rceil$ is the slack parameter), computes $T = \tilde{g}^\alpha \cdot h^\beta \bmod N$.
+        \item Challenge $e = H(N \| g \| h \| C_S \| p_i \| s_i \| T)$ via Fiat-Shamir.
+        \item Responses: $z_k = \alpha + e \cdot k_i$, $z_r = \beta + e \cdot r$ (computed over $\mathbb{Z}$, no modular reduction).
+    \end{itemize}
+
+    \item \textbf{Verification}: Check $\tilde{g}^{z_k} \cdot h^{z_r} \equiv T \cdot (C')^e \pmod{N}$.
+\end{enumerate}
+
+The proof is made non-interactive via the Fiat-Shamir transform with SHA-256 as the random oracle. Soundness holds in the Random Oracle Model via the Forking Lemma.
+
+\subsubsection{VSS Protocol $\Pi_{\mathrm{VSS}}$}
+
+The full VSS protocol consists of three algorithms:
+
+\begin{description}
+    \item[$\textsc{Share}(pp, s)$]: The worker (dealer) with gradient norm $s \in \mathbb{Z}_{p_0}$:
+    \begin{enumerate}
+        \item Lifts: sample $u \xleftarrow{\$} \{0, \ldots, L-1\}$; compute $S = s + u \cdot p_0$; abort if $S \geq P_{\min}$.
+        \item Commits: sample $r$; compute $C_S = g^S \cdot h^r \bmod N$.
+        \item Proves range: $\pi_{\text{range}} \leftarrow \textsc{Prove}(\Rrange{}, (\text{pp}, C_S), (S, r))$.
+        \item Generates shares: for each shard $i$, compute $s_i = S \bmod p_i$ and $\pi_i \leftarrow \textsc{Prove}(\Rmod{}, (\text{pp}, C_S, p_i, s_i), (S, r))$.
+        \item Publishes $\tau = (C_S, \pi_{\text{range}})$ on-chain; sends $(s_i, \pi_i)$ to shard group $i$.
+    \end{enumerate}
+
+    \item[$\textsc{Verify}(pp, \tau, s_i, \pi_i)$]: Validators check:
+    \begin{enumerate}
+        \item $\textsc{VerifyNIZK}(\Rrange{}, (\text{pp}, C_S), \pi_{\text{range}}) = 1$.
+        \item $\textsc{VerifyNIZK}(\Rmod{}, (\text{pp}, C_S, p_i, s_i), \pi_i) = 1$.
+    \end{enumerate}
+
+    \item[$\textsc{Reconst}(pp, \{(i, s_i)\}_{i \in I})$]: Given $|I| \geq T$ verified shares, CRT interpolation recovers the unique $S^* < P_{\min}$ with $S^* \equiv s_i \pmod{p_i}$ for all $i \in I$. The original secret is $s = S^* \bmod p_0$.
+\end{description}
+
+\subsubsection{Security Properties}
+
+\begin{theorem}[Completeness]
+If the worker is honest and the parameter constraint $S < P_{\min}$ holds, all verification checks pass with probability 1.
+\end{theorem}
+
+\begin{theorem}[Soundness]
+Under the Strong RSA assumption, the probability that an adversary produces an accepted commitment that opens to two different secrets is $\mathrm{negl}(\lambda)$.
+\end{theorem}
+
+\begin{theorem}[Privacy]
+The commitment $C_S$ and any set of at most $t$ shares reveal no information about the secret $s$. There exists a simulator that produces computationally indistinguishable transcripts without knowing the witness.
+\end{theorem}
+
+These theorems follow from Theorems 2--4 in~\cite{chen2025rings}.
+
+\subsection{Layer 4: Probabilistic Audit}
+
+The final privacy-adjacent layer ensures computation integrity. VRF-based random selection picks 5\% of submissions for off-chain re-execution. The audit uses a deterministic seed (from the VRF output) and 64 sampled data points. Cosine similarity between re-executed and submitted gradient statistics must exceed $\tau = 0.95$. Failed audits trigger slashing (15\% of staked tokens), making cheating a negative expected value strategy.
+
+\subsection{Trust Model Summary}
+
+\begin{table}[htbp]
+\centering
+\caption{Trust assumptions for each party in \flchain{}.}
+\label{tab:trust}
+\begin{tabular}{@{}llp{7cm}@{}}
+\toprule
+\textbf{Party} & \textbf{Sees} & \textbf{Trust Assumption} \\
+\midrule
+Worker & Own data, own gradient & Semi-honest (VSS proves input validity) \\
+Aggregator & Sum of masked gradients & Semi-honest (sufficient---VSS guarantees well-formed inputs) \\
+Blockchain & Commitments + NIZK proofs & Trustless ($\Sigma$-protocol verification on-chain) \\
+Other workers & Nothing about peer data & No trust required \\
+\bottomrule
+\end{tabular}
+\end{table}

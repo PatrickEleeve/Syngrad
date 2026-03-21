@@ -1,0 +1,108 @@
+use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+use scale_info::TypeInfo;
+use sp_runtime::RuntimeDebug;
+use sp_std::vec::Vec;
+
+pub type TaskId = u64;
+pub type ModelHash = [u8; 32];
+
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct ModelSpecData<Name> {
+    pub name: Name,
+    pub parameter_count: u64,
+    pub num_shards: u16,
+    pub model_hash: ModelHash,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub enum TaskStatus {
+    Pending,
+    Assigned,
+    Completed,
+    Cancelled,
+}
+
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct TrainingTaskData<Name, Primes> {
+    pub id: TaskId,
+    pub epoch: u32,
+    pub model_hash: ModelHash,
+    pub model: ModelSpecData<Name>,
+    pub min_train_steps: u32,
+    pub crt_primes: Primes,
+    pub status: TaskStatus,
+}
+
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct WorkerCapabilityData<AccountId> {
+    pub worker_id: AccountId,
+    pub gpu_memory_gb: u16,
+    pub bandwidth_mbps: u32,
+    pub reliability_bps: u16,
+    pub max_concurrent_shards: u16,
+    pub active: bool,
+}
+
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct ShardAssignmentData<AccountId> {
+    pub task_id: TaskId,
+    pub worker_id: AccountId,
+    pub shard_index: u16,
+    pub priority: u32,
+}
+
+pub type ModelSpec = ModelSpecData<Vec<u8>>;
+pub type TrainingTask = TrainingTaskData<Vec<u8>, Vec<u64>>;
+pub type WorkerCapability = WorkerCapabilityData<Vec<u8>>;
+pub type ShardAssignment = ShardAssignmentData<Vec<u8>>;
