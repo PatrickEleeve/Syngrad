@@ -101,6 +101,12 @@ scripts/local_testnet.sh logs node
 scripts/local_testnet.sh down
 ```
 
+## Releases
+
+- Track version history in `CHANGELOG.md`.
+- Follow the release checklist in `docs/RELEASE.md`.
+- Create and push a version tag with `scripts/release.sh vX.Y.Z`.
+
 ## Tech Stack
 
 | Layer | Technology |
