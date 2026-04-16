@@ -6,7 +6,9 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
-- No unreleased changes yet.
+### Changed
+
+- Refreshed README, `docs/ARCHITECTURE.md`, and the CLAUDE.md tree comment to match the v0.1.0 codebase (accurate test counts, current executor, manual-seal dev consensus, protoc/wasm32 build prerequisites).
 
 ## [v0.1.0] - 2026-03-21
 

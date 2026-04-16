@@ -17,14 +17,14 @@ deployment scripts; Docker deployment is still unvalidated in this environment.
 
 | Component | Status | Tests |
 |---|---|---|
-| `privacy/` — VSS, NIZK, secure aggregation, DP | Done | 2 |
+| `privacy/` — VSS, NIZK, secure aggregation, DP | Done | 13 unit + 2 integration |
 | `chain/pallets/fl-pow/` — FRAME pallet, on-chain NIZK verification | Done | 6 |
 | `chain/pallets/task-registry/` — task lifecycle, shard scheduler | Done | 5 |
 | `chain/pallets/rewards/` — Shapley weights, slashing, reputation | Done | 5 |
 | `chain/pallets/dpos/` — DPoS pallet, election, rotation | Partial | 6 |
 | `chain/runtime/` — `construct_runtime!`, runtime APIs, WASM blob | Done | 6 |
 | `chain/node/` — Substrate node binary (manual-seal) | Done | — |
-| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 48 passed / 6 skipped |
+| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 41 passed / 7 skipped |
 
 ### Development Phases
 
@@ -41,7 +41,7 @@ Phase 4  Hardening           [----------]  0%
 - **Docker / multi-node testnet** files exist, but image builds were not validated in this environment because `docker` is unavailable
 - **Pure-Python VSS fallback** still uses the simplified Σ-protocol; the Rust/PyO3 backend is the path that now carries the Boudot-style range proof
 - **Dev-chain signed extrinsics** currently use a lenient `CheckNonce` equivalent so first-use accounts can submit transactions without a balances pallet; this is acceptable for the current manual-seal dev node, but not a production transaction-payment model
-- **Node binary** uses deprecated `NativeElseWasmExecutor` (should migrate to `WasmExecutor`)
+- **Node-side workspace build** requires `protoc` (and `wasm32-unknown-unknown`); pallet and privacy crates can be checked/tested without either
 
 ## Layout
 
