@@ -1,10 +1,54 @@
 version: "3.9"
 
+# FLChain local testnet
+#
+# Default profile: 1 validator node + 1 aggregator + 1 worker.
+# Multi-validator profile: adds bob, carol, dave as additional validators.
+#
+# Usage:
+#   Single-node (default):
+#     docker compose up -d
+#
+#   Multi-validator (4 nodes):
+#     docker compose --profile multi-validator up -d
+#
+#   Scale workers:
+#     docker compose up -d --scale worker=4
+
+x-node-common: &node-common
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.node
+  restart: unless-stopped
+
+x-worker-common: &worker-common
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.worker
+  restart: unless-stopped
+  environment: &worker-env
+    CHAIN_BACKEND: substrate
+    CHAIN_RPC_URL: ws://node:9944
+    CHAIN_SIGNER_URI: //Alice
+    CHAIN_SUDO_URI: //Alice
+    TASK_ID: 0
+    USE_RUST_VSS: "1"
+    AGGREGATOR_URL: aggregator:8080
+    LOCAL_STEPS: 50
+    MAX_ROUNDS: 0
+    ROUND_INTERVAL_SECONDS: 5
+  depends_on:
+    node:
+      condition: service_healthy
+    aggregator:
+      condition: service_healthy
+
 services:
+  # ─────────────────────────────────────────────────────────────
+  # Primary validator node (Alice)
+  # ─────────────────────────────────────────────────────────────
   node:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.node
+    <<: *node-common
     command:
       - "--chain"
       - "dev"
@@ -17,13 +61,15 @@ services:
       - "Unsafe"
       - "--rpc-port"
       - "9944"
+      - "--port"
+      - "30333"
       - "--base-path"
       - "/data"
     ports:
       - "9944:9944"
       - "30333:30333"
     volumes:
-      - node-data:/data
+      - node-alice-data:/data
     healthcheck:
       test:
         [
@@ -34,6 +80,102 @@ services:
       timeout: 5s
       retries: 12
 
+  # ─────────────────────────────────────────────────────────────
+  # Additional validator nodes (multi-validator profile)
+  # ─────────────────────────────────────────────────────────────
+  node-bob:
+    <<: *node-common
+    profiles: ["multi-validator"]
+    command:
+      - "--chain"
+      - "local"
+      - "--tmp"
+      - "--bob"
+      - "--unsafe-force-node-key-generation"
+      - "--rpc-external"
+      - "--rpc-cors=all"
+      - "--rpc-methods"
+      - "Unsafe"
+      - "--rpc-port"
+      - "9945"
+      - "--port"
+      - "30334"
+      - "--base-path"
+      - "/data"
+      - "--bootnodes"
+      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
+    ports:
+      - "9945:9945"
+      - "30334:30334"
+    volumes:
+      - node-bob-data:/data
+    depends_on:
+      node:
+        condition: service_healthy
+
+  node-charlie:
+    <<: *node-common
+    profiles: ["multi-validator"]
+    command:
+      - "--chain"
+      - "local"
+      - "--tmp"
+      - "--charlie"
+      - "--unsafe-force-node-key-generation"
+      - "--rpc-external"
+      - "--rpc-cors=all"
+      - "--rpc-methods"
+      - "Unsafe"
+      - "--rpc-port"
+      - "9946"
+      - "--port"
+      - "30335"
+      - "--base-path"
+      - "/data"
+      - "--bootnodes"
+      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
+    ports:
+      - "9946:9946"
+      - "30335:30335"
+    volumes:
+      - node-charlie-data:/data
+    depends_on:
+      node:
+        condition: service_healthy
+
+  node-dave:
+    <<: *node-common
+    profiles: ["multi-validator"]
+    command:
+      - "--chain"
+      - "local"
+      - "--tmp"
+      - "--dave"
+      - "--unsafe-force-node-key-generation"
+      - "--rpc-external"
+      - "--rpc-cors=all"
+      - "--rpc-methods"
+      - "Unsafe"
+      - "--rpc-port"
+      - "9947"
+      - "--port"
+      - "30336"
+      - "--base-path"
+      - "/data"
+      - "--bootnodes"
+      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
+    ports:
+      - "9947:9947"
+      - "30336:30336"
+    volumes:
+      - node-dave-data:/data
+    depends_on:
+      node:
+        condition: service_healthy
+
+  # ─────────────────────────────────────────────────────────────
+  # Aggregator
+  # ─────────────────────────────────────────────────────────────
   aggregator:
     build:
       context: ..
@@ -43,6 +185,7 @@ services:
       AGGREGATOR_PORT: 8080
     ports:
       - "8080:8080"
+    restart: unless-stopped
     depends_on:
       node:
         condition: service_healthy
@@ -58,27 +201,85 @@ services:
       timeout: 5s
       retries: 12
 
+  # ─────────────────────────────────────────────────────────────
+  # Worker(s) — scale with: docker compose up -d --scale worker=N
+  # ─────────────────────────────────────────────────────────────
   worker:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.worker
+    <<: *worker-common
     environment:
-      CHAIN_BACKEND: substrate
-      CHAIN_RPC_URL: ws://node:9944
-      CHAIN_SIGNER_URI: //Alice
-      CHAIN_SUDO_URI: //Alice
-      TASK_ID: 0
-      USE_RUST_VSS: "1"
-      AGGREGATOR_URL: aggregator:8080
+      <<: *worker-env
       WORKER_ID: worker-0
-      LOCAL_STEPS: 50
-      MAX_ROUNDS: 0
-      ROUND_INTERVAL_SECONDS: 5
+
+  # Additional named workers for multi-worker profile
+  worker-1:
+    <<: *worker-common
+    profiles: ["multi-worker"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker-1
+      CHAIN_SIGNER_URI: //Bob
+
+  worker-2:
+    <<: *worker-common
+    profiles: ["multi-worker"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker-2
+      CHAIN_SIGNER_URI: //Charlie
+
+  worker-3:
+    <<: *worker-common
+    profiles: ["multi-worker"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker-3
+      CHAIN_SIGNER_URI: //Dave
+
+  worker-4:
+    <<: *worker-common
+    profiles: ["multi-worker"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker-4
+      CHAIN_SIGNER_URI: //Eve
+
+  # ─────────────────────────────────────────────────────────────
+  # Monitoring
+  # ─────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.48.0
+    profiles: ["monitoring"]
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.console.libraries=/usr/share/prometheus/console_libraries"
+      - "--web.console.templates=/usr/share/prometheus/consoles"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:10.2.0
+    profiles: ["monitoring"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: flchain
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana-dashboard.json:/etc/grafana/provisioning/dashboards/flchain.json:ro
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
     depends_on:
-      node:
-        condition: service_healthy
-      aggregator:
-        condition: service_healthy
+      - prometheus
 
 volumes:
-  node-data:
+  node-alice-data:
+  node-bob-data:
+  node-charlie-data:
+  node-dave-data:
+  prometheus-data:
+  grafana-data:

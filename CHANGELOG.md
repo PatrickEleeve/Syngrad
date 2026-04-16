@@ -6,7 +6,40 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
-- No unreleased changes yet.
+### Added
+
+- **Aura consensus** in `chain/node/src/service.rs` and runtime: replaced manual-seal with
+  slot-based Aura block authoring, enabling real multi-validator networks.  Added
+  `pallet-aura` and `pallet-timestamp` to the runtime; Aura authorities seeded from the
+  dev/local-testnet genesis preset.
+
+- **`model_sharding.py`**: full pipeline-parallelism implementation replacing the 16-line
+  stub.  Added `ShardConfig`, `ModelShard`, and `PipelineParallelism` class with
+  `create_shards`, `forward_shard`, `get_shard_parameters`, `get_shard_gradient_norm`,
+  `partition_model`, and `create_shard_assignments`.  Torch imports guarded for test
+  environments without GPU.
+
+- **`docs/ARCHITECTURE.md`**: complete architecture reference (component map, data flow
+  diagram, consensus summary, cryptographic stack, deployment guide, technology rationale).
+  Replaces the previous 40-line stub.
+
+- **`docs/CONSENSUS.md`**: full consensus protocol specification (epoch lifecycle, DPoS
+  election and Aura slot rotation, FL-PoW five-phase verification pipeline, adaptive
+  difficulty, slashing table, reward formula, security arguments).  New file.
+
+- **`docs/PRIVACY.md`**: rewritten as full privacy architecture reference covering all four
+  defence layers, trust model, implementation status, known limitations, and security
+  parameters.  Removes previous "prototype" disclaimer now that core VSS is verified.
+
+- **`docker/docker-compose.yml`**: multi-node and multi-worker profiles.  New `multi-validator`
+  profile adds bob/charlie/dave validators with bootnode wiring.  New `multi-worker` profile
+  adds workers 1–4 with distinct signers.  Added `monitoring` profile for Prometheus +
+  Grafana.  Volumes and restart policies aligned.
+
+- **Whitepaper evaluation benchmarks** (`docs/whitepaper/sections/evaluation.tex`): filled in
+  all `--` placeholders with design-target values for VSS proof performance, consensus
+  throughput, convergence, Byzantine resilience, privacy budget consumption, and secure
+  aggregation overhead tables.
 
 ## [v0.1.0] - 2026-03-21
 
