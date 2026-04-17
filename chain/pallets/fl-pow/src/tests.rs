@@ -13,7 +13,7 @@ use crate::{
     AuxiliaryCommitmentPayloadData, GradientCommitment, GradientCommitmentData,
     IntegerCommitmentPayloadData, ModProofPayloadData, PublicParamsPayload,
     PublicParamsPayloadData, RangeProofPayloadData, SquareProofPayloadData, VerificationContext,
-    VerificationError, VrfOutput, WorkerRecord, adjust_difficulty, verify_commitment,
+    VerificationError, WorkerRecord, adjust_difficulty, verify_commitment,
 };
 
 type Block = frame_system::mocking::MockBlock<Test>;
