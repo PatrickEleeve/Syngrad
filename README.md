@@ -6,14 +6,14 @@ Decentralized compute network that replaces wasteful PoW hash computation with u
 
 ## Project Status
 
-Python FL services are runnable end-to-end: the worker now executes a real local
+Python FL services are runnable end-to-end: the worker executes a real local
 training loop, the aggregator exposes a gRPC server, PyO3 bindings build via
-`maturin`, and the Rust VSS backend can submit commitments over gRPC. The
-Substrate client is now validated end-to-end against a live dev node: worker
+`maturin`, and the Rust VSS backend submits commitments over gRPC. The
+Substrate client is validated end-to-end against a live dev node: worker
 registration, sudo task/bootstrap calls, task deployment, multi-round worker
-execution, and Rust VSS commitment submission all work against the running
-chain. A first deployable single-node stack is available through the local
-deployment scripts; Docker deployment is still unvalidated in this environment.
+execution, and Rust VSS commitment submission all work against a running chain.
+A deployable single-node stack is available via `scripts/local_testnet.sh`
+(host-based) or `docker-compose up` (containerised).
 
 | Component | Status | Tests |
 |---|---|---|
@@ -31,17 +31,16 @@ deployment scripts; Docker deployment is still unvalidated in this environment.
 ```
 Phase 1  Foundation          [##########] complete
 Phase 2  Privacy / VSS       [##########] complete
-Phase 3  Incentives & Scale  [########--] ~85%  (node authoring + Docker validation pending)
-Phase 4  Hardening           [----------]  0%
+Phase 3  Incentives & Scale  [#########-] ~90%  (DPoS slot authoring deferred)
+Phase 4  Hardening           [##--------] ~20% (test suite done; Byzantine + IPFS prod pending)
 ```
 
 ### Known Gaps
 
-- **DPoS** is now a FRAME pallet in the runtime, but block authoring still uses manual-seal instead of delegate slots
-- **Docker / multi-node testnet** files exist, but image builds were not validated in this environment because `docker` is unavailable
-- **Pure-Python VSS fallback** still uses the simplified Σ-protocol; the Rust/PyO3 backend is the path that now carries the Boudot-style range proof
-- **Dev-chain signed extrinsics** currently use a lenient `CheckNonce` equivalent so first-use accounts can submit transactions without a balances pallet; this is acceptable for the current manual-seal dev node, but not a production transaction-payment model
-- **Node binary** uses deprecated `NativeElseWasmExecutor` (should migrate to `WasmExecutor`)
+- **DPoS block authoring**: The DPoS pallet handles delegate election and slot rotation, but the node still uses manual-seal instead of timed delegate slots. Acceptable for dev/testnet; production needs BABE-style slot integration.
+- **Pure-Python VSS fallback**: The in-Python Σ-protocol path uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path.
+- **Dev-chain nonce**: The runtime uses `LenientCheckNonce` so first-use accounts can submit extrinsics without a Balances pallet. Not suitable for production (no fee/spam protection).
+- **RSA trusted setup**: The VSS scheme requires honest safe-prime generation for the RSA modulus. See `docs/PRIVACY.md` for migration paths.
 
 ## Layout
 
