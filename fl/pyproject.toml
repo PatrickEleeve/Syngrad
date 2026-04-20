@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "flchain-fl"
 version = "0.1.0"
 description = "Federated learning prototype components for FLChain"
-requires-python = ">=3.13"
+requires-python = ">=3.11"
 dependencies = [
     "cryptography>=40.0",
     "grpcio>=1.78",
