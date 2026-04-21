@@ -1200,18 +1200,24 @@ pub fn slash_amount(reason: SlashReason, stake: Balance) -> Balance {
 ### Prerequisites
 
 ```bash
-# Rust toolchain (nightly for Substrate)
-rustup install nightly-2024-11-01
-rustup target add wasm32-unknown-unknown --toolchain nightly-2024-11-01
+# Rust stable toolchain — rust-toolchain.toml pins the version automatically.
+# WASM targets and rust-src are declared in rust-toolchain.toml; rustup will
+# install them on first `cargo build`.
+rustup show  # confirm active toolchain
 
-# Python environment
+# Python 3.11+ environment
 python -m venv .venv && source .venv/bin/activate
 pip install -e ./fl[dev]
 
-# Protobuf compiler
+# Build the flchain_privacy PyO3 extension (Rust → Python bindings)
+pip install maturin
+maturin build -m privacy/python/Cargo.toml --release -o dist/
+pip install dist/flchain_privacy_python-*.whl
+
+# Protobuf compiler (for Substrate p2p layer, not generated proto stubs)
 apt install -y protobuf-compiler
 
-# Docker (for testnet)
+# Docker (for containerised testnet)
 docker compose version  # >= 2.20
 ```
 
@@ -1219,42 +1225,40 @@ docker compose version  # >= 2.20
 
 ```bash
 # 1. Build chain
-cd chain && cargo build --release
+cargo build -p flchain-node --release
 
-# 2. Launch local testnet (4 validators + 10 workers + 1 aggregator)
-cd docker && docker compose up -d
+# 2. Launch local testnet (node + aggregator) via helper script
+bash scripts/local_testnet.sh up
 
-# 3. Submit a training task
-python scripts/deploy_task.py \
-    --model gpt-7b \
-    --num-shards 4 \
-    --epochs 100 \
-    --rpc ws://localhost:9944
+# 3. Launch a worker (runs training rounds against the local node)
+bash scripts/local_testnet.sh worker worker-0
 
-# 4. Launch a worker
-python -m flchain_fl.worker \
-    --chain-rpc ws://localhost:9944 \
-    --data-path /data/local_shard \
-    --gpu-id 0
+# 4. Run a single-round smoke test (node + aggregator + one worker)
+bash scripts/local_testnet.sh smoke
 
-# 5. Monitor
-open http://localhost:3000  # Grafana dashboard
+# 5. Monitor status
+bash scripts/local_testnet.sh status
+
+# --- OR use Docker Compose for a fully containerised stack ---
+docker compose -f docker/docker-compose.yml up -d
+open http://localhost:3000  # Grafana dashboard (if monitoring stack added)
 ```
 
 ### Testing
 
 ```bash
-# Rust unit tests
+# Rust unit tests (all pallets + privacy crate)
 cargo test --workspace
 
-# Python tests
+# Python tests (requires flchain_privacy wheel installed — see Prerequisites)
 cd fl && pytest tests/ -v
 
 # Integration tests (requires running testnet)
 cd scripts && python benchmark.py --mode integration
 
-# Privacy verification
-cd fl && pytest tests/test_secure_agg.py tests/test_vss_prover.py tests/test_gradient_quantizer.py -v
+# Privacy stack tests specifically
+cd fl && pytest tests/test_vss_prover.py tests/test_dh_secure_agg.py \
+              tests/test_byzantine.py tests/test_dropout.py -v
 ```
 
 ---
