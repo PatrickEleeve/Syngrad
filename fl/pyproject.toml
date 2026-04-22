@@ -41,6 +41,13 @@ all = [
     "grpcio-tools>=1.78",
 ]
 
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "hypothesis>=6.0",
+    "grpcio-tools>=1.78",
+]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]

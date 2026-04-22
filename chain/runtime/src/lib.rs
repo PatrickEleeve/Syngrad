@@ -252,7 +252,7 @@ mod tests {
     use flchain_fl_pow::{
         AuxiliaryCommitmentPayloadData, GradientCommitmentData, IntegerCommitmentPayloadData,
         ModProofPayloadData, PublicParamsPayloadData, RangeProofPayloadData,
-        SquareProofPayloadData, VrfOutput,
+        SquareProofPayloadData,
     };
     use flchain_privacy::{PublicParams, prove_secret};
     use flchain_rewards::{RewardRecipient, SlashReason};
