@@ -16,6 +16,35 @@ pub use election::elect_delegates;
 pub use pallet::*;
 pub use rotation::delegate_for_slot;
 
+/// Trait for cross-pallet epoch change notifications.
+///
+/// Pallets that need to react to epoch transitions implement this trait
+/// and are registered in the DPoS pallet's `Config::EpochObservers`.
+pub trait EpochObserver {
+    fn on_new_epoch(epoch: u32);
+}
+
+impl EpochObserver for () {
+    fn on_new_epoch(_epoch: u32) {}
+}
+
+/// Tuple implementation so multiple pallets can observe epoch changes.
+/// Usage: `type EpochObservers = (TaskRegistry, Rewards);`
+impl<A: EpochObserver, B: EpochObserver> EpochObserver for (A, B) {
+    fn on_new_epoch(epoch: u32) {
+        A::on_new_epoch(epoch);
+        B::on_new_epoch(epoch);
+    }
+}
+
+impl<A: EpochObserver, B: EpochObserver, C: EpochObserver> EpochObserver for (A, B, C) {
+    fn on_new_epoch(epoch: u32) {
+        A::on_new_epoch(epoch);
+        B::on_new_epoch(epoch);
+        C::on_new_epoch(epoch);
+    }
+}
+
 #[derive(
     Clone,
     Eq,
@@ -26,6 +55,8 @@ pub use rotation::delegate_for_slot;
     TypeInfo,
     MaxEncodedLen,
     RuntimeDebug,
+    serde::Serialize,
+    serde::Deserialize,
 )]
 pub struct DelegateCandidate<AccountId> {
     pub delegate_id: AccountId,
@@ -33,14 +64,32 @@ pub struct DelegateCandidate<AccountId> {
     pub reputation: u32,
 }
 
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    TypeInfo,
+    MaxEncodedLen,
+    RuntimeDebug,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct Delegation<AccountId> {
+    pub delegate_id: AccountId,
+    pub amount: u128,
+}
+
 #[frame_support::pallet]
 pub mod pallet {
     use alloc::vec::Vec;
 
-    use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
+    use frame_support::{pallet_prelude::*, weights::Weight, BoundedVec};
     use frame_system::pallet_prelude::*;
 
-    use super::{DelegateCandidate, elect_delegates};
+    use super::{elect_delegates, DelegateCandidate, Delegation, EpochObserver};
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
@@ -49,6 +98,13 @@ pub mod pallet {
 
         #[pallet::constant]
         type MaxActiveDelegates: Get<u32>;
+
+        /// Number of blocks per epoch. Default 200 (~10 min at 3s blocks).
+        #[pallet::constant]
+        type BlocksPerEpoch: Get<u32>;
+
+        /// Tuple of pallets that observe epoch transitions.
+        type EpochObservers: EpochObserver;
     }
 
     #[pallet::pallet]
@@ -69,8 +125,28 @@ pub mod pallet {
         StorageValue<_, BoundedVec<T::AccountId, T::MaxActiveDelegates>, ValueQuery>;
 
     #[pallet::storage]
+    #[pallet::getter(fn delegation_of)]
+    pub type Delegations<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, Delegation<T::AccountId>>;
+
+    #[pallet::storage]
+    #[pallet::getter(fn delegated_stake)]
+    pub type DelegatedStake<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u128, ValueQuery>;
+
+    #[pallet::storage]
     #[pallet::getter(fn election_round)]
     pub type ElectionRound<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+    /// The current epoch number, starting at 0.
+    #[pallet::storage]
+    #[pallet::getter(fn current_epoch)]
+    pub type CurrentEpoch<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+    /// The block number at which the current epoch started.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_start_block)]
+    pub type EpochStartBlock<T: Config> = StorageValue<_, BlockNumberFor<T>, ValueQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -83,9 +159,22 @@ pub mod pallet {
         CandidateRemoved {
             account: T::AccountId,
         },
+        Delegated {
+            delegator: T::AccountId,
+            delegate: T::AccountId,
+            amount: u128,
+        },
+        Undelegated {
+            delegator: T::AccountId,
+            delegate: T::AccountId,
+            amount: u128,
+        },
         ElectionExecuted {
             round: u32,
             delegate_count: u32,
+        },
+        EpochChanged {
+            epoch: u32,
         },
     }
 
@@ -94,6 +183,101 @@ pub mod pallet {
         TooManyCandidates,
         NoCandidates,
         CandidateNotFound,
+        DelegationNotFound,
+        SelfDelegationNotAllowed,
+        TargetNotCandidate,
+    }
+
+    #[pallet::genesis_config]
+    pub struct GenesisConfig<T: Config> {
+        pub candidates: Vec<DelegateCandidate<T::AccountId>>,
+    }
+
+    impl<T: Config> Default for GenesisConfig<T> {
+        fn default() -> Self {
+            Self {
+                candidates: Vec::new(),
+            }
+        }
+    }
+
+    #[pallet::genesis_build]
+    impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
+        fn build(&self) {
+            assert!(
+                self.candidates.len() <= T::MaxCandidates::get() as usize,
+                "too many DPoS genesis candidates configured"
+            );
+
+            for candidate in &self.candidates {
+                Candidates::<T>::insert(&candidate.delegate_id, candidate.clone());
+            }
+            CandidateCount::<T>::put(self.candidates.len() as u32);
+
+            if self.candidates.is_empty() {
+                return;
+            }
+
+            let delegate_ids =
+                elect_delegates(&self.candidates, T::MaxActiveDelegates::get() as usize)
+                    .into_iter()
+                    .map(|candidate| candidate.delegate_id)
+                    .collect::<Vec<_>>();
+
+            let active =
+                BoundedVec::<T::AccountId, T::MaxActiveDelegates>::truncate_from(delegate_ids);
+            ActiveDelegates::<T>::put(active);
+            ElectionRound::<T>::put(1);
+        }
+    }
+
+    #[pallet::hooks]
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_initialize(n: BlockNumberFor<T>) -> Weight {
+            let epoch_start = EpochStartBlock::<T>::get();
+            let blocks_per_epoch: BlockNumberFor<T> = T::BlocksPerEpoch::get().into();
+
+            // Check if the current block crosses the epoch boundary.
+            if blocks_per_epoch > 0u32.into() && n >= epoch_start + blocks_per_epoch {
+                let new_epoch = CurrentEpoch::<T>::get().saturating_add(1);
+                CurrentEpoch::<T>::put(new_epoch);
+                EpochStartBlock::<T>::put(n);
+
+                // Run election if there are candidates.
+                let candidates = Self::effective_candidates();
+                if !candidates.is_empty() {
+                    let delegate_ids =
+                        elect_delegates(&candidates, T::MaxActiveDelegates::get() as usize)
+                            .into_iter()
+                            .map(|c| c.delegate_id)
+                            .collect::<Vec<_>>();
+
+                    let delegate_count = delegate_ids.len() as u32;
+                    let active = BoundedVec::<T::AccountId, T::MaxActiveDelegates>::truncate_from(
+                        delegate_ids,
+                    );
+                    ActiveDelegates::<T>::put(active);
+
+                    let round = ElectionRound::<T>::get().saturating_add(1);
+                    ElectionRound::<T>::put(round);
+                    Self::deposit_event(Event::ElectionExecuted {
+                        round,
+                        delegate_count,
+                    });
+                }
+
+                // Notify all registered epoch observers.
+                T::EpochObservers::on_new_epoch(new_epoch);
+
+                Self::deposit_event(Event::EpochChanged { epoch: new_epoch });
+
+                // Conservative weight: reads + writes + observer callbacks.
+                Weight::from_parts(50_000, 0)
+            } else {
+                // No epoch transition this block.
+                Weight::from_parts(1_000, 0)
+            }
+        }
     }
 
     #[pallet::call]
@@ -152,7 +336,7 @@ pub mod pallet {
         pub fn run_election(origin: OriginFor<T>) -> DispatchResult {
             ensure_root(origin)?;
 
-            let candidates: Vec<_> = Candidates::<T>::iter_values().collect();
+            let candidates = Self::effective_candidates();
             ensure!(!candidates.is_empty(), Error::<T>::NoCandidates);
 
             let delegate_ids = elect_delegates(&candidates, T::MaxActiveDelegates::get() as usize)
@@ -173,11 +357,80 @@ pub mod pallet {
             });
             Ok(())
         }
+
+        #[pallet::call_index(3)]
+        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        pub fn delegate(
+            origin: OriginFor<T>,
+            delegate: T::AccountId,
+            amount: u128,
+        ) -> DispatchResult {
+            let delegator = ensure_signed(origin)?;
+            ensure!(delegator != delegate, Error::<T>::SelfDelegationNotAllowed);
+            ensure!(
+                Candidates::<T>::contains_key(&delegate),
+                Error::<T>::TargetNotCandidate
+            );
+
+            if let Some(existing) = Delegations::<T>::get(&delegator) {
+                DelegatedStake::<T>::mutate(&existing.delegate_id, |total| {
+                    *total = total.saturating_sub(existing.amount);
+                });
+            }
+
+            DelegatedStake::<T>::mutate(&delegate, |total| {
+                *total = total.saturating_add(amount);
+            });
+            Delegations::<T>::insert(
+                &delegator,
+                Delegation {
+                    delegate_id: delegate.clone(),
+                    amount,
+                },
+            );
+
+            Self::deposit_event(Event::Delegated {
+                delegator,
+                delegate,
+                amount,
+            });
+            Ok(())
+        }
+
+        #[pallet::call_index(4)]
+        #[pallet::weight(Weight::from_parts(5_000, 0))]
+        pub fn undelegate(origin: OriginFor<T>) -> DispatchResult {
+            let delegator = ensure_signed(origin)?;
+            let delegation =
+                Delegations::<T>::take(&delegator).ok_or(Error::<T>::DelegationNotFound)?;
+
+            DelegatedStake::<T>::mutate(&delegation.delegate_id, |total| {
+                *total = total.saturating_sub(delegation.amount);
+            });
+
+            Self::deposit_event(Event::Undelegated {
+                delegator,
+                delegate: delegation.delegate_id,
+                amount: delegation.amount,
+            });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
         pub fn delegate_for_slot(slot: u64) -> Option<T::AccountId> {
             super::delegate_for_slot(ActiveDelegates::<T>::get().as_slice(), slot)
+        }
+
+        fn effective_candidates() -> Vec<DelegateCandidate<T::AccountId>> {
+            Candidates::<T>::iter_values()
+                .map(|candidate| DelegateCandidate {
+                    stake: candidate
+                        .stake
+                        .saturating_add(DelegatedStake::<T>::get(&candidate.delegate_id)),
+                    ..candidate
+                })
+                .collect()
         }
     }
 }

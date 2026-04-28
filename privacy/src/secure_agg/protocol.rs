@@ -1,21 +1,40 @@
 use std::collections::HashMap;
 
-use crate::secure_agg::mask_scalar;
+use crate::secure_agg::{mask_scalar, SecureAggError};
 
-pub fn aggregate_masked_values(round: u64, values: &HashMap<String, i64>) -> HashMap<String, i64> {
-    let peers = values.keys().cloned().collect::<Vec<_>>();
-    values
-        .iter()
-        .map(|(worker_id, value)| {
-            let peer_ids = peers
-                .iter()
-                .filter(|peer| *peer != worker_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            (
-                worker_id.clone(),
-                mask_scalar(*value, worker_id, &peer_ids, round),
-            )
-        })
-        .collect()
+pub fn aggregate_masked_values(
+    round: u64,
+    values: &HashMap<String, i64>,
+    private_keys: &HashMap<String, [u8; 32]>,
+    public_keys: &HashMap<String, [u8; 32]>,
+) -> Result<HashMap<String, i64>, SecureAggError> {
+    let mut masked = HashMap::with_capacity(values.len());
+
+    for (worker_id, value) in values {
+        let private_key = private_keys
+            .get(worker_id)
+            .ok_or_else(|| SecureAggError::MissingPrivateKey(worker_id.clone()))?;
+
+        let mut peer_keys = HashMap::with_capacity(public_keys.len().saturating_sub(1));
+        for (peer_id, peer_key) in public_keys {
+            if peer_id == worker_id {
+                continue;
+            }
+            peer_keys.insert(peer_id.clone(), *peer_key);
+        }
+
+        masked.insert(
+            worker_id.clone(),
+            mask_scalar(*value, worker_id, private_key, &peer_keys, round)?,
+        );
+    }
+
+    Ok(masked)
+}
+
+pub fn sum_masked_values(masked_values: &HashMap<String, i64>) -> Result<i64, SecureAggError> {
+    let sum = masked_values
+        .values()
+        .fold(0i128, |acc, value| acc + i128::from(*value));
+    i64::try_from(sum).map_err(|_| SecureAggError::MaskOverflow)
 }

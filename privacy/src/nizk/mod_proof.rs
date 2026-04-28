@@ -2,7 +2,7 @@ use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
-use crate::commitment::{IntegerCommitment, PublicParams, remove_claimed_value};
+use crate::commitment::{remove_claimed_value, IntegerCommitment, PublicParams};
 use crate::nizk::sigma::challenge_from_biguints;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -18,15 +18,16 @@ pub struct ModProof {
 pub fn generate_mod_proof(
     params: &PublicParams,
     commitment: &IntegerCommitment,
-    claimed_value: &BigUint,
+    witness_value: &BigUint,
+    public_claimed_value: &BigUint,
     randomness: &BigUint,
     shard_prime: u64,
     blinding_k: &BigUint,
     blinding_r: &BigUint,
 ) -> Option<ModProof> {
-    let residue = residue_for_prime(claimed_value, shard_prime)?;
+    let residue = residue_for_prime(witness_value, shard_prime)?;
     let prime = BigUint::from(shard_prime);
-    let quotient = (claimed_value - BigUint::from(residue)) / &prime;
+    let quotient = (witness_value - BigUint::from(residue)) / &prime;
     let g_tilde = params.generator_g.modpow(&prime, &params.rsa_modulus);
     let commitment_t = (g_tilde.modpow(blinding_k, &params.rsa_modulus)
         * params.generator_h.modpow(blinding_r, &params.rsa_modulus))
@@ -34,14 +35,13 @@ pub fn generate_mod_proof(
     let challenge = mod_challenge(
         params,
         commitment,
-        claimed_value,
         shard_prime,
         residue,
         &commitment_t,
     );
 
     Some(ModProof {
-        claimed_value: claimed_value.clone(),
+        claimed_value: public_claimed_value.clone(),
         shard_prime,
         shard_residue: residue,
         commitment_t,
@@ -55,14 +55,6 @@ pub fn verify_mod_proof(
     commitment: &IntegerCommitment,
     proof: &ModProof,
 ) -> bool {
-    let expected_residue = match residue_for_prime(&proof.claimed_value, proof.shard_prime) {
-        Some(value) => value,
-        None => return false,
-    };
-    if expected_residue != proof.shard_residue {
-        return false;
-    }
-
     let adjusted =
         match remove_claimed_value(params, commitment, &BigUint::from(proof.shard_residue)) {
             Some(value) => value,
@@ -73,7 +65,6 @@ pub fn verify_mod_proof(
     let challenge = mod_challenge(
         params,
         commitment,
-        &proof.claimed_value,
         proof.shard_prime,
         proof.shard_residue,
         &proof.commitment_t,
@@ -96,7 +87,6 @@ fn residue_for_prime(value: &BigUint, prime: u64) -> Option<u64> {
 fn mod_challenge(
     params: &PublicParams,
     commitment: &IntegerCommitment,
-    claimed_value: &BigUint,
     shard_prime: u64,
     shard_residue: u64,
     commitment_t: &BigUint,
@@ -108,7 +98,6 @@ fn mod_challenge(
             &params.generator_g,
             &params.generator_h,
             &commitment.value,
-            claimed_value,
             commitment_t,
         ],
         &[&shard_prime.to_be_bytes(), &shard_residue.to_be_bytes()],

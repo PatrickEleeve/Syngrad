@@ -2,13 +2,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use codec::{Decode, DecodeWithMemTracking, Encode};
 use frame_support::{
-    RuntimeDebugNoBound,
-    dispatch::DispatchInfo,
-    pallet_prelude::TransactionSource,
-    weights::Weight,
+    dispatch::DispatchInfo, pallet_prelude::TransactionSource, weights::Weight, RuntimeDebugNoBound,
 };
 use sp_runtime::{
-    DispatchResult,
     traits::{
         AsSystemOriginSigner, CheckedAdd, DispatchInfoOf, Dispatchable, One, PostDispatchInfoOf,
         Saturating, TransactionExtension, ValidateResult, Zero,
@@ -16,6 +12,7 @@ use sp_runtime::{
     transaction_validity::{
         InvalidTransaction, TransactionLongevity, TransactionValidityError, ValidTransaction,
     },
+    DispatchResult,
 };
 
 pub struct ValidNonceInfo {
@@ -39,7 +36,10 @@ impl<T: frame_system::Config> LenientCheckNonce<T> {
 
         let provides = vec![Encode::encode(&(who.clone(), nonce))];
         let requires = if account.nonce < nonce {
-            vec![Encode::encode(&(who.clone(), nonce.saturating_sub(One::one())))]
+            vec![Encode::encode(&(
+                who.clone(),
+                nonce.saturating_sub(One::one()),
+            ))]
         } else {
             vec![]
         };
@@ -55,7 +55,9 @@ impl<T: frame_system::Config> LenientCheckNonce<T> {
         if nonce > account.nonce {
             return Err(InvalidTransaction::Future.into());
         }
-        nonce = nonce.checked_add(&T::Nonce::one()).unwrap_or(T::Nonce::zero());
+        nonce = nonce
+            .checked_add(&T::Nonce::one())
+            .unwrap_or(T::Nonce::zero());
         frame_system::Account::<T>::mutate(who, |account| account.nonce = nonce);
         Ok(())
     }
@@ -88,8 +90,7 @@ pub enum Pre {
 impl<T: frame_system::Config> TransactionExtension<T::RuntimeCall> for LenientCheckNonce<T>
 where
     T::RuntimeCall: Dispatchable<Info = DispatchInfo>,
-    <T::RuntimeCall as Dispatchable>::RuntimeOrigin:
-        AsSystemOriginSigner<T::AccountId> + Clone,
+    <T::RuntimeCall as Dispatchable>::RuntimeOrigin: AsSystemOriginSigner<T::AccountId> + Clone,
 {
     const IDENTIFIER: &'static str = "CheckNonce";
     type Implicit = ();
@@ -114,8 +115,7 @@ where
             return Ok((Default::default(), Val::Refund(self.weight(call)), origin));
         };
 
-        let ValidNonceInfo { provides, requires } =
-            Self::validate_nonce_for_account(who, self.0)?;
+        let ValidNonceInfo { provides, requires } = Self::validate_nonce_for_account(who, self.0)?;
 
         let validity = ValidTransaction {
             priority: 0,

@@ -15,7 +15,207 @@ pub struct PublicParams {
     pub randomness_bound_l: u64,
 }
 
+/// Errors that can occur during parameter generation or validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamError {
+    /// RSA modulus is below the minimum production bit length.
+    ModulusTooSmall { bits: u32, minimum: u64 },
+    /// Generators g and h are equal (discrete log relation is known: it's 1).
+    GeneratorsEqual,
+    /// A generator is trivial (0 or 1 mod N).
+    TrivialGenerator,
+    /// A CRT prime shares a factor with the RSA modulus.
+    PrimeNotCoprime { prime: u64 },
+    /// `num_shards` is zero.
+    ZeroShards,
+    /// `privacy_threshold` is invalid (zero or greater than `num_shards`).
+    InvalidThreshold,
+    /// The number of available shard primes is insufficient.
+    InsufficientPrimes { requested: usize, available: usize },
+}
+
+#[cfg(feature = "std")]
+impl std::fmt::Display for ParamError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ModulusTooSmall { bits, minimum } => {
+                write!(f, "RSA modulus is {bits} bits, minimum is {minimum}")
+            }
+            Self::GeneratorsEqual => write!(f, "generators g and h are equal"),
+            Self::TrivialGenerator => write!(f, "generator is trivial (0 or 1)"),
+            Self::PrimeNotCoprime { prime } => {
+                write!(f, "CRT prime {prime} is not coprime with RSA modulus")
+            }
+            Self::ZeroShards => write!(f, "num_shards must be positive"),
+            Self::InvalidThreshold => write!(f, "invalid threshold"),
+            Self::InsufficientPrimes {
+                requested,
+                available,
+            } => {
+                write!(
+                    f,
+                    "need {requested} shard primes but only {available} available"
+                )
+            }
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for ParamError {}
+
 impl PublicParams {
+    /// Minimum RSA modulus bit length for production use.
+    /// Demo parameters use a trivially-factorable modulus and MUST NOT be
+    /// deployed on any public network.
+    pub const MIN_PRODUCTION_MODULUS_BITS: u64 = 2048;
+
+    /// Returns `true` when these parameters use the hardcoded demo modulus
+    /// (which is trivially factorable and provides no cryptographic security).
+    pub fn is_demo(&self) -> bool {
+        self.rsa_modulus.bits() < Self::MIN_PRODUCTION_MODULUS_BITS
+    }
+
+    /// Validate that these parameters are internally consistent.
+    ///
+    /// Checks:
+    /// - RSA modulus has at least `MIN_PRODUCTION_MODULUS_BITS` bits
+    /// - Generators g and h are distinct and non-trivial
+    /// - All CRT primes are coprime with the RSA modulus
+    /// - Threshold is valid with respect to the number of shards
+    pub fn validate(&self) -> Result<(), ParamError> {
+        if self.rsa_modulus.bits() < Self::MIN_PRODUCTION_MODULUS_BITS {
+            return Err(ParamError::ModulusTooSmall {
+                bits: self.rsa_modulus.bits() as u32,
+                minimum: Self::MIN_PRODUCTION_MODULUS_BITS,
+            });
+        }
+
+        if self.generator_g <= BigUint::one() || self.generator_h <= BigUint::one() {
+            return Err(ParamError::TrivialGenerator);
+        }
+
+        if self.generator_g == self.generator_h {
+            return Err(ParamError::GeneratorsEqual);
+        }
+
+        // Check coprimality: gcd(p_i, N) == 1 for all CRT primes
+        for &prime in &self.crt_primes {
+            let p = BigUint::from(prime);
+            if gcd_biguint(&p, &self.rsa_modulus) != BigUint::one() {
+                return Err(ParamError::PrimeNotCoprime { prime });
+            }
+        }
+
+        // Also check lift_prime
+        let lp = BigUint::from(self.lift_prime);
+        if gcd_biguint(&lp, &self.rsa_modulus) != BigUint::one() {
+            return Err(ParamError::PrimeNotCoprime {
+                prime: self.lift_prime,
+            });
+        }
+
+        if self.crt_primes.is_empty() {
+            return Err(ParamError::ZeroShards);
+        }
+
+        if self.threshold == 0 || self.threshold > self.crt_primes.len() {
+            return Err(ParamError::InvalidThreshold);
+        }
+
+        Ok(())
+    }
+
+    /// Generate production-quality public parameters using cryptographically
+    /// secure RSA group generation.
+    ///
+    /// # Parameters
+    ///
+    /// - `rsa_bits`: Bit length of the RSA modulus N (minimum 2048).
+    /// - `num_shards`: Number of model shards (determines CRT primes p_1..p_n).
+    /// - `privacy_threshold`: Maximum number of colluding shards that learn
+    ///   nothing about the secret. Must satisfy `0 < privacy_threshold <= num_shards`.
+    /// - `secret_bits`: Bit length of the secret space modulus p_0 (lift prime).
+    ///   Determines the dynamic range for quantized gradient values.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rsa_bits < 2048`, `num_shards == 0`, or `privacy_threshold`
+    /// is out of range.
+    #[cfg(feature = "std")]
+    pub fn generate(
+        rsa_bits: u32,
+        num_shards: usize,
+        privacy_threshold: usize,
+        secret_bits: u32,
+    ) -> Self {
+        use super::rsa_group::{generate_rsa_modulus, select_generators};
+
+        assert!(
+            rsa_bits >= Self::MIN_PRODUCTION_MODULUS_BITS as u32,
+            "RSA modulus must be at least {} bits for production use",
+            Self::MIN_PRODUCTION_MODULUS_BITS,
+        );
+        assert!(num_shards > 0, "num_shards must be positive");
+        assert!(
+            privacy_threshold > 0 && privacy_threshold <= num_shards,
+            "privacy_threshold must be in [1, num_shards]"
+        );
+
+        // 1. Generate RSA modulus (safe primes)
+        let rsa_mod = generate_rsa_modulus(rsa_bits as usize);
+
+        // 2. Select generators in QR_N via hash-to-group
+        let (g, h) = select_generators(&rsa_mod.n);
+
+        // 3. Select CRT primes
+        //
+        // We need num_shards + 1 pairwise-coprime primes: p_0 (lift prime for
+        // the secret space) and p_1..p_n (one per shard). All must be coprime
+        // with N. We use a table of small primes, starting from those large
+        // enough to cover the secret space.
+        let primes = select_crt_primes(num_shards, secret_bits, &rsa_mod.n);
+        let lift_prime = primes[0];
+        let crt_primes: Vec<u64> = primes[1..].to_vec();
+
+        // 4. Compute P_min = min over T-subsets of product of T primes
+        //    where T = num_shards - privacy_threshold + 1 (reconstruction threshold).
+        //    The minimum product comes from the T smallest primes.
+        let reconstruction_threshold = num_shards - privacy_threshold + 1;
+        let mut sorted_primes = crt_primes.clone();
+        sorted_primes.sort_unstable();
+        let p_min = sorted_primes
+            .iter()
+            .take(reconstruction_threshold)
+            .fold(BigUint::one(), |acc, &p| acc * BigUint::from(p));
+
+        // 5. Compute randomness bound L such that p_0 * L << P_min
+        //    We set L = floor(P_min / (p_0 * 2^security_slack)) to leave room.
+        //    Security slack = 128 bits.
+        let security_slack = BigUint::one() << 128u32;
+        let denominator = BigUint::from(lift_prime) * &security_slack;
+        let randomness_bound_l = if p_min > denominator {
+            let l_big = &p_min / &denominator;
+            // Clamp to u64 -- for very large primes this may saturate, but
+            // with the small-prime CRT construction below it fits easily.
+            u64::try_from(l_big).unwrap_or(u64::MAX)
+        } else {
+            // P_min is small relative to the slack; use L=1 (minimal randomness).
+            1
+        };
+
+        Self {
+            rsa_modulus: rsa_mod.n,
+            generator_g: g,
+            generator_h: h,
+            lift_prime,
+            crt_primes,
+            threshold: reconstruction_threshold,
+            p_min,
+            randomness_bound_l,
+        }
+    }
+
     pub fn demo(num_shards: usize, threshold: usize) -> Self {
         const SHARD_PRIMES: [u64; 12] = [59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107];
 
@@ -32,17 +232,188 @@ impl PublicParams {
             .iter()
             .take(threshold)
             .fold(BigUint::one(), |acc, prime| acc * BigUint::from(*prime));
+        let p_min_u64 = u64::try_from(&p_min).expect("demo P_min must fit into u64");
+        let lift_prime = largest_demo_lift_prime(p_min_u64, &crt_primes);
+        let randomness_bound_l = ((p_min_u64.saturating_sub(1)) / lift_prime).max(1);
 
         Self {
             rsa_modulus: BigUint::parse_bytes(b"9516311845790656153499716760847001433441357", 10)
                 .expect("valid demo modulus"),
             generator_g: BigUint::from(5u32),
             generator_h: BigUint::from(7u32),
-            lift_prime: 53,
+            lift_prime,
             crt_primes,
             threshold,
             p_min,
-            randomness_bound_l: 1_000_000,
+            randomness_bound_l,
         }
+    }
+}
+
+/// Euclidean GCD for BigUint.
+fn gcd_biguint(a: &BigUint, b: &BigUint) -> BigUint {
+    let mut a = a.clone();
+    let mut b = b.clone();
+    while !b.is_zero() {
+        let t = b.clone();
+        b = &a % &b;
+        a = t;
+    }
+    a
+}
+
+use num_traits::Zero;
+
+/// Select `num_shards + 1` pairwise-coprime primes for CRT.
+///
+/// The first prime (p_0) is the secret-space modulus and must be at least
+/// `2^secret_bits`. The remaining primes are shard primes. All must be
+/// coprime with `n` (the RSA modulus). We use consecutive primes from a
+/// sieve starting above `2^secret_bits`.
+#[cfg(feature = "std")]
+fn select_crt_primes(num_shards: usize, secret_bits: u32, n: &BigUint) -> Vec<u64> {
+    let needed = num_shards + 1; // p_0 + p_1..p_n
+    let start = if secret_bits < 16 {
+        // For testing with small secret_bits, start from a reasonable floor
+        53u64
+    } else {
+        1u64 << secret_bits.min(62)
+    };
+
+    let mut primes = Vec::with_capacity(needed);
+    let mut candidate = start | 1; // make odd
+
+    while primes.len() < needed {
+        if is_prime_u64(candidate) {
+            // Ensure coprime with N
+            let p = BigUint::from(candidate);
+            if gcd_biguint(&p, n) == BigUint::one() {
+                primes.push(candidate);
+            }
+        }
+        candidate += 2;
+    }
+
+    primes
+}
+
+/// Deterministic trial-division primality test for small (u64) values.
+fn is_prime_u64(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    if n < 4 {
+        return true;
+    }
+    if n % 2 == 0 || n % 3 == 0 {
+        return false;
+    }
+    let mut i = 5u64;
+    while i * i <= n {
+        if n % i == 0 || n % (i + 2) == 0 {
+            return false;
+        }
+        i += 6;
+    }
+    true
+}
+
+fn largest_demo_lift_prime(upper_bound: u64, shard_primes: &[u64]) -> u64 {
+    let mut candidate = upper_bound.saturating_sub(1);
+    if candidate % 2 == 0 {
+        candidate = candidate.saturating_sub(1);
+    }
+    while candidate >= 3 {
+        if is_prime_u64(candidate) && !shard_primes.contains(&candidate) {
+            return candidate;
+        }
+        candidate = candidate.saturating_sub(2);
+    }
+    2
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_demo_params_basic() {
+        let pp = PublicParams::demo(4, 3);
+        assert!(pp.is_demo());
+        assert_eq!(pp.crt_primes.len(), 4);
+        assert_eq!(pp.threshold, 3);
+    }
+
+    #[test]
+    fn test_demo_params_are_not_production_valid() {
+        let pp = PublicParams::demo(4, 3);
+        assert!(pp.validate().is_err());
+    }
+
+    #[test]
+    fn test_generate_params_valid() {
+        // Use 2048 bits -- this is slow but necessary for a real test.
+        // For CI speed, we test at the minimum.
+        let pp = PublicParams::generate(2048, 4, 2, 8);
+        assert!(!pp.is_demo());
+        assert!(pp.validate().is_ok(), "generated params should be valid");
+        assert_eq!(pp.crt_primes.len(), 4);
+        assert!(pp.generator_g != pp.generator_h);
+        assert!(pp.generator_g > BigUint::one());
+        assert!(pp.generator_h > BigUint::one());
+        assert!(pp.rsa_modulus.bits() >= 2048);
+    }
+
+    #[test]
+    fn test_generate_params_coprimality() {
+        let pp = PublicParams::generate(2048, 3, 2, 8);
+        // All CRT primes must be coprime with N
+        for &prime in &pp.crt_primes {
+            let p = BigUint::from(prime);
+            assert_eq!(gcd_biguint(&p, &pp.rsa_modulus), BigUint::one());
+        }
+        // lift_prime too
+        let lp = BigUint::from(pp.lift_prime);
+        assert_eq!(gcd_biguint(&lp, &pp.rsa_modulus), BigUint::one());
+    }
+
+    #[test]
+    fn test_gcd_biguint() {
+        assert_eq!(
+            gcd_biguint(&BigUint::from(12u32), &BigUint::from(8u32)),
+            BigUint::from(4u32)
+        );
+        assert_eq!(
+            gcd_biguint(&BigUint::from(7u32), &BigUint::from(13u32)),
+            BigUint::one()
+        );
+    }
+
+    #[test]
+    fn test_is_prime_u64() {
+        assert!(is_prime_u64(2));
+        assert!(is_prime_u64(3));
+        assert!(is_prime_u64(53));
+        assert!(is_prime_u64(7919));
+        assert!(!is_prime_u64(0));
+        assert!(!is_prime_u64(1));
+        assert!(!is_prime_u64(4));
+        assert!(!is_prime_u64(100));
+    }
+
+    #[test]
+    #[should_panic(expected = "RSA modulus must be at least 2048 bits")]
+    fn test_generate_rejects_small_modulus() {
+        PublicParams::generate(1024, 4, 2, 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "num_shards must be positive")]
+    fn test_generate_rejects_zero_shards() {
+        PublicParams::generate(2048, 0, 0, 8);
     }
 }

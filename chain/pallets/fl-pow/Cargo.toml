@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 codec.workspace = true
+flchain-dpos = { path = "../dpos", default-features = false }
 flchain-privacy = { path = "../../../privacy", default-features = false }
 flchain-task-registry = { path = "../task-registry", default-features = false }
 frame-support.workspace = true
@@ -13,17 +14,21 @@ frame-system.workspace = true
 num-bigint.workspace = true
 scale-info.workspace = true
 sha2.workspace = true
+sp-core.workspace = true
+sp-io.workspace = true
 sp-runtime.workspace = true
 sp-std.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+sp-core = { workspace = true, features = ["std"] }
 sp-io.workspace = true
 
 [features]
 default = ["std"]
 std = [
     "codec/std",
+    "flchain-dpos/std",
     "flchain-privacy/std",
     "flchain-task-registry/std",
     "frame-support/std",
@@ -31,6 +36,8 @@ std = [
     "num-bigint/std",
     "scale-info/std",
     "sha2/std",
+    "sp-core/std",
+    "sp-io/std",
     "sp-runtime/std",
     "sp-std/std",
 ]

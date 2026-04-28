@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 codec.workspace = true
+flchain-dpos = { path = "../dpos", default-features = false }
 frame-support.workspace = true
 frame-system.workspace = true
 scale-info.workspace = true
@@ -19,6 +20,7 @@ sp-io.workspace = true
 default = ["std"]
 std = [
     "codec/std",
+    "flchain-dpos/std",
     "frame-support/std",
     "frame-system/std",
     "scale-info/std",

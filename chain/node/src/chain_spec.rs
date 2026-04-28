@@ -22,10 +22,18 @@ fn chain_properties() -> Properties {
 
 type AccountPublic = <flchain_runtime::Signature as Verify>::Signer;
 
-fn account_id_from_seed(seed: &str) -> flchain_runtime::AccountId {
+pub fn account_id_from_seed(seed: &str) -> flchain_runtime::AccountId {
     let pair = sr25519::Pair::from_string(&format!("//{seed}"), None)
         .expect("static dev account seed is valid");
     AccountPublic::from(MultiSigner::from(pair.public())).into_account()
+}
+
+fn dpos_candidate(seed: &str, stake: u128, reputation: u32) -> serde_json::Value {
+    serde_json::json!({
+        "delegate_id": account_id_from_seed(seed),
+        "stake": stake,
+        "reputation": reputation,
+    })
 }
 
 pub fn development_config() -> Result<ChainSpec, String> {
@@ -38,7 +46,12 @@ pub fn development_config() -> Result<ChainSpec, String> {
         .with_genesis_config_patch(serde_json::json!({
             "sudo": {
                 "key": account_id_from_seed("Alice"),
-            }
+            },
+            "dpos": {
+                "candidates": [
+                    dpos_candidate("Alice", 1_000_000, 9_500),
+                ],
+            },
         }))
         .build())
 }
@@ -53,7 +66,14 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
         .with_genesis_config_patch(serde_json::json!({
             "sudo": {
                 "key": account_id_from_seed("Alice"),
-            }
+            },
+            "dpos": {
+                "candidates": [
+                    dpos_candidate("Alice", 1_000_000, 9_500),
+                    dpos_candidate("Bob", 800_000, 9_000),
+                    dpos_candidate("Charlie", 600_000, 8_500),
+                ],
+            },
         }))
         .with_genesis_config_preset_name(sp_genesis_builder::LOCAL_TESTNET_RUNTIME_PRESET)
         .build())

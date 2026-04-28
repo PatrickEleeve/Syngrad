@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
+codec.workspace = true
 flchain-runtime = { path = "../runtime" }
 futures = "0.3.31"
 jsonrpsee = { version = "0.24.10", features = ["server"] }
@@ -34,3 +35,4 @@ sp-genesis-builder.workspace = true
 sp-io.workspace = true
 sp-runtime.workspace = true
 sp-version.workspace = true
+tokio = { version = "1", features = ["time"] }

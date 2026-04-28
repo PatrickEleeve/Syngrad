@@ -2253,6 +2253,7 @@ dependencies = [
  "frame-system",
  "parity-scale-codec",
  "scale-info",
+ "serde",
  "sp-io",
  "sp-runtime",
 ]
@@ -2261,6 +2262,7 @@ dependencies = [
 name = "flchain-fl-pow"
 version = "0.1.0"
 dependencies = [
+ "flchain-dpos",
  "flchain-privacy",
  "flchain-task-registry",
  "frame-support",
@@ -2269,6 +2271,7 @@ dependencies = [
  "parity-scale-codec",
  "scale-info",
  "sha2 0.10.9",
+ "sp-core",
  "sp-io",
  "sp-runtime",
  "sp-std",
@@ -2284,6 +2287,7 @@ dependencies = [
  "futures",
  "jsonrpsee",
  "log",
+ "parity-scale-codec",
  "sc-basic-authorship",
  "sc-cli",
  "sc-client-api",
@@ -2304,18 +2308,21 @@ dependencies = [
  "sp-runtime",
  "sp-timestamp",
  "sp-version",
+ "tokio",
 ]
 
 [[package]]
 name = "flchain-privacy"
 version = "0.1.0"
 dependencies = [
+ "hkdf",
  "num-bigint",
  "num-traits",
  "rand 0.9.2",
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.18",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -2325,13 +2332,18 @@ dependencies = [
  "flchain-privacy",
  "num-bigint",
  "num-traits",
+ "parity-scale-codec",
  "pyo3",
+ "sp-core",
 ]
 
 [[package]]
 name = "flchain-rewards"
 version = "0.1.0"
 dependencies = [
+ "flchain-dpos",
+ "flchain-fl-pow",
+ "flchain-task-registry",
  "frame-support",
  "frame-system",
  "parity-scale-codec",
@@ -2359,6 +2371,7 @@ dependencies = [
  "parity-scale-codec",
  "scale-info",
  "serde_json",
+ "sha2 0.10.9",
  "sp-api",
  "sp-block-builder",
  "sp-consensus-aura",
@@ -2378,6 +2391,7 @@ dependencies = [
 name = "flchain-task-registry"
 version = "0.1.0"
 dependencies = [
+ "flchain-dpos",
  "frame-support",
  "frame-system",
  "parity-scale-codec",

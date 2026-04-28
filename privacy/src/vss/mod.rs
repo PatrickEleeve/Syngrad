@@ -3,7 +3,7 @@ mod reconstruct;
 mod share;
 mod verify;
 
-pub use protocol::{VssBundle, prove_secret};
-pub use reconstruct::{ReconstructionError, reconstruct_secret};
-pub use share::{ShardShare, derive_shares};
+pub use protocol::{prove_secret, VssBundle};
+pub use reconstruct::{reconstruct_master_secret, reconstruct_secret, ReconstructionError};
+pub use share::{derive_shares, ShardShare};
 pub use verify::verify_bundle;

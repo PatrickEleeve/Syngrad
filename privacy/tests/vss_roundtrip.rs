@@ -8,7 +8,7 @@ fn vss_bundle_verifies_and_reconstructs() {
 
     assert!(verify_bundle(&params, &bundle));
 
-    let reconstructed = reconstruct_secret(&bundle.shares[..params.threshold]).unwrap();
+    let reconstructed = reconstruct_secret(&params, &bundle.shares[..params.threshold]).unwrap();
     assert_eq!(reconstructed, bundle.secret);
 }
 

@@ -1,16 +1,22 @@
+extern crate flchain_privacy as privacy_crate;
+
+use codec::Encode;
 use num_bigint::BigUint;
 use num_traits::One;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use sp_core::crypto::VrfSecret;
+use sp_core::sr25519::{self, vrf::VrfInput};
+use sp_core::Pair;
 
-// Use `::` prefix to disambiguate from the pymodule-generated `flchain_privacy` name.
-use ::flchain_privacy::{
-    IntegerCommitment, ModProof, PublicParams, RangeProof, RdpAccountant, ShardShare, VssBundle,
-    commit_integer, generate_mod_proof, generate_range_proof, prove_secret, reconstruct_secret,
-    verify_bundle, verify_mod_proof, verify_range_proof,
+use privacy_crate::nizk::{AuxiliaryCommitment, SquareProof};
+use privacy_crate::{
+    commit_integer, derive_pairwise_mask, generate_dh_keypair, generate_mod_proof,
+    generate_range_proof, prove_secret, reconstruct_master_secret, reconstruct_secret,
+    verify_bundle, verify_mod_proof, verify_range_proof, IntegerCommitment, ModProof,
+    PublicParams, RangeProof, RdpAccountant, ShardShare, VssBundle,
 };
-use ::flchain_privacy::nizk::{AuxiliaryCommitment, SquareProof};
 
 // ---------------------------------------------------------------------------
 // Helpers: BigUint <-> Python bytes
@@ -38,6 +44,63 @@ fn extract_u64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<u64> {
         .get_item(key)?
         .ok_or_else(|| PyValueError::new_err(format!("missing key: {key}")))?;
     item.extract::<u64>()
+}
+
+fn is_prime_u64(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    if n < 4 {
+        return true;
+    }
+    if n % 2 == 0 || n % 3 == 0 {
+        return false;
+    }
+    let mut i = 5u64;
+    while i * i <= n {
+        if n % i == 0 || n % (i + 2) == 0 {
+            return false;
+        }
+        i += 6;
+    }
+    true
+}
+
+fn largest_demo_lift_prime(upper_bound: u64, shard_primes: &[u64]) -> u64 {
+    let mut candidate = upper_bound.saturating_sub(1);
+    if candidate % 2 == 0 {
+        candidate = candidate.saturating_sub(1);
+    }
+    while candidate >= 3 {
+        if is_prime_u64(candidate) && !shard_primes.contains(&candidate) {
+            return candidate;
+        }
+        candidate = candidate.saturating_sub(2);
+    }
+    2
+}
+
+fn extract_32_bytes(bytes: &Bound<'_, PyBytes>, field: &str) -> PyResult<[u8; 32]> {
+    bytes
+        .as_bytes()
+        .try_into()
+        .map_err(|_| PyValueError::new_err(format!("{field} must be exactly 32 bytes")))
+}
+
+fn build_vrf_input(task_id: u64, epoch: u32, shard_index: u16, block_hash: &[u8; 32]) -> VrfInput {
+    let task_id_bytes = task_id.to_le_bytes();
+    let epoch_bytes = epoch.to_le_bytes();
+    let shard_index_bytes = shard_index.to_le_bytes();
+
+    VrfInput::new(
+        b"FLCHAIN-AUDIT-VRF-V1",
+        &[
+            (b"task_id", &task_id_bytes),
+            (b"epoch", &epoch_bytes),
+            (b"shard_index", &shard_index_bytes),
+            (b"block_hash", block_hash),
+        ],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -73,19 +136,19 @@ impl PyPublicParams {
             .iter()
             .take(t)
             .fold(BigUint::one(), |acc, prime| acc * BigUint::from(*prime));
+        let p_min_u64 =
+            u64::try_from(&p_min).map_err(|_| PyValueError::new_err("demo p_min exceeds u64"))?;
+        let lift_prime = largest_demo_lift_prime(p_min_u64, &crt_primes);
         let pp = PublicParams {
-            rsa_modulus: BigUint::parse_bytes(
-                b"9516311845790656153499716760847001433441357",
-                10,
-            )
-            .expect("valid demo modulus"),
+            rsa_modulus: BigUint::parse_bytes(b"9516311845790656153499716760847001433441357", 10)
+                .expect("valid demo modulus"),
             generator_g: BigUint::from(5u32),
             generator_h: BigUint::from(7u32),
-            lift_prime: 53,
+            lift_prime,
             crt_primes,
             threshold: t,
             p_min,
-            randomness_bound_l: 1_000_000,
+            randomness_bound_l: ((p_min_u64.saturating_sub(1)) / lift_prime).max(1),
         };
         Ok(PyPublicParams { inner: pp })
     }
@@ -188,12 +251,12 @@ fn py_commit_integer(
 // SquareProof { root_commitment, t_root, t_consistency, z_w, z_r }
 // ---------------------------------------------------------------------------
 
-fn square_proof_to_dict<'py>(
-    py: Python<'py>,
-    sp: &SquareProof,
-) -> PyResult<Bound<'py, PyDict>> {
+fn square_proof_to_dict<'py>(py: Python<'py>, sp: &SquareProof) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    dict.set_item("root_commitment", biguint_to_pybytes(py, &sp.root_commitment))?;
+    dict.set_item(
+        "root_commitment",
+        biguint_to_pybytes(py, &sp.root_commitment),
+    )?;
     dict.set_item("t_root", biguint_to_pybytes(py, &sp.t_root))?;
     dict.set_item("t_consistency", biguint_to_pybytes(py, &sp.t_consistency))?;
     dict.set_item("z_w", biguint_to_pybytes(py, &sp.z_w))?;
@@ -217,18 +280,25 @@ fn aux_commitment_to_dict<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("value", biguint_to_pybytes(py, &aux.value))?;
+    dict.set_item("invert_blinding", aux.invert_blinding)?;
     dict.set_item("square_proof", square_proof_to_dict(py, &aux.square_proof)?)?;
     Ok(dict)
 }
 
 fn dict_to_aux_commitment(dict: &Bound<'_, PyDict>) -> PyResult<AuxiliaryCommitment> {
     let value = extract_biguint(dict, "value")?;
+    let invert_blinding = dict
+        .get_item("invert_blinding")?
+        .map(|item| item.extract::<bool>())
+        .transpose()?
+        .unwrap_or(false);
     let sp_item = dict
         .get_item("square_proof")?
         .ok_or_else(|| PyValueError::new_err("missing key: square_proof"))?;
     let sp_dict: Bound<'_, PyDict> = sp_item.downcast_into()?;
     Ok(AuxiliaryCommitment {
         value,
+        invert_blinding,
         square_proof: dict_to_square_proof(&sp_dict)?,
     })
 }
@@ -253,12 +323,12 @@ fn pylist_to_aux_vec(list: &Bound<'_, PyList>) -> PyResult<Vec<AuxiliaryCommitme
     Ok(out)
 }
 
-fn range_proof_to_dict<'py>(
-    py: Python<'py>,
-    proof: &RangeProof,
-) -> PyResult<Bound<'py, PyDict>> {
+fn range_proof_to_dict<'py>(py: Python<'py>, proof: &RangeProof) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    dict.set_item("claimed_value", biguint_to_pybytes(py, &proof.claimed_value))?;
+    dict.set_item(
+        "claimed_value",
+        biguint_to_pybytes(py, &proof.claimed_value),
+    )?;
     dict.set_item("lower", aux_list_to_pylist(py, &proof.lower)?)?;
     dict.set_item("upper", aux_list_to_pylist(py, &proof.upper)?)?;
     Ok(dict)
@@ -298,7 +368,7 @@ fn py_generate_range_proof<'py>(
     let cv = pybytes_to_biguint(claimed_value);
     let r = pybytes_to_biguint(randomness);
     let b = pybytes_to_biguint(blinding);
-    let proof = generate_range_proof(&params.inner, &commitment.inner, &cv, &r, &b);
+    let proof = generate_range_proof(&params.inner, &commitment.inner, &cv, &cv, &r, &b);
     range_proof_to_dict(py, &proof)
 }
 
@@ -316,12 +386,12 @@ fn py_verify_range_proof(
 // Mod proof
 // ---------------------------------------------------------------------------
 
-fn mod_proof_to_dict<'py>(
-    py: Python<'py>,
-    proof: &ModProof,
-) -> PyResult<Bound<'py, PyDict>> {
+fn mod_proof_to_dict<'py>(py: Python<'py>, proof: &ModProof) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    dict.set_item("claimed_value", biguint_to_pybytes(py, &proof.claimed_value))?;
+    dict.set_item(
+        "claimed_value",
+        biguint_to_pybytes(py, &proof.claimed_value),
+    )?;
     dict.set_item("shard_prime", proof.shard_prime)?;
     dict.set_item("shard_residue", proof.shard_residue)?;
     dict.set_item("commitment_t", biguint_to_pybytes(py, &proof.commitment_t))?;
@@ -361,6 +431,7 @@ fn py_generate_mod_proof<'py>(
         &params.inner,
         &commitment.inner,
         &cv,
+        &cv,
         &r,
         shard_prime,
         &bk,
@@ -384,10 +455,7 @@ fn py_verify_mod_proof(
 // VSS high-level
 // ---------------------------------------------------------------------------
 
-fn shard_share_to_dict<'py>(
-    py: Python<'py>,
-    share: &ShardShare,
-) -> PyResult<Bound<'py, PyDict>> {
+fn shard_share_to_dict<'py>(py: Python<'py>, share: &ShardShare) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("shard_index", share.shard_index)?;
     dict.set_item("prime", share.prime)?;
@@ -409,12 +477,11 @@ fn dict_to_shard_share(dict: &Bound<'_, PyDict>) -> PyResult<ShardShare> {
     })
 }
 
-fn vss_bundle_to_dict<'py>(
-    py: Python<'py>,
-    bundle: &VssBundle,
-) -> PyResult<Bound<'py, PyDict>> {
+fn vss_bundle_to_dict<'py>(py: Python<'py>, bundle: &VssBundle) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("secret", biguint_to_pybytes(py, &bundle.secret))?;
+    dict.set_item("lifted_secret", biguint_to_pybytes(py, &bundle.lifted_secret))?;
+    dict.set_item("lift_factor", biguint_to_pybytes(py, &bundle.lift_factor))?;
     dict.set_item("randomness", biguint_to_pybytes(py, &bundle.randomness))?;
 
     // commitment as bytes
@@ -426,6 +493,9 @@ fn vss_bundle_to_dict<'py>(
     // range_proof as a sub-dict
     let rp = range_proof_to_dict(py, &bundle.range_proof)?;
     dict.set_item("range_proof", rp)?;
+
+    let public_mp = mod_proof_to_dict(py, &bundle.public_mod_proof)?;
+    dict.set_item("public_mod_proof", public_mp)?;
 
     // mod_proofs as a list of dicts
     let mp_list = PyList::empty(py);
@@ -448,6 +518,8 @@ fn vss_bundle_to_dict<'py>(
 
 fn dict_to_vss_bundle(dict: &Bound<'_, PyDict>) -> PyResult<VssBundle> {
     let secret = extract_biguint(dict, "secret")?;
+    let lifted_secret = extract_biguint(dict, "lifted_secret")?;
+    let lift_factor = extract_biguint(dict, "lift_factor")?;
     let randomness = extract_biguint(dict, "randomness")?;
     let commitment_value = extract_biguint(dict, "commitment_value")?;
     let commitment = IntegerCommitment {
@@ -459,6 +531,12 @@ fn dict_to_vss_bundle(dict: &Bound<'_, PyDict>) -> PyResult<VssBundle> {
         .ok_or_else(|| PyValueError::new_err("missing key: range_proof"))?;
     let rp_dict: Bound<'_, PyDict> = rp_item.downcast_into()?;
     let range_proof = dict_to_range_proof(&rp_dict)?;
+
+    let public_mp_item = dict
+        .get_item("public_mod_proof")?
+        .ok_or_else(|| PyValueError::new_err("missing key: public_mod_proof"))?;
+    let public_mp_dict: Bound<'_, PyDict> = public_mp_item.downcast_into()?;
+    let public_mod_proof = dict_to_mod_proof(&public_mp_dict)?;
 
     let mp_item = dict
         .get_item("mod_proofs")?
@@ -482,9 +560,12 @@ fn dict_to_vss_bundle(dict: &Bound<'_, PyDict>) -> PyResult<VssBundle> {
 
     Ok(VssBundle {
         secret,
+        lifted_secret,
+        lift_factor,
         randomness,
         commitment,
         range_proof,
+        public_mod_proof,
         mod_proofs,
         shares,
     })
@@ -503,27 +584,101 @@ fn py_prove_secret<'py>(
 }
 
 #[pyfunction]
-fn py_verify_bundle(
-    params: &PyPublicParams,
-    bundle_dict: &Bound<'_, PyDict>,
-) -> PyResult<bool> {
+fn py_verify_bundle(params: &PyPublicParams, bundle_dict: &Bound<'_, PyDict>) -> PyResult<bool> {
     let bundle = dict_to_vss_bundle(bundle_dict)?;
     Ok(verify_bundle(&params.inner, &bundle))
 }
 
 #[pyfunction]
+#[pyo3(signature = (shares_list, params = None))]
 fn py_reconstruct_secret<'py>(
     py: Python<'py>,
     shares_list: &Bound<'_, PyList>,
+    params: Option<&PyPublicParams>,
 ) -> PyResult<Py<PyBytes>> {
     let mut shares = Vec::with_capacity(shares_list.len());
     for item in shares_list.iter() {
         let sd: Bound<'_, PyDict> = item.downcast_into()?;
         shares.push(dict_to_shard_share(&sd)?);
     }
-    let result = reconstruct_secret(&shares)
-        .map_err(|e| PyValueError::new_err(format!("reconstruction failed: {e}")))?;
+    let result = match params {
+        Some(params) => reconstruct_secret(&params.inner, &shares),
+        None => reconstruct_master_secret(&shares),
+    }
+    .map_err(|e| PyValueError::new_err(format!("reconstruction failed: {e}")))?;
     Ok(biguint_to_pybytes(py, &result))
+}
+
+#[pyfunction(name = "generate_sr25519_vrf_keypair")]
+#[pyo3(signature = (seed = None))]
+fn py_generate_sr25519_vrf_keypair<'py>(
+    py: Python<'py>,
+    seed: Option<&Bound<'_, PyBytes>>,
+) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
+    let (pair, seed_bytes) = match seed {
+        Some(seed) => {
+            let seed_bytes = extract_32_bytes(seed, "seed")?;
+            (sr25519::Pair::from_seed(&seed_bytes), seed_bytes)
+        }
+        None => {
+            let (pair, seed_bytes) = sr25519::Pair::generate();
+            (pair, seed_bytes)
+        }
+    };
+
+    Ok((
+        PyBytes::new(py, pair.public().as_ref()).unbind(),
+        PyBytes::new(py, &seed_bytes).unbind(),
+    ))
+}
+
+#[pyfunction(name = "sign_sr25519_vrf")]
+fn py_sign_sr25519_vrf<'py>(
+    py: Python<'py>,
+    seed: &Bound<'_, PyBytes>,
+    task_id: u64,
+    epoch: u32,
+    shard_index: u16,
+    block_hash: &Bound<'_, PyBytes>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let seed_bytes = extract_32_bytes(seed, "seed")?;
+    let block_hash_bytes = extract_32_bytes(block_hash, "block_hash")?;
+    let pair = sr25519::Pair::from_seed(&seed_bytes);
+    let input = build_vrf_input(task_id, epoch, shard_index, &block_hash_bytes);
+    let signature = pair.vrf_sign(&input.clone().into_sign_data());
+    let output = pair.make_bytes::<32>(b"FLCHAIN-AUDIT-SCORE-V1", &input);
+
+    let dict = PyDict::new(py);
+    dict.set_item(
+        "pre_output",
+        PyBytes::new(py, &signature.pre_output.encode()),
+    )?;
+    dict.set_item("proof", PyBytes::new(py, &signature.proof.encode()))?;
+    dict.set_item("output", PyBytes::new(py, &output))?;
+    Ok(dict)
+}
+
+#[pyfunction(name = "generate_x25519_keypair")]
+fn py_generate_x25519_keypair<'py>(py: Python<'py>) -> (Py<PyBytes>, Py<PyBytes>) {
+    let keypair = generate_dh_keypair();
+    (
+        PyBytes::new(py, &keypair.private_key).unbind(),
+        PyBytes::new(py, &keypair.public_key).unbind(),
+    )
+}
+
+#[pyfunction(name = "derive_x25519_mask")]
+#[pyo3(signature = (private_key, peer_public_key, round_id, mask_bytes = 6))]
+fn py_derive_x25519_mask(
+    private_key: &Bound<'_, PyBytes>,
+    peer_public_key: &Bound<'_, PyBytes>,
+    round_id: u64,
+    mask_bytes: usize,
+) -> PyResult<u64> {
+    let private_key = extract_32_bytes(private_key, "private_key")?;
+    let peer_public_key = extract_32_bytes(peer_public_key, "peer_public_key")?;
+    derive_pairwise_mask(&private_key, &peer_public_key, round_id, mask_bytes)
+        .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -544,12 +699,18 @@ impl PyRdpAccountant {
         }
     }
 
-    fn record_step(&mut self, eps: f64) {
-        self.inner.record_step(eps);
+    #[pyo3(signature = (sigma, sampling_rate = 1.0))]
+    fn record_step(&mut self, sigma: f64, sampling_rate: f64) {
+        self.inner.record_step(sigma, sampling_rate);
     }
 
-    fn epsilon_spent(&self) -> f64 {
-        self.inner.epsilon_spent()
+    #[pyo3(signature = (delta = 1e-5))]
+    fn epsilon_spent(&self, delta: f64) -> f64 {
+        self.inner.epsilon_spent(delta)
+    }
+
+    fn raw_rdp_epsilon(&self) -> f64 {
+        self.inner.raw_rdp_epsilon()
     }
 
     fn steps(&self) -> u32 {
@@ -575,6 +736,10 @@ fn flchain_privacy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_prove_secret, m)?)?;
     m.add_function(wrap_pyfunction!(py_verify_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(py_reconstruct_secret, m)?)?;
+    m.add_function(wrap_pyfunction!(py_generate_sr25519_vrf_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sign_sr25519_vrf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_generate_x25519_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(py_derive_x25519_mask, m)?)?;
 
     Ok(())
 }
