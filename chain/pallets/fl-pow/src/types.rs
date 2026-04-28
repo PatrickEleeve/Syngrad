@@ -6,6 +6,39 @@ use sp_std::vec::Vec;
 
 pub type VrfOutput = [u8; 32];
 
+/// VRF proof payload: contains the sr25519 VRF pre-output and proof that bind
+/// the audit randomness to the worker's registered public key and the
+/// commitment context `(task_id, epoch, shard_index, block_hash)`.
+///
+/// The final audit bytes are derived on-chain from the pre-output after
+/// successful verification.
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct VrfOutputData {
+    /// The sr25519 VRF pre-output, SCALE-encoded into its canonical 32-byte form.
+    pub pre_output: [u8; 32],
+    /// The sr25519 VRF proof, SCALE-encoded into its canonical 64-byte form.
+    pub proof: [u8; 64],
+}
+
+impl Default for VrfOutputData {
+    fn default() -> Self {
+        Self {
+            pre_output: [0u8; 32],
+            proof: [0u8; 64],
+        }
+    }
+}
+
 #[derive(
     Clone,
     Eq,
@@ -53,6 +86,7 @@ pub struct SquareProofPayloadData<Bytes> {
 )]
 pub struct AuxiliaryCommitmentPayloadData<Bytes> {
     pub value: Bytes,
+    pub invert_blinding: bool,
     pub square_proof: SquareProofPayloadData<Bytes>,
 }
 
@@ -108,6 +142,7 @@ pub struct PublicParamsPayloadData<Bytes> {
     pub rsa_modulus: Bytes,
     pub generator_g: Bytes,
     pub generator_h: Bytes,
+    pub lift_prime: u64,
     pub threshold: u16,
     pub randomness_bound_l: u64,
 }
@@ -130,12 +165,13 @@ pub struct GradientCommitmentData<AccountId, Bytes> {
     pub epoch: u32,
     pub gradient_commitment: IntegerCommitmentPayloadData<Bytes>,
     pub range_proof: RangeProofPayloadData<Bytes>,
+    pub public_mod_proof: ModProofPayloadData<Bytes>,
     pub mod_proof: ModProofPayloadData<Bytes>,
     pub gradient_norm_quantized: u128,
     pub num_samples: u32,
     pub num_steps: u32,
     pub dp_noise_commitment: [u8; 32],
-    pub vrf_output: VrfOutput,
+    pub vrf_output: VrfOutputData,
     pub submitted_at: u64,
     pub model_hash: ModelHash,
 }
@@ -155,6 +191,9 @@ pub struct GradientCommitmentData<AccountId, Bytes> {
 pub struct WorkerRecord {
     pub avg_norm_quantized: u128,
     pub std_norm_quantized: u128,
+    /// sr25519 public key used for VRF proof verification.
+    /// Workers must register this key before submitting commitments.
+    pub vrf_public_key: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +203,8 @@ pub struct VerificationContext {
     pub max_norm_deviation_multiplier: u128,
     pub block_hash: [u8; 32],
     pub worker_record: Option<WorkerRecord>,
+    /// The task_id used to construct the VRF input message.
+    pub task_id: u64,
 }
 
 impl Default for VerificationContext {
@@ -174,6 +215,7 @@ impl Default for VerificationContext {
             max_norm_deviation_multiplier: 3,
             block_hash: [9u8; 32],
             worker_record: None,
+            task_id: 0,
         }
     }
 }

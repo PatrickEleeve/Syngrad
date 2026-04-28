@@ -2,25 +2,34 @@
 """
 Live monitoring dashboard for FLChain testnet.
 
-Queries chain state and FL metrics, prints a summary table.
-Designed for terminal use during development and testing.
+Queries chain state and aggregator health, then prints a summary table.
 
 Usage:
-    python scripts/monitor.py                        # One-shot status
-    python scripts/monitor.py --watch --interval 5   # Refresh every 5s
-    python scripts/monitor.py --rpc ws://localhost:9944
+    python scripts/monitor.py
+    python scripts/monitor.py --watch --interval 5
+    python scripts/monitor.py --rpc ws://localhost:9944 --aggregator 127.0.0.1:8080
 """
 
+from __future__ import annotations
+
 import argparse
+from dataclasses import asdict
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import socket
 import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
-sys.path.insert(0, "fl")
-from flchain_fl import FLConfig, InMemoryChainClient
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "fl"))
+
+from flchain_fl import FLConfig, InMemoryChainClient  # noqa: E402
 
 
 @dataclass(slots=True)
@@ -34,17 +43,124 @@ class NetworkStatus:
     total_rewards_distributed: int
     active_delegates: int
     current_epoch: int
+    aggregator_target: str | None = None
+    aggregator_reachable: bool = False
 
 
-def query_chain_status(rpc_url: str | None) -> NetworkStatus:
-    """Query chain state for monitoring dashboard."""
+DEFAULT_EPOCH_DURATION_BLOCKS = 200
+
+
+def probe_aggregator(target: str | None, timeout: float = 2.0) -> bool:
+    if not target:
+        return False
+
+    host, port = _split_host_port(target)
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def query_chain_status(
+    rpc_url: str | None,
+    aggregator_target: str | None = None,
+    *,
+    substrate: Any | None = None,
+) -> NetworkStatus:
+    """Query chain state for the monitoring dashboard."""
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    aggregator_reachable = probe_aggregator(aggregator_target)
 
-    if rpc_url:
-        # Placeholder for real Substrate RPC queries
-        # substrate = SubstrateInterface(url=rpc_url)
-        # block = substrate.get_block()
-        # ...
+    if substrate is None:
+        if not rpc_url:
+            return NetworkStatus(
+                timestamp=now,
+                chain_connected=False,
+                block_height=0,
+                active_tasks=0,
+                registered_workers=0,
+                verified_commitments=0,
+                total_rewards_distributed=0,
+                active_delegates=0,
+                current_epoch=0,
+                aggregator_target=aggregator_target,
+                aggregator_reachable=aggregator_reachable,
+            )
+
+        try:
+            from substrateinterface import SubstrateInterface  # type: ignore[import-untyped]
+        except ImportError:
+            return NetworkStatus(
+                timestamp=now,
+                chain_connected=False,
+                block_height=0,
+                active_tasks=0,
+                registered_workers=0,
+                verified_commitments=0,
+                total_rewards_distributed=0,
+                active_delegates=0,
+                current_epoch=0,
+                aggregator_target=aggregator_target,
+                aggregator_reachable=aggregator_reachable,
+            )
+
+        try:
+            substrate = SubstrateInterface(url=rpc_url)
+        except Exception:
+            return NetworkStatus(
+                timestamp=now,
+                chain_connected=False,
+                block_height=0,
+                active_tasks=0,
+                registered_workers=0,
+                verified_commitments=0,
+                total_rewards_distributed=0,
+                active_delegates=0,
+                current_epoch=0,
+                aggregator_target=aggregator_target,
+                aggregator_reachable=aggregator_reachable,
+            )
+
+    try:
+        head = substrate.get_chain_head()
+        header = substrate.get_block_header(head)
+        block_height = _extract_block_height(header)
+        tasks = [value for _, value in _query_map(substrate, "TaskRegistry", "Tasks")]
+        workers = [value for _, value in _query_map(substrate, "TaskRegistry", "WorkerCapabilities")]
+        verified_commitment_sets = [
+            value for _, value in _query_map(substrate, "FlPow", "VerifiedCommitments")
+        ]
+        reward_balances = [value for _, value in _query_map(substrate, "Rewards", "RewardBalances")]
+        active_delegates = _as_list(_query_value(substrate, "Dpos", "ActiveDelegates"))
+        current_epoch = _coerce_int(_query_value(substrate, "Dpos", "CurrentEpoch"))
+
+        active_tasks = 0
+        for task in tasks:
+            status = _extract_task_status(task)
+            if status != "Completed":
+                active_tasks += 1
+
+        registered_workers = sum(
+            1 for worker in workers if _coerce_bool(_value_of(_value_of(worker).get("active", True)))
+        )
+        verified_commitments = sum(len(_as_list(value)) for value in verified_commitment_sets)
+        total_rewards_distributed = sum(_coerce_int(balance) for balance in reward_balances)
+
+        return NetworkStatus(
+            timestamp=now,
+            chain_connected=True,
+            block_height=block_height,
+            active_tasks=active_tasks,
+            registered_workers=registered_workers,
+            verified_commitments=verified_commitments,
+            total_rewards_distributed=total_rewards_distributed,
+            active_delegates=len(active_delegates),
+            current_epoch=current_epoch,
+            aggregator_target=aggregator_target,
+            aggregator_reachable=aggregator_reachable,
+        )
+    except Exception:
         return NetworkStatus(
             timestamp=now,
             chain_connected=False,
@@ -55,53 +171,88 @@ def query_chain_status(rpc_url: str | None) -> NetworkStatus:
             total_rewards_distributed=0,
             active_delegates=0,
             current_epoch=0,
+            aggregator_target=aggregator_target,
+            aggregator_reachable=aggregator_reachable,
         )
-
-    # Local mock status for development
-    return NetworkStatus(
-        timestamp=now,
-        chain_connected=True,
-        block_height=42,
-        active_tasks=1,
-        registered_workers=4,
-        verified_commitments=12,
-        total_rewards_distributed=4800,
-        active_delegates=3,
-        current_epoch=2,
-    )
 
 
 def format_status(status: NetworkStatus) -> str:
     """Format network status as a readable table."""
     conn = "connected" if status.chain_connected else "disconnected"
+    if status.aggregator_target:
+        aggregator = "reachable" if status.aggregator_reachable else "unreachable"
+        aggregator_line = f"  Aggregator:            {status.aggregator_target} ({aggregator})"
+    else:
+        aggregator_line = "  Aggregator:            not configured"
+
     lines = [
         "",
-        "=" * 52,
+        "=" * 56,
         f"  FLChain Network Monitor  |  {status.timestamp}",
-        "=" * 52,
+        "=" * 56,
         f"  Chain Status:          {conn}",
+        aggregator_line,
         f"  Block Height:          {status.block_height}",
         f"  Current Epoch:         {status.current_epoch}",
-        "-" * 52,
+        "-" * 56,
         f"  Active Tasks:          {status.active_tasks}",
         f"  Registered Workers:    {status.registered_workers}",
         f"  Active Delegates:      {status.active_delegates}",
         f"  Verified Commitments:  {status.verified_commitments}",
         f"  Rewards Distributed:   {status.total_rewards_distributed} CMP",
-        "=" * 52,
+        "=" * 56,
         "",
     ]
     return "\n".join(lines)
 
 
-def run_fl_smoke_test() -> dict:
+def render_prometheus_metrics(
+    status: NetworkStatus,
+    *,
+    epoch_duration_blocks: int = DEFAULT_EPOCH_DURATION_BLOCKS,
+) -> str:
+    """Render a Prometheus text exposition snapshot for the current status."""
+    epoch_duration_blocks = max(1, epoch_duration_blocks)
+    if status.block_height <= 0:
+        blocks_remaining = epoch_duration_blocks
+    else:
+        blocks_remaining = (
+            epoch_duration_blocks - (status.block_height % epoch_duration_blocks)
+        ) % epoch_duration_blocks
+
+    timestamp = datetime.fromisoformat(status.timestamp.replace("Z", "+00:00")).timestamp()
+    metrics: list[tuple[str, str, float | int, dict[str, str] | None]] = [
+        ("substrate_block_height", "gauge", status.block_height, {"status": "best"}),
+        ("flchain_chain_connected", "gauge", int(status.chain_connected), None),
+        ("flchain_aggregator_reachable", "gauge", int(status.aggregator_reachable), None),
+        ("flchain_active_tasks", "gauge", status.active_tasks, None),
+        ("flchain_fl_pow_registered_workers", "gauge", status.registered_workers, None),
+        ("flchain_verified_commitments_total", "gauge", status.verified_commitments, None),
+        ("flchain_rewards_distributed_total", "gauge", status.total_rewards_distributed, None),
+        ("flchain_dpos_active_validators", "gauge", status.active_delegates, None),
+        ("flchain_current_epoch", "gauge", status.current_epoch, None),
+        ("flchain_epoch_blocks_remaining", "gauge", blocks_remaining, None),
+        ("flchain_monitor_last_scrape_unixtime", "gauge", timestamp, None),
+    ]
+
+    rendered: list[str] = []
+    seen: set[str] = set()
+    for name, metric_type, value, labels in metrics:
+        if name not in seen:
+            rendered.append(f"# TYPE {name} {metric_type}")
+            seen.add(name)
+        rendered.append(_prometheus_line(name, value, labels))
+    rendered.append("")
+    return "\n".join(rendered)
+
+
+def run_fl_smoke_test() -> dict[str, Any]:
     """Run a quick FL protocol smoke test and return metrics."""
     from flchain_fl import FLWorker, SecureAggregator
 
     client = InMemoryChainClient()
     config = FLConfig()
 
-    # Simulate 3 workers
     workers = [FLWorker(config, client) for _ in range(3)]
     for i, worker in enumerate(workers):
         worker.process_round(
@@ -119,37 +270,248 @@ def run_fl_smoke_test() -> dict:
         "submissions": len(submissions),
         "weighted_avg_norm": round(result.weighted_average_quantized_norm, 2),
         "total_samples": result.total_samples,
-        "all_have_commitment": all("commitment" in s for s in submissions),
+        "all_have_commitment": all("commitment" in submission for submission in submissions),
     }
 
 
-def main():
+def serve_metrics_forever(
+    rpc_url: str | None,
+    aggregator_target: str | None,
+    *,
+    bind: str = "0.0.0.0",
+    port: int = 9108,
+    epoch_duration_blocks: int = DEFAULT_EPOCH_DURATION_BLOCKS,
+) -> None:
+    """Expose FLChain monitor metrics over HTTP for Prometheus."""
+
+    class MetricsHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path in ("/healthz", "/readyz"):
+                self._send_bytes(HTTPStatus.OK, b"ok\n", "text/plain; charset=utf-8")
+                return
+
+            if self.path not in ("/", "/metrics"):
+                self._send_bytes(
+                    HTTPStatus.NOT_FOUND,
+                    b"not found\n",
+                    "text/plain; charset=utf-8",
+                )
+                return
+
+            status = query_chain_status(rpc_url, aggregator_target)
+            payload = render_prometheus_metrics(
+                status,
+                epoch_duration_blocks=epoch_duration_blocks,
+            ).encode("utf-8")
+            self._send_bytes(
+                HTTPStatus.OK,
+                payload,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
+            return
+
+        def _send_bytes(self, status_code: HTTPStatus, payload: bytes, content_type: str) -> None:
+            self.send_response(status_code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer((bind, port), MetricsHandler) as server:
+        print(f"Serving FLChain metrics on http://{bind}:{port}/metrics")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nMetrics exporter stopped.")
+
+
+def _value_of(value: Any) -> Any:
+    return getattr(value, "value", value)
+
+
+def _query_value(substrate: Any, module: str, storage_function: str, params: list[Any] | None = None) -> Any:
+    result = substrate.query(module=module, storage_function=storage_function, params=params or [])
+    return _value_of(result)
+
+
+def _query_map(substrate: Any, module: str, storage_function: str) -> list[tuple[Any, Any]]:
+    rows = []
+    for row in substrate.query_map(module=module, storage_function=storage_function):
+        if isinstance(row, tuple) and len(row) == 2:
+            key, value = row
+            rows.append((_value_of(key), _value_of(value)))
+    return rows
+
+
+def _extract_task_status(task: Any) -> str:
+    task_value = _value_of(task)
+    if not isinstance(task_value, dict):
+        return str(task_value)
+
+    status = _value_of(task_value.get("status"))
+    if isinstance(status, dict):
+        keys = list(status)
+        return keys[0] if keys else ""
+    return str(status)
+
+
+def _extract_block_height(header: Any) -> int:
+    if isinstance(header, dict):
+        header_value = header.get("header", header)
+        if isinstance(header_value, dict):
+            return _coerce_int(header_value.get("number", 0))
+    return _coerce_int(header)
+
+
+def _coerce_int(value: Any) -> int:
+    value = _value_of(value)
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        if value.startswith("0x"):
+            return int(value, 16)
+        return int(value)
+    if isinstance(value, bytes):
+        return int.from_bytes(value, "big")
+    if isinstance(value, dict):
+        if "value" in value:
+            return _coerce_int(value["value"])
+    return int(value or 0)
+
+
+def _coerce_bool(value: Any) -> bool:
+    value = _value_of(value)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.lower() not in {"", "0", "false", "off"}
+    return bool(value)
+
+
+def _as_list(value: Any) -> list[Any]:
+    value = _value_of(value)
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, tuple):
+        return list(value)
+    return list(value)
+
+
+def _split_host_port(target: str) -> tuple[str, int]:
+    if "://" in target:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(target)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8080
+        return host, port
+
+    host, sep, port = target.rpartition(":")
+    if not sep:
+        return target, 8080
+    return host or "127.0.0.1", int(port)
+
+
+def _prometheus_line(
+    name: str,
+    value: float | int,
+    labels: dict[str, str] | None = None,
+) -> str:
+    if labels:
+        rendered_labels = ",".join(
+            f'{key}="{_escape_prometheus_label(label)}"'
+            for key, label in sorted(labels.items())
+        )
+        return f"{name}{{{rendered_labels}}} {value}"
+    return f"{name} {value}"
+
+
+def _escape_prometheus_label(label: Any) -> str:
+    return str(label).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description="FLChain network monitor")
-    parser.add_argument("--rpc", default=None, help="Substrate RPC URL")
+    parser.add_argument(
+        "--rpc",
+        default=os.getenv("CHAIN_RPC_URL", "ws://127.0.0.1:9944"),
+        help="Substrate RPC URL",
+    )
+    parser.add_argument(
+        "--aggregator",
+        default=os.getenv("AGGREGATOR_URL", "127.0.0.1:8080"),
+        help="Aggregator host:port to probe",
+    )
     parser.add_argument("--watch", action="store_true", help="Continuously refresh")
     parser.add_argument("--interval", type=int, default=10, help="Refresh interval (seconds)")
+    parser.add_argument("--json", action="store_true", help="Emit JSON instead of a table")
     parser.add_argument("--smoke-test", action="store_true", help="Run FL protocol smoke test")
+    parser.add_argument(
+        "--serve-metrics",
+        action="store_true",
+        help="Expose Prometheus metrics over HTTP instead of printing once",
+    )
+    parser.add_argument(
+        "--bind",
+        default=os.getenv("FLCHAIN_MONITOR_BIND", "0.0.0.0"),
+        help="Bind address for --serve-metrics",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("FLCHAIN_MONITOR_PORT", "9108")),
+        help="Port for --serve-metrics",
+    )
+    parser.add_argument(
+        "--epoch-duration-blocks",
+        type=int,
+        default=int(
+            os.getenv(
+                "FLCHAIN_EPOCH_DURATION_BLOCKS",
+                str(DEFAULT_EPOCH_DURATION_BLOCKS),
+            )
+        ),
+        help="Epoch length used for exporter-only progress metrics",
+    )
     args = parser.parse_args()
 
     if args.smoke_test:
         print("Running FL protocol smoke test...")
         metrics = run_fl_smoke_test()
-        print(f"Result: {json.dumps(metrics, indent=2)}")
-        return
+        print(json.dumps(metrics, indent=2))
+        return 0
+
+    if args.serve_metrics:
+        serve_metrics_forever(
+            args.rpc,
+            args.aggregator,
+            bind=args.bind,
+            port=args.port,
+            epoch_duration_blocks=args.epoch_duration_blocks,
+        )
+        return 0
 
     if args.watch:
         try:
             while True:
                 os.system("clear" if os.name != "nt" else "cls")
-                status = query_chain_status(args.rpc)
-                print(format_status(status))
+                status = query_chain_status(args.rpc, args.aggregator)
+                print(json.dumps(asdict(status), indent=2) if args.json else format_status(status))
                 time.sleep(args.interval)
         except KeyboardInterrupt:
             print("\nMonitor stopped.")
-    else:
-        status = query_chain_status(args.rpc)
-        print(format_status(status))
+            return 0
+
+    status = query_chain_status(args.rpc, args.aggregator)
+    print(json.dumps(asdict(status), indent=2) if args.json else format_status(status))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

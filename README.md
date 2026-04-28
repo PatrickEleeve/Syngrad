@@ -6,42 +6,51 @@ Decentralized compute network that replaces wasteful PoW hash computation with u
 
 ## Project Status
 
-Python FL services are runnable end-to-end: the worker now executes a real local
+Python FL services are runnable end-to-end: the worker executes a real local
 training loop, the aggregator exposes a gRPC server, PyO3 bindings build via
-`maturin`, and the Rust VSS backend can submit commitments over gRPC. The
-Substrate client is now validated end-to-end against a live dev node: worker
+`maturin`, and the Rust VSS backend submits commitments over gRPC. The
+Substrate client is validated end-to-end against a live dev node: worker
 registration, sudo task/bootstrap calls, task deployment, multi-round worker
 execution, and Rust VSS commitment submission all work against the running
-chain. A first deployable single-node stack is available through the local
-deployment scripts; Docker deployment is still unvalidated in this environment.
+chain. The dev chain now seeds DPoS delegates at genesis and auto-produces
+blocks from delegate slots, while the Python client waits for inclusion on new
+heads instead of forcing `engine_createBlock` in the default script path. A
+first deployable single-node stack is available through the local deployment
+scripts, and repeated local smoke runs can reuse an existing node binary to
+avoid paying the full Cargo/Substrate rebuild cost each time. The single-node
+Docker Compose path is also validated end-to-end, with non-root Python
+containers, privilege dropping for the node, localhost-bound published ports,
+read-only root filesystems for the Python services, bounded container logs, and
+safer RPC defaults.
 
 | Component | Status | Tests |
 |---|---|---|
-| `privacy/` — VSS, NIZK, secure aggregation, DP | Done | 2 |
+| `privacy/` — VSS, NIZK, secure aggregation, DP | Done | lifted-secret VSS + Boudot `R_range` + `R_mod` |
 | `chain/pallets/fl-pow/` — FRAME pallet, on-chain NIZK verification | Done | 6 |
 | `chain/pallets/task-registry/` — task lifecycle, shard scheduler | Done | 5 |
 | `chain/pallets/rewards/` — Shapley weights, slashing, reputation | Done | 5 |
-| `chain/pallets/dpos/` — DPoS pallet, election, rotation | Partial | 6 |
+| `chain/pallets/dpos/` — DPoS pallet, election, rotation, genesis seeding | Partial | 7 |
 | `chain/runtime/` — `construct_runtime!`, runtime APIs, WASM blob | Done | 6 |
-| `chain/node/` — Substrate node binary (manual-seal) | Done | — |
-| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 48 passed / 6 skipped |
+| `chain/node/` — Substrate node binary (Aura / DPoS-gated dev authoring) | Done | — |
+| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 76 passed / 6 skipped |
 
 ### Development Phases
 
 ```
 Phase 1  Foundation          [##########] complete
 Phase 2  Privacy / VSS       [##########] complete
-Phase 3  Incentives & Scale  [########--] ~85%  (node authoring + Docker validation pending)
-Phase 4  Hardening           [----------]  0%
+Phase 3  Incentives & Scale  [#########-] ~90%  (multi-node validation pending)
+Phase 4  Hardening           [##--------] ~20% (Docker hardening and tests done; production ops pending)
 ```
 
 ### Known Gaps
 
-- **DPoS** is now a FRAME pallet in the runtime, but block authoring still uses manual-seal instead of delegate slots
-- **Docker / multi-node testnet** files exist, but image builds were not validated in this environment because `docker` is unavailable
-- **Pure-Python VSS fallback** still uses the simplified Σ-protocol; the Rust/PyO3 backend is the path that now carries the Boudot-style range proof
-- **Dev-chain signed extrinsics** currently use a lenient `CheckNonce` equivalent so first-use accounts can submit transactions without a balances pallet; this is acceptable for the current manual-seal dev node, but not a production transaction-payment model
-- **Node binary** uses deprecated `NativeElseWasmExecutor` (should migrate to `WasmExecutor`)
+- **Deployment validation** is still the largest remaining gap: the repository does not yet ship a fully validated multi-validator, multi-machine production topology.
+- **RSA setup ceremony** still assumes trusted safe-prime generation; a distributed or transparent setup remains future operational work.
+- **Dev-chain signed extrinsics** currently use a lenient `CheckNonce` equivalent so first-use accounts can submit transactions without a balances pallet; this is acceptable for the current dev node, but not a production transaction-payment model.
+- **Node / runtime builds** are still heavy because of the Substrate dependency graph; use `FLCHAIN_SKIP_NODE_BUILD=1` once `target/debug/flchain-node` already exists to speed up repeat smoke runs.
+- **Pure-Python VSS fallback** uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path.
+- **Manual sealing** is still available as an escape hatch by exporting `CHAIN_AUTO_SEAL=1`, but the default local path now waits for DPoS/Aura-authored blocks instead.
 
 ## Layout
 
@@ -49,7 +58,7 @@ Phase 4  Hardening           [----------]  0%
 privacy/                       Rust: integer commitments, VSS, Σ-protocol NIZKs, DP, secure agg
 chain/
   runtime/                     WASM runtime (construct_runtime! with 4 pallets)
-  node/                        Substrate node binary (manual-seal consensus)
+  node/                        Substrate node binary (DPoS-gated dev consensus)
   pallets/
     fl-pow/                    On-chain gradient commitment verification
     task-registry/             Training task lifecycle & shard assignment
@@ -57,7 +66,7 @@ chain/
     dpos/                      Delegate election & slot rotation pallet
 fl/                            Python: FL worker, VSS prover, aggregator, DP, quantizer
 proto/                         Protobuf message definitions
-docs/                          Architecture & privacy documentation
+docs/                          Architecture, privacy, and API documentation
 scripts/                       Helper scripts (smoke tests)
 ```
 
@@ -76,6 +85,9 @@ cargo check --workspace
 # Deployable local stack smoke test
 scripts/local_testnet.sh smoke
 scripts/local_testnet.sh down
+
+# Re-run the same smoke flow with an existing node binary
+FLCHAIN_SKIP_NODE_BUILD=1 scripts/local_testnet.sh smoke
 ```
 
 ## Deployment
@@ -85,6 +97,9 @@ For the first deployable version, use the host-based deployment scripts:
 ```bash
 # Start the node + aggregator control plane
 scripts/local_testnet.sh up
+
+# Reuse a prebuilt node binary when you only want to re-run the stack
+FLCHAIN_SKIP_NODE_BUILD=1 scripts/local_testnet.sh up
 
 # Optionally deploy / inspect the task bootstrap on the live chain
 python3 scripts/deploy_task.py --rpc ws://127.0.0.1:9944 --task-id 0
@@ -101,6 +116,69 @@ scripts/local_testnet.sh logs node
 scripts/local_testnet.sh down
 ```
 
+`scripts/local_testnet.sh` also accepts `FLCHAIN_NODE_BIN=/abs/path/to/flchain-node`
+if you want to launch a non-default node binary. `FLCHAIN_SKIP_NODE_BUILD=1`
+then tells the script to trust that binary instead of rebuilding `flchain-node`.
+`scripts/run_worker.sh` and `scripts/deploy_task.py` now default to
+`CHAIN_AUTO_SEAL=0`, which means they wait for the dev node's DPoS-authored
+blocks; export `CHAIN_AUTO_SEAL=1` only if you want to force legacy
+`engine_createBlock` behavior.
+
+The single-node Docker Compose path is also validated in this environment:
+
+```bash
+# Build and start the hardened single-node stack
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml up -d --build
+
+# Inspect service health / logs
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml ps
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml logs --tail=100 node aggregator worker
+
+# Tear it down when done
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml down -v
+```
+
+The Docker deployment now externalizes the main hardening knobs through env
+interpolation. Start from [docker/compose.env.example](/Users/patrick/Documents/FLChain/docker/compose.env.example),
+copy it to a private env file, and replace the dev identities before using the
+stack outside local testing. The validated single-node Compose path still keeps
+`rpc-cors=all` inside the Docker network so the worker can reach the node by
+service name, while published RPC and P2P ports remain bound to localhost.
+
+```bash
+# Example override file
+cp docker/compose.env.example docker/compose.env
+
+# Then launch with your private env file
+DEBIAN_MIRROR=http://mirrors.aliyun.com/debian \
+DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security \
+PYTORCH_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu \
+docker compose --env-file docker/compose.env -f docker/docker-compose.yml up -d --build
+```
+
+You can also start the monitoring stack on top of the same deployment:
+
+```bash
+# Start monitor exporter + Prometheus + Grafana
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml --profile monitoring up -d monitor prometheus grafana
+
+# Multi-worker + monitoring together
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml --profile multiworker --profile monitoring up -d --build
+```
+
+With the monitoring profile enabled, the default local endpoints are:
+
+- Prometheus: `http://127.0.0.1:9090`
+- Grafana: `http://127.0.0.1:3000`
+- monitor exporter: `http://127.0.0.1:9108/metrics`
+
+The first `node` image build is intentionally heavy because it compiles the full
+Substrate runtime in release mode; subsequent Compose runs reuse Docker layer
+cache and are much faster. This remains a hardened single-node dev deployment,
+not a full production validator topology, but it now adds restart policies,
+graceful stop windows, PID limits, read-only Python root filesystems, and a
+worker health probe on top of the earlier non-root and localhost-bind changes.
+
 ## Releases
 
 - Track version history in `CHANGELOG.md`.
@@ -112,7 +190,7 @@ scripts/local_testnet.sh down
 | Layer | Technology |
 |---|---|
 | Blockchain | Substrate (Polkadot SDK), FRAME pallets |
-| Consensus | Manual-seal (dev), planned: DPoS + FL-PoW hybrid |
+| Consensus | FL-PoW verification + DPoS-gated slot authoring on dev; next validation target is multi-validator deployment |
 | Cryptography | Integer Commitments over QR_N, Σ-protocol NIZKs (Fiat-Shamir) |
 | FL Engine | Python: worker/aggregator with pairwise masking secure aggregation |
 | Privacy | Differential privacy (Gaussian noise), VSS input validation |
@@ -123,4 +201,4 @@ scripts/local_testnet.sh down
 2. F. Boudot. *"Efficient proofs that a committed number lies in an interval."* EUROCRYPT '00.
 3. K. Bonawitz et al. *"Practical Secure Aggregation for Privacy-Preserving Machine Learning."* CCS '17.
 
-See `CLAUDE.md` for full architecture specification and `AGENTS.md` for design details.
+See [ARCHITECTURE.md](/Users/patrick/Documents/FLChain/docs/ARCHITECTURE.md), [PRIVACY.md](/Users/patrick/Documents/FLChain/docs/PRIVACY.md), and [API.md](/Users/patrick/Documents/FLChain/docs/API.md) for the current protocol and interface docs.

@@ -6,8 +6,9 @@ build-backend = "hatchling.build"
 name = "flchain-fl"
 version = "0.1.0"
 description = "Federated learning prototype components for FLChain"
-requires-python = ">=3.13"
+requires-python = ">=3.11"
 dependencies = [
+    "cffi>=1.15",
     "cryptography>=40.0",
     "grpcio>=1.78",
     "protobuf>=6.31",
@@ -24,20 +25,29 @@ substrate = ["substrate-interface>=1.0"]
 ipfs = ["ipfshttpclient>=0.8.0a2,<0.9"]
 privacy = ["opacus>=1.0"]
 dev = [
-    "pytest>=8.3",
-    "hypothesis>=6.0",
+    "cffi>=1.15",
     "cryptography>=40.0",
     "grpcio-tools>=1.78",
+    "hypothesis>=6.0",
+    "pytest>=8.3",
 ]
 all = [
-    "torch>=2.0",
+    "cffi>=1.15",
+    "cryptography>=40.0",
     "flwr>=1.0",
-    "substrate-interface>=1.0",
+    "grpcio-tools>=1.78",
+    "hypothesis>=6.0",
     "ipfshttpclient>=0.8.0a2,<0.9",
     "opacus>=1.0",
     "pytest>=8.3",
+    "substrate-interface>=1.0",
+    "torch>=2.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
     "hypothesis>=6.0",
-    "cryptography>=40.0",
     "grpcio-tools>=1.78",
 ]
 

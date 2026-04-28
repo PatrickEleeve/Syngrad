@@ -3,6 +3,11 @@ from __future__ import annotations
 import hashlib
 import struct
 
+try:
+    import flchain_privacy as _rust_privacy
+except ImportError:  # pragma: no cover - exercised when the wheel is not installed
+    _rust_privacy = None
+
 
 class SimpleMaskingProtocol:
     """Hash-based pairwise masking (no real key exchange).
@@ -81,16 +86,22 @@ class DHMaskingProtocol:
         (private_key, public_key_bytes) where *public_key_bytes* is the
         32-byte raw public key suitable for sharing with peers.
         """
-        X25519PrivateKey, _ = cls._get_x25519()
-        from cryptography.hazmat.primitives.serialization import (
-            Encoding,
-            PublicFormat,
-        )
-        private_key = X25519PrivateKey.generate()
-        public_key_bytes = private_key.public_key().public_bytes(
-            Encoding.Raw, PublicFormat.Raw
-        )
-        return private_key, public_key_bytes
+        try:
+            X25519PrivateKey, _ = cls._get_x25519()
+            from cryptography.hazmat.primitives.serialization import (
+                Encoding,
+                PublicFormat,
+            )
+            private_key = X25519PrivateKey.generate()
+            public_key_bytes = private_key.public_key().public_bytes(
+                Encoding.Raw, PublicFormat.Raw
+            )
+            return private_key, public_key_bytes
+        except ImportError:
+            if _rust_privacy is None or not hasattr(_rust_privacy, "generate_x25519_keypair"):
+                raise
+            private_key, public_key_bytes = _rust_privacy.generate_x25519_keypair()
+            return bytes(private_key), bytes(public_key_bytes)
 
     # ------------------------------------------------------------------
     # Shared mask derivation
@@ -103,7 +114,7 @@ class DHMaskingProtocol:
         peer_public_key_bytes: bytes,
         round_id: int,
         *,
-        mask_bytes: int = 16,
+        mask_bytes: int = 6,
     ) -> int:
         """Derive a deterministic integer mask from a DH shared secret.
 
@@ -120,12 +131,27 @@ class DHMaskingProtocol:
         round_id:
             Current FL round / epoch identifier.
         mask_bytes:
-            Number of bytes to derive (default 16 -> 128-bit mask).
+            Number of bytes to derive (default 6 -> 48-bit mask), sized to
+            remain well within the signed 64-bit transport range.
 
         Returns
         -------
         A non-negative integer mask.
         """
+        if isinstance(private_key, (bytes, bytearray, memoryview)):
+            if _rust_privacy is None or not hasattr(_rust_privacy, "derive_x25519_mask"):
+                raise ImportError(
+                    "Rust secure aggregation backend is unavailable; install flchain_privacy"
+                )
+            return int(
+                _rust_privacy.derive_x25519_mask(
+                    bytes(private_key),
+                    bytes(peer_public_key_bytes),
+                    round_id,
+                    mask_bytes,
+                )
+            )
+
         _, X25519PublicKey = cls._get_x25519()
         HKDF, SHA256 = cls._get_hkdf()
 

@@ -84,6 +84,18 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// Tracks which tasks were auto-assigned during each epoch transition.
+    /// Maps epoch number to a list of (task_id, worker_id, shard_index).
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_assignments)]
+    pub type EpochAssignments<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        BoundedVec<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>,
+        ValueQuery,
+    >;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -105,6 +117,10 @@ pub mod pallet {
         },
         TaskCompleted {
             task_id: TaskId,
+        },
+        EpochTasksAutoAssigned {
+            epoch: u32,
+            tasks_assigned: u32,
         },
     }
 
@@ -262,5 +278,70 @@ pub mod pallet {
         ) -> BoundedVec<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask> {
             TaskAssignments::<T>::get(task_id)
         }
+
+        /// Auto-assign all pending tasks to available workers.
+        ///
+        /// Called by the `EpochObserver` implementation on each epoch transition.
+        /// Iterates all tasks with `Pending` status, assigns shards to active
+        /// workers, and records the assignments in `EpochAssignments`.
+        pub fn auto_assign_pending_tasks(epoch: u32) {
+            let workers: sp_std::vec::Vec<_> = WorkerCapabilities::<T>::iter()
+                .filter_map(|(_, worker)| worker.active.then_some(worker))
+                .collect();
+
+            if workers.is_empty() {
+                return;
+            }
+
+            let mut tasks_assigned = 0u32;
+            let mut epoch_all_assignments: sp_std::vec::Vec<ShardAssignmentOf<T>> =
+                sp_std::vec::Vec::new();
+
+            // Iterate all tasks and assign any that are still pending.
+            let pending_tasks: sp_std::vec::Vec<_> = Tasks::<T>::iter()
+                .filter(|(_, task)| task.status == TaskStatus::Pending)
+                .collect();
+
+            for (task_id, mut task) in pending_tasks {
+                let assignments = assign_shards(&task, &workers);
+                if let Ok(bounded) =
+                    BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(
+                        assignments.clone(),
+                    )
+                {
+                    task.status = TaskStatus::Assigned;
+                    Tasks::<T>::insert(task_id, task);
+                    let num_assignments = bounded.len() as u32;
+                    TaskAssignments::<T>::insert(task_id, bounded);
+                    epoch_all_assignments.extend(assignments);
+                    tasks_assigned = tasks_assigned.saturating_add(1);
+
+                    Self::deposit_event(Event::TaskAssigned {
+                        task_id,
+                        num_assignments,
+                    });
+                }
+            }
+
+            // Store epoch assignments (truncate if exceeds bound).
+            let epoch_bounded =
+                BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::truncate_from(
+                    epoch_all_assignments,
+                );
+            EpochAssignments::<T>::insert(epoch, epoch_bounded);
+
+            Self::deposit_event(Event::EpochTasksAutoAssigned {
+                epoch,
+                tasks_assigned,
+            });
+        }
+    }
+}
+
+/// Implement `EpochObserver` for the task-registry pallet.
+/// On new epoch, auto-assign any pending tasks to available workers.
+impl<T: pallet::Config> flchain_dpos::EpochObserver for pallet::Pallet<T> {
+    fn on_new_epoch(epoch: u32) {
+        pallet::Pallet::<T>::auto_assign_pending_tasks(epoch);
     }
 }

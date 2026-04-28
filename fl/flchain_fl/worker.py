@@ -8,11 +8,21 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
+try:
+    import sr25519  # py-sr25519-bindings
+except ImportError:  # pragma: no cover - optional for in-memory backend
+    sr25519 = None
+
+try:
+    import flchain_privacy as _rust_privacy
+except ImportError:  # pragma: no cover - exercised when the wheel is not installed
+    _rust_privacy = None
+
 from .chain_client import InMemoryChainClient, SubstrateRPCClient
 from .config import FLConfig
 from .data_loader import TorchDataLoader
 from .dp import DifferentialPrivacy
-from .secure_agg import PairwiseMaskingProtocol
+from .secure_agg import DHMaskingProtocol, PairwiseMaskingProtocol
 from .trainer import LocalTrainer, TrainerConfig, TrainResult
 from .vss_prover import CommitmentBundle, PublicParams, VSSConfig, VSSProver
 
@@ -41,12 +51,48 @@ class WorkerResult:
 
 
 class AggregatorClient:
-    def __init__(self, target: str) -> None:
+    _RETRYABLE_GRPC_CODES = frozenset(
+        {
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.StatusCode.DEADLINE_EXCEEDED,
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+        }
+    ) if grpc is not None else frozenset()
+
+    def __init__(
+        self,
+        target: str,
+        *,
+        tls_ca_cert_path: str | None = None,
+        secure_agg_protocol: str | None = None,
+        rpc_timeout_seconds: float = 10.0,
+        max_retries: int = 3,
+        initial_backoff_seconds: float = 0.25,
+        backoff_multiplier: float = 2.0,
+        max_backoff_seconds: float = 2.0,
+        session_retention_epochs: int = 2,
+    ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to use AggregatorClient")
 
         self.target = _normalize_grpc_target(target)
-        self._channel = grpc.insecure_channel(self.target)
+        self._secure_agg_protocol = _select_secure_agg_protocol(secure_agg_protocol)
+        self._rpc_timeout_seconds = rpc_timeout_seconds
+        self._max_retries = max(0, max_retries)
+        self._initial_backoff_seconds = max(0.0, initial_backoff_seconds)
+        self._backoff_multiplier = max(1.0, backoff_multiplier)
+        self._max_backoff_seconds = max(0.0, max_backoff_seconds)
+        self._session_retention_epochs = max(1, session_retention_epochs)
+        self._sleep = time.sleep
+        self._dh_keypairs_by_epoch: dict[int, tuple[object, bytes]] = {}
+        self._peer_public_keys_by_epoch: dict[int, dict[str, bytes]] = {}
+        if tls_ca_cert_path:
+            with open(tls_ca_cert_path, "rb") as f:
+                ca_cert = f.read()
+            credentials = grpc.ssl_channel_credentials(root_certificates=ca_cert)
+            self._channel = grpc.secure_channel(self.target, credentials)
+        else:
+            self._channel = grpc.insecure_channel(self.target)
         self._stub = worker_pb2_grpc.WorkerServiceStub(self._channel)
 
     def register_worker(
@@ -59,35 +105,93 @@ class AggregatorClient:
         reliability_bps: int = 9_500,
         max_concurrent_shards: int = 1,
     ):
-        return self._stub.Register(
-            worker_pb2.WorkerRegisterRequest(
+        self._cleanup_session_state(epoch)
+        request = worker_pb2.WorkerRegisterRequest(
+            worker_id=worker_id,
+            epoch=epoch,
+            capability=flchain_pb2.WorkerCapability(
                 worker_id=worker_id,
-                epoch=epoch,
-                capability=flchain_pb2.WorkerCapability(
-                    worker_id=worker_id,
-                    gpu_memory_gb=gpu_memory_gb,
-                    bandwidth_mbps=bandwidth_mbps,
-                    reliability_bps=reliability_bps,
-                    max_concurrent_shards=max_concurrent_shards,
-                    active=True,
-                ),
-            )
+                gpu_memory_gb=gpu_memory_gb,
+                bandwidth_mbps=bandwidth_mbps,
+                reliability_bps=reliability_bps,
+                max_concurrent_shards=max_concurrent_shards,
+                active=True,
+            ),
         )
+        response = self._call_with_retry(
+            "register_worker",
+            lambda: self._stub.Register(
+                request,
+                timeout=self._rpc_timeout_seconds,
+            ),
+        )
+        if self._secure_agg_protocol == "dh":
+            self.share_key(worker_id, epoch)
+        return response
 
     def wait_until_ready(self, timeout: float = 30.0):
-        grpc.channel_ready_future(self._channel).result(timeout=timeout)
-        return True
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out waiting for aggregator at {self.target}")
+            try:
+                grpc.channel_ready_future(self._channel).result(
+                    timeout=min(remaining, self._rpc_timeout_seconds),
+                )
+                return True
+            except grpc.FutureTimeoutError:
+                continue
+
+    @property
+    def secure_agg_protocol(self) -> str:
+        return self._secure_agg_protocol
+
+    def _ensure_dh_keypair(self, epoch: int) -> tuple[object, bytes]:
+        keypair = self._dh_keypairs_by_epoch.get(epoch)
+        if keypair is None:
+            keypair = DHMaskingProtocol.generate_keypair()
+            self._dh_keypairs_by_epoch[epoch] = keypair
+        return keypair
+
+    def share_key(self, worker_id: str, epoch: int) -> dict[str, bytes]:
+        if self._secure_agg_protocol != "dh":
+            return {}
+
+        self._cleanup_session_state(epoch)
+        _, public_key = self._ensure_dh_keypair(epoch)
+        request = worker_pb2.KeyShareRequest(
+            worker_id=worker_id,
+            epoch=epoch,
+            dh_public_key=public_key,
+        )
+        response = self._call_with_retry(
+            "share_key",
+            lambda: self._stub.ShareKey(
+                request,
+                timeout=self._rpc_timeout_seconds,
+            ),
+        )
+        peer_keys = dict(response.peer_public_keys)
+        self._peer_public_keys_by_epoch[epoch] = peer_keys
+        return peer_keys
 
     def heartbeat(self, worker_id: str, epoch: int, current_step: int):
-        return self._stub.Heartbeat(
-            worker_pb2.WorkerHeartbeat(
-                worker_id=worker_id,
-                epoch=epoch,
-                current_step=current_step,
-                gpu_memory_gb=0,
-                bandwidth_mbps=0,
-                gpu_utilization=0.0,
-            )
+        self._cleanup_session_state(epoch)
+        request = worker_pb2.WorkerHeartbeat(
+            worker_id=worker_id,
+            epoch=epoch,
+            current_step=current_step,
+            gpu_memory_gb=0,
+            bandwidth_mbps=0,
+            gpu_utilization=0.0,
+        )
+        return self._call_with_retry(
+            "heartbeat",
+            lambda: self._stub.Heartbeat(
+                request,
+                timeout=self._rpc_timeout_seconds,
+            ),
         )
 
     def submit_masked_gradient(
@@ -103,34 +207,90 @@ class AggregatorClient:
         num_steps: int,
         model_hash: str,
     ):
-        masked_norm = PairwiseMaskingProtocol.mask_value(
-            worker_id,
-            peer_worker_ids,
-            epoch,
-            bundle.quantized_norm,
-        )
-        return self._stub.SubmitMaskedGradient(
-            worker_pb2.MaskedGradientRequest(
+        self._cleanup_session_state(epoch)
+        weighted_norm = bundle.quantized_norm * num_samples
+        if self._secure_agg_protocol == "dh":
+            peer_keys = self.share_key(worker_id, epoch)
+            private_key, _ = self._ensure_dh_keypair(epoch)
+            masked_norm = DHMaskingProtocol.mask_value(
+                worker_id,
+                private_key,
+                peer_keys,
+                epoch,
+                weighted_norm,
+            )
+        else:
+            masked_norm = PairwiseMaskingProtocol.mask_value(
+                worker_id,
+                peer_worker_ids,
+                epoch,
+                weighted_norm,
+            )
+        request = worker_pb2.MaskedGradientRequest(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            masked_norm=masked_norm,
+            num_samples=num_samples,
+            commitment=_bundle_to_proto_commitment(
                 worker_id=worker_id,
                 task_id=task_id,
                 epoch=epoch,
-                masked_norm=masked_norm,
+                shard_index=shard_index,
+                bundle=bundle,
                 num_samples=num_samples,
-                commitment=_bundle_to_proto_commitment(
-                    worker_id=worker_id,
-                    task_id=task_id,
-                    epoch=epoch,
-                    shard_index=shard_index,
-                    bundle=bundle,
-                    num_samples=num_samples,
-                    num_steps=num_steps,
-                    model_hash=model_hash,
-                ),
-            )
+                num_steps=num_steps,
+                model_hash=model_hash,
+            ),
+        )
+        return self._call_with_retry(
+            "submit_masked_gradient",
+            lambda: self._stub.SubmitMaskedGradient(
+                request,
+                timeout=self._rpc_timeout_seconds,
+            ),
         )
 
     def close(self) -> None:
         self._channel.close()
+
+    def _call_with_retry(self, operation: str, invoke):
+        attempt = 0
+        delay = self._initial_backoff_seconds
+        while True:
+            try:
+                return invoke()
+            except grpc.RpcError as exc:
+                if not self._should_retry_rpc_error(exc) or attempt >= self._max_retries:
+                    raise
+            except OSError:
+                if attempt >= self._max_retries:
+                    raise
+
+            attempt += 1
+            if delay > 0:
+                self._sleep(delay)
+            delay = min(
+                self._max_backoff_seconds,
+                delay * self._backoff_multiplier if delay > 0 else self._initial_backoff_seconds,
+            )
+
+    def _should_retry_rpc_error(self, exc: grpc.RpcError) -> bool:
+        try:
+            code = exc.code()
+        except Exception:
+            return False
+        return code in self._RETRYABLE_GRPC_CODES
+
+    def _cleanup_session_state(self, current_epoch: int) -> None:
+        cutoff = current_epoch - self._session_retention_epochs
+        if cutoff < 0:
+            return
+
+        for epoch in [epoch for epoch in self._dh_keypairs_by_epoch if epoch <= cutoff]:
+            self._dh_keypairs_by_epoch.pop(epoch, None)
+        for epoch in [epoch for epoch in self._peer_public_keys_by_epoch if epoch <= cutoff]:
+            self._peer_public_keys_by_epoch.pop(epoch, None)
 
 
 class FLWorker:
@@ -140,9 +300,10 @@ class FLWorker:
         self.dp = DifferentialPrivacy(
             max_gradient_norm=config.privacy.max_gradient_norm,
             sigma=config.privacy.dp_sigma,
-            seed=42,
         )
         self.params = PublicParams.demo(config.privacy.crt_primes)
+        self._vrf_keypair = _generate_vrf_keypair()
+        vrf_pub = self._vrf_keypair[0] if sr25519 is not None else None
         self.chain_client.bootstrap_demo_state(
             task_id=config.chain.task_id,
             model_hash=config.chain.model_hash,
@@ -150,15 +311,23 @@ class FLWorker:
             threshold=self.params.threshold,
             min_train_steps=max(50, config.worker.local_steps),
             worker_id=config.worker.worker_id,
+            vrf_public_key=vrf_pub,
         )
-        self.prover = VSSProver(
+        self.prover = self._build_prover()
+
+    def _build_prover(self) -> VSSProver:
+        return VSSProver(
             params=self.params,
             config=VSSConfig(
-                quantization_bits=config.privacy.quantization_bits,
-                crt_primes=config.privacy.crt_primes,
-                use_rust_backend=config.privacy.use_rust_vss,
+                quantization_bits=self.config.privacy.quantization_bits,
+                crt_primes=self.params.crt_primes,
+                use_rust_backend=self.config.privacy.use_rust_vss,
             ),
         )
+
+    def update_public_params(self, params: PublicParams) -> None:
+        self.params = params
+        self.prover = self._build_prover()
 
     def process_round(
         self,
@@ -190,9 +359,13 @@ class FLWorker:
                 "bundle": bundle,
                 "dp_noise_commitment": bundle.dp_noise_commitment,
                 "model_hash": self.config.chain.model_hash,
-                "vrf_output": hashlib.sha256(
-                    f"{self.config.worker.worker_id}:{epoch}".encode()
-                ).hexdigest(),
+                "vrf_output": _sign_vrf(
+                    self._vrf_keypair,
+                    self.config.chain.task_id,
+                    epoch,
+                    shard_index,
+                    self.chain_client,
+                ),
             },
         )
         return WorkerResult(
@@ -222,6 +395,98 @@ class FLWorker:
         )
 
 
+def _generate_vrf_keypair() -> tuple[bytes, bytes]:
+    """Generate an sr25519 VRF keypair as `(public_key, 32-byte seed)`."""
+    if _rust_privacy is not None and hasattr(_rust_privacy, "generate_sr25519_vrf_keypair"):
+        public_key, seed = _rust_privacy.generate_sr25519_vrf_keypair()
+        return bytes(public_key), bytes(seed)
+
+    if sr25519 is not None:
+        seed = os.urandom(32)
+        public_key, _secret_key = sr25519.pair_from_seed(seed)
+        return public_key, seed
+
+    # Fallback: return dummy keypair for in-memory-only mode
+    import secrets as _secrets
+    dummy = _secrets.token_bytes(32)
+    return (dummy, dummy)
+
+
+def _construct_vrf_input(
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    block_hash: bytes,
+) -> bytes:
+    """Construct the VRF input message, matching the on-chain construction."""
+    h = hashlib.sha256()
+    h.update(task_id.to_bytes(8, "little"))
+    h.update(epoch.to_bytes(4, "little"))
+    h.update(shard_index.to_bytes(2, "little"))
+    h.update(block_hash)
+    return h.digest()
+
+
+def _sign_vrf(
+    keypair: tuple[bytes, bytes],
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    chain_client: Any,
+) -> dict[str, str]:
+    """Produce a real sr25519 VRF proof when available."""
+    # Get the parent block hash from the chain (or use zeros for in-memory).
+    block_hash = b"\x00" * 32
+    if hasattr(chain_client, "_substrate"):
+        try:
+            head = chain_client._substrate.get_chain_head()
+            header = chain_client._substrate.get_block_header(head)
+            parent_hex = header.get("header", {}).get("parentHash", "0x" + "00" * 32)
+            block_hash = bytes.fromhex(parent_hex.removeprefix("0x"))
+        except Exception:
+            pass
+
+    if _rust_privacy is not None and hasattr(_rust_privacy, "sign_sr25519_vrf"):
+        result = _rust_privacy.sign_sr25519_vrf(
+            keypair[1],
+            task_id,
+            epoch,
+            shard_index,
+            block_hash,
+        )
+        return {
+            "output": bytes(result["output"]).hex(),
+            "pre_output": bytes(result["pre_output"]).hex(),
+            "proof": bytes(result["proof"]).hex(),
+        }
+
+    if hasattr(chain_client, "_substrate"):
+        raise RuntimeError(
+            "Real sr25519 VRF signing requires the flchain_privacy Python extension"
+        )
+
+    vrf_input = _construct_vrf_input(task_id, epoch, shard_index, block_hash)
+
+    if sr25519 is not None:
+        signature = sr25519.sign(sr25519.pair_from_seed(keypair[1]), vrf_input)
+        output = hashlib.sha256(signature).digest()
+        return {
+            "output": output.hex(),
+            "pre_output": output.hex(),
+            "proof": signature.hex(),
+        }
+
+    # Fallback for in-memory mode only: HMAC-based placeholder.
+    import hmac as _hmac
+    sig = _hmac.new(keypair[1], vrf_input, hashlib.sha256).digest()
+    output = hashlib.sha256(sig).digest()
+    return {
+        "output": output.hex(),
+        "pre_output": output.hex(),
+        "proof": sig.hex() + "00" * 32,  # pad to 64 bytes
+    }
+
+
 def _bundle_to_proto_commitment(
     *,
     worker_id: str,
@@ -242,12 +507,13 @@ def _bundle_to_proto_commitment(
             value=_int_to_bytes(bundle.commitment)
         ),
         range_proof=_serialize_range_proof(bundle.range_proof, bundle.quantized_norm),
+        public_mod_proof=_serialize_mod_proof(bundle.public_mod_proof, bundle.quantized_norm),
         mod_proof=_serialize_mod_proof(bundle.mod_proof, bundle.quantized_norm),
         gradient_norm_quantized=bundle.quantized_norm,
         num_samples=num_samples,
         num_steps=num_steps,
         dp_noise_commitment=bytes.fromhex(bundle.dp_noise_commitment),
-        vrf_output=hashlib.sha256(f"{worker_id}:{epoch}".encode()).digest(),
+        vrf_output=flchain_pb2.VrfOutputData(output=b"\x00" * 32, proof=b""),
         model_hash=model_hash,
     )
 
@@ -296,6 +562,7 @@ def _serialize_square_proof(square_proof: Any):
 def _serialize_auxiliary_commitment(auxiliary_commitment: Any):
     return flchain_pb2.AuxiliaryCommitment(
         value=_proto_bytes(_mapping_get(auxiliary_commitment, "value")),
+        invert_blinding=bool(_mapping_get(auxiliary_commitment, "invert_blinding")),
         square_proof=_serialize_square_proof(
             _mapping_get(auxiliary_commitment, "square_proof")
         ),
@@ -353,6 +620,41 @@ def _normalize_grpc_target(target: str) -> str:
     return target.removeprefix("http://").removeprefix("https://")
 
 
+def _select_secure_agg_protocol(protocol: str | None) -> str:
+    requested = (protocol or "dh").strip().lower()
+    if requested not in {"dh", "simple"}:
+        raise ValueError(f"unsupported secure aggregation protocol: {requested}")
+    if requested == "simple":
+        return "simple"
+
+    try:
+        DHMaskingProtocol.generate_keypair()
+    except ImportError:
+        return "simple"
+    return "dh"
+
+
+def _public_params_from_proto(proto_params) -> PublicParams:
+    crt_primes = tuple(int(prime) for prime in proto_params.crt_primes)
+    threshold = int(proto_params.threshold) if proto_params.threshold else len(crt_primes)
+    p_min = int(proto_params.p_min)
+    if p_min == 0:
+        p_min = 1
+        for prime in sorted(crt_primes)[:threshold]:
+            p_min *= prime
+
+    return PublicParams(
+        rsa_modulus=_bytes_to_int(proto_params.rsa_modulus),
+        generator_g=_bytes_to_int(proto_params.generator_g),
+        generator_h=_bytes_to_int(proto_params.generator_h),
+        lift_prime=int(proto_params.lift_prime),
+        crt_primes=crt_primes,
+        p_min=p_min,
+        threshold=threshold,
+        randomness_bound_l=int(proto_params.randomness_bound_l or 1),
+    )
+
+
 def build_demo_trainer(
     *,
     batch_size: int,
@@ -400,10 +702,16 @@ def build_demo_trainer(
 
 def _build_chain_client(config: FLConfig, chain_backend: str):
     if chain_backend == "substrate":
+        auto_seal = os.getenv("CHAIN_AUTO_SEAL", "0") != "0"
         return SubstrateRPCClient(
             config.chain.rpc_url,
             signer_uri=os.getenv("CHAIN_SIGNER_URI", "//Alice"),
             sudo_uri=os.getenv("CHAIN_SUDO_URI", "//Alice"),
+            auto_seal=auto_seal,
+            max_retries=int(os.getenv("CHAIN_MAX_RETRIES", "3")),
+            initial_backoff_seconds=float(os.getenv("CHAIN_INITIAL_BACKOFF_SECONDS", "0.25")),
+            backoff_multiplier=float(os.getenv("CHAIN_BACKOFF_MULTIPLIER", "2.0")),
+            max_backoff_seconds=float(os.getenv("CHAIN_MAX_BACKOFF_SECONDS", "2.0")),
         )
     return InMemoryChainClient()
 
@@ -446,7 +754,19 @@ def main() -> int:
     peer_worker_ids: list[str] = []
     aggregator_url = os.getenv("AGGREGATOR_URL")
     if aggregator_url:
-        aggregator_client = AggregatorClient(aggregator_url)
+        aggregator_client = AggregatorClient(
+            aggregator_url,
+            tls_ca_cert_path=os.getenv("AGGREGATOR_CA_CERT_PATH"),
+            secure_agg_protocol=os.getenv("SECURE_AGG_PROTOCOL"),
+            rpc_timeout_seconds=float(os.getenv("AGGREGATOR_RPC_TIMEOUT_SECONDS", "10")),
+            max_retries=int(os.getenv("AGGREGATOR_MAX_RETRIES", "3")),
+            initial_backoff_seconds=float(
+                os.getenv("AGGREGATOR_INITIAL_BACKOFF_SECONDS", "0.25")
+            ),
+            backoff_multiplier=float(os.getenv("AGGREGATOR_BACKOFF_MULTIPLIER", "2.0")),
+            max_backoff_seconds=float(os.getenv("AGGREGATOR_MAX_BACKOFF_SECONDS", "2.0")),
+            session_retention_epochs=int(os.getenv("SESSION_RETENTION_EPOCHS", "2")),
+        )
         aggregator_client.wait_until_ready(timeout=aggregator_ready_timeout)
 
     round_index = 0
@@ -462,6 +782,10 @@ def main() -> int:
                     epoch,
                 )
                 peer_worker_ids = list(registration.peer_worker_ids)
+                if registration.public_params.crt_primes:
+                    worker.update_public_params(_public_params_from_proto(registration.public_params))
+                if aggregator_client.secure_agg_protocol == "dh":
+                    aggregator_client.share_key(config.worker.worker_id, epoch)
                 registered_epoch = epoch
 
             result = worker.process_training_round(

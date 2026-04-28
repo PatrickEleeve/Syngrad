@@ -9,6 +9,7 @@ codec.workspace = true
 frame-support.workspace = true
 frame-system.workspace = true
 scale-info.workspace = true
+serde.workspace = true
 sp-runtime.workspace = true
 
 [dev-dependencies]
@@ -21,5 +22,6 @@ std = [
     "frame-support/std",
     "frame-system/std",
     "scale-info/std",
+    "serde/std",
     "sp-runtime/std",
 ]

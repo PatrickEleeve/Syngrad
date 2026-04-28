@@ -3,7 +3,7 @@ use num_traits::{One, Zero};
 use thiserror::Error;
 
 use crate::commitment::mod_inverse;
-use crate::vss::ShardShare;
+use crate::{PublicParams, ShardShare};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ReconstructionError {
@@ -13,7 +13,7 @@ pub enum ReconstructionError {
     NonInvertibleModulus,
 }
 
-pub fn reconstruct_secret(shares: &[ShardShare]) -> Result<BigUint, ReconstructionError> {
+pub fn reconstruct_master_secret(shares: &[ShardShare]) -> Result<BigUint, ReconstructionError> {
     if shares.is_empty() {
         return Err(ReconstructionError::EmptyShares);
     }
@@ -39,4 +39,11 @@ pub fn reconstruct_secret(shares: &[ShardShare]) -> Result<BigUint, Reconstructi
         result += &modulus_big;
     }
     Ok(result.to_biguint().expect("positive reconstruction"))
+}
+
+pub fn reconstruct_secret(
+    params: &PublicParams,
+    shares: &[ShardShare],
+) -> Result<BigUint, ReconstructionError> {
+    Ok(reconstruct_master_secret(shares)? % BigUint::from(params.lift_prime))
 }

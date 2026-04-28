@@ -75,7 +75,7 @@ message MaskedGradientRequest {
   string worker_id = 1;
   uint64 task_id = 2;
   uint32 epoch = 3;
-  uint64 masked_norm = 4;                  // gradient_norm + Σ PRG(shared_keys)
+  sint64 masked_norm = 4;                  // gradient_norm + Σ PRG(shared_keys), may be negative per pairwise mask sign
   uint32 num_samples = 5;
   GradientCommitment commitment = 6;       // On-chain commitment (with NIZK proofs)
 }

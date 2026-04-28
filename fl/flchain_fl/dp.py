@@ -3,25 +3,32 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import math
-import random
+import secrets
+import struct
 
 
 @dataclass(slots=True)
 class DifferentialPrivacy:
     max_gradient_norm: float
     sigma: float
-    seed: int = 0
-    _rng: random.Random = field(init=False, repr=False)
+    _nonce: int = field(init=False, repr=False, default=0)
 
-    def __post_init__(self) -> None:
-        self._rng = random.Random(self.seed)
+    def _csprng_gauss(self, mean: float, std: float) -> float:
+        """Generate a Gaussian sample using the Box-Muller transform with
+        cryptographically secure random bytes (``secrets.token_bytes``)."""
+        # Draw two uniform (0, 1) floats from OS entropy.
+        u1 = (struct.unpack(">Q", secrets.token_bytes(8))[0] >> 11) / (1 << 53) or 1e-308
+        u2 = (struct.unpack(">Q", secrets.token_bytes(8))[0] >> 11) / (1 << 53)
+        z = math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
+        return mean + std * z
 
     def privatize_norm(self, gradient_norm: float) -> tuple[float, bytes]:
         clipped = max(0.0, min(gradient_norm, self.max_gradient_norm))
-        noise = self._rng.gauss(0.0, self.sigma * max(self.max_gradient_norm, 1e-9))
+        noise = self._csprng_gauss(0.0, self.sigma * max(self.max_gradient_norm, 1e-9))
         privatized = max(0.0, clipped + noise)
+        self._nonce += 1
         attestation_seed = hashlib.sha256(
-            f"{self.seed}:{clipped:.6f}:{self.sigma:.6f}:{noise:.6f}".encode()
+            f"{self._nonce}:{clipped:.6f}:{self.sigma:.6f}:{noise:.6f}".encode()
         ).digest()
         return privatized, attestation_seed
 

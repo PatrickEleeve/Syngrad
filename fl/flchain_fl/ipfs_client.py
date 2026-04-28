@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
-import json
 import os
 import pickle
 from pathlib import Path
@@ -13,7 +11,7 @@ class LocalFileStorage:
     """Filesystem-backed checkpoint store used when IPFS is unavailable.
 
     Checkpoints are serialised with :mod:`pickle` and stored under
-    *base_path*.  The SHA-256 hex digest of the serialised bytes serves
+    *base_path*. The SHA-256 hex digest of the serialised bytes serves
     as a deterministic stand-in for an IPFS CID.
 
     This class implements the same interface as :class:`IPFSClient` so
@@ -28,12 +26,12 @@ class LocalFileStorage:
     # Upload / download
     # ------------------------------------------------------------------
 
-    def upload_checkpoint(self, model_state_dict: dict[str, Any]) -> str:
-        """Serialize *model_state_dict*, write to disk, return a CID-like hash.
+    def upload_checkpoint(self, checkpoint: dict[str, Any]) -> str:
+        """Serialize *checkpoint*, write to disk, return a CID-like hash.
 
         The "CID" is ``sha256:<hex_digest>`` of the pickled bytes.
         """
-        data = pickle.dumps(model_state_dict, protocol=pickle.HIGHEST_PROTOCOL)
+        data = pickle.dumps(checkpoint, protocol=5)
         digest = hashlib.sha256(data).hexdigest()
         cid = f"sha256:{digest}"
 
@@ -51,7 +49,7 @@ class LocalFileStorage:
         if not file_path.exists():
             raise FileNotFoundError(f"No checkpoint found for CID {cid}")
         data = file_path.read_bytes()
-        return pickle.loads(data)  # noqa: S301  -- trusted local data
+        return pickle.loads(data)
 
     # ------------------------------------------------------------------
     # Pin / unpin (no-ops for local storage)
@@ -123,16 +121,16 @@ class IPFSClient:
     # Upload / download
     # ------------------------------------------------------------------
 
-    def upload_checkpoint(self, model_state_dict: dict[str, Any]) -> str:
-        """Serialize *model_state_dict* and upload to IPFS.
+    def upload_checkpoint(self, checkpoint: dict[str, Any]) -> str:
+        """Serialize *checkpoint* and upload to IPFS.
 
         Returns the IPFS CID (content identifier) of the uploaded object.
         When running in fallback mode, returns a ``sha256:...`` pseudo-CID.
         """
         if self._fallback is not None:
-            return self._fallback.upload_checkpoint(model_state_dict)
+            return self._fallback.upload_checkpoint(checkpoint)
 
-        data = pickle.dumps(model_state_dict, protocol=pickle.HIGHEST_PROTOCOL)
+        data = pickle.dumps(checkpoint, protocol=5)
         result = self._client.add_bytes(data)
         # ipfshttpclient.add_bytes returns the CID string directly.
         return str(result)
@@ -147,7 +145,7 @@ class IPFSClient:
             return self._fallback.download_checkpoint(cid)
 
         data: bytes = self._client.cat(cid)
-        return pickle.loads(data)  # noqa: S301  -- trusted IPFS data
+        return pickle.loads(data)
 
     # ------------------------------------------------------------------
     # Pin / unpin

@@ -142,3 +142,133 @@ fn pallet_completes_task() {
         );
     });
 }
+
+// ---------- Epoch auto-assignment tests ----------
+
+#[test]
+fn auto_assign_pending_tasks_assigns_and_records_epoch() {
+    new_test_ext().execute_with(|| {
+        // Register workers.
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            48,
+            2_000,
+            9_500,
+            2,
+        ));
+
+        // Create a pending task.
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 5,
+                model_name: BoundedVec::try_from(b"test".to_vec()).expect("model name"),
+                parameter_count: 1_000,
+                num_shards: 2,
+                model_hash: [1u8; 32],
+                min_train_steps: 10,
+                crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
+            },
+        ));
+
+        // Verify task is pending.
+        assert_eq!(
+            TaskRegistry::tasks(0).expect("task exists").status,
+            TaskStatus::Pending
+        );
+
+        // Simulate epoch observer call.
+        <TaskRegistry as flchain_dpos::EpochObserver>::on_new_epoch(5);
+
+        // Task should now be assigned.
+        assert_eq!(
+            TaskRegistry::tasks(0).expect("task exists").status,
+            TaskStatus::Assigned
+        );
+
+        // Task assignments should exist.
+        let assignments = TaskRegistry::task_assignments(0);
+        assert_eq!(assignments.len(), 2);
+
+        // Epoch assignments should be recorded.
+        let epoch_assignments = TaskRegistry::epoch_assignments(5);
+        assert_eq!(epoch_assignments.len(), 2);
+    });
+}
+
+#[test]
+fn auto_assign_skips_already_assigned_tasks() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            48,
+            2_000,
+            9_500,
+            2,
+        ));
+
+        // Create and manually assign a task.
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"assigned".to_vec()).expect("model name"),
+                parameter_count: 500,
+                num_shards: 1,
+                model_hash: [2u8; 32],
+                min_train_steps: 10,
+                crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
+            },
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+
+        // Create a pending task.
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 2,
+                model_name: BoundedVec::try_from(b"pending".to_vec()).expect("model name"),
+                parameter_count: 500,
+                num_shards: 1,
+                model_hash: [3u8; 32],
+                min_train_steps: 10,
+                crt_primes: BoundedVec::try_from(vec![61]).expect("crt primes"),
+            },
+        ));
+
+        // Epoch observer should only assign the pending task.
+        <TaskRegistry as flchain_dpos::EpochObserver>::on_new_epoch(2);
+
+        // Only task 1 should have been auto-assigned.
+        let epoch_assignments = TaskRegistry::epoch_assignments(2);
+        assert_eq!(epoch_assignments.len(), 1);
+        assert_eq!(epoch_assignments[0].task_id, 1);
+    });
+}
+
+#[test]
+fn auto_assign_does_nothing_with_no_workers() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"orphan".to_vec()).expect("model name"),
+                parameter_count: 100,
+                num_shards: 1,
+                model_hash: [4u8; 32],
+                min_train_steps: 10,
+                crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
+            },
+        ));
+
+        <TaskRegistry as flchain_dpos::EpochObserver>::on_new_epoch(1);
+
+        // Task should still be pending.
+        assert_eq!(
+            TaskRegistry::tasks(0).expect("task exists").status,
+            TaskStatus::Pending
+        );
+        assert!(TaskRegistry::epoch_assignments(1).is_empty());
+    });
+}

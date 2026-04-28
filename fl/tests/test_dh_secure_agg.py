@@ -97,3 +97,24 @@ class TestDHDifferentRoundsDifferentMasks:
         # Different rounds should produce different masked values
         # (the underlying mask changes with round_id).
         assert masked_round_1 != masked_round_2
+
+
+def test_dh_protocol_uses_rust_backend_when_cryptography_is_unavailable(monkeypatch):
+    pytest.importorskip("flchain_privacy")
+
+    def _raise_import_error():
+        raise ImportError("cryptography intentionally disabled for test")
+
+    monkeypatch.setattr(DHMaskingProtocol, "_get_x25519", staticmethod(_raise_import_error))
+
+    sk_a, pk_a = DHMaskingProtocol.generate_keypair()
+    sk_b, pk_b = DHMaskingProtocol.generate_keypair()
+
+    masked_a = DHMaskingProtocol.mask_value("alice", sk_a, {"bob": pk_b}, 11, 123)
+    masked_b = DHMaskingProtocol.mask_value("bob", sk_b, {"alice": pk_a}, 11, 456)
+
+    assert isinstance(sk_a, bytes)
+    assert isinstance(pk_a, bytes)
+    assert len(sk_a) == 32
+    assert len(pk_a) == 32
+    assert masked_a + masked_b == 579

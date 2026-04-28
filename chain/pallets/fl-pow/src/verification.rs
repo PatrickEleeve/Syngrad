@@ -1,6 +1,6 @@
 use flchain_privacy::{
-    AuxiliaryCommitment, IntegerCommitment, ModProof, PublicParams, RangeProof, SquareProof,
-    verify_mod_proof, verify_range_proof,
+    verify_mod_proof, verify_range_proof, AuxiliaryCommitment, IntegerCommitment, ModProof,
+    PublicParams, RangeProof, SquareProof,
 };
 use flchain_task_registry::TrainingTaskData;
 use num_bigint::BigUint;
@@ -8,8 +8,8 @@ use sp_std::vec::Vec;
 use thiserror::Error;
 
 use crate::{
-    GradientCommitmentData, PublicParamsPayloadData, VerificationContext, VerificationOutcome,
-    evaluate,
+    derive_vrf_output, evaluate, verify_vrf_proof, GradientCommitmentData, PublicParamsPayloadData,
+    VerificationContext, VerificationOutcome,
 };
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -32,10 +32,16 @@ pub enum VerificationError {
     ModProofMismatch,
     #[error("mod proof failed")]
     ModProofInvalid,
+    #[error("public gradient norm lies outside Z_p0")]
+    PublicValueOutOfRange,
     #[error("worker record is missing")]
     WorkerNotRegistered,
     #[error("commitment is a statistical anomaly")]
     StatisticalAnomaly,
+    #[error("worker has not registered a VRF public key")]
+    VrfKeyMissing,
+    #[error("VRF proof is invalid")]
+    VrfProofInvalid,
 }
 
 pub fn verify_commitment<AccountId, Bytes, Name, Primes>(
@@ -75,6 +81,14 @@ where
         response_zk: decode_biguint(&commitment.mod_proof.response_zk)?,
         response_zr: decode_biguint(&commitment.mod_proof.response_zr)?,
     };
+    let public_mod_proof = ModProof {
+        claimed_value: BigUint::from(commitment.public_mod_proof.claimed_value),
+        shard_prime: commitment.public_mod_proof.shard_prime,
+        shard_residue: commitment.public_mod_proof.shard_residue,
+        commitment_t: decode_biguint(&commitment.public_mod_proof.commitment_t)?,
+        response_zk: decode_biguint(&commitment.public_mod_proof.response_zk)?,
+        response_zr: decode_biguint(&commitment.public_mod_proof.response_zr)?,
+    };
 
     if commitment.model_hash != task.model_hash {
         return Err(VerificationError::ModelMismatch);
@@ -89,6 +103,9 @@ where
         .get(commitment.shard_index as usize)
         .ok_or(VerificationError::UnknownShard)?;
     let expected_value = BigUint::from(commitment.gradient_norm_quantized);
+    if expected_value >= BigUint::from(params.lift_prime) {
+        return Err(VerificationError::PublicValueOutOfRange);
+    }
     if range_proof.claimed_value != expected_value {
         return Err(VerificationError::RangeProofMismatch);
     }
@@ -96,10 +113,19 @@ where
         return Err(VerificationError::RangeProofInvalid);
     }
 
-    let expected_residue = (commitment.gradient_norm_quantized % shard_prime as u128) as u64;
+    let expected_secret_residue = commitment.gradient_norm_quantized as u64;
+    if public_mod_proof.claimed_value != expected_value
+        || public_mod_proof.shard_prime != params.lift_prime
+        || public_mod_proof.shard_residue != expected_secret_residue
+    {
+        return Err(VerificationError::ModProofMismatch);
+    }
+    if !verify_mod_proof(&params, &privacy_commitment, &public_mod_proof) {
+        return Err(VerificationError::ModProofInvalid);
+    }
+
     if mod_proof.claimed_value != expected_value
         || mod_proof.shard_prime != shard_prime
-        || mod_proof.shard_residue != expected_residue
     {
         return Err(VerificationError::ModProofMismatch);
     }
@@ -120,7 +146,32 @@ where
         return Err(VerificationError::StatisticalAnomaly);
     }
 
-    let audit_score = evaluate(&commitment.vrf_output, &context.block_hash);
+    // VRF proof verification: ensure the worker cannot forge the audit score.
+    let vrf_public_key = worker_record
+        .vrf_public_key
+        .ok_or(VerificationError::VrfKeyMissing)?;
+    if !verify_vrf_proof(
+        &commitment.vrf_output,
+        &vrf_public_key,
+        context.task_id,
+        commitment.epoch,
+        commitment.shard_index,
+        &context.block_hash,
+    ) {
+        return Err(VerificationError::VrfProofInvalid);
+    }
+
+    let audit_output = derive_vrf_output(
+        &commitment.vrf_output,
+        &vrf_public_key,
+        context.task_id,
+        commitment.epoch,
+        commitment.shard_index,
+        &context.block_hash,
+    )
+    .ok_or(VerificationError::VrfProofInvalid)?;
+
+    let audit_score = evaluate(&audit_output);
     Ok(VerificationOutcome {
         should_audit: audit_score <= context.audit_probability,
         audit_score,
@@ -152,7 +203,7 @@ where
         rsa_modulus: decode_biguint(&payload.rsa_modulus)?,
         generator_g: decode_biguint(&payload.generator_g)?,
         generator_h: decode_biguint(&payload.generator_h)?,
-        lift_prime: 53,
+        lift_prime: payload.lift_prime,
         crt_primes,
         threshold,
         p_min,
@@ -173,6 +224,7 @@ fn decode_auxiliary_commitment<Bytes: AsRef<[u8]>>(
 ) -> Result<AuxiliaryCommitment, VerificationError> {
     Ok(AuxiliaryCommitment {
         value: decode_biguint(&payload.value)?,
+        invert_blinding: payload.invert_blinding,
         square_proof: SquareProof {
             root_commitment: decode_biguint(&payload.square_proof.root_commitment)?,
             t_root: decode_biguint(&payload.square_proof.t_root)?,

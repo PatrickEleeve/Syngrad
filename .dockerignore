@@ -1,0 +1,9 @@
+.git
+.claude
+.run
+target
+fl/.venv
+fl/.pytest_cache
+fl/.hypothesis
+simulation/notebooks
+scripts/__pycache__

@@ -2,17 +2,25 @@
 
 FROM rust:1.93-bookworm AS builder
 
-RUN apt-get update && apt-get install -y \
-    clang \
-    cmake \
-    libclang-dev \
-    protobuf-compiler \
-    && rm -rf /var/lib/apt/lists/*
+ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
 
-RUN rustup target add wasm32v1-none
+COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
+
+RUN chmod +x /usr/local/bin/configure-apt-mirror && \
+    configure-apt-mirror "${DEBIAN_MIRROR}" "${DEBIAN_SECURITY_MIRROR}" && \
+    apt-get install -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 --fix-missing --no-install-recommends \
+        clang \
+        cmake \
+        libclang-dev \
+        protobuf-compiler \
+        && rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add wasm32-unknown-unknown wasm32v1-none \
+    && rustup component add rust-src
 
 WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY chain/ chain/
 COPY privacy/ privacy/
 
@@ -20,16 +28,34 @@ RUN cargo build -p flchain-node --release
 
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
+ARG FLCHAIN_UID=10001
+ARG FLCHAIN_GID=10001
+
+COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
+COPY docker/entrypoint-node.sh /usr/local/bin/entrypoint-node
+
+RUN chmod +x /usr/local/bin/configure-apt-mirror && \
+    configure-apt-mirror "${DEBIAN_MIRROR}" "${DEBIAN_SECURITY_MIRROR}" && \
+    apt-get install -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 --fix-missing --no-install-recommends \
+        ca-certificates \
+        curl \
+        gosu \
+        && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --system --gid "${FLCHAIN_GID}" flchain && \
+    useradd --system --uid "${FLCHAIN_UID}" --gid "${FLCHAIN_GID}" --create-home --home-dir /home/flchain flchain && \
+    chmod +x /usr/local/bin/entrypoint-node
 
 COPY --from=builder /build/target/release/flchain-node /usr/local/bin/flchain-node
+
+ENV HOME=/home/flchain \
+    FLCHAIN_NODE_EXTRA_ARGS=""
 
 VOLUME ["/data"]
 
 EXPOSE 9944 30333
 
-ENTRYPOINT ["flchain-node"]
-CMD ["--chain", "dev", "--tmp", "--alice", "--unsafe-force-node-key-generation", "--rpc-external", "--rpc-cors=all", "--rpc-methods", "Unsafe", "--rpc-port", "9944", "--base-path", "/data"]
+ENTRYPOINT ["/usr/local/bin/entrypoint-node", "flchain-node"]
+CMD ["--chain", "dev", "--name", "flchain-node-1", "--rpc-external", "--rpc-cors=all", "--rpc-methods", "Safe", "--rpc-port", "9944", "--base-path", "/data"]

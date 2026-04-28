@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import secrets
 from typing import Any
 
 from .gradient_quantizer import GradientQuantizer
@@ -39,9 +40,11 @@ class PublicParams:
     rsa_modulus: int
     generator_g: int
     generator_h: int
+    lift_prime: int
     crt_primes: tuple[int, ...]
     p_min: int
     threshold: int
+    randomness_bound_l: int = 1
 
     @classmethod
     def demo(
@@ -56,13 +59,16 @@ class PublicParams:
         p_min = 1
         for prime in smallest[:threshold]:
             p_min *= prime
+        lift_prime = _largest_demo_lift_prime(p_min, crt_primes)
         return cls(
             rsa_modulus=9516311845790656153499716760847001433441357,
             generator_g=5,
             generator_h=7,
+            lift_prime=lift_prime,
             crt_primes=crt_primes,
             p_min=p_min,
             threshold=threshold,
+            randomness_bound_l=max(1, (p_min - 1) // lift_prime),
         )
 
 
@@ -96,6 +102,7 @@ class CommitmentBundle:
     commitment: int
     randomness: int
     range_proof: RangeProof | dict[str, Any]
+    public_mod_proof: ModProof | dict[str, Any] | None
     mod_proof: ModProof | dict[str, Any]
     dp_noise_commitment: str
     shard_index: int
@@ -115,9 +122,11 @@ class CommitmentBundle:
 
         if self.range_proof.claimed_value != self.quantized_norm:
             return False
+        if self.public_mod_proof is not None and self.public_mod_proof.claimed_value != self.quantized_norm:
+            return False
         if self.mod_proof.claimed_value != self.quantized_norm:
             return False
-        if self.quantized_norm >= params.p_min:
+        if self.quantized_norm >= params.p_min or self.quantized_norm >= params.lift_prime:
             return False
 
         adjusted_range = (
@@ -187,6 +196,10 @@ class VSSProver:
                 "quantized gradient norm exceeds VSS range; adjust crt_primes, "
                 "threshold, or quantization_bits"
             )
+        if quantized_norm >= self.params.lift_prime:
+            raise ValueError(
+                "quantized gradient norm exceeds lift_prime; increase the demo secret-space modulus"
+            )
         return quantized_norm
 
     def commit_and_prove(
@@ -207,18 +220,13 @@ class VSSProver:
             )
 
         shard_prime = self.config.crt_primes[shard_index]
-        randomness = int.from_bytes(
-            hashlib.sha256(dp_noise_seed + shard_index.to_bytes(2, "big")).digest()[:8],
-            "big",
-        ) + 2
+        randomness = secrets.randbits(64) + 2
         commitment = (
             pow(self.params.generator_g, quantized_norm, self.params.rsa_modulus)
             * pow(self.params.generator_h, randomness, self.params.rsa_modulus)
         ) % self.params.rsa_modulus
 
-        range_blinding = int.from_bytes(
-            hashlib.sha256(dp_noise_seed + b"range").digest()[:8], "big"
-        ) + 3
+        range_blinding = secrets.randbits(64) + 3
         range_t = pow(self.params.generator_h, range_blinding, self.params.rsa_modulus)
         range_challenge = _challenge(
             b"flchain-range-v1",
@@ -237,8 +245,8 @@ class VSSProver:
 
         residue = quantized_norm % shard_prime
         quotient = (quantized_norm - residue) // shard_prime
-        blind_k = int.from_bytes(hashlib.sha256(dp_noise_seed + b"modk").digest()[:8], "big") + 5
-        blind_r = int.from_bytes(hashlib.sha256(dp_noise_seed + b"modr").digest()[:8], "big") + 7
+        blind_k = secrets.randbits(64) + 5
+        blind_r = secrets.randbits(64) + 7
         g_tilde = pow(self.params.generator_g, shard_prime, self.params.rsa_modulus)
         mod_t = (
             pow(g_tilde, blind_k, self.params.rsa_modulus)
@@ -272,6 +280,7 @@ class VSSProver:
             commitment=commitment,
             randomness=randomness,
             range_proof=range_proof,
+            public_mod_proof=mod_proof,
             mod_proof=mod_proof,
             dp_noise_commitment=dp_noise_commitment,
             shard_index=shard_index,
@@ -291,10 +300,9 @@ class VSSProver:
             )
 
         rust_params = _to_rust_public_params(self.params)
-        seed = int.from_bytes(
-            hashlib.sha256(dp_noise_seed + shard_index.to_bytes(2, "big")).digest()[:8],
-            "big",
-        )
+        # Seed is ignored by the Rust backend (it uses OsRng internally),
+        # but we still pass a value for API compatibility.
+        seed = secrets.randbits(64)
         bundle = _rust_privacy.py_prove_secret(
             rust_params,
             _int_to_bytes(quantized_norm),
@@ -309,6 +317,7 @@ class VSSProver:
             commitment=_bytes_to_int(bundle["commitment_value"]),
             randomness=_bytes_to_int(bundle["randomness"]),
             range_proof=bundle["range_proof"],
+            public_mod_proof=bundle["public_mod_proof"],
             mod_proof=bundle["mod_proofs"][shard_index],
             dp_noise_commitment=dp_noise_commitment,
             shard_index=shard_index,
@@ -320,3 +329,29 @@ class VSSProver:
 def _to_rust_public_params(params: PublicParams):
     threshold = max(1, min(params.threshold, len(params.crt_primes)))
     return _rust_privacy.PublicParams.demo(list(params.crt_primes), threshold)
+
+
+def _is_prime(value: int) -> bool:
+    if value < 2:
+        return False
+    if value < 4:
+        return True
+    if value % 2 == 0 or value % 3 == 0:
+        return False
+    factor = 5
+    while factor * factor <= value:
+        if value % factor == 0 or value % (factor + 2) == 0:
+            return False
+        factor += 6
+    return True
+
+
+def _largest_demo_lift_prime(p_min: int, crt_primes: tuple[int, ...]) -> int:
+    candidate = p_min - 1
+    if candidate % 2 == 0:
+        candidate -= 1
+    while candidate >= 3:
+        if _is_prime(candidate) and candidate not in crt_primes:
+            return candidate
+        candidate -= 2
+    return 2

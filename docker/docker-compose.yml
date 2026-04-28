@@ -1,29 +1,134 @@
-version: "3.9"
+x-common-build-args: &common-build-args
+  DEBIAN_MIRROR: ${DEBIAN_MIRROR:-http://mirrors.aliyun.com/debian}
+  DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-http://mirrors.aliyun.com/debian-security}
+  FLCHAIN_UID: ${FLCHAIN_UID:-10001}
+  FLCHAIN_GID: ${FLCHAIN_GID:-10001}
+
+x-common-logging: &common-logging
+  driver: json-file
+  options:
+    max-size: ${FLCHAIN_LOG_MAX_SIZE:-10m}
+    max-file: ${FLCHAIN_LOG_MAX_FILES:-3}
+
+# FLChain local testnet
+#
+# Default profile: 1 validator node + 1 aggregator + 1 worker.
+# Multi-validator profile: adds bob, charlie, dave as additional validators.
+# Multi-worker profile: adds named workers with distinct dev keys.
+# Monitoring profile: adds monitor, Prometheus, and Grafana.
+#
+# Usage:
+#   Single-node (default):
+#     docker compose up -d
+#
+#   Multi-validator (4 nodes):
+#     docker compose --profile multi-validator up -d
+#
+#   Multi-worker:
+#     docker compose --profile multi-worker up -d
+#
+#   Monitoring:
+#     docker compose --profile monitoring up -d
+
+x-node-common: &node-common
+  init: true
+  restart: unless-stopped
+  stop_grace_period: ${FLCHAIN_NODE_STOP_GRACE_PERIOD:-60s}
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.node
+    args: *common-build-args
+  read_only: true
+  tmpfs:
+    - "/tmp:size=${FLCHAIN_NODE_TMPFS_SIZE:-64m},noexec,nosuid,nodev"
+  pids_limit: ${FLCHAIN_NODE_PIDS_LIMIT:-512}
+  security_opt:
+    - no-new-privileges:true
+  logging: *common-logging
+
+x-worker-env: &worker-env
+  CHAIN_BACKEND: ${CHAIN_BACKEND:-substrate}
+  CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
+  CHAIN_SIGNER_URI: ${CHAIN_SIGNER_URI:-//Alice}
+  CHAIN_SUDO_URI: ${CHAIN_SUDO_URI:-//Alice}
+  TASK_ID: ${TASK_ID:-0}
+  USE_RUST_VSS: ${USE_RUST_VSS:-1}
+  AGGREGATOR_URL: ${AGGREGATOR_URL:-aggregator:8080}
+  WORKER_ID: ${WORKER_ID:-worker-0}
+  LOCAL_STEPS: ${LOCAL_STEPS:-50}
+  MAX_ROUNDS: ${MAX_ROUNDS:-0}
+  ROUND_INTERVAL_SECONDS: ${ROUND_INTERVAL_SECONDS:-5}
+  HOME: /tmp/flchain
+  TORCH_HOME: /tmp/torch
+  XDG_CACHE_HOME: /tmp/.cache
+
+x-worker-common: &worker-common
+  init: true
+  restart: unless-stopped
+  stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.worker
+    args:
+      <<: *common-build-args
+      PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+  read_only: true
+  environment:
+    <<: *worker-env
+  tmpfs:
+    - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
+  depends_on:
+    node:
+      condition: service_healthy
+    aggregator:
+      condition: service_healthy
+  pids_limit: ${FLCHAIN_PYTHON_PIDS_LIMIT:-256}
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  logging: *common-logging
+  healthcheck:
+    test:
+      [
+        "CMD-SHELL",
+        "python -c \"import os, socket; host, port = os.environ.get('AGGREGATOR_URL', 'aggregator:8080').rsplit(':', 1); socket.create_connection((host, int(port)), 2).close(); from flchain_fl.chain_client import SubstrateRPCClient; client = SubstrateRPCClient(os.environ.get('CHAIN_RPC_URL', 'ws://node:9944'), signer_uri=os.environ.get('CHAIN_SIGNER_URI', '//Alice'), sudo_uri=os.environ.get('CHAIN_SUDO_URI') or os.environ.get('CHAIN_SIGNER_URI', '//Alice'), auto_seal=False); client.wait_until_ready(timeout=5, interval=1); client.list_commitments(int(os.environ.get('TASK_ID', '0'))); print('ok')\""
+      ]
+    interval: 15s
+    timeout: 10s
+    retries: 6
+    start_period: 20s
 
 services:
+  # Primary validator node (Alice)
   node:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.node
+    <<: *node-common
     command:
       - "--chain"
-      - "dev"
-      - "--tmp"
-      - "--alice"
-      - "--unsafe-force-node-key-generation"
+      - "${FLCHAIN_CHAIN_SPEC:-dev}"
+      - "--name"
+      - "${FLCHAIN_NODE_NAME:-flchain-node-1}"
       - "--rpc-external"
-      - "--rpc-cors=all"
+      - "--rpc-cors=${FLCHAIN_RPC_CORS:-all}"
       - "--rpc-methods"
-      - "Unsafe"
+      - "${FLCHAIN_RPC_METHODS:-Safe}"
       - "--rpc-port"
-      - "9944"
+      - "${FLCHAIN_RPC_PORT:-9944}"
+      - "--prometheus-external"
+      - "--prometheus-port"
+      - "${FLCHAIN_NODE_PROMETHEUS_PORT:-9615}"
+      - "--port"
+      - "${FLCHAIN_P2P_PORT:-30333}"
       - "--base-path"
       - "/data"
+    environment:
+      FLCHAIN_NODE_EXTRA_ARGS: ${FLCHAIN_NODE_EXTRA_ARGS:---alice --unsafe-force-node-key-generation}
     ports:
-      - "9944:9944"
-      - "30333:30333"
+      - "${FLCHAIN_RPC_BIND_HOST:-127.0.0.1}:${FLCHAIN_RPC_PORT:-9944}:9944"
+      - "${FLCHAIN_P2P_BIND_HOST:-127.0.0.1}:${FLCHAIN_P2P_PORT:-30333}:30333"
+      - "${FLCHAIN_NODE_PROMETHEUS_BIND_HOST:-127.0.0.1}:${FLCHAIN_NODE_PROMETHEUS_PORT:-9615}:9615"
     volumes:
-      - node-data:/data
+      - node-alice-data:/data
     healthcheck:
       test:
         [
@@ -34,18 +139,127 @@ services:
       timeout: 5s
       retries: 12
 
-  aggregator:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.aggregator
+  # Additional validator nodes (multi-validator profile)
+  node-bob:
+    <<: *node-common
+    profiles: ["multi-validator"]
+    command:
+      - "--chain"
+      - "local"
+      - "--name"
+      - "flchain-node-bob"
+      - "--rpc-external"
+      - "--rpc-cors=all"
+      - "--rpc-methods"
+      - "Unsafe"
+      - "--rpc-port"
+      - "9945"
+      - "--port"
+      - "30334"
+      - "--base-path"
+      - "/data"
+      - "--bootnodes"
+      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
     environment:
-      AGGREGATOR_HOST: 0.0.0.0
-      AGGREGATOR_PORT: 8080
+      FLCHAIN_NODE_EXTRA_ARGS: "--bob --unsafe-force-node-key-generation"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:9945:9945"
+      - "127.0.0.1:30334:30334"
+    volumes:
+      - node-bob-data:/data
     depends_on:
       node:
         condition: service_healthy
+
+  node-charlie:
+    <<: *node-common
+    profiles: ["multi-validator"]
+    command:
+      - "--chain"
+      - "local"
+      - "--name"
+      - "flchain-node-charlie"
+      - "--rpc-external"
+      - "--rpc-cors=all"
+      - "--rpc-methods"
+      - "Unsafe"
+      - "--rpc-port"
+      - "9946"
+      - "--port"
+      - "30335"
+      - "--base-path"
+      - "/data"
+      - "--bootnodes"
+      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
+    environment:
+      FLCHAIN_NODE_EXTRA_ARGS: "--charlie --unsafe-force-node-key-generation"
+    ports:
+      - "127.0.0.1:9946:9946"
+      - "127.0.0.1:30335:30335"
+    volumes:
+      - node-charlie-data:/data
+    depends_on:
+      node:
+        condition: service_healthy
+
+  node-dave:
+    <<: *node-common
+    profiles: ["multi-validator"]
+    command:
+      - "--chain"
+      - "local"
+      - "--name"
+      - "flchain-node-dave"
+      - "--rpc-external"
+      - "--rpc-cors=all"
+      - "--rpc-methods"
+      - "Unsafe"
+      - "--rpc-port"
+      - "9947"
+      - "--port"
+      - "30336"
+      - "--base-path"
+      - "/data"
+      - "--bootnodes"
+      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
+    environment:
+      FLCHAIN_NODE_EXTRA_ARGS: "--dave --unsafe-force-node-key-generation"
+    ports:
+      - "127.0.0.1:9947:9947"
+      - "127.0.0.1:30336:30336"
+    volumes:
+      - node-dave-data:/data
+    depends_on:
+      node:
+        condition: service_healthy
+
+  aggregator:
+    init: true
+    restart: unless-stopped
+    stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.aggregator
+      args: *common-build-args
+    read_only: true
+    environment:
+      AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
+      AGGREGATOR_PORT: ${FLCHAIN_AGGREGATOR_PORT:-8080}
+      HOME: /tmp/flchain
+      XDG_CACHE_HOME: /tmp/.cache
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
+    ports:
+      - "${FLCHAIN_AGGREGATOR_BIND_HOST:-127.0.0.1}:${FLCHAIN_AGGREGATOR_PORT:-8080}:8080"
+    depends_on:
+      node:
+        condition: service_healthy
+    pids_limit: ${FLCHAIN_PYTHON_PIDS_LIMIT:-256}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *common-logging
     healthcheck:
       test:
         [
@@ -59,26 +273,125 @@ services:
       retries: 12
 
   worker:
+    <<: *worker-common
+
+  worker-1:
+    <<: *worker-common
+    profiles: ["multi-worker", "multiworker"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker-1
+      CHAIN_SIGNER_URI: //Bob
+
+  worker-2:
+    <<: *worker-common
+    profiles: ["multi-worker", "multiworker"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker-2
+      CHAIN_SIGNER_URI: //Charlie
+
+  worker-3:
+    <<: *worker-common
+    profiles: ["multi-worker", "multiworker"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker-3
+      CHAIN_SIGNER_URI: //Dave
+
+  worker-4:
+    <<: *worker-common
+    profiles: ["multi-worker", "multiworker"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: worker-4
+      CHAIN_SIGNER_URI: //Eve
+
+  monitor:
+    profiles: ["monitoring"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     build:
       context: ..
-      dockerfile: docker/Dockerfile.worker
+      dockerfile: docker/Dockerfile.monitor
+      args: *common-build-args
+    read_only: true
     environment:
-      CHAIN_BACKEND: substrate
-      CHAIN_RPC_URL: ws://node:9944
-      CHAIN_SIGNER_URI: //Alice
-      CHAIN_SUDO_URI: //Alice
-      TASK_ID: 0
-      USE_RUST_VSS: "1"
-      AGGREGATOR_URL: aggregator:8080
-      WORKER_ID: worker-0
-      LOCAL_STEPS: 50
-      MAX_ROUNDS: 0
-      ROUND_INTERVAL_SECONDS: 5
+      CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
+      AGGREGATOR_URL: ${AGGREGATOR_URL:-aggregator:8080}
+      FLCHAIN_MONITOR_BIND: 0.0.0.0
+      FLCHAIN_MONITOR_PORT: ${FLCHAIN_MONITOR_PORT:-9108}
+      FLCHAIN_EPOCH_DURATION_BLOCKS: ${FLCHAIN_EPOCH_DURATION_BLOCKS:-200}
+      HOME: /tmp/flchain
+      XDG_CACHE_HOME: /tmp/.cache
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
     depends_on:
       node:
         condition: service_healthy
       aggregator:
         condition: service_healthy
+    ports:
+      - "${FLCHAIN_MONITOR_BIND_HOST:-127.0.0.1}:${FLCHAIN_MONITOR_PORT:-9108}:9108"
+    pids_limit: ${FLCHAIN_PYTHON_PIDS_LIMIT:-256}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *common-logging
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sf http://127.0.0.1:${FLCHAIN_MONITOR_PORT:-9108}/metrics | grep -q 'flchain_current_epoch'"
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    depends_on:
+      monitor:
+        condition: service_healthy
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${FLCHAIN_PROMETHEUS_BIND_HOST:-127.0.0.1}:${FLCHAIN_PROMETHEUS_PORT:-9090}:9090"
+    logging: *common-logging
+
+  grafana:
+    profiles: ["monitoring"]
+    image: grafana/grafana-oss:11.6.1
+    restart: unless-stopped
+    depends_on:
+      prometheus:
+        condition: service_started
+    environment:
+      GF_SECURITY_ADMIN_USER: ${FLCHAIN_GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${FLCHAIN_GRAFANA_ADMIN_PASSWORD:-flchain-dev}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./grafana-dashboard-provider.yml:/etc/grafana/provisioning/dashboards/flchain.yml:ro
+      - ./grafana-dashboard.json:/var/lib/grafana/dashboards/flchain-monitoring.json:ro
+    ports:
+      - "${FLCHAIN_GRAFANA_BIND_HOST:-127.0.0.1}:${FLCHAIN_GRAFANA_PORT:-3000}:3000"
+    logging: *common-logging
 
 volumes:
-  node-data:
+  node-alice-data:
+  node-bob-data:
+  node-charlie-data:
+  node-dave-data:
+  prometheus-data:
+  grafana-data:

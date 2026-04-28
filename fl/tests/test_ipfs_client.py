@@ -38,6 +38,16 @@ class TestUploadDownloadRoundtrip:
         cid2 = storage.upload_checkpoint({"b": 2})
         assert cid1 != cid2
 
+    def test_upload_download_roundtrip_supports_binary_payloads(self, storage):
+        checkpoint = {
+            "weights": b"\x00\x01\x02",
+            "metadata": {"epoch": 3, "loss": 0.25},
+        }
+
+        cid = storage.upload_checkpoint(checkpoint)
+        recovered = storage.download_checkpoint(cid)
+        assert recovered == checkpoint
+
 
 class TestPinUnpin:
     """Pin and unpin operations should not crash."""

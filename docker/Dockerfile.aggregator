@@ -2,18 +2,37 @@
 
 FROM python:3.13-slim-bookworm
 
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
+ARG FLCHAIN_UID=10001
+ARG FLCHAIN_GID=10001
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
+
+RUN chmod +x /usr/local/bin/configure-apt-mirror && \
+    configure-apt-mirror "${DEBIAN_MIRROR}" "${DEBIAN_SECURITY_MIRROR}" && \
+    apt-get install -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 --fix-missing --no-install-recommends \
+        ca-certificates \
+        curl \
+        && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --system --gid "${FLCHAIN_GID}" flchain && \
+    useradd --system --uid "${FLCHAIN_UID}" --gid "${FLCHAIN_GID}" --create-home --home-dir /home/flchain flchain
 
 WORKDIR /app
-COPY fl/ fl/
+COPY --chown=flchain:flchain fl/ fl/
 
 RUN pip install --no-cache-dir -e ./fl
 
-ENV PYTHONPATH=/app/fl
+ENV HOME=/home/flchain \
+    PYTHONPATH=/app/fl
 ENV AGGREGATOR_HOST=0.0.0.0
 ENV AGGREGATOR_PORT=8080
+
+USER flchain:flchain
 
 ENTRYPOINT ["python", "-m", "flchain_fl.aggregator"]

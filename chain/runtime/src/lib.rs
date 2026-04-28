@@ -6,20 +6,25 @@ mod nonce;
 
 use alloc::string::String;
 use alloc::vec;
-use frame_support::genesis_builder_helper;
-use frame_support::{construct_runtime, derive_impl, parameter_types, traits::ConstU32};
 use flchain_dpos as pallet_dpos;
 use flchain_fl_pow as pallet_fl_pow;
 use flchain_rewards as pallet_rewards;
 use flchain_task_registry as pallet_task_registry;
-use pallet_sudo as pallet_sudo;
+use frame_support::genesis_builder_helper;
+use frame_support::{
+    construct_runtime, derive_impl, parameter_types,
+    traits::{ConstU32, ConstU64},
+};
 use nonce::LenientCheckNonce;
+use pallet_sudo as pallet_sudo;
 use sp_api::impl_runtime_apis;
+use sp_consensus_aura::sr25519::AuthorityId as AuraId;
 use sp_core::OpaqueMetadata;
 use sp_runtime::{
-    ApplyExtrinsicResult, MultiSignature, Perbill, generic,
+    generic,
     traits::{BlakeTwo256, Block as BlockT, IdentifyAccount, Verify},
     transaction_validity::TransactionSource,
+    ApplyExtrinsicResult, MultiSignature, Perbill,
 };
 use sp_std::borrow::Cow;
 use sp_std::vec::Vec;
@@ -51,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 1,
+    spec_version: 2,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -70,6 +75,57 @@ parameter_types! {
     pub Version: RuntimeVersion = VERSION;
     pub const AuditProbability: Perbill = Perbill::from_percent(5);
     pub const MaxNormDeviationMultiplier: u128 = 3;
+    /// Aura slot duration: 3 000 ms per block.
+    pub const AuraSlotDurationMs: u64 = 3_000;
+    pub const BlocksPerEpoch: u32 = 200;
+}
+
+// ---------------------------------------------------------------------------
+// Aura authority storage (without pallet-aura, to avoid frame-support 46 dep)
+//
+// We define a raw StorageValue that lives at the same key as pallet-aura would
+// use: twox_128("Aura") ++ twox_128("Authorities").  The chain-spec genesis
+// config patch can set this via `"aura": { "authorities": [...] }` once a
+// proper pallet-aura is integrated.  For now, dev and local-testnet presets
+// return the hardcoded well-known SR25519 keys via `aura_authorities_for_preset`.
+// ---------------------------------------------------------------------------
+
+struct AuraStoragePrefix;
+impl frame_support::traits::StorageInstance for AuraStoragePrefix {
+    const STORAGE_PREFIX: &'static str = "Authorities";
+    fn pallet_prefix() -> &'static str { "Aura" }
+}
+
+type AuraAuthoritiesStorage = frame_support::storage::types::StorageValue<
+    AuraStoragePrefix,
+    frame_support::BoundedVec<AuraId, ConstU32<32>>,
+    frame_support::storage::types::ValueQuery,
+>;
+
+// Well-known dev SR25519 public keys (from sp_keyring::Sr25519Keyring).
+// These are the keys that Substrate's `--alice`, `--bob` etc. flags load into
+// the node keystore, so Aura block authoring works out-of-the-box.
+const ALICE_SR25519: [u8; 32] = [
+    0xd4, 0x35, 0x93, 0xc7, 0x15, 0xfd, 0xd3, 0x1c,
+    0x61, 0x14, 0x1a, 0xbd, 0x04, 0xa9, 0x9f, 0xd6,
+    0x82, 0x2c, 0x85, 0x58, 0x85, 0x4c, 0xcd, 0xe3,
+    0x9a, 0x56, 0x84, 0xe7, 0xa5, 0x6d, 0xa2, 0x7d,
+];
+const BOB_SR25519: [u8; 32] = [
+    0x8e, 0xaf, 0x04, 0x15, 0x16, 0x87, 0x73, 0x63,
+    0x26, 0xc9, 0xfe, 0xa1, 0x7e, 0x25, 0xfc, 0x52,
+    0x87, 0x61, 0x37, 0x57, 0x42, 0x2a, 0x2a, 0xb9,
+    0x22, 0x00, 0x44, 0x51, 0x59, 0x53, 0x92, 0x17,
+];
+const CHARLIE_SR25519: [u8; 32] = [
+    0x90, 0xb5, 0xab, 0x20, 0x5c, 0x69, 0x74, 0xc9,
+    0xea, 0x84, 0x1b, 0xe6, 0x88, 0x86, 0x46, 0x33,
+    0xdc, 0x9c, 0xa8, 0xa3, 0x57, 0x84, 0x3e, 0xea,
+    0xcf, 0x23, 0x14, 0x64, 0x99, 0x65, 0xfe, 0x22,
+];
+
+fn aura_id(bytes: [u8; 32]) -> AuraId {
+    sp_core::sr25519::Public::from_raw(bytes).into()
 }
 
 construct_runtime!(
@@ -98,6 +154,8 @@ impl pallet_sudo::Config for Runtime {
 impl pallet_dpos::Config for Runtime {
     type MaxCandidates = ConstU32<128>;
     type MaxActiveDelegates = ConstU32<21>;
+    type BlocksPerEpoch = BlocksPerEpoch;
+    type EpochObservers = (TaskRegistry, Rewards, FlPow);
 }
 
 impl pallet_task_registry::Config for Runtime {
@@ -110,6 +168,9 @@ impl pallet_fl_pow::Config for Runtime {
     type MaxProofBytes = ConstU32<512>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
     type MinTrainSteps = ConstU32<50>;
+    type MaxTrainSteps = ConstU32<500>;
+    type BlockTimeMs = ConstU64<3_000>;
+    type TargetRoundTimeMs = ConstU64<30_000>;
     type AuditProbability = AuditProbability;
     type MaxNormDeviationMultiplier = MaxNormDeviationMultiplier;
 }
@@ -205,6 +266,24 @@ impl_runtime_apis! {
         }
     }
 
+    impl sp_consensus_aura::AuraApi<Block, AuraId> for Runtime {
+        fn slot_duration() -> sp_consensus_aura::SlotDuration {
+            // 3-second blocks (3 000 ms per Aura slot).
+            sp_consensus_aura::SlotDuration::from_millis(AuraSlotDurationMs::get())
+        }
+
+        fn authorities() -> Vec<AuraId> {
+            // Read from on-chain storage (set at genesis or updated via governance).
+            let stored = AuraAuthoritiesStorage::get();
+            if !stored.is_empty() {
+                return stored.into_inner();
+            }
+            // Fallback for dev/local-testnet: return Alice so the node can author
+            // blocks immediately when started with `--alice`.
+            vec![aura_id(ALICE_SR25519)]
+        }
+    }
+
     impl sp_genesis_builder::GenesisBuilder<Block> for Runtime {
         fn build_state(json: Vec<u8>) -> sp_genesis_builder::Result {
             genesis_builder_helper::build_state::<RuntimeGenesisConfig>(json)
@@ -227,12 +306,35 @@ impl_runtime_apis! {
 
 fn preset_for_name(name: &sp_genesis_builder::PresetId) -> Option<Vec<u8>> {
     match name.as_str() {
-        sp_genesis_builder::DEV_RUNTIME_PRESET =>
-            Some(serde_json::to_vec(&RuntimeGenesisConfig::default()).ok()?),
-        sp_genesis_builder::LOCAL_TESTNET_RUNTIME_PRESET =>
-            Some(serde_json::to_vec(&RuntimeGenesisConfig::default()).ok()?),
+        sp_genesis_builder::DEV_RUNTIME_PRESET => {
+            Some(serde_json::to_vec(&RuntimeGenesisConfig::default()).ok()?)
+        }
+        sp_genesis_builder::LOCAL_TESTNET_RUNTIME_PRESET => {
+            Some(serde_json::to_vec(&RuntimeGenesisConfig::default()).ok()?)
+        }
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Genesis helpers: seed Aura authorities at chain start.
+// Called from chain_spec.rs via `with_genesis_config_patch`.
+// ---------------------------------------------------------------------------
+
+/// Initialise the on-chain Aura authority set for dev mode (single Alice node).
+#[cfg(feature = "std")]
+pub fn dev_aura_authorities() -> Vec<AuraId> {
+    vec![aura_id(ALICE_SR25519)]
+}
+
+/// Initialise the on-chain Aura authority set for local testnet (Alice + Bob + Charlie).
+#[cfg(feature = "std")]
+pub fn local_testnet_aura_authorities() -> Vec<AuraId> {
+    vec![
+        aura_id(ALICE_SR25519),
+        aura_id(BOB_SR25519),
+        aura_id(CHARLIE_SR25519),
+    ]
 }
 
 #[cfg(any(test, feature = "std"))]
@@ -248,17 +350,18 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
 mod tests {
     use frame_support::assert_ok;
 
-    use super::{AccountId, Dpos, FlPow, Rewards, RuntimeOrigin, TaskRegistry, new_test_ext};
+    use super::{new_test_ext, AccountId, Dpos, FlPow, Rewards, RuntimeOrigin, TaskRegistry};
     use flchain_fl_pow::{
-        AuxiliaryCommitmentPayloadData, GradientCommitmentData, IntegerCommitmentPayloadData,
-        ModProofPayloadData, PublicParamsPayloadData, RangeProofPayloadData,
-        SquareProofPayloadData, VrfOutput,
+        construct_vrf_input, encode_vrf_proof, AuxiliaryCommitmentPayloadData,
+        GradientCommitmentData, IntegerCommitmentPayloadData, ModProofPayloadData,
+        PublicParamsPayloadData, RangeProofPayloadData, SquareProofPayloadData,
     };
-    use flchain_privacy::{PublicParams, prove_secret};
+    use flchain_privacy::{prove_secret, PublicParams};
     use flchain_rewards::{RewardRecipient, SlashReason};
     use flchain_task_registry::CreateTaskParams;
     use frame_support::BoundedVec;
     use num_bigint::BigUint;
+    use sp_core::{crypto::VrfSecret, sr25519, Pair};
 
     fn account(seed: u8) -> AccountId {
         sp_runtime::AccountId32::new([seed; 32])
@@ -272,7 +375,11 @@ mod tests {
 
     fn encode_biguint_bytes(value: &BigUint) -> Vec<u8> {
         let bytes = value.to_bytes_be();
-        if bytes.is_empty() { vec![0] } else { bytes }
+        if bytes.is_empty() {
+            vec![0]
+        } else {
+            bytes
+        }
     }
 
     fn encode_aux_bounded(
@@ -280,8 +387,11 @@ mod tests {
     ) -> AuxiliaryCommitmentPayloadData<ProofBlob> {
         AuxiliaryCommitmentPayloadData {
             value: bounded_bytes(encode_biguint_bytes(&aux.value)),
+            invert_blinding: aux.invert_blinding,
             square_proof: SquareProofPayloadData {
-                root_commitment: bounded_bytes(encode_biguint_bytes(&aux.square_proof.root_commitment)),
+                root_commitment: bounded_bytes(encode_biguint_bytes(
+                    &aux.square_proof.root_commitment,
+                )),
                 t_root: bounded_bytes(encode_biguint_bytes(&aux.square_proof.t_root)),
                 t_consistency: bounded_bytes(encode_biguint_bytes(&aux.square_proof.t_consistency)),
                 z_w: bounded_bytes(encode_biguint_bytes(&aux.square_proof.z_w)),
@@ -293,12 +403,10 @@ mod tests {
     fn encode_range_proof_bounded(
         proof: &flchain_privacy::RangeProof,
     ) -> RangeProofPayloadData<ProofBlob> {
-        let lower: [AuxiliaryCommitmentPayloadData<ProofBlob>; 4] = core::array::from_fn(|i| {
-            encode_aux_bounded(&proof.lower[i])
-        });
-        let upper: [AuxiliaryCommitmentPayloadData<ProofBlob>; 4] = core::array::from_fn(|i| {
-            encode_aux_bounded(&proof.upper[i])
-        });
+        let lower: [AuxiliaryCommitmentPayloadData<ProofBlob>; 4] =
+            core::array::from_fn(|i| encode_aux_bounded(&proof.lower[i]));
+        let upper: [AuxiliaryCommitmentPayloadData<ProofBlob>; 4] =
+            core::array::from_fn(|i| encode_aux_bounded(&proof.upper[i]));
         RangeProofPayloadData {
             claimed_value: proof.claimed_value.clone().try_into().expect("u128 value"),
             lower,
@@ -402,6 +510,7 @@ mod tests {
             let alice = account(1);
             let params = PublicParams::demo(1, 1);
             let bundle = prove_secret(&params, BigUint::from(42u32), 7);
+            let vrf_pair = sr25519::Pair::from_seed(&[1u8; 32]);
 
             assert_ok!(TaskRegistry::register_worker(
                 RuntimeOrigin::signed(alice.clone()),
@@ -432,6 +541,7 @@ mod tests {
                         .expect("bounded g"),
                     generator_h: BoundedVec::try_from(params.generator_h.to_bytes_be())
                         .expect("bounded h"),
+                    lift_prime: params.lift_prime,
                     threshold: params.threshold as u16,
                     randomness_bound_l: params.randomness_bound_l,
                 },
@@ -442,6 +552,19 @@ mod tests {
                 40,
                 100,
             ));
+            assert_ok!(FlPow::register_vrf_key(
+                RuntimeOrigin::signed(alice.clone()),
+                vrf_pair.public().0,
+            ));
+
+            // Read the actual parent hash from the runtime, matching what submit_commitment uses.
+            let parent_hash = frame_system::Pallet::<super::Runtime>::parent_hash();
+            let mut block_hash = [0u8; 32];
+            block_hash.copy_from_slice(parent_hash.as_ref());
+            let vrf_input = construct_vrf_input(0, 2, 0, &block_hash);
+            let vrf_signature = vrf_pair.vrf_sign(&vrf_input.into_sign_data());
+            let vrf_data = encode_vrf_proof(&vrf_signature);
+
             assert_ok!(FlPow::submit_commitment(
                 RuntimeOrigin::signed(alice.clone()),
                 GradientCommitmentData {
@@ -454,6 +577,23 @@ mod tests {
                             .expect("commitment bytes"),
                     },
                     range_proof: encode_range_proof_bounded(&bundle.range_proof),
+                    public_mod_proof: ModProofPayloadData {
+                        claimed_value: 42,
+                        shard_prime: bundle.public_mod_proof.shard_prime,
+                        shard_residue: bundle.public_mod_proof.shard_residue,
+                        commitment_t: BoundedVec::try_from(
+                            bundle.public_mod_proof.commitment_t.to_bytes_be()
+                        )
+                        .expect("public mod t"),
+                        response_zk: BoundedVec::try_from(
+                            bundle.public_mod_proof.response_zk.to_bytes_be()
+                        )
+                        .expect("public mod zk"),
+                        response_zr: BoundedVec::try_from(
+                            bundle.public_mod_proof.response_zr.to_bytes_be()
+                        )
+                        .expect("public mod zr"),
+                    },
                     mod_proof: ModProofPayloadData {
                         claimed_value: 42,
                         shard_prime: bundle.mod_proofs[0].shard_prime,
@@ -475,7 +615,7 @@ mod tests {
                     num_samples: 64,
                     num_steps: 60,
                     dp_noise_commitment: [1u8; 32],
-                    vrf_output: [3u8; 32],
+                    vrf_output: vrf_data,
                     submitted_at: 10,
                     model_hash: [1u8; 32],
                 },

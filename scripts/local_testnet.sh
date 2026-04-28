@@ -13,12 +13,15 @@ NODE_RPC_WS_URL="${NODE_RPC_WS_URL:-ws://127.0.0.1:9944}"
 AGGREGATOR_HOST="${AGGREGATOR_HOST:-127.0.0.1}"
 AGGREGATOR_PORT="${AGGREGATOR_PORT:-8080}"
 AGGREGATOR_URL="${AGGREGATOR_URL:-${AGGREGATOR_HOST}:${AGGREGATOR_PORT}}"
+FLCHAIN_NODE_BIN="${FLCHAIN_NODE_BIN:-$ROOT_DIR/target/debug/flchain-node}"
+FLCHAIN_SKIP_NODE_BUILD="${FLCHAIN_SKIP_NODE_BUILD:-0}"
 
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/local_testnet.sh up
+  scripts/local_testnet.sh up [worker-count]
   scripts/local_testnet.sh worker [worker-id]
+  scripts/local_testnet.sh workers [count]
   scripts/local_testnet.sh smoke
   scripts/local_testnet.sh status
   scripts/local_testnet.sh logs [node|aggregator|worker-<id>]
@@ -105,16 +108,37 @@ if missing:
 PY
 }
 
-start_node() {
-  if is_running node; then
-    echo "node already running (pid $(cat "$(pid_file node)"))"
+prepare_node_binary() {
+  if [[ "$FLCHAIN_SKIP_NODE_BUILD" == "1" ]]; then
+    if [[ ! -x "$FLCHAIN_NODE_BIN" ]]; then
+      echo "FLCHAIN_SKIP_NODE_BUILD=1 requires an executable node binary at $FLCHAIN_NODE_BIN" >&2
+      return 1
+    fi
     return 0
   fi
 
   (
     cd "$ROOT_DIR"
     cargo build -p flchain-node >/dev/null
-    nohup "$ROOT_DIR/target/debug/flchain-node" \
+  )
+
+  if [[ ! -x "$FLCHAIN_NODE_BIN" ]]; then
+    echo "Expected node binary at $FLCHAIN_NODE_BIN after build" >&2
+    return 1
+  fi
+}
+
+start_node() {
+  if is_running node; then
+    echo "node already running (pid $(cat "$(pid_file node)"))"
+    return 0
+  fi
+
+  prepare_node_binary
+
+  (
+    cd "$ROOT_DIR"
+    nohup "$FLCHAIN_NODE_BIN" \
       --chain dev \
       --tmp \
       --alice \
@@ -125,7 +149,7 @@ start_node() {
     echo $! >"$(pid_file node)"
   )
   wait_for_node
-  echo "node started (pid $(cat "$(pid_file node)"))"
+  echo "node started (pid $(cat "$(pid_file node)")) using $FLCHAIN_NODE_BIN"
 }
 
 start_aggregator() {
@@ -162,6 +186,7 @@ start_worker() {
       CHAIN_RPC_URL="$NODE_RPC_WS_URL" \
       CHAIN_SIGNER_URI=//Alice \
       CHAIN_SUDO_URI=//Alice \
+      CHAIN_AUTO_SEAL="${CHAIN_AUTO_SEAL:-0}" \
       TASK_ID=0 \
       USE_RUST_VSS=1 \
       AGGREGATOR_URL="$AGGREGATOR_URL" \
@@ -176,6 +201,18 @@ start_worker() {
   echo "$name started (pid $(cat "$(pid_file "$name")"))"
 }
 
+start_workers() {
+  local count="${1:-0}"
+  if [[ "$count" -le 0 ]]; then
+    return 0
+  fi
+
+  local index
+  for ((index = 0; index < count; index++)); do
+    start_worker "worker-${index}"
+  done
+}
+
 smoke_test() {
   start_node
   start_aggregator
@@ -187,6 +224,7 @@ smoke_test() {
       CHAIN_RPC_URL="$NODE_RPC_WS_URL" \
       CHAIN_SIGNER_URI=//Alice \
       CHAIN_SUDO_URI=//Alice \
+      CHAIN_AUTO_SEAL="${CHAIN_AUTO_SEAL:-0}" \
       TASK_ID=0 \
       USE_RUST_VSS=1 \
       AGGREGATOR_URL="$AGGREGATOR_URL" \
@@ -264,11 +302,17 @@ case "$command" in
   up)
     start_node
     start_aggregator
+    start_workers "${2:-${FLCHAIN_WORKER_COUNT:-0}}"
     ;;
   worker)
     start_node
     start_aggregator
     start_worker "${2:-worker-0}"
+    ;;
+  workers)
+    start_node
+    start_aggregator
+    start_workers "${2:-${FLCHAIN_WORKER_COUNT:-4}}"
     ;;
   smoke)
     smoke_test
