@@ -58,12 +58,16 @@ Version tags use the `vX.Y.Z` format.
   `chain/pallets/fl-pow/src/tests.rs` and `chain/runtime/src/lib.rs`.
 - Updated `chain/runtime/build.rs` to use explicit `WasmBuilder` API to
   suppress the `wasm32v1-none` informational warnings from substrate-wasm-builder.
+- Marked production RSA parameter-generation smoke tests as ignored by default so
+  `cargo test --workspace` does not spend minutes generating 2048-bit safe primes.
 
 ### Verified
 
-- `cargo check --workspace` (requires `protobuf-compiler` system package)
-- `cargo test --workspace` — 43 tests, 0 failures, 0 warnings in own code
-- `cd fl && uv run pytest` — 55 passed, 5 skipped (expected: flchain_privacy wheel, torch, substrate-interface)
+- `CARGO_TARGET_DIR=/tmp/flchain-cargo-target cargo check --workspace`
+- `CARGO_TARGET_DIR=/tmp/flchain-cargo-target cargo test --workspace` — 87 passed, 2 ignored
+- `cd fl && .venv/bin/python -m pytest -vv -s` — 76 passed, 6 skipped
+- `docker compose -f docker/docker-compose.yml config`
+- `docker compose -f docker/docker-compose.yml --profile multi-validator --profile multi-worker --profile monitoring config`
 
 ## [v0.1.0] - 2026-03-21
 
