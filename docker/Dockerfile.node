@@ -9,10 +9,11 @@ RUN apt-get update && apt-get install -y \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
-RUN rustup target add wasm32v1-none && rustup component add rust-src
+RUN rustup target add wasm32-unknown-unknown wasm32v1-none \
+    && rustup component add rust-src
 
 WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY chain/ chain/
 COPY privacy/ privacy/
 
