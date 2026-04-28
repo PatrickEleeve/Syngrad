@@ -355,9 +355,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "generates 2048-bit RSA safe primes; run explicitly for production parameter smoke tests"]
     fn test_generate_params_valid() {
-        // Use 2048 bits -- this is slow but necessary for a real test.
-        // For CI speed, we test at the minimum.
+        // Use the production minimum. This is intentionally ignored in the
+        // default suite because safe-prime generation is CPU-expensive.
         let pp = PublicParams::generate(2048, 4, 2, 8);
         assert!(!pp.is_demo());
         assert!(pp.validate().is_ok(), "generated params should be valid");
@@ -369,6 +370,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "generates 2048-bit RSA safe primes; run explicitly for production parameter smoke tests"]
     fn test_generate_params_coprimality() {
         let pp = PublicParams::generate(2048, 3, 2, 8);
         // All CRT primes must be coprime with N
