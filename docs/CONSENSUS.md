@@ -189,7 +189,7 @@ Error (on audit failure): `AuditFailure` → slashing at 15% of stake
 ### Phase 5 — Statistical Anomaly Check (O(1), always)
 
 ```
-norm_deviation = |S - worker_record.avg_norm| 
+norm_deviation = |S - worker_record.avg_norm|
 if norm_deviation > MaxNormDeviationMultiplier * worker_record.std_norm:
     return Err(StatisticalAnomaly)
 ```
