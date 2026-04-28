@@ -108,7 +108,8 @@ declared training is caught with probability 1 − 0.95^k over k epochs.
 - Integer commitments in `QR_N`: `C_S = g^S · h^r mod N`
 - Boudot square decomposition for `R_range` (four-square theorem, auxiliary commitments
   `E_1..E_8`, linked Σ-protocol sub-proofs for square knowledge)
-- Shifted-base Σ-protocol for `R_mod` (quotient knowledge proof, Fiat-Shamir)
+- Shifted-base Σ-protocol for `R_mod` (quotient knowledge proof, Fiat-Shamir),
+  covering both the public `p_0` opening and each shard prime `p_i`
 - CRT share derivation and reconstruction with uniqueness check (`S < P_min`)
 - Full VSS protocol state machine (`Share → Verify → Reconst`)
 - PyO3 bindings exposing `prove_secret`, `verify_commitment`, `PublicParams` to Python

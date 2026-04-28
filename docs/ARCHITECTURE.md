@@ -228,7 +228,7 @@ python scripts/deploy_task.py    # submit training task
 ```
 
 Components started:
-- Substrate node (manual-seal or Aura, `--chain dev`)
+- Substrate node (Aura / DPoS-gated dev consensus, `--chain dev`)
 - Python gRPC aggregator (`AGGREGATOR_PORT=8080`)
 - Python worker (`CHAIN_BACKEND=substrate`, `CHAIN_RPC_URL=ws://localhost:9944`)
 

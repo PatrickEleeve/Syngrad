@@ -20,6 +20,13 @@ Version tags use the `vX.Y.Z` format.
   rewards, and security arguments.
 - **`docker/docker-compose.yml`**: multi-node, multi-worker, and monitoring profiles with
   additional validators, workers, Prometheus, and Grafana.
+- Docker hardening for the local stack: non-root containers, read-only service filesystems,
+  bounded logs, localhost-bound published ports, a monitor service, and Grafana provisioning.
+- `scripts/local_testnet.sh` now supports `FLCHAIN_SKIP_NODE_BUILD=1` and
+  `FLCHAIN_NODE_BIN=/path/to/flchain-node` so repeated local smoke runs can reuse an
+  existing node binary.
+- DPoS genesis candidates can now be seeded from the chain spec, and dev/local configs
+  start with active delegates elected at genesis.
 - **Whitepaper evaluation benchmarks** in `docs/whitepaper/sections/evaluation.tex`.
 
 ### Changed
@@ -35,6 +42,15 @@ Version tags use the `vX.Y.Z` format.
   layers, trust model, implementation status, limitations, and security parameters.
 - Refreshed README and the CLAUDE.md tree comment to match the current codebase: test
   counts, executor, dev consensus, and protoc/WASM build prerequisites.
+- `fl/flchain_fl/chain_client.py` now waits for inclusion on newly authored blocks when
+  `CHAIN_AUTO_SEAL=0`, instead of relying on `substrate-interface` inclusion receipts.
+- `scripts/run_worker.sh`, `scripts/local_testnet.sh`, `scripts/deploy_task.py`, and direct
+  `flchain_fl.worker` substrate runs now default to `CHAIN_AUTO_SEAL=0`; `CHAIN_AUTO_SEAL=1`
+  remains the explicit legacy manual-seal override.
+- `proto/worker.proto` now encodes `masked_norm` as a signed integer so pairwise masks that
+  go negative do not crash worker submission after the on-chain commitment succeeds.
+- `README.md` now reflects the current `WasmExecutor`-based node path, DPoS/Aura dev
+  authoring, and the faster repeat-smoke workflow.
 
 ### Fixed
 

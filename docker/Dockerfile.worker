@@ -2,7 +2,16 @@
 
 FROM python:3.13-slim-bookworm AS privacy-builder
 
-RUN apt-get update && apt-get install -y \
+ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+
+COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
+
+RUN chmod +x /usr/local/bin/configure-apt-mirror && \
+    configure-apt-mirror "${DEBIAN_MIRROR}" "${DEBIAN_SECURITY_MIRROR}" && \
+    apt-get install -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 --fix-missing --no-install-recommends \
     build-essential \
     clang \
     cmake \
@@ -18,25 +27,46 @@ RUN pip install --no-cache-dir maturin
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
+COPY chain/ chain/
 COPY privacy/ privacy/
 
 RUN maturin build -m privacy/python/Cargo.toml --release -o /dist
 
 FROM python:3.13-slim-bookworm
 
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
+ARG PYTORCH_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu
+ARG FLCHAIN_UID=10001
+ARG FLCHAIN_GID=10001
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
+
+RUN chmod +x /usr/local/bin/configure-apt-mirror && \
+    configure-apt-mirror "${DEBIAN_MIRROR}" "${DEBIAN_SECURITY_MIRROR}" && \
+    apt-get install -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 --fix-missing --no-install-recommends \
+        ca-certificates \
+        curl \
+        && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --system --gid "${FLCHAIN_GID}" flchain && \
+    useradd --system --uid "${FLCHAIN_UID}" --gid "${FLCHAIN_GID}" --create-home --home-dir /home/flchain flchain
 
 WORKDIR /app
-COPY fl/ fl/
+COPY --chown=flchain:flchain fl/ fl/
 COPY --from=privacy-builder /dist/*.whl /tmp/privacy/
 
 RUN pip install --no-cache-dir /tmp/privacy/*.whl && \
-    pip install --no-cache-dir -e './fl[substrate,torch]'
+    pip install --no-cache-dir -e './fl[substrate]' && \
+    pip install --no-cache-dir 'numpy>=2.0' && \
+    pip install --no-cache-dir --extra-index-url "${PYTORCH_EXTRA_INDEX_URL}" 'torch>=2.0'
 
-ENV PYTHONPATH=/app/fl
+ENV HOME=/home/flchain \
+    PYTHONPATH=/app/fl
 ENV CHAIN_BACKEND=substrate
 ENV CHAIN_RPC_URL=ws://node:9944
 ENV CHAIN_SIGNER_URI=//Alice
@@ -48,5 +78,7 @@ ENV WORKER_ID=worker-0
 ENV LOCAL_STEPS=50
 ENV MAX_ROUNDS=0
 ENV ROUND_INTERVAL_SECONDS=5
+
+USER flchain:flchain
 
 ENTRYPOINT ["python", "-m", "flchain_fl.worker"]
