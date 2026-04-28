@@ -6,7 +6,26 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
-- No unreleased changes yet.
+### Changed
+
+- Added `[dependency-groups] dev` in `fl/pyproject.toml` (PEP 735) so `uv sync`
+  always installs pytest, hypothesis, and grpcio-tools. Previously, `uv run pytest`
+  fell back to the global pytest tool (Python 3.11), causing the cryptography / grpc
+  test files to be skipped incorrectly.
+- Removed unused `VrfOutput` import from `chain/pallets/fl-pow/src/tests.rs`.
+
+### Fixed
+
+- Removed spurious `unused import: VrfOutput` warnings from
+  `chain/pallets/fl-pow/src/tests.rs` and `chain/runtime/src/lib.rs`.
+- Updated `chain/runtime/build.rs` to use explicit `WasmBuilder` API to
+  suppress the `wasm32v1-none` informational warnings from substrate-wasm-builder.
+
+### Verified
+
+- `cargo check --workspace` (requires `protobuf-compiler` system package)
+- `cargo test --workspace` — 43 tests, 0 failures, 0 warnings in own code
+- `cd fl && uv run pytest` — 55 passed, 5 skipped (expected: flchain_privacy wheel, torch, substrate-interface)
 
 ## [v0.1.0] - 2026-03-21
 
