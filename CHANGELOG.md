@@ -13,6 +13,9 @@ Version tags use the `vX.Y.Z` format.
   fell back to the global pytest tool (Python 3.11), causing the cryptography / grpc
   test files to be skipped incorrectly.
 - Removed unused `VrfOutput` import from `chain/pallets/fl-pow/src/tests.rs`.
+- Refreshed README, `docs/ARCHITECTURE.md`, and the CLAUDE.md tree comment to
+  match the v0.1.0 codebase: current test counts, executor, dev consensus, and
+  protoc/WASM build prerequisites.
 
 ### Fixed
 

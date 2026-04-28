@@ -2,6 +2,11 @@
 
 FLChain is a decentralised compute network where miners earn block rewards by contributing verified gradient updates to global model training instead of computing useless hashes.
 
+The repository has shipped its first deployable single-node stack (`v0.1.0`).
+The protocol still targets hybrid FL-PoW + DPoS consensus; the current dev node
+uses manual-seal block production while the FL-PoW and DPoS pallets are wired
+into the runtime.
+
 ## Layer Diagram
 
 ```

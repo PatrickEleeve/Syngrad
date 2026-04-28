@@ -50,7 +50,7 @@ flchain/
 │   │   ├── src/
 │   │   │   ├── main.rs
 │   │   │   ├── cli.rs
-│   │   │   ├── service.rs             # Service builder (DPoS block authoring + FL-PoW hooks)
+│   │   │   ├── service.rs             # Service builder (manual-seal today; DPoS authoring planned)
 │   │   │   ├── rpc.rs                 # Custom RPC endpoints
 │   │   │   └── chain_spec.rs          # Genesis config (testnet / devnet)
 │   │   └── Cargo.toml

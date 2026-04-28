@@ -17,14 +17,14 @@ A deployable single-node stack is available via `scripts/local_testnet.sh`
 
 | Component | Status | Tests |
 |---|---|---|
-| `privacy/` — VSS, NIZK, secure aggregation, DP | Done | 2 |
+| `privacy/` — VSS, NIZK, secure aggregation, DP | Done | 13 unit + 2 integration |
 | `chain/pallets/fl-pow/` — FRAME pallet, on-chain NIZK verification | Done | 6 |
 | `chain/pallets/task-registry/` — task lifecycle, shard scheduler | Done | 5 |
 | `chain/pallets/rewards/` — Shapley weights, slashing, reputation | Done | 5 |
 | `chain/pallets/dpos/` — DPoS pallet, election, rotation | Partial | 6 |
 | `chain/runtime/` — `construct_runtime!`, runtime APIs, WASM blob | Done | 6 |
 | `chain/node/` — Substrate node binary (manual-seal) | Done | — |
-| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 48 passed / 6 skipped |
+| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 41 passed / 7 skipped |
 
 ### Development Phases
 
@@ -38,8 +38,10 @@ Phase 4  Hardening           [##--------] ~20% (test suite done; Byzantine + IPF
 ### Known Gaps
 
 - **DPoS block authoring**: The DPoS pallet handles delegate election and slot rotation, but the node still uses manual-seal instead of timed delegate slots. Acceptable for dev/testnet; production needs BABE-style slot integration.
+- **Docker / multi-node testnet**: Docker files are present and aligned for the single-node stack; multi-node image builds still need validation in an environment with Docker available.
 - **Pure-Python VSS fallback**: The in-Python Σ-protocol path uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path.
 - **Dev-chain nonce**: The runtime uses `LenientCheckNonce` so first-use accounts can submit extrinsics without a Balances pallet. Not suitable for production (no fee/spam protection).
+- **Node-side workspace build**: Full workspace builds require `protoc` and the configured WASM targets; pallet and privacy crates can be checked/tested without either.
 - **RSA trusted setup**: The VSS scheme requires honest safe-prime generation for the RSA modulus. See `docs/PRIVACY.md` for migration paths.
 
 ## Layout
