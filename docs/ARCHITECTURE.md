@@ -1,13 +1,12 @@
 # FLChain Architecture
 
-FLChain is a decentralised compute network where miners earn block rewards by contributing verified gradient updates to global model training instead of computing useless hashes.
+FLChain is a decentralized compute network that replaces Proof-of-Work hash computation
+with useful Federated Learning training tasks.  This document describes the system
+architecture, component interactions, and design decisions.
 
-The repository has shipped its first deployable single-node stack (`v0.1.0`).
-The protocol still targets hybrid FL-PoW + DPoS consensus; the current dev node
-uses manual-seal block production while the FL-PoW and DPoS pallets are wired
-into the runtime.
+---
 
-## Layer Diagram
+## System Layers
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -17,115 +16,260 @@ into the runtime.
 │  Layer 3: Coordination                                  │
 │  Task scheduler · Secure aggregator · Validator pool    │
 ├─────────────────────────────────────────────────────────┤
-│  Layer 2: Blockchain                                     │
-│  FL-PoW consensus · FRAME pallets · State ledger        │
+│  Layer 2: Blockchain                                    │
+│  FL-PoW consensus · Smart contracts · State ledger      │
 ├─────────────────────────────────────────────────────────┤
-│  Layer 1: Compute Nodes                                  │
+│  Layer 1: Compute Nodes                                 │
 │  GPU workers · CPU workers · Edge devices · Storage     │
 ├─────────────────────────────────────────────────────────┤
-│  Layer 0: Private Data Silos                             │
+│  Layer 0: Private Data Silos                            │
 │  Hospitals · Banks · IoT · Enterprises (data in-situ)   │
 └─────────────────────────────────────────────────────────┘
 ```
 
-## Dual-Track Consensus
+---
 
-Two consensus tracks run asynchronously and synchronise at epoch boundaries (every 200 blocks, ≈ 10 minutes).
+## Component Map
 
-| Property | DPoS Track | FL-PoW Track |
+### Blockchain Node (`chain/`)
+
+Built on [Substrate](https://substrate.io/) (Polkadot SDK).  All consensus logic lives in
+custom FRAME pallets compiled to WASM; the node binary wraps the standard Substrate service.
+
+```
+chain/
+├── node/                   # Binary: CLI, networking, RPC, block authoring
+│   └── src/
+│       ├── main.rs         # Entry point
+│       ├── cli.rs          # Argument parsing (subcommands: run, key, purge-chain)
+│       ├── service.rs      # Service builder: Aura block authoring + networking
+│       ├── rpc.rs          # Custom JSON-RPC endpoints (manual-seal control)
+│       └── chain_spec.rs   # Genesis configuration (dev / local-testnet presets)
+│
+├── runtime/                # WASM runtime (deterministic, forklessly upgradeable)
+│   └── src/lib.rs          # construct_runtime! — all pallets composed here
+│
+└── pallets/
+    ├── fl-pow/             # FL-PoW consensus: commitment storage + NIZK verification
+    ├── task-registry/      # Training task lifecycle: create → assign → complete
+    ├── rewards/            # Token economics: Shapley rewards + slashing + reputation
+    └── dpos/               # DPoS: delegate election + round-robin slot rotation
+```
+
+#### Pallets Summary
+
+| Pallet | Responsibility | Key extrinsics |
 |---|---|---|
-| Purpose | Block production, tx ordering | Compute contribution proof |
-| Cycle time | ~3 s (block) | ~30 s (training round) |
-| Participants | 21 elected delegates | All registered workers |
-| Finality | GRANDPA-style (manual-seal in dev) | Per-epoch aggregation |
-| Output | Finalized block | Verified gradient commitment |
+| `fl-pow` | Accept and verify gradient commitments (VSS NIZKs) | `submit_commitment`, `set_public_params`, `update_worker_record` |
+| `task-registry` | Task lifecycle management, shard assignment | `create_task`, `assign_task`, `register_worker`, `complete_task` |
+| `rewards` | Compute rewards, slash misbehaving workers | `fund_account`, `distribute_rewards`, `slash_account` |
+| `dpos` | Elect block-producing delegates | `register_candidate`, `run_election`, `rotate_slot` |
 
-## Component Status
+### Privacy Library (`privacy/`)
 
-### Rust Crates (`chain/` + `privacy/`)
+Pure Rust crate (no `unsafe`, no `std` required for core logic).  Implements the VSS
+scheme from *"A Proof System for Rings"* (Chen, Guo, Liu, 2025).
 
-| Crate | Path | Status | Notes |
-|---|---|---|---|
-| `flchain-privacy` | `privacy/` | ✅ Complete | Integer commitments over QR_N, Boudot range proofs, shifted-base mod proofs, VSS protocol, DP noise, secure agg helpers |
-| `flchain-privacy-python` | `privacy/python/` | ✅ Complete | PyO3 bindings exposing PublicParams, commitment generation, proof generation/verification to Python |
-| `flchain-fl-pow` | `chain/pallets/fl-pow/` | ✅ Complete | On-chain NIZK verification (R_range + R_mod), adaptive difficulty, VRF audit selection, gradient commitment storage |
-| `flchain-task-registry` | `chain/pallets/task-registry/` | ✅ Complete | Task CRUD, worker capability tracking, stake-weighted shard assignment |
-| `flchain-rewards` | `chain/pallets/rewards/` | ✅ Complete | Shapley contribution weights, six slashing conditions, EMA reputation scoring |
-| `flchain-dpos` | `chain/pallets/dpos/` | ✅ Complete | Delegate candidate registry, stake-weighted top-N election, round-robin slot rotation |
-| `flchain-runtime` | `chain/runtime/` | ✅ Complete | `construct_runtime!` with all four pallets + Sudo; WASM blob built by `substrate-wasm-builder` |
-| `flchain-node` | `chain/node/` | ✅ Complete | Substrate node binary; manual-seal consensus for dev/testnet; WasmExecutor |
+```
+privacy/src/
+├── commitment/             # Integer commitments: C_S = g^S · h^r mod N
+├── vss/                    # VSS protocol: Share → Verify → Reconst
+├── nizk/                   # Σ-protocols + Fiat-Shamir: R_range, R_mod
+├── secure_agg/             # Bonawitz pairwise masking + threshold shares
+└── dp/                     # Gaussian noise generation + RDP accountant
 
-### Python Packages (`fl/`)
+privacy/python/             # PyO3 / maturin bindings (exposes PublicParams,
+                            # prove_secret, verify_commitment to Python)
+```
 
-| Module | Path | Status | Notes |
-|---|---|---|---|
-| Worker daemon | `fl/flchain_fl/worker.py` | ✅ Complete | Full training loop: DP-SGD, VSS commitment, masked gradient, multi-round |
-| Local trainer | `fl/flchain_fl/trainer.py` | ✅ Complete | PyTorch SGD with per-sample gradient clipping |
-| VSS prover | `fl/flchain_fl/vss_prover.py` | ✅ Complete | Python fallback + Rust/PyO3 backend auto-selected at runtime |
-| Gradient quantizer | `fl/flchain_fl/gradient_quantizer.py` | ✅ Complete | float → fixed-point integer, deterministic, configurable precision |
-| Differential privacy | `fl/flchain_fl/dp.py` | ✅ Complete | Opacus DP-SGD wrapper, RDP accountant for epsilon tracking |
-| Secure aggregation | `fl/flchain_fl/secure_agg.py` | ✅ Complete | Bonawitz pairwise masking (semi-honest; VSS pre-validates inputs) |
-| Aggregator server | `fl/flchain_fl/aggregator.py` | ✅ Complete | gRPC service; worker registration, masked input collection, unmasking phase |
-| Chain client | `fl/flchain_fl/chain_client.py` | ✅ Complete | Substrate RPC bridge; in-memory fallback for tests |
-| Flower strategy | `fl/flchain_fl/strategy.py` | ✅ Complete | FedAvgChain: Shapley-weighted aggregation, on-chain commitment gate |
-| IPFS client | `fl/flchain_fl/ipfs_client.py` | ✅ Complete | `ipfshttpclient` with automatic `LocalFileStorage` fallback |
-| Model sharding | `fl/flchain_fl/model_sharding.py` | ✅ Complete | Pipeline-parallel shard spec; 7B → 4 shards, 70B → 8 shards |
-| Model registry | `fl/models/registry.py` | ✅ Complete | Hash → architecture mapping; `demo-gpt-7b` registered |
-| Config | `fl/flchain_fl/config.py` | ✅ Complete | Typed config with env-var overrides |
+The `fl-pow` pallet links against `privacy` at compile time to run on-chain NIZK
+verification.  The Python worker links against `privacy/python` at runtime via the
+`flchain_privacy` wheel built with `maturin`.
 
-### Infrastructure
+### FL Engine (`fl/`)
 
-| Component | Path | Status | Notes |
-|---|---|---|---|
-| Protobuf definitions | `proto/` | ✅ Complete | 4 `.proto` files covering all message types; Python stubs generated |
-| Docker node image | `docker/Dockerfile.node` | ✅ Ready | Multi-stage build; Rust 1.93 stable; `wasm32-unknown-unknown` target |
-| Docker worker image | `docker/Dockerfile.worker` | ✅ Ready | Python 3.13; maturin builds PyO3 wheel in builder stage |
-| Docker aggregator image | `docker/Dockerfile.aggregator` | ✅ Ready | Python 3.13 slim |
-| Docker Compose | `docker/docker-compose.yml` | ✅ Ready | node + aggregator + worker; health checks; named volume |
-| Testnet script | `scripts/local_testnet.sh` | ✅ Working | Host-based orchestration; smoke tests; no Docker dependency |
-| Task deploy script | `scripts/deploy_task.py` | ✅ Working | Submits training task via Substrate RPC |
-| Monitor script | `scripts/monitor.py` | ✅ Working | Prometheus queries + worker heartbeat dashboard |
-| Benchmark script | `scripts/benchmark.py` | ✅ Working | Throughput, latency, and privacy budget profiling |
+Python 3.11+ package (`flchain_fl`).  Each component is independently testable.
 
-### Simulation (`simulation/`)
+```
+fl/flchain_fl/
+├── worker.py           # Worker daemon: register → train → commit → aggregate
+├── aggregator.py       # gRPC aggregation server (SecureAggregator + AggregatorGrpcServer)
+├── trainer.py          # LocalTrainer: PyTorch training loop + DP-SGD (Opacus)
+├── chain_client.py     # Substrate RPC bridge: submit extrinsics, query state
+├── vss_prover.py       # VSS commitment + proof generation (Python + Rust path)
+├── gradient_quantizer.py  # float32 gradient norm → fixed-point integer S
+├── secure_agg.py       # Bonawitz pairwise masking protocol
+├── dp.py               # Opacus DP-SGD wrapper + DPConfig
+├── strategy.py         # FedAvgChain: Shapley-weighted aggregation + IPFS upload
+├── model_sharding.py   # PipelineParallelism: layer partitioning + shard management
+├── ipfs_client.py      # IPFS upload/download (falls back to LocalFileStorage)
+├── data_loader.py      # Privacy-preserving batched data loading
+└── config.py           # Global hyperparameters and network config
+```
 
-| Script | Status |
+### gRPC / Protobuf (`proto/`)
+
+Four `.proto` files define the wire protocol between components:
+
+| File | Purpose |
 |---|---|
-| `sim_consensus.py` | ✅ FL-PoW round completion times with adaptive difficulty |
-| `sim_incentives.py` | ✅ Game-theoretic equilibrium, Shapley reward distribution |
-| `sim_convergence.py` | ✅ Model convergence under Byzantine workers |
-| `sim_privacy_budget.py` | ✅ RDP epsilon accumulation across epochs |
-| `notebooks/analysis.ipynb` | ✅ Parameter sweeps and visualisation |
+| `flchain.proto` | Core types: `WorkerCapability`, `ModelSpec`, `TaskStatus` |
+| `worker.proto` | Worker ↔ Aggregator: `RegisterWorker`, `SubmitGradient`, `Heartbeat` |
+| `chain.proto` | Chain ↔ FL bridge: `CommitmentSubmission`, `EpochResult` |
+| `task.proto` | Task submission and status queries |
 
-## Key Data Flows
+Generated stubs (`fl/flchain_fl/proto/`) are committed so the package works without a
+local `protoc` installation.
 
-### Task Submission → Gradient Commitment
+---
 
-```
-Task creator  → deploy_task.py       → Substrate RPC  → task-registry pallet
-Worker        → get_shard_assignment → chain_client   → task-registry pallet
-Worker        → train_local()        → PyTorch + DP   → gradient vector
-Worker        → vss_prover.commit()  → Rust PyO3      → (C_S, π_range, π_mod)
-Worker        → submit_commitment()  → chain_client   → fl-pow pallet
-fl-pow pallet → verify_commitment()  → verify_range_proof + verify_mod_proof
-fl-pow pallet → VRF audit (5%)       → schedule_audit()
-```
-
-### Secure Aggregation
+## Data Flow: Single Training Epoch
 
 ```
-Worker     → SecureAggClient.register()          → gRPC aggregator
-Worker     → X25519 key exchange                 → all peers
-Worker     → masked_gradient = g_i + Σ PRG(k_ij) → aggregator
-Aggregator → collect all masked inputs           → sum → masks cancel
-Aggregator → Σ g_i / n                           → FedAvgChain strategy
-Strategy   → upload_checkpoint()                 → IPFS / LocalFileStorage
-Strategy   → record_checkpoint()                 → chain_client
+Task submitter
+    │  create_task(model_spec, crt_primes, num_shards, min_steps)
+    ▼
+TaskRegistry pallet                    (on-chain)
+    │  assign_task() → ShardAssignment per worker
+    ▼
+Worker daemon                          (off-chain Python)
+    │  1. Pull shard weights from IPFS (model_cid)
+    │  2. Train k steps with DP-SGD on local data
+    │  3. Quantize gradient norm: S = int(‖∇‖ * 2^bits)
+    │  4. Lift: S_lifted = S + u * p_0
+    │  5. Commit: C_S = g^S_lifted · h^r mod N
+    │  6. Prove: π_range (Boudot), π_mod (Σ-protocol)
+    │  7. submit_commitment(C_S, π_range, π_mod, S_lifted, ...) → on-chain
+    │  8. submit_masked_gradient(g_i + mask) → aggregator gRPC
+    ▼
+FL-PoW pallet                          (on-chain NIZK verification)
+    │  Phase 1: structural checks (model hash, num_steps)
+    │  Phase 2: verify π_range via Boudot sub-proofs
+    │  Phase 3: verify π_mod via Σ-protocol equation
+    │  Phase 4: VRF audit selection (5%)
+    │  Phase 5: statistical anomaly check (norm deviation)
+    │  → store in VerifiedCommitments[task_id]
+    ▼
+SecureAggregator                       (off-chain Python gRPC server)
+    │  Collect masked inputs from surviving workers (≥ ⌈2n/3⌉)
+    │  Unmask dropped workers via threshold shares
+    │  Σ masked_inputs → Σ g_i (masks cancel)
+    │  Upload new checkpoint to IPFS → new_cid
+    ▼
+Rewards pallet                         (on-chain)
+    │  Shapley value approximation (permutation sampling)
+    │  R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
+    │  distribute_rewards / slash_account
+    ▼
+Next epoch begins
 ```
 
-## Known Limitations
+---
 
-- **Block authoring**: Dev node uses manual-seal (instant sealing) rather than DPoS delegate slots with timed intervals. For production, integrate BABE-style slot authoring using `ActiveDelegates` from the DPoS pallet.
-- **Lenient nonce check**: The runtime uses `LenientCheckNonce` so first-use accounts can submit extrinsics without a Balances pallet. Production deployments should require stake/balance to prevent spam.
-- **RSA trusted setup**: The VSS scheme requires honest generation of the RSA modulus N = P'Q'. Mitigate with distributed RSA key generation (Boneh-Franklin) or migrate to Class Groups (no trusted setup). See `docs/PRIVACY.md`.
-- **Scalar-only commitment**: Workers commit to the gradient *norm* (scalar), not the full gradient vector. Full-vector privacy is delegated to the pairwise-masking secure aggregation layer.
+## Consensus: DPoS + FL-PoW Hybrid
+
+Two tracks run asynchronously and synchronise at **epoch** boundaries.
+
+### DPoS Track (block production)
+
+- **Delegate election**: top-21 by stake weight, run each epoch via `Dpos::run_election`
+- **Block authoring**: Aura slot-based (3 s/slot, round-robin among delegates)
+- **Finality**: GRANDPA BFT (instant finality for blocks in BFT range)
+- **Purpose**: fast transaction ordering (task dispatch, reward settlement, governance)
+
+### FL-PoW Track (compute verification)
+
+- **Participants**: all registered workers
+- **Cycle**: one round per epoch (~10 min = 200 DPoS blocks)
+- **Work**: `k` local SGD steps (adaptive, targeting 30 s/round)
+- **Proof**: VSS integer commitment + Σ-protocol NIZKs (on-chain verified)
+- **Purpose**: cryptographic proof of useful compute contribution
+
+### Why Hybrid?
+
+Pure FL-PoW limits TPS to the training round frequency (~1 block/30 s).  DPoS handles
+high-frequency transactions at 3 s while FL-PoW completes at its natural cadence.  The
+decoupling also means a stalled training task never halts block production.
+
+---
+
+## Cryptographic Stack
+
+```
+Gradient norm (float)
+    │  gradient_quantizer.py
+    ▼
+Quantized integer S  (32-bit fixed-point)
+    │  vss_prover.py / privacy/src/vss/share.rs
+    ▼
+Lifted integer S_lifted = S + u·p_0
+    │  privacy/src/commitment/integer_commit.rs
+    ▼
+Integer commitment  C_S = g^S_lifted · h^r mod N  (2048-bit RSA group)
+    │  privacy/src/nizk/range_proof.rs    →  π_range
+    │  privacy/src/nizk/mod_proof.rs      →  π_mod
+    ▼
+On-chain NIZK transcript
+    │  chain/pallets/fl-pow/src/verification.rs
+    ▼
+Verified commitment stored on-chain
+```
+
+---
+
+## Deployment
+
+### Single-node Dev Stack (current default)
+
+```bash
+scripts/local_testnet.sh up      # node + aggregator
+scripts/local_testnet.sh worker  # one worker
+python scripts/deploy_task.py    # submit training task
+```
+
+Components started:
+- Substrate node (manual-seal or Aura, `--chain dev`)
+- Python gRPC aggregator (`AGGREGATOR_PORT=8080`)
+- Python worker (`CHAIN_BACKEND=substrate`, `CHAIN_RPC_URL=ws://localhost:9944`)
+
+### Multi-node Testnet (Docker Compose)
+
+```bash
+cd docker && docker compose up -d
+```
+
+Starts:
+- 1 Substrate validator node (alice, Aura authority)
+- 1 gRPC aggregator
+- 1 worker (configurable via `docker compose scale worker=N`)
+
+For a full 21-delegate DPoS testnet, run multiple node instances with `--bob`, `--charlie`,
+etc. and connect them via `--bootnodes`.  The `local_testnet.sh` script handles this for
+up to 4 validators.
+
+### Production Checklist
+
+- [ ] Replace demo RSA parameters with distributed key generation (Boneh-Franklin MPC)
+- [ ] Configure IPFS nodes with adequate pinning/storage
+- [ ] Set `target_epsilon` and `noise_multiplier` per privacy budget policy
+- [ ] Enable Prometheus scraping (`--prometheus-external`)
+- [ ] Set `--max-runtime-instances` and `--wasm-execution Compiled` for throughput
+- [ ] Use a dedicated keystore (not `--alice` dev key)
+- [ ] Review `AUDIT_PROBABILITY` and `SLASH_FRACTION` for economic parameters
+
+---
+
+## Technology Choices
+
+| Component | Technology | Rationale |
+|---|---|---|
+| Blockchain | Substrate (Polkadot SDK) | Pallet modularity; WASM forkless upgrades; future parachain path |
+| Consensus | DPoS (Aura slots) + FL-PoW | Fast tx finality decoupled from training cycle |
+| VSS / NIZKs | Integer commitments over QR_N + Σ-protocols | No trusted setup per circuit; ~25x faster than EZKL/Groth16 |
+| FL framework | Custom gRPC strategy | Shapley weighting; chain-aware filtering; avoids Flower's round-trip latency |
+| Training | PyTorch + DeepSpeed (optional) | Industry standard; GPU + CPU fallback |
+| DP | Opacus | DP-SGD + RDP accountant; PyTorch integration |
+| Secure aggregation | Bonawitz protocol (semi-honest) | VSS pre-validation removes need for malicious-secure variant |
+| Model storage | IPFS + local fallback | Content-addressed; decentralised; fallback for dev |
+| P2P networking | libp2p (Substrate built-in) | Battle-tested; supports multiple transports |
+| Serialization | SCALE (on-chain) + Protobuf (FL) | SCALE for deterministic on-chain encoding; Protobuf for gRPC |

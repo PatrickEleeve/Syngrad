@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
-use futures::channel::mpsc;
 use sc_basic_authorship::ProposerFactory;
 use sc_consensus::LongestChain;
-use sc_consensus_manual_seal::{ManualSealParams, import_queue, run_manual_seal};
+use sc_consensus_aura::{ImportQueueParams, StartAuraParams, SlotProportion};
 use sc_executor::WasmExecutor;
 use sc_network::{Litep2pNetworkBackend, config::FullNetworkConfiguration, service::NotificationMetrics};
 use sc_service::{
     Configuration, PartialComponents, TFullBackend, TFullClient, TaskManager,
 };
+use sp_consensus_aura::sr25519::AuthorityPair as AuraPair;
 use sp_runtime::traits::Block as BlockT;
 
 pub type Block = flchain_runtime::Block;
@@ -52,11 +52,29 @@ pub fn new_partial(
         .build(),
     );
 
-    let import_queue = import_queue(
-        Box::new(client.clone()),
-        &task_manager.spawn_essential_handle(),
-        config.prometheus_config.as_ref().map(|cfg| &cfg.registry),
-    );
+    let slot_duration = sc_consensus_aura::slot_duration(&*client)?;
+
+    let import_queue = sc_consensus_aura::import_queue::<AuraPair, _, _, _, _, _>(
+        ImportQueueParams {
+            block_import: client.clone(),
+            justification_import: None,
+            client: client.clone(),
+            create_inherent_data_providers: move |_, ()| async move {
+                let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
+                let slot =
+                    sp_consensus_aura::inherents::InherentDataProvider::from_timestamp_and_slot_duration(
+                        *timestamp,
+                        slot_duration,
+                    );
+                Ok((slot, timestamp))
+            },
+            spawner: &task_manager.spawn_essential_handle(),
+            registry: config.prometheus_config.as_ref().map(|cfg| &cfg.registry),
+            check_for_equivocation: Default::default(),
+            telemetry: None,
+            compatibility_mode: Default::default(),
+        },
+    )?;
 
     Ok(PartialComponents {
         client,
@@ -103,9 +121,6 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
             metrics,
         })?;
 
-    let (command_sink, commands_stream) = mpsc::channel(16);
-    let rpc_command_sink = command_sink.clone();
-
     sc_service::spawn_tasks(sc_service::SpawnTasksParams {
         config,
         client: client.clone(),
@@ -114,15 +129,13 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
         keystore: keystore_container.keystore(),
         transaction_pool: transaction_pool.clone(),
         rpc_builder: Box::new(move |_| {
-            crate::rpc::create_full(crate::rpc::FullDeps {
-                command_sink: rpc_command_sink.clone(),
-            })
-            .map_err(Into::into)
+            crate::rpc::create_full()
+                .map_err(Into::into)
         }),
         network,
         system_rpc_tx,
         tx_handler_controller,
-        sync_service,
+        sync_service: sync_service.clone(),
         telemetry: None,
         tracing_execute_block: None,
     })?;
@@ -136,20 +149,39 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
             None,
         );
 
-        task_manager.spawn_essential_handle().spawn(
-            "manual-seal",
-            Some("block-authoring"),
-            run_manual_seal(ManualSealParams {
-                block_import: client.clone(),
-                env: proposer_factory,
-                client,
-                pool: transaction_pool,
-                commands_stream,
+        let slot_duration = sc_consensus_aura::slot_duration(&*client)?;
+
+        let aura = sc_consensus_aura::start_aura::<AuraPair, _, _, _, _, _, _, _, _, _, _>(
+            StartAuraParams {
+                slot_duration,
+                client: client.clone(),
                 select_chain,
-                consensus_data_provider: None,
-                create_inherent_data_providers: |_, _| async { Ok(()) },
-            }),
-        );
+                block_import: client.clone(),
+                proposer_factory,
+                create_inherent_data_providers: move |_, ()| async move {
+                    let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
+                    let slot =
+                        sp_consensus_aura::inherents::InherentDataProvider::from_timestamp_and_slot_duration(
+                            *timestamp,
+                            slot_duration,
+                        );
+                    Ok((slot, timestamp))
+                },
+                force_authoring: false,
+                backoff_authoring_blocks: Option::<()>::None,
+                keystore: keystore_container.keystore(),
+                sync_oracle: sync_service.clone(),
+                justification_sync_link: sync_service.clone(),
+                block_proposal_slot_portion: SlotProportion::new(2f32 / 3f32),
+                max_block_proposal_slot_portion: None,
+                telemetry: None,
+                compatibility_mode: Default::default(),
+            },
+        )?;
+
+        task_manager
+            .spawn_essential_handle()
+            .spawn_blocking("aura", Some("block-authoring"), aura);
     }
 
     Ok(task_manager)

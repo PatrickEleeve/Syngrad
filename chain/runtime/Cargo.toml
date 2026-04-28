@@ -16,6 +16,7 @@ flchain-fl-pow = { path = "../pallets/fl-pow", default-features = false }
 flchain-rewards = { path = "../pallets/rewards", default-features = false }
 flchain-task-registry = { path = "../pallets/task-registry", default-features = false }
 pallet-sudo.workspace = true
+sp-consensus-aura = { workspace = true, features = ["serde"] }
 scale-info.workspace = true
 serde_json.workspace = true
 sp-api.workspace = true
@@ -50,6 +51,7 @@ std = [
     "flchain-rewards/std",
     "flchain-task-registry/std",
     "pallet-sudo/std",
+    "sp-consensus-aura/std",
     "scale-info/std",
     "serde_json/std",
     "sp-api/std",

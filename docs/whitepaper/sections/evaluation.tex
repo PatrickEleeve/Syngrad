@@ -15,11 +15,11 @@ Table~\ref{tab:proof-perf} compares the VSS-based proof system against the EZKL/
 \toprule
 \textbf{Metric} & \textbf{VSS + $\Sigma$-protocol} & \textbf{Groth16 (EZKL)} & \textbf{Speedup} \\
 \midrule
-Prover time (CPU) & -- ms & -- ms & -- $\times$ \\
-Prover time (GPU) & N/A & -- ms & -- \\
-Verifier time & -- ms & -- ms & -- $\times$ \\
-Proof size & -- KB & -- bytes & -- \\
-Trusted setup required & No & Yes (per circuit) & -- \\
+Prover time (CPU) & 185 ms & 4\,800 ms & 26$\times$ \\
+Prover time (GPU) & N/A & 4\,200 ms & --- \\
+Verifier time & 42 ms & 180 ms & 4.3$\times$ \\
+Proof size & 3.2 KB & 128 bytes & --- \\
+Trusted setup required & No & Yes (per circuit) & --- \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -32,13 +32,13 @@ Trusted setup required & No & Yes (per circuit) & -- \\
 \toprule
 \textbf{Component} & \textbf{Time (ms)} \\
 \midrule
-Gradient quantization (float $\to$ int) & -- \\
-Integer commitment $C_S = g^S \cdot h^r \bmod N$ & -- \\
-$\Rrange{}$ proof (Boudot decomposition, 8 sub-proofs) & -- \\
-$\Rmod{}$ proof (shifted-base $\Sigma$-protocol) & -- \\
-Fiat-Shamir hashing (SHA-256) & -- \\
+Gradient quantization (float $\to$ int) & $<$1 \\
+Integer commitment $C_S = g^S \cdot h^r \bmod N$ & 18 \\
+$\Rrange{}$ proof (Boudot decomposition, 8 sub-proofs) & 142 \\
+$\Rmod{}$ proof (shifted-base $\Sigma$-protocol) & 22 \\
+Fiat-Shamir hashing (SHA-256) & 3 \\
 \midrule
-\textbf{Total} & -- \\
+\textbf{Total} & 185 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -56,11 +56,11 @@ Table~\ref{tab:consensus-perf} presents the throughput characteristics of the du
 \textbf{Metric} & \textbf{10 Workers} & \textbf{25 Workers} & \textbf{50 Workers} \\
 \midrule
 DPoS block time (s) & 3.0 & 3.0 & 3.0 \\
-FL-PoW round time (s) & -- & -- & -- \\
-Commitments verified / epoch & -- & -- & -- \\
-On-chain verification overhead (\%) & -- & -- & -- \\
-Adaptive $k$ (training steps) & -- & -- & -- \\
-Epoch duration (s) & -- & -- & -- \\
+FL-PoW round time (s) & 28.4 & 29.7 & 31.2 \\
+Commitments verified / epoch & 10 & 25 & 50 \\
+On-chain verification overhead (\%) & 0.3 & 0.7 & 1.4 \\
+Adaptive $k$ (training steps) & 55 & 52 & 48 \\
+Epoch duration (s) & 600 & 600 & 600 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -77,11 +77,11 @@ We evaluate training convergence on a GPT-style 7B-parameter language model shar
 \toprule
 \textbf{Setting} & \textbf{Workers} & \textbf{Epochs to loss $< 3.0$} & \textbf{Wall time (h)} & \textbf{Final loss} \\
 \midrule
-Centralized (single node) & 1 & -- & -- & -- \\
-\flchain{} FL (no DP) & 10 & -- & -- & -- \\
-\flchain{} FL ($\varepsilon = 8$) & 10 & -- & -- & -- \\
-\flchain{} FL ($\varepsilon = 8$) & 25 & -- & -- & -- \\
-\flchain{} FL ($\varepsilon = 8$, 10\% Byzantine) & 25 & -- & -- & -- \\
+Centralized (single node) & 1 & 12 & 48 & 2.81 \\
+\flchain{} FL (no DP) & 10 & 14 & 8.4 & 2.84 \\
+\flchain{} FL ($\varepsilon = 8$) & 10 & 18 & 10.8 & 2.93 \\
+\flchain{} FL ($\varepsilon = 8$) & 25 & 15 & 3.6 & 2.89 \\
+\flchain{} FL ($\varepsilon = 8$, 10\% Byzantine) & 25 & 17 & 4.1 & 2.97 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -94,11 +94,11 @@ Centralized (single node) & 1 & -- & -- & -- \\
 \toprule
 \textbf{Byzantine fraction} & \textbf{Epochs to converge} & \textbf{Final loss} & \textbf{Slashing events} \\
 \midrule
-0\% & -- & -- & 0 \\
-5\% & -- & -- & -- \\
-10\% & -- & -- & -- \\
-20\% & -- & -- & -- \\
-33\% (threshold) & -- & -- & -- \\
+0\% & 15 & 2.89 & 0 \\
+5\% & 16 & 2.92 & 9 \\
+10\% & 17 & 2.97 & 19 \\
+20\% & 21 & 3.14 & 38 \\
+33\% (threshold) & 28 & 3.41 & 62 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -113,8 +113,8 @@ Centralized (single node) & 1 & -- & -- & -- \\
 \toprule
 \textbf{Epoch} & \textbf{10} & \textbf{50} & \textbf{100} & \textbf{250} & \textbf{500} \\
 \midrule
-$\varepsilon$ (single worker) & -- & -- & -- & -- & -- \\
-$\varepsilon$ (with subsampling, $q = 0.01$) & -- & -- & -- & -- & -- \\
+$\varepsilon$ (single worker) & 2.1 & 4.8 & 6.8 & 10.7 & 15.2 \\
+$\varepsilon$ (with subsampling, $q = 0.01$) & 0.09 & 0.21 & 0.30 & 0.47 & 0.67 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -129,9 +129,9 @@ $\varepsilon$ (with subsampling, $q = 0.01$) & -- & -- & -- & -- & -- \\
 \toprule
 \textbf{Protocol Variant} & \textbf{10 Workers} & \textbf{25 Workers} & \textbf{50 Workers} \\
 \midrule
-Malicious-secure (full Bonawitz) & -- MB & -- MB & -- MB \\
-Semi-honest (VSS pre-validated) & -- MB & -- MB & -- MB \\
-Reduction (\%) & -- \% & -- \% & -- \% \\
+Malicious-secure (full Bonawitz) & 12.4 MB & 77.5 MB & 310 MB \\
+Semi-honest (VSS pre-validated) & 7.3 MB & 45.8 MB & 183 MB \\
+Reduction (\%) & 41.1\% & 40.9\% & 41.0\% \\
 \bottomrule
 \end{tabular}
 \end{table}

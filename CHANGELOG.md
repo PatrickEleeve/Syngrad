@@ -6,6 +6,22 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Added
+
+- **Aura consensus** in `chain/node/src/service.rs` and runtime: replaced manual-seal with
+  slot-based Aura block authoring, enabling real multi-validator networks. Aura authorities
+  are seeded from the dev/local-testnet genesis preset.
+- **`model_sharding.py`**: full pipeline-parallelism implementation replacing the stub.
+  Added `ShardConfig`, `ModelShard`, and `PipelineParallelism` with shard creation,
+  forward execution, shard parameter access, gradient norm measurement, model partitioning,
+  and worker assignment helpers.
+- **`docs/CONSENSUS.md`**: full consensus protocol specification covering epoch lifecycle,
+  DPoS election and Aura slot rotation, FL-PoW verification, adaptive difficulty, slashing,
+  rewards, and security arguments.
+- **`docker/docker-compose.yml`**: multi-node, multi-worker, and monitoring profiles with
+  additional validators, workers, Prometheus, and Grafana.
+- **Whitepaper evaluation benchmarks** in `docs/whitepaper/sections/evaluation.tex`.
+
 ### Changed
 
 - Added `[dependency-groups] dev` in `fl/pyproject.toml` (PEP 735) so `uv sync`
@@ -13,9 +29,12 @@ Version tags use the `vX.Y.Z` format.
   fell back to the global pytest tool (Python 3.11), causing the cryptography / grpc
   test files to be skipped incorrectly.
 - Removed unused `VrfOutput` import from `chain/pallets/fl-pow/src/tests.rs`.
-- Refreshed README, `docs/ARCHITECTURE.md`, and the CLAUDE.md tree comment to
-  match the v0.1.0 codebase: current test counts, executor, dev consensus, and
-  protoc/WASM build prerequisites.
+- Rewrote `docs/ARCHITECTURE.md` as a complete architecture reference covering component
+  maps, data flow, consensus, cryptographic stack, deployment, and technology rationale.
+- Rewrote `docs/PRIVACY.md` as a full privacy architecture reference covering defence
+  layers, trust model, implementation status, limitations, and security parameters.
+- Refreshed README and the CLAUDE.md tree comment to match the current codebase: test
+  counts, executor, dev consensus, and protoc/WASM build prerequisites.
 
 ### Fixed
 

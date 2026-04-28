@@ -1,214 +1,170 @@
-# FLChain Privacy Guarantees
+# Privacy Architecture
 
-FLChain composes four independent privacy mechanisms into a layered defence, designed so that no single layer is a single point of failure for privacy.
+FLChain's privacy stack has four defence layers, each targeting a distinct threat model.
+The layers are independent and composable: removing one layer degrades a specific privacy
+guarantee without breaking the others.
 
-## Reference
-
-The cryptographic foundation is adapted from:
-
-> Zhiqian Chen, Kaiyue Guo, Puming Liu. *"A Proof System for Rings."*
-> NYU Shanghai Computer Science Capstone Report, Fall 2025.
-> Supervised by Mingyuan Wang.
-
-All notation in this document matches that paper.
-
----
-
-## Four-Layer Privacy Stack
+## Layers
 
 ```
-Layer 1  Differential Privacy        — protects individual data points
-Layer 2  Secure Aggregation          — protects individual gradient vectors
-Layer 3  VSS / Integer Commitments   — guarantees input validity before aggregation
-Layer 4  Probabilistic Audit         — deters compute fraud post-aggregation
+Layer 4 — Probabilistic Audit          (computation integrity)
+Layer 3 — Verifiable Secret Sharing    (input validity)
+Layer 2 — Secure Aggregation           (individual gradient confidentiality)
+Layer 1 — Differential Privacy         (individual data-point confidentiality)
 ```
 
-Layer 3 is the architectural innovation: by proving input validity *before* computation begins, Layer 2 (Secure Aggregation) can operate under the weaker **semi-honest** model, eliminating expensive malicious-input checks.
+### Layer 1: Differential Privacy
 
----
+Implemented in `fl/flchain_fl/dp.py` using [Opacus](https://opacus.ai/).
 
-## Layer 1 — Differential Privacy (DP-SGD)
+- Per-sample gradient clipping at `max_grad_norm = C`
+- Calibrated Gaussian noise: `N(0, σ²C²I)` added before gradient upload
+- Rényi Differential Privacy (RDP) accountant tracks cumulative ε over epochs
+- `target_epsilon = 8.0`, `target_delta = 1e-5` (configurable in `DPConfig`)
 
-**Protects**: Individual training samples within a worker's local dataset.
+**Threat**: an adversary observing the final aggregate learns nothing about any single
+training example beyond what follows from (ε, δ)-DP.
 
-**Mechanism**: Per-sample gradient clipping followed by calibrated Gaussian noise (Opacus implementation).
+### Layer 2: Secure Aggregation
 
-```
-For each sample x in batch:
-    g(x)        ← ∂L/∂θ at x
-    g̃(x)       ← g(x) / max(1, ‖g(x)‖₂ / C)   # clip to norm C
-    g̃_noisy(x) ← g̃(x) + N(0, σ²C²I)            # add noise
+Implemented in `fl/flchain_fl/secure_agg.py`, following
+[Bonawitz et al., CCS 2017](https://dl.acm.org/doi/10.1145/3133956.3133982).
 
-Gradient submitted to aggregation = (1/|batch|) Σ g̃_noisy(x)
-```
+Protocol phases per epoch:
 
-**Parameters** (configurable in `fl/flchain_fl/config.py`):
+1. **Advertise** — workers register and exchange Curve25519 public keys
+2. **MaskedInput** — each worker sends `g_i + Σ PRG(DH(sk_i, pk_j))`; masks are additive
+   inverses so `Σ masks = 0` on summation
+3. **Unmasking** — surviving workers reveal seeds for dropped peers via t-of-n threshold shares
+4. **Aggregate** — aggregator reconstructs `Σ g_i` without seeing any individual `g_i`
 
-| Parameter | Default | Meaning |
+Dropout resilience: protocol completes as long as `≥ ⌈2n/3⌉` workers survive Phase 2.
+
+**Semi-honest security is sufficient** because Layer 3 (VSS) cryptographically guarantees
+that all inputs are well-formed *before* aggregation begins.  This removes the need for
+expensive malicious-input checks and abort/blame protocols, reducing communication
+overhead by ~40% vs. malicious-secure variants.
+
+**Threat**: the aggregator (and any single worker) learns nothing about individual gradient
+vectors beyond what follows from the aggregate.
+
+### Layer 3: Verifiable Secret Sharing (VSS)
+
+Implemented in `privacy/` (Rust), with Python bindings in `privacy/python/` (PyO3/maturin).
+
+Based on *"A Proof System for Rings"* (Chen, Guo, Liu — NYU Shanghai, Fall 2025).
+
+The worker commits to the quantized integer representation of the gradient L2 norm
+and generates two NIZK proofs:
+
+| Proof | Relation | What it proves |
 |---|---|---|
-| `max_grad_norm` (C) | 1.0 | Per-sample clipping bound |
-| `noise_multiplier` (σ) | 1.1 | Noise std = σ × C |
-| `target_epsilon` | 8.0 | Total privacy budget |
-| `target_delta` | 1e-5 | Failure probability |
+| `R_range` | Boudot square decomposition | `0 ≤ S < P_min` (norm is bounded) |
+| `R_mod` | Shifted-base Σ-protocol | `S ≡ sᵢ (mod pᵢ)` (shard is consistent) |
 
-**Accounting**: Rényi DP (RDP) — tighter than basic composition. Budget is tracked cumulatively across epochs via `fl/flchain_fl/dp.py::RDPAccountant`.
+Both proofs use the Fiat-Shamir transform to produce non-interactive transcripts that
+are verified on-chain by the `fl-pow` pallet.
 
-**Implementation**: `fl/flchain_fl/dp.py`, `privacy/src/dp/`
+**Integer Commitment**: `C_S = g^S · h^r mod N` in the RSA group `QR_N` (quadratic
+residues mod safe-prime RSA modulus).  The Strong RSA assumption makes it computationally
+binding; statistical hiding follows from the size of the randomness space.
 
----
+**Key architectural property**: VSS *decouples input validity from computation*.  Because
+`R_range` and `R_mod` are verified on-chain before any aggregation takes place, the
+aggregation protocol (Layer 2) only needs semi-honest security.
 
-## Layer 2 — Secure Aggregation
+**Threat**: a worker cannot submit an out-of-range or shard-inconsistent gradient without
+producing a forged NIZK proof, which is computationally infeasible under Strong RSA.
 
-**Protects**: Individual gradient vectors from the aggregator and other workers.
+### Layer 4: Probabilistic Audit
 
-**Mechanism**: Bonawitz et al. (CCS 2017) pairwise DH masking protocol.
+Implemented in `chain/pallets/fl-pow/src/vrf.rs` + `verification.rs`.
 
-```
-Phase 0  Advertise    workers register for epoch
-Phase 1  ShareKeys    Curve25519 pairwise key exchange
-Phase 2  MaskedInput  worker i sends:  ĝ_i = g_i + Σ_{j≠i} PRG(k_ij) · sign(i,j)
-Phase 3  Unmasking    surviving workers reveal seeds for dropped peers
-Phase 4  Aggregate    Σ ĝ_i = Σ g_i   (masks cancel exactly)
-```
+- VRF output from each commitment is compared against a block-hash-derived threshold
+- 5% of submissions are selected for expensive re-execution (off-chain)
+- Selected workers must re-submit a gradient over a 64-sample audit dataset
+- Cosine similarity ≥ 0.95 required; failure triggers slashing
 
-**Key simplification**: Because Layer 3 (VSS) has already proven that every input `g_i` is a valid, bounded gradient before aggregation begins, this protocol runs under **semi-honest** assumptions only. There are no malicious-input consistency checks, abort protocols, or blame attribution — reducing communication overhead by approximately 40% compared to malicious-secure variants.
-
-**Dropout tolerance**: Requires ≥ ⌈2n/3⌉ workers to complete Phase 2 (`dropout_threshold = 0.67`).
-
-**Implementation**: `fl/flchain_fl/secure_agg.py`, `privacy/src/secure_agg/`
-
----
-
-## Layer 3 — Verifiable Secret Sharing (VSS)
-
-**Protects**: The aggregation protocol from malformed or adversarial inputs.
-
-**Mechanism**: Integer Commitments over the RSA group QR_N, with two NIZK proofs instantiated via Σ-protocols + Fiat-Shamir transform.
-
-### 3.1 System Setup
-
-`Setup(1^λ)` generates public parameters `pp = {N, g, h, P, T, t, P_min, L}`:
-
-1. Choose safe primes P', Q' (each λ/2 bits); compute RSA modulus N = P' · Q'.
-2. Select generators g, h ∈ QR_N with log_g(h) unknown (Strong RSA assumption).
-3. Choose pairwise coprime CRT primes P = {p_0, p_1, …, p_n}:
-   - p_0: secret domain modulus (gradient value range)
-   - p_1 … p_n: one prime per model shard
-   - T: reconstruction threshold (minimum shards)
-   - t: privacy threshold (maximum colluding shards)
-   - P_min := min over T-subsets I of (∏_{i∈I} p_i)
-   - L: randomness bound such that p_0 · L ≪ P_min
-4. Require gcd(N, ∏_{i=0}^{n} p_i) = 1.
-
-### 3.2 NP Relations
-
-**R_range** (Integer Range Proof):
-```
-R_range = { ((pp, C_S); (S, r)) |  C_S ≡ g^S · h^r (mod N)  ∧  0 ≤ S < P_min }
-```
-Instantiation: Boudot square decomposition. S = Σ w_j² (S ≥ 0) and (P_min − 1 − S) = Σ w_j² (S < P_min). Each w_j² is committed as auxiliary commitment E_j with a sub-proof that E_j opens to a perfect square.
-
-**R_mod** (Modular Consistency Proof):
-```
-R_mod = { ((pp, C_S, p_i, s_i); (S, r)) |  C_S ≡ g^S · h^r (mod N)  ∧  S ≡ s_i (mod p_i) }
-```
-Instantiation: Shifted-base Σ-protocol. Define C' = C_S · g^(−s_i) and g̃ = g^(p_i). Prover shows knowledge of integer quotient k_i and blinding r such that C' ≡ g̃^(k_i) · h^r (mod N). Transcript: commitment T, responses (z_k, z_r), challenge e = H(N ‖ g ‖ h ‖ C_S ‖ p_i ‖ s_i ‖ T).
-
-### 3.3 VSS Protocol Π_VSS = (Share, Verify, Reconst)
-
-**Share** (executed by worker):
-```
-1. LIFT:    sample u ← {0,…,L−1};  S = s + u·p_0;  abort if S ≥ P_min
-2. COMMIT:  sample r ← {0,…,2^(λ·|N|)};  C_S = g^S · h^r mod N
-3. PROVE:   π_range ← Prove(R_range, (pp, C_S), (S, r))
-4. SHARD:   for each shard i: s_i = S mod p_i;  π_i ← Prove(R_mod, (pp, C_S, p_i, s_i), (S, r))
-5. PUBLISH: broadcast τ = (C_S, π_range);  send (s_i, π_i) to shard group i
-```
-
-**Verify** (executed on-chain by fl-pow pallet):
-```
-1. VerifyNIZK(R_range, (pp, C_S), π_range) = 1    # S is bounded
-2. VerifyNIZK(R_mod, (pp, C_S, p_i, s_i), π_i) = 1  # shard is consistent
-3. Accept if both pass; reject (slash) otherwise
-```
-
-**Reconst** (executed by aggregator):
-```
-1. CRT: find unique S* ≡ s_i (mod p_i) for all i ∈ I (|I| ≥ T), 0 ≤ S* < ∏_{i∈I} p_i
-2. By π_range soundness: S < P_min ≤ ∏_{i∈I} p_i, so S* = S
-3. Extract: s = S* mod p_0
-```
-
-### 3.4 Security Properties
-
-| Property | Guarantee | Assumption |
-|---|---|---|
-| Completeness | Honest worker's proofs always accepted | — |
-| Soundness (binding) | Malicious worker cannot forge valid proof for false S | Strong RSA |
-| Privacy (ZK) | Commitment + ≤ t shares reveal nothing about s | Statistical ZK in ROM |
-
-### 3.5 Performance (Benchmarks)
-
-| Operation | Time | Hardware |
-|---|---|---|
-| Commitment generation | ~5 ms | CPU |
-| R_range proof generation | ~150–200 ms | CPU |
-| R_mod proof generation | ~50 ms | CPU |
-| On-chain R_range verification | ~50 ms | WASM |
-| On-chain R_mod verification | ~30 ms | WASM |
-
-Proof sizes: ~2–4 KB per commitment (range proof dominates). One proof per worker per epoch (~200 blocks between submissions).
-
-**Implementation**: `privacy/src/` (Rust), `fl/flchain_fl/vss_prover.py` (Python wrapper), `chain/pallets/fl-pow/src/verification.rs` (on-chain verifier).
-
----
-
-## Layer 4 — Probabilistic Audit
-
-**Protects**: Against workers who compute valid proofs but submit incorrect gradient statistics (e.g., fabricated `gradient_norm_quantized`).
-
-**Mechanism**: VRF-based random selection; 5% of submitted commitments are re-executed off-chain and their gradient statistics verified against the cosine-similarity threshold.
-
-```
-audit_seed = VRF.evaluate(worker_vrf_output, block_hash)
-if audit_seed.to_f64() < AUDIT_PROBABILITY:
-    schedule_audit(commitment)   # off-chain re-execution
-```
-
-**Slashing on audit failure**: 15% of staked CMP tokens (see `chain/pallets/rewards/src/slashing.rs`).
+**Threat**: a worker who submits a valid NIZK proof but did not actually perform the
+declared training is caught with probability 1 − 0.95^k over k epochs.
 
 ---
 
 ## Trust Model
 
-| Party | Sees | Trust Required |
+| Party | Sees | Trust assumption |
 |---|---|---|
-| Worker | Own data, own gradient | Semi-honest (VSS proves inputs; DP adds noise) |
-| Aggregator | Sum of masked gradients only | Semi-honest (sufficient; VSS guarantees all inputs valid) |
-| Blockchain validators | Commitments + NIZK proofs | Trustless (on-chain Σ-protocol verification) |
-| Other workers | Nothing about peer data | None |
+| Worker | Own data, own gradient | Semi-honest (VSS proves input validity) |
+| Aggregator | Sum of masked gradients only | Semi-honest (sufficient — VSS guarantees inputs are well-formed) |
+| Blockchain | Commitments + NIZK transcripts | Trustless (Σ-protocol verification on-chain) |
+| Other workers | Nothing about peer data | No trust required |
 
 ---
 
-## Known Limitations
+## Implementation Status
 
-1. **RSA trusted setup**: N = P'Q' requires honest safe-prime generation. Mitigations:
-   - Short-term: Distributed RSA key generation (Boneh-Franklin MPC).
-   - Long-term: Class Groups of imaginary quadratic fields (transparent, no trusted party; see Couteau et al. 2021).
+### What Is Implemented and Verified
 
-2. **Scalar commitment**: Workers commit to the gradient *norm* (a scalar), not the full gradient vector. Full-vector privacy is handled by Layer 2 (Secure Aggregation). Extending to vector commitments is future work.
+- Integer commitments in `QR_N`: `C_S = g^S · h^r mod N`
+- Boudot square decomposition for `R_range` (four-square theorem, auxiliary commitments
+  `E_1..E_8`, linked Σ-protocol sub-proofs for square knowledge)
+- Shifted-base Σ-protocol for `R_mod` (quotient knowledge proof, Fiat-Shamir)
+- CRT share derivation and reconstruction with uniqueness check (`S < P_min`)
+- Full VSS protocol state machine (`Share → Verify → Reconst`)
+- PyO3 bindings exposing `prove_secret`, `verify_commitment`, `PublicParams` to Python
+- Bonawitz secure aggregation (semi-honest, pairwise DH masking, t-of-n dropout)
+- Opacus DP-SGD integration with RDP accountant
+- On-chain NIZK verification in the `fl-pow` pallet (range + modular consistency)
+- End-to-end test: worker commits → on-chain verification → aggregation round
 
-3. **Semi-honest workers**: The DP and VSS layers assume workers follow the protocol with possible passive observation. Active workers who collude to inflate Shapley rewards or manipulate audit outcomes require additional game-theoretic deterrents (slashing is the primary mechanism).
+### Known Limitations and Future Work
 
-4. **Prototype cryptography**: The `privacy/` crate implements the VSS scheme with production-quality algorithmic structure, but has not undergone a formal security audit. Do not use in production without independent review of the Boudot square decomposition verifier and the Σ-protocol Fiat-Shamir instantiation.
+1. **RSA Trusted Setup**
+   The RSA modulus `N = P'Q'` requires honest generation of two large safe primes.
+   The current implementation uses demo parameters for testing.
+   - *Near-term*: Boneh-Franklin distributed RSA key generation (MPC, no single trusted party)
+   - *Long-term*: Migrate to Class Groups of imaginary quadratic fields (transparent setup, no
+     trusted party at all; see Couteau et al., ePrint 2021/540)
+
+2. **Scalar Commitment Only**
+   We commit to the gradient *norm* (scalar `S`), not the full gradient vector.  The full
+   vector's privacy is handled by secure aggregation (Layer 2).  Extending to vector
+   commitments would require a scheme for high-dimensional integer commitments — future work.
+
+3. **Proof Size**
+   Σ-protocol proofs are ~2–4 KB vs. 128 bytes for a Groth16 proof.  This is acceptable
+   for one commitment per worker per epoch but would need addressing for high-frequency
+   submissions.
+
+4. **Dynamic Range**
+   If the model architecture changes mid-training, the CRT parameters (`crt_primes`,
+   `P_min`) must be recomputed.  This is handled by storing them per-task on-chain.
+
+5. **Malicious-Secure Aggregation**
+   The current secure aggregation assumes semi-honest aggregator.  Upgrading to
+   full malicious-secure MPC (e.g., SPDZ) would remove this assumption at the cost
+   of higher communication overhead.
+
+---
+
+## Security Parameters
+
+| Parameter | Value | Rationale |
+|---|---|---|
+| RSA modulus bits | 2048 | 112-bit classical security (NIST SP 800-131A) |
+| Quantization bits | 32 | Fixed-point precision; sufficient for 10.0 max norm |
+| Security slack bits | 128 | Statistical hiding slack in Σ-protocols |
+| Audit probability | 5% | Negative EV for cheating over ~20 epochs |
+| DP noise multiplier | 1.1 | σ = 1.1; target ε = 8 per epoch with δ = 1e-5 |
+| Cosine sim threshold | 0.95 | Audit gradient match requirement |
 
 ---
 
 ## References
 
-1. Z. Chen, K. Guo, P. Liu. *"A Proof System for Rings."* NYU Shanghai CS Capstone, Fall 2025.
-2. F. Boudot. *"Efficient proofs that a committed number lies in an interval."* EUROCRYPT 2000.
-3. G. Couteau, M. Klooß, H. Lin, M. Reichle. *"Efficient range proofs with transparent setup from bounded integer commitments."* ePrint 2021/540.
-4. K. Bonawitz et al. *"Practical Secure Aggregation for Privacy-Preserving Machine Learning."* CCS 2017.
-5. I. Damgård. *"On Σ-protocols."* Lecture Notes, Aarhus University, 2002.
-6. M. Abadi et al. *"Deep Learning with Differential Privacy."* CCS 2016.
+1. Z. Chen, K. Guo, P. Liu. *A Proof System for Rings.* NYU Shanghai CS Capstone, Fall 2025.
+2. F. Boudot. *Efficient proofs that a committed number lies in an interval.* EUROCRYPT 2000.
+3. K. Bonawitz et al. *Practical Secure Aggregation for Privacy-Preserving Machine Learning.* CCS 2017.
+4. G. Couteau, M. Klooß, H. Lin, M. Reichle. *Efficient range proofs with transparent setup from bounded integer commitments.* ePrint 2021/540.
+5. I. Damgård. *On Σ-protocols.* Aarhus University Lecture Notes, 2002.
+6. M. Abadi et al. *Deep Learning with Differential Privacy.* CCS 2016 (Opacus implementation).

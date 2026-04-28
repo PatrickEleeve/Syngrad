@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec;
 use frame_support::genesis_builder_helper;
 use frame_support::{construct_runtime, derive_impl, parameter_types, traits::ConstU32};
+use sp_consensus_aura::sr25519::AuthorityId as AuraId;
 use flchain_dpos as pallet_dpos;
 use flchain_fl_pow as pallet_fl_pow;
 use flchain_rewards as pallet_rewards;
@@ -51,7 +52,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 1,
+    spec_version: 2,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -70,6 +71,56 @@ parameter_types! {
     pub Version: RuntimeVersion = VERSION;
     pub const AuditProbability: Perbill = Perbill::from_percent(5);
     pub const MaxNormDeviationMultiplier: u128 = 3;
+    /// Aura slot duration: 3 000 ms per block.
+    pub const AuraSlotDurationMs: u64 = 3_000;
+}
+
+// ---------------------------------------------------------------------------
+// Aura authority storage (without pallet-aura, to avoid frame-support 46 dep)
+//
+// We define a raw StorageValue that lives at the same key as pallet-aura would
+// use: twox_128("Aura") ++ twox_128("Authorities").  The chain-spec genesis
+// config patch can set this via `"aura": { "authorities": [...] }` once a
+// proper pallet-aura is integrated.  For now, dev and local-testnet presets
+// return the hardcoded well-known SR25519 keys via `aura_authorities_for_preset`.
+// ---------------------------------------------------------------------------
+
+struct AuraStoragePrefix;
+impl frame_support::traits::StorageInstance for AuraStoragePrefix {
+    const STORAGE_PREFIX: &'static str = "Authorities";
+    fn pallet_prefix() -> &'static str { "Aura" }
+}
+
+type AuraAuthoritiesStorage = frame_support::storage::types::StorageValue<
+    AuraStoragePrefix,
+    frame_support::BoundedVec<AuraId, ConstU32<32>>,
+    frame_support::storage::types::ValueQuery,
+>;
+
+// Well-known dev SR25519 public keys (from sp_keyring::Sr25519Keyring).
+// These are the keys that Substrate's `--alice`, `--bob` etc. flags load into
+// the node keystore, so Aura block authoring works out-of-the-box.
+const ALICE_SR25519: [u8; 32] = [
+    0xd4, 0x35, 0x93, 0xc7, 0x15, 0xfd, 0xd3, 0x1c,
+    0x61, 0x14, 0x1a, 0xbd, 0x04, 0xa9, 0x9f, 0xd6,
+    0x82, 0x2c, 0x85, 0x58, 0x85, 0x4c, 0xcd, 0xe3,
+    0x9a, 0x56, 0x84, 0xe7, 0xa5, 0x6d, 0xa2, 0x7d,
+];
+const BOB_SR25519: [u8; 32] = [
+    0x8e, 0xaf, 0x04, 0x15, 0x16, 0x87, 0x73, 0x63,
+    0x26, 0xc9, 0xfe, 0xa1, 0x7e, 0x25, 0xfc, 0x52,
+    0x87, 0x61, 0x37, 0x57, 0x42, 0x2a, 0x2a, 0xb9,
+    0x22, 0x00, 0x44, 0x51, 0x59, 0x53, 0x92, 0x17,
+];
+const CHARLIE_SR25519: [u8; 32] = [
+    0x90, 0xb5, 0xab, 0x20, 0x5c, 0x69, 0x74, 0xc9,
+    0xea, 0x84, 0x1b, 0xe6, 0x88, 0x86, 0x46, 0x33,
+    0xdc, 0x9c, 0xa8, 0xa3, 0x57, 0x84, 0x3e, 0xea,
+    0xcf, 0x23, 0x14, 0x64, 0x99, 0x65, 0xfe, 0x22,
+];
+
+fn aura_id(bytes: [u8; 32]) -> AuraId {
+    sp_core::sr25519::Public::from_raw(bytes).into()
 }
 
 construct_runtime!(
@@ -205,6 +256,24 @@ impl_runtime_apis! {
         }
     }
 
+    impl sp_consensus_aura::AuraApi<Block, AuraId> for Runtime {
+        fn slot_duration() -> sp_consensus_aura::SlotDuration {
+            // 3-second blocks (3 000 ms per Aura slot).
+            sp_consensus_aura::SlotDuration::from_millis(AuraSlotDurationMs::get())
+        }
+
+        fn authorities() -> Vec<AuraId> {
+            // Read from on-chain storage (set at genesis or updated via governance).
+            let stored = AuraAuthoritiesStorage::get();
+            if !stored.is_empty() {
+                return stored.into_inner();
+            }
+            // Fallback for dev/local-testnet: return Alice so the node can author
+            // blocks immediately when started with `--alice`.
+            vec![aura_id(ALICE_SR25519)]
+        }
+    }
+
     impl sp_genesis_builder::GenesisBuilder<Block> for Runtime {
         fn build_state(json: Vec<u8>) -> sp_genesis_builder::Result {
             genesis_builder_helper::build_state::<RuntimeGenesisConfig>(json)
@@ -233,6 +302,27 @@ fn preset_for_name(name: &sp_genesis_builder::PresetId) -> Option<Vec<u8>> {
             Some(serde_json::to_vec(&RuntimeGenesisConfig::default()).ok()?),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Genesis helpers: seed Aura authorities at chain start.
+// Called from chain_spec.rs via `with_genesis_config_patch`.
+// ---------------------------------------------------------------------------
+
+/// Initialise the on-chain Aura authority set for dev mode (single Alice node).
+#[cfg(feature = "std")]
+pub fn dev_aura_authorities() -> Vec<AuraId> {
+    vec![aura_id(ALICE_SR25519)]
+}
+
+/// Initialise the on-chain Aura authority set for local testnet (Alice + Bob + Charlie).
+#[cfg(feature = "std")]
+pub fn local_testnet_aura_authorities() -> Vec<AuraId> {
+    vec![
+        aura_id(ALICE_SR25519),
+        aura_id(BOB_SR25519),
+        aura_id(CHARLIE_SR25519),
+    ]
 }
 
 #[cfg(any(test, feature = "std"))]
