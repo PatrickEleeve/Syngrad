@@ -1,8 +1,12 @@
+import threading
+
 import pytest
 
 from flchain_fl.chain_client import (
+    SubstrateRPCClient,
     _blob,
     _bounded_vec,
+    _encode_vrf_output,
     _runtime_mod_proof,
     _runtime_range_proof,
 )
@@ -47,3 +51,126 @@ def test_runtime_vss_payload_uses_blob_wrappers_but_keeps_fixed_arrays():
     assert len(runtime_mod["commitment_t"]) == 1
     assert len(runtime_mod["response_zk"]) == 1
     assert len(runtime_mod["response_zr"]) == 1
+
+
+def test_encode_vrf_output_uses_real_vrf_pre_output_shape():
+    encoded = _encode_vrf_output(
+        {
+            "pre_output": "11" * 32,
+            "proof": "22" * 64,
+            "output": "33" * 32,
+        }
+    )
+
+    assert encoded["pre_output"] == [0x11] * 32
+    assert encoded["proof"] == [0x22] * 64
+
+
+class _FakeValue:
+    def __init__(self, value):
+        self.value = value
+
+
+class _FakeReceipt:
+    def __init__(self, extrinsic_hash: str) -> None:
+        self.extrinsic_hash = extrinsic_hash
+
+
+class _FakeEvent:
+    def __init__(self, value):
+        self.value = value
+
+
+class _FakeKeypair:
+    def __init__(self, address: str) -> None:
+        self.ss58_address = address
+
+
+class _FlakySubstrate:
+    def __init__(self) -> None:
+        self.query_failures = 1
+        self.submit_failures = 1
+        self.submitted_extrinsics = []
+
+    def query(self, *, module, storage_function, params):
+        if self.query_failures > 0:
+            self.query_failures -= 1
+            raise RuntimeError("temporary query failure")
+        assert module == "FlPow"
+        assert storage_function == "WorkerRecords"
+        return _FakeValue({"avg_norm_quantized": 1})
+
+    def get_chain_head(self):
+        return "0xabc"
+
+    def get_account_nonce(self, address):
+        assert address == "5Alice"
+        return 0
+
+    def create_signed_extrinsic(self, *, call, keypair, nonce):
+        return {"call": call, "keypair": keypair.ss58_address, "nonce": nonce}
+
+    def submit_extrinsic(self, extrinsic, wait_for_inclusion=False):
+        self.submitted_extrinsics.append(extrinsic)
+        if self.submit_failures > 0:
+            self.submit_failures -= 1
+            raise RuntimeError("temporary submit failure")
+        return _FakeReceipt("0xdeadbeef")
+
+    def rpc_request(self, method, params):
+        assert method == "engine_createBlock"
+        assert params == [False, True, None]
+        return {"result": {"created": True}}
+
+    def get_events(self, block_hash):
+        assert block_hash == "0xabc"
+        return [
+            _FakeEvent(
+                {
+                    "phase": "ApplyExtrinsic",
+                    "extrinsic_idx": 0,
+                    "module_id": "Balances",
+                    "event_id": "Transfer",
+                    "attributes": {},
+                }
+            )
+        ]
+
+
+def _make_test_client(substrate):
+    client = object.__new__(SubstrateRPCClient)
+    client._rpc_url = "ws://127.0.0.1:9944"
+    client._auto_seal = True
+    client._task_parameter_count = 7_000_000_000
+    client._default_worker_stats = {
+        "avg_norm_quantized": 0,
+        "std_norm_quantized": 1_000_000_000,
+    }
+    client._max_retries = 1
+    client._initial_backoff_seconds = 0.0
+    client._backoff_multiplier = 2.0
+    client._max_backoff_seconds = 0.0
+    client._sleep = lambda _seconds: None
+    client._nonce_lock = threading.Lock()
+    client._cached_nonces = {}
+    client._substrate = substrate
+    client._signer = _FakeKeypair("5Alice")
+    client._sudo_signer = client._signer
+    return client
+
+
+def test_query_value_retries_transient_failures():
+    client = _make_test_client(_FlakySubstrate())
+    result = client._query_value("FlPow", "WorkerRecords", ["5Alice"])
+    assert result == {"avg_norm_quantized": 1}
+
+
+def test_submit_call_retries_same_extrinsic_after_transport_failure():
+    substrate = _FlakySubstrate()
+    client = _make_test_client(substrate)
+
+    result = client._submit_call({"module": "FlPow"}, keypair=client._signer)
+
+    assert result == "0xdeadbeef"
+    assert len(substrate.submitted_extrinsics) == 2
+    assert substrate.submitted_extrinsics[0] is substrate.submitted_extrinsics[1]

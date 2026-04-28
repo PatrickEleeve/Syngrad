@@ -2,6 +2,7 @@
 
 Provides:
   * :func:`assign_layers`        — original helper (preserved for backward compat)
+  * :func:`plan_model_shards`    — deterministic layer/parameter shard planning
   * :class:`ShardConfig`         — configuration for a sharded model
   * :class:`ModelShard`          — descriptor for one shard (layer range, param count, CID)
   * :class:`PipelineParallelism` — partition a model and run per-shard forward/gradient ops
@@ -96,24 +97,136 @@ class ShardConfig:
 class ModelShard:
     """Descriptor for a single model shard.
 
-    Parameters
-    ----------
-    shard_index:
-        Zero-based index of this shard.
-    layer_range:
-        ``range(start, stop)`` identifying which model layers belong to this
-        shard.
-    param_count:
-        Approximate number of parameters in this shard.
-    ipfs_cid:
-        Content identifier of the serialised shard weights on IPFS / local
-        storage.  ``None`` until the shard has been uploaded.
+    ``layer_range``/``param_count``/``ipfs_cid`` are the canonical field names
+    used by the richer pipeline-sharding path.  Compatibility properties expose
+    the older scheduler API's ``start_layer``/``end_layer``/``parameter_count``/
+    ``model_cid`` names.
     """
 
     shard_index: int
     layer_range: range
     param_count: int = 0
     ipfs_cid: Optional[str] = None
+
+    @property
+    def start_layer(self) -> int:
+        return self.layer_range.start
+
+    @property
+    def end_layer(self) -> int:
+        return self.layer_range.stop
+
+    @property
+    def parameter_count(self) -> int:
+        return self.param_count
+
+    @property
+    def model_cid(self) -> str:
+        return self.ipfs_cid or ""
+
+    @property
+    def num_layers(self) -> int:
+        return max(0, self.end_layer - self.start_layer)
+
+
+@dataclass
+class WorkerShardAssignment:
+    worker_id: str
+    shard: ModelShard
+    min_steps: int = 0
+
+
+def plan_model_shards(
+    num_layers: int,
+    num_shards: int,
+    *,
+    parameter_count: int = 0,
+    model_cid: str = "",
+) -> list[ModelShard]:
+    """Plan contiguous model shards with optional parameter/CID metadata."""
+    if num_layers <= 0 or num_shards <= 0:
+        return []
+
+    base_layers, remainder = divmod(num_layers, num_shards)
+    base_params, param_remainder = divmod(max(0, parameter_count), num_shards)
+
+    shards: list[ModelShard] = []
+    start_layer = 0
+    for shard_index in range(num_shards):
+        width = base_layers + (1 if shard_index < remainder else 0)
+        end_layer = start_layer + width
+        shard_params = base_params + (1 if shard_index < param_remainder else 0)
+        shards.append(
+            ModelShard(
+                shard_index=shard_index,
+                layer_range=range(start_layer, end_layer),
+                param_count=shard_params,
+                ipfs_cid=model_cid or None,
+            )
+        )
+        start_layer = end_layer
+    return shards
+
+
+def validate_shards(shards: list[ModelShard], expected_layers: int) -> bool:
+    """Return true when shards form a complete contiguous layer partition."""
+    if not shards:
+        return expected_layers <= 0
+
+    ordered = sorted(shards, key=lambda shard: shard.shard_index)
+    cursor = 0
+    for expected_index, shard in enumerate(ordered):
+        if shard.shard_index != expected_index:
+            return False
+        if shard.start_layer != cursor:
+            return False
+        if shard.end_layer < shard.start_layer:
+            return False
+        cursor = shard.end_layer
+    return cursor == expected_layers
+
+
+def bind_workers_to_shards(
+    worker_ids: list[str],
+    shards: list[ModelShard],
+    *,
+    min_steps: int = 0,
+) -> list[WorkerShardAssignment]:
+    """Bind each shard to a worker, wrapping when there are fewer workers."""
+    if not worker_ids or not shards:
+        return []
+
+    assignments: list[WorkerShardAssignment] = []
+    for shard in shards:
+        worker_id = worker_ids[shard.shard_index % len(worker_ids)]
+        assignments.append(
+            WorkerShardAssignment(
+                worker_id=worker_id,
+                shard=shard,
+                min_steps=min_steps,
+            )
+        )
+    return assignments
+
+
+def shard_for_index(
+    num_layers: int,
+    num_shards: int,
+    shard_index: int,
+    *,
+    parameter_count: int = 0,
+    model_cid: str = "",
+) -> ModelShard | None:
+    """Return the shard for an assignment index, wrapping across shards."""
+    shards = plan_model_shards(
+        num_layers,
+        num_shards,
+        parameter_count=parameter_count,
+        model_cid=model_cid,
+    )
+    if not shards:
+        return None
+    return shards[shard_index % len(shards)]
 
 
 # ---------------------------------------------------------------------------
@@ -125,7 +238,7 @@ class PipelineParallelism:
 
     Each shard holds a contiguous slice of the model's *named children*
     (top-level ``nn.Module`` sub-modules).  When torch is unavailable the
-    class degrades gracefully — ``create_shards`` returns descriptors only
+    class degrades gracefully -- ``create_shards`` returns descriptors only
     and the forward / gradient methods raise ``RuntimeError``.
 
     Parameters
@@ -141,7 +254,7 @@ class PipelineParallelism:
         self.model = model
         self.shard_config = shard_config
         self._shards: list[ModelShard] = []
-        self._shard_modules: dict[int, Any] = {}  # shard_index → nn.ModuleList
+        self._shard_modules: dict[int, Any] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -227,7 +340,7 @@ class PipelineParallelism:
             )
         if shard_index not in self._shard_modules:
             raise IndexError(
-                f"Shard {shard_index} not found.  Call create_shards() first."
+                f"Shard {shard_index} not found. Call create_shards() first."
             )
 
         module_list = self._shard_modules[shard_index]
@@ -260,7 +373,7 @@ class PipelineParallelism:
             )
         if shard_index not in self._shard_modules:
             raise IndexError(
-                f"Shard {shard_index} not found.  Call create_shards() first."
+                f"Shard {shard_index} not found. Call create_shards() first."
             )
         return list(self._shard_modules[shard_index].parameters())
 
@@ -285,7 +398,6 @@ class PipelineParallelism:
         grad_tensors = [p.grad for p in params if p.grad is not None]
         if not grad_tensors:
             return 0.0
-        # Concatenate all gradient vectors and compute L2 norm.
         flat = torch.cat([g.detach().flatten() for g in grad_tensors])
         return float(torch.norm(flat).item())
 
@@ -309,7 +421,7 @@ def partition_model(
 ) -> list[ModelShard]:
     """Build a list of :class:`ModelShard` objects from a *model_spec* and config.
 
-    This function does not require a live torch model — it derives shard
+    This function does not require a live torch model -- it derives shard
     descriptors purely from the numeric parameters in *shard_config*.  It is
     typically called by the task scheduler before model weights are downloaded.
 
@@ -377,9 +489,9 @@ def create_shard_assignments(
         ``total_params`` are forwarded to :func:`partition_model`.
     available_workers:
         List of worker info objects.  Each must have:
-        * ``id`` — unique worker identifier
-        * ``gpu_memory_gb`` (int/float, default 0) — GPU VRAM in gigabytes
-        * ``reputation_score`` (float, default 0.0) — on-chain reputation
+        * ``id`` -- unique worker identifier
+        * ``gpu_memory_gb`` (int/float, default 0) -- GPU VRAM in gigabytes
+        * ``reputation_score`` (float, default 0.0) -- on-chain reputation
         * ``workers_per_shard`` is taken from ``task_model_spec`` when present
           (default 1)
 
@@ -393,7 +505,6 @@ def create_shard_assignments(
     shards = partition_model(task_model_spec, shard_config)
     num_shards = len(shards)
 
-    workers_per_shard: int = int(getattr(task_model_spec, "workers_per_shard", 1))
     min_steps: int = int(getattr(task_model_spec, "min_steps", 50))
 
     # Sort workers: highest GPU memory first, then by reputation as tie-break.

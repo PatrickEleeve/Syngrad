@@ -25,6 +25,7 @@ message SquareProof {
 message AuxiliaryCommitment {
   bytes value = 1;
   SquareProof square_proof = 2;
+  bool invert_blinding = 3;
 }
 
 message LegacyRangeProof {
@@ -55,6 +56,13 @@ message ModProof {
   bytes response_zr = 6;                      // Response z_r (randomness)
 }
 
+// --- VRF Output with Proof ---
+
+message VrfOutputData {
+  bytes output = 1;                          // 32 bytes: SHA-256(proof), used for audit score
+  bytes proof = 2;                           // 64 bytes: sr25519 signature over VRF input
+}
+
 // --- Gradient Commitment (submitted by workers) ---
 
 message GradientCommitment {
@@ -69,6 +77,7 @@ message GradientCommitment {
   // NIZK Proofs
   RangeProof range_proof = 6;
   ModProof mod_proof = 7;
+  ModProof public_mod_proof = 14;
 
   // Gradient statistics (public, for Shapley computation)
   uint64 gradient_norm_quantized = 8;
@@ -78,8 +87,8 @@ message GradientCommitment {
   // DP attestation
   bytes dp_noise_commitment = 11;            // H(noise_seed || sigma)
 
-  // Audit
-  bytes vrf_output = 12;                     // For probabilistic audit selection
+  // Audit (VRF output + proof for on-chain verification)
+  VrfOutputData vrf_output = 12;             // For probabilistic audit selection
 
   // Metadata
   string model_hash = 13;
@@ -95,6 +104,7 @@ message PublicParams {
   uint32 threshold = 5;                     // T: reconstruction threshold
   uint64 p_min = 6;                         // Reconstruction uniqueness bound
   uint64 randomness_bound_l = 7;            // L: randomness bound
+  uint64 lift_prime = 8;                    // p_0: secret-space modulus
 }
 
 // --- Training Task ---

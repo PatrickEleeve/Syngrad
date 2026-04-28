@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import threading
 import time
 from typing import Any
 
@@ -27,6 +28,7 @@ class InMemoryChainClient:
         *,
         task_id: int,
         model_hash: str,
+        vrf_public_key: bytes | None = None,
         **_: Any,
     ) -> None:
         self.create_task(task_id, model_hash)
@@ -60,6 +62,10 @@ class SubstrateRPCClient:
         signer_uri: str = "//Alice",
         sudo_uri: str | None = None,
         auto_seal: bool = True,
+        max_retries: int = 3,
+        initial_backoff_seconds: float = 0.25,
+        backoff_multiplier: float = 2.0,
+        max_backoff_seconds: float = 2.0,
     ) -> None:
         try:
             from substrateinterface import Keypair, SubstrateInterface  # type: ignore[import-untyped]
@@ -76,6 +82,14 @@ class SubstrateRPCClient:
             "avg_norm_quantized": 0,
             "std_norm_quantized": 1_000_000_000,
         }
+        self._max_retries = max(0, max_retries)
+        self._initial_backoff_seconds = max(0.0, initial_backoff_seconds)
+        self._backoff_multiplier = max(1.0, backoff_multiplier)
+        self._max_backoff_seconds = max(0.0, max_backoff_seconds)
+        self._sleep = time.sleep
+
+        self._nonce_lock = threading.Lock()
+        self._cached_nonces: dict[str, int] = {}
 
         try:
             self._substrate = SubstrateInterface(url=rpc_url)
@@ -107,9 +121,12 @@ class SubstrateRPCClient:
 
     def seal_block(self, *, create_empty: bool = False, finalize: bool = True) -> dict[str, Any]:
         try:
-            response = self._substrate.rpc_request(
+            response = self._retry_rpc(
                 "engine_createBlock",
-                [create_empty, finalize, None],
+                lambda: self._substrate.rpc_request(
+                    "engine_createBlock",
+                    [create_empty, finalize, None],
+                ),
             )
             if "result" not in response:
                 raise ValueError(response.get("error"))
@@ -162,8 +179,13 @@ class SubstrateRPCClient:
         task_id: int,
         params: PublicParams,
         *,
-        randomness_bound_l: int = 1_000_000,
+        randomness_bound_l: int | None = None,
     ) -> str:
+        randomness_bound_l = (
+            int(randomness_bound_l)
+            if randomness_bound_l is not None
+            else int(getattr(params, "randomness_bound_l", 1))
+        )
         call = self._substrate.compose_call(
             call_module="FlPow",
             call_function="set_public_params",
@@ -173,6 +195,7 @@ class SubstrateRPCClient:
                     "rsa_modulus": _blob(params.rsa_modulus),
                     "generator_g": _blob(params.generator_g),
                     "generator_h": _blob(params.generator_h),
+                    "lift_prime": int(params.lift_prime),
                     "threshold": params.threshold,
                     "randomness_bound_l": randomness_bound_l,
                 },
@@ -207,6 +230,7 @@ class SubstrateRPCClient:
         threshold: int,
         min_train_steps: int = 50,
         worker_id: str | None = None,
+        vrf_public_key: bytes | None = None,
     ) -> None:
         self.register_worker(worker_id or self.account_id)
 
@@ -231,6 +255,9 @@ class SubstrateRPCClient:
                 std_norm_quantized=self._default_worker_stats["std_norm_quantized"],
             )
 
+        if vrf_public_key is not None:
+            self.register_vrf_key(vrf_public_key)
+
     def register_worker(
         self,
         worker_id: str,
@@ -253,6 +280,21 @@ class SubstrateRPCClient:
                 "bandwidth_mbps": bandwidth_mbps,
                 "reliability_bps": reliability_bps,
                 "max_concurrent_shards": max_concurrent_shards,
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def register_vrf_key(self, vrf_public_key: bytes | list[int]) -> str:
+        """Register (or update) the caller's VRF public key on-chain."""
+        if isinstance(vrf_public_key, bytes):
+            key_list = list(vrf_public_key)
+        else:
+            key_list = list(vrf_public_key)
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="register_vrf_key",
+            call_params={
+                "vrf_public_key": key_list,
             },
         )
         return self._submit_call(call, keypair=self._signer)
@@ -331,20 +373,25 @@ class SubstrateRPCClient:
                 "value": _blob(bundle.commitment),
             },
             "range_proof": _runtime_range_proof(bundle.range_proof, bundle.quantized_norm),
+            "public_mod_proof": _runtime_mod_proof(bundle.public_mod_proof, bundle.quantized_norm),
             "mod_proof": _runtime_mod_proof(bundle.mod_proof, bundle.quantized_norm),
             "gradient_norm_quantized": int(bundle.quantized_norm),
             "num_samples": int(payload["num_samples"]),
             "num_steps": int(payload["num_steps"]),
             "dp_noise_commitment": _hex_or_hash32(payload["dp_noise_commitment"]),
-            "vrf_output": _hex_or_hash32(payload["vrf_output"]),
+            "vrf_output": _encode_vrf_output(payload["vrf_output"]),
             "submitted_at": int(payload.get("submitted_at", 0)),
             "model_hash": _normalize_hash32(payload["model_hash"]),
         }
 
     def _submit_call(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
+        signing_keypair = keypair
         try:
+            previous_head = self._retry_rpc(
+                "get_chain_head",
+                lambda: self._substrate.get_chain_head(),
+            )
             extrinsic_call = call
-            signing_keypair = keypair
             if sudo:
                 extrinsic_call = self._substrate.compose_call(
                     call_module="Sudo",
@@ -353,33 +400,62 @@ class SubstrateRPCClient:
                 )
                 signing_keypair = self._sudo_signer
 
+            with self._nonce_lock:
+                addr = signing_keypair.ss58_address
+                if addr not in self._cached_nonces:
+                    self._cached_nonces[addr] = self._retry_rpc(
+                        "get_account_nonce",
+                        lambda: self._substrate.get_account_nonce(addr),
+                    )
+                nonce = self._cached_nonces[addr]
+                self._cached_nonces[addr] = nonce + 1
+
             extrinsic = self._substrate.create_signed_extrinsic(
                 call=extrinsic_call,
                 keypair=signing_keypair,
-                nonce=self._substrate.get_account_nonce(signing_keypair.ss58_address),
+                nonce=nonce,
             )
-            receipt = self._substrate.submit_extrinsic(
-                extrinsic,
-                wait_for_inclusion=False,
+            receipt = self._retry_rpc(
+                "submit_extrinsic",
+                lambda: self._substrate.submit_extrinsic(
+                    extrinsic,
+                    wait_for_inclusion=False,
+                ),
             )
             if self._auto_seal:
                 self.seal_block()
-                self._assert_latest_block_success(str(receipt.extrinsic_hash))
+                self._assert_block_success(
+                    self._retry_rpc("get_chain_head", lambda: self._substrate.get_chain_head()),
+                    str(receipt.extrinsic_hash),
+                )
+            else:
+                self._wait_for_block_inclusion(
+                    str(receipt.extrinsic_hash),
+                    previous_head=previous_head,
+                )
             return str(receipt.extrinsic_hash)
         except Exception as exc:
+            # Reset nonce cache so the next attempt re-fetches from chain.
+            with self._nonce_lock:
+                self._cached_nonces.pop(signing_keypair.ss58_address, None)
             raise ConnectionError(f"Extrinsic submission failed: {exc}") from exc
 
-    def _assert_latest_block_success(self, extrinsic_hash: str) -> None:
-        block_hash = self._substrate.get_chain_head()
-        events = [event.value for event in self._substrate.get_events(block_hash)]
+    def _assert_block_success(self, block_hash: str, extrinsic_hash: str) -> None:
+        events = [
+            event.value
+            for event in self._retry_rpc(
+                "get_events",
+                lambda: self._substrate.get_events(block_hash),
+            )
+        ]
         apply_events = [
             event
             for event in events
             if event.get("phase") == "ApplyExtrinsic"
         ]
         if not apply_events:
-            raise ConnectionError(
-                f"Extrinsic {extrinsic_hash} sealed into block {block_hash}, but no apply events were found"
+            raise LookupError(
+                f"Extrinsic {extrinsic_hash} not observed in block {block_hash} yet"
             )
 
         extrinsic_idx = max(int(event.get("extrinsic_idx", -1)) for event in apply_events)
@@ -402,6 +478,41 @@ class SubstrateRPCClient:
                         f"{sudo_result['Err']}"
                     )
 
+    def _wait_for_block_inclusion(
+        self,
+        extrinsic_hash: str,
+        *,
+        previous_head: str,
+        timeout: float = 30.0,
+        interval: float = 0.5,
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        seen = {previous_head}
+        last_error: Exception | None = None
+
+        while time.monotonic() < deadline:
+            block_hash = self._retry_rpc(
+                "get_chain_head",
+                lambda: self._substrate.get_chain_head(),
+            )
+            if block_hash not in seen:
+                seen.add(block_hash)
+                try:
+                    self._assert_block_success(block_hash, extrinsic_hash)
+                    return
+                except LookupError:
+                    pass
+                except Exception as exc:
+                    last_error = exc
+                    raise
+            time.sleep(interval)
+
+        if last_error is not None:
+            raise TimeoutError(
+                f"Timed out waiting for extrinsic {extrinsic_hash} inclusion after error: {last_error}"
+            )
+        raise TimeoutError(f"Timed out waiting for extrinsic {extrinsic_hash} inclusion")
+
     def _query_value(
         self,
         module: str,
@@ -409,10 +520,13 @@ class SubstrateRPCClient:
         params: list[Any] | None = None,
     ) -> Any:
         try:
-            result = self._substrate.query(
-                module=module,
-                storage_function=storage_function,
-                params=params or [],
+            result = self._retry_rpc(
+                f"{module}.{storage_function}",
+                lambda: self._substrate.query(
+                    module=module,
+                    storage_function=storage_function,
+                    params=params or [],
+                ),
             )
             return getattr(result, "value", result)
         except Exception as exc:
@@ -426,6 +540,25 @@ class SubstrateRPCClient:
         if worker_id.startswith("0x") or len(worker_id) >= 32:
             return worker_id
         return self.account_id
+
+    def _retry_rpc(self, operation: str, invoke):
+        attempt = 0
+        delay = self._initial_backoff_seconds
+        while True:
+            try:
+                return invoke()
+            except Exception:
+                if attempt >= self._max_retries:
+                    raise
+                attempt += 1
+                if delay > 0:
+                    self._sleep(delay)
+                delay = min(
+                    self._max_backoff_seconds,
+                    delay * self._backoff_multiplier
+                    if delay > 0
+                    else self._initial_backoff_seconds,
+                )
 
 
 def _mapping_get(value: Any, key: str) -> Any:
@@ -482,6 +615,36 @@ def _normalize_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:
     return list(raw)
 
 
+def _encode_vrf_output(value: Any) -> dict[str, Any]:
+    """Encode a VRF pre-output+proof dict for on-chain submission.
+
+    Accepts either:
+      - A dict with 'pre_output' (hex str, 32 bytes) and 'proof' (hex str, 64 bytes)
+      - A legacy dict with 'output' and 'proof' (mapped best-effort for in-memory mode)
+      - A legacy raw 32-byte hex string (backwards compat for in-memory mode)
+    """
+    if isinstance(value, dict) and "proof" in value:
+        pre_output_hex = value.get("pre_output") or value.get("output")
+        if pre_output_hex is None:
+            raise ValueError("vrf_output dict must contain pre_output or output")
+        pre_output_bytes = bytes.fromhex(pre_output_hex)
+        proof_bytes = bytes.fromhex(value["proof"])
+        if len(pre_output_bytes) != 32:
+            pre_output_bytes = hashlib.sha256(pre_output_bytes).digest()
+        if len(proof_bytes) < 64:
+            proof_bytes = proof_bytes + b"\x00" * (64 - len(proof_bytes))
+        return {
+            "pre_output": list(pre_output_bytes),
+            "proof": list(proof_bytes[:64]),
+        }
+    # Legacy fallback: treat as raw VRF output, no proof
+    raw = _hex_or_hash32(value)
+    return {
+        "pre_output": raw,
+        "proof": [0] * 64,
+    }
+
+
 def _hex_or_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:
     if isinstance(value, str) and all(c in "0123456789abcdef" for c in value.lower()) and len(value) == 64:
         return list(bytes.fromhex(value))
@@ -501,6 +664,7 @@ def _runtime_square_proof(square_proof: Any) -> dict[str, Any]:
 def _runtime_auxiliary_commitment(auxiliary_commitment: Any) -> dict[str, Any]:
     return {
         "value": _blob(_mapping_get(auxiliary_commitment, "value")),
+        "invert_blinding": bool(_mapping_get(auxiliary_commitment, "invert_blinding")),
         "square_proof": _runtime_square_proof(
             _mapping_get(auxiliary_commitment, "square_proof")
         ),

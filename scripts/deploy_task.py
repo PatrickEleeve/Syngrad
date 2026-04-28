@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -60,6 +61,7 @@ def main() -> int:
         args.rpc,
         signer_uri=args.signer,
         sudo_uri=args.sudo,
+        auto_seal=os.getenv("CHAIN_AUTO_SEAL", "0") != "0",
     )
     client.wait_until_ready()
 

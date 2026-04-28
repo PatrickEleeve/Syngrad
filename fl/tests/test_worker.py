@@ -14,6 +14,8 @@ def test_worker_submits_commitment():
     submissions = client.list_commitments(1)
     assert len(submissions) == 1
     assert submissions[0]["worker_id"] == "worker-1"
+    assert "pre_output" in submissions[0]["vrf_output"]
+    assert "proof" in submissions[0]["vrf_output"]
 
 
 def test_worker_trains_then_submits_commitment():

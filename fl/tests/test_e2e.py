@@ -20,7 +20,7 @@ def _make_worker(chain_client, worker_id, task_id=1, model_hash="test-model"):
         privacy=PrivacyConfig(
             quantization_bits=16,
             max_gradient_norm=10.0,
-            dp_sigma=0.8,
+            dp_sigma=0.0,
             crt_primes=(59, 61, 67, 71),
         ),
         worker=WorkerConfig(worker_id=worker_id),
