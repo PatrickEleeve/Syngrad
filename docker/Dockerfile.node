@@ -2,8 +2,8 @@
 
 FROM rust:1.93-bookworm AS builder
 
-ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
-ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
+ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
 
 COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
 
@@ -28,8 +28,8 @@ RUN cargo build -p flchain-node --release
 
 FROM debian:bookworm-slim
 
-ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
-ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
+ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
 ARG FLCHAIN_UID=10001
 ARG FLCHAIN_GID=10001
 
@@ -58,4 +58,4 @@ VOLUME ["/data"]
 EXPOSE 9944 30333
 
 ENTRYPOINT ["/usr/local/bin/entrypoint-node", "flchain-node"]
-CMD ["--chain", "dev", "--name", "flchain-node-1", "--rpc-external", "--rpc-cors=all", "--rpc-methods", "Safe", "--rpc-port", "9944", "--base-path", "/data"]
+CMD ["--chain", "dev", "--name", "flchain-node-1", "--rpc-methods", "Safe", "--rpc-port", "9944", "--base-path", "/data"]

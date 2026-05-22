@@ -107,12 +107,10 @@ Misbehavior is penalized by slashing a fraction of the worker's staked \CMP{} to
 \toprule
 \textbf{Offense} & \textbf{Slash \%} & \textbf{Description} \\
 \midrule
-Invalid $\Rrange{}$ proof & 20\% & Gradient norm out of valid bounds \\
-Invalid $\Rmod{}$ proof & 20\% & Shard inconsistent with global commitment \\
-Gradient norm violation & 10\% & Pre-proof structural check failure \\
-Audit failure & 15\% & Re-execution mismatch ($\cos < 0.95$) \\
-Statistical anomaly & 5\% & Gradient stats deviate from historical pattern \\
-Missed epoch & 2\% & Worker offline during assigned epoch \\
+Malformed proof & 15\% & Invalid VSS/NIZK/VRF proof or malformed verification payload \\
+Byzantine gradient & 35\% & Verified malicious or inconsistent gradient behavior \\
+Audit failure & 10\% & Re-execution mismatch ($\cos < 0.95$) \\
+Inactivity & 2\% & Worker offline during assigned epoch \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -123,13 +121,13 @@ The slashing amounts are calibrated using a game-theoretic analysis. For each of
 \mathbb{E}[\text{reward} \mid \text{cheat}] - \Pr[\text{caught}] \cdot \text{slash} < \mathbb{E}[\text{reward} \mid \text{honest}]
 \end{equation}
 
-For example, with 5\% audit probability and 15\% slashing for audit failure, a worker with 1000 \CMP{} staked and expected epoch reward of 10 \CMP{} faces:
+For example, with 5\% audit probability and 10\% base slashing for audit failure, a worker with 1000 \CMP{} staked and expected epoch reward of 10 \CMP{} faces:
 \begin{align}
-\mathbb{E}[\text{cheat}] &= 10 - 0.05 \times 0.15 \times 1000 = 10 - 7.5 = 2.5 \text{ \CMP{}} \\
+\mathbb{E}[\text{cheat}] &= 10 - 0.05 \times 0.10 \times 1000 = 10 - 5 = 5 \text{ \CMP{}} \\
 \mathbb{E}[\text{honest}] &= 10 \text{ \CMP{}}
 \end{align}
 
-Thus honest behavior yields $4\times$ higher expected return.
+Thus honest behavior yields $2\times$ higher expected return before accounting for escalating repeat-offence penalties and reputation loss.
 
 \subsection{Emission Schedule}
 

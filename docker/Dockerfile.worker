@@ -1,13 +1,20 @@
 # FLChain worker image with Rust VSS bindings.
 
+FROM rust:1.93-bookworm AS rust-toolchain
+
 FROM python:3.13-slim-bookworm AS privacy-builder
 
-ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
-ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
+ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
 
-ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:${PATH}
 
 COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
+COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 
 RUN chmod +x /usr/local/bin/configure-apt-mirror && \
     configure-apt-mirror "${DEBIAN_MIRROR}" "${DEBIAN_SECURITY_MIRROR}" && \
@@ -20,9 +27,6 @@ RUN chmod +x /usr/local/bin/configure-apt-mirror && \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain 1.93.1 --profile minimal
-ENV PATH="/root/.cargo/bin:${PATH}"
-
 RUN pip install --no-cache-dir maturin
 
 WORKDIR /build
@@ -34,8 +38,8 @@ RUN maturin build -m privacy/python/Cargo.toml --release -o /dist
 
 FROM python:3.13-slim-bookworm
 
-ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
-ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
+ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
 ARG PYTORCH_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu
 ARG FLCHAIN_UID=10001
 ARG FLCHAIN_GID=10001
@@ -69,8 +73,10 @@ ENV HOME=/home/flchain \
     PYTHONPATH=/app/fl
 ENV CHAIN_BACKEND=substrate
 ENV CHAIN_RPC_URL=ws://node:9944
-ENV CHAIN_SIGNER_URI=//Alice
-ENV CHAIN_SUDO_URI=//Alice
+ENV CHAIN_SIGNER_URI=""
+ENV CHAIN_SUDO_URI=""
+ENV CHAIN_ALLOW_DEV_KEYS=0
+ENV FLCHAIN_ALLOW_INSECURE_GRPC=0
 ENV TASK_ID=0
 ENV USE_RUST_VSS=1
 ENV AGGREGATOR_URL=aggregator:8080

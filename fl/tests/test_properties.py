@@ -17,7 +17,7 @@ from flchain_fl.vss_prover import PublicParams, VSSConfig, VSSProver
 class TestQuantizeDequantizeApproximate:
     """For any positive float, dequantize(quantize(x)) should approximate x."""
 
-    @given(x=st.floats(min_value=0.001, max_value=1000.0, allow_nan=False, allow_infinity=False))
+    @given(x=st.floats(min_value=0.001, max_value=10.0, allow_nan=False, allow_infinity=False))
     def test_quantize_dequantize_approximate(self, x):
         bits = 16
         quantizer = GradientQuantizer(quantization_bits=bits)

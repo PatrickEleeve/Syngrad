@@ -172,7 +172,7 @@ These theorems follow from Theorems 2--4 in~\cite{chen2025rings}.
 
 \subsection{Layer 4: Probabilistic Audit}
 
-The final privacy-adjacent layer ensures computation integrity. VRF-based random selection picks 5\% of submissions for off-chain re-execution. The audit uses a deterministic seed (from the VRF output) and 64 sampled data points. Cosine similarity between re-executed and submitted gradient statistics must exceed $\tau = 0.95$. Failed audits trigger slashing (15\% of staked tokens), making cheating a negative expected value strategy.
+The final privacy-adjacent layer ensures computation integrity. VRF-based random selection targets 5\% of submissions for off-chain re-execution, with the submit-time VRF proof verified on-chain and the actual selection randomness delayed until after submission. The audit uses a deterministic seed and 64 sampled data points. Cosine similarity between re-executed and submitted gradient statistics must exceed $\tau = 0.95$. Failed audits are recorded on-chain and trigger the rewards pallet's escalating \texttt{AuditFailure} penalty, currently 10\% base slashing plus 2.5 percentage points per repeat offence, capped at 80\%.
 
 \subsection{Trust Model Summary}
 

@@ -27,6 +27,8 @@ DEFAULT_CRT_PRIMES: dict[int, tuple[int, ...]] = {
     8: (59, 61, 67, 71, 73, 79, 83, 89),
 }
 
+PUBLIC_DEV_KEY_URIS = frozenset({"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"})
+
 
 def generate_crt_primes(num_shards: int) -> tuple[int, ...]:
     if num_shards in DEFAULT_CRT_PRIMES:
@@ -41,6 +43,18 @@ def generate_crt_primes(num_shards: int) -> tuple[int, ...]:
     return tuple(primes)
 
 
+def resolve_signer_uri(value: str | None, env_name: str) -> str:
+    uri = value or os.getenv(env_name)
+    if not uri:
+        raise SystemExit(
+            f"{env_name} is required. Pass the corresponding CLI flag or set {env_name}; "
+            "for local dev keys, also set CHAIN_ALLOW_DEV_KEYS=1 explicitly."
+        )
+    if uri in PUBLIC_DEV_KEY_URIS and os.getenv("CHAIN_ALLOW_DEV_KEYS", "0") != "1":
+        raise SystemExit(f"{env_name} uses a public dev key; set CHAIN_ALLOW_DEV_KEYS=1 only for local tests")
+    return uri
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Deploy an FLChain training task")
     parser.add_argument("--rpc", default="ws://127.0.0.1:9944", help="Substrate RPC URL")
@@ -50,17 +64,19 @@ def main() -> int:
     parser.add_argument("--min-steps", type=int, default=50, help="Minimum train steps")
     parser.add_argument("--epoch", type=int, default=1, help="Initial task epoch")
     parser.add_argument("--threshold", type=int, default=2, help="CRT reconstruction threshold")
-    parser.add_argument("--signer", default="//Alice", help="Worker signer URI")
-    parser.add_argument("--sudo", default="//Alice", help="Sudo signer URI")
+    parser.add_argument("--signer", default=None, help="Worker signer URI, or CHAIN_SIGNER_URI")
+    parser.add_argument("--sudo", default=None, help="Sudo signer URI, or CHAIN_SUDO_URI; defaults to signer")
     args = parser.parse_args()
 
     crt_primes = generate_crt_primes(args.num_shards)
     params = PublicParams.demo(crt_primes, threshold=args.threshold)
+    signer_uri = resolve_signer_uri(args.signer, "CHAIN_SIGNER_URI")
+    sudo_uri = resolve_signer_uri(args.sudo or os.getenv("CHAIN_SUDO_URI") or signer_uri, "CHAIN_SUDO_URI")
 
     client = SubstrateRPCClient(
         args.rpc,
-        signer_uri=args.signer,
-        sudo_uri=args.sudo,
+        signer_uri=signer_uri,
+        sudo_uri=sudo_uri,
         auto_seal=os.getenv("CHAIN_AUTO_SEAL", "0") != "0",
     )
     client.wait_until_ready()

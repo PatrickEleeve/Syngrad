@@ -82,4 +82,11 @@ class TestDownloadMissingCID:
 
     def test_download_missing_cid(self, storage):
         with pytest.raises(FileNotFoundError):
-            storage.download_checkpoint("sha256:deadbeef1234567890abcdef")
+            storage.download_checkpoint("sha256:" + "d" * 64)
+
+    def test_rejects_path_traversal_cid(self, storage):
+        with pytest.raises(ValueError):
+            storage.download_checkpoint("sha256:../../outside")
+
+        with pytest.raises(ValueError):
+            storage.unpin("sha256:../../outside")

@@ -1,9 +1,12 @@
 use crate as flchain_dpos;
 
-use frame_support::{assert_noop, assert_ok, construct_runtime, derive_impl, traits::ConstU32};
+use frame_support::{
+    assert_noop, assert_ok, construct_runtime, derive_impl,
+    traits::{ConstU32, ConstU128, Currency, ReservableCurrency},
+};
 use sp_runtime::BuildStorage;
 
-use crate::{delegate_for_slot, elect_delegates, DelegateCandidate, EpochObserver};
+use crate::{DelegateCandidate, EpochObserver, delegate_for_slot, elect_delegates};
 
 type Block = frame_system::mocking::MockBlock<Test>;
 
@@ -23,6 +26,7 @@ impl EpochObserver for MockEpochObserver {
 construct_runtime!(
     pub enum Test {
         System: frame_system,
+        Balances: pallet_balances,
         Dpos: flchain_dpos,
     }
 );
@@ -31,21 +35,38 @@ construct_runtime!(
 impl frame_system::Config for Test {
     type Block = Block;
     type AccountId = u64;
+    type AccountData = pallet_balances::AccountData<u128>;
+}
+
+#[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
+impl pallet_balances::Config for Test {
+    type Balance = u128;
+    type AccountStore = System;
+    type ExistentialDeposit = ConstU128<1>;
+    type WeightInfo = ();
 }
 
 impl crate::Config for Test {
     type MaxCandidates = ConstU32<8>;
     type MaxActiveDelegates = ConstU32<3>;
+    type MinCandidateStake = ConstU128<1>;
     type BlocksPerEpoch = ConstU32<10>;
     type EpochObservers = MockEpochObserver;
+    type StakeCurrency = Balances;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
     ObservedEpochs::mutate(|v| v.clear());
-    frame_system::GenesisConfig::<Test>::default()
+    let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
-        .expect("mock storage")
-        .into()
+        .expect("mock storage");
+    pallet_balances::GenesisConfig::<Test> {
+        balances: (1..=8u64).map(|account| (account, 1_000_000u128)).collect(),
+        dev_accounts: None,
+    }
+    .assimilate_storage(&mut storage)
+    .expect("balances genesis config");
+    storage.into()
 }
 
 fn new_test_ext_with_candidates(
@@ -55,10 +76,37 @@ fn new_test_ext_with_candidates(
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .expect("mock storage");
+    pallet_balances::GenesisConfig::<Test> {
+        balances: candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.delegate_id,
+                    candidate.stake.saturating_add(1).max(1),
+                )
+            })
+            .collect(),
+        dev_accounts: None,
+    }
+    .assimilate_storage(&mut storage)
+    .expect("balances genesis config");
     crate::GenesisConfig::<Test> { candidates }
         .assimilate_storage(&mut storage)
         .expect("dpos genesis config");
     storage.into()
+}
+
+fn set_stake(account: u64, total_stake: u128) {
+    let _ =
+        <Balances as Currency<u64>>::make_free_balance_be(&account, total_stake.saturating_add(1));
+}
+
+fn free_stake(account: u64) -> u128 {
+    <Balances as Currency<u64>>::free_balance(&account)
+}
+
+fn locked_stake(account: u64) -> u128 {
+    <Balances as ReservableCurrency<u64>>::reserved_balance(&account)
 }
 
 /// Advance the chain to block `n`, calling `on_initialize` for each block.
@@ -107,27 +155,37 @@ fn rotation_is_round_robin() {
 #[test]
 fn pallet_registers_and_elects_active_delegates() {
     new_test_ext().execute_with(|| {
+        set_stake(10, 250);
+        set_stake(11, 100);
+        set_stake(12, 75);
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(1),
+            RuntimeOrigin::root(),
+            1,
             100,
             8_000
         ));
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(2),
+            RuntimeOrigin::root(),
+            2,
             100,
             9_000
         ));
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(3),
+            RuntimeOrigin::root(),
+            3,
             250,
             1_000
         ));
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(4),
+            RuntimeOrigin::root(),
+            4,
             80,
             9_900
         ));
 
+        assert_ok!(Dpos::delegate(RuntimeOrigin::signed(10), 3, 250));
+        assert_ok!(Dpos::delegate(RuntimeOrigin::signed(11), 2, 100));
+        assert_ok!(Dpos::delegate(RuntimeOrigin::signed(12), 1, 75));
         assert_ok!(Dpos::run_election(RuntimeOrigin::root()));
 
         assert_eq!(Dpos::election_round(), 1);
@@ -139,18 +197,22 @@ fn pallet_registers_and_elects_active_delegates() {
 #[test]
 fn delegations_boost_candidate_effective_stake() {
     new_test_ext().execute_with(|| {
+        set_stake(10, 200);
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(1),
+            RuntimeOrigin::root(),
+            1,
             100,
             8_000
         ));
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(2),
+            RuntimeOrigin::root(),
+            2,
             120,
             7_000
         ));
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(3),
+            RuntimeOrigin::root(),
+            3,
             90,
             9_000
         ));
@@ -166,13 +228,16 @@ fn delegations_boost_candidate_effective_stake() {
 #[test]
 fn redelegation_moves_effective_stake_between_candidates() {
     new_test_ext().execute_with(|| {
+        set_stake(9, 75);
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(1),
+            RuntimeOrigin::root(),
+            1,
             100,
             8_000
         ));
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(2),
+            RuntimeOrigin::root(),
+            2,
             100,
             7_000
         ));
@@ -180,10 +245,14 @@ fn redelegation_moves_effective_stake_between_candidates() {
         assert_ok!(Dpos::delegate(RuntimeOrigin::signed(9), 1, 75));
         assert_eq!(Dpos::delegated_stake(1), 75);
         assert_eq!(Dpos::delegated_stake(2), 0);
+        assert_eq!(free_stake(9), 1);
+        assert_eq!(locked_stake(9), 75);
 
         assert_ok!(Dpos::delegate(RuntimeOrigin::signed(9), 2, 50));
         assert_eq!(Dpos::delegated_stake(1), 0);
         assert_eq!(Dpos::delegated_stake(2), 50);
+        assert_eq!(free_stake(9), 26);
+        assert_eq!(locked_stake(9), 50);
         assert_eq!(
             Dpos::delegation_of(9),
             Some(crate::Delegation {
@@ -197,25 +266,75 @@ fn redelegation_moves_effective_stake_between_candidates() {
 #[test]
 fn undelegate_removes_support() {
     new_test_ext().execute_with(|| {
+        set_stake(5, 40);
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(1),
+            RuntimeOrigin::root(),
+            1,
             100,
             8_000
         ));
         assert_ok!(Dpos::delegate(RuntimeOrigin::signed(5), 1, 40));
         assert_eq!(Dpos::delegated_stake(1), 40);
+        assert_eq!(free_stake(5), 1);
+        assert_eq!(locked_stake(5), 40);
 
         assert_ok!(Dpos::undelegate(RuntimeOrigin::signed(5)));
         assert_eq!(Dpos::delegated_stake(1), 0);
         assert_eq!(Dpos::delegation_of(5), None);
+        assert_eq!(free_stake(5), 41);
+        assert_eq!(locked_stake(5), 0);
+    });
+}
+
+#[test]
+fn delegate_requires_reservable_balance() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Dpos::register_candidate(
+            RuntimeOrigin::root(),
+            1,
+            100,
+            8_000
+        ));
+
+        assert_noop!(
+            Dpos::delegate(RuntimeOrigin::signed(42), 1, 40),
+            crate::Error::<Test>::InsufficientStake
+        );
+        assert_eq!(Dpos::delegated_stake(1), 0);
+        assert_eq!(Dpos::delegation_of(42), None);
+        assert_eq!(locked_stake(42), 0);
+    });
+}
+
+#[test]
+fn duplicate_delegate_releases_old_reserved_stake() {
+    new_test_ext().execute_with(|| {
+        set_stake(9, 100);
+        assert_ok!(Dpos::register_candidate(
+            RuntimeOrigin::root(),
+            1,
+            100,
+            8_000
+        ));
+
+        assert_ok!(Dpos::delegate(RuntimeOrigin::signed(9), 1, 80));
+        assert_eq!(free_stake(9), 21);
+        assert_eq!(locked_stake(9), 80);
+
+        assert_ok!(Dpos::delegate(RuntimeOrigin::signed(9), 1, 30));
+        assert_eq!(Dpos::delegated_stake(1), 30);
+        assert_eq!(free_stake(9), 71);
+        assert_eq!(locked_stake(9), 30);
     });
 }
 
 #[test]
 fn delegation_requires_registered_candidate_and_no_self_delegate() {
     new_test_ext().execute_with(|| {
+        set_stake(2, 25);
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(1),
+            RuntimeOrigin::root(),
+            1,
             100,
             8_000
         ));
@@ -232,18 +351,69 @@ fn delegation_requires_registered_candidate_and_no_self_delegate() {
 }
 
 #[test]
+fn signed_candidate_registration_uses_reserved_balance() {
+    new_test_ext().execute_with(|| {
+        assert_noop!(
+            Dpos::register_candidate(RuntimeOrigin::signed(20), 20, 0, 0),
+            crate::Error::<Test>::CandidateStakeTooLow
+        );
+
+        assert_noop!(
+            Dpos::register_candidate(RuntimeOrigin::signed(20), 20, 100, 0),
+            crate::Error::<Test>::InsufficientStake
+        );
+
+        set_stake(20, 50);
+
+        assert_noop!(
+            Dpos::register_candidate(RuntimeOrigin::signed(20), 21, 50, 0),
+            crate::Error::<Test>::DelegateIdMismatch
+        );
+        assert_noop!(
+            Dpos::register_candidate(RuntimeOrigin::signed(20), 20, 50, 1),
+            crate::Error::<Test>::SelfReportedReputation
+        );
+
+        assert_ok!(Dpos::register_candidate(
+            RuntimeOrigin::signed(20),
+            20,
+            50,
+            0
+        ));
+        assert_eq!(free_stake(20), 1);
+        assert_eq!(locked_stake(20), 50);
+    });
+}
+
+#[test]
+fn candidate_registration_requires_minimum_stake() {
+    new_test_ext().execute_with(|| {
+        set_stake(20, 50);
+
+        assert_noop!(
+            Dpos::register_candidate(RuntimeOrigin::signed(20), 20, 0, 0),
+            crate::Error::<Test>::CandidateStakeTooLow
+        );
+        assert_eq!(Dpos::candidate_count(), 0);
+        assert!(Dpos::candidates(20).is_none());
+        assert_eq!(locked_stake(20), 0);
+    });
+}
+
+#[test]
 fn pallet_enforces_candidate_limit() {
     new_test_ext().execute_with(|| {
         for account in 1..=8u64 {
             assert_ok!(Dpos::register_candidate(
-                RuntimeOrigin::signed(account),
+                RuntimeOrigin::root(),
+                account,
                 account as u128 * 10,
                 5_000,
             ));
         }
 
         assert_noop!(
-            Dpos::register_candidate(RuntimeOrigin::signed(9), 90, 5_000),
+            Dpos::register_candidate(RuntimeOrigin::root(), 9, 90, 5_000),
             crate::Error::<Test>::TooManyCandidates
         );
     });
@@ -309,12 +479,14 @@ fn epoch_transition_triggers_election() {
     new_test_ext().execute_with(|| {
         // Register candidates.
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(1),
+            RuntimeOrigin::root(),
+            1,
             100,
             8_000
         ));
         assert_ok!(Dpos::register_candidate(
-            RuntimeOrigin::signed(2),
+            RuntimeOrigin::root(),
+            2,
             200,
             5_000
         ));
@@ -329,7 +501,6 @@ fn epoch_transition_triggers_election() {
         assert_eq!(Dpos::election_round(), 1);
         let delegates = Dpos::active_delegates();
         assert_eq!(delegates.len(), 2);
-        // Account 2 has higher stake, should be first.
         assert_eq!(delegates[0], 2);
         assert_eq!(delegates[1], 1);
     });

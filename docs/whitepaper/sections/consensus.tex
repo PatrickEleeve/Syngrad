@@ -79,7 +79,7 @@ The DPoS track uses a stake-weighted election to select the top 21 delegates at 
 
 Finality is achieved through GRANDPA (GHOST-based Recursive Ancestor Deriving Prefix Agreement), providing Byzantine fault tolerance as long as fewer than $1/3$ of delegates are malicious. Since DPoS delegates are economically bonded through staking, the cost of a finality attack scales linearly with the total staked value.
 
-DPoS blocks contain standard transactions (token transfers, staking operations, governance votes) as well as FL-PoW gradient commitment extrinsics. The gradient commitments are included in blocks as they arrive, but their semantic verification (NIZK proof checking) is performed asynchronously by the validator pool.
+DPoS blocks contain standard transactions (token transfers, staking operations, governance votes) as well as FL-PoW gradient commitment extrinsics. Gradient commitments are verified as part of extrinsic execution: validators check task epoch, shard assignment, DP attestation, VSS public parameters, NIZK range and modular-consistency proofs, worker statistics, and the worker's VRF proof before accepting the commitment into on-chain verified storage. The expensive part that remains asynchronous is the optional off-chain re-execution audit selected after submission.
 
 \subsection{FL-PoW Compute Verification}
 
@@ -110,11 +110,13 @@ Full re-execution of every gradient submission is computationally infeasible ($O
 The audit process works as follows:
 
 \begin{enumerate}
-    \item Each commitment includes a VRF output computed from the worker's private key and the current block hash.
-    \item The VRF output is deterministic and publicly verifiable, preventing workers from selectively avoiding audits.
-    \item Selected commitments are re-executed by the validator pool using a deterministic seed (derived from the VRF output) and a sample of 64 data points.
+    \item Each worker registers an sr25519 VRF public key on-chain before submitting commitments.
+    \item Each commitment includes a VRF proof over a submission-context hash derived from the parent block hash and the submission block number, plus the task ID, epoch, and shard index.
+    \item Validators verify the VRF proof during extrinsic execution, but do not make the audit decision immediately. The verified VRF pre-output is stored in a pending-selection queue.
+    \item At the next block, the chain derives delayed audit randomness from the stored VRF pre-output, worker identity, task context, submission block, and post-submission block entropy. This prevents workers from choosing a favorable submit-time block hash.
+    \item Selected commitments are re-executed by the validator pool using a deterministic seed and a sample of 64 data points.
     \item The cosine similarity between the re-executed gradient statistics and the submitted values must exceed a threshold $\tau = 0.95$.
-    \item Failed audits trigger slashing of the worker's staked tokens (15\% penalty).
+    \item Failed audits are recorded on-chain and become slashable by the rewards pallet. The current base penalty for \texttt{AuditFailure} is 10\% of the worker's reward balance, escalating by 2.5 percentage points for repeat offences and capped at 80\%.
 \end{enumerate}
 
 The audit probability is calibrated so that the expected slashing loss from cheating exceeds the expected reward from submitting fabricated gradients, making honest computation the dominant strategy for rational workers.

@@ -2,8 +2,8 @@
 
 FROM python:3.13-slim-bookworm
 
-ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
-ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
+ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
 ARG FLCHAIN_UID=10001
 ARG FLCHAIN_GID=10001
 
@@ -30,7 +30,7 @@ RUN pip install --no-cache-dir -e ./fl
 
 ENV HOME=/home/flchain \
     PYTHONPATH=/app/fl
-ENV AGGREGATOR_HOST=0.0.0.0
+ENV AGGREGATOR_HOST=127.0.0.1
 ENV AGGREGATOR_PORT=8080
 
 USER flchain:flchain

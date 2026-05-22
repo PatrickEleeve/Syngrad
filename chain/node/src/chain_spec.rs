@@ -36,6 +36,10 @@ fn dpos_candidate(seed: &str, stake: u128, reputation: u32) -> serde_json::Value
     })
 }
 
+fn endowed_account(seed: &str, balance: u128) -> serde_json::Value {
+    serde_json::json!([account_id_from_seed(seed), balance])
+}
+
 pub fn development_config() -> Result<ChainSpec, String> {
     Ok(ChainSpec::builder(wasm_binary()?, Default::default())
         .with_name("FLChain Development")
@@ -46,6 +50,13 @@ pub fn development_config() -> Result<ChainSpec, String> {
         .with_genesis_config_patch(serde_json::json!({
             "sudo": {
                 "key": account_id_from_seed("Alice"),
+            },
+            "balances": {
+                "balances": [
+                    endowed_account("Alice", 1_000_000_000_000_000u128),
+                    endowed_account("Bob", 1_000_000_000_000_000u128),
+                    endowed_account("Charlie", 1_000_000_000_000_000u128),
+                ],
             },
             "dpos": {
                 "candidates": [
@@ -66,6 +77,15 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
         .with_genesis_config_patch(serde_json::json!({
             "sudo": {
                 "key": account_id_from_seed("Alice"),
+            },
+            "balances": {
+                "balances": [
+                    endowed_account("Alice", 1_000_000_000_000_000u128),
+                    endowed_account("Bob", 1_000_000_000_000_000u128),
+                    endowed_account("Charlie", 1_000_000_000_000_000u128),
+                    endowed_account("Dave", 1_000_000_000_000_000u128),
+                    endowed_account("Eve", 1_000_000_000_000_000u128),
+                ],
             },
             "dpos": {
                 "candidates": [

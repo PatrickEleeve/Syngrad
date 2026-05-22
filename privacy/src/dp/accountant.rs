@@ -39,6 +39,15 @@ impl RdpAccountant {
     }
 
     pub fn with_orders(orders: alloc::vec::Vec<f64>) -> Self {
+        let orders: alloc::vec::Vec<f64> = orders
+            .into_iter()
+            .filter(|alpha| alpha.is_finite() && *alpha > 1.0)
+            .collect();
+        let orders = if orders.is_empty() {
+            DEFAULT_ORDERS.to_vec()
+        } else {
+            orders
+        };
         let rdp_epsilons = alloc::vec![0.0; orders.len()];
         Self {
             orders,
@@ -52,7 +61,11 @@ impl RdpAccountant {
     /// `noise_multiplier` is sigma (noise_std / clipping_norm).
     /// `sampling_rate` is Poisson subsampling rate q = batch_size / dataset_size.
     pub fn record_step(&mut self, noise_multiplier: f64, sampling_rate: f64) {
-        let q = sampling_rate.clamp(0.0, 1.0);
+        let q = if sampling_rate.is_finite() {
+            sampling_rate.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         for (i, &alpha) in self.orders.iter().enumerate() {
             let step_eps = if q >= 1.0 {
                 Self::gaussian_rdp(alpha, noise_multiplier)
@@ -69,7 +82,7 @@ impl RdpAccountant {
     /// Optimizes over all tracked Rényi orders and returns the tightest
     /// (smallest) epsilon for the given delta.
     pub fn epsilon_spent(&self, delta: f64) -> f64 {
-        if delta <= 0.0 {
+        if !delta.is_finite() || !(0.0..1.0).contains(&delta) {
             return f64::INFINITY;
         }
         self.orders
@@ -98,7 +111,7 @@ impl RdpAccountant {
     /// Per-step RDP epsilon at order alpha for the Gaussian mechanism:
     ///     epsilon(alpha) = alpha / (2 * sigma^2)
     fn gaussian_rdp(alpha: f64, sigma: f64) -> f64 {
-        if sigma <= 0.0 {
+        if !sigma.is_finite() || sigma <= 0.0 {
             return f64::INFINITY;
         }
         alpha / (2.0 * sigma * sigma)
@@ -107,7 +120,7 @@ impl RdpAccountant {
     /// Per-step RDP epsilon for the subsampled Gaussian mechanism (small-q):
     ///     epsilon_sub(alpha) ≈ q^2 * alpha / (2 * sigma^2)
     fn subsampled_gaussian_rdp(alpha: f64, sigma: f64, sampling_rate: f64) -> f64 {
-        if sigma <= 0.0 {
+        if !sigma.is_finite() || sigma <= 0.0 {
             return f64::INFINITY;
         }
         sampling_rate * sampling_rate * alpha / (2.0 * sigma * sigma)
@@ -116,15 +129,12 @@ impl RdpAccountant {
     /// Convert (alpha, rdp_epsilon) to (epsilon, delta)-DP:
     ///     epsilon = rdp_epsilon - ln(delta) / (alpha - 1) + ln(1 - 1/alpha)
     fn rdp_to_dp(rdp_epsilon: f64, alpha: f64, delta: f64) -> f64 {
-        if alpha <= 1.0 || delta <= 0.0 {
+        if !alpha.is_finite() || alpha <= 1.0 || !delta.is_finite() || !(0.0..1.0).contains(&delta)
+        {
             return f64::INFINITY;
         }
         let eps = rdp_epsilon - f64::ln(delta) / (alpha - 1.0) + f64::ln(1.0 - 1.0 / alpha);
-        if eps < 0.0 {
-            0.0
-        } else {
-            eps
-        }
+        if eps < 0.0 { 0.0 } else { eps }
     }
 }
 
@@ -156,5 +166,13 @@ mod tests {
         let eps_full = full.epsilon_spent(1e-5);
         let eps_sub = subsampled.epsilon_spent(1e-5);
         assert!(eps_sub < eps_full, "subsampling should reduce epsilon");
+    }
+
+    #[test]
+    fn test_invalid_inputs_do_not_produce_nan_epsilon() {
+        let mut acc = RdpAccountant::with_orders(vec![f64::NAN, 1.0, 2.0]);
+        acc.record_step(f64::NAN, f64::NAN);
+        assert!(acc.epsilon_spent(f64::NAN).is_infinite());
+        assert!(!acc.epsilon_spent(1e-5).is_nan());
     }
 }

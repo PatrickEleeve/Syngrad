@@ -9,6 +9,10 @@ use crate::{PublicParams, ShardShare};
 pub enum ReconstructionError {
     #[error("at least one share is required")]
     EmptyShares,
+    #[error("insufficient shares: got {provided}, need at least {required}")]
+    InsufficientShares { provided: usize, required: usize },
+    #[error("share residue must be less than its prime")]
+    InvalidShare,
     #[error("share primes must be pairwise coprime")]
     NonInvertibleModulus,
 }
@@ -16,6 +20,12 @@ pub enum ReconstructionError {
 pub fn reconstruct_master_secret(shares: &[ShardShare]) -> Result<BigUint, ReconstructionError> {
     if shares.is_empty() {
         return Err(ReconstructionError::EmptyShares);
+    }
+    if shares
+        .iter()
+        .any(|share| share.prime < 2 || share.residue >= share.prime)
+    {
+        return Err(ReconstructionError::InvalidShare);
     }
 
     let modulus = shares.iter().fold(BigUint::one(), |acc, share| {
@@ -45,5 +55,11 @@ pub fn reconstruct_secret(
     params: &PublicParams,
     shares: &[ShardShare],
 ) -> Result<BigUint, ReconstructionError> {
+    if shares.len() < params.threshold {
+        return Err(ReconstructionError::InsufficientShares {
+            provided: shares.len(),
+            required: params.threshold,
+        });
+    }
     Ok(reconstruct_master_secret(shares)? % BigUint::from(params.lift_prime))
 }

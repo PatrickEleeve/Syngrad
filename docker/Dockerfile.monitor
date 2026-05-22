@@ -2,8 +2,8 @@
 
 FROM python:3.13-slim-bookworm
 
-ARG DEBIAN_MIRROR=http://mirrors.aliyun.com/debian
-ARG DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security
+ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
 ARG FLCHAIN_UID=10001
 ARG FLCHAIN_GID=10001
 
@@ -33,9 +33,10 @@ ENV HOME=/home/flchain \
     PYTHONPATH=/app/fl
 ENV CHAIN_RPC_URL=ws://node:9944
 ENV AGGREGATOR_URL=aggregator:8080
-ENV FLCHAIN_MONITOR_BIND=0.0.0.0
+ENV FLCHAIN_MONITOR_BIND=127.0.0.1
 ENV FLCHAIN_MONITOR_PORT=9108
 ENV FLCHAIN_EPOCH_DURATION_BLOCKS=200
+ENV FLCHAIN_RUNNING_IN_CONTAINER=1
 
 USER flchain:flchain
 

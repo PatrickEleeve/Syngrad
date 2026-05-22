@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import struct
 
 try:
@@ -24,6 +25,19 @@ class SimpleMaskingProtocol:
         digest = hashlib.sha256(f"{left}:{right}:{round_id}".encode()).digest()
         magnitude = int.from_bytes(digest[:4], "big") % 10_000
         return magnitude if worker_id <= peer_id else -magnitude
+
+    @classmethod
+    def mask_contribution(
+        cls,
+        worker_id: str,
+        private_key: object,
+        peer_id: str,
+        peer_public_key_bytes: bytes,
+        round_id: int,
+    ) -> int:
+        if os.getenv("FLCHAIN_ALLOW_SIMPLE_AGG", "0") != "1":
+            raise RuntimeError("simple masking is disabled unless FLCHAIN_ALLOW_SIMPLE_AGG=1")
+        return cls._pairwise_mask(worker_id, peer_id, round_id)
 
     @classmethod
     def mask_value(
@@ -168,6 +182,18 @@ class DHMaskingProtocol:
 
         return int.from_bytes(derived, "big")
 
+    @classmethod
+    def mask_contribution(
+        cls,
+        worker_id: str,
+        private_key: object,
+        peer_id: str,
+        peer_public_key_bytes: bytes,
+        round_id: int,
+    ) -> int:
+        mask = cls.derive_shared_mask(private_key, peer_public_key_bytes, round_id)
+        return mask if worker_id < peer_id else -mask
+
     # ------------------------------------------------------------------
     # Masking a value
     # ------------------------------------------------------------------
@@ -207,9 +233,11 @@ class DHMaskingProtocol:
         """
         masked = value
         for peer_id, peer_pk_bytes in peer_keys.items():
-            mask = cls.derive_shared_mask(private_key, peer_pk_bytes, round_id)
-            if worker_id < peer_id:
-                masked += mask
-            else:
-                masked -= mask
+            masked += cls.mask_contribution(
+                worker_id,
+                private_key,
+                peer_id,
+                peer_pk_bytes,
+                round_id,
+            )
         return masked

@@ -1,0 +1,61 @@
+import pytest
+
+from flchain_fl.sketch import (
+    SketchConfig,
+    aggregate_sketches,
+    chunk_vector,
+    derive_signed_coordinates,
+    merkle_proof,
+    merkle_root,
+    sketch_vector,
+    vector_merkle_root,
+    verify_merkle_proof,
+)
+
+
+def test_sketch_coordinates_are_deterministic_and_unique():
+    seed = b"seed-1"
+    coords = derive_signed_coordinates(seed, vector_len=100, count=16)
+
+    assert coords == derive_signed_coordinates(seed, vector_len=100, count=16)
+    assert len({coord.index for coord in coords}) == len(coords)
+    assert all(coord.sign in {-1, 1} for coord in coords)
+
+
+def test_sketches_aggregate_elementwise():
+    seed = b"aggregate"
+    values_a = [1, -2, 3, -4, 5, -6]
+    values_b = [6, 5, 4, 3, 2, 1]
+
+    aggregate = [a + b for a, b in zip(values_a, values_b)]
+    expected = sketch_vector(aggregate, seed, 4)
+
+    assert aggregate_sketches(
+        [
+            sketch_vector(values_a, seed, 4),
+            sketch_vector(values_b, seed, 4),
+        ]
+    ) == expected
+
+
+def test_merkle_proof_verifies_and_detects_tampering():
+    values = [10, -20, 30, -40, 50, -60, 70]
+    chunks = chunk_vector(values, chunk_size=2)
+    root = merkle_root(chunks)
+    proof = merkle_proof(chunks, 2)
+
+    assert verify_merkle_proof(root, chunks[2], 2, proof)
+    assert not verify_merkle_proof(root, b"tampered", 2, proof)
+    assert not verify_merkle_proof(root, chunks[2], 1, proof)
+
+
+def test_vector_merkle_root_matches_manual_chunks():
+    values = [1, 2, 3, 4, 5]
+    assert vector_merkle_root(values, chunk_size=2) == merkle_root(
+        chunk_vector(values, chunk_size=2)
+    )
+
+
+def test_invalid_sketch_config_rejected():
+    with pytest.raises(ValueError):
+        SketchConfig(sketch_dim=0)

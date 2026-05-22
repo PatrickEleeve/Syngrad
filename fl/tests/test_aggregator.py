@@ -19,6 +19,44 @@ def test_aggregator_computes_weighted_average():
     assert result.weighted_average_quantized_norm == 175.0
 
 
+def test_aggregator_rejects_duplicate_worker_submissions():
+    aggregator = SecureAggregator()
+
+    with pytest.raises(ValueError, match="duplicate"):
+        aggregator.aggregate(
+            task_id=1,
+            submissions=[
+                {"worker_id": "a", "epoch": 1, "quantized_norm": 100, "num_samples": 10},
+                {"worker_id": "a", "epoch": 1, "quantized_norm": 200, "num_samples": 30},
+            ],
+        )
+
+
+def test_aggregator_rejects_mixed_masked_and_unmasked_submissions():
+    aggregator = SecureAggregator()
+
+    with pytest.raises(ValueError, match="cannot mix"):
+        aggregator.aggregate(
+            task_id=1,
+            submissions=[
+                {"worker_id": "a", "epoch": 1, "masked_norm": 100, "num_samples": 10},
+                {"worker_id": "b", "epoch": 1, "quantized_norm": 200, "num_samples": 30},
+            ],
+        )
+
+
+def test_aggregator_rejects_zero_sample_submission():
+    aggregator = SecureAggregator()
+
+    with pytest.raises(ValueError, match="num_samples"):
+        aggregator.aggregate(
+            task_id=1,
+            submissions=[
+                {"worker_id": "a", "epoch": 1, "quantized_norm": 100, "num_samples": 0},
+            ],
+        )
+
+
 def test_aggregator_persists_checkpoint_and_restores_it(tmp_path):
     store = LocalFileStorage(base_path=str(tmp_path / "checkpoints"))
     aggregator = SecureAggregator(checkpoint_store=store, checkpoint_retention=2)

@@ -18,6 +18,12 @@ service WorkerService {
   // Worker submits masked gradient for secure aggregation
   rpc SubmitMaskedGradient(MaskedGradientRequest) returns (MaskedGradientResponse);
 
+  // Worker submits one masked vector chunk for V2 secure aggregation
+  rpc SubmitGradientChunk(GradientChunkRequest) returns (GradientChunkResponse);
+
+  // Worker opens delayed-randomness sketch coordinates for V2 verification
+  rpc SubmitSketchOpening(SketchOpeningRequest) returns (SketchOpeningResponse);
+
   // Worker shares DH public key for pairwise masking
   rpc ShareKey(KeyShareRequest) returns (KeyShareResponse);
 
@@ -85,12 +91,40 @@ message MaskedGradientResponse {
   uint32 total_received = 2;
 }
 
+message GradientChunkRequest {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+  uint32 shard_index = 4;
+  uint32 chunk_index = 5;
+  bytes masked_chunk = 6;
+  bytes payload_hash = 7;
+  bytes commitment_ref = 8;
+}
+
+message GradientChunkResponse {
+  bool accepted = 1;
+  uint32 chunks_received = 2;
+}
+
+message SketchOpeningRequest {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+  SketchOpening opening = 4;
+}
+
+message SketchOpeningResponse {
+  bool accepted = 1;
+}
+
 // --- Secure Aggregation: Unmask (Phase 3) ---
 
 message UnmaskRequest {
   string worker_id = 1;
   uint32 epoch = 2;
-  map<string, bytes> unmask_seeds = 3;     // dropped_peer_id → seed
+  map<string, bytes> unmask_seeds = 3;     // dropped_peer_id → signed i64 mask contribution
+  uint64 task_id = 4;                       // binds unmasking to a task-specific aggregation round
 }
 
 message UnmaskResponse {

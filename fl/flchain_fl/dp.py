@@ -118,6 +118,33 @@ class RDPAccountant:
             self._rdp_epsilons[i] += step_eps
         self._steps += 1
 
+    def projected_epsilon(
+        self,
+        *,
+        additional_steps: int,
+        sigma: float,
+        delta: float,
+        sampling_rate: float = 1.0,
+    ) -> float:
+        """Return epsilon after hypothetically adding more Gaussian steps."""
+        if additional_steps <= 0:
+            return self.get_epsilon(delta)
+        sampling_rate = max(0.0, min(sampling_rate, 1.0))
+        best_epsilon = float("inf")
+        for rdp_eps, alpha in zip(self._rdp_epsilons, self.alphas):
+            if sampling_rate >= 1.0:
+                step_eps = self._gaussian_rdp(alpha, sigma)
+            else:
+                step_eps = self._subsampled_gaussian_rdp(alpha, sigma, sampling_rate)
+            candidate = self._rdp_to_dp(
+                rdp_eps + additional_steps * step_eps,
+                alpha,
+                delta,
+            )
+            if candidate < best_epsilon:
+                best_epsilon = candidate
+        return best_epsilon
+
     # ------------------------------------------------------------------
     # Conversion to (epsilon, delta)-DP
     # ------------------------------------------------------------------

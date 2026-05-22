@@ -9,6 +9,7 @@ from flchain_fl.chain_client import (
     _encode_vrf_output,
     _runtime_mod_proof,
     _runtime_range_proof,
+    _validate_signer_uri,
 )
 from flchain_fl.vss_prover import PublicParams, VSSConfig, VSSProver
 
@@ -64,6 +65,25 @@ def test_encode_vrf_output_uses_real_vrf_pre_output_shape():
 
     assert encoded["pre_output"] == [0x11] * 32
     assert encoded["proof"] == [0x22] * 64
+
+
+def test_validate_signer_uri_rejects_public_dev_keys_unless_explicitly_allowed(monkeypatch):
+    monkeypatch.delenv("CHAIN_ALLOW_DEV_KEYS", raising=False)
+    with pytest.raises(RuntimeError, match="public dev key"):
+        _validate_signer_uri("CHAIN_SIGNER_URI", "//Alice")
+
+    monkeypatch.setenv("CHAIN_ALLOW_DEV_KEYS", "1")
+    _validate_signer_uri("CHAIN_SIGNER_URI", "//Alice")
+
+
+def test_validate_signer_uri_rejects_empty_values():
+    with pytest.raises(RuntimeError, match="required"):
+        _validate_signer_uri("CHAIN_SIGNER_URI", "")
+
+
+def test_substrate_rpc_client_requires_explicit_signer_uri():
+    with pytest.raises(RuntimeError, match="CHAIN_SIGNER_URI"):
+        SubstrateRPCClient()
 
 
 class _FakeValue:

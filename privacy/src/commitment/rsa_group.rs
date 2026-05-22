@@ -25,19 +25,20 @@ pub fn mod_inverse(value: &BigUint, modulus: &BigUint) -> Option<BigUint> {
 
 pub fn biguint_bytes(value: &BigUint) -> Vec<u8> {
     let bytes = value.to_bytes_be();
-    if bytes.is_empty() {
-        vec![0]
-    } else {
-        bytes
-    }
+    if bytes.is_empty() { vec![0] } else { bytes }
 }
 
 pub fn hash_to_biguint(parts: &[&[u8]]) -> BigUint {
     let mut hasher = Sha256::new();
     for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     }
     BigUint::from_bytes_be(&hasher.finalize())
+}
+
+pub fn is_valid_group_element(value: &BigUint, modulus: &BigUint) -> bool {
+    !value.is_zero() && value < modulus && mod_inverse(value, modulus).is_some()
 }
 
 fn extended_gcd(a: BigInt, b: BigInt) -> (BigInt, BigInt, BigInt) {
@@ -91,8 +92,8 @@ impl RsaModulus {
 
 #[cfg(feature = "std")]
 fn miller_rabin(n: &BigUint, rounds: u32) -> bool {
-    use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     let zero = BigUint::zero();
     let one = BigUint::one();
@@ -174,7 +175,9 @@ fn random_odd(rng: &mut impl rand::RngCore, bits: usize) -> BigUint {
     // Set the most significant bit
     bytes[high_bit_byte] |= 1u8 << high_bit_pos;
     // Set the lowest bit (make odd)
-    *bytes.last_mut().unwrap() |= 1;
+    if let Some(last) = bytes.last_mut() {
+        *last |= 1;
+    }
     BigUint::from_bytes_be(&bytes)
 }
 
@@ -372,6 +375,13 @@ mod tests {
         let a = hash_to_biguint(&[b"hello", b"world"]);
         let b = hash_to_biguint(&[b"hello", b"world"]);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_hash_to_biguint_length_separates_parts() {
+        let a = hash_to_biguint(&[b"a", b"bc"]);
+        let b = hash_to_biguint(&[b"ab", b"c"]);
+        assert_ne!(a, b);
     }
 
     #[test]

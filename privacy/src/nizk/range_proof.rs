@@ -3,8 +3,10 @@ use num_bigint::BigUint;
 use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 
-use crate::commitment::{hash_to_biguint, mod_inverse, IntegerCommitment, PublicParams};
-use crate::nizk::sigma::challenge_from_biguints;
+use crate::commitment::{
+    IntegerCommitment, PublicParams, hash_to_biguint, is_valid_group_element, mod_inverse,
+};
+use crate::nizk::sigma::{ProofContext, challenge_from_biguints_with_context};
 
 // ---------------------------------------------------------------------------
 // Boudot square decomposition range proof
@@ -99,14 +101,14 @@ pub struct RangeProof {
 ///
 /// Uses Lagrange's four-square theorem: every non-negative integer can be
 /// represented as the sum of four squares.
-fn four_square_decompose(n: &BigUint) -> [BigUint; 4] {
+fn four_square_decompose(n: &BigUint) -> Option<[BigUint; 4]> {
     if n.is_zero() {
-        return [
+        return Some([
             BigUint::zero(),
             BigUint::zero(),
             BigUint::zero(),
             BigUint::zero(),
-        ];
+        ]);
     }
 
     let mut a = integer_sqrt(n);
@@ -114,14 +116,14 @@ fn four_square_decompose(n: &BigUint) -> [BigUint; 4] {
         let a_sq = &a * &a;
         let remainder = n - &a_sq;
         if let Some([b, c, d]) = try_three_squares(&remainder) {
-            return [a, b, c, d];
+            return Some([a, b, c, d]);
         }
         if a.is_zero() {
             break;
         }
         a -= BigUint::one();
     }
-    panic!("four_square_decompose failed unexpectedly")
+    None
 }
 
 /// Try to decompose n into three squares using enumeration.
@@ -194,12 +196,14 @@ fn generate_square_proof(
     alpha_w: &BigUint,
     alpha_r: &BigUint,
     invert_blinding: bool,
-) -> (BigUint, SquareProof) {
+    context: &ProofContext,
+    claimed_value: &BigUint,
+) -> Option<(BigUint, SquareProof)> {
     let n = &params.rsa_modulus;
     let g = &params.generator_g;
     let h = &params.generator_h;
     let h_base = if invert_blinding {
-        mod_inverse(h, n).expect("generator_h must be invertible modulo RSA modulus")
+        mod_inverse(h, n)?
     } else {
         h.clone()
     };
@@ -219,13 +223,21 @@ fn generate_square_proof(
     let t_consistency = (root_commitment.modpow(alpha_w, n) * h_base.modpow(alpha_r, n)) % n;
 
     // Challenge
-    let challenge = square_challenge(params, &e_val, &root_commitment, &t_root, &t_consistency);
+    let challenge = square_challenge(
+        params,
+        &e_val,
+        &root_commitment,
+        &t_root,
+        &t_consistency,
+        context,
+        claimed_value,
+    );
 
     // Responses (over the integers)
     let z_w = alpha_w + &challenge * w;
     let z_r = alpha_r + &challenge * r_e;
 
-    (
+    Some((
         e_val,
         SquareProof {
             root_commitment,
@@ -234,7 +246,7 @@ fn generate_square_proof(
             z_w,
             z_r,
         },
-    )
+    ))
 }
 
 /// Verify a square sub-proof for commitment E.
@@ -247,6 +259,8 @@ fn verify_square_proof(
     e_val: &BigUint,
     invert_blinding: bool,
     proof: &SquareProof,
+    context: &ProofContext,
+    claimed_value: &BigUint,
 ) -> bool {
     let n = &params.rsa_modulus;
     let g = &params.generator_g;
@@ -266,6 +280,8 @@ fn verify_square_proof(
         &proof.root_commitment,
         &proof.t_root,
         &proof.t_consistency,
+        context,
+        claimed_value,
     );
 
     // Check 1: g^(z_w) == T_a * A^e  (mod N)
@@ -287,13 +303,17 @@ fn square_challenge(
     root_commitment: &BigUint,
     t_root: &BigUint,
     t_consistency: &BigUint,
+    context: &ProofContext,
+    claimed_value: &BigUint,
 ) -> BigUint {
-    challenge_from_biguints(
+    challenge_from_biguints_with_context(
         b"flchain-square-v1",
+        context,
         &[
             &params.rsa_modulus,
             &params.generator_g,
             &params.generator_h,
+            claimed_value,
             e_val,
             root_commitment,
             t_root,
@@ -325,17 +345,59 @@ pub fn generate_range_proof(
     randomness: &BigUint,
     blinding: &BigUint,
 ) -> RangeProof {
-    assert!(
-        witness_value < &params.p_min,
-        "witness_value must be less than p_min"
-    );
+    try_generate_range_proof_with_context(
+        params,
+        _commitment,
+        witness_value,
+        public_claimed_value,
+        randomness,
+        blinding,
+        &ProofContext::empty(),
+    )
+    .unwrap_or_else(|| invalid_range_proof(public_claimed_value))
+}
+
+pub fn generate_range_proof_with_context(
+    params: &PublicParams,
+    _commitment: &IntegerCommitment,
+    witness_value: &BigUint,
+    public_claimed_value: &BigUint,
+    randomness: &BigUint,
+    blinding: &BigUint,
+    context: &ProofContext,
+) -> RangeProof {
+    try_generate_range_proof_with_context(
+        params,
+        _commitment,
+        witness_value,
+        public_claimed_value,
+        randomness,
+        blinding,
+        context,
+    )
+    .unwrap_or_else(|| invalid_range_proof(public_claimed_value))
+}
+
+pub fn try_generate_range_proof_with_context(
+    params: &PublicParams,
+    _commitment: &IntegerCommitment,
+    witness_value: &BigUint,
+    public_claimed_value: &BigUint,
+    randomness: &BigUint,
+    blinding: &BigUint,
+    context: &ProofContext,
+) -> Option<RangeProof> {
+    params.validate_structure().ok()?;
+    if witness_value >= &params.p_min {
+        return None;
+    }
 
     // --- Lower bound: S = w1^2 + w2^2 + w3^2 + w4^2 ---
-    let lower_squares = four_square_decompose(witness_value);
+    let lower_squares = four_square_decompose(witness_value)?;
     let lower_blindings = split_blinding(randomness, blinding, b"r_lower");
 
     // Generate blindings and sub-proofs for lower decomposition.
-    let lower: Vec<AuxiliaryCommitment> = lower_squares
+    let lower: Option<Vec<AuxiliaryCommitment>> = lower_squares
         .iter()
         .enumerate()
         .map(|(i, w_j)| {
@@ -343,23 +405,32 @@ pub fn generate_range_proof(
             let alpha_w = derive_blinding(randomness, b"aw_lower", i);
             let alpha_r = derive_blinding(blinding, b"ar_lower", i);
 
-            let (e_val, square_proof) =
-                generate_square_proof(params, w_j, &r_j, &alpha_w, &alpha_r, false);
+            let (e_val, square_proof) = generate_square_proof(
+                params,
+                w_j,
+                &r_j,
+                &alpha_w,
+                &alpha_r,
+                false,
+                context,
+                public_claimed_value,
+            )?;
 
-            AuxiliaryCommitment {
+            Some(AuxiliaryCommitment {
                 value: e_val,
                 invert_blinding: false,
                 square_proof,
-            }
+            })
         })
         .collect();
+    let lower = lower?;
 
     // --- Upper bound: (P_min - 1 - S) = w5^2 + w6^2 + w7^2 + w8^2 ---
     let gap = &params.p_min - BigUint::one() - witness_value;
-    let upper_squares = four_square_decompose(&gap);
+    let upper_squares = four_square_decompose(&gap)?;
     let upper_blindings = split_blinding(randomness, blinding, b"r_upper");
 
-    let upper: Vec<AuxiliaryCommitment> = upper_squares
+    let upper: Option<Vec<AuxiliaryCommitment>> = upper_squares
         .iter()
         .enumerate()
         .map(|(i, w_j)| {
@@ -367,21 +438,38 @@ pub fn generate_range_proof(
             let alpha_w = derive_blinding(randomness, b"aw_upper", i);
             let alpha_r = derive_blinding(blinding, b"ar_upper", i);
 
-            let (e_val, square_proof) =
-                generate_square_proof(params, w_j, &r_j, &alpha_w, &alpha_r, true);
+            let (e_val, square_proof) = generate_square_proof(
+                params,
+                w_j,
+                &r_j,
+                &alpha_w,
+                &alpha_r,
+                true,
+                context,
+                public_claimed_value,
+            )?;
 
-            AuxiliaryCommitment {
+            Some(AuxiliaryCommitment {
                 value: e_val,
                 invert_blinding: true,
                 square_proof,
-            }
+            })
         })
         .collect();
+    let upper = upper?;
 
-    RangeProof {
+    Some(RangeProof {
         claimed_value: public_claimed_value.clone(),
         lower,
         upper,
+    })
+}
+
+fn invalid_range_proof(public_claimed_value: &BigUint) -> RangeProof {
+    RangeProof {
+        claimed_value: public_claimed_value.clone(),
+        lower: Vec::new(),
+        upper: Vec::new(),
     }
 }
 
@@ -402,6 +490,21 @@ pub fn verify_range_proof(
     commitment: &IntegerCommitment,
     proof: &RangeProof,
 ) -> bool {
+    verify_range_proof_with_context(params, commitment, proof, &ProofContext::empty())
+}
+
+pub fn verify_range_proof_with_context(
+    params: &PublicParams,
+    commitment: &IntegerCommitment,
+    proof: &RangeProof,
+    context: &ProofContext,
+) -> bool {
+    if params.validate_structure().is_err()
+        || !is_valid_group_element(&commitment.value, &params.rsa_modulus)
+    {
+        return false;
+    }
+
     // 1. Must have exactly 4 lower and 4 upper auxiliary commitments
     if proof.lower.len() != 4 || proof.upper.len() != 4 {
         return false;
@@ -410,7 +513,18 @@ pub fn verify_range_proof(
     // 2. Verify each lower square sub-proof
     for aux in &proof.lower {
         if aux.invert_blinding
-            || !verify_square_proof(params, &aux.value, aux.invert_blinding, &aux.square_proof)
+            || !is_valid_group_element(&aux.value, &params.rsa_modulus)
+            || !is_valid_group_element(&aux.square_proof.root_commitment, &params.rsa_modulus)
+            || !is_valid_group_element(&aux.square_proof.t_root, &params.rsa_modulus)
+            || !is_valid_group_element(&aux.square_proof.t_consistency, &params.rsa_modulus)
+            || !verify_square_proof(
+                params,
+                &aux.value,
+                aux.invert_blinding,
+                &aux.square_proof,
+                context,
+                &proof.claimed_value,
+            )
         {
             return false;
         }
@@ -419,7 +533,18 @@ pub fn verify_range_proof(
     // 3. Verify each upper square sub-proof
     for aux in &proof.upper {
         if !aux.invert_blinding
-            || !verify_square_proof(params, &aux.value, aux.invert_blinding, &aux.square_proof)
+            || !is_valid_group_element(&aux.value, &params.rsa_modulus)
+            || !is_valid_group_element(&aux.square_proof.root_commitment, &params.rsa_modulus)
+            || !is_valid_group_element(&aux.square_proof.t_root, &params.rsa_modulus)
+            || !is_valid_group_element(&aux.square_proof.t_consistency, &params.rsa_modulus)
+            || !verify_square_proof(
+                params,
+                &aux.value,
+                aux.invert_blinding,
+                &aux.square_proof,
+                context,
+                &proof.claimed_value,
+            )
         {
             return false;
         }
@@ -510,7 +635,7 @@ mod tests {
     fn test_four_square_decompose() {
         for val in [0u64, 1, 2, 3, 4, 5, 7, 10, 15, 100, 999, 12345, 65535] {
             let n = BigUint::from(val);
-            let [a, b, c, d] = four_square_decompose(&n);
+            let [a, b, c, d] = four_square_decompose(&n).expect("decomposition exists");
             let sum = &a * &a + &b * &b + &c * &c + &d * &d;
             assert_eq!(sum, n, "four_square_decompose failed for {val}");
         }
@@ -523,11 +648,29 @@ mod tests {
         let r_e = BigUint::from(999_999u64);
         let alpha_w = BigUint::from(1234u32);
         let alpha_r = BigUint::from(5678u32);
+        let context = ProofContext::empty();
+        let claimed_value = BigUint::from(100u32);
 
-        let (e_val, proof) =
-            generate_square_proof(&params, &w, &r_e, &alpha_w, &alpha_r, false);
+        let (e_val, proof) = generate_square_proof(
+            &params,
+            &w,
+            &r_e,
+            &alpha_w,
+            &alpha_r,
+            false,
+            &context,
+            &claimed_value,
+        )
+        .expect("valid square proof inputs");
 
-        assert!(verify_square_proof(&params, &e_val, false, &proof));
+        assert!(verify_square_proof(
+            &params,
+            &e_val,
+            false,
+            &proof,
+            &context,
+            &claimed_value
+        ));
     }
 
     #[test]
@@ -537,11 +680,29 @@ mod tests {
         let r_e = BigUint::from(999_999u64);
         let alpha_w = BigUint::from(1234u32);
         let alpha_r = BigUint::from(5678u32);
+        let context = ProofContext::empty();
+        let claimed_value = BigUint::from(0u32);
 
-        let (e_val, proof) =
-            generate_square_proof(&params, &w, &r_e, &alpha_w, &alpha_r, false);
+        let (e_val, proof) = generate_square_proof(
+            &params,
+            &w,
+            &r_e,
+            &alpha_w,
+            &alpha_r,
+            false,
+            &context,
+            &claimed_value,
+        )
+        .expect("valid square proof inputs");
 
-        assert!(verify_square_proof(&params, &e_val, false, &proof));
+        assert!(verify_square_proof(
+            &params,
+            &e_val,
+            false,
+            &proof,
+            &context,
+            &claimed_value
+        ));
     }
 
     #[test]
@@ -551,13 +712,31 @@ mod tests {
         let r_e = BigUint::from(999_999u64);
         let alpha_w = BigUint::from(1234u32);
         let alpha_r = BigUint::from(5678u32);
+        let context = ProofContext::empty();
+        let claimed_value = BigUint::from(100u32);
 
-        let (e_val, mut proof) =
-            generate_square_proof(&params, &w, &r_e, &alpha_w, &alpha_r, false);
+        let (e_val, mut proof) = generate_square_proof(
+            &params,
+            &w,
+            &r_e,
+            &alpha_w,
+            &alpha_r,
+            false,
+            &context,
+            &claimed_value,
+        )
+        .expect("valid square proof inputs");
 
         // Corrupt z_w
         proof.z_w += BigUint::one();
-        assert!(!verify_square_proof(&params, &e_val, false, &proof));
+        assert!(!verify_square_proof(
+            &params,
+            &e_val,
+            false,
+            &proof,
+            &context,
+            &claimed_value
+        ));
     }
 
     #[test]
@@ -567,13 +746,31 @@ mod tests {
         let r_e = BigUint::from(999_999u64);
         let alpha_w = BigUint::from(1234u32);
         let alpha_r = BigUint::from(5678u32);
+        let context = ProofContext::empty();
+        let claimed_value = BigUint::from(100u32);
 
-        let (e_val, mut proof) =
-            generate_square_proof(&params, &w, &r_e, &alpha_w, &alpha_r, false);
+        let (e_val, mut proof) = generate_square_proof(
+            &params,
+            &w,
+            &r_e,
+            &alpha_w,
+            &alpha_r,
+            false,
+            &context,
+            &claimed_value,
+        )
+        .expect("valid square proof inputs");
 
         // Corrupt root commitment
         proof.root_commitment += BigUint::one();
-        assert!(!verify_square_proof(&params, &e_val, false, &proof));
+        assert!(!verify_square_proof(
+            &params,
+            &e_val,
+            false,
+            &proof,
+            &context,
+            &claimed_value
+        ));
     }
 
     #[test]
@@ -584,8 +781,14 @@ mod tests {
         let commitment = crate::commitment::commit_integer(&params, &secret, &randomness);
         let blinding = BigUint::from(11_111u64);
 
-        let proof =
-            generate_range_proof(&params, &commitment, &secret, &secret, &randomness, &blinding);
+        let proof = generate_range_proof(
+            &params,
+            &commitment,
+            &secret,
+            &secret,
+            &randomness,
+            &blinding,
+        );
         assert!(verify_range_proof(&params, &commitment, &proof));
     }
 
@@ -597,8 +800,14 @@ mod tests {
         let commitment = crate::commitment::commit_integer(&params, &secret, &randomness);
         let blinding = BigUint::from(11_111u64);
 
-        let proof =
-            generate_range_proof(&params, &commitment, &secret, &secret, &randomness, &blinding);
+        let proof = generate_range_proof(
+            &params,
+            &commitment,
+            &secret,
+            &secret,
+            &randomness,
+            &blinding,
+        );
         assert!(verify_range_proof(&params, &commitment, &proof));
     }
 
@@ -611,23 +820,37 @@ mod tests {
         let commitment = crate::commitment::commit_integer(&params, &secret, &randomness);
         let blinding = BigUint::from(11_111u64);
 
-        let proof =
-            generate_range_proof(&params, &commitment, &secret, &secret, &randomness, &blinding);
+        let proof = generate_range_proof(
+            &params,
+            &commitment,
+            &secret,
+            &secret,
+            &randomness,
+            &blinding,
+        );
         assert!(verify_range_proof(&params, &commitment, &proof));
     }
 
     #[test]
-    fn test_range_proof_claimed_value_is_metadata_only() {
+    fn test_range_proof_tampered_claimed_value_fails() {
         let params = PublicParams::demo(4, 3);
         let secret = BigUint::from(100u32);
         let randomness = BigUint::from(67_890u64);
         let commitment = crate::commitment::commit_integer(&params, &secret, &randomness);
         let blinding = BigUint::from(11_111u64);
 
-        let mut proof =
-            generate_range_proof(&params, &commitment, &secret, &secret, &randomness, &blinding);
+        let mut proof = generate_range_proof(
+            &params,
+            &commitment,
+            &secret,
+            &secret,
+            &randomness,
+            &blinding,
+        );
+        // Tampering with claimed_value must now invalidate the proof
+        // because claimed_value is included in the Fiat-Shamir challenge hash.
         proof.claimed_value = params.p_min.clone();
-        assert!(verify_range_proof(&params, &commitment, &proof));
+        assert!(!verify_range_proof(&params, &commitment, &proof));
     }
 
     #[test]
@@ -638,8 +861,14 @@ mod tests {
         let commitment = crate::commitment::commit_integer(&params, &secret, &randomness);
         let blinding = BigUint::from(11_111u64);
 
-        let mut proof =
-            generate_range_proof(&params, &commitment, &secret, &secret, &randomness, &blinding);
+        let mut proof = generate_range_proof(
+            &params,
+            &commitment,
+            &secret,
+            &secret,
+            &randomness,
+            &blinding,
+        );
         proof.lower.pop();
         assert!(!verify_range_proof(&params, &commitment, &proof));
     }
@@ -652,8 +881,14 @@ mod tests {
         let commitment = crate::commitment::commit_integer(&params, &secret, &randomness);
         let blinding = BigUint::from(11_111u64);
 
-        let mut proof =
-            generate_range_proof(&params, &commitment, &secret, &secret, &randomness, &blinding);
+        let mut proof = generate_range_proof(
+            &params,
+            &commitment,
+            &secret,
+            &secret,
+            &randomness,
+            &blinding,
+        );
         // Corrupt a square sub-proof
         proof.lower[0].square_proof.z_w += BigUint::one();
         assert!(!verify_range_proof(&params, &commitment, &proof));
@@ -667,8 +902,14 @@ mod tests {
         let commitment = crate::commitment::commit_integer(&params, &secret, &randomness);
         let blinding = BigUint::from(11_111u64);
 
-        let mut proof =
-            generate_range_proof(&params, &commitment, &secret, &secret, &randomness, &blinding);
+        let mut proof = generate_range_proof(
+            &params,
+            &commitment,
+            &secret,
+            &secret,
+            &randomness,
+            &blinding,
+        );
         // Corrupt an upper square sub-proof
         proof.upper[1].square_proof.z_r += BigUint::one();
         assert!(!verify_range_proof(&params, &commitment, &proof));

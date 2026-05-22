@@ -278,11 +278,19 @@ def serve_metrics_forever(
     rpc_url: str | None,
     aggregator_target: str | None,
     *,
-    bind: str = "0.0.0.0",
+    bind: str = "127.0.0.1",
     port: int = 9108,
     epoch_duration_blocks: int = DEFAULT_EPOCH_DURATION_BLOCKS,
 ) -> None:
     """Expose FLChain monitor metrics over HTTP for Prometheus."""
+    if bind not in {"127.0.0.1", "::1", "localhost"}:
+        public_allowed = os.getenv("FLCHAIN_MONITOR_ALLOW_PUBLIC", "0") == "1"
+        in_container = os.getenv("FLCHAIN_RUNNING_IN_CONTAINER", "0") == "1"
+        if not (public_allowed or in_container):
+            raise SystemExit(
+                "Refusing to bind metrics exporter to a non-loopback address; "
+                "set FLCHAIN_MONITOR_ALLOW_PUBLIC=1 only behind a trusted local firewall."
+            )
 
     class MetricsHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -459,7 +467,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--bind",
-        default=os.getenv("FLCHAIN_MONITOR_BIND", "0.0.0.0"),
+        default=os.getenv("FLCHAIN_MONITOR_BIND", "127.0.0.1"),
         help="Bind address for --serve-metrics",
     )
     parser.add_argument(

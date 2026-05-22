@@ -40,11 +40,14 @@ pub struct CreateTaskParams<Name, Primes> {
 pub mod pallet {
     use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
     use frame_system::pallet_prelude::*;
+    use sp_std::vec::Vec;
 
     use super::{
         CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData, ShardAssignmentOf, TaskId,
         TaskStatus, TrainingTaskOf, WorkerCapabilityOf, assign_shards,
     };
+
+    const EPOCH_OBSERVER_TASK_LIMIT: u32 = 1;
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
@@ -56,6 +59,13 @@ pub mod pallet {
 
         #[pallet::constant]
         type MaxAssignmentsPerTask: Get<u32>;
+
+        /// Initial scheduler reliability assigned to newly registered workers.
+        ///
+        /// Workers may report hardware capacity, but reliability must come from
+        /// chain-maintained reputation rather than an untrusted signup claim.
+        #[pallet::constant]
+        type InitialWorkerReliabilityBps: Get<u16>;
     }
 
     #[pallet::pallet]
@@ -73,6 +83,23 @@ pub mod pallet {
     #[pallet::getter(fn worker_capabilities)]
     pub type WorkerCapabilities<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, WorkerCapabilityOf<T>>;
+
+    /// Bounded active worker index used by epoch hooks and root batch assignment.
+    #[pallet::storage]
+    #[pallet::getter(fn active_workers)]
+    pub type ActiveWorkers<T: Config> =
+        StorageValue<_, BoundedVec<T::AccountId, T::MaxAssignmentsPerTask>, ValueQuery>;
+
+    /// Bounded task index by target epoch. Epoch hooks read only this prefix.
+    #[pallet::storage]
+    #[pallet::getter(fn pending_tasks_by_epoch)]
+    pub type PendingTasksByEpoch<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        BoundedVec<TaskId, T::MaxAssignmentsPerTask>,
+        ValueQuery,
+    >;
 
     #[pallet::storage]
     #[pallet::getter(fn task_assignments)]
@@ -127,10 +154,13 @@ pub mod pallet {
     #[pallet::error]
     pub enum Error<T> {
         InvalidReliability,
+        InvalidShardCapacity,
         InvalidShardCount,
         TaskNotFound,
         NoWorkersRegistered,
         TooManyAssignments,
+        TooManyActiveWorkers,
+        TooManyPendingTasks,
         CrtPrimeCountMismatch,
         TaskAlreadyCompleted,
     }
@@ -148,7 +178,18 @@ pub mod pallet {
         ) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(reliability_bps <= 10_000, Error::<T>::InvalidReliability);
+            ensure!(max_concurrent_shards > 0, Error::<T>::InvalidShardCapacity);
 
+            ActiveWorkers::<T>::try_mutate(|workers| -> DispatchResult {
+                if !workers.contains(&who) {
+                    workers
+                        .try_push(who.clone())
+                        .map_err(|_| Error::<T>::TooManyActiveWorkers)?;
+                }
+                Ok(())
+            })?;
+
+            let reliability_bps = T::InitialWorkerReliabilityBps::get().min(10_000);
             WorkerCapabilities::<T>::insert(
                 &who,
                 super::WorkerCapabilityData {
@@ -172,6 +213,23 @@ pub mod pallet {
         #[pallet::weight(Weight::from_parts(5_000, 0))]
         pub fn set_worker_active(origin: OriginFor<T>, active: bool) -> DispatchResult {
             let who = ensure_signed(origin)?;
+            if active {
+                ActiveWorkers::<T>::try_mutate(|workers| -> DispatchResult {
+                    if !workers.contains(&who) {
+                        workers
+                            .try_push(who.clone())
+                            .map_err(|_| Error::<T>::TooManyActiveWorkers)?;
+                    }
+                    Ok(())
+                })?;
+            } else {
+                ActiveWorkers::<T>::mutate(|workers| {
+                    if let Some(index) = workers.iter().position(|worker| worker == &who) {
+                        workers.remove(index);
+                    }
+                });
+            }
+
             WorkerCapabilities::<T>::try_mutate(&who, |worker| -> DispatchResult {
                 let worker = worker.as_mut().ok_or(Error::<T>::NoWorkersRegistered)?;
                 worker.active = active;
@@ -194,11 +252,21 @@ pub mod pallet {
             ensure_root(origin)?;
             ensure!(params.num_shards > 0, Error::<T>::InvalidShardCount);
             ensure!(
+                params.num_shards as u32 <= T::MaxAssignmentsPerTask::get(),
+                Error::<T>::TooManyAssignments
+            );
+            ensure!(
                 params.num_shards as usize == params.crt_primes.len(),
                 Error::<T>::CrtPrimeCountMismatch
             );
 
             let task_id = NextTaskId::<T>::get();
+            PendingTasksByEpoch::<T>::try_mutate(params.epoch, |pending| -> DispatchResult {
+                pending
+                    .try_push(task_id)
+                    .map_err(|_| Error::<T>::TooManyPendingTasks)?;
+                Ok(())
+            })?;
             NextTaskId::<T>::put(task_id.saturating_add(1));
 
             let task = super::TrainingTaskData {
@@ -235,9 +303,7 @@ pub mod pallet {
                 Error::<T>::TaskAlreadyCompleted
             );
 
-            let workers = WorkerCapabilities::<T>::iter()
-                .filter_map(|(_, worker)| worker.active.then_some(worker))
-                .collect::<sp_std::vec::Vec<_>>();
+            let workers = Self::active_worker_capabilities();
             ensure!(!workers.is_empty(), Error::<T>::NoWorkersRegistered);
 
             let assignments = assign_shards(&task, &workers);
@@ -246,9 +312,11 @@ pub mod pallet {
                     .map_err(|_| Error::<T>::TooManyAssignments)?;
 
             task.status = TaskStatus::Assigned;
+            let task_epoch = task.epoch;
             Tasks::<T>::insert(task_id, task);
             let num_assignments = assignments.len() as u32;
             TaskAssignments::<T>::insert(task_id, assignments);
+            Self::remove_pending_task(task_epoch, task_id);
             Self::deposit_event(Event::TaskAssigned {
                 task_id,
                 num_assignments,
@@ -263,11 +331,27 @@ pub mod pallet {
 
             Tasks::<T>::try_mutate(task_id, |task| -> DispatchResult {
                 let task = task.as_mut().ok_or(Error::<T>::TaskNotFound)?;
+                Self::remove_pending_task(task.epoch, task_id);
                 task.status = TaskStatus::Completed;
                 Ok(())
             })?;
 
             Self::deposit_event(Event::TaskCompleted { task_id });
+            Ok(())
+        }
+
+        #[pallet::call_index(5)]
+        #[pallet::weight(
+            Weight::from_parts(30_000, 0)
+                .saturating_mul(u64::from((*max_tasks).min(T::MaxAssignmentsPerTask::get()).max(1)))
+        )]
+        pub fn auto_assign_epoch_tasks(
+            origin: OriginFor<T>,
+            epoch: u32,
+            max_tasks: u32,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            Self::auto_assign_pending_tasks_bounded(epoch, max_tasks);
             Ok(())
         }
     }
@@ -279,30 +363,56 @@ pub mod pallet {
             TaskAssignments::<T>::get(task_id)
         }
 
-        /// Auto-assign all pending tasks to available workers.
+        fn active_worker_capabilities() -> Vec<WorkerCapabilityOf<T>> {
+            ActiveWorkers::<T>::get()
+                .into_iter()
+                .filter_map(|worker_id| {
+                    WorkerCapabilities::<T>::get(&worker_id).filter(|worker| worker.active)
+                })
+                .collect()
+        }
+
+        fn remove_pending_task(epoch: u32, task_id: TaskId) {
+            PendingTasksByEpoch::<T>::mutate(epoch, |pending| {
+                if let Some(index) = pending.iter().position(|pending_id| *pending_id == task_id) {
+                    pending.remove(index);
+                }
+            });
+        }
+
+        /// Auto-assign a bounded number of pending tasks for one epoch.
         ///
-        /// Called by the `EpochObserver` implementation on each epoch transition.
-        /// Iterates all tasks with `Pending` status, assigns shards to active
-        /// workers, and records the assignments in `EpochAssignments`.
+        /// The epoch observer calls this with a very small limit so block
+        /// initialization never scans all tasks or all workers. Root callers can
+        /// advance large epochs over multiple explicit batches.
         pub fn auto_assign_pending_tasks(epoch: u32) {
-            let workers: sp_std::vec::Vec<_> = WorkerCapabilities::<T>::iter()
-                .filter_map(|(_, worker)| worker.active.then_some(worker))
-                .collect();
+            Self::auto_assign_pending_tasks_bounded(epoch, EPOCH_OBSERVER_TASK_LIMIT);
+        }
+
+        pub fn auto_assign_pending_tasks_bounded(epoch: u32, max_tasks: u32) -> u32 {
+            let workers = Self::active_worker_capabilities();
 
             if workers.is_empty() {
-                return;
+                return 0;
             }
 
+            let limit = max_tasks.min(T::MaxAssignmentsPerTask::get()).max(1) as usize;
             let mut tasks_assigned = 0u32;
-            let mut epoch_all_assignments: sp_std::vec::Vec<ShardAssignmentOf<T>> =
-                sp_std::vec::Vec::new();
-
-            // Iterate all tasks and assign any that are still pending.
-            let pending_tasks: sp_std::vec::Vec<_> = Tasks::<T>::iter()
-                .filter(|(_, task)| task.status == TaskStatus::Pending)
+            let task_ids: Vec<TaskId> = PendingTasksByEpoch::<T>::get(epoch)
+                .into_iter()
+                .take(limit)
                 .collect();
 
-            for (task_id, mut task) in pending_tasks {
+            for task_id in task_ids {
+                let Some(mut task) = Tasks::<T>::get(task_id) else {
+                    Self::remove_pending_task(epoch, task_id);
+                    continue;
+                };
+                if task.status != TaskStatus::Pending {
+                    Self::remove_pending_task(epoch, task_id);
+                    continue;
+                }
+
                 let assignments = assign_shards(&task, &workers);
                 if let Ok(bounded) =
                     BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(
@@ -313,7 +423,14 @@ pub mod pallet {
                     Tasks::<T>::insert(task_id, task);
                     let num_assignments = bounded.len() as u32;
                     TaskAssignments::<T>::insert(task_id, bounded);
-                    epoch_all_assignments.extend(assignments);
+                    EpochAssignments::<T>::mutate(epoch, |epoch_assignments| {
+                        for assignment in assignments {
+                            if epoch_assignments.try_push(assignment).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    Self::remove_pending_task(epoch, task_id);
                     tasks_assigned = tasks_assigned.saturating_add(1);
 
                     Self::deposit_event(Event::TaskAssigned {
@@ -323,17 +440,12 @@ pub mod pallet {
                 }
             }
 
-            // Store epoch assignments (truncate if exceeds bound).
-            let epoch_bounded =
-                BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::truncate_from(
-                    epoch_all_assignments,
-                );
-            EpochAssignments::<T>::insert(epoch, epoch_bounded);
-
             Self::deposit_event(Event::EpochTasksAutoAssigned {
                 epoch,
                 tasks_assigned,
             });
+
+            tasks_assigned
         }
     }
 }

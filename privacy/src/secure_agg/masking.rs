@@ -18,10 +18,16 @@ pub struct DhKeypair {
 pub enum SecureAggError {
     #[error("mask_bytes must be between 1 and 8")]
     InvalidMaskBytes,
+    #[error("participant pair must contain two distinct non-empty worker ids")]
+    InvalidParticipantPair,
     #[error("missing private key for worker {0}")]
     MissingPrivateKey(String),
     #[error("missing public key for peer {0}")]
     MissingPeerKey(String),
+    #[error("private key does not match public key for worker {0}")]
+    KeyMismatch(String),
+    #[error("insufficient active participants: got {active}, need at least {required}")]
+    InsufficientParticipants { active: usize, required: usize },
     #[error("masked value overflowed signed 64-bit range")]
     MaskOverflow,
 }
@@ -57,29 +63,56 @@ pub fn derive_pairwise_mask(
     let peer = PublicKey::from(*peer_public_key);
     let shared_secret = secret.diffie_hellman(&peer);
 
-    let hkdf = Hkdf::<Sha256>::new(None, shared_secret.as_bytes());
-    let info = round.to_be_bytes();
-    let mut truncated = [0u8; 8];
-    let mut derived = [0u8; 8];
-    hkdf.expand(&info, &mut derived[..mask_bytes])
-        .map_err(|_| SecureAggError::InvalidMaskBytes)?;
-    truncated[(8 - mask_bytes)..].copy_from_slice(&derived[..mask_bytes]);
+    expand_mask(shared_secret.as_bytes(), round, mask_bytes, &[])
+}
 
-    Ok(u64::from_be_bytes(truncated))
+pub fn derive_pairwise_mask_with_context(
+    private_key: &[u8; 32],
+    own_worker_id: &str,
+    own_public_key: &[u8; 32],
+    peer_worker_id: &str,
+    peer_public_key: &[u8; 32],
+    round: u64,
+    mask_bytes: usize,
+) -> Result<u64, SecureAggError> {
+    if !(1..=8).contains(&mask_bytes) {
+        return Err(SecureAggError::InvalidMaskBytes);
+    }
+    if own_worker_id.is_empty() || peer_worker_id.is_empty() || own_worker_id == peer_worker_id {
+        return Err(SecureAggError::InvalidParticipantPair);
+    }
+    if public_key_from_private(private_key) != *own_public_key {
+        return Err(SecureAggError::KeyMismatch(own_worker_id.to_string()));
+    }
+
+    let secret = StaticSecret::from(*private_key);
+    let peer = PublicKey::from(*peer_public_key);
+    let shared_secret = secret.diffie_hellman(&peer);
+    let transcript = pair_context_transcript(
+        own_worker_id,
+        own_public_key,
+        peer_worker_id,
+        peer_public_key,
+    );
+    expand_mask(shared_secret.as_bytes(), round, mask_bytes, &transcript)
 }
 
 pub fn mask_scalar(
     value: i64,
     worker_id: &str,
     private_key: &[u8; 32],
+    own_public_key: &[u8; 32],
     peer_keys: &HashMap<String, [u8; 32]>,
     round: u64,
 ) -> Result<i64, SecureAggError> {
     let mut masked = i128::from(value);
 
     for (peer_id, peer_public_key) in peer_keys {
-        let mask = i128::from(derive_pairwise_mask(
+        let mask = i128::from(derive_pairwise_mask_with_context(
             private_key,
+            worker_id,
+            own_public_key,
+            peer_id,
             peer_public_key,
             round,
             DEFAULT_MASK_BYTES,
@@ -92,4 +125,50 @@ pub fn mask_scalar(
     }
 
     i64::try_from(masked).map_err(|_| SecureAggError::MaskOverflow)
+}
+
+fn expand_mask(
+    shared_secret: &[u8; 32],
+    round: u64,
+    mask_bytes: usize,
+    context: &[u8],
+) -> Result<u64, SecureAggError> {
+    let hkdf = Hkdf::<Sha256>::new(Some(b"flchain-secure-agg-mask-v1"), shared_secret);
+    let mut info = b"flchain-mask-v2".to_vec();
+    put_part(&mut info, &round.to_be_bytes());
+    put_part(&mut info, &(mask_bytes as u64).to_be_bytes());
+    put_part(&mut info, context);
+    let mut truncated = [0u8; 8];
+    let mut derived = [0u8; 8];
+    hkdf.expand(&info, &mut derived[..mask_bytes])
+        .map_err(|_| SecureAggError::InvalidMaskBytes)?;
+    truncated[(8 - mask_bytes)..].copy_from_slice(&derived[..mask_bytes]);
+
+    Ok(u64::from_be_bytes(truncated))
+}
+
+fn pair_context_transcript(
+    own_worker_id: &str,
+    own_public_key: &[u8; 32],
+    peer_worker_id: &str,
+    peer_public_key: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    if own_worker_id < peer_worker_id {
+        put_part(&mut out, own_worker_id.as_bytes());
+        put_part(&mut out, own_public_key);
+        put_part(&mut out, peer_worker_id.as_bytes());
+        put_part(&mut out, peer_public_key);
+    } else {
+        put_part(&mut out, peer_worker_id.as_bytes());
+        put_part(&mut out, peer_public_key);
+        put_part(&mut out, own_worker_id.as_bytes());
+        put_part(&mut out, own_public_key);
+    }
+    out
+}
+
+fn put_part(out: &mut Vec<u8>, part: &[u8]) {
+    out.extend_from_slice(&(part.len() as u64).to_be_bytes());
+    out.extend_from_slice(part);
 }

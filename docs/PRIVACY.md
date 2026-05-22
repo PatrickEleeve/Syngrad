@@ -15,12 +15,15 @@ Layer 1 — Differential Privacy         (individual data-point confidentiality)
 
 ### Layer 1: Differential Privacy
 
-Implemented in `fl/flchain_fl/dp.py` using [Opacus](https://opacus.ai/).
+Implemented in `fl/flchain_fl/dp.py` and enforced by `FLWorker`.
 
-- Per-sample gradient clipping at `max_grad_norm = C`
-- Calibrated Gaussian noise: `N(0, σ²C²I)` added before gradient upload
-- Rényi Differential Privacy (RDP) accountant tracks cumulative ε over epochs
-- `target_epsilon = 8.0`, `target_delta = 1e-5` (configurable in `DPConfig`)
+- Gradient norm clipping at `max_gradient_norm = C`
+- Calibrated Gaussian noise: `N(0, σ²C²I)` added before commitment/upload
+- Rényi Differential Privacy (RDP) accountant blocks rounds that would exceed
+  `dp_target_epsilon`
+- `dp_target_epsilon = 100.0`, `dp_delta = 1e-5`, `dp_sigma = 0.8` by default
+  in `PrivacyConfig`
+- Aggregator and FL-PoW both reject missing or all-zero `dp_noise_commitment`
 
 **Threat**: an adversary observing the final aggregate learns nothing about any single
 training example beyond what follows from (ε, δ)-DP.
@@ -30,20 +33,29 @@ training example beyond what follows from (ε, δ)-DP.
 Implemented in `fl/flchain_fl/secure_agg.py`, following
 [Bonawitz et al., CCS 2017](https://dl.acm.org/doi/10.1145/3133956.3133982).
 
-Protocol phases per epoch:
+Protocol phases per `(task_id, epoch)` aggregation round:
 
 1. **Advertise** — workers register and exchange Curve25519 public keys
 2. **MaskedInput** — each worker sends `g_i + Σ PRG(DH(sk_i, pk_j))`; masks are additive
    inverses so `Σ masks = 0` on summation
-3. **Unmasking** — surviving workers reveal seeds for dropped peers via t-of-n threshold shares
+3. **Unmasking** — surviving workers reveal signed pairwise mask contributions for dropped peers
 4. **Aggregate** — aggregator reconstructs `Σ g_i` without seeing any individual `g_i`
 
 Dropout resilience: protocol completes as long as `≥ ⌈2n/3⌉` workers survive Phase 2.
+The gRPC service enforces this rule directly: masks are derived for the specific
+`(task_id, epoch)` round, and a DH-masked round with missing registered
+submissions is aggregated only after every survivor reveals the mask contribution
+it derived with each dropped peer for that same round. The aggregator subtracts
+those residual dropout masks before computing the weighted aggregate; if any
+required share is absent, or if the survivor threshold is not met, the round is
+refused.
 
-**Semi-honest security is sufficient** because Layer 3 (VSS) cryptographically guarantees
-that all inputs are well-formed *before* aggregation begins.  This removes the need for
-expensive malicious-input checks and abort/blame protocols, reducing communication
-overhead by ~40% vs. malicious-secure variants.
+**V1 limitation**: the current VSS layer proves that the submitted scalar norm is
+committed, bounded, and CRT-consistent. It does not prove that the masked vector
+payload equals a genuine trained gradient. Semi-honest aggregation is therefore a
+privacy assumption for the aggregator, not a complete malicious-worker defense.
+The V2 design in `docs/V2_DESIGN.md` adds vector payload roots and delayed random
+sketch openings to bind aggregated payloads to committed updates.
 
 **Threat**: the aggregator (and any single worker) learns nothing about individual gradient
 vectors beyond what follows from the aggregate.
@@ -65,13 +77,19 @@ and generates two NIZK proofs:
 Both proofs use the Fiat-Shamir transform to produce non-interactive transcripts that
 are verified on-chain by the `fl-pow` pallet.
 
+The Fiat-Shamir transcript is bound to `(task_id, epoch, shard_index, worker identity
+bytes, model_hash)`.  Off-chain gRPC commitments carry `proof_worker` so the
+aggregator verifies the same transcript as the chain. This prevents replaying a
+valid proof across epochs, workers, shards, tasks, or model versions.
+
 **Integer Commitment**: `C_S = g^S · h^r mod N` in the RSA group `QR_N` (quadratic
 residues mod safe-prime RSA modulus).  The Strong RSA assumption makes it computationally
 binding; statistical hiding follows from the size of the randomness space.
 
-**Key architectural property**: VSS *decouples input validity from computation*.  Because
-`R_range` and `R_mod` are verified on-chain before any aggregation takes place, the
-aggregation protocol (Layer 2) only needs semi-honest security.
+**Key architectural property**: VSS decouples scalar norm validity from the rest of
+the aggregation protocol. In V1 this is a boundedness guarantee, not a complete
+input-validity guarantee for the full gradient vector. V2 extends the protocol
+with update Merkle roots and random sketch openings before rewards are finalized.
 
 **Threat**: a worker cannot submit an out-of-range or shard-inconsistent gradient without
 producing a forged NIZK proof, which is computationally infeasible under Strong RSA.
@@ -82,7 +100,9 @@ Implemented in `chain/pallets/fl-pow/src/vrf.rs` + `verification.rs`.
 
 - VRF output from each commitment is compared against a block-hash-derived threshold
 - 5% of submissions are selected for expensive re-execution (off-chain)
+- Selected submissions are written to the pallet's pending-audit queue
 - Selected workers must re-submit a gradient over a 64-sample audit dataset
+- Auditors resolve the queue on-chain with `resolve_audit(...)`
 - Cosine similarity ≥ 0.95 required; failure triggers slashing
 
 **Threat**: a worker who submits a valid NIZK proof but did not actually perform the
@@ -112,25 +132,37 @@ declared training is caught with probability 1 − 0.95^k over k epochs.
   covering both the public `p_0` opening and each shard prime `p_i`
 - CRT share derivation and reconstruction with uniqueness check (`S < P_min`)
 - Full VSS protocol state machine (`Share → Verify → Reconst`)
-- PyO3 bindings exposing `prove_secret`, `verify_commitment`, `PublicParams` to Python
-- Bonawitz secure aggregation (semi-honest, pairwise DH masking, t-of-n dropout)
-- Opacus DP-SGD integration with RDP accountant
+- PyO3 bindings exposing context-bound proving/verification and `PublicParams` to Python
+- Pairwise DH secure aggregation with strict registration/key-share/submission gates
+- DH dropout recovery after task-bound survivor unmask-share reveal, gated by `ceil(2n/3)` survivors
+- RDP accountant and DP noise commitment admission checks
 - On-chain NIZK verification in the `fl-pow` pallet (range + modular consistency)
+- On-chain task epoch, shard assignment, VRF, DP attestation, and pending-audit checks
 - End-to-end test: worker commits → on-chain verification → aggregation round
 
 ### Known Limitations and Future Work
 
 1. **RSA Trusted Setup**
    The RSA modulus `N = P'Q'` requires honest generation of two large safe primes.
-   The current implementation uses demo parameters for testing.
+   The implementation now separates demo and production admission paths:
+   `PublicParams::validate_structure()` accepts structurally valid demo parameters
+   for tests, while `PublicParams::validate()` and the FL-PoW pallet production
+   policy reject RSA moduli below 2048 bits. The current dev runtime explicitly
+   enables demo parameters so local smoke tests remain fast.
    - *Near-term*: Boneh-Franklin distributed RSA key generation (MPC, no single trusted party)
    - *Long-term*: Migrate to Class Groups of imaginary quadratic fields (transparent setup, no
      trusted party at all; see Couteau et al., ePrint 2021/540)
 
+   Production deployments must use ceremony-generated parameters, set
+   `AllowInsecureDemoParams = false` in the runtime, and publish the setup
+   transcript/hash before accepting training tasks.
+
 2. **Scalar Commitment Only**
-   We commit to the gradient *norm* (scalar `S`), not the full gradient vector.  The full
-   vector's privacy is handled by secure aggregation (Layer 2).  Extending to vector
-   commitments would require a scheme for high-dimensional integer commitments — future work.
+   We commit to the gradient *norm* (scalar `S`), not the full gradient vector. This
+   prevents norm inflation but does not bind the masked aggregation payload to the
+   committed update. V2 addresses this with `update_root`, `masked_payload_hash`,
+   and delayed-randomness sketch openings; full vector commitments remain a
+   longer-term strengthening.
 
 3. **Proof Size**
    Σ-protocol proofs are ~2–4 KB vs. 128 bytes for a Groth16 proof.  This is acceptable
@@ -141,10 +173,20 @@ declared training is caught with probability 1 − 0.95^k over k epochs.
    If the model architecture changes mid-training, the CRT parameters (`crt_primes`,
    `P_min`) must be recomputed.  This is handled by storing them per-task on-chain.
 
-5. **Malicious-Secure Aggregation**
-   The current secure aggregation assumes semi-honest aggregator.  Upgrading to
-   full malicious-secure MPC (e.g., SPDZ) would remove this assumption at the cost
-   of higher communication overhead.
+5. **Semi-Honest Dropout Unmasking**
+   Dropped-peer mask recovery is implemented by having every survivor reveal the
+   signed pairwise mask contribution it derived with each dropped peer for the
+   same `(task_id, epoch)` aggregation round. This is correct under the project's
+   current semi-honest aggregation assumption, and the service refuses to
+   aggregate if any required contribution is missing or if fewer than
+   `ceil(2n/3)` workers survive. Threshold-verified shares and blame for
+   malformed unmask contributions remain future hardening work.
+
+6. **Malicious Worker Inputs**
+   The current secure aggregation assumes a semi-honest aggregator and does not
+   by itself stop malicious workers from sending bounded but directionally wrong
+   updates. V2 combines random sketch consistency, probabilistic audits, robust
+   scoring, and stake slashing to make those attacks detectable and negative EV.
 
 ---
 
@@ -156,7 +198,7 @@ declared training is caught with probability 1 − 0.95^k over k epochs.
 | Quantization bits | 32 | Fixed-point precision; sufficient for 10.0 max norm |
 | Security slack bits | 128 | Statistical hiding slack in Σ-protocols |
 | Audit probability | 5% | Negative EV for cheating over ~20 epochs |
-| DP noise multiplier | 1.1 | σ = 1.1; target ε = 8 per epoch with δ = 1e-5 |
+| DP noise multiplier | 0.8 default | Configurable; enforced through RDP accountant with default target ε = 100 and δ = 1e-5 |
 | Cosine sim threshold | 0.95 | Audit gradient match requirement |
 
 ---

@@ -1,0 +1,54 @@
+# Deployment Security Checklist
+
+FLChain's checked-in Docker and host scripts are validated local-development
+topologies. Treat them as a starting point, not a production validator runbook.
+
+## Local-Only Defaults
+
+The following settings are intentionally allowed only for local smoke tests:
+
+- `--alice`, `--bob`, `--charlie`, `--dave`, and other public dev authorities
+- `--unsafe-force-node-key-generation`
+- `//Alice`, `//Bob`, and other public dev signer URIs
+- `CHAIN_ALLOW_DEV_KEYS=1`
+- `FLCHAIN_ALLOW_INSECURE_GRPC=1`
+- `FLCHAIN_RPC_CORS=all`
+- container-internal binds such as `AGGREGATOR_HOST=0.0.0.0`
+
+Published host ports default to `127.0.0.1`. Do not change bind-host variables
+to `0.0.0.0` unless the service is behind an explicit firewall or reverse proxy.
+
+## Production Gate
+
+Before launching any non-local stack:
+
+```bash
+python3 scripts/validate_deployment_env.py --mode production /path/to/prod.env
+python3 scripts/security_audit.py
+```
+
+`FLCHAIN_DEPLOYMENT_MODE=production` also makes the node container fail closed
+at startup if local dev authority flags, `--rpc-methods Unsafe`, `rpc-cors=all`,
+or public bind defaults are present.
+
+## Required Replacements
+
+- Use a non-dev chain spec and long-lived validator/session keys.
+- Use private signer material or a keystore; never use public dev URI signers.
+- Disable plaintext gRPC unless all traffic is isolated on a trusted local
+  network. Prefer mTLS or a mutually authenticated service mesh.
+- Set `FLCHAIN_GRAFANA_ADMIN_PASSWORD` outside tracked files before enabling the
+  monitoring profile.
+- Use HTTPS Debian mirrors. The Docker mirror configuration script rejects
+  plaintext mirror URLs and unsafe shell metacharacters.
+- Keep Docker images on explicit version tags or digests. The audit script
+  rejects untagged and `latest` image references.
+
+## Remaining Production Work
+
+- Multi-machine validator topology has not been fully validated in this repo.
+- RSA parameter generation still needs a production ceremony or transparent
+  class-group replacement before real training tasks.
+- The Compose files do not provide TLS termination, secret storage, or key
+  rotation. Add those in the deployment platform rather than committing secrets
+  to env files.

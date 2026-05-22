@@ -1,6 +1,6 @@
 x-common-build-args: &common-build-args
-  DEBIAN_MIRROR: ${DEBIAN_MIRROR:-http://mirrors.aliyun.com/debian}
-  DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-http://mirrors.aliyun.com/debian-security}
+  DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://mirrors.aliyun.com/debian}
+  DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://mirrors.aliyun.com/debian-security}
   FLCHAIN_UID: ${FLCHAIN_UID:-10001}
   FLCHAIN_GID: ${FLCHAIN_GID:-10001}
 
@@ -34,6 +34,8 @@ x-node-common: &node-common
   init: true
   restart: unless-stopped
   stop_grace_period: ${FLCHAIN_NODE_STOP_GRACE_PERIOD:-60s}
+  mem_limit: ${FLCHAIN_NODE_MEM_LIMIT:-2g}
+  cpus: ${FLCHAIN_NODE_CPUS:-1.0}
   build:
     context: ..
     dockerfile: docker/Dockerfile.node
@@ -47,10 +49,13 @@ x-node-common: &node-common
   logging: *common-logging
 
 x-worker-env: &worker-env
+  FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-local}
   CHAIN_BACKEND: ${CHAIN_BACKEND:-substrate}
   CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
   CHAIN_SIGNER_URI: ${CHAIN_SIGNER_URI:-//Alice}
   CHAIN_SUDO_URI: ${CHAIN_SUDO_URI:-//Alice}
+  CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-1}
+  FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-1}
   TASK_ID: ${TASK_ID:-0}
   USE_RUST_VSS: ${USE_RUST_VSS:-1}
   AGGREGATOR_URL: ${AGGREGATOR_URL:-aggregator:8080}
@@ -66,6 +71,8 @@ x-worker-common: &worker-common
   init: true
   restart: unless-stopped
   stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
+  mem_limit: ${FLCHAIN_WORKER_MEM_LIMIT:-1g}
+  cpus: ${FLCHAIN_WORKER_CPUS:-1.0}
   build:
     context: ..
     dockerfile: docker/Dockerfile.worker
@@ -122,6 +129,11 @@ services:
       - "--base-path"
       - "/data"
     environment:
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-local}
+      FLCHAIN_RPC_BIND_HOST: ${FLCHAIN_RPC_BIND_HOST:-127.0.0.1}
+      FLCHAIN_P2P_BIND_HOST: ${FLCHAIN_P2P_BIND_HOST:-127.0.0.1}
+      FLCHAIN_NODE_PROMETHEUS_BIND_HOST: ${FLCHAIN_NODE_PROMETHEUS_BIND_HOST:-127.0.0.1}
+      FLCHAIN_ALLOW_PUBLIC_BIND: ${FLCHAIN_ALLOW_PUBLIC_BIND:-0}
       FLCHAIN_NODE_EXTRA_ARGS: ${FLCHAIN_NODE_EXTRA_ARGS:---alice --unsafe-force-node-key-generation}
     ports:
       - "${FLCHAIN_RPC_BIND_HOST:-127.0.0.1}:${FLCHAIN_RPC_PORT:-9944}:9944"
@@ -149,9 +161,9 @@ services:
       - "--name"
       - "flchain-node-bob"
       - "--rpc-external"
-      - "--rpc-cors=all"
+      - "--rpc-cors=${FLCHAIN_RPC_CORS:-all}"
       - "--rpc-methods"
-      - "Unsafe"
+      - "${FLCHAIN_RPC_METHODS:-Safe}"
       - "--rpc-port"
       - "9945"
       - "--port"
@@ -161,6 +173,7 @@ services:
       - "--bootnodes"
       - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
     environment:
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-local}
       FLCHAIN_NODE_EXTRA_ARGS: "--bob --unsafe-force-node-key-generation"
     ports:
       - "127.0.0.1:9945:9945"
@@ -180,9 +193,9 @@ services:
       - "--name"
       - "flchain-node-charlie"
       - "--rpc-external"
-      - "--rpc-cors=all"
+      - "--rpc-cors=${FLCHAIN_RPC_CORS:-all}"
       - "--rpc-methods"
-      - "Unsafe"
+      - "${FLCHAIN_RPC_METHODS:-Safe}"
       - "--rpc-port"
       - "9946"
       - "--port"
@@ -192,6 +205,7 @@ services:
       - "--bootnodes"
       - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
     environment:
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-local}
       FLCHAIN_NODE_EXTRA_ARGS: "--charlie --unsafe-force-node-key-generation"
     ports:
       - "127.0.0.1:9946:9946"
@@ -211,9 +225,9 @@ services:
       - "--name"
       - "flchain-node-dave"
       - "--rpc-external"
-      - "--rpc-cors=all"
+      - "--rpc-cors=${FLCHAIN_RPC_CORS:-all}"
       - "--rpc-methods"
-      - "Unsafe"
+      - "${FLCHAIN_RPC_METHODS:-Safe}"
       - "--rpc-port"
       - "9947"
       - "--port"
@@ -223,6 +237,7 @@ services:
       - "--bootnodes"
       - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
     environment:
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-local}
       FLCHAIN_NODE_EXTRA_ARGS: "--dave --unsafe-force-node-key-generation"
     ports:
       - "127.0.0.1:9947:9947"
@@ -237,6 +252,8 @@ services:
     init: true
     restart: unless-stopped
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
+    mem_limit: ${FLCHAIN_AGGREGATOR_MEM_LIMIT:-768m}
+    cpus: ${FLCHAIN_AGGREGATOR_CPUS:-0.75}
     build:
       context: ..
       dockerfile: docker/Dockerfile.aggregator
@@ -245,6 +262,7 @@ services:
     environment:
       AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
       AGGREGATOR_PORT: ${FLCHAIN_AGGREGATOR_PORT:-8080}
+      FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-1}
       HOME: /tmp/flchain
       XDG_CACHE_HOME: /tmp/.cache
     tmpfs:
@@ -312,6 +330,8 @@ services:
     init: true
     restart: unless-stopped
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
+    mem_limit: ${FLCHAIN_MONITOR_MEM_LIMIT:-512m}
+    cpus: ${FLCHAIN_MONITOR_CPUS:-0.5}
     build:
       context: ..
       dockerfile: docker/Dockerfile.monitor
@@ -321,6 +341,7 @@ services:
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
       AGGREGATOR_URL: ${AGGREGATOR_URL:-aggregator:8080}
       FLCHAIN_MONITOR_BIND: 0.0.0.0
+      FLCHAIN_MONITOR_ALLOW_PUBLIC: 1
       FLCHAIN_MONITOR_PORT: ${FLCHAIN_MONITOR_PORT:-9108}
       FLCHAIN_EPOCH_DURATION_BLOCKS: ${FLCHAIN_EPOCH_DURATION_BLOCKS:-200}
       HOME: /tmp/flchain
@@ -353,14 +374,25 @@ services:
   prometheus:
     profiles: ["monitoring"]
     image: prom/prometheus:v3.5.0
+    init: true
     restart: unless-stopped
+    mem_limit: ${FLCHAIN_PROMETHEUS_MEM_LIMIT:-512m}
+    cpus: ${FLCHAIN_PROMETHEUS_CPUS:-0.5}
     depends_on:
       monitor:
         condition: service_healthy
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
-      - "--web.enable-lifecycle"
+      - "--web.listen-address=0.0.0.0:9090"
+    read_only: true
+    tmpfs:
+      - "/tmp:size=32m,noexec,nosuid,nodev"
+    pids_limit: ${FLCHAIN_MONITORING_PIDS_LIMIT:-256}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
@@ -371,14 +403,32 @@ services:
   grafana:
     profiles: ["monitoring"]
     image: grafana/grafana-oss:11.6.1
+    init: true
     restart: unless-stopped
+    mem_limit: ${FLCHAIN_GRAFANA_MEM_LIMIT:-512m}
+    cpus: ${FLCHAIN_GRAFANA_CPUS:-0.5}
     depends_on:
       prometheus:
         condition: service_started
     environment:
       GF_SECURITY_ADMIN_USER: ${FLCHAIN_GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${FLCHAIN_GRAFANA_ADMIN_PASSWORD:-flchain-dev}
+      GF_SECURITY_ADMIN_PASSWORD: ${FLCHAIN_GRAFANA_ADMIN_PASSWORD:-}
       GF_USERS_ALLOW_SIGN_UP: "false"
+    entrypoint:
+      - "/bin/sh"
+      - "-ec"
+      - >-
+        test -n "$${GF_SECURITY_ADMIN_PASSWORD:-}" ||
+        { echo "Set FLCHAIN_GRAFANA_ADMIN_PASSWORD before starting the monitoring profile" >&2; exit 1; };
+        exec /run.sh
+    read_only: true
+    tmpfs:
+      - "/tmp:size=64m,noexec,nosuid,nodev"
+    pids_limit: ${FLCHAIN_MONITORING_PIDS_LIMIT:-256}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - grafana-data:/var/lib/grafana
       - ./grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro

@@ -1,8 +1,8 @@
 use codec::{Decode, Encode};
 use sp_core::crypto::VrfPublic;
 use sp_core::sr25519::{
-    vrf::{VrfInput, VrfPreOutput, VrfProof, VrfSignature, VrfTranscript},
     Public,
+    vrf::{VrfInput, VrfPreOutput, VrfProof, VrfSignature, VrfTranscript},
 };
 use sp_runtime::Perbill;
 

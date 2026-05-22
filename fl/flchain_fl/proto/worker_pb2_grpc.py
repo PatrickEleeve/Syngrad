@@ -53,6 +53,16 @@ class WorkerServiceStub(object):
                 request_serializer=worker__pb2.MaskedGradientRequest.SerializeToString,
                 response_deserializer=worker__pb2.MaskedGradientResponse.FromString,
                 _registered_method=True)
+        self.SubmitGradientChunk = channel.unary_unary(
+                '/flchain.v1.WorkerService/SubmitGradientChunk',
+                request_serializer=worker__pb2.GradientChunkRequest.SerializeToString,
+                response_deserializer=worker__pb2.GradientChunkResponse.FromString,
+                _registered_method=True)
+        self.SubmitSketchOpening = channel.unary_unary(
+                '/flchain.v1.WorkerService/SubmitSketchOpening',
+                request_serializer=worker__pb2.SketchOpeningRequest.SerializeToString,
+                response_deserializer=worker__pb2.SketchOpeningResponse.FromString,
+                _registered_method=True)
         self.ShareKey = channel.unary_unary(
                 '/flchain.v1.WorkerService/ShareKey',
                 request_serializer=worker__pb2.KeyShareRequest.SerializeToString,
@@ -93,6 +103,20 @@ class WorkerServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SubmitGradientChunk(self, request, context):
+        """Worker submits one masked vector chunk for V2 secure aggregation
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SubmitSketchOpening(self, request, context):
+        """Worker opens delayed-randomness sketch coordinates for V2 verification
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def ShareKey(self, request, context):
         """Worker shares DH public key for pairwise masking
         """
@@ -124,6 +148,16 @@ def add_WorkerServiceServicer_to_server(servicer, server):
                     servicer.SubmitMaskedGradient,
                     request_deserializer=worker__pb2.MaskedGradientRequest.FromString,
                     response_serializer=worker__pb2.MaskedGradientResponse.SerializeToString,
+            ),
+            'SubmitGradientChunk': grpc.unary_unary_rpc_method_handler(
+                    servicer.SubmitGradientChunk,
+                    request_deserializer=worker__pb2.GradientChunkRequest.FromString,
+                    response_serializer=worker__pb2.GradientChunkResponse.SerializeToString,
+            ),
+            'SubmitSketchOpening': grpc.unary_unary_rpc_method_handler(
+                    servicer.SubmitSketchOpening,
+                    request_deserializer=worker__pb2.SketchOpeningRequest.FromString,
+                    response_serializer=worker__pb2.SketchOpeningResponse.SerializeToString,
             ),
             'ShareKey': grpc.unary_unary_rpc_method_handler(
                     servicer.ShareKey,
@@ -221,6 +255,60 @@ class WorkerService(object):
             '/flchain.v1.WorkerService/SubmitMaskedGradient',
             worker__pb2.MaskedGradientRequest.SerializeToString,
             worker__pb2.MaskedGradientResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubmitGradientChunk(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/flchain.v1.WorkerService/SubmitGradientChunk',
+            worker__pb2.GradientChunkRequest.SerializeToString,
+            worker__pb2.GradientChunkResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubmitSketchOpening(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/flchain.v1.WorkerService/SubmitSketchOpening',
+            worker__pb2.SketchOpeningRequest.SerializeToString,
+            worker__pb2.SketchOpeningResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -118,6 +118,9 @@ class FedAvgChain(_BASE_STRATEGY):
     shapley_permutations:
         Number of Monte-Carlo permutations for Shapley approximation.
         Higher numbers give better estimates at linear cost.  Defaults to 20.
+    shapley_seed:
+        Optional deterministic seed for tests/simulations or a chain-derived
+        epoch seed.  When omitted, production sampling uses ``SystemRandom``.
     min_fit_clients:
         Minimum number of *verified* results required for aggregation to
         proceed.  Raises ``RuntimeError`` when the threshold is not met.
@@ -131,13 +134,15 @@ class FedAvgChain(_BASE_STRATEGY):
         *,
         storage: LocalFileStorage | None = None,
         shapley_permutations: int = 20,
+        shapley_seed: int | bytes | str | None = None,
         min_fit_clients: int = 1,
         chain_client: Any = None,
     ) -> None:
         if _FLWR_AVAILABLE:
             super().__init__()
         self.storage = storage or LocalFileStorage()
-        self.shapley_permutations = shapley_permutations
+        self.shapley_permutations = max(1, int(shapley_permutations))
+        self.shapley_seed = shapley_seed
         self.min_fit_clients = min_fit_clients
         self.chain_client = chain_client
 
@@ -296,7 +301,11 @@ class FedAvgChain(_BASE_STRATEGY):
             return sum(m.loss * m.num_samples for m in members) / total_samples
 
         marginals: list[float] = [0.0] * n
-        rng = random.Random(42)  # deterministic for reproducibility
+        rng: random.Random = (
+            random.Random(self.shapley_seed)
+            if self.shapley_seed is not None
+            else random.SystemRandom()
+        )
 
         for _ in range(self.shapley_permutations):
             perm = list(range(n))

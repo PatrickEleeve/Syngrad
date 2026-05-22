@@ -1,0 +1,83 @@
+# Low-memory overrides for local multi-node validation on one machine.
+# Use through scripts/local_multinode_lowmem.sh so the aggregate budget is
+# checked before containers start.
+
+services:
+  node:
+    mem_limit: ${FLCHAIN_NODE_MEM_LIMIT:-1536m}
+    cpus: ${FLCHAIN_NODE_CPUS:-0.75}
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_NODE_TMPFS_SIZE:-32m},noexec,nosuid,nodev"
+
+  node-bob:
+    mem_limit: ${FLCHAIN_NODE_MEM_LIMIT:-1536m}
+    cpus: ${FLCHAIN_NODE_CPUS:-0.75}
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_NODE_TMPFS_SIZE:-32m},noexec,nosuid,nodev"
+
+  node-charlie:
+    mem_limit: ${FLCHAIN_NODE_MEM_LIMIT:-1536m}
+    cpus: ${FLCHAIN_NODE_CPUS:-0.75}
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_NODE_TMPFS_SIZE:-32m},noexec,nosuid,nodev"
+
+  node-dave:
+    mem_limit: ${FLCHAIN_NODE_MEM_LIMIT:-1536m}
+    cpus: ${FLCHAIN_NODE_CPUS:-0.75}
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_NODE_TMPFS_SIZE:-32m},noexec,nosuid,nodev"
+
+  aggregator:
+    mem_limit: ${FLCHAIN_AGGREGATOR_MEM_LIMIT:-512m}
+    cpus: ${FLCHAIN_AGGREGATOR_CPUS:-0.5}
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-128m},noexec,nosuid,nodev"
+
+  worker:
+    mem_limit: ${FLCHAIN_WORKER_MEM_LIMIT:-1024m}
+    cpus: ${FLCHAIN_WORKER_CPUS:-0.75}
+    restart: "no"
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-128m},noexec,nosuid,nodev"
+
+  worker-1:
+    mem_limit: ${FLCHAIN_WORKER_MEM_LIMIT:-1024m}
+    cpus: ${FLCHAIN_WORKER_CPUS:-0.75}
+    restart: "no"
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-128m},noexec,nosuid,nodev"
+
+  worker-2:
+    mem_limit: ${FLCHAIN_WORKER_MEM_LIMIT:-1024m}
+    cpus: ${FLCHAIN_WORKER_CPUS:-0.75}
+    restart: "no"
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-128m},noexec,nosuid,nodev"
+
+  worker-3:
+    mem_limit: ${FLCHAIN_WORKER_MEM_LIMIT:-1024m}
+    cpus: ${FLCHAIN_WORKER_CPUS:-0.75}
+    restart: "no"
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-128m},noexec,nosuid,nodev"
+
+  worker-4:
+    mem_limit: ${FLCHAIN_WORKER_MEM_LIMIT:-1024m}
+    cpus: ${FLCHAIN_WORKER_CPUS:-0.75}
+    restart: "no"
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-128m},noexec,nosuid,nodev"
+
+  monitor:
+    mem_limit: ${FLCHAIN_MONITOR_MEM_LIMIT:-384m}
+    cpus: ${FLCHAIN_MONITOR_CPUS:-0.25}
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-128m},noexec,nosuid,nodev"
+
+  prometheus:
+    mem_limit: ${FLCHAIN_PROMETHEUS_MEM_LIMIT:-384m}
+    cpus: ${FLCHAIN_PROMETHEUS_CPUS:-0.25}
+
+  grafana:
+    mem_limit: ${FLCHAIN_GRAFANA_MEM_LIMIT:-384m}
+    cpus: ${FLCHAIN_GRAFANA_CPUS:-0.25}

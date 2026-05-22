@@ -6,8 +6,10 @@ export PYTHONPATH="$ROOT_DIR/fl${PYTHONPATH:+:$PYTHONPATH}"
 
 export CHAIN_BACKEND="${CHAIN_BACKEND:-substrate}"
 export CHAIN_RPC_URL="${CHAIN_RPC_URL:-ws://127.0.0.1:9944}"
-export CHAIN_SIGNER_URI="${CHAIN_SIGNER_URI:-//Alice}"
-export CHAIN_SUDO_URI="${CHAIN_SUDO_URI:-//Alice}"
+: "${CHAIN_SIGNER_URI:?Set CHAIN_SIGNER_URI to a Substrate signer URI. For local dev keys, also set CHAIN_ALLOW_DEV_KEYS=1 explicitly.}"
+export CHAIN_SIGNER_URI
+export CHAIN_SUDO_URI="${CHAIN_SUDO_URI:-$CHAIN_SIGNER_URI}"
+export CHAIN_ALLOW_DEV_KEYS="${CHAIN_ALLOW_DEV_KEYS:-0}"
 export CHAIN_AUTO_SEAL="${CHAIN_AUTO_SEAL:-0}"
 export TASK_ID="${TASK_ID:-0}"
 export USE_RUST_VSS="${USE_RUST_VSS:-1}"

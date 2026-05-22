@@ -56,6 +56,42 @@ message ModProof {
   bytes response_zr = 6;                      // Response z_r (randomness)
 }
 
+// --- Verification Profiles ---
+
+enum VerificationProfile {
+  VERIFICATION_PROFILE_UNSPECIFIED = 0;
+  VERIFICATION_PROFILE_V1_NORM = 1;
+  VERIFICATION_PROFILE_V2_SKETCH = 2;
+}
+
+message SketchConfig {
+  uint32 quantization_bits = 1;
+  double max_l2_norm = 2;
+  uint32 sketch_dim = 3;
+  uint32 opened_coords_per_round = 4;
+  string rsa_params_id = 5;
+  uint64 min_worker_stake = 6;
+}
+
+message SketchCoordinateOpening {
+  uint64 coordinate_index = 1;
+  sint64 quantized_value = 2;
+  uint32 chunk_index = 3;
+  repeated bytes merkle_proof = 4;
+  bytes chunk_salt = 5;
+}
+
+message SketchOpening {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+  uint32 shard_index = 4;
+  bytes update_root = 5;
+  bytes sketch_seed = 6;
+  repeated sint64 sketch_values = 7;
+  repeated SketchCoordinateOpening openings = 8;
+}
+
 // --- VRF Output with Proof ---
 
 message VrfOutputData {
@@ -92,6 +128,17 @@ message GradientCommitment {
 
   // Metadata
   string model_hash = 13;
+
+  // Transcript identity: SCALE-encoded on-chain AccountId / signer identity.
+  // This is part of the Fiat-Shamir context for VSS proofs and lets off-chain
+  // aggregators verify the exact same transcript that the chain verifies.
+  bytes proof_worker = 15;
+
+  // V2 sketch profile metadata. Empty for V1 norm-only demo tasks.
+  VerificationProfile verification_profile = 16;
+  bytes update_root = 17;                     // Merkle root of salted quantized vector chunks
+  bytes masked_payload_hash = 18;             // Hash of the masked vector payload sent off-chain
+  string params_id = 19;                      // RSA ceremony / public-parameter identifier
 }
 
 // --- VSS Public Parameters ---
@@ -117,6 +164,8 @@ message TrainingTask {
   repeated uint64 crt_primes = 5;
   TaskStatus status = 6;
   uint32 epoch = 7;
+  VerificationProfile verification_profile = 8;
+  SketchConfig sketch_config = 9;
 }
 
 message ModelSpec {
@@ -176,6 +225,9 @@ enum SlashReason {
   SLASH_REASON_BYZANTINE_GRADIENT = 2;
   SLASH_REASON_MALFORMED_PROOF = 3;
   SLASH_REASON_INACTIVITY = 4;
+  SLASH_REASON_SKETCH_MISMATCH = 5;
+  SLASH_REASON_PAYLOAD_INCONSISTENCY = 6;
+  SLASH_REASON_MISSING_SKETCH_OPENING = 7;
 }
 
 // --- Verification Result ---
@@ -196,4 +248,8 @@ message AggregatedResult {
   uint32 total_samples = 4;
   uint32 num_workers = 5;
   string checkpoint_cid = 6;               // IPFS CID for model checkpoint
+  string aggregate_update_cid = 7;         // IPFS CID for the aggregate update payload
+  bytes participant_set_hash = 8;
+  bytes aggregation_transcript_hash = 9;
+  repeated sint64 aggregate_sketch = 10;
 }

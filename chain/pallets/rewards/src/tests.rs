@@ -3,14 +3,15 @@ use crate as flchain_rewards;
 use flchain_fl_pow as pallet_fl_pow;
 use flchain_task_registry as pallet_task_registry;
 use frame_support::{
-    assert_ok, construct_runtime, derive_impl, parameter_types, traits::{ConstU32, ConstU64}, BoundedVec,
+    BoundedVec, assert_ok, construct_runtime, derive_impl, parameter_types,
+    traits::{ConstBool, ConstU16, ConstU32, ConstU64},
 };
 use sp_runtime::BuildStorage;
 use sp_runtime::Perbill;
 
 use crate::{
-    approximate_shapley_weights, ContributionScore, RewardRecipient, SlashReason,
-    DEFAULT_REPUTATION,
+    ContributionScore, DEFAULT_REPUTATION, RewardRecipient, SlashReason,
+    approximate_shapley_weights,
 };
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -34,6 +35,7 @@ impl pallet_task_registry::Config for Test {
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
+    type InitialWorkerReliabilityBps = ConstU16<5_000>;
 }
 
 parameter_types! {
@@ -50,6 +52,7 @@ impl pallet_fl_pow::Config for Test {
     type TargetRoundTimeMs = ConstU64<30_000>;
     type AuditProbability = AuditProbability;
     type MaxNormDeviationMultiplier = MaxNormDeviationMultiplier;
+    type AllowInsecureDemoParams = ConstBool<true>;
 }
 
 impl crate::Config for Test {
@@ -127,7 +130,7 @@ fn make_verified_commitment(
 #[test]
 fn reward_distribution_updates_balances_and_reputation() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::signed(1), 1_000));
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 1, 1_000));
 
         let recipients = BoundedVec::try_from(vec![
             RewardRecipient {
@@ -158,7 +161,7 @@ fn reward_distribution_updates_balances_and_reputation() {
 #[test]
 fn slashing_escalates_and_tracks_history() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::signed(7), 10_000));
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
 
         assert_ok!(Rewards::slash_account(
             RuntimeOrigin::root(),
@@ -240,16 +243,28 @@ fn shapley_weights_reward_unique_shard_coverage() {
 #[test]
 fn settle_epoch_rewards_distributes_to_contributors() {
     new_test_ext().execute_with(|| {
-        let commitments = BoundedVec::try_from(vec![
+        let commitments = vec![
             make_verified_commitment(10, 0, 1, 0, 256, 90, 1_000),
             make_verified_commitment(10, 0, 1, 1, 192, 80, 1_050),
             make_verified_commitment(20, 0, 1, 0, 96, 55, 1_400),
-        ])
-        .expect("bounded commitments");
-        pallet_fl_pow::VerifiedCommitments::<Test>::insert(0, commitments);
+        ];
+        for commitment in commitments {
+            assert_ok!(Rewards::record_epoch_contribution(
+                RuntimeOrigin::root(),
+                commitment.epoch,
+                commitment.worker,
+                commitment.num_samples,
+                commitment.num_steps,
+                1,
+                10_000,
+            ));
+        }
 
-        // Settle epoch 1 via the EpochObserver.
-        <Rewards as flchain_dpos::EpochObserver>::on_new_epoch(2);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
 
         // Worker 10 contributed more samples, steps, and shard coverage.
         assert!(Rewards::reward_balances(10) > Rewards::reward_balances(20));
@@ -263,20 +278,72 @@ fn settle_epoch_rewards_distributes_to_contributors() {
 }
 
 #[test]
+fn settle_epoch_slashes_failed_audits_and_excludes_rewards() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 8, 1_000));
+
+        let commitments = vec![
+            make_verified_commitment(7, 0, 1, 0, 256, 90, 1_000),
+            make_verified_commitment(8, 0, 1, 1, 128, 60, 1_100),
+        ];
+        for commitment in commitments {
+            assert_ok!(Rewards::record_epoch_contribution(
+                RuntimeOrigin::root(),
+                commitment.epoch,
+                commitment.worker,
+                commitment.num_samples,
+                commitment.num_steps,
+                1,
+                10_000,
+            ));
+        }
+        assert_ok!(Rewards::record_epoch_audit_failure(
+            RuntimeOrigin::root(),
+            1,
+            7,
+        ));
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(
+            Rewards::slash_history(7)[0].reason,
+            SlashReason::AuditFailure
+        );
+        assert_eq!(Rewards::reward_balances(7), 9_000);
+        assert_eq!(Rewards::reward_balances(8), 1_100);
+        assert_eq!(Rewards::last_settled_epoch(), 1);
+    });
+}
+
+#[test]
 fn settle_epoch_rewards_updates_reputation() {
     new_test_ext().execute_with(|| {
         // Give worker initial reputation.
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::signed(10), 0));
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 10, 0));
 
         let initial_rep = Rewards::reputation_scores(10);
 
-        pallet_fl_pow::VerifiedCommitments::<Test>::insert(
-            0,
-            BoundedVec::try_from(vec![make_verified_commitment(10, 0, 1, 0, 128, 60, 1_000)])
-                .expect("bounded commitments"),
-        );
+        assert_ok!(Rewards::record_epoch_contribution(
+            RuntimeOrigin::root(),
+            1,
+            10,
+            128,
+            60,
+            1,
+            10_000,
+        ));
 
-        <Rewards as flchain_dpos::EpochObserver>::on_new_epoch(2);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
 
         // Reputation should have been updated (increased or at least maintained).
         let updated_rep = Rewards::reputation_scores(10);
@@ -287,8 +354,11 @@ fn settle_epoch_rewards_updates_reputation() {
 #[test]
 fn settle_epoch_rewards_skips_epoch_zero() {
     new_test_ext().execute_with(|| {
-        // Epoch 1 means settle epoch 0 -- which should be a no-op.
-        <Rewards as flchain_dpos::EpochObserver>::on_new_epoch(1);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            0,
+            8,
+        ));
         assert_eq!(Rewards::last_settled_epoch(), 0);
     });
 }
@@ -303,12 +373,20 @@ fn settle_epoch_rewards_does_not_double_settle() {
         ));
 
         // Settle once.
-        <Rewards as flchain_dpos::EpochObserver>::on_new_epoch(2);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
         let first_balance = Rewards::reward_balances(10);
         assert!(first_balance > 0);
 
         // Settle again -- should not double-pay.
-        <Rewards as flchain_dpos::EpochObserver>::on_new_epoch(2);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
         assert_eq!(Rewards::reward_balances(10), first_balance);
     });
 }
@@ -316,8 +394,64 @@ fn settle_epoch_rewards_does_not_double_settle() {
 #[test]
 fn settle_epoch_with_no_contributors_is_noop() {
     new_test_ext().execute_with(|| {
-        <Rewards as flchain_dpos::EpochObserver>::on_new_epoch(5);
-        // Settles epoch 4 which has no contributors.
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            4,
+            8,
+        ));
         assert_eq!(Rewards::last_settled_epoch(), 4);
+    });
+}
+
+#[test]
+fn epoch_observer_does_not_settle_rewards() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::record_epoch_commitment(
+            RuntimeOrigin::root(),
+            1,
+            10,
+        ));
+
+        <Rewards as flchain_dpos::EpochObserver>::on_new_epoch(2);
+
+        assert_eq!(Rewards::reward_balances(10), 0);
+        assert_eq!(Rewards::last_settled_epoch(), 0);
+        assert!(Rewards::epoch_contributions(1, 10).is_some());
+    });
+}
+
+#[test]
+fn settle_epoch_rewards_batch_processes_only_requested_limit() {
+    new_test_ext().execute_with(|| {
+        for worker in 10..13 {
+            assert_ok!(Rewards::record_epoch_commitment(
+                RuntimeOrigin::root(),
+                1,
+                worker,
+            ));
+        }
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            1,
+        ));
+
+        let paid = (10..13)
+            .filter(|worker| Rewards::reward_balances(*worker) > 0)
+            .count();
+        let remaining = (10..13)
+            .filter(|worker| Rewards::epoch_contributions(1, *worker).is_some())
+            .count();
+        assert_eq!(paid, 1);
+        assert_eq!(remaining, 2);
+        assert_eq!(Rewards::last_settled_epoch(), 0);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::last_settled_epoch(), 1);
     });
 }

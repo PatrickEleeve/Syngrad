@@ -1,25 +1,30 @@
 use crate as flchain_fl_pow;
 
 use frame_support::{
-    assert_ok, construct_runtime, derive_impl, parameter_types, traits::{ConstU32, ConstU64}, BoundedVec,
+    BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl, parameter_types,
+    traits::{ConstBool, ConstU16, ConstU32, ConstU64},
 };
-use sp_runtime::{BuildStorage, Perbill};
+use sp_runtime::{BuildStorage, Perbill, traits::SaturatedConversion};
 
-use flchain_privacy::{prove_secret, PublicParams, VssBundle};
-use flchain_task_registry::{CreateTaskParams, ModelSpec, TaskStatus, TrainingTask};
+use codec::Encode;
+use flchain_privacy::{ProofContext, PublicParams, VssBundle, prove_secret_with_context};
+use flchain_task_registry::{
+    CreateTaskParams, ModelSpec, TaskStatus, TrainingTask, TrainingTaskData,
+};
 use num_bigint::BigUint;
 
 use crate::{
-    adjust_difficulty, construct_vrf_input, derive_vrf_output, encode_vrf_proof, verify_commitment,
-    AuxiliaryCommitmentPayloadData, GradientCommitment, GradientCommitmentData,
-    IntegerCommitmentPayloadData, ModProofPayloadData, PublicParamsPayload,
-    PublicParamsPayloadData, RangeProofPayloadData, SquareProofPayloadData, VerificationContext,
-    VerificationError, VrfOutputData, WorkerRecord,
+    AuditRequestData, AuxiliaryCommitmentPayloadData, EpochSubmissionRange, GradientCommitment,
+    GradientCommitmentData, IntegerCommitmentPayloadData, ModProofPayloadData, PendingAudits,
+    PublicParamsPayload, PublicParamsPayloadData, RangeProofPayloadData, SquareProofPayloadData,
+    VerificationContext, VerificationError, VrfOutputData, WorkerRecord, adjust_difficulty,
+    construct_vrf_input, derive_vrf_output, encode_vrf_proof, verify_commitment,
 };
 use flchain_dpos::EpochObserver;
 use sp_core::{
+    Pair,
     crypto::{VrfPublic, VrfSecret},
-    sr25519, Pair,
+    sr25519,
 };
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -43,6 +48,7 @@ impl flchain_task_registry::Config for Test {
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
+    type InitialWorkerReliabilityBps = ConstU16<5_000>;
 }
 
 parameter_types! {
@@ -59,6 +65,7 @@ impl crate::Config for Test {
     type TargetRoundTimeMs = ConstU64<30_000>;
     type AuditProbability = AuditProbability;
     type MaxNormDeviationMultiplier = MaxNormDeviationMultiplier;
+    type AllowInsecureDemoParams = ConstBool<true>;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
@@ -85,13 +92,41 @@ fn task(params: &PublicParams) -> TrainingTask {
     }
 }
 
+fn proof_context<AccountId: Encode, Name, Primes>(
+    task: &TrainingTaskData<Name, Primes>,
+    worker: &AccountId,
+    shard_index: u16,
+    epoch: u32,
+) -> ProofContext {
+    ProofContext::new(
+        task.id,
+        epoch,
+        shard_index,
+        worker.encode(),
+        task.model_hash,
+    )
+}
+
+fn prove_for<AccountId: Encode, Name, Primes>(
+    params: &PublicParams,
+    task: &TrainingTaskData<Name, Primes>,
+    worker: &AccountId,
+    shard_index: u16,
+    epoch: u32,
+    secret: u32,
+    seed: u64,
+) -> VssBundle {
+    prove_secret_with_context(
+        params,
+        BigUint::from(secret),
+        seed,
+        &proof_context(task, worker, shard_index, epoch),
+    )
+}
+
 fn encode_biguint(value: &BigUint) -> Vec<u8> {
     let bytes = value.to_bytes_be();
-    if bytes.is_empty() {
-        vec![0]
-    } else {
-        bytes
-    }
+    if bytes.is_empty() { vec![0] } else { bytes }
 }
 
 fn test_vrf_keypair() -> sr25519::Pair {
@@ -108,6 +143,14 @@ fn make_vrf_output(
     let input = construct_vrf_input(task_id, epoch, shard_index, block_hash);
     let signature = pair.vrf_sign(&input.clone().into_sign_data());
     encode_vrf_proof(&signature)
+}
+
+fn current_submission_context_hash() -> [u8; 32] {
+    let parent_hash = frame_system::Pallet::<Test>::parent_hash();
+    crate::audit_submission_context_hash(
+        parent_hash.as_ref(),
+        frame_system::Pallet::<Test>::block_number().saturated_into::<u64>(),
+    )
 }
 
 fn encode_public_params(params: &PublicParams) -> PublicParamsPayload {
@@ -157,7 +200,7 @@ fn encode_commitment(
     num_steps: u32,
     vrf_output: VrfOutputData,
 ) -> GradientCommitment {
-        GradientCommitmentData {
+    GradientCommitmentData {
         worker,
         task_id: task.id,
         shard_index,
@@ -185,7 +228,7 @@ fn encode_commitment(
         gradient_norm_quantized: bundle.secret.clone().try_into().expect("u128 secret"),
         num_samples: 128,
         num_steps,
-        dp_noise_commitment: [1u8; 32],
+        dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
         vrf_output,
         submitted_at: 99,
         model_hash: task.model_hash,
@@ -226,15 +269,66 @@ fn encode_range_proof_bounded(
     }
 }
 
+fn encode_bounded_commitment<Name, Primes>(
+    task: &TrainingTaskData<Name, Primes>,
+    bundle: &VssBundle,
+    worker: u64,
+    shard_index: u16,
+    num_steps: u32,
+    vrf_output: VrfOutputData,
+    submitted_at: u64,
+) -> GradientCommitmentData<u64, ProofBlob> {
+    GradientCommitmentData {
+        worker,
+        task_id: task.id,
+        shard_index,
+        epoch: task.epoch,
+        gradient_commitment: IntegerCommitmentPayloadData {
+            value: bounded(encode_biguint(&bundle.commitment.value)),
+        },
+        range_proof: encode_range_proof_bounded(&bundle.range_proof),
+        public_mod_proof: ModProofPayloadData {
+            claimed_value: bundle.secret.clone().try_into().expect("u128 secret"),
+            shard_prime: bundle.public_mod_proof.shard_prime,
+            shard_residue: bundle.public_mod_proof.shard_residue,
+            commitment_t: bounded(encode_biguint(&bundle.public_mod_proof.commitment_t)),
+            response_zk: bounded(encode_biguint(&bundle.public_mod_proof.response_zk)),
+            response_zr: bounded(encode_biguint(&bundle.public_mod_proof.response_zr)),
+        },
+        mod_proof: ModProofPayloadData {
+            claimed_value: bundle.secret.clone().try_into().expect("u128 secret"),
+            shard_prime: bundle.mod_proofs[shard_index as usize].shard_prime,
+            shard_residue: bundle.mod_proofs[shard_index as usize].shard_residue,
+            commitment_t: bounded(encode_biguint(
+                &bundle.mod_proofs[shard_index as usize].commitment_t,
+            )),
+            response_zk: bounded(encode_biguint(
+                &bundle.mod_proofs[shard_index as usize].response_zk,
+            )),
+            response_zr: bounded(encode_biguint(
+                &bundle.mod_proofs[shard_index as usize].response_zr,
+            )),
+        },
+        gradient_norm_quantized: bundle.secret.clone().try_into().expect("u128 secret"),
+        num_samples: 128,
+        num_steps,
+        dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+        vrf_output,
+        submitted_at,
+        model_hash: task.model_hash,
+    }
+}
+
 #[test]
 fn commitment_verifies_for_valid_submission() {
     let params = PublicParams::demo(4, 3);
     let task = task(&params);
-    let bundle = prove_secret(&params, BigUint::from(12_345u32), 19);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
     let vrf_pair = test_vrf_keypair();
     let block_hash = [9u8; 32]; // matches VerificationContext::default()
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &block_hash);
-    let commitment = encode_commitment(&task, &bundle, b"worker-1".to_vec(), 0, 60, vrf_data);
+    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
     let context = VerificationContext {
         worker_record: Some(WorkerRecord {
             avg_norm_quantized: 12_300,
@@ -254,10 +348,11 @@ fn commitment_verifies_for_valid_submission() {
 fn insufficient_steps_are_rejected() {
     let params = PublicParams::demo(3, 2);
     let task = task(&params);
-    let bundle = prove_secret(&params, BigUint::from(2_222u32), 21);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 1, task.epoch, 2_222, 21);
     let vrf_pair = test_vrf_keypair();
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 1, &[9u8; 32]);
-    let commitment = encode_commitment(&task, &bundle, b"worker-1".to_vec(), 1, 10, vrf_data);
+    let commitment = encode_commitment(&task, &bundle, worker, 1, 10, vrf_data);
     let context = VerificationContext {
         worker_record: Some(WorkerRecord {
             avg_norm_quantized: 2_200,
@@ -277,7 +372,6 @@ fn insufficient_steps_are_rejected() {
 fn pallet_verifies_and_stores_commitments() {
     new_test_ext().execute_with(|| {
         let params = PublicParams::demo(4, 3);
-        let bundle = prove_secret(&params, BigUint::from(12_345u32), 19);
         let vrf_pair = test_vrf_keypair();
 
         assert_ok!(TaskRegistry::register_worker(
@@ -290,7 +384,7 @@ fn pallet_verifies_and_stores_commitments() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::root(),
             CreateTaskParams {
-                epoch: 4,
+                epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                 parameter_count: 7_000_000_000,
                 num_shards: 4,
@@ -299,6 +393,7 @@ fn pallet_verifies_and_stores_commitments() {
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
             },
         ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
         assert_ok!(FlPow::set_public_params(
             RuntimeOrigin::root(),
             0,
@@ -323,12 +418,10 @@ fn pallet_verifies_and_stores_commitments() {
         ));
 
         let task = TaskRegistry::tasks(0).expect("task stored");
+        let bundle = prove_for(&params, &task, &1u64, 0, task.epoch, 12_345, 19);
 
-        // The pallet uses parent_hash which is [0; 32] in mock test env at genesis.
-        let parent_hash = frame_system::Pallet::<Test>::parent_hash();
-        let mut block_hash = [0u8; 32];
-        block_hash.copy_from_slice(parent_hash.as_ref());
-        let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &block_hash);
+        let submission_context_hash = current_submission_context_hash();
+        let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &submission_context_hash);
 
         let commitment = GradientCommitmentData {
             worker: 1u64,
@@ -358,7 +451,7 @@ fn pallet_verifies_and_stores_commitments() {
             gradient_norm_quantized: 12_345,
             num_samples: 128,
             num_steps: 60,
-            dp_noise_commitment: [1u8; 32],
+            dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
             vrf_output: vrf_data,
             submitted_at: 99,
             model_hash: task.model_hash,
@@ -369,7 +462,119 @@ fn pallet_verifies_and_stores_commitments() {
             commitment,
         ));
         assert_eq!(FlPow::verified_commitments(0).len(), 1);
+        assert_eq!(FlPow::verified_commitments(0)[0].submitted_at, 0);
     });
+}
+
+#[test]
+fn parent_hash_only_vrf_submission_is_rejected() {
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_900,
+            4,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                parameter_count: 7_000_000_000,
+                num_shards: 4,
+                model_hash: [3u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+            },
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_ok!(FlPow::set_public_params(
+            RuntimeOrigin::root(),
+            0,
+            PublicParamsPayloadData {
+                rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
+                generator_g: bounded(encode_biguint(&params.generator_g)),
+                generator_h: bounded(encode_biguint(&params.generator_h)),
+                lift_prime: params.lift_prime,
+                threshold: params.threshold as u16,
+                randomness_bound_l: params.randomness_bound_l,
+            },
+        ));
+        assert_ok!(FlPow::update_worker_record(
+            RuntimeOrigin::root(),
+            1u64,
+            12_300,
+            100,
+        ));
+        assert_ok!(FlPow::register_vrf_key(
+            RuntimeOrigin::signed(1),
+            vrf_pair.public().0,
+        ));
+
+        System::set_block_number(7);
+        let task = TaskRegistry::tasks(0).expect("task stored");
+        let bundle = prove_for(&params, &task, &1u64, 0, task.epoch, 12_345, 19);
+        let parent_hash = frame_system::Pallet::<Test>::parent_hash();
+        let mut raw_parent_hash = [0u8; 32];
+        raw_parent_hash.copy_from_slice(parent_hash.as_ref());
+        let old_vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &raw_parent_hash);
+        let commitment = encode_bounded_commitment(&task, &bundle, 1u64, 0, 60, old_vrf_data, 99);
+
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
+            crate::Error::<Test>::VrfProofInvalid
+        );
+    });
+}
+
+#[test]
+fn set_public_params_rejects_malformed_setup() {
+    new_test_ext().execute_with(|| {
+        let mut params = PublicParams::demo(4, 3);
+        params.generator_h = params.generator_g.clone();
+
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                parameter_count: 7_000_000_000,
+                num_shards: 4,
+                model_hash: [3u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+            },
+        ));
+
+        assert_noop!(
+            FlPow::set_public_params(
+                RuntimeOrigin::root(),
+                0,
+                PublicParamsPayloadData {
+                    rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
+                    generator_g: bounded(encode_biguint(&params.generator_g)),
+                    generator_h: bounded(encode_biguint(&params.generator_h)),
+                    lift_prime: params.lift_prime,
+                    threshold: params.threshold as u16,
+                    randomness_bound_l: params.randomness_bound_l,
+                },
+            ),
+            crate::Error::<Test>::InvalidPublicParams
+        );
+    });
+}
+
+#[test]
+fn production_policy_rejects_demo_setup() {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let error = crate::validate_public_params_payload(&encode_public_params(&params), &task, false)
+        .unwrap_err();
+    assert_eq!(error, VerificationError::InvalidPublicParams);
 }
 
 #[test]
@@ -410,7 +615,6 @@ fn epoch_transition_updates_current_difficulty() {
         assert_eq!(FlPow::current_difficulty_k(), 50);
 
         let params = PublicParams::demo(4, 3);
-        let bundle = prove_secret(&params, BigUint::from(12_345u32), 19);
         let vrf_pair = test_vrf_keypair();
 
         assert_ok!(TaskRegistry::register_worker(
@@ -423,7 +627,7 @@ fn epoch_transition_updates_current_difficulty() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::root(),
             CreateTaskParams {
-                epoch: 4,
+                epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                 parameter_count: 7_000_000_000,
                 num_shards: 4,
@@ -432,6 +636,7 @@ fn epoch_transition_updates_current_difficulty() {
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
             },
         ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
         assert_ok!(FlPow::set_public_params(
             RuntimeOrigin::root(),
             0,
@@ -456,10 +661,10 @@ fn epoch_transition_updates_current_difficulty() {
         ));
 
         let task = TaskRegistry::tasks(0).expect("task stored");
-        let parent_hash = frame_system::Pallet::<Test>::parent_hash();
-        let mut block_hash = [0u8; 32];
-        block_hash.copy_from_slice(parent_hash.as_ref());
-        let vrf_data = make_vrf_output(&vrf_pair, task.id, 1, 0, &block_hash);
+        System::set_block_number(1);
+        let bundle = prove_for(&params, &task, &1u64, 0, 1, 12_345, 19);
+        let submission_context_hash = current_submission_context_hash();
+        let vrf_data = make_vrf_output(&vrf_pair, task.id, 1, 0, &submission_context_hash);
 
         let mut commitment = GradientCommitmentData {
             worker: 1u64,
@@ -489,9 +694,9 @@ fn epoch_transition_updates_current_difficulty() {
             gradient_norm_quantized: 12_345,
             num_samples: 128,
             num_steps: 60,
-            dp_noise_commitment: [1u8; 32],
+            dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
             vrf_output: vrf_data,
-            submitted_at: 1,
+            submitted_at: 0,
             model_hash: task.model_hash,
         };
         assert_ok!(FlPow::submit_commitment(
@@ -499,13 +704,178 @@ fn epoch_transition_updates_current_difficulty() {
             commitment.clone(),
         ));
 
-        commitment.submitted_at = 4;
+        System::set_block_number(4);
+        commitment.submitted_at = u64::MAX;
+        commitment.shard_index = 1;
+        // Must re-prove for the new shard.
+        let bundle1 = prove_for(&params, &task, &1u64, 1, 1, 12_345, 42);
+        commitment.gradient_commitment = IntegerCommitmentPayloadData {
+            value: bounded(encode_biguint(&bundle1.commitment.value)),
+        };
+        commitment.range_proof = encode_range_proof_bounded(&bundle1.range_proof);
+        commitment.public_mod_proof = ModProofPayloadData {
+            claimed_value: 12_345,
+            shard_prime: bundle1.public_mod_proof.shard_prime,
+            shard_residue: bundle1.public_mod_proof.shard_residue,
+            commitment_t: bounded(encode_biguint(&bundle1.public_mod_proof.commitment_t)),
+            response_zk: bounded(encode_biguint(&bundle1.public_mod_proof.response_zk)),
+            response_zr: bounded(encode_biguint(&bundle1.public_mod_proof.response_zr)),
+        };
+        commitment.mod_proof = ModProofPayloadData {
+            claimed_value: 12_345,
+            shard_prime: bundle1.mod_proofs[1].shard_prime,
+            shard_residue: bundle1.mod_proofs[1].shard_residue,
+            commitment_t: bounded(encode_biguint(&bundle1.mod_proofs[1].commitment_t)),
+            response_zk: bounded(encode_biguint(&bundle1.mod_proofs[1].response_zk)),
+            response_zr: bounded(encode_biguint(&bundle1.mod_proofs[1].response_zr)),
+        };
+        let submission_context_hash1 = current_submission_context_hash();
+        let vrf_data1 = make_vrf_output(&vrf_pair, task.id, 1, 1, &submission_context_hash1);
+        commitment.vrf_output = vrf_data1;
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
             commitment,
         ));
+        assert_eq!(EpochSubmissionRange::<Test>::get(1), Some((1, 4)));
 
         <FlPow as EpochObserver>::on_new_epoch(2);
+        // With blocks 1..4, span = 4, round time = 4 * 3000 = 12000.
+        // new_k = 50 * 30000 / 12000 = 125, clamped to 62 via +25%.
         assert_eq!(FlPow::current_difficulty_k(), 62);
+    });
+}
+
+#[test]
+fn duplicate_submission_is_rejected() {
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_900,
+            4,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                parameter_count: 7_000_000_000,
+                num_shards: 4,
+                model_hash: [3u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+            },
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_ok!(FlPow::set_public_params(
+            RuntimeOrigin::root(),
+            0,
+            PublicParamsPayloadData {
+                rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
+                generator_g: bounded(encode_biguint(&params.generator_g)),
+                generator_h: bounded(encode_biguint(&params.generator_h)),
+                lift_prime: params.lift_prime,
+                threshold: params.threshold as u16,
+                randomness_bound_l: params.randomness_bound_l,
+            },
+        ));
+        assert_ok!(FlPow::update_worker_record(
+            RuntimeOrigin::root(),
+            1u64,
+            12_300,
+            100,
+        ));
+        assert_ok!(FlPow::register_vrf_key(
+            RuntimeOrigin::signed(1),
+            vrf_pair.public().0,
+        ));
+
+        let task = TaskRegistry::tasks(0).expect("task stored");
+        System::set_block_number(1);
+        let bundle = prove_for(&params, &task, &1u64, 0, 1, 12_345, 19);
+        let submission_context_hash = current_submission_context_hash();
+        let vrf_data = make_vrf_output(&vrf_pair, task.id, 1, 0, &submission_context_hash);
+
+        let commitment = GradientCommitmentData {
+            worker: 1u64,
+            task_id: task.id,
+            shard_index: 0,
+            epoch: 1,
+            gradient_commitment: IntegerCommitmentPayloadData {
+                value: bounded(encode_biguint(&bundle.commitment.value)),
+            },
+            range_proof: encode_range_proof_bounded(&bundle.range_proof),
+            public_mod_proof: ModProofPayloadData {
+                claimed_value: 12_345,
+                shard_prime: bundle.public_mod_proof.shard_prime,
+                shard_residue: bundle.public_mod_proof.shard_residue,
+                commitment_t: bounded(encode_biguint(&bundle.public_mod_proof.commitment_t)),
+                response_zk: bounded(encode_biguint(&bundle.public_mod_proof.response_zk)),
+                response_zr: bounded(encode_biguint(&bundle.public_mod_proof.response_zr)),
+            },
+            mod_proof: ModProofPayloadData {
+                claimed_value: 12_345,
+                shard_prime: bundle.mod_proofs[0].shard_prime,
+                shard_residue: bundle.mod_proofs[0].shard_residue,
+                commitment_t: bounded(encode_biguint(&bundle.mod_proofs[0].commitment_t)),
+                response_zk: bounded(encode_biguint(&bundle.mod_proofs[0].response_zk)),
+                response_zr: bounded(encode_biguint(&bundle.mod_proofs[0].response_zr)),
+            },
+            gradient_norm_quantized: 12_345,
+            num_samples: 128,
+            num_steps: 60,
+            dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+            vrf_output: vrf_data,
+            submitted_at: 1,
+            model_hash: task.model_hash,
+        };
+
+        assert_ok!(FlPow::submit_commitment(
+            RuntimeOrigin::signed(1),
+            commitment.clone(),
+        ));
+
+        // Second submission with same (worker, task, epoch, shard) must fail
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
+            crate::Error::<Test>::DuplicateCommitment
+        );
+    });
+}
+
+#[test]
+fn audit_resolution_moves_pending_request_to_results() {
+    new_test_ext().execute_with(|| {
+        let pending = BoundedVec::try_from(vec![AuditRequestData {
+            worker: 1u64,
+            task_id: 7,
+            epoch: 3,
+            shard_index: 2,
+            audit_score_parts: 123,
+            requested_at: 42,
+        }])
+        .expect("bounded pending audit");
+        PendingAudits::<Test>::insert(7, pending);
+
+        assert_ok!(FlPow::resolve_audit(
+            RuntimeOrigin::root(),
+            7,
+            1u64,
+            3,
+            2,
+            false,
+            8_750,
+        ));
+
+        assert!(FlPow::pending_audits(7).is_empty());
+        let results = FlPow::audit_results(7);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].worker, 1u64);
+        assert!(!results[0].passed);
+        assert_eq!(results[0].audit_score_bps, 8_750);
     });
 }

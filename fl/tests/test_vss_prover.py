@@ -33,6 +33,14 @@ def test_commitment_bundle_rejects_out_of_range_secret():
         )
 
 
+def test_demo_params_are_not_production_valid():
+    params = PublicParams.demo((59, 61, 67, 71))
+
+    assert params.validate(allow_insecure_demo=True)
+    with pytest.raises(ValueError, match="2048 bits"):
+        params.validate()
+
+
 def test_rust_backend_bundle_verifies():
     pytest.importorskip("flchain_privacy")
 

@@ -2,11 +2,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import os
 import threading
 import time
 from typing import Any
 
 from .vss_prover import CommitmentBundle, PublicParams
+
+PUBLIC_DEV_KEY_URIS = frozenset({"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"})
+
+
+def _validate_signer_uri(label: str, value: str) -> None:
+    if not value:
+        raise RuntimeError(f"{label} is required for Substrate RPC signing")
+    if value in PUBLIC_DEV_KEY_URIS and os.getenv("CHAIN_ALLOW_DEV_KEYS", "0") != "1":
+        raise RuntimeError(
+            f"{label} uses a public dev key; set CHAIN_ALLOW_DEV_KEYS=1 only for local tests"
+        )
 
 
 @dataclass(slots=True)
@@ -36,9 +48,26 @@ class InMemoryChainClient:
     def register_worker(self, worker_id: str, **_: Any) -> None:
         return None
 
+    def proof_worker_bytes(self, worker_id: str | None = None) -> bytes:
+        return (worker_id or "").encode()
+
     def submit_commitment(self, task_id: int, payload: dict[str, Any]) -> int:
         if task_id not in self.tasks:
             raise KeyError(f"task {task_id} is not registered")
+        bundle = payload.get("bundle")
+        if isinstance(bundle, CommitmentBundle):
+            if bundle.proof_context is None:
+                raise TypeError("in-memory chain submissions require a context-bound VSS proof")
+            if bundle.proof_context.task_id != task_id:
+                raise ValueError("proof context task_id does not match submission task_id")
+            if bundle.proof_context.epoch != int(payload["epoch"]):
+                raise ValueError("proof context epoch does not match submission epoch")
+            if bundle.proof_context.shard_index != int(payload["shard_index"]):
+                raise ValueError("proof context shard_index does not match submission shard_index")
+            if bundle.proof_context.worker != self.proof_worker_bytes(payload.get("worker_id")):
+                raise ValueError("proof context worker does not match worker_id")
+            if bundle.proof_context.model_hash != bytes(_normalize_hash32(payload["model_hash"])):
+                raise ValueError("proof context model_hash does not match submission model_hash")
         self.tasks[task_id].submissions.append(payload)
         return len(self.tasks[task_id].submissions) - 1
 
@@ -59,7 +88,7 @@ class SubstrateRPCClient:
         self,
         rpc_url: str = "ws://127.0.0.1:9944",
         *,
-        signer_uri: str = "//Alice",
+        signer_uri: str | None = None,
         sudo_uri: str | None = None,
         auto_seal: bool = True,
         max_retries: int = 3,
@@ -67,6 +96,12 @@ class SubstrateRPCClient:
         backoff_multiplier: float = 2.0,
         max_backoff_seconds: float = 2.0,
     ) -> None:
+        if signer_uri is None:
+            raise RuntimeError("CHAIN_SIGNER_URI must be passed explicitly for SubstrateRPCClient")
+        effective_sudo_uri = sudo_uri or signer_uri
+        _validate_signer_uri("CHAIN_SIGNER_URI", signer_uri)
+        _validate_signer_uri("CHAIN_SUDO_URI", effective_sudo_uri)
+
         try:
             from substrateinterface import Keypair, SubstrateInterface  # type: ignore[import-untyped]
         except ImportError as exc:
@@ -94,7 +129,7 @@ class SubstrateRPCClient:
         try:
             self._substrate = SubstrateInterface(url=rpc_url)
             self._signer = Keypair.create_from_uri(signer_uri)
-            self._sudo_signer = Keypair.create_from_uri(sudo_uri or signer_uri)
+            self._sudo_signer = Keypair.create_from_uri(effective_sudo_uri)
         except Exception as exc:
             raise ConnectionError(
                 f"Failed to connect to Substrate node at {rpc_url}: {exc}"
@@ -103,6 +138,10 @@ class SubstrateRPCClient:
     @property
     def account_id(self) -> str:
         return self._signer.ss58_address
+
+    def proof_worker_bytes(self, worker_id: str | None = None) -> bytes:
+        del worker_id
+        return bytes(self._signer.public_key)
 
     def is_connected(self) -> bool:
         try:
@@ -174,6 +213,18 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
 
+    def assign_task(self, task_id: int) -> str:
+        existing = self._query_value("TaskRegistry", "TaskAssignments", [task_id]) or []
+        if existing:
+            return "exists"
+
+        call = self._substrate.compose_call(
+            call_module="TaskRegistry",
+            call_function="assign_task",
+            call_params={"task_id": task_id},
+        )
+        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+
     def set_public_params(
         self,
         task_id: int,
@@ -242,6 +293,7 @@ class SubstrateRPCClient:
             threshold=threshold,
             min_train_steps=min_train_steps,
         )
+        self.assign_task(task_id)
 
         task_public_params = self._query_value("FlPow", "TaskPublicParams", [task_id])
         if task_public_params is None:
@@ -363,6 +415,18 @@ class SubstrateRPCClient:
                 "Substrate submission requires the Rust VSS backend because the on-chain pallet "
                 "expects the Boudot-style range proof payload"
             )
+        if bundle.proof_context is None:
+            raise TypeError("Substrate submission requires a context-bound VSS proof")
+        if bundle.proof_context.task_id != task_id:
+            raise ValueError("proof context task_id does not match submission task_id")
+        if bundle.proof_context.epoch != int(payload["epoch"]):
+            raise ValueError("proof context epoch does not match submission epoch")
+        if bundle.proof_context.shard_index != int(payload["shard_index"]):
+            raise ValueError("proof context shard_index does not match submission shard_index")
+        if bundle.proof_context.worker != self.proof_worker_bytes(payload.get("worker_id")):
+            raise ValueError("proof context worker does not match signer account")
+        if bundle.proof_context.model_hash != bytes(_normalize_hash32(payload["model_hash"])):
+            raise ValueError("proof context model_hash does not match submission model_hash")
 
         return {
             "worker": self.account_id,

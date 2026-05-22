@@ -18,14 +18,28 @@ pub struct PublicParams {
 /// Errors that can occur during parameter generation or validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamError {
+    /// RSA modulus is malformed or too small even for internal arithmetic.
+    InvalidModulus,
     /// RSA modulus is below the minimum production bit length.
     ModulusTooSmall { bits: u32, minimum: u64 },
     /// Generators g and h are equal (discrete log relation is known: it's 1).
     GeneratorsEqual,
     /// A generator is trivial (0 or 1 mod N).
     TrivialGenerator,
+    /// A generator is not in the residue class range `[2, N)`.
+    GeneratorOutOfRange,
+    /// A generator is not invertible modulo the RSA modulus.
+    GeneratorNotCoprime,
+    /// A CRT or lift prime is not actually prime.
+    NonPrimeParameter { value: u64 },
+    /// The CRT / lift prime set contains a duplicate.
+    DuplicatePrime { prime: u64 },
     /// A CRT prime shares a factor with the RSA modulus.
     PrimeNotCoprime { prime: u64 },
+    /// `p_min` does not match the product of the threshold smallest shard primes.
+    InvalidPMin,
+    /// `randomness_bound_l` must be positive.
+    InvalidRandomnessBound,
     /// `num_shards` is zero.
     ZeroShards,
     /// `privacy_threshold` is invalid (zero or greater than `num_shards`).
@@ -38,14 +52,21 @@ pub enum ParamError {
 impl std::fmt::Display for ParamError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::InvalidModulus => write!(f, "RSA modulus is invalid"),
             Self::ModulusTooSmall { bits, minimum } => {
                 write!(f, "RSA modulus is {bits} bits, minimum is {minimum}")
             }
             Self::GeneratorsEqual => write!(f, "generators g and h are equal"),
             Self::TrivialGenerator => write!(f, "generator is trivial (0 or 1)"),
+            Self::GeneratorOutOfRange => write!(f, "generator is outside [2, N)"),
+            Self::GeneratorNotCoprime => write!(f, "generator is not coprime with RSA modulus"),
+            Self::NonPrimeParameter { value } => write!(f, "parameter {value} is not prime"),
+            Self::DuplicatePrime { prime } => write!(f, "prime {prime} is duplicated"),
             Self::PrimeNotCoprime { prime } => {
                 write!(f, "CRT prime {prime} is not coprime with RSA modulus")
             }
+            Self::InvalidPMin => write!(f, "p_min does not match threshold smallest CRT primes"),
+            Self::InvalidRandomnessBound => write!(f, "randomness_bound_l must be positive"),
             Self::ZeroShards => write!(f, "num_shards must be positive"),
             Self::InvalidThreshold => write!(f, "invalid threshold"),
             Self::InsufficientPrimes {
@@ -79,27 +100,62 @@ impl PublicParams {
     /// Validate that these parameters are internally consistent.
     ///
     /// Checks:
-    /// - RSA modulus has at least `MIN_PRODUCTION_MODULUS_BITS` bits
-    /// - Generators g and h are distinct and non-trivial
+    /// - RSA modulus is non-trivial
+    /// - Generators g and h are distinct, non-trivial, in-range, and invertible
+    /// - CRT and lift primes are prime, unique, and coprime with the RSA modulus
+    /// - `p_min` matches the threshold-smallest CRT-prime product
     /// - All CRT primes are coprime with the RSA modulus
     /// - Threshold is valid with respect to the number of shards
-    pub fn validate(&self) -> Result<(), ParamError> {
-        if self.rsa_modulus.bits() < Self::MIN_PRODUCTION_MODULUS_BITS {
-            return Err(ParamError::ModulusTooSmall {
-                bits: self.rsa_modulus.bits() as u32,
-                minimum: Self::MIN_PRODUCTION_MODULUS_BITS,
-            });
+    ///
+    /// This method intentionally permits small demo moduli. Use [`validate`] or
+    /// [`validate_with_policy`] for production admission checks.
+    pub fn validate_structure(&self) -> Result<(), ParamError> {
+        if self.rsa_modulus <= BigUint::from(3u8) {
+            return Err(ParamError::InvalidModulus);
         }
 
         if self.generator_g <= BigUint::one() || self.generator_h <= BigUint::one() {
             return Err(ParamError::TrivialGenerator);
         }
 
+        if self.generator_g >= self.rsa_modulus || self.generator_h >= self.rsa_modulus {
+            return Err(ParamError::GeneratorOutOfRange);
+        }
+
         if self.generator_g == self.generator_h {
             return Err(ParamError::GeneratorsEqual);
         }
 
-        // Check coprimality: gcd(p_i, N) == 1 for all CRT primes
+        if gcd_biguint(&self.generator_g, &self.rsa_modulus) != BigUint::one()
+            || gcd_biguint(&self.generator_h, &self.rsa_modulus) != BigUint::one()
+        {
+            return Err(ParamError::GeneratorNotCoprime);
+        }
+
+        if self.crt_primes.is_empty() {
+            return Err(ParamError::ZeroShards);
+        }
+
+        if self.threshold == 0 || self.threshold > self.crt_primes.len() {
+            return Err(ParamError::InvalidThreshold);
+        }
+
+        if self.randomness_bound_l == 0 {
+            return Err(ParamError::InvalidRandomnessBound);
+        }
+
+        let mut all_primes = Vec::with_capacity(self.crt_primes.len() + 1);
+        all_primes.push(self.lift_prime);
+        all_primes.extend(self.crt_primes.iter().copied());
+        for (idx, &prime) in all_primes.iter().enumerate() {
+            if !is_prime_u64(prime) {
+                return Err(ParamError::NonPrimeParameter { value: prime });
+            }
+            if all_primes[..idx].contains(&prime) {
+                return Err(ParamError::DuplicatePrime { prime });
+            }
+        }
+
         for &prime in &self.crt_primes {
             let p = BigUint::from(prime);
             if gcd_biguint(&p, &self.rsa_modulus) != BigUint::one() {
@@ -115,15 +171,38 @@ impl PublicParams {
             });
         }
 
-        if self.crt_primes.is_empty() {
-            return Err(ParamError::ZeroShards);
-        }
-
-        if self.threshold == 0 || self.threshold > self.crt_primes.len() {
-            return Err(ParamError::InvalidThreshold);
+        let mut smallest = self.crt_primes.clone();
+        smallest.sort_unstable();
+        let expected_p_min = smallest
+            .iter()
+            .take(self.threshold)
+            .fold(BigUint::one(), |acc, &prime| acc * BigUint::from(prime));
+        if self.p_min != expected_p_min {
+            return Err(ParamError::InvalidPMin);
         }
 
         Ok(())
+    }
+
+    /// Validate parameters for a deployment policy.
+    ///
+    /// Set `allow_insecure_demo` only in tests and local development networks.
+    /// Production networks must pass `false`, which enforces a 2048-bit minimum
+    /// RSA modulus and therefore rejects the hardcoded demo parameters.
+    pub fn validate_with_policy(&self, allow_insecure_demo: bool) -> Result<(), ParamError> {
+        self.validate_structure()?;
+        if !allow_insecure_demo && self.rsa_modulus.bits() < Self::MIN_PRODUCTION_MODULUS_BITS {
+            return Err(ParamError::ModulusTooSmall {
+                bits: self.rsa_modulus.bits() as u32,
+                minimum: Self::MIN_PRODUCTION_MODULUS_BITS,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate parameters for production admission.
+    pub fn validate(&self) -> Result<(), ParamError> {
+        self.validate_with_policy(false)
     }
 
     /// Generate production-quality public parameters using cryptographically
@@ -344,6 +423,7 @@ mod tests {
     fn test_demo_params_basic() {
         let pp = PublicParams::demo(4, 3);
         assert!(pp.is_demo());
+        assert!(pp.validate_structure().is_ok());
         assert_eq!(pp.crt_primes.len(), 4);
         assert_eq!(pp.threshold, 3);
     }
@@ -352,6 +432,50 @@ mod tests {
     fn test_demo_params_are_not_production_valid() {
         let pp = PublicParams::demo(4, 3);
         assert!(pp.validate().is_err());
+        assert!(pp.validate_with_policy(true).is_ok());
+        assert_eq!(
+            pp.validate_with_policy(false).unwrap_err(),
+            ParamError::ModulusTooSmall {
+                bits: pp.rsa_modulus.bits() as u32,
+                minimum: PublicParams::MIN_PRODUCTION_MODULUS_BITS,
+            }
+        );
+    }
+
+    #[test]
+    fn test_validate_structure_rejects_bad_generators() {
+        let mut pp = PublicParams::demo(4, 3);
+        pp.generator_h = pp.generator_g.clone();
+        assert_eq!(
+            pp.validate_structure().unwrap_err(),
+            ParamError::GeneratorsEqual
+        );
+
+        let mut pp = PublicParams::demo(4, 3);
+        pp.generator_g = BigUint::one();
+        assert_eq!(
+            pp.validate_structure().unwrap_err(),
+            ParamError::TrivialGenerator
+        );
+    }
+
+    #[test]
+    fn test_validate_structure_rejects_bad_crt_metadata() {
+        let mut pp = PublicParams::demo(4, 3);
+        pp.crt_primes[1] = pp.crt_primes[0];
+        assert_eq!(
+            pp.validate_structure().unwrap_err(),
+            ParamError::DuplicatePrime {
+                prime: pp.crt_primes[0],
+            }
+        );
+
+        let mut pp = PublicParams::demo(4, 3);
+        pp.p_min += BigUint::one();
+        assert_eq!(
+            pp.validate_structure().unwrap_err(),
+            ParamError::InvalidPMin
+        );
     }
 
     #[test]

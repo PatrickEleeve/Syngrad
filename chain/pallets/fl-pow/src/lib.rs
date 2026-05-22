@@ -9,34 +9,75 @@ mod types;
 mod verification;
 mod vrf;
 
+use codec::Encode;
 use frame_support::BoundedVec;
 
 pub use difficulty::adjust_difficulty;
 pub use pallet::*;
 pub use types::{
-    AuxiliaryCommitmentPayloadData, GradientCommitment, GradientCommitmentData,
+    AuditRequest, AuditRequestData, AuditResult, AuditResultData, AuditSelection,
+    AuditSelectionData, AuxiliaryCommitmentPayloadData, GradientCommitment, GradientCommitmentData,
     IntegerCommitmentPayload, IntegerCommitmentPayloadData, ModProofPayload, ModProofPayloadData,
     PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload, RangeProofPayloadData,
     SquareProofPayloadData, VerificationContext, VerificationOutcome, VrfOutput, VrfOutputData,
     WorkerRecord,
 };
+pub(crate) use verification::validate_public_params_payload;
 pub use verification::{VerificationError, verify_commitment};
-pub use vrf::{construct_vrf_input, derive_vrf_output, encode_vrf_proof, evaluate, verify_vrf_proof};
+pub use vrf::{
+    construct_vrf_input, derive_vrf_output, encode_vrf_proof, evaluate, verify_vrf_proof,
+};
 
 pub type BlobOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxProofBytes>;
 pub type GradientCommitmentOf<T> =
     GradientCommitmentData<<T as frame_system::Config>::AccountId, BlobOf<T>>;
 pub type PublicParamsOf<T> = PublicParamsPayloadData<BlobOf<T>>;
+pub type AuditRequestOf<T> = AuditRequestData<<T as frame_system::Config>::AccountId>;
+pub type AuditSelectionOf<T> = AuditSelectionData<<T as frame_system::Config>::AccountId>;
+pub type AuditResultOf<T> = AuditResultData<<T as frame_system::Config>::AccountId>;
+
+pub(crate) fn audit_submission_context_hash(
+    parent_hash_bytes: &[u8],
+    submission_block: u64,
+) -> [u8; 32] {
+    (
+        b"FLCHAIN-AUDIT-SUBMISSION-CONTEXT-V1".as_slice(),
+        parent_hash_bytes,
+        submission_block,
+    )
+        .encode()
+        .using_encoded(sp_io::hashing::blake2_256)
+}
+
+pub(crate) fn derive_delayed_audit_output<AccountId: Encode>(
+    selection: &AuditSelectionData<AccountId>,
+    entropy: &[u8; 32],
+) -> VrfOutput {
+    (
+        b"FLCHAIN-DELAYED-AUDIT-V1".as_slice(),
+        &selection.worker,
+        selection.task_id,
+        selection.epoch,
+        selection.shard_index,
+        selection.vrf_pre_output,
+        selection.submitted_at,
+        entropy,
+    )
+        .encode()
+        .using_encoded(sp_io::hashing::blake2_256)
+}
 
 #[frame_support::pallet]
 pub mod pallet {
+    use flchain_task_registry::TaskStatus;
     use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
     use frame_system::pallet_prelude::*;
-    use sp_runtime::Perbill;
+    use sp_runtime::{Perbill, traits::SaturatedConversion};
 
     use super::{
-        GradientCommitmentOf, PublicParamsOf, VerificationContext, VerificationError, WorkerRecord,
-        verify_commitment,
+        AuditRequestOf, AuditResultOf, AuditSelectionOf, GradientCommitmentOf, PublicParamsOf,
+        VerificationContext, VerificationError, WorkerRecord, audit_submission_context_hash,
+        derive_delayed_audit_output, evaluate, validate_public_params_payload, verify_commitment,
     };
 
     #[pallet::config]
@@ -66,6 +107,13 @@ pub mod pallet {
 
         #[pallet::constant]
         type MaxNormDeviationMultiplier: Get<u128>;
+
+        /// Permit the hardcoded small RSA demo modulus.
+        ///
+        /// This must be `false` in production runtimes. Local dev and tests can
+        /// set it to `true` so demo commitments remain fast and deterministic.
+        #[pallet::constant]
+        type AllowInsecureDemoParams: Get<bool>;
     }
 
     #[pallet::pallet]
@@ -88,6 +136,58 @@ pub mod pallet {
         Blake2_128Concat,
         flchain_task_registry::TaskId,
         BoundedVec<GradientCommitmentOf<T>, T::MaxVerifiedCommitmentsPerTask>,
+        ValueQuery,
+    >;
+
+    #[pallet::storage]
+    #[pallet::getter(fn pending_audits)]
+    pub type PendingAudits<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        flchain_task_registry::TaskId,
+        BoundedVec<AuditRequestOf<T>, T::MaxVerifiedCommitmentsPerTask>,
+        ValueQuery,
+    >;
+
+    #[pallet::storage]
+    #[pallet::getter(fn pending_audit_selections)]
+    pub type PendingAuditSelections<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        u64,
+        BoundedVec<AuditSelectionOf<T>, T::MaxVerifiedCommitmentsPerTask>,
+        ValueQuery,
+    >;
+
+    #[pallet::storage]
+    #[pallet::getter(fn audit_results)]
+    pub type AuditResults<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        flchain_task_registry::TaskId,
+        BoundedVec<AuditResultOf<T>, T::MaxVerifiedCommitmentsPerTask>,
+        ValueQuery,
+    >;
+
+    #[pallet::storage]
+    pub type EpochSubmissionRange<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        u32,        // epoch
+        (u64, u64), // (min_block, max_block)
+        OptionQuery,
+    >;
+
+    #[pallet::storage]
+    pub type SubmittedCommitments<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, T::AccountId>,
+            NMapKey<Blake2_128Concat, flchain_task_registry::TaskId>,
+            NMapKey<Blake2_128Concat, u32>, // epoch
+            NMapKey<Blake2_128Concat, u16>, // shard_index
+        ),
+        bool,
         ValueQuery,
     >;
 
@@ -116,6 +216,20 @@ pub mod pallet {
             should_audit: bool,
             audit_score_parts: u32,
         },
+        AuditScheduled {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        },
+        AuditResolved {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            passed: bool,
+            audit_score_bps: u16,
+        },
         DifficultyAdjusted {
             epoch: u32,
             previous_k: u32,
@@ -133,6 +247,9 @@ pub mod pallet {
         InvalidPublicParams,
         InvalidBigUintEncoding,
         ModelMismatch,
+        EpochMismatch,
+        TaskNotAssigned,
+        WorkerNotAssigned,
         InsufficientSteps,
         UnknownShard,
         RangeProofMismatch,
@@ -140,33 +257,47 @@ pub mod pallet {
         ModProofMismatch,
         ModProofInvalid,
         PublicValueOutOfRange,
+        DpAttestationInvalid,
         WorkerRecordMissing,
         StatisticalAnomaly,
         VrfKeyMissing,
         VrfProofInvalid,
+        TooManyPendingAudits,
+        TooManyAuditResults,
+        AuditNotFound,
+        DuplicateCommitment,
+    }
+
+    #[pallet::hooks]
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
+            let resolve_at = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            Self::resolve_audit_selections(resolve_at);
+            Weight::from_parts(10_000_000, 0)
+        }
     }
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
         #[pallet::call_index(0)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(Weight::from_parts(500_000_000, 0))]
         pub fn set_public_params(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
             params: PublicParamsOf<T>,
         ) -> DispatchResult {
             ensure_root(origin)?;
-            ensure!(
-                flchain_task_registry::Pallet::<T>::tasks(task_id).is_some(),
-                Error::<T>::TaskNotFound
-            );
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            validate_public_params_payload(&params, &task, T::AllowInsecureDemoParams::get())
+                .map_err(Self::map_verification_error)?;
             TaskPublicParams::<T>::insert(task_id, params);
             Self::deposit_event(Event::PublicParamsStored { task_id });
             Ok(())
         }
 
         #[pallet::call_index(1)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
         pub fn update_worker_record(
             origin: OriginFor<T>,
             worker: T::AccountId,
@@ -174,8 +305,7 @@ pub mod pallet {
             std_norm_quantized: u128,
         ) -> DispatchResult {
             ensure_root(origin)?;
-            let existing_vrf_key = WorkerRecords::<T>::get(&worker)
-                .and_then(|r| r.vrf_public_key);
+            let existing_vrf_key = WorkerRecords::<T>::get(&worker).and_then(|r| r.vrf_public_key);
             WorkerRecords::<T>::insert(
                 &worker,
                 WorkerRecord {
@@ -189,7 +319,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(2)]
-        #[pallet::weight(Weight::from_parts(40_000, 0))]
+        #[pallet::weight(Weight::from_parts(2_000_000_000, 0))]
         pub fn submit_commitment(
             origin: OriginFor<T>,
             commitment: GradientCommitmentOf<T>,
@@ -197,39 +327,92 @@ pub mod pallet {
             let who = ensure_signed(origin)?;
             ensure!(commitment.worker == who, Error::<T>::WorkerMismatch);
 
+            ensure!(
+                !SubmittedCommitments::<T>::get((
+                    &who,
+                    commitment.task_id,
+                    commitment.epoch,
+                    commitment.shard_index
+                )),
+                Error::<T>::DuplicateCommitment
+            );
+
             let task = flchain_task_registry::Pallet::<T>::tasks(commitment.task_id)
                 .ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(
+                task.status == TaskStatus::Assigned,
+                Error::<T>::TaskNotAssigned
+            );
+            let assigned = flchain_task_registry::Pallet::<T>::assignments_for(commitment.task_id)
+                .iter()
+                .any(|assignment| {
+                    assignment.worker_id == who && assignment.shard_index == commitment.shard_index
+                });
+            ensure!(assigned, Error::<T>::WorkerNotAssigned);
             let params = TaskPublicParams::<T>::get(commitment.task_id)
                 .ok_or(Error::<T>::PublicParamsMissing)?;
             let worker_record = WorkerRecords::<T>::get(&who);
+            let submission_block =
+                frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
 
-            let mut block_hash = [0u8; 32];
             let parent_hash = frame_system::Pallet::<T>::parent_hash();
             let hash_bytes = parent_hash.as_ref();
-            block_hash.copy_from_slice(&hash_bytes[..32]);
+            let submission_context_hash =
+                audit_submission_context_hash(hash_bytes, submission_block);
 
             let context = VerificationContext {
                 min_train_steps: CurrentDifficultyK::<T>::get().max(T::MinTrainSteps::get()),
                 audit_probability: T::AuditProbability::get(),
                 max_norm_deviation_multiplier: T::MaxNormDeviationMultiplier::get(),
-                block_hash,
+                block_hash: submission_context_hash,
                 worker_record,
                 task_id: commitment.task_id,
             };
-            let outcome = verify_commitment(&commitment, &task, &params, &context)
+            verify_commitment(&commitment, &task, &params, &context)
                 .map_err(Self::map_verification_error)?;
 
+            let resolve_at = submission_block.saturating_add(1);
+            PendingAuditSelections::<T>::try_mutate(resolve_at, |entries| {
+                entries
+                    .try_push(AuditSelectionOf::<T> {
+                        worker: who.clone(),
+                        task_id: commitment.task_id,
+                        epoch: commitment.epoch,
+                        shard_index: commitment.shard_index,
+                        vrf_pre_output: commitment.vrf_output.pre_output,
+                        submitted_at: submission_block,
+                    })
+                    .map_err(|_| Error::<T>::TooManyPendingAudits)
+            })?;
+
+            let mut verified_commitment = commitment.clone();
+            verified_commitment.submitted_at = submission_block;
             VerifiedCommitments::<T>::try_mutate(commitment.task_id, |entries| {
                 entries
-                    .try_push(commitment.clone())
+                    .try_push(verified_commitment)
                     .map_err(|_| Error::<T>::TooManyVerifiedCommitments)
             })?;
+
+            SubmittedCommitments::<T>::insert(
+                (
+                    &who,
+                    commitment.task_id,
+                    commitment.epoch,
+                    commitment.shard_index,
+                ),
+                true,
+            );
+
+            EpochSubmissionRange::<T>::mutate(commitment.epoch, |range| {
+                let (min_b, max_b) = range.unwrap_or((submission_block, submission_block));
+                *range = Some((min_b.min(submission_block), max_b.max(submission_block)));
+            });
 
             Self::deposit_event(Event::CommitmentVerified {
                 task_id: commitment.task_id,
                 worker: who,
-                should_audit: outcome.should_audit,
-                audit_score_parts: outcome.audit_score.deconstruct(),
+                should_audit: false,
+                audit_score_parts: 0,
             });
             Ok(())
         }
@@ -240,11 +423,8 @@ pub mod pallet {
         /// `update_worker_record`). The VRF public key is stored in the
         /// record and used to verify VRF proofs in `submit_commitment`.
         #[pallet::call_index(3)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
-        pub fn register_vrf_key(
-            origin: OriginFor<T>,
-            vrf_public_key: [u8; 32],
-        ) -> DispatchResult {
+        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
+        pub fn register_vrf_key(origin: OriginFor<T>, vrf_public_key: [u8; 32]) -> DispatchResult {
             let who = ensure_signed(origin)?;
             WorkerRecords::<T>::try_mutate(&who, |maybe_record| -> DispatchResult {
                 let record = maybe_record
@@ -256,6 +436,55 @@ pub mod pallet {
             Self::deposit_event(Event::WorkerRecordUpdated { worker: who });
             Ok(())
         }
+
+        #[pallet::call_index(4)]
+        #[pallet::weight(Weight::from_parts(100_000_000, 0))]
+        pub fn resolve_audit(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            passed: bool,
+            audit_score_bps: u16,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            let resolved_at = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            PendingAudits::<T>::try_mutate(task_id, |entries| -> DispatchResult {
+                let index = entries
+                    .iter()
+                    .position(|entry| {
+                        entry.worker == worker
+                            && entry.epoch == epoch
+                            && entry.shard_index == shard_index
+                    })
+                    .ok_or(Error::<T>::AuditNotFound)?;
+                let _ = entries.remove(index);
+                Ok(())
+            })?;
+            AuditResults::<T>::try_mutate(task_id, |entries| {
+                entries
+                    .try_push(AuditResultOf::<T> {
+                        worker: worker.clone(),
+                        task_id,
+                        epoch,
+                        shard_index,
+                        passed,
+                        audit_score_bps,
+                        resolved_at,
+                    })
+                    .map_err(|_| Error::<T>::TooManyAuditResults)
+            })?;
+            Self::deposit_event(Event::AuditResolved {
+                task_id,
+                worker,
+                epoch,
+                shard_index,
+                passed,
+                audit_score_bps,
+            });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
@@ -264,6 +493,7 @@ pub mod pallet {
                 VerificationError::InvalidPublicParams => Error::<T>::InvalidPublicParams,
                 VerificationError::InvalidBigUintEncoding => Error::<T>::InvalidBigUintEncoding,
                 VerificationError::ModelMismatch => Error::<T>::ModelMismatch,
+                VerificationError::EpochMismatch => Error::<T>::EpochMismatch,
                 VerificationError::InsufficientSteps => Error::<T>::InsufficientSteps,
                 VerificationError::UnknownShard => Error::<T>::UnknownShard,
                 VerificationError::RangeProofMismatch => Error::<T>::RangeProofMismatch,
@@ -271,6 +501,7 @@ pub mod pallet {
                 VerificationError::ModProofMismatch => Error::<T>::ModProofMismatch,
                 VerificationError::ModProofInvalid => Error::<T>::ModProofInvalid,
                 VerificationError::PublicValueOutOfRange => Error::<T>::PublicValueOutOfRange,
+                VerificationError::DpAttestationInvalid => Error::<T>::DpAttestationInvalid,
                 VerificationError::WorkerNotRegistered => Error::<T>::WorkerRecordMissing,
                 VerificationError::StatisticalAnomaly => Error::<T>::StatisticalAnomaly,
                 VerificationError::VrfKeyMissing => Error::<T>::VrfKeyMissing,
@@ -279,26 +510,52 @@ pub mod pallet {
         }
 
         fn epoch_round_time_ms(epoch: u32) -> Option<u64> {
-            let mut min_block: Option<u64> = None;
-            let mut max_block: Option<u64> = None;
-
-            for (_, commitments) in VerifiedCommitments::<T>::iter() {
-                for commitment in commitments.into_iter().filter(|entry| entry.epoch == epoch) {
-                    min_block = Some(min_block.map_or(commitment.submitted_at, |value| {
-                        value.min(commitment.submitted_at)
-                    }));
-                    max_block = Some(max_block.map_or(commitment.submitted_at, |value| {
-                        value.max(commitment.submitted_at)
-                    }));
-                }
-            }
-
-            let (Some(min_block), Some(max_block)) = (min_block, max_block) else {
-                return None;
-            };
-
+            let (min_block, max_block) = EpochSubmissionRange::<T>::get(epoch)?;
             let span_blocks = max_block.saturating_sub(min_block).saturating_add(1);
             Some(span_blocks.saturating_mul(T::BlockTimeMs::get()))
+        }
+
+        fn resolve_audit_selections(resolve_at: u64) {
+            let selections = PendingAuditSelections::<T>::take(resolve_at);
+            if selections.is_empty() {
+                return;
+            }
+
+            let parent_hash = frame_system::Pallet::<T>::parent_hash();
+            let hash_bytes = parent_hash.as_ref();
+            let mut entropy = [0u8; 32];
+            entropy.copy_from_slice(&hash_bytes[..32]);
+
+            for selection in selections {
+                let audit_output = derive_delayed_audit_output(&selection, &entropy);
+                let audit_score = evaluate(&audit_output);
+                if audit_score > T::AuditProbability::get() {
+                    continue;
+                }
+
+                let worker = selection.worker.clone();
+                let scheduled = PendingAudits::<T>::try_mutate(selection.task_id, |entries| {
+                    entries
+                        .try_push(AuditRequestOf::<T> {
+                            worker: worker.clone(),
+                            task_id: selection.task_id,
+                            epoch: selection.epoch,
+                            shard_index: selection.shard_index,
+                            audit_score_parts: audit_score.deconstruct(),
+                            requested_at: selection.submitted_at,
+                        })
+                        .map_err(|_| Error::<T>::TooManyPendingAudits)
+                });
+
+                if scheduled.is_ok() {
+                    Self::deposit_event(Event::AuditScheduled {
+                        task_id: selection.task_id,
+                        worker,
+                        epoch: selection.epoch,
+                        shard_index: selection.shard_index,
+                    });
+                }
+            }
         }
 
         pub(crate) fn adjust_epoch_difficulty(epoch: u32) {

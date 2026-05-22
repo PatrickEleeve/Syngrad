@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use sc_basic_authorship::ProposerFactory;
 use sc_consensus::LongestChain;
-use sc_consensus_aura::{ImportQueueParams, StartAuraParams, SlotProportion};
+use sc_consensus_aura::{ImportQueueParams, SlotProportion, StartAuraParams};
 use sc_executor::WasmExecutor;
-use sc_network::{Litep2pNetworkBackend, config::FullNetworkConfiguration, service::NotificationMetrics};
-use sc_service::{
-    Configuration, PartialComponents, TFullBackend, TFullClient, TaskManager,
+use sc_network::{
+    Litep2pNetworkBackend, config::FullNetworkConfiguration, service::NotificationMetrics,
 };
+use sc_service::{Configuration, PartialComponents, TFullBackend, TFullClient, TaskManager};
 use sp_consensus_aura::sr25519::AuthorityPair as AuraPair;
 use sp_runtime::traits::Block as BlockT;
 
@@ -34,9 +34,7 @@ pub fn new_partial(
     let executor = sc_service::new_wasm_executor(&config.executor);
     let (client, backend, keystore_container, task_manager) =
         sc_service::new_full_parts::<Block, flchain_runtime::RuntimeApi, _>(
-            config,
-            None,
-            executor,
+            config, None, executor,
         )?;
     let client = Arc::new(client);
     let select_chain = LongestChain::new(backend.clone());
@@ -101,11 +99,16 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
         ..
     } = new_partial(&config)?;
 
-    let net_config = FullNetworkConfiguration::<Block, <Block as BlockT>::Hash, Litep2pNetworkBackend>::new(
-        &config.network,
-        config.prometheus_config.as_ref().map(|cfg| cfg.registry.clone()),
-    );
-    let metrics = NotificationMetrics::new(config.prometheus_config.as_ref().map(|cfg| &cfg.registry));
+    let net_config =
+        FullNetworkConfiguration::<Block, <Block as BlockT>::Hash, Litep2pNetworkBackend>::new(
+            &config.network,
+            config
+                .prometheus_config
+                .as_ref()
+                .map(|cfg| cfg.registry.clone()),
+        );
+    let metrics =
+        NotificationMetrics::new(config.prometheus_config.as_ref().map(|cfg| &cfg.registry));
 
     let (network, system_rpc_tx, tx_handler_controller, sync_service) =
         sc_service::build_network(sc_service::BuildNetworkParams {
@@ -128,10 +131,7 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
         task_manager: &mut task_manager,
         keystore: keystore_container.keystore(),
         transaction_pool: transaction_pool.clone(),
-        rpc_builder: Box::new(move |_| {
-            crate::rpc::create_full()
-                .map_err(Into::into)
-        }),
+        rpc_builder: Box::new(move |_| crate::rpc::create_full().map_err(Into::into)),
         network,
         system_rpc_tx,
         tx_handler_controller,

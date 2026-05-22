@@ -8,7 +8,7 @@ pub type VrfOutput = [u8; 32];
 
 /// VRF proof payload: contains the sr25519 VRF pre-output and proof that bind
 /// the audit randomness to the worker's registered public key and the
-/// commitment context `(task_id, epoch, shard_index, block_hash)`.
+/// commitment context `(task_id, epoch, shard_index, submission_context_hash)`.
 ///
 /// The final audit bytes are derived on-chain from the pre-output after
 /// successful verification.
@@ -178,6 +178,67 @@ pub struct GradientCommitmentData<AccountId, Bytes> {
 
 #[derive(
     Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct AuditRequestData<AccountId> {
+    pub worker: AccountId,
+    pub task_id: TaskId,
+    pub epoch: u32,
+    pub shard_index: u16,
+    pub audit_score_parts: u32,
+    pub requested_at: u64,
+}
+
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct AuditSelectionData<AccountId> {
+    pub worker: AccountId,
+    pub task_id: TaskId,
+    pub epoch: u32,
+    pub shard_index: u16,
+    pub vrf_pre_output: [u8; 32],
+    pub submitted_at: u64,
+}
+
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct AuditResultData<AccountId> {
+    pub worker: AccountId,
+    pub task_id: TaskId,
+    pub epoch: u32,
+    pub shard_index: u16,
+    pub passed: bool,
+    pub audit_score_bps: u16,
+    pub resolved_at: u64,
+}
+
+#[derive(
+    Clone,
     Copy,
     Eq,
     PartialEq,
@@ -201,6 +262,9 @@ pub struct VerificationContext {
     pub min_train_steps: u32,
     pub audit_probability: Perbill,
     pub max_norm_deviation_multiplier: u128,
+    /// Domain-separated hash of chain context known at submission verification
+    /// time. The pallet derives it from the parent hash and current block
+    /// number before checking the worker VRF proof.
     pub block_hash: [u8; 32],
     pub worker_record: Option<WorkerRecord>,
     /// The task_id used to construct the VRF input message.
@@ -231,3 +295,6 @@ pub type RangeProofPayload = RangeProofPayloadData<Vec<u8>>;
 pub type ModProofPayload = ModProofPayloadData<Vec<u8>>;
 pub type PublicParamsPayload = PublicParamsPayloadData<Vec<u8>>;
 pub type GradientCommitment = GradientCommitmentData<Vec<u8>, Vec<u8>>;
+pub type AuditRequest = AuditRequestData<Vec<u8>>;
+pub type AuditSelection = AuditSelectionData<Vec<u8>>;
+pub type AuditResult = AuditResultData<Vec<u8>>;

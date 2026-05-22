@@ -1,6 +1,7 @@
 import pytest
 
 from flchain_fl import FLConfig, FLWorker, InMemoryChainClient, LocalTrainer, TrainerConfig
+from flchain_fl.worker import _allow_insecure_grpc_target
 
 
 def test_worker_submits_commitment():
@@ -67,3 +68,15 @@ def test_worker_trains_then_submits_commitment():
     assert len(submissions) == 1
     assert submissions[0]["num_steps"] == 3
     assert submissions[0]["epoch"] == 2
+
+
+def test_plain_grpc_requires_loopback_or_explicit_dev_override(monkeypatch):
+    monkeypatch.delenv("FLCHAIN_ALLOW_INSECURE_GRPC", raising=False)
+    assert _allow_insecure_grpc_target("127.0.0.1:8080")
+    assert _allow_insecure_grpc_target("[::1]:8080")
+    assert not _allow_insecure_grpc_target("aggregator:8080")
+    assert not _allow_insecure_grpc_target("10.0.0.10:8080")
+
+    monkeypatch.setenv("FLCHAIN_ALLOW_INSECURE_GRPC", "1")
+    assert _allow_insecure_grpc_target("aggregator:8080")
+    assert _allow_insecure_grpc_target("10.0.0.10:8080")

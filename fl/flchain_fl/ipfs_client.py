@@ -1,16 +1,25 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
-import pickle
+import base64
 from pathlib import Path
+import re
 from typing import Any
+
+
+_BYTES_TYPE = "__flchain_type__"
+_BYTES_DATA = "data"
+_BYTES_VALUE = "bytes"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_CHECKPOINT_BYTES = int(os.getenv("FLCHAIN_MAX_CHECKPOINT_BYTES", str(100 * 1024 * 1024)))
 
 
 class LocalFileStorage:
     """Filesystem-backed checkpoint store used when IPFS is unavailable.
 
-    Checkpoints are serialised with :mod:`pickle` and stored under
+    Checkpoints are serialised as canonical JSON and stored under
     *base_path*. The SHA-256 hex digest of the serialised bytes serves
     as a deterministic stand-in for an IPFS CID.
 
@@ -19,7 +28,7 @@ class LocalFileStorage:
     """
 
     def __init__(self, base_path: str = "/tmp/flchain_checkpoints") -> None:
-        self.base_path = Path(base_path)
+        self.base_path = Path(base_path).expanduser().resolve()
         self.base_path.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
@@ -29,13 +38,14 @@ class LocalFileStorage:
     def upload_checkpoint(self, checkpoint: dict[str, Any]) -> str:
         """Serialize *checkpoint*, write to disk, return a CID-like hash.
 
-        The "CID" is ``sha256:<hex_digest>`` of the pickled bytes.
+        The "CID" is ``sha256:<hex_digest>`` of the JSON bytes.
         """
-        data = pickle.dumps(checkpoint, protocol=5)
+        data = _encode_checkpoint(checkpoint)
+        _ensure_checkpoint_size(data)
         digest = hashlib.sha256(data).hexdigest()
         cid = f"sha256:{digest}"
 
-        file_path = self.base_path / digest
+        file_path = self._path_for_digest(digest)
         file_path.write_bytes(data)
         return cid
 
@@ -44,12 +54,13 @@ class LocalFileStorage:
 
         Raises :class:`FileNotFoundError` if the CID is unknown.
         """
-        digest = cid.removeprefix("sha256:")
-        file_path = self.base_path / digest
+        digest = _local_digest_from_cid(cid)
+        file_path = self._path_for_digest(digest)
         if not file_path.exists():
             raise FileNotFoundError(f"No checkpoint found for CID {cid}")
         data = file_path.read_bytes()
-        return pickle.loads(data)
+        _ensure_checkpoint_size(data)
+        return _decode_checkpoint(data)
 
     # ------------------------------------------------------------------
     # Pin / unpin (no-ops for local storage)
@@ -63,10 +74,18 @@ class LocalFileStorage:
 
         Does nothing if the file does not exist.
         """
-        digest = cid.removeprefix("sha256:")
-        file_path = self.base_path / digest
+        digest = _local_digest_from_cid(cid)
+        file_path = self._path_for_digest(digest)
         if file_path.exists():
             file_path.unlink()
+
+    def _path_for_digest(self, digest: str) -> Path:
+        if not _SHA256_HEX_RE.fullmatch(digest):
+            raise ValueError("local checkpoint CID must be sha256:<64 lowercase hex chars>")
+        file_path = (self.base_path / digest).resolve()
+        if file_path.parent != self.base_path:
+            raise ValueError("checkpoint path escapes storage directory")
+        return file_path
 
 
 class IPFSClient:
@@ -130,7 +149,8 @@ class IPFSClient:
         if self._fallback is not None:
             return self._fallback.upload_checkpoint(checkpoint)
 
-        data = pickle.dumps(checkpoint, protocol=5)
+        data = _encode_checkpoint(checkpoint)
+        _ensure_checkpoint_size(data)
         result = self._client.add_bytes(data)
         # ipfshttpclient.add_bytes returns the CID string directly.
         return str(result)
@@ -145,7 +165,8 @@ class IPFSClient:
             return self._fallback.download_checkpoint(cid)
 
         data: bytes = self._client.cat(cid)
-        return pickle.loads(data)
+        _ensure_checkpoint_size(data)
+        return _decode_checkpoint(data)
 
     # ------------------------------------------------------------------
     # Pin / unpin
@@ -168,3 +189,58 @@ class IPFSClient:
         except Exception:
             # Tolerate "not pinned" errors.
             pass
+
+
+def _encode_checkpoint(checkpoint: dict[str, Any]) -> bytes:
+    data = json.dumps(
+        _to_json_safe(checkpoint),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    _ensure_checkpoint_size(data)
+    return data
+
+
+def _decode_checkpoint(data: bytes) -> dict[str, Any]:
+    _ensure_checkpoint_size(data)
+    decoded = _from_json_safe(json.loads(data.decode("utf-8")))
+    if not isinstance(decoded, dict):
+        raise ValueError("checkpoint payload must be a JSON object")
+    return decoded
+
+
+def _local_digest_from_cid(cid: str) -> str:
+    if not cid.startswith("sha256:"):
+        raise ValueError("local checkpoint CID must use sha256: prefix")
+    return cid.removeprefix("sha256:")
+
+
+def _ensure_checkpoint_size(data: bytes) -> None:
+    if len(data) > MAX_CHECKPOINT_BYTES:
+        raise ValueError(
+            f"checkpoint payload exceeds {MAX_CHECKPOINT_BYTES} byte limit"
+        )
+
+
+def _to_json_safe(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return {
+            _BYTES_TYPE: _BYTES_VALUE,
+            _BYTES_DATA: base64.b64encode(value).decode("ascii"),
+        }
+    if isinstance(value, dict):
+        return {str(key): _to_json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_json_safe(item) for item in value]
+    return value
+
+
+def _from_json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        if set(value) == {_BYTES_TYPE, _BYTES_DATA} and value[_BYTES_TYPE] == _BYTES_VALUE:
+            return base64.b64decode(value[_BYTES_DATA].encode("ascii"))
+        return {key: _from_json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_from_json_safe(item) for item in value]
+    return value

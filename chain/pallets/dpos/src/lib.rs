@@ -86,10 +86,12 @@ pub struct Delegation<AccountId> {
 pub mod pallet {
     use alloc::vec::Vec;
 
-    use frame_support::{pallet_prelude::*, weights::Weight, BoundedVec};
+    use frame_support::{
+        BoundedVec, pallet_prelude::*, traits::ReservableCurrency, weights::Weight,
+    };
     use frame_system::pallet_prelude::*;
 
-    use super::{elect_delegates, DelegateCandidate, Delegation, EpochObserver};
+    use super::{DelegateCandidate, Delegation, EpochObserver, elect_delegates};
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
@@ -99,12 +101,19 @@ pub mod pallet {
         #[pallet::constant]
         type MaxActiveDelegates: Get<u32>;
 
+        /// Minimum self-bond required for a delegate candidate.
+        #[pallet::constant]
+        type MinCandidateStake: Get<u128>;
+
         /// Number of blocks per epoch. Default 200 (~10 min at 3s blocks).
         #[pallet::constant]
         type BlocksPerEpoch: Get<u32>;
 
         /// Tuple of pallets that observe epoch transitions.
         type EpochObservers: EpochObserver;
+
+        /// Currency used to lock candidate bonds and delegated stake.
+        type StakeCurrency: ReservableCurrency<Self::AccountId, Balance = u128>;
     }
 
     #[pallet::pallet]
@@ -186,6 +195,12 @@ pub mod pallet {
         DelegationNotFound,
         SelfDelegationNotAllowed,
         TargetNotCandidate,
+        DelegateIdMismatch,
+        SelfReportedReputation,
+        CandidateStakeTooLow,
+        ZeroDelegation,
+        InsufficientStake,
+        StakeReleaseFailed,
     }
 
     #[pallet::genesis_config]
@@ -210,6 +225,14 @@ pub mod pallet {
             );
 
             for candidate in &self.candidates {
+                assert!(
+                    candidate.stake >= T::MinCandidateStake::get(),
+                    "DPoS genesis candidate stake is below MinCandidateStake"
+                );
+                assert!(
+                    T::StakeCurrency::reserve(&candidate.delegate_id, candidate.stake).is_ok(),
+                    "DPoS genesis candidate lacks enough balance to reserve configured stake"
+                );
                 Candidates::<T>::insert(&candidate.delegate_id, candidate.clone());
             }
             CandidateCount::<T>::put(self.candidates.len() as u32);
@@ -218,11 +241,13 @@ pub mod pallet {
                 return;
             }
 
-            let delegate_ids =
-                elect_delegates(&self.candidates, T::MaxActiveDelegates::get() as usize)
-                    .into_iter()
-                    .map(|candidate| candidate.delegate_id)
-                    .collect::<Vec<_>>();
+            let delegate_ids = elect_delegates(
+                &Pallet::<T>::effective_candidates(),
+                T::MaxActiveDelegates::get() as usize,
+            )
+            .into_iter()
+            .map(|candidate| candidate.delegate_id)
+            .collect::<Vec<_>>();
 
             let active =
                 BoundedVec::<T::AccountId, T::MaxActiveDelegates>::truncate_from(delegate_ids);
@@ -283,13 +308,25 @@ pub mod pallet {
     #[pallet::call]
     impl<T: Config> Pallet<T> {
         #[pallet::call_index(0)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(Weight::from_parts(100_000_000, 0))]
         pub fn register_candidate(
             origin: OriginFor<T>,
+            delegate_id: T::AccountId,
             stake: u128,
             reputation: u32,
         ) -> DispatchResult {
-            let who = ensure_signed(origin)?;
+            let maybe_signer = frame_system::ensure_signed_or_root(origin)?;
+            if let Some(ref signer) = maybe_signer {
+                ensure!(signer == &delegate_id, Error::<T>::DelegateIdMismatch);
+                ensure!(reputation == 0, Error::<T>::SelfReportedReputation);
+            }
+            ensure!(
+                stake >= T::MinCandidateStake::get(),
+                Error::<T>::CandidateStakeTooLow
+            );
+
+            let who = delegate_id;
+            let existing = Candidates::<T>::get(&who);
             let is_new = !Candidates::<T>::contains_key(&who);
             if is_new {
                 let candidate_count = CandidateCount::<T>::get();
@@ -298,6 +335,13 @@ pub mod pallet {
                     Error::<T>::TooManyCandidates
                 );
                 CandidateCount::<T>::put(candidate_count.saturating_add(1));
+            }
+
+            let old_stake = existing.as_ref().map_or(0, |candidate| candidate.stake);
+            if stake > old_stake {
+                Self::lock_stake(&who, stake - old_stake)?;
+            } else if stake < old_stake {
+                Self::release_stake(&who, old_stake - stake)?;
             }
 
             Candidates::<T>::insert(
@@ -310,7 +354,7 @@ pub mod pallet {
             );
 
             Self::deposit_event(Event::CandidateRegistered {
-                account: who,
+                account: who.clone(),
                 stake,
                 reputation,
             });
@@ -318,13 +362,19 @@ pub mod pallet {
         }
 
         #[pallet::call_index(1)]
-        #[pallet::weight(Weight::from_parts(5_000, 0))]
-        pub fn unregister_candidate(origin: OriginFor<T>) -> DispatchResult {
-            let who = ensure_signed(origin)?;
-            ensure!(
-                Candidates::<T>::take(&who).is_some(),
-                Error::<T>::CandidateNotFound
-            );
+        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
+        pub fn unregister_candidate(
+            origin: OriginFor<T>,
+            delegate_id: T::AccountId,
+        ) -> DispatchResult {
+            let maybe_signer = frame_system::ensure_signed_or_root(origin)?;
+            if let Some(ref signer) = maybe_signer {
+                ensure!(signer == &delegate_id, Error::<T>::DelegateIdMismatch);
+            }
+
+            let who = delegate_id;
+            let candidate = Candidates::<T>::take(&who).ok_or(Error::<T>::CandidateNotFound)?;
+            Self::release_stake(&who, candidate.stake)?;
             CandidateCount::<T>::mutate(|count| *count = count.saturating_sub(1));
 
             Self::deposit_event(Event::CandidateRemoved { account: who });
@@ -332,7 +382,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(2)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(Weight::from_parts(500_000_000, 0))]
         pub fn run_election(origin: OriginFor<T>) -> DispatchResult {
             ensure_root(origin)?;
 
@@ -359,7 +409,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(3)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(Weight::from_parts(100_000_000, 0))]
         pub fn delegate(
             origin: OriginFor<T>,
             delegate: T::AccountId,
@@ -367,12 +417,22 @@ pub mod pallet {
         ) -> DispatchResult {
             let delegator = ensure_signed(origin)?;
             ensure!(delegator != delegate, Error::<T>::SelfDelegationNotAllowed);
+            ensure!(amount > 0, Error::<T>::ZeroDelegation);
             ensure!(
                 Candidates::<T>::contains_key(&delegate),
                 Error::<T>::TargetNotCandidate
             );
 
-            if let Some(existing) = Delegations::<T>::get(&delegator) {
+            let existing = Delegations::<T>::get(&delegator);
+            let existing_amount = existing.as_ref().map_or(0, |delegation| delegation.amount);
+
+            if amount > existing_amount {
+                Self::lock_stake(&delegator, amount - existing_amount)?;
+            } else if amount < existing_amount {
+                Self::release_stake(&delegator, existing_amount - amount)?;
+            }
+
+            if let Some(existing) = existing {
                 DelegatedStake::<T>::mutate(&existing.delegate_id, |total| {
                     *total = total.saturating_sub(existing.amount);
                 });
@@ -398,11 +458,14 @@ pub mod pallet {
         }
 
         #[pallet::call_index(4)]
-        #[pallet::weight(Weight::from_parts(5_000, 0))]
+        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
         pub fn undelegate(origin: OriginFor<T>) -> DispatchResult {
             let delegator = ensure_signed(origin)?;
             let delegation =
-                Delegations::<T>::take(&delegator).ok_or(Error::<T>::DelegationNotFound)?;
+                Delegations::<T>::get(&delegator).ok_or(Error::<T>::DelegationNotFound)?;
+
+            Self::release_stake(&delegator, delegation.amount)?;
+            Delegations::<T>::remove(&delegator);
 
             DelegatedStake::<T>::mutate(&delegation.delegate_id, |total| {
                 *total = total.saturating_sub(delegation.amount);
@@ -431,6 +494,17 @@ pub mod pallet {
                     ..candidate
                 })
                 .collect()
+        }
+
+        fn lock_stake(account: &T::AccountId, amount: u128) -> DispatchResult {
+            T::StakeCurrency::reserve(account, amount)
+                .map_err(|_| Error::<T>::InsufficientStake.into())
+        }
+
+        fn release_stake(account: &T::AccountId, amount: u128) -> DispatchResult {
+            let unreleased = T::StakeCurrency::unreserve(account, amount);
+            ensure!(unreleased == 0, Error::<T>::StakeReleaseFailed);
+            Ok(())
         }
     }
 }

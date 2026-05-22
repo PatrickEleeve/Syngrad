@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::secure_agg::{mask_scalar, SecureAggError};
+use crate::secure_agg::{SecureAggError, mask_scalar, minimum_threshold, public_key_from_private};
 
 pub fn aggregate_masked_values(
     round: u64,
@@ -8,24 +8,48 @@ pub fn aggregate_masked_values(
     private_keys: &HashMap<String, [u8; 32]>,
     public_keys: &HashMap<String, [u8; 32]>,
 ) -> Result<HashMap<String, i64>, SecureAggError> {
+    let required = minimum_threshold(public_keys.len());
+    if values.len() < required {
+        return Err(SecureAggError::InsufficientParticipants {
+            active: values.len(),
+            required,
+        });
+    }
+
     let mut masked = HashMap::with_capacity(values.len());
 
     for (worker_id, value) in values {
         let private_key = private_keys
             .get(worker_id)
             .ok_or_else(|| SecureAggError::MissingPrivateKey(worker_id.clone()))?;
+        let own_public_key = public_keys
+            .get(worker_id)
+            .ok_or_else(|| SecureAggError::MissingPeerKey(worker_id.clone()))?;
+        if public_key_from_private(private_key) != *own_public_key {
+            return Err(SecureAggError::KeyMismatch(worker_id.clone()));
+        }
 
-        let mut peer_keys = HashMap::with_capacity(public_keys.len().saturating_sub(1));
-        for (peer_id, peer_key) in public_keys {
+        let mut peer_keys = HashMap::with_capacity(values.len().saturating_sub(1));
+        for peer_id in values.keys() {
             if peer_id == worker_id {
                 continue;
             }
+            let peer_key = public_keys
+                .get(peer_id)
+                .ok_or_else(|| SecureAggError::MissingPeerKey(peer_id.clone()))?;
             peer_keys.insert(peer_id.clone(), *peer_key);
         }
 
         masked.insert(
             worker_id.clone(),
-            mask_scalar(*value, worker_id, private_key, &peer_keys, round)?,
+            mask_scalar(
+                *value,
+                worker_id,
+                private_key,
+                own_public_key,
+                &peer_keys,
+                round,
+            )?,
         );
     }
 

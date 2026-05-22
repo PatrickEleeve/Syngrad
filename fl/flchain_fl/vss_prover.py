@@ -13,10 +13,13 @@ except ImportError:  # pragma: no cover - exercised when the wheel is not instal
     _rust_privacy = None
 
 
-def _challenge(label: bytes, *values: int) -> int:
+def _challenge(label: bytes, *values: int | bytes) -> int:
     hasher = hashlib.sha256()
     hasher.update(label)
     for value in values:
+        if isinstance(value, bytes):
+            hasher.update(value)
+            continue
         width = max(1, (value.bit_length() + 7) // 8)
         hasher.update(value.to_bytes(width, "big"))
     return int.from_bytes(hasher.digest(), "big")
@@ -71,12 +74,96 @@ class PublicParams:
             randomness_bound_l=max(1, (p_min - 1) // lift_prime),
         )
 
+    @classmethod
+    def generate(
+        cls,
+        *,
+        rsa_bits: int = 2048,
+        num_shards: int = 4,
+        privacy_threshold: int = 2,
+        secret_bits: int = 32,
+    ) -> "PublicParams":
+        if _rust_privacy is None:
+            raise ImportError(
+                "production parameter generation requires the flchain_privacy Rust extension"
+            )
+        rust_params = _rust_privacy.PublicParams.generate(
+            rsa_bits,
+            num_shards,
+            privacy_threshold,
+            secret_bits,
+        )
+        return cls.from_rust(rust_params)
+
+    @classmethod
+    def from_rust(cls, rust_params: Any) -> "PublicParams":
+        return cls(
+            rsa_modulus=_bytes_to_int(rust_params.rsa_modulus),
+            generator_g=_bytes_to_int(rust_params.generator_g),
+            generator_h=_bytes_to_int(rust_params.generator_h),
+            lift_prime=rust_params.lift_prime,
+            crt_primes=tuple(rust_params.crt_primes),
+            p_min=_bytes_to_int(rust_params.p_min),
+            threshold=rust_params.threshold,
+            randomness_bound_l=rust_params.randomness_bound_l,
+        )
+
+    def is_demo(self) -> bool:
+        return self.rsa_modulus.bit_length() < 2048
+
+    def validate(self, *, allow_insecure_demo: bool = False) -> bool:
+        if _rust_privacy is not None and hasattr(_rust_privacy.PublicParams, "from_components"):
+            _to_rust_public_params(self).validate(allow_insecure_demo)
+            return True
+        if not allow_insecure_demo and self.is_demo():
+            raise ValueError("RSA modulus must be at least 2048 bits for production parameters")
+        if self.generator_g <= 1 or self.generator_h <= 1:
+            raise ValueError("generators must be non-trivial")
+        if self.generator_g == self.generator_h:
+            raise ValueError("generators must be distinct")
+        if self.threshold < 1 or self.threshold > len(self.crt_primes):
+            raise ValueError("threshold must be between 1 and len(crt_primes)")
+        return True
+
 
 @dataclass(slots=True)
 class VSSConfig:
     quantization_bits: int = 16
     crt_primes: tuple[int, ...] = (59, 61, 67, 71)
     use_rust_backend: bool = False
+    max_gradient_norm: float = 10.0
+
+
+@dataclass(slots=True)
+class ProofContext:
+    task_id: int
+    epoch: int
+    shard_index: int
+    worker: bytes
+    model_hash: bytes
+
+    def __post_init__(self) -> None:
+        if len(self.model_hash) != 32:
+            raise ValueError("model_hash must be exactly 32 bytes")
+
+    def as_rust_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": int(self.task_id),
+            "epoch": int(self.epoch),
+            "shard_index": int(self.shard_index),
+            "worker": bytes(self.worker),
+            "model_hash": bytes(self.model_hash),
+        }
+
+    def transcript_parts(self) -> tuple[bytes, ...]:
+        return (
+            b"flchain-proof-context-v1",
+            int(self.task_id).to_bytes(8, "big"),
+            int(self.epoch).to_bytes(4, "big"),
+            int(self.shard_index).to_bytes(2, "big"),
+            bytes(self.worker),
+            bytes(self.model_hash),
+        )
 
 
 @dataclass(slots=True)
@@ -108,6 +195,7 @@ class CommitmentBundle:
     shard_index: int
     backend: str = "python"
     vss_bundle: dict[str, Any] | None = None
+    proof_context: ProofContext | None = None
 
     def verify(self, params: PublicParams) -> bool:
         if self.vss_bundle is not None:
@@ -118,7 +206,8 @@ class CommitmentBundle:
                 return False
             if self.commitment != _bytes_to_int(self.vss_bundle["commitment_value"]):
                 return False
-            return bool(_rust_privacy.py_verify_bundle(rust_params, self.vss_bundle))
+            context = self.proof_context.as_rust_dict() if self.proof_context else None
+            return bool(_rust_privacy.py_verify_bundle(rust_params, self.vss_bundle, context))
 
         if self.range_proof.claimed_value != self.quantized_norm:
             return False
@@ -135,6 +224,7 @@ class CommitmentBundle:
         ) % params.rsa_modulus
         range_challenge = _challenge(
             b"flchain-range-v1",
+            *(self.proof_context.transcript_parts() if self.proof_context else ()),
             params.rsa_modulus,
             params.generator_g,
             params.generator_h,
@@ -160,6 +250,7 @@ class CommitmentBundle:
         g_tilde = pow(params.generator_g, self.mod_proof.shard_prime, params.rsa_modulus)
         mod_challenge = _challenge(
             b"flchain-mod-v1",
+            *(self.proof_context.transcript_parts() if self.proof_context else ()),
             params.rsa_modulus,
             params.generator_g,
             params.generator_h,
@@ -184,7 +275,10 @@ class VSSProver:
     def __init__(self, params: PublicParams, config: VSSConfig) -> None:
         self.params = params
         self.config = config
-        self.quantizer = GradientQuantizer(config.quantization_bits)
+        self.quantizer = GradientQuantizer(
+            quantization_bits=config.quantization_bits,
+            max_gradient_norm=config.max_gradient_norm,
+        )
 
     def quantize_gradient_norm(self, gradient_norm: float) -> int:
         return self.quantizer.quantize_norm(gradient_norm)
@@ -208,8 +302,11 @@ class VSSProver:
         shard_index: int,
         dp_noise_seed: bytes,
         dp_sigma: float,
+        proof_context: ProofContext | None = None,
     ) -> CommitmentBundle:
         quantized_norm = self._quantize_and_validate_gradient_norm(gradient_norm)
+        if proof_context is not None and proof_context.shard_index != shard_index:
+            raise ValueError("proof context shard_index does not match commitment shard_index")
 
         if self.config.use_rust_backend:
             return self._commit_and_prove_with_rust_backend(
@@ -217,6 +314,7 @@ class VSSProver:
                 shard_index=shard_index,
                 dp_noise_seed=dp_noise_seed,
                 dp_sigma=dp_sigma,
+                proof_context=proof_context,
             )
 
         shard_prime = self.config.crt_primes[shard_index]
@@ -230,6 +328,7 @@ class VSSProver:
         range_t = pow(self.params.generator_h, range_blinding, self.params.rsa_modulus)
         range_challenge = _challenge(
             b"flchain-range-v1",
+            *(proof_context.transcript_parts() if proof_context else ()),
             self.params.rsa_modulus,
             self.params.generator_g,
             self.params.generator_h,
@@ -254,6 +353,7 @@ class VSSProver:
         ) % self.params.rsa_modulus
         mod_challenge = _challenge(
             b"flchain-mod-v1",
+            *(proof_context.transcript_parts() if proof_context else ()),
             self.params.rsa_modulus,
             self.params.generator_g,
             self.params.generator_h,
@@ -284,6 +384,7 @@ class VSSProver:
             mod_proof=mod_proof,
             dp_noise_commitment=dp_noise_commitment,
             shard_index=shard_index,
+            proof_context=proof_context,
         )
 
     def _commit_and_prove_with_rust_backend(
@@ -293,6 +394,7 @@ class VSSProver:
         shard_index: int,
         dp_noise_seed: bytes,
         dp_sigma: float,
+        proof_context: ProofContext | None,
     ) -> CommitmentBundle:
         if _rust_privacy is None:
             raise ImportError(
@@ -303,10 +405,12 @@ class VSSProver:
         # Seed is ignored by the Rust backend (it uses OsRng internally),
         # but we still pass a value for API compatibility.
         seed = secrets.randbits(64)
+        context = proof_context.as_rust_dict() if proof_context else None
         bundle = _rust_privacy.py_prove_secret(
             rust_params,
             _int_to_bytes(quantized_norm),
             seed,
+            context,
         )
         dp_noise_commitment = hashlib.sha256(
             dp_noise_seed + f"{dp_sigma:.6f}".encode()
@@ -323,11 +427,23 @@ class VSSProver:
             shard_index=shard_index,
             backend="rust",
             vss_bundle=bundle,
+            proof_context=proof_context,
         )
 
 
 def _to_rust_public_params(params: PublicParams):
     threshold = max(1, min(params.threshold, len(params.crt_primes)))
+    if hasattr(_rust_privacy.PublicParams, "from_components"):
+        return _rust_privacy.PublicParams.from_components(
+            _int_to_bytes(params.rsa_modulus),
+            _int_to_bytes(params.generator_g),
+            _int_to_bytes(params.generator_h),
+            params.lift_prime,
+            list(params.crt_primes),
+            threshold,
+            params.randomness_bound_l,
+            params.is_demo(),
+        )
     return _rust_privacy.PublicParams.demo(list(params.crt_primes), threshold)
 
 

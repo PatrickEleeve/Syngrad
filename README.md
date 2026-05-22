@@ -26,13 +26,22 @@ safer RPC defaults.
 | Component | Status | Tests |
 |---|---|---|
 | `privacy/` — VSS, NIZK, secure aggregation, DP | Done | lifted-secret VSS + Boudot `R_range` + `R_mod` |
-| `chain/pallets/fl-pow/` — FRAME pallet, on-chain NIZK verification | Done | 6 |
-| `chain/pallets/task-registry/` — task lifecycle, shard scheduler | Done | 5 |
-| `chain/pallets/rewards/` — Shapley weights, slashing, reputation | Done | 5 |
-| `chain/pallets/dpos/` — DPoS pallet, election, rotation, genesis seeding | Partial | 7 |
+| `chain/pallets/fl-pow/` — FRAME pallet, on-chain NIZK verification | Done | 11 |
+| `chain/pallets/task-registry/` — task lifecycle, shard scheduler | Done | 8 |
+| `chain/pallets/rewards/` — Shapley weights, slashing, reputation | Done | 12 |
+| `chain/pallets/dpos/` — DPoS pallet, election, rotation, genesis seeding | Partial | 17 |
 | `chain/runtime/` — `construct_runtime!`, runtime APIs, WASM blob | Done | 6 |
 | `chain/node/` — Substrate node binary (Aura / DPoS-gated dev authoring) | Done | — |
-| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 76 passed / 6 skipped |
+| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 81 passed / 6 skipped |
+
+### Protocol Hardening Now Enforced
+
+- VSS Fiat-Shamir transcripts are bound to `(task_id, epoch, shard_index, worker account bytes, model_hash)`.
+- gRPC submissions carry `proof_worker` so aggregator verification uses the same worker identity as chain verification.
+- The aggregator rejects missing `proof_worker`, context replay, unregistered workers, unassigned shards, missing DH key shares, and invalid DP noise commitments.
+- DH secure aggregation masks and unmasks per `(task_id, epoch)` round, recovering dropped-worker masks only after every survivor reveals the required signed pairwise mask contributions and `ceil(2n/3)` survivors remain.
+- The FL-PoW pallet rejects mismatched task epochs, unassigned shard submissions, missing DP attestations, malformed setup parameters, and forged VRF audit proofs.
+- VRF-selected commitments enter an on-chain pending-audit queue; audit resolutions are stored on-chain for later slashing/reputation workflows.
 
 ### Development Phases
 
@@ -45,11 +54,12 @@ Phase 4  Hardening           [##--------] ~20% (Docker hardening and tests done;
 
 ### Known Gaps
 
-- **Deployment validation** is still the largest remaining gap: the repository does not yet ship a fully validated multi-validator, multi-machine production topology.
-- **RSA setup ceremony** still assumes trusted safe-prime generation; a distributed or transparent setup remains future operational work.
-- **Dev-chain signed extrinsics** currently use a lenient `CheckNonce` equivalent so first-use accounts can submit transactions without a balances pallet; this is acceptable for the current dev node, but not a production transaction-payment model.
+- **Deployment validation** is still the largest remaining gap: the repository does not yet ship a fully validated multi-validator, multi-machine production topology. Local Compose and host scripts are explicitly local-only; `FLCHAIN_DEPLOYMENT_MODE=production` now rejects dev authority flags, Unsafe RPC, `rpc-cors=all`, and public bind defaults unless an operator explicitly opts in.
+- **RSA setup ceremony** still assumes trusted safe-prime generation; public parameter validation and a demo/production admission gate are now in code, but distributed or transparent setup remains future operational work.
+- **Transaction validity** now uses standard `CheckNonce` plus balances and transaction payment in the runtime. Remaining production work is operational funding/key management for non-dev accounts, not a custom nonce bypass.
 - **Node / runtime builds** are still heavy because of the Substrate dependency graph; use `FLCHAIN_SKIP_NODE_BUILD=1` once `target/debug/flchain-node` already exists to speed up repeat smoke runs.
 - **Pure-Python VSS fallback** uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path.
+- **DH dropout recovery** is implemented for the current semi-honest secure-aggregation model. Malicious-share validation and threshold-verified unmask shares remain future hardening work.
 - **Manual sealing** is still available as an escape hatch by exporting `CHAIN_AUTO_SEAL=1`, but the default local path now waits for DPoS/Aura-authored blocks instead.
 
 ## Layout
@@ -144,17 +154,58 @@ copy it to a private env file, and replace the dev identities before using the
 stack outside local testing. The validated single-node Compose path still keeps
 `rpc-cors=all` inside the Docker network so the worker can reach the node by
 service name, while published RPC and P2P ports remain bound to localhost.
+The example env file is intentionally local-only; production env files should
+pass `python3 scripts/validate_deployment_env.py --mode production <env-file>`
+before launch. See [DEPLOYMENT_SECURITY.md](/Users/patrick/Documents/FLChain/docs/DEPLOYMENT_SECURITY.md)
+for the local-only defaults and production checklist.
 
 ```bash
 # Example override file
 cp docker/compose.env.example docker/compose.env
 
 # Then launch with your private env file
-DEBIAN_MIRROR=http://mirrors.aliyun.com/debian \
-DEBIAN_SECURITY_MIRROR=http://mirrors.aliyun.com/debian-security \
+DEBIAN_MIRROR=https://mirrors.aliyun.com/debian \
+DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security \
 PYTORCH_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu \
 docker compose --env-file docker/compose.env -f docker/docker-compose.yml up -d --build
 ```
+
+### Low-Memory Multi-Node Validation
+
+For a single 16GB developer machine, use the low-memory wrapper instead of the
+full multi-validator profile. The wrapper calculates the selected container
+memory limits before starting anything and refuses to run if the sum exceeds the
+configured budget.
+
+Default low-memory topology:
+
+| Service class | Count | Limit each | Total |
+|---|---:|---:|---:|
+| Validator nodes | 3 | 1536 MiB | 4608 MiB |
+| Aggregator | 1 | 512 MiB | 512 MiB |
+| Workers | 2 | 1024 MiB | 2048 MiB |
+| **Default budget** |  |  | **7168 MiB** |
+
+```bash
+# Show the selected services and memory budget; starts nothing
+scripts/local_multinode_lowmem.sh plan
+
+# Start 3 validators + aggregator + 2 workers under the low-memory limits
+scripts/local_multinode_lowmem.sh up
+
+# Start only validators + aggregator if available RAM is very tight
+FLCHAIN_LOWMEM_WORKERS=0 scripts/local_multinode_lowmem.sh up-control
+
+# Inspect / stop
+scripts/local_multinode_lowmem.sh ps
+scripts/local_multinode_lowmem.sh logs node
+scripts/local_multinode_lowmem.sh down -v
+```
+
+The default refusal threshold is `FLCHAIN_LOWMEM_MAX_TOTAL_MB=12288`, with a hard
+cap of `15360` MiB. These limits constrain Docker containers, not other desktop
+applications; on Docker Desktop, set Docker's own memory limit below your
+available RAM before running the stack.
 
 You can also start the monitoring stack on top of the same deployment:
 

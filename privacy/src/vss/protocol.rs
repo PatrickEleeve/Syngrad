@@ -4,8 +4,9 @@ use rand::{Rng, RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    commit_integer, derive_shares, generate_mod_proof, generate_range_proof, IntegerCommitment,
-    ModProof, PublicParams, RangeProof, ShardShare,
+    IntegerCommitment, ModProof, ProofContext, PublicParams, RangeProof, ShardShare,
+    commit_integer, derive_shares, generate_mod_proof_with_context,
+    generate_range_proof_with_context,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -26,6 +27,17 @@ pub struct VssBundle {
 /// The `_seed` parameter is accepted for API compatibility but **ignored**.
 /// All cryptographic randomness is drawn from the OS CSPRNG (`OsRng`).
 pub fn prove_secret(params: &PublicParams, secret: impl Into<BigUint>, _seed: u64) -> VssBundle {
+    prove_secret_with_context(params, secret, _seed, &ProofContext::empty())
+}
+
+/// Generate a VSS bundle whose Fiat-Shamir challenges are bound to a public
+/// task/worker/epoch context.
+pub fn prove_secret_with_context(
+    params: &PublicParams,
+    secret: impl Into<BigUint>,
+    _seed: u64,
+    context: &ProofContext,
+) -> VssBundle {
     let secret = secret.into();
     assert!(
         secret < BigUint::from(params.lift_prime),
@@ -54,19 +66,20 @@ pub fn prove_secret(params: &PublicParams, secret: impl Into<BigUint>, _seed: u6
     let range_blinding = sample_commitment_randomness(params, &mut rng);
 
     let commitment = commit_integer(params, &lifted_secret, &randomness);
-    let range_proof = generate_range_proof(
+    let range_proof = generate_range_proof_with_context(
         params,
         &commitment,
         &lifted_secret,
         &secret,
         &randomness,
         &range_blinding,
+        context,
     );
     let shares = derive_shares(&lifted_secret, &params.crt_primes);
     let public_mod_proof = {
         let blinding_k = sample_commitment_randomness(params, &mut rng);
         let blinding_r = sample_commitment_randomness(params, &mut rng);
-        generate_mod_proof(
+        generate_mod_proof_with_context(
             params,
             &commitment,
             &lifted_secret,
@@ -75,6 +88,7 @@ pub fn prove_secret(params: &PublicParams, secret: impl Into<BigUint>, _seed: u6
             params.lift_prime,
             &blinding_k,
             &blinding_r,
+            context,
         )
         .expect("valid public mod proof")
     };
@@ -84,7 +98,7 @@ pub fn prove_secret(params: &PublicParams, secret: impl Into<BigUint>, _seed: u6
         .map(|prime| {
             let blinding_k = sample_commitment_randomness(params, &mut rng);
             let blinding_r = sample_commitment_randomness(params, &mut rng);
-            generate_mod_proof(
+            generate_mod_proof_with_context(
                 params,
                 &commitment,
                 &lifted_secret,
@@ -93,6 +107,7 @@ pub fn prove_secret(params: &PublicParams, secret: impl Into<BigUint>, _seed: u6
                 *prime,
                 &blinding_k,
                 &blinding_r,
+                context,
             )
             .expect("valid mod proof")
         })

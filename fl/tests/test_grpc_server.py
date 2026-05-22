@@ -1,3 +1,5 @@
+import hashlib
+
 import pytest
 
 pytest.importorskip("grpc")
@@ -6,9 +8,16 @@ import grpc
 
 from flchain_fl.aggregator import AggregatorGrpcServer
 from flchain_fl.secure_agg import PairwiseMaskingProtocol
-from flchain_fl.vss_prover import PublicParams, VSSConfig, VSSProver
+from flchain_fl.proto import flchain_pb2, worker_pb2, worker_pb2_grpc
+from flchain_fl.vss_prover import ProofContext, PublicParams, VSSConfig, VSSProver
 from flchain_fl.worker import AggregatorClient
 from flchain_fl.aggregator import SecureAggregator
+
+
+@pytest.fixture(autouse=True)
+def allow_local_insecure_modes(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_ALLOW_LEGACY_VSS", "1")
+    monkeypatch.setenv("FLCHAIN_ALLOW_SIMPLE_AGG", "1")
 
 
 class _TransientRpcError(grpc.RpcError):
@@ -20,8 +29,28 @@ class _TransientRpcError(grpc.RpcError):
         return self._code
 
 
+def _model_hash_bytes(value: str) -> bytes:
+    return hashlib.sha256(value.encode()).digest()
+
+
+def _proof_context(
+    worker_id: str,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    model_hash: str = "demo-model",
+) -> ProofContext:
+    return ProofContext(
+        task_id=task_id,
+        epoch=epoch,
+        shard_index=shard_index,
+        worker=worker_id.encode(),
+        model_hash=_model_hash_bytes(model_hash),
+    )
+
+
 def test_aggregator_grpc_server_accepts_worker_flow():
-    server = AggregatorGrpcServer(port=0, min_steps=1)
+    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
     bound_port = server.start()
     client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
 
@@ -40,6 +69,7 @@ def test_aggregator_grpc_server_accepts_worker_flow():
             shard_index=0,
             dp_noise_seed=b"grpc-seed",
             dp_sigma=0.8,
+            proof_context=_proof_context("worker-a", 9, 3, 0),
         )
 
         response = client.submit_masked_gradient(
@@ -65,8 +95,75 @@ def test_aggregator_grpc_server_accepts_worker_flow():
         server.stop(0)
 
 
+def test_aggregator_grpc_server_accepts_v2_chunk_and_sketch_opening():
+    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
+    bound_port = server.start()
+    channel = grpc.insecure_channel(f"127.0.0.1:{bound_port}")
+    stub = worker_pb2_grpc.WorkerServiceStub(channel)
+
+    try:
+        grpc.channel_ready_future(channel).result(timeout=5)
+        registration = stub.Register(
+            worker_pb2.WorkerRegisterRequest(
+                worker_id="worker-v2",
+                epoch=7,
+                capability=flchain_pb2.WorkerCapability(
+                    worker_id="worker-v2",
+                    gpu_memory_gb=16,
+                    bandwidth_mbps=1000,
+                    reliability_bps=9500,
+                    max_concurrent_shards=1,
+                    active=True,
+                ),
+            )
+        )
+        assert registration.accepted is True
+
+        chunk_response = stub.SubmitGradientChunk(
+            worker_pb2.GradientChunkRequest(
+                worker_id="worker-v2",
+                task_id=11,
+                epoch=7,
+                shard_index=0,
+                chunk_index=0,
+                masked_chunk=b"masked-gradient-chunk",
+                payload_hash=b"p" * 32,
+                commitment_ref=b"commitment-ref",
+            )
+        )
+        assert chunk_response.accepted is True
+        assert chunk_response.chunks_received == 1
+
+        opening_response = stub.SubmitSketchOpening(
+            worker_pb2.SketchOpeningRequest(
+                worker_id="worker-v2",
+                task_id=11,
+                epoch=7,
+                opening=flchain_pb2.SketchOpening(
+                    worker_id="worker-v2",
+                    task_id=11,
+                    epoch=7,
+                    shard_index=0,
+                    update_root=b"u" * 32,
+                    sketch_seed=b"s" * 32,
+                    sketch_values=[1, -2, 3],
+                ),
+            )
+        )
+        assert opening_response.accepted is True
+    finally:
+        channel.close()
+        server.stop(0)
+
+
 def test_aggregator_grpc_server_assigns_real_layer_ranges():
-    server = AggregatorGrpcServer(port=0, min_steps=1, model_layers=24, model_cid="ipfs://demo-model")
+    server = AggregatorGrpcServer(
+        port=0,
+        min_steps=1,
+        model_layers=24,
+        model_cid="ipfs://demo-model",
+        secure_agg_protocol="simple",
+    )
     bound_port = server.start()
     client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
 
@@ -89,7 +186,7 @@ def test_aggregator_grpc_server_assigns_real_layer_ranges():
 def test_aggregator_grpc_server_accepts_rust_vss_commitment():
     pytest.importorskip("flchain_privacy")
 
-    server = AggregatorGrpcServer(port=0, min_steps=1)
+    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
     bound_port = server.start()
     client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
 
@@ -109,6 +206,7 @@ def test_aggregator_grpc_server_accepts_rust_vss_commitment():
             shard_index=0,
             dp_noise_seed=b"grpc-rust-seed",
             dp_sigma=0.8,
+            proof_context=_proof_context("worker-rust", 10, 4, 0),
         )
 
         response = client.submit_masked_gradient(
@@ -137,7 +235,7 @@ def test_aggregator_grpc_server_accepts_rust_vss_commitment():
 
 
 def test_aggregator_grpc_server_accepts_negative_masked_norm():
-    server = AggregatorGrpcServer(port=0, min_steps=1)
+    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
     bound_port = server.start()
     client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
 
@@ -147,11 +245,13 @@ def test_aggregator_grpc_server_accepts_negative_masked_norm():
 
         params = PublicParams.demo((59, 61, 67, 71))
         prover = VSSProver(params=params, config=VSSConfig())
+        shard_index = int(registration.assignment.shard_index)
         bundle = prover.commit_and_prove(
             gradient_norm=0.0,
-            shard_index=0,
+            shard_index=shard_index,
             dp_noise_seed=b"grpc-negative-seed",
             dp_sigma=0.8,
+            proof_context=_proof_context("worker-z", 11, 5, shard_index),
         )
 
         num_samples = 16
@@ -168,7 +268,7 @@ def test_aggregator_grpc_server_accepts_negative_masked_norm():
             task_id=11,
             epoch=5,
             peer_worker_ids=list(registration.peer_worker_ids),
-            shard_index=0,
+            shard_index=shard_index,
             bundle=bundle,
             num_samples=num_samples,
             num_steps=4,
@@ -185,7 +285,7 @@ def test_aggregator_grpc_server_accepts_negative_masked_norm():
 
 
 def test_aggregator_grpc_server_rejects_invalid_commitment():
-    server = AggregatorGrpcServer(port=0, min_steps=1)
+    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
     bound_port = server.start()
     client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
 
@@ -198,6 +298,7 @@ def test_aggregator_grpc_server_rejects_invalid_commitment():
             shard_index=0,
             dp_noise_seed=b"grpc-bad-seed",
             dp_sigma=0.8,
+            proof_context=_proof_context("worker-bad", 12, 6, 0),
         )
         bundle.range_proof.response_z += 1
 
@@ -220,6 +321,156 @@ def test_aggregator_grpc_server_rejects_invalid_commitment():
         server.stop(0)
 
 
+def test_aggregator_grpc_server_rejects_context_replay():
+    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
+    bound_port = server.start()
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+
+    try:
+        registration = client.register_worker("worker-replay", 10)
+        params = PublicParams.demo((59, 61, 67, 71))
+        prover = VSSProver(params=params, config=VSSConfig())
+        bundle = prover.commit_and_prove(
+            gradient_norm=1.25,
+            shard_index=0,
+            dp_noise_seed=b"grpc-replay-seed",
+            dp_sigma=0.8,
+            proof_context=_proof_context("worker-replay", 15, 10, 0),
+        )
+
+        registration = client.register_worker("worker-replay", 11)
+
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client.submit_masked_gradient(
+                worker_id="worker-replay",
+                task_id=15,
+                epoch=11,
+                peer_worker_ids=list(registration.peer_worker_ids),
+                shard_index=0,
+                bundle=bundle,
+                num_samples=32,
+                num_steps=10,
+                model_hash="demo-model",
+            )
+
+        assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    finally:
+        client.close()
+        server.stop(0)
+
+
+def test_aggregator_grpc_server_rejects_proof_worker_mismatch():
+    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
+    bound_port = server.start()
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+
+    try:
+        registration = client.register_worker("worker-proof", 10)
+        params = PublicParams.demo((59, 61, 67, 71))
+        prover = VSSProver(params=params, config=VSSConfig())
+        bundle = prover.commit_and_prove(
+            gradient_norm=1.25,
+            shard_index=0,
+            dp_noise_seed=b"grpc-proof-worker-seed",
+            dp_sigma=0.8,
+            proof_context=_proof_context("different-worker", 15, 10, 0),
+        )
+
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client.submit_masked_gradient(
+                worker_id="worker-proof",
+                task_id=15,
+                epoch=10,
+                peer_worker_ids=list(registration.peer_worker_ids),
+                shard_index=0,
+                bundle=bundle,
+                num_samples=32,
+                num_steps=10,
+                model_hash="demo-model",
+            )
+
+        assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    finally:
+        client.close()
+        server.stop(0)
+
+
+def test_aggregator_grpc_server_rejects_unassigned_shard():
+    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
+    bound_port = server.start()
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+
+    try:
+        registration = client.register_worker("worker-shard", 10)
+        assert registration.assignment.shard_index == 0
+        params = PublicParams.demo((59, 61, 67, 71))
+        prover = VSSProver(params=params, config=VSSConfig())
+        bundle = prover.commit_and_prove(
+            gradient_norm=1.25,
+            shard_index=1,
+            dp_noise_seed=b"grpc-shard-seed",
+            dp_sigma=0.8,
+            proof_context=_proof_context("worker-shard", 16, 10, 1),
+        )
+
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client.submit_masked_gradient(
+                worker_id="worker-shard",
+                task_id=16,
+                epoch=10,
+                peer_worker_ids=list(registration.peer_worker_ids),
+                shard_index=1,
+                bundle=bundle,
+                num_samples=32,
+                num_steps=10,
+                model_hash="demo-model",
+            )
+
+        assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    finally:
+        client.close()
+        server.stop(0)
+
+
+def test_aggregator_grpc_server_rejects_missing_dh_peer_key():
+    server = AggregatorGrpcServer(port=0, min_steps=1)
+    bound_port = server.start()
+    client_a = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
+    client_b = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+
+    try:
+        registration_a = client_a.register_worker("worker-a", 10)
+        client_b.register_worker("worker-b", 10)
+        params = PublicParams.demo((59, 61, 67, 71))
+        prover = VSSProver(params=params, config=VSSConfig())
+        bundle = prover.commit_and_prove(
+            gradient_norm=1.25,
+            shard_index=0,
+            dp_noise_seed=b"grpc-missing-key-seed",
+            dp_sigma=0.8,
+            proof_context=_proof_context("worker-a", 17, 10, 0),
+        )
+
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client_a.submit_masked_gradient(
+                worker_id="worker-a",
+                task_id=17,
+                epoch=10,
+                peer_worker_ids=list(registration_a.peer_worker_ids),
+                shard_index=0,
+                bundle=bundle,
+                num_samples=32,
+                num_steps=10,
+                model_hash="demo-model",
+            )
+
+        assert exc_info.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    finally:
+        client_a.close()
+        client_b.close()
+        server.stop(0)
+
+
 def test_aggregator_grpc_server_dh_masked_submissions_aggregate_correctly():
     pytest.importorskip("cryptography")
 
@@ -239,12 +490,15 @@ def test_aggregator_grpc_server_dh_masked_submissions_aggregate_correctly():
             shard_index=0,
             dp_noise_seed=b"grpc-dh-a",
             dp_sigma=0.8,
+            proof_context=_proof_context("worker-a", 13, 7, 0),
         )
+        shard_b = int(registration_b.assignment.shard_index)
         bundle_b = prover.commit_and_prove(
             gradient_norm=2.50,
-            shard_index=0,
+            shard_index=shard_b,
             dp_noise_seed=b"grpc-dh-b",
             dp_sigma=0.8,
+            proof_context=_proof_context("worker-b", 13, 7, shard_b),
         )
 
         client_a.submit_masked_gradient(
@@ -263,7 +517,7 @@ def test_aggregator_grpc_server_dh_masked_submissions_aggregate_correctly():
             task_id=13,
             epoch=7,
             peer_worker_ids=list(registration_b.peer_worker_ids),
-            shard_index=0,
+            shard_index=shard_b,
             bundle=bundle_b,
             num_samples=30,
             num_steps=10,
@@ -284,8 +538,104 @@ def test_aggregator_grpc_server_dh_masked_submissions_aggregate_correctly():
         server.stop(0)
 
 
-def test_aggregator_client_retries_transient_register_failure():
+def test_aggregator_grpc_server_recovers_dh_dropout_with_unmask_shares(monkeypatch):
+    pytest.importorskip("cryptography")
+    monkeypatch.setenv("FLCHAIN_ALLOW_INSECURE_UNMASK", "1")
+
     server = AggregatorGrpcServer(port=0, min_steps=1)
+    bound_port = server.start()
+    client_a = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
+    client_b = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
+    client_c = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
+
+    try:
+        registration_a = client_a.register_worker("worker-a", 18)
+        registration_b = client_b.register_worker("worker-b", 18)
+        client_c.register_worker("worker-c", 18)
+
+        params = PublicParams.demo((59, 61, 67, 71))
+        prover = VSSProver(params=params, config=VSSConfig())
+        bundle_a = prover.commit_and_prove(
+            gradient_norm=1.25,
+            shard_index=0,
+            dp_noise_seed=b"grpc-dh-dropout-a",
+            dp_sigma=0.8,
+            proof_context=_proof_context("worker-a", 18, 18, 0),
+        )
+        shard_b = int(registration_b.assignment.shard_index)
+        bundle_b = prover.commit_and_prove(
+            gradient_norm=2.50,
+            shard_index=shard_b,
+            dp_noise_seed=b"grpc-dh-dropout-b",
+            dp_sigma=0.8,
+            proof_context=_proof_context("worker-b", 18, 18, shard_b),
+        )
+
+        client_a.submit_masked_gradient(
+            worker_id="worker-a",
+            task_id=18,
+            epoch=18,
+            peer_worker_ids=list(registration_a.peer_worker_ids),
+            shard_index=0,
+            bundle=bundle_a,
+            num_samples=10,
+            num_steps=10,
+            model_hash="demo-model",
+        )
+        client_b.submit_masked_gradient(
+            worker_id="worker-b",
+            task_id=18,
+            epoch=18,
+            peer_worker_ids=list(registration_b.peer_worker_ids),
+            shard_index=shard_b,
+            bundle=bundle_b,
+            num_samples=30,
+            num_steps=10,
+            model_hash="demo-model",
+        )
+
+        with pytest.raises(RuntimeError, match="dropout unmask shares"):
+            server.service.aggregate_round(18, 18)
+
+        with pytest.raises(grpc.RpcError) as wrong_task:
+            client_a.reveal_unmask_shares(
+                worker_id="worker-a",
+                task_id=19,
+                epoch=18,
+                dropped_peer_ids=["worker-c"],
+            )
+        assert wrong_task.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+
+        response_a = client_a.reveal_unmask_shares(
+            worker_id="worker-a",
+            task_id=18,
+            epoch=18,
+            dropped_peer_ids=["worker-c"],
+        )
+        response_b = client_b.reveal_unmask_shares(
+            worker_id="worker-b",
+            task_id=18,
+            epoch=18,
+            dropped_peer_ids=["worker-c"],
+        )
+        assert response_a.accepted is True
+        assert response_b.accepted is True
+
+        result = server.service.aggregate_round(18, 18)
+
+        expected = (bundle_a.quantized_norm * 10 + bundle_b.quantized_norm * 30) / 40
+        assert result.total_samples == 40
+        assert result.num_workers == 2
+        assert result.weighted_average_quantized_norm == pytest.approx(expected)
+    finally:
+        client_a.close()
+        client_b.close()
+        client_c.close()
+        server.stop(0)
+
+
+def test_aggregator_client_retries_transient_register_failure():
+    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
     bound_port = server.start()
     client = AggregatorClient(
         f"127.0.0.1:{bound_port}",
@@ -314,7 +664,7 @@ def test_aggregator_client_retries_transient_register_failure():
 
 
 def test_retrying_submit_does_not_duplicate_submission():
-    server = AggregatorGrpcServer(port=0, min_steps=1)
+    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
     bound_port = server.start()
     client = AggregatorClient(
         f"127.0.0.1:{bound_port}",
@@ -332,6 +682,7 @@ def test_retrying_submit_does_not_duplicate_submission():
             shard_index=0,
             dp_noise_seed=b"grpc-retry-submit",
             dp_sigma=0.8,
+            proof_context=_proof_context("worker-once", 14, 9, 0),
         )
 
         original = client._stub.SubmitMaskedGradient
@@ -382,4 +733,50 @@ def test_aggregator_service_prunes_stale_epoch_state():
         assert list(server.service._workers_by_epoch) == [3]
     finally:
         client.close()
+        server.stop(0)
+
+
+def test_aggregator_service_rejects_epoch_outside_retention_window():
+    server = AggregatorGrpcServer(port=0, min_steps=1, session_retention_epochs=1)
+    bound_port = server.start()
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
+
+    try:
+        client.register_worker("worker-a", 10)
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client.register_worker("worker-b", 9)
+        assert exc_info.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    finally:
+        client.close()
+        server.stop(0)
+
+
+def test_aggregator_grpc_server_requires_auth_token_when_configured():
+    server = AggregatorGrpcServer(
+        port=0,
+        min_steps=1,
+        secure_agg_protocol="simple",
+        auth_token="secret-token",
+    )
+    bound_port = server.start()
+    unauthenticated = AggregatorClient(
+        f"127.0.0.1:{bound_port}",
+        secure_agg_protocol="simple",
+    )
+    authenticated = AggregatorClient(
+        f"127.0.0.1:{bound_port}",
+        secure_agg_protocol="simple",
+        auth_token="secret-token",
+    )
+
+    try:
+        with pytest.raises(grpc.RpcError) as exc_info:
+            unauthenticated.register_worker("worker-auth", 1)
+        assert exc_info.value.code() == grpc.StatusCode.UNAUTHENTICATED
+
+        registration = authenticated.register_worker("worker-auth", 1)
+        assert registration.accepted is True
+    finally:
+        unauthenticated.close()
+        authenticated.close()
         server.stop(0)

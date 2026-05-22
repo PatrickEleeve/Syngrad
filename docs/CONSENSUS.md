@@ -127,12 +127,15 @@ The five-phase verification pipeline in `chain/pallets/fl-pow/src/verification.r
 
 ```
 1. model_hash matches task.model_hash
-2. num_steps >= MinTrainSteps (default 50)
-3. epoch matches current epoch for the task
-4. worker is registered (WorkerRecords contains an entry)
+2. `num_steps >= MinTrainSteps` (default 50)
+3. commitment epoch matches the task epoch
+4. worker is registered (`WorkerRecords` contains an entry)
+5. worker was assigned to the submitted shard by `task-registry`
+6. `dp_noise_commitment` is present and non-zero
 ```
 
-Errors: `ModelMismatch`, `InsufficientSteps`, `WorkerNotRegistered`
+Errors: `ModelMismatch`, `EpochMismatch`, `WorkerNotAssigned`,
+`InsufficientSteps`, `WorkerNotRegistered`, `DpAttestationInvalid`
 
 ### Phase 2 — Range Proof Verification (O(1), always, ~50 ms)
 
@@ -150,7 +153,9 @@ Upper bound (S < P_min):
   Each E_j passes SquareProof sub-verification (same equations)
 ```
 
-Challenge: `e = H("range-square" ‖ N ‖ g ‖ h ‖ E ‖ A ‖ T_a ‖ T_c)` (Fiat-Shamir, SHA-256)
+Challenge: `e = H(domain ‖ proof_context ‖ N ‖ g ‖ h ‖ E ‖ A ‖ T_a ‖ T_c)`
+(Fiat-Shamir, SHA-256), where `proof_context = (task_id, epoch, shard_index,
+worker identity bytes, model_hash)`.
 
 Error: `RangeProofInvalid`
 
@@ -164,7 +169,8 @@ Define:
   g̃  = g^(p_i) mod N                (shifted generator)
 
 Reconstruct challenge:
-  e = H(N ‖ g ‖ h ‖ C_S ‖ p_i ‖ s_i ‖ T)  (Fiat-Shamir)
+  e = H(domain ‖ proof_context ‖ N ‖ g ‖ h ‖ C_S ‖ T ‖ p_i ‖ s_i)
+      (Fiat-Shamir)
 
 Verification equation:
   g̃^(z_k) · h^(z_r) ≡ T · (C')^e  (mod N)
@@ -175,16 +181,22 @@ Error: `ModProofInvalid`
 ### Phase 4 — VRF Audit Selection (sampled, 5%)
 
 ```
-audit_seed = VRF.evaluate(vrf_output, current_block_hash)
-if audit_seed.to_f64() < AuditProbability (0.05):
-    schedule_audit(commitment)
+submission_context = H(parent_hash, submission_block)
+verify_vrf_proof(vrf_output, worker_vrf_key, task_id, epoch, shard_index, submission_context)
+enqueue pending audit selection(task_id, worker, epoch, shard_index, vrf_pre_output)
+
+# Next block:
+delayed_output = H(worker, task_id, epoch, shard_index, vrf_pre_output, submitted_at, post_submission_entropy)
+if VRF.evaluate(delayed_output) <= AuditProbability (0.05):
+    enqueue pending audit(task_id, worker, epoch, shard_index)
 ```
 
 Scheduled audits require the worker to re-run training on a 64-sample deterministic
-dataset and submit the resulting gradient.  On-chain cosine similarity check:
-`sim(submitted, expected) ≥ CosineSimilarityThreshold (0.95)`.
+dataset and submit the resulting gradient to an auditor. The auditor resolves the
+pending audit on-chain with `resolve_audit(...)`. A failed audit is then slashable
+through the rewards pallet's `slash_account(..., AuditFailure, epoch)` workflow.
 
-Error (on audit failure): `AuditFailure` → slashing at 15% of stake
+Error (on audit failure): `AuditFailure` → escalating slash and reputation penalty.
 
 ### Phase 5 — Statistical Anomaly Check (O(1), always)
 
@@ -223,17 +235,16 @@ pub fn adjust_difficulty(current_k: u32, actual_ms: u64, target_ms: u64) -> u32 
 // chain/pallets/rewards/src/slashing.rs
 
 pub enum SlashReason {
-    InvalidRangeProof,        // 20% — forged π_range
-    InvalidModProof,          // 20% — forged π_mod
-    GradientNormViolation,    // 10% — norm exceeds MAX_GRADIENT_NORM pre-proof
-    AuditFailure,             // 15% — re-execution cosine similarity < threshold
-    StatisticalAnomaly,       //  5% — 3-sigma norm deviation
-    MissedEpoch,              //  2% — failed to submit in assigned epoch
+    AuditFailure,       // 10.0% base, +2.5pp per prior offence
+    ByzantineGradient,  // 35.0% base, +5.0pp per prior offence
+    MalformedProof,     // 15.0% base, +3.0pp per prior offence
+    Inactivity,         //  2.0% base, +0.5pp per prior offence
 }
 ```
 
-Slashed stake is burned (removed from circulation), providing a deflationary pressure
-that disincentivises negligent or malicious behaviour.
+Slashing is capped at 80% after escalation. Slashed reward balance is removed
+from the worker's accounting balance, providing a deflationary pressure that
+disincentivises negligent or malicious behaviour.
 
 ---
 
@@ -279,19 +290,23 @@ pub const SECURITY_SLACK_BITS:    u32  = 128;       // Σ-protocol hiding slack
 
 ### FL-PoW Soundness
 
-**Claim**: a worker cannot have a commitment accepted without performing at least `k`
-genuine training steps.
+**V1 Claim**: a worker cannot have a scalar norm commitment accepted unless the
+norm proof is valid, context-bound, and consistent with the task assignment.
 
 **Argument**:
 1. `C_S` is computationally binding under Strong RSA: the worker cannot open it to a
    different value without breaking RSA.
-2. `π_range` proves `S` is in `[0, P_min)`: the worker cannot inflate the claimed norm.
-3. `π_mod` proves shard consistency: the worker cannot submit a gradient for the wrong
-   shard.
+2. `π_range` proves `S` is in `[0, P_min)`: the worker cannot inflate the committed norm.
+3. `π_mod` proves norm residue consistency for the configured shard/lift prime.
 4. The 5% probabilistic audit catches non-training with probability `1 - 0.95^k` over
-   `k` epochs; for `k = 20`, this is ~64%.
+   `k` audited opportunities; for `k = 20`, this is ~64%.
 5. The statistical anomaly check catches sudden norm shifts not consistent with genuine
    training history.
+
+This does not prove that the masked aggregation payload is the same vector whose
+norm was committed. Production V2 tasks use delayed-randomness sketch openings
+and aggregate sketch checks, specified in `docs/V2_DESIGN.md`, before finalizing
+rewards.
 
 ### DPoS Liveness
 

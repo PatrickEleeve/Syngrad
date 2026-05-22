@@ -26,6 +26,10 @@ Usage:
   scripts/local_testnet.sh status
   scripts/local_testnet.sh logs [node|aggregator|worker-<id>]
   scripts/local_testnet.sh down
+
+Local-only helper:
+  This script uses dev authorities, //Alice, and temporary node keys. Do not use
+  it for production or internet-reachable hosts.
 EOF
 }
 
@@ -135,6 +139,10 @@ start_node() {
   fi
 
   prepare_node_binary
+  local rpc_methods="Safe"
+  if [[ "${FLCHAIN_LOCAL_UNSAFE_RPC:-0}" == "1" ]]; then
+    rpc_methods="Unsafe"
+  fi
 
   (
     cd "$ROOT_DIR"
@@ -144,12 +152,13 @@ start_node() {
       --alice \
       --unsafe-force-node-key-generation \
       --rpc-port 9944 \
-      --rpc-methods Unsafe \
+      --rpc-methods "$rpc_methods" \
       >"$(log_file node)" 2>&1 &
     echo $! >"$(pid_file node)"
   )
   wait_for_node
   echo "node started (pid $(cat "$(pid_file node)")) using $FLCHAIN_NODE_BIN"
+  echo "local-only dev node: --alice and temporary node-key generation are enabled"
 }
 
 start_aggregator() {
@@ -161,7 +170,7 @@ start_aggregator() {
 
   (
     cd "$ROOT_DIR"
-    nohup env AGGREGATOR_HOST=0.0.0.0 AGGREGATOR_PORT="$AGGREGATOR_PORT" \
+    nohup env AGGREGATOR_HOST=127.0.0.1 AGGREGATOR_PORT="$AGGREGATOR_PORT" \
       python3 -m flchain_fl.aggregator \
       >"$(log_file aggregator)" 2>&1 &
     echo $! >"$(pid_file aggregator)"
@@ -186,6 +195,7 @@ start_worker() {
       CHAIN_RPC_URL="$NODE_RPC_WS_URL" \
       CHAIN_SIGNER_URI=//Alice \
       CHAIN_SUDO_URI=//Alice \
+      CHAIN_ALLOW_DEV_KEYS=1 \
       CHAIN_AUTO_SEAL="${CHAIN_AUTO_SEAL:-0}" \
       TASK_ID=0 \
       USE_RUST_VSS=1 \
@@ -198,7 +208,7 @@ start_worker() {
       >"$(log_file "$name")" 2>&1 &
     echo $! >"$(pid_file "$name")"
   )
-  echo "$name started (pid $(cat "$(pid_file "$name")"))"
+  echo "$name started (pid $(cat "$(pid_file "$name")")); local-only //Alice signer)"
 }
 
 start_workers() {
@@ -224,6 +234,7 @@ smoke_test() {
       CHAIN_RPC_URL="$NODE_RPC_WS_URL" \
       CHAIN_SIGNER_URI=//Alice \
       CHAIN_SUDO_URI=//Alice \
+      CHAIN_ALLOW_DEV_KEYS=1 \
       CHAIN_AUTO_SEAL="${CHAIN_AUTO_SEAL:-0}" \
       TASK_ID=0 \
       USE_RUST_VSS=1 \
@@ -236,10 +247,12 @@ smoke_test() {
   )
 
   python3 - "$NODE_RPC_WS_URL" <<'PY'
+import os
 import sys
 sys.path.insert(0, "fl")
 from flchain_fl.chain_client import SubstrateRPCClient
 
+os.environ["CHAIN_ALLOW_DEV_KEYS"] = "1"
 client = SubstrateRPCClient(sys.argv[1], signer_uri="//Alice", sudo_uri="//Alice")
 commitments = client.list_commitments(0)
 if not commitments:

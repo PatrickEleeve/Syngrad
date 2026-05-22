@@ -11,25 +11,29 @@ pub mod secure_agg;
 #[cfg(feature = "std")]
 pub mod vss;
 
-pub use commitment::{commit_integer, verify_opening, IntegerCommitment, ParamError, PublicParams};
+pub use commitment::{IntegerCommitment, ParamError, PublicParams, commit_integer, verify_opening};
 #[cfg(feature = "std")]
 pub use commitment::{
-    generate_rsa_modulus, generate_safe_prime, is_safe_prime, select_generators, RsaModulus,
+    RsaModulus, generate_rsa_modulus, generate_safe_prime, is_safe_prime, select_generators,
 };
 #[cfg(feature = "std")]
-pub use dp::{calibrate_gaussian_sigma, clip_scalar, RdpAccountant};
+pub use dp::{RdpAccountant, calibrate_gaussian_sigma, clip_scalar};
 pub use nizk::{
-    generate_mod_proof, generate_range_proof, verify_commitment_bundle, verify_mod_proof,
-    verify_range_proof, AuxiliaryCommitment, ModProof, RangeProof, SquareProof,
+    AuxiliaryCommitment, ModProof, ProofContext, RangeProof, SquareProof, generate_mod_proof,
+    generate_mod_proof_with_context, generate_range_proof, generate_range_proof_with_context,
+    try_generate_range_proof_with_context, verify_commitment_bundle,
+    verify_commitment_bundle_with_context, verify_mod_proof, verify_mod_proof_with_context,
+    verify_range_proof, verify_range_proof_with_context,
 };
 #[cfg(feature = "std")]
 pub use secure_agg::{
-    aggregate_masked_values, derive_pairwise_mask, generate_dh_keypair, mask_scalar,
-    minimum_threshold, public_key_from_private, sum_masked_values, DhKeypair, SecureAggError,
-    DEFAULT_MASK_BYTES,
+    DEFAULT_MASK_BYTES, DhKeypair, SecureAggError, aggregate_masked_values, derive_pairwise_mask,
+    derive_pairwise_mask_with_context, generate_dh_keypair, mask_scalar, minimum_threshold,
+    public_key_from_private, sum_masked_values,
 };
 #[cfg(feature = "std")]
 pub use vss::{
-    derive_shares, prove_secret, reconstruct_master_secret, reconstruct_secret, verify_bundle,
-    ReconstructionError, ShardShare, VssBundle,
+    ReconstructionError, ShardShare, VssBundle, derive_shares, prove_secret,
+    prove_secret_with_context, reconstruct_master_secret, reconstruct_secret, verify_bundle,
+    verify_bundle_with_context,
 };

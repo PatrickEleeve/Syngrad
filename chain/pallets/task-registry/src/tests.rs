@@ -1,6 +1,9 @@
 use crate as flchain_task_registry;
 
-use frame_support::{BoundedVec, assert_ok, construct_runtime, derive_impl, traits::ConstU32};
+use frame_support::{
+    BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl,
+    traits::{ConstU16, ConstU32},
+};
 use sp_runtime::BuildStorage;
 
 use crate::{
@@ -26,6 +29,7 @@ impl crate::Config for Test {
     type MaxModelNameLen = ConstU32<32>;
     type MaxCrtPrimes = ConstU32<8>;
     type MaxAssignmentsPerTask = ConstU32<8>;
+    type InitialWorkerReliabilityBps = ConstU16<5_000>;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
@@ -116,6 +120,81 @@ fn pallet_registers_workers_and_assigns_tasks() {
         let assignments = TaskRegistry::task_assignments(0);
         assert_eq!(assignments.len(), 4);
         assert_eq!(assignments[0].worker_id, 1u64);
+    });
+}
+
+#[test]
+fn worker_registration_fails_when_active_index_is_full() {
+    new_test_ext().execute_with(|| {
+        for worker in 1..=8u64 {
+            assert_ok!(TaskRegistry::register_worker(
+                RuntimeOrigin::signed(worker),
+                16,
+                1_000,
+                9_900,
+                1,
+            ));
+        }
+
+        assert_noop!(
+            TaskRegistry::register_worker(RuntimeOrigin::signed(9), 16, 1_000, 9_900, 1),
+            crate::Error::<Test>::TooManyActiveWorkers
+        );
+        assert!(TaskRegistry::worker_capabilities(9).is_none());
+        assert_eq!(TaskRegistry::active_workers().len(), 8);
+    });
+}
+
+#[test]
+fn reactivating_worker_fails_when_active_index_is_full() {
+    new_test_ext().execute_with(|| {
+        for worker in 1..=8u64 {
+            assert_ok!(TaskRegistry::register_worker(
+                RuntimeOrigin::signed(worker),
+                16,
+                1_000,
+                9_900,
+                1,
+            ));
+        }
+        assert_ok!(TaskRegistry::set_worker_active(
+            RuntimeOrigin::signed(1),
+            false
+        ));
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(9),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+
+        assert_noop!(
+            TaskRegistry::set_worker_active(RuntimeOrigin::signed(1), true),
+            crate::Error::<Test>::TooManyActiveWorkers
+        );
+        assert!(
+            !TaskRegistry::worker_capabilities(1)
+                .expect("worker exists")
+                .active
+        );
+        assert_eq!(TaskRegistry::active_workers().len(), 8);
+    });
+}
+
+#[test]
+fn self_reported_reliability_does_not_boost_scheduler_score() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            10_000,
+            1,
+        ));
+
+        let worker = TaskRegistry::worker_capabilities(1).expect("worker exists");
+        assert_eq!(worker.reliability_bps, 5_000);
     });
 }
 
@@ -270,5 +349,115 @@ fn auto_assign_does_nothing_with_no_workers() {
             TaskStatus::Pending
         );
         assert!(TaskRegistry::epoch_assignments(1).is_empty());
+    });
+}
+
+#[test]
+fn epoch_observer_processes_only_one_indexed_task() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            48,
+            2_000,
+            9_500,
+            2,
+        ));
+
+        for name in [
+            b"first".as_slice(),
+            b"second".as_slice(),
+            b"third".as_slice(),
+        ] {
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::root(),
+                CreateTaskParams {
+                    epoch: 7,
+                    model_name: BoundedVec::try_from(name.to_vec()).expect("model name"),
+                    parameter_count: 100,
+                    num_shards: 1,
+                    model_hash: [7u8; 32],
+                    min_train_steps: 10,
+                    crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
+                },
+            ));
+        }
+
+        <TaskRegistry as flchain_dpos::EpochObserver>::on_new_epoch(7);
+
+        assert_eq!(
+            TaskRegistry::tasks(0).expect("task exists").status,
+            TaskStatus::Assigned
+        );
+        assert_eq!(
+            TaskRegistry::tasks(1).expect("task exists").status,
+            TaskStatus::Pending
+        );
+        assert_eq!(TaskRegistry::pending_tasks_by_epoch(7).len(), 2);
+
+        assert_ok!(TaskRegistry::auto_assign_epoch_tasks(
+            RuntimeOrigin::root(),
+            7,
+            2,
+        ));
+        assert_eq!(
+            TaskRegistry::tasks(1).expect("task exists").status,
+            TaskStatus::Assigned
+        );
+        assert_eq!(
+            TaskRegistry::tasks(2).expect("task exists").status,
+            TaskStatus::Assigned
+        );
+        assert!(TaskRegistry::pending_tasks_by_epoch(7).is_empty());
+    });
+}
+
+#[test]
+fn epoch_observer_uses_epoch_index_only() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            48,
+            2_000,
+            9_500,
+            2,
+        ));
+
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 9,
+                model_name: BoundedVec::try_from(b"later".to_vec()).expect("model name"),
+                parameter_count: 100,
+                num_shards: 1,
+                model_hash: [9u8; 32],
+                min_train_steps: 10,
+                crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
+            },
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 8,
+                model_name: BoundedVec::try_from(b"now".to_vec()).expect("model name"),
+                parameter_count: 100,
+                num_shards: 1,
+                model_hash: [8u8; 32],
+                min_train_steps: 10,
+                crt_primes: BoundedVec::try_from(vec![61]).expect("crt primes"),
+            },
+        ));
+
+        <TaskRegistry as flchain_dpos::EpochObserver>::on_new_epoch(8);
+
+        assert_eq!(
+            TaskRegistry::tasks(0).expect("task exists").status,
+            TaskStatus::Pending
+        );
+        assert_eq!(
+            TaskRegistry::tasks(1).expect("task exists").status,
+            TaskStatus::Assigned
+        );
+        assert_eq!(TaskRegistry::pending_tasks_by_epoch(9).len(), 1);
+        assert!(TaskRegistry::pending_tasks_by_epoch(8).is_empty());
     });
 }

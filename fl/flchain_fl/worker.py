@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import ipaddress
 import json
 import os
 import time
@@ -21,10 +22,10 @@ except ImportError:  # pragma: no cover - exercised when the wheel is not instal
 from .chain_client import InMemoryChainClient, SubstrateRPCClient
 from .config import FLConfig
 from .data_loader import TorchDataLoader
-from .dp import DifferentialPrivacy
+from .dp import DifferentialPrivacy, RDPAccountant
 from .secure_agg import DHMaskingProtocol, PairwiseMaskingProtocol
 from .trainer import LocalTrainer, TrainerConfig, TrainResult
-from .vss_prover import CommitmentBundle, PublicParams, VSSConfig, VSSProver
+from .vss_prover import CommitmentBundle, ProofContext, PublicParams, VSSConfig, VSSProver
 
 try:
     import grpc
@@ -71,6 +72,8 @@ class AggregatorClient:
         backoff_multiplier: float = 2.0,
         max_backoff_seconds: float = 2.0,
         session_retention_epochs: int = 2,
+        auth_token: str | None = None,
+        max_message_bytes: int | None = None,
     ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to use AggregatorClient")
@@ -86,13 +89,31 @@ class AggregatorClient:
         self._sleep = time.sleep
         self._dh_keypairs_by_epoch: dict[int, tuple[object, bytes]] = {}
         self._peer_public_keys_by_epoch: dict[int, dict[str, bytes]] = {}
+        effective_auth_token = auth_token or os.getenv("AGGREGATOR_AUTH_TOKEN")
+        self._auth_metadata = (
+            (("authorization", f"Bearer {effective_auth_token}"),)
+            if effective_auth_token
+            else None
+        )
+        max_message_bytes = max_message_bytes or int(
+            os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(4 * 1024 * 1024))
+        )
+        channel_options = [
+            ("grpc.max_receive_message_length", max_message_bytes),
+            ("grpc.max_send_message_length", max_message_bytes),
+        ]
         if tls_ca_cert_path:
             with open(tls_ca_cert_path, "rb") as f:
                 ca_cert = f.read()
             credentials = grpc.ssl_channel_credentials(root_certificates=ca_cert)
-            self._channel = grpc.secure_channel(self.target, credentials)
+            self._channel = grpc.secure_channel(self.target, credentials, options=channel_options)
         else:
-            self._channel = grpc.insecure_channel(self.target)
+            if not _allow_insecure_grpc_target(self.target):
+                raise RuntimeError(
+                    "plain gRPC may only connect to loopback unless "
+                    "FLCHAIN_ALLOW_INSECURE_GRPC=1 or AGGREGATOR_CA_CERT_PATH is set"
+                )
+            self._channel = grpc.insecure_channel(self.target, options=channel_options)
         self._stub = worker_pb2_grpc.WorkerServiceStub(self._channel)
 
     def register_worker(
@@ -122,7 +143,7 @@ class AggregatorClient:
             "register_worker",
             lambda: self._stub.Register(
                 request,
-                timeout=self._rpc_timeout_seconds,
+                **self._rpc_call_kwargs(),
             ),
         )
         if self._secure_agg_protocol == "dh":
@@ -169,7 +190,7 @@ class AggregatorClient:
             "share_key",
             lambda: self._stub.ShareKey(
                 request,
-                timeout=self._rpc_timeout_seconds,
+                **self._rpc_call_kwargs(),
             ),
         )
         peer_keys = dict(response.peer_public_keys)
@@ -190,7 +211,7 @@ class AggregatorClient:
             "heartbeat",
             lambda: self._stub.Heartbeat(
                 request,
-                timeout=self._rpc_timeout_seconds,
+                **self._rpc_call_kwargs(),
             ),
         )
 
@@ -216,7 +237,7 @@ class AggregatorClient:
                 worker_id,
                 private_key,
                 peer_keys,
-                epoch,
+                _secure_agg_round_id(task_id, epoch),
                 weighted_norm,
             )
         else:
@@ -247,7 +268,48 @@ class AggregatorClient:
             "submit_masked_gradient",
             lambda: self._stub.SubmitMaskedGradient(
                 request,
-                timeout=self._rpc_timeout_seconds,
+                **self._rpc_call_kwargs(),
+            ),
+        )
+
+    def reveal_unmask_shares(
+        self,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        dropped_peer_ids: list[str],
+    ):
+        if self._secure_agg_protocol != "dh":
+            return None
+
+        self._cleanup_session_state(epoch)
+        peer_keys = self.share_key(worker_id, epoch)
+        private_key, _ = self._ensure_dh_keypair(epoch)
+        unmask_contributions: dict[str, bytes] = {}
+        for dropped_peer_id in dropped_peer_ids:
+            peer_key = peer_keys.get(dropped_peer_id)
+            if peer_key is None:
+                raise ValueError(f"missing DH public key for dropped peer {dropped_peer_id}")
+            contribution = DHMaskingProtocol.mask_contribution(
+                worker_id,
+                private_key,
+                dropped_peer_id,
+                peer_key,
+                _secure_agg_round_id(task_id, epoch),
+            )
+            unmask_contributions[dropped_peer_id] = _signed_i64_to_bytes(contribution)
+
+        request = worker_pb2.UnmaskRequest(
+            worker_id=worker_id,
+            epoch=epoch,
+            unmask_seeds=unmask_contributions,
+            task_id=task_id,
+        )
+        return self._call_with_retry(
+            "reveal_unmask_shares",
+            lambda: self._stub.RevealUnmaskShares(
+                request,
+                **self._rpc_call_kwargs(),
             ),
         )
 
@@ -282,6 +344,12 @@ class AggregatorClient:
             return False
         return code in self._RETRYABLE_GRPC_CODES
 
+    def _rpc_call_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"timeout": self._rpc_timeout_seconds}
+        if self._auth_metadata is not None:
+            kwargs["metadata"] = self._auth_metadata
+        return kwargs
+
     def _cleanup_session_state(self, current_epoch: int) -> None:
         cutoff = current_epoch - self._session_retention_epochs
         if cutoff < 0:
@@ -301,6 +369,7 @@ class FLWorker:
             max_gradient_norm=config.privacy.max_gradient_norm,
             sigma=config.privacy.dp_sigma,
         )
+        self.dp_accountant = RDPAccountant()
         self.params = PublicParams.demo(config.privacy.crt_primes)
         self._vrf_keypair = _generate_vrf_keypair()
         vrf_pub = self._vrf_keypair[0] if sr25519 is not None else None
@@ -329,6 +398,25 @@ class FLWorker:
         self.params = params
         self.prover = self._build_prover()
 
+    def _record_privacy_spend(self) -> float:
+        projected_epsilon = self.dp_accountant.projected_epsilon(
+            additional_steps=1,
+            sigma=self.config.privacy.dp_sigma,
+            delta=self.config.privacy.dp_delta,
+            sampling_rate=self.config.privacy.dp_sampling_rate,
+        )
+        if projected_epsilon > self.config.privacy.dp_target_epsilon:
+            raise RuntimeError(
+                "privacy budget exhausted: projected epsilon "
+                f"{projected_epsilon:.6f} exceeds target "
+                f"{self.config.privacy.dp_target_epsilon:.6f}"
+            )
+        self.dp_accountant.record_step(
+            sigma=self.config.privacy.dp_sigma,
+            sampling_rate=self.config.privacy.dp_sampling_rate,
+        )
+        return projected_epsilon
+
     def process_round(
         self,
         gradient_norm: float,
@@ -339,12 +427,21 @@ class FLWorker:
         num_steps: int | None = None,
         loss: float = 0.0,
     ) -> WorkerResult:
+        self._record_privacy_spend()
         privatized_norm, dp_seed = self.dp.privatize_norm(gradient_norm)
+        proof_context = ProofContext(
+            task_id=self.config.chain.task_id,
+            epoch=epoch,
+            shard_index=shard_index,
+            worker=self.chain_client.proof_worker_bytes(self.config.worker.worker_id),
+            model_hash=_model_hash_bytes(self.config.chain.model_hash),
+        )
         bundle = self.prover.commit_and_prove(
             gradient_norm=privatized_norm,
             shard_index=shard_index,
             dp_noise_seed=dp_seed,
             dp_sigma=self.config.privacy.dp_sigma,
+            proof_context=proof_context,
         )
         submission_index = self.chain_client.submit_commitment(
             self.config.chain.task_id,
@@ -515,6 +612,7 @@ def _bundle_to_proto_commitment(
         dp_noise_commitment=bytes.fromhex(bundle.dp_noise_commitment),
         vrf_output=flchain_pb2.VrfOutputData(output=b"\x00" * 32, proof=b""),
         model_hash=model_hash,
+        proof_worker=bundle.proof_context.worker if bundle.proof_context else b"",
     )
 
 
@@ -523,8 +621,34 @@ def _int_to_bytes(value: int) -> bytes:
     return value.to_bytes(width, "big")
 
 
+def _model_hash_bytes(value: str) -> bytes:
+    normalized = value[2:] if value.startswith("0x") else value
+    try:
+        raw = bytes.fromhex(normalized)
+    except ValueError:
+        raw = hashlib.sha256(value.encode()).digest()
+    if len(raw) != 32:
+        raw = hashlib.sha256(raw).digest()
+    return raw
+
+
 def _bytes_to_int(value: bytes | bytearray | memoryview) -> int:
     return int.from_bytes(bytes(value), "big")
+
+
+def _signed_i64_to_bytes(value: int) -> bytes:
+    if value < -(2**63) or value > 2**63 - 1:
+        raise OverflowError("unmask contribution out of signed 64-bit range")
+    return value.to_bytes(8, "big", signed=True)
+
+
+def _secure_agg_round_id(task_id: int, epoch: int) -> int:
+    digest = hashlib.sha256(
+        b"flchain-secagg-round-v1"
+        + int(task_id).to_bytes(8, "big")
+        + int(epoch).to_bytes(8, "big")
+    ).digest()
+    return int.from_bytes(digest[:8], "big")
 
 
 def _mapping_get(value: Any, key: str) -> Any:
@@ -620,17 +744,34 @@ def _normalize_grpc_target(target: str) -> str:
     return target.removeprefix("http://").removeprefix("https://")
 
 
+def _allow_insecure_grpc_target(target: str) -> bool:
+    host = target.rsplit(":", 1)[0].strip("[]")
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    if os.getenv("FLCHAIN_ALLOW_INSECURE_GRPC", "0") == "1":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _select_secure_agg_protocol(protocol: str | None) -> str:
     requested = (protocol or "dh").strip().lower()
     if requested not in {"dh", "simple"}:
         raise ValueError(f"unsupported secure aggregation protocol: {requested}")
     if requested == "simple":
+        if os.getenv("FLCHAIN_ALLOW_SIMPLE_AGG", "0") != "1":
+            raise ValueError("simple secure aggregation is disabled unless FLCHAIN_ALLOW_SIMPLE_AGG=1")
         return "simple"
 
     try:
         DHMaskingProtocol.generate_keypair()
-    except ImportError:
-        return "simple"
+    except ImportError as exc:
+        raise ImportError(
+            "DH secure aggregation requires cryptography or the Rust privacy backend; "
+            "pass secure_agg_protocol='simple' only for local tests"
+        ) from exc
     return "dh"
 
 
@@ -703,10 +844,20 @@ def build_demo_trainer(
 def _build_chain_client(config: FLConfig, chain_backend: str):
     if chain_backend == "substrate":
         auto_seal = os.getenv("CHAIN_AUTO_SEAL", "0") != "0"
+        signer_uri = os.getenv("CHAIN_SIGNER_URI")
+        sudo_uri = os.getenv("CHAIN_SUDO_URI")
+        if not signer_uri:
+            raise RuntimeError("CHAIN_SIGNER_URI is required for substrate backend")
+        if sudo_uri is None:
+            sudo_uri = signer_uri
+        if os.getenv("CHAIN_ALLOW_DEV_KEYS", "0") != "1":
+            for label, value in {"CHAIN_SIGNER_URI": signer_uri, "CHAIN_SUDO_URI": sudo_uri}.items():
+                if value in {"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"}:
+                    raise RuntimeError(f"{label} uses a public dev key; set CHAIN_ALLOW_DEV_KEYS=1 only for local tests")
         return SubstrateRPCClient(
             config.chain.rpc_url,
-            signer_uri=os.getenv("CHAIN_SIGNER_URI", "//Alice"),
-            sudo_uri=os.getenv("CHAIN_SUDO_URI", "//Alice"),
+            signer_uri=signer_uri,
+            sudo_uri=sudo_uri,
             auto_seal=auto_seal,
             max_retries=int(os.getenv("CHAIN_MAX_RETRIES", "3")),
             initial_backoff_seconds=float(os.getenv("CHAIN_INITIAL_BACKOFF_SECONDS", "0.25")),
@@ -766,6 +917,8 @@ def main() -> int:
             backoff_multiplier=float(os.getenv("AGGREGATOR_BACKOFF_MULTIPLIER", "2.0")),
             max_backoff_seconds=float(os.getenv("AGGREGATOR_MAX_BACKOFF_SECONDS", "2.0")),
             session_retention_epochs=int(os.getenv("SESSION_RETENTION_EPOCHS", "2")),
+            auth_token=os.getenv("AGGREGATOR_AUTH_TOKEN"),
+            max_message_bytes=int(os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(4 * 1024 * 1024))),
         )
         aggregator_client.wait_until_ready(timeout=aggregator_ready_timeout)
 

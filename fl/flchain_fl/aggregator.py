@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent import futures
 import hashlib
+import hmac
 from dataclasses import dataclass
 import os
 from threading import Lock
@@ -10,7 +11,7 @@ from typing import Any
 
 from .ipfs_client import IPFSClient, LocalFileStorage
 from .model_sharding import ModelShard, shard_for_index
-from .vss_prover import CommitmentBundle, ModProof, PublicParams, RangeProof
+from .vss_prover import CommitmentBundle, ModProof, ProofContext, PublicParams, RangeProof
 
 try:
     import grpc
@@ -23,6 +24,21 @@ else:  # pragma: no cover - import guard for environments without grpcio
     flchain_pb2 = None
     worker_pb2 = None
     worker_pb2_grpc = None
+
+
+MAX_WORKER_ID_LEN = 128
+MAX_WORKERS_PER_EPOCH = int(os.getenv("AGGREGATOR_MAX_WORKERS_PER_EPOCH", "1024"))
+MAX_SUBMISSIONS_PER_ROUND = int(os.getenv("AGGREGATOR_MAX_SUBMISSIONS_PER_ROUND", "1024"))
+MAX_TASK_ID = 2**64 - 1
+MAX_EPOCH = 2**32 - 1
+MAX_NUM_SAMPLES = 10_000_000
+MAX_TRAIN_STEPS = 1_000_000
+MAX_QUANTIZED_NORM = 2**128 - 1
+MAX_MODEL_HASH_LEN = 256
+MAX_MODEL_CID_LEN = 512
+DEFAULT_MAX_GRPC_MESSAGE_BYTES = int(
+    os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(4 * 1024 * 1024))
+)
 
 
 @dataclass(slots=True)
@@ -50,10 +66,14 @@ class SecureAggregator:
         checkpoint_store: Any | None = None,
         checkpoint_retention: int = 5,
         pin_checkpoints: bool = True,
+        secure_agg_protocol: str = "dh",
+        max_submissions_per_round: int = MAX_SUBMISSIONS_PER_ROUND,
     ) -> None:
         self._checkpoint_store = checkpoint_store
         self._checkpoint_retention = checkpoint_retention
         self._pin_checkpoints = pin_checkpoints
+        self._secure_agg_protocol = _select_secure_agg_protocol(secure_agg_protocol)
+        self._max_submissions_per_round = max(1, int(max_submissions_per_round))
         self._checkpoint_history: dict[int, dict[int, str]] = {}
         self._checkpoint_lock = Lock()
 
@@ -67,6 +87,10 @@ class SecureAggregator:
         metadata: dict[str, Any] | None = None,
         persist_checkpoint: bool | None = None,
     ) -> AggregatedResult:
+        _validate_uint_range(task_id, "task_id", 0, MAX_TASK_ID)
+        if epoch is not None:
+            _validate_uint_range(epoch, "epoch", 0, MAX_EPOCH)
+        submissions = self._validate_submissions(submissions)
         if not submissions:
             result = AggregatedResult(
                 task_id=task_id,
@@ -115,6 +139,54 @@ class SecureAggregator:
             )
         return result
 
+    def _validate_submissions(self, submissions: list[dict]) -> list[dict[str, Any]]:
+        if len(submissions) > self._max_submissions_per_round:
+            raise ValueError("round submission limit exceeded")
+
+        seen_workers: set[str] = set()
+        masked_mode: bool | None = None
+        validated: list[dict[str, Any]] = []
+        for submission in submissions:
+            if not isinstance(submission, dict):
+                raise TypeError("submission must be a mapping")
+            worker_id = str(submission.get("worker_id", ""))
+            _validate_worker_id_value(worker_id)
+            if worker_id in seen_workers:
+                raise ValueError(f"duplicate submission for worker {worker_id}")
+            seen_workers.add(worker_id)
+
+            num_samples = _validate_uint_range(
+                submission.get("num_samples"),
+                "num_samples",
+                1,
+                MAX_NUM_SAMPLES,
+            )
+            has_masked_norm = "masked_norm" in submission
+            if masked_mode is None:
+                masked_mode = has_masked_norm
+            elif masked_mode != has_masked_norm:
+                raise ValueError("cannot mix masked and unmasked submissions in one aggregate")
+
+            normalized = dict(submission)
+            normalized["worker_id"] = worker_id
+            normalized["num_samples"] = num_samples
+            if has_masked_norm:
+                normalized["masked_norm"] = _validate_int_range(
+                    submission.get("masked_norm"),
+                    "masked_norm",
+                    -(2**63),
+                    2**63 - 1,
+                )
+            else:
+                normalized["quantized_norm"] = _validate_uint_range(
+                    submission.get("quantized_norm"),
+                    "quantized_norm",
+                    0,
+                    MAX_QUANTIZED_NORM,
+                )
+            validated.append(normalized)
+        return validated
+
     def persist_checkpoint(
         self,
         *,
@@ -127,6 +199,9 @@ class SecureAggregator:
     ) -> str:
         if self._checkpoint_store is None:
             raise RuntimeError("checkpoint persistence is not configured")
+        _validate_uint_range(task_id, "task_id", 0, MAX_TASK_ID)
+        _validate_uint_range(epoch, "epoch", 0, MAX_EPOCH)
+        submissions = self._validate_submissions(submissions)
 
         checkpoint = {
             "task_id": task_id,
@@ -222,20 +297,34 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         session_retention_epochs: int = 2,
         model_layers: int = 0,
         model_cid: str = "",
+        secure_agg_protocol: str = "dh",
+        auth_token: str | None = None,
     ) -> None:
         self.public_params = public_params or PublicParams.demo((59, 61, 67, 71))
-        self.min_steps = min_steps
-        self._secure_aggregator = secure_aggregator or SecureAggregator()
+        self.min_steps = _validate_uint_range(min_steps, "min_steps", 1, MAX_TRAIN_STEPS)
+        self._secure_agg_protocol = _select_secure_agg_protocol(secure_agg_protocol)
+        self._secure_aggregator = secure_aggregator or SecureAggregator(
+            secure_agg_protocol=self._secure_agg_protocol,
+        )
         self._session_retention_epochs = max(1, session_retention_epochs)
         self._model_layers = max(0, model_layers)
+        if len(model_cid) > MAX_MODEL_CID_LEN:
+            raise ValueError("model_cid is too long")
         self._model_cid = model_cid
+        self._auth_token = auth_token or os.getenv("AGGREGATOR_AUTH_TOKEN")
         self._lock = Lock()
+        self._max_seen_epoch = -1
         self._workers_by_epoch: dict[int, dict[str, RegisteredWorker]] = {}
         self._submissions_by_round: dict[tuple[int, int], dict[str, dict[str, Any]]] = {}
+        self._chunks_by_round: dict[tuple[int, int], dict[str, dict[int, dict[str, Any]]]] = {}
+        self._sketch_openings_by_round: dict[tuple[int, int], dict[str, dict[str, Any]]] = {}
         self._public_keys_by_epoch: dict[int, dict[str, bytes]] = {}
-        self._unmask_shares_by_epoch: dict[int, dict[str, dict[str, bytes]]] = {}
+        self._unmask_shares_by_round: dict[tuple[int, int], dict[str, dict[str, int]]] = {}
 
     def Register(self, request, context):  # noqa: N802
+        self._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
         cap = request.capability
         if cap.gpu_memory_gb < 0 or cap.gpu_memory_gb > 1024:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "gpu_memory_gb out of range [0, 1024]")
@@ -247,24 +336,27 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "max_concurrent_shards out of range [1, 256]")
 
         with self._lock:
-            self._cleanup_epoch_state_locked(request.epoch)
+            self._prepare_epoch_locked(request.epoch, context)
             workers = self._workers_by_epoch.setdefault(request.epoch, {})
             existing = workers.get(request.worker_id)
-            assignment_index = (
-                existing.assignment_index if existing is not None else len(workers)
-            )
-            workers[request.worker_id] = RegisteredWorker(
-                worker_id=request.worker_id,
-                epoch=request.epoch,
-                assignment_index=assignment_index,
-                capability={
-                    "gpu_memory_gb": request.capability.gpu_memory_gb,
-                    "bandwidth_mbps": request.capability.bandwidth_mbps,
-                    "reliability_bps": request.capability.reliability_bps,
-                    "max_concurrent_shards": request.capability.max_concurrent_shards,
-                    "active": request.capability.active,
-                },
-            )
+            if existing is not None:
+                assignment_index = existing.assignment_index
+            else:
+                if len(workers) >= MAX_WORKERS_PER_EPOCH:
+                    context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "epoch worker limit reached")
+                assignment_index = len(workers)
+                workers[request.worker_id] = RegisteredWorker(
+                    worker_id=request.worker_id,
+                    epoch=request.epoch,
+                    assignment_index=assignment_index,
+                    capability={
+                        "gpu_memory_gb": request.capability.gpu_memory_gb,
+                        "bandwidth_mbps": request.capability.bandwidth_mbps,
+                        "reliability_bps": request.capability.reliability_bps,
+                        "max_concurrent_shards": request.capability.max_concurrent_shards,
+                        "active": request.capability.active,
+                    },
+                )
             peer_ids = [worker_id for worker_id in workers if worker_id != request.worker_id]
             shard = self._shard_for_assignment(assignment_index)
 
@@ -292,16 +384,36 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         )
 
     def Heartbeat(self, request, context):  # noqa: N802
+        self._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        _validate_uint_range(request.current_step, "current_step", 0, MAX_TRAIN_STEPS, context)
+        with self._lock:
+            self._prepare_epoch_locked(request.epoch, context)
+            workers = self._workers_by_epoch.get(request.epoch, {})
+            if request.worker_id not in workers:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
         return worker_pb2.HeartbeatAck(
             continue_training=True,
             updated_min_steps=self.min_steps,
         )
 
     def SubmitMaskedGradient(self, request, context):  # noqa: N802
-        if request.num_samples < 0 or request.num_samples > 10_000_000:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "num_samples out of range [0, 10_000_000]")
-        if request.masked_norm < -(2**63) or request.masked_norm > (2**63 - 1):
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "masked_norm out of signed 64-bit range")
+        self._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        _validate_uint_range(request.num_samples, "num_samples", 1, MAX_NUM_SAMPLES, context)
+        _validate_int_range(request.masked_norm, "masked_norm", -(2**63), 2**63 - 1, context)
+        _validate_uint_range(
+            request.commitment.gradient_norm_quantized,
+            "gradient_norm_quantized",
+            0,
+            MAX_QUANTIZED_NORM,
+            context,
+        )
+        if len(request.commitment.model_hash) > MAX_MODEL_HASH_LEN:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "model_hash is too long")
         if request.commitment.worker_id != request.worker_id:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "commitment worker_id mismatch")
         if request.commitment.task_id != request.task_id:
@@ -315,15 +427,73 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 grpc.StatusCode.INVALID_ARGUMENT,
                 f"commitment num_steps below minimum {self.min_steps}",
             )
+        if request.commitment.num_steps > MAX_TRAIN_STEPS:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "commitment num_steps out of range")
+        if (
+            len(request.commitment.dp_noise_commitment) != 32
+            or set(bytes(request.commitment.dp_noise_commitment)) == {0}
+        ):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "DP noise commitment is missing or invalid")
+        if not _allow_external_proof_worker():
+            expected_worker = _expected_proof_worker_bytes(request.worker_id)
+            if bytes(request.commitment.proof_worker) != expected_worker:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "proof_worker does not match worker_id")
+
+        key = (request.task_id, request.epoch)
+        with self._lock:
+            self._prepare_epoch_locked(request.epoch, context)
+            workers = self._workers_by_epoch.get(request.epoch, {})
+            worker_record = workers.get(request.worker_id)
+            if worker_record is None:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
+            expected_shard = self._expected_shard_index(worker_record.assignment_index)
+            if request.commitment.shard_index != expected_shard:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"commitment shard_index mismatch: expected {expected_shard}",
+                )
+            if self._secure_agg_protocol == "dh":
+                keys = self._public_keys_by_epoch.get(request.epoch, {})
+                if request.worker_id not in keys:
+                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker DH key share is missing")
+                missing_peer_keys = sorted(
+                    worker_id
+                    for worker_id in workers
+                    if worker_id != request.worker_id and worker_id not in keys
+                )
+                if missing_peer_keys:
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"peer DH key shares are missing: {', '.join(missing_peer_keys)}",
+                    )
+            submissions = self._submissions_by_round.setdefault(key, {})
+            if len(submissions) >= MAX_SUBMISSIONS_PER_ROUND and request.worker_id not in submissions:
+                context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "round submission limit reached")
+            existing_submission = submissions.get(request.worker_id)
+            if existing_submission is not None:
+                if _same_submission(request, existing_submission):
+                    return worker_pb2.MaskedGradientResponse(
+                        accepted=True,
+                        total_received=len(submissions),
+                    )
+                context.abort(grpc.StatusCode.ALREADY_EXISTS, "worker already submitted for this round")
 
         verified, reason = _verify_proto_commitment(request.commitment, self.public_params)
         if not verified:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, reason)
 
-        key = (request.task_id, request.epoch)
         with self._lock:
-            self._cleanup_epoch_state_locked(request.epoch)
             submissions = self._submissions_by_round.setdefault(key, {})
+            if len(submissions) >= MAX_SUBMISSIONS_PER_ROUND and request.worker_id not in submissions:
+                context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "round submission limit reached")
+            existing_submission = submissions.get(request.worker_id)
+            if existing_submission is not None:
+                if _same_submission(request, existing_submission):
+                    return worker_pb2.MaskedGradientResponse(
+                        accepted=True,
+                        total_received=len(submissions),
+                    )
+                context.abort(grpc.StatusCode.ALREADY_EXISTS, "worker already submitted for this round")
             submissions[request.worker_id] = {
                 "worker_id": request.worker_id,
                 "task_id": request.task_id,
@@ -332,6 +502,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "quantized_norm": request.commitment.gradient_norm_quantized,
                 "num_samples": request.num_samples,
                 "commitment": request.commitment,
+                "commitment_bytes": _proto_bytes(request.commitment),
                 "verified": True,
             }
             total_received = len(submissions)
@@ -341,13 +512,130 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             total_received=total_received,
         )
 
+    def SubmitGradientChunk(self, request, context):  # noqa: N802
+        self._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        _validate_uint_range(request.shard_index, "shard_index", 0, 2**16 - 1, context)
+        _validate_uint_range(request.chunk_index, "chunk_index", 0, 2**32 - 1, context)
+        if not request.masked_chunk:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "masked_chunk is required")
+        if len(request.payload_hash) != 32:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "payload_hash must be 32 bytes")
+        if not request.commitment_ref or len(request.commitment_ref) > 128:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "commitment_ref length is invalid")
+
+        key = (int(request.task_id), int(request.epoch))
+        with self._lock:
+            self._prepare_epoch_locked(request.epoch, context)
+            workers = self._workers_by_epoch.get(request.epoch, {})
+            worker_record = workers.get(request.worker_id)
+            if worker_record is None:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
+            expected_shard = self._expected_shard_index(worker_record.assignment_index)
+            if int(request.shard_index) != expected_shard:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"chunk shard_index mismatch: expected {expected_shard}",
+                )
+
+            worker_chunks = self._chunks_by_round.setdefault(key, {}).setdefault(request.worker_id, {})
+            existing = worker_chunks.get(int(request.chunk_index))
+            chunk_record = {
+                "worker_id": request.worker_id,
+                "task_id": int(request.task_id),
+                "epoch": int(request.epoch),
+                "shard_index": int(request.shard_index),
+                "chunk_index": int(request.chunk_index),
+                "masked_chunk": bytes(request.masked_chunk),
+                "payload_hash": bytes(request.payload_hash),
+                "commitment_ref": bytes(request.commitment_ref),
+            }
+            if existing is not None:
+                if existing == chunk_record:
+                    return worker_pb2.GradientChunkResponse(
+                        accepted=True,
+                        chunks_received=len(worker_chunks),
+                    )
+                context.abort(grpc.StatusCode.ALREADY_EXISTS, "chunk already submitted")
+            worker_chunks[int(request.chunk_index)] = chunk_record
+            chunks_received = len(worker_chunks)
+
+        return worker_pb2.GradientChunkResponse(
+            accepted=True,
+            chunks_received=chunks_received,
+        )
+
+    def SubmitSketchOpening(self, request, context):  # noqa: N802
+        self._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        opening = request.opening
+        if opening.worker_id != request.worker_id:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "opening worker_id mismatch")
+        if opening.task_id != request.task_id:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "opening task_id mismatch")
+        if opening.epoch != request.epoch:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "opening epoch mismatch")
+        if len(opening.update_root) != 32:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "opening update_root must be 32 bytes")
+        if len(opening.sketch_seed) != 32:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "opening sketch_seed must be 32 bytes")
+        if not opening.sketch_values:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "opening sketch_values are required")
+        if len(opening.openings) > MAX_SUBMISSIONS_PER_ROUND:
+            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "too many coordinate openings")
+
+        key = (int(request.task_id), int(request.epoch))
+        with self._lock:
+            self._prepare_epoch_locked(request.epoch, context)
+            workers = self._workers_by_epoch.get(request.epoch, {})
+            worker_record = workers.get(request.worker_id)
+            if worker_record is None:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
+            expected_shard = self._expected_shard_index(worker_record.assignment_index)
+            if int(opening.shard_index) != expected_shard:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"opening shard_index mismatch: expected {expected_shard}",
+                )
+
+            opening_bytes = _proto_bytes(opening)
+            openings = self._sketch_openings_by_round.setdefault(key, {})
+            existing = openings.get(request.worker_id)
+            if existing is not None:
+                if existing["opening_bytes"] == opening_bytes:
+                    return worker_pb2.SketchOpeningResponse(accepted=True)
+                context.abort(grpc.StatusCode.ALREADY_EXISTS, "sketch opening already submitted")
+            openings[request.worker_id] = {
+                "worker_id": request.worker_id,
+                "task_id": int(request.task_id),
+                "epoch": int(request.epoch),
+                "opening": opening,
+                "opening_bytes": opening_bytes,
+            }
+
+        return worker_pb2.SketchOpeningResponse(accepted=True)
+
     def ShareKey(self, request, context):  # noqa: N802
+        self._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        if self._secure_agg_protocol != "dh":
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DH key exchange is disabled")
         if not request.dh_public_key or len(request.dh_public_key) != 32:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "dh_public_key must be exactly 32 bytes")
 
         with self._lock:
-            self._cleanup_epoch_state_locked(request.epoch)
+            self._prepare_epoch_locked(request.epoch, context)
+            workers = self._workers_by_epoch.get(request.epoch, {})
+            if request.worker_id not in workers:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
             keys = self._public_keys_by_epoch.setdefault(request.epoch, {})
+            if request.worker_id in keys and keys[request.worker_id] != request.dh_public_key:
+                context.abort(grpc.StatusCode.ALREADY_EXISTS, "worker DH key share already registered")
             keys[request.worker_id] = request.dh_public_key
             peer_keys = {
                 worker_id: public_key
@@ -361,10 +649,57 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         )
 
     def RevealUnmaskShares(self, request, context):  # noqa: N802
+        self._authorize(context)
+        if self._secure_agg_protocol != "dh":
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DH unmasking is disabled")
+        if not _allow_insecure_unmask():
+            context.abort(
+                grpc.StatusCode.UNIMPLEMENTED,
+                "dropout unmask shares require authenticated seed-share verification",
+            )
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        if len(request.unmask_seeds) > MAX_WORKERS_PER_EPOCH:
+            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "too many unmask shares")
+        round_key = (int(request.task_id), int(request.epoch))
         with self._lock:
-            self._cleanup_epoch_state_locked(request.epoch)
-            epoch_shares = self._unmask_shares_by_epoch.setdefault(request.epoch, {})
-            epoch_shares[request.worker_id] = dict(request.unmask_seeds)
+            self._prepare_epoch_locked(request.epoch, context)
+            workers = self._workers_by_epoch.get(request.epoch, {})
+            if request.worker_id not in workers:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
+            keys = self._public_keys_by_epoch.get(request.epoch, {})
+            if request.worker_id not in keys:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker DH key share is missing")
+            submissions = self._submissions_by_round.get(round_key, {})
+            if request.worker_id not in submissions:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "only submitted survivors can reveal dropout unmask shares",
+                )
+            parsed: dict[str, int] = {}
+            for dropped_peer_id, raw in request.unmask_seeds.items():
+                _validate_worker_id(dropped_peer_id, context)
+                if dropped_peer_id == request.worker_id:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, "worker cannot unmask itself")
+                if dropped_peer_id not in workers:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"unknown dropped peer: {dropped_peer_id}")
+                if dropped_peer_id in submissions:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        f"peer has already submitted and is not dropped: {dropped_peer_id}",
+                    )
+                if dropped_peer_id not in keys:
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"dropped peer DH key share is missing: {dropped_peer_id}",
+                    )
+                try:
+                    parsed[dropped_peer_id] = _signed_i64_from_bytes(raw)
+                except ValueError as exc:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            round_shares = self._unmask_shares_by_round.setdefault(round_key, {})
+            round_shares[request.worker_id] = parsed
 
         return worker_pb2.UnmaskResponse(accepted=True)
 
@@ -381,8 +716,32 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         metadata: dict[str, Any] | None = None,
         persist_checkpoint: bool | None = None,
     ) -> AggregatedResult:
+        _validate_uint_range(task_id, "task_id", 0, MAX_TASK_ID)
+        _validate_uint_range(epoch, "epoch", 0, MAX_EPOCH)
         submissions = self.submissions_for(task_id, epoch)
-        return self._secure_aggregator.aggregate(
+        if self._secure_agg_protocol == "dh":
+            with self._lock:
+                registered = set(self._workers_by_epoch.get(epoch, {}))
+                submitted = {str(submission["worker_id"]) for submission in submissions}
+                unmask_shares = {
+                    worker_id: dict(shares)
+                    for worker_id, shares in self._unmask_shares_by_round.get((task_id, epoch), {}).items()
+                }
+            missing = sorted(registered - submitted)
+            if registered and len(submitted) < _minimum_survivors(len(registered)):
+                raise RuntimeError(
+                    "cannot aggregate DH-masked round below dropout threshold: "
+                    f"{len(submitted)}/{len(registered)} submitted"
+                )
+            if missing and submissions:
+                recovery = _dropout_recovery_mask(
+                    submitted=submitted,
+                    missing=set(missing),
+                    unmask_shares=unmask_shares,
+                )
+                submissions = [dict(submission) for submission in submissions]
+                submissions[0]["masked_norm"] = int(submissions[0]["masked_norm"]) - recovery
+        result = self._secure_aggregator.aggregate(
             task_id=task_id,
             submissions=submissions,
             epoch=epoch,
@@ -390,6 +749,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             metadata=metadata,
             persist_checkpoint=persist_checkpoint,
         )
+        with self._lock:
+            self._submissions_by_round.pop((task_id, epoch), None)
+            self._unmask_shares_by_round.pop((task_id, epoch), None)
+        return result
 
     def latest_checkpoint_cid(self, task_id: int) -> str | None:
         return self._secure_aggregator.latest_checkpoint_cid(task_id)
@@ -408,8 +771,27 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 },
             }
 
-    def _cleanup_epoch_state_locked(self, current_epoch: int) -> None:
-        cutoff = current_epoch - self._session_retention_epochs
+    def _authorize(self, context) -> None:
+        if not self._auth_token:
+            return
+        metadata = {
+            key.lower(): value
+            for key, value in (context.invocation_metadata() or [])
+        }
+        supplied = metadata.get("authorization", "")
+        expected = f"Bearer {self._auth_token}"
+        if not hmac.compare_digest(supplied, expected):
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, "missing or invalid aggregator auth token")
+
+    def _prepare_epoch_locked(self, epoch: int, context) -> None:
+        self._max_seen_epoch = max(self._max_seen_epoch, int(epoch))
+        self._cleanup_epoch_state_locked()
+        cutoff = self._max_seen_epoch - self._session_retention_epochs
+        if cutoff >= 0 and int(epoch) <= cutoff:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, "epoch is outside retained session window")
+
+    def _cleanup_epoch_state_locked(self) -> None:
+        cutoff = self._max_seen_epoch - self._session_retention_epochs
         if cutoff < 0:
             return
 
@@ -417,10 +799,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._workers_by_epoch.pop(epoch, None)
         for epoch in [epoch for epoch in self._public_keys_by_epoch if epoch <= cutoff]:
             self._public_keys_by_epoch.pop(epoch, None)
-        for epoch in [epoch for epoch in self._unmask_shares_by_epoch if epoch <= cutoff]:
-            self._unmask_shares_by_epoch.pop(epoch, None)
+        for round_key in [key for key in self._unmask_shares_by_round if key[1] <= cutoff]:
+            self._unmask_shares_by_round.pop(round_key, None)
         for round_key in [key for key in self._submissions_by_round if key[1] <= cutoff]:
             self._submissions_by_round.pop(round_key, None)
+        for round_key in [key for key in self._chunks_by_round if key[1] <= cutoff]:
+            self._chunks_by_round.pop(round_key, None)
+        for round_key in [key for key in self._sketch_openings_by_round if key[1] <= cutoff]:
+            self._sketch_openings_by_round.pop(round_key, None)
 
     def _shard_for_assignment(self, assignment_index: int) -> ModelShard | None:
         return shard_for_index(
@@ -430,11 +816,17 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             model_cid=self._model_cid,
         )
 
+    def _expected_shard_index(self, assignment_index: int) -> int:
+        shard = self._shard_for_assignment(assignment_index)
+        if shard is not None:
+            return int(shard.shard_index)
+        return assignment_index % max(1, len(self.public_params.crt_primes))
+
 
 class AggregatorGrpcServer:
     def __init__(
         self,
-        host: str = "0.0.0.0",
+        host: str = "127.0.0.1",
         port: int = 8080,
         *,
         public_params: PublicParams | None = None,
@@ -447,9 +839,19 @@ class AggregatorGrpcServer:
         session_retention_epochs: int = 2,
         model_layers: int = 0,
         model_cid: str = "",
+        secure_agg_protocol: str = "dh",
+        auth_token: str | None = None,
+        max_message_bytes: int = DEFAULT_MAX_GRPC_MESSAGE_BYTES,
     ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to start the aggregator server")
+
+        effective_auth_token = auth_token or os.getenv("AGGREGATOR_AUTH_TOKEN")
+        if not _is_loopback_bind(host) and not effective_auth_token and not _allow_unauthenticated_grpc():
+            raise ValueError(
+                "non-loopback aggregator binds require AGGREGATOR_AUTH_TOKEN unless "
+                "FLCHAIN_ALLOW_UNAUTHENTICATED_GRPC=1"
+            )
 
         self._service = AggregatorWorkerService(
             public_params=public_params,
@@ -457,12 +859,22 @@ class AggregatorGrpcServer:
             secure_aggregator=SecureAggregator(
                 checkpoint_store=checkpoint_store,
                 checkpoint_retention=checkpoint_retention,
+                secure_agg_protocol=secure_agg_protocol,
             ),
             session_retention_epochs=session_retention_epochs,
             model_layers=model_layers,
             model_cid=model_cid,
+            secure_agg_protocol=secure_agg_protocol,
+            auth_token=effective_auth_token,
         )
-        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=max_workers))
+        max_message_bytes = max(1024, int(max_message_bytes))
+        self._server = grpc.server(
+            futures.ThreadPoolExecutor(max_workers=max_workers),
+            options=[
+                ("grpc.max_receive_message_length", max_message_bytes),
+                ("grpc.max_send_message_length", max_message_bytes),
+            ],
+        )
         worker_pb2_grpc.add_WorkerServiceServicer_to_server(self._service, self._server)
 
         if tls_cert_path and tls_key_path:
@@ -473,6 +885,10 @@ class AggregatorGrpcServer:
             credentials = grpc.ssl_server_credentials([(key, cert)])
             self._bound_port = self._server.add_secure_port(f"{host}:{port}", credentials)
         else:
+            if not _allow_insecure_grpc_bind(host):
+                raise ValueError(
+                    "plain gRPC may only bind to loopback unless FLCHAIN_ALLOW_INSECURE_GRPC=1"
+                )
             self._bound_port = self._server.add_insecure_port(f"{host}:{port}")
 
     @property
@@ -503,13 +919,178 @@ def _bytes_to_int(value: bytes | bytearray | memoryview) -> int:
     return int.from_bytes(bytes(value), "big")
 
 
+def _signed_i64_from_bytes(value: bytes | bytearray | memoryview) -> int:
+    raw = bytes(value)
+    if len(raw) != 8:
+        raise ValueError("unmask contribution must be exactly 8 bytes")
+    return int.from_bytes(raw, "big", signed=True)
+
+
+def _proto_bytes(message) -> bytes:
+    try:
+        return message.SerializeToString(deterministic=True)
+    except TypeError:
+        return message.SerializeToString()
+
+
+def _same_submission(request, existing: dict[str, Any]) -> bool:
+    existing_commitment = existing.get("commitment_bytes")
+    if existing_commitment is None and existing.get("commitment") is not None:
+        existing_commitment = _proto_bytes(existing["commitment"])
+    return (
+        existing.get("worker_id") == request.worker_id
+        and existing.get("task_id") == request.task_id
+        and existing.get("epoch") == request.epoch
+        and existing.get("masked_norm") == request.masked_norm
+        and existing.get("num_samples") == request.num_samples
+        and existing_commitment == _proto_bytes(request.commitment)
+    )
+
+
+def _validate_worker_id(worker_id: str, context) -> None:
+    try:
+        _validate_worker_id_value(worker_id)
+    except ValueError as exc:
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+
+
+def _validate_worker_id_value(worker_id: str) -> None:
+    if not isinstance(worker_id, str) or not worker_id or len(worker_id) > MAX_WORKER_ID_LEN:
+        raise ValueError("worker_id length is invalid")
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in worker_id):
+        raise ValueError("worker_id must be printable ASCII")
+
+
+def _validate_uint_range(
+    value: Any,
+    name: str,
+    minimum: int,
+    maximum: int,
+    context=None,
+) -> int:
+    return _validate_int_range(value, name, minimum, maximum, context)
+
+
+def _validate_int_range(
+    value: Any,
+    name: str,
+    minimum: int,
+    maximum: int,
+    context=None,
+) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        if context is not None:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{name} must be an integer")
+        raise ValueError(f"{name} must be an integer")
+    if parsed < minimum or parsed > maximum:
+        message = f"{name} out of range [{minimum}, {maximum}]"
+        if context is not None:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, message)
+        raise ValueError(message)
+    return parsed
+
+
+def _allow_legacy_vss() -> bool:
+    return os.getenv("FLCHAIN_ALLOW_LEGACY_VSS", "0") == "1"
+
+
+def _allow_insecure_unmask() -> bool:
+    return os.getenv("FLCHAIN_ALLOW_INSECURE_UNMASK", "0") == "1"
+
+
+def _allow_external_proof_worker() -> bool:
+    return os.getenv("FLCHAIN_ALLOW_EXTERNAL_PROOF_WORKER", "0") == "1"
+
+
+def _allow_unauthenticated_grpc() -> bool:
+    return os.getenv("FLCHAIN_ALLOW_UNAUTHENTICATED_GRPC", "0") == "1"
+
+
+def _allow_insecure_grpc_bind(host: str) -> bool:
+    if _is_loopback_bind(host):
+        return True
+    return os.getenv("FLCHAIN_ALLOW_INSECURE_GRPC", "0") == "1"
+
+
+def _is_loopback_bind(host: str) -> bool:
+    normalized = host.strip().lower()
+    if normalized in {"127.0.0.1", "localhost", "::1", "[::1]"}:
+        return True
+    return False
+
+
+def _expected_proof_worker_bytes(worker_id: str) -> bytes:
+    normalized = worker_id[2:] if worker_id.startswith("0x") else ""
+    if normalized and len(normalized) % 2 == 0:
+        try:
+            return bytes.fromhex(normalized)
+        except ValueError:
+            pass
+    return worker_id.encode("ascii")
+
+
+def _select_secure_agg_protocol(protocol: str) -> str:
+    requested = protocol.strip().lower()
+    if requested not in {"dh", "simple"}:
+        raise ValueError(f"unsupported secure aggregation protocol: {requested}")
+    if requested == "simple" and os.getenv("FLCHAIN_ALLOW_SIMPLE_AGG", "0") != "1":
+        raise ValueError("simple secure aggregation is disabled unless FLCHAIN_ALLOW_SIMPLE_AGG=1")
+    return requested
+
+
+def _minimum_survivors(total_workers: int) -> int:
+    if total_workers <= 0:
+        return 0
+    return max(1, (2 * total_workers + 2) // 3)
+
+
+def _dropout_recovery_mask(
+    *,
+    submitted: set[str],
+    missing: set[str],
+    unmask_shares: dict[str, dict[str, int]],
+) -> int:
+    missing_requirements: dict[str, list[str]] = {}
+    for worker_id in sorted(submitted):
+        shares = unmask_shares.get(worker_id, {})
+        missing_peers = [peer_id for peer_id in sorted(missing) if peer_id not in shares]
+        if missing_peers:
+            missing_requirements[worker_id] = missing_peers
+
+    if missing_requirements:
+        details = "; ".join(
+            f"{worker_id} missing {','.join(peer_ids)}"
+            for worker_id, peer_ids in missing_requirements.items()
+        )
+        raise RuntimeError(
+            "cannot aggregate DH-masked round until dropout unmask shares are revealed: "
+            f"{details}"
+        )
+
+    return sum(
+        int(unmask_shares[worker_id][peer_id])
+        for worker_id in sorted(submitted)
+        for peer_id in sorted(missing)
+    )
+
+
 def _biguint_bytes(value: int) -> bytes:
     return _int_to_bytes(value)
 
 
-def _hash_biguint_parts(domain: bytes, values: list[int], extra: list[bytes] | None = None) -> int:
+def _hash_biguint_parts(
+    domain: bytes,
+    values: list[int],
+    extra: list[bytes] | None = None,
+    proof_context: ProofContext | None = None,
+) -> int:
     hasher = hashlib.sha256()
     hasher.update(domain)
+    if proof_context is not None:
+        for raw in proof_context.transcript_parts():
+            hasher.update(raw)
     for value in values:
         hasher.update(_biguint_bytes(value))
     for raw in extra or []:
@@ -518,8 +1099,23 @@ def _hash_biguint_parts(domain: bytes, values: list[int], extra: list[bytes] | N
 
 
 def _verify_proto_commitment(commitment, params: PublicParams) -> tuple[bool, str]:
+    if not commitment.proof_worker:
+        return False, "proof_worker is required for context-bound VSS verification"
+    try:
+        proof_context = ProofContext(
+            task_id=int(commitment.task_id),
+            epoch=int(commitment.epoch),
+            shard_index=int(commitment.shard_index),
+            worker=bytes(commitment.proof_worker),
+            model_hash=_model_hash_bytes(commitment.model_hash),
+        )
+    except ValueError as exc:
+        return False, str(exc)
+
     range_kind = commitment.range_proof.WhichOneof("proof")
     if range_kind == "legacy":
+        if not _allow_legacy_vss():
+            return False, "legacy VSS proofs are disabled"
         bundle = CommitmentBundle(
             quantized_norm=int(commitment.gradient_norm_quantized),
             commitment=_bytes_to_int(commitment.gradient_commitment.value),
@@ -547,6 +1143,7 @@ def _verify_proto_commitment(commitment, params: PublicParams) -> tuple[bool, st
             ),
             dp_noise_commitment=bytes(commitment.dp_noise_commitment).hex(),
             shard_index=int(commitment.shard_index),
+            proof_context=proof_context,
         )
         return bundle.verify(params), "legacy VSS proof verification failed"
 
@@ -562,26 +1159,47 @@ def _verify_proto_commitment(commitment, params: PublicParams) -> tuple[bool, st
         return False, "mod proof claimed_value mismatch"
 
     commitment_value = _bytes_to_int(commitment.gradient_commitment.value)
-    if not _verify_boudot_range_proof(params, commitment_value, commitment.range_proof.boudot):
+    if not _verify_boudot_range_proof(
+        params,
+        commitment_value,
+        commitment.range_proof.boudot,
+        proof_context,
+    ):
         return False, "Boudot range proof verification failed"
     if (
         int(commitment.public_mod_proof.shard_prime) != int(params.lift_prime)
         or int(commitment.public_mod_proof.shard_residue) != claimed_value
     ):
         return False, "public mod proof metadata mismatch"
-    if not _verify_boudot_mod_proof(params, commitment_value, commitment.public_mod_proof):
+    if not _verify_boudot_mod_proof(
+        params,
+        commitment_value,
+        commitment.public_mod_proof,
+        proof_context,
+    ):
         return False, "public mod proof verification failed"
-    if not _verify_boudot_mod_proof(params, commitment_value, commitment.mod_proof):
+    if not _verify_boudot_mod_proof(
+        params,
+        commitment_value,
+        commitment.mod_proof,
+        proof_context,
+    ):
         return False, "Boudot mod proof verification failed"
     return True, ""
 
 
-def _verify_boudot_range_proof(params: PublicParams, commitment_value: int, proof) -> bool:
+def _verify_boudot_range_proof(
+    params: PublicParams,
+    commitment_value: int,
+    proof,
+    proof_context: ProofContext,
+) -> bool:
     if len(proof.lower) != 4 or len(proof.upper) != 4:
         return False
-    if not all(_verify_square_proof(params, aux) for aux in proof.lower):
+    claimed_value = int(proof.claimed_value)
+    if not all(_verify_square_proof(params, aux, proof_context, claimed_value) for aux in proof.lower):
         return False
-    if not all(_verify_square_proof(params, aux) for aux in proof.upper):
+    if not all(_verify_square_proof(params, aux, proof_context, claimed_value) for aux in proof.upper):
         return False
 
     modulus = params.rsa_modulus
@@ -599,14 +1217,22 @@ def _verify_boudot_range_proof(params: PublicParams, commitment_value: int, proo
             return False
         upper_product = (upper_product * _bytes_to_int(aux.value)) % modulus
 
-    commitment_inverse = pow(commitment_value, -1, modulus)
+    try:
+        commitment_inverse = pow(commitment_value, -1, modulus)
+    except ValueError:
+        return False
     upper_target = (
         pow(params.generator_g, params.p_min - 1, modulus) * commitment_inverse
     ) % modulus
     return upper_product == upper_target
 
 
-def _verify_square_proof(params: PublicParams, auxiliary_commitment) -> bool:
+def _verify_square_proof(
+    params: PublicParams,
+    auxiliary_commitment,
+    proof_context: ProofContext,
+    claimed_value: int,
+) -> bool:
     square_proof = auxiliary_commitment.square_proof
     commitment_value = _bytes_to_int(auxiliary_commitment.value)
     root_commitment = _bytes_to_int(square_proof.root_commitment)
@@ -627,11 +1253,13 @@ def _verify_square_proof(params: PublicParams, auxiliary_commitment) -> bool:
             params.rsa_modulus,
             params.generator_g,
             params.generator_h,
+            claimed_value,
             commitment_value,
             root_commitment,
             t_root,
             t_consistency,
         ],
+        proof_context=proof_context,
     )
 
     lhs_root = pow(params.generator_g, z_w, modulus)
@@ -650,6 +1278,7 @@ def _verify_boudot_mod_proof(
     params: PublicParams,
     commitment_value: int,
     proof,
+    proof_context: ProofContext,
 ) -> bool:
     shard_prime = int(proof.shard_prime)
     shard_residue = int(proof.shard_residue)
@@ -677,6 +1306,7 @@ def _verify_boudot_mod_proof(
             shard_prime.to_bytes(8, "big"),
             shard_residue.to_bytes(8, "big"),
         ],
+        proof_context=proof_context,
     )
 
     lhs = (
@@ -685,6 +1315,17 @@ def _verify_boudot_mod_proof(
     ) % params.rsa_modulus
     rhs = (commitment_t * pow(adjusted_commitment, challenge, params.rsa_modulus)) % params.rsa_modulus
     return lhs == rhs
+
+
+def _model_hash_bytes(value: str) -> bytes:
+    normalized = value[2:] if value.startswith("0x") else value
+    try:
+        raw = bytes.fromhex(normalized)
+    except ValueError:
+        raw = hashlib.sha256(value.encode()).digest()
+    if len(raw) != 32:
+        raw = hashlib.sha256(raw).digest()
+    return raw
 
 
 def _build_checkpoint_store() -> Any | None:
@@ -703,7 +1344,7 @@ def _build_checkpoint_store() -> Any | None:
 
 
 def main() -> int:
-    host = os.getenv("AGGREGATOR_HOST", "0.0.0.0")
+    host = os.getenv("AGGREGATOR_HOST", "127.0.0.1")
     port = int(os.getenv("AGGREGATOR_PORT", "8080"))
     min_steps = int(os.getenv("MIN_TRAIN_STEPS", "50"))
     tls_cert = os.getenv("TLS_CERT_PATH")
@@ -712,6 +1353,9 @@ def main() -> int:
     session_retention_epochs = int(os.getenv("SESSION_RETENTION_EPOCHS", "2"))
     model_layers = int(os.getenv("MODEL_LAYERS", "0"))
     model_cid = os.getenv("MODEL_CID", "")
+    secure_agg_protocol = os.getenv("SECURE_AGG_PROTOCOL", "dh")
+    auth_token = os.getenv("AGGREGATOR_AUTH_TOKEN")
+    max_message_bytes = int(os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(DEFAULT_MAX_GRPC_MESSAGE_BYTES)))
     checkpoint_store = _build_checkpoint_store()
 
     server = AggregatorGrpcServer(
@@ -725,6 +1369,9 @@ def main() -> int:
         session_retention_epochs=session_retention_epochs,
         model_layers=model_layers,
         model_cid=model_cid,
+        secure_agg_protocol=secure_agg_protocol,
+        auth_token=auth_token,
+        max_message_bytes=max_message_bytes,
     )
     bound_port = server.start()
     print(f"FLChain aggregator listening on {host}:{bound_port}", flush=True)

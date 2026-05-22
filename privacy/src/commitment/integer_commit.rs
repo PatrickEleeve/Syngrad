@@ -1,7 +1,7 @@
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 
-use crate::commitment::{mod_inverse, PublicParams};
+use crate::commitment::{PublicParams, mod_inverse};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IntegerCommitment {

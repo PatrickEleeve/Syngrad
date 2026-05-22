@@ -1,15 +1,17 @@
+use codec::Encode;
 use flchain_privacy::{
-    verify_mod_proof, verify_range_proof, AuxiliaryCommitment, IntegerCommitment, ModProof,
-    PublicParams, RangeProof, SquareProof,
+    AuxiliaryCommitment, IntegerCommitment, ModProof, ProofContext, PublicParams, RangeProof,
+    SquareProof, verify_mod_proof_with_context, verify_range_proof_with_context,
 };
 use flchain_task_registry::TrainingTaskData;
 use num_bigint::BigUint;
+use sp_runtime::Perbill;
 use sp_std::vec::Vec;
 use thiserror::Error;
 
 use crate::{
-    derive_vrf_output, evaluate, verify_vrf_proof, GradientCommitmentData, PublicParamsPayloadData,
-    VerificationContext, VerificationOutcome,
+    GradientCommitmentData, PublicParamsPayloadData, VerificationContext, VerificationOutcome,
+    verify_vrf_proof,
 };
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -20,6 +22,8 @@ pub enum VerificationError {
     InvalidBigUintEncoding,
     #[error("model hash does not match task")]
     ModelMismatch,
+    #[error("commitment epoch does not match task epoch")]
+    EpochMismatch,
     #[error("worker did not satisfy minimum training steps")]
     InsufficientSteps,
     #[error("unknown shard index")]
@@ -34,6 +38,8 @@ pub enum VerificationError {
     ModProofInvalid,
     #[error("public gradient norm lies outside Z_p0")]
     PublicValueOutOfRange,
+    #[error("DP attestation is missing or all-zero")]
+    DpAttestationInvalid,
     #[error("worker record is missing")]
     WorkerNotRegistered,
     #[error("commitment is a statistical anomaly")]
@@ -51,6 +57,7 @@ pub fn verify_commitment<AccountId, Bytes, Name, Primes>(
     context: &VerificationContext,
 ) -> Result<VerificationOutcome, VerificationError>
 where
+    AccountId: Encode,
     Bytes: AsRef<[u8]>,
     Primes: AsRef<[u64]>,
 {
@@ -93,8 +100,26 @@ where
     if commitment.model_hash != task.model_hash {
         return Err(VerificationError::ModelMismatch);
     }
+    if commitment.epoch != task.epoch {
+        return Err(VerificationError::EpochMismatch);
+    }
     if commitment.num_steps < context.min_train_steps.max(task.min_train_steps) {
         return Err(VerificationError::InsufficientSteps);
+    }
+    // DP attestation: must be non-zero and have sufficient entropy
+    if commitment.dp_noise_commitment.iter().all(|byte| *byte == 0) {
+        return Err(VerificationError::DpAttestationInvalid);
+    }
+    // Require at least 8 distinct byte values to prevent trivial attestations
+    let distinct_bytes: usize = {
+        let mut seen = [false; 256];
+        for byte in commitment.dp_noise_commitment.iter() {
+            seen[*byte as usize] = true;
+        }
+        seen.iter().filter(|&&b| b).count()
+    };
+    if distinct_bytes < 8 {
+        return Err(VerificationError::DpAttestationInvalid);
     }
 
     let shard_prime = *task
@@ -109,7 +134,15 @@ where
     if range_proof.claimed_value != expected_value {
         return Err(VerificationError::RangeProofMismatch);
     }
-    if !verify_range_proof(&params, &privacy_commitment, &range_proof) {
+    let proof_context = ProofContext::new(
+        context.task_id,
+        commitment.epoch,
+        commitment.shard_index,
+        commitment.worker.encode(),
+        task.model_hash,
+    );
+    if !verify_range_proof_with_context(&params, &privacy_commitment, &range_proof, &proof_context)
+    {
         return Err(VerificationError::RangeProofInvalid);
     }
 
@@ -120,16 +153,19 @@ where
     {
         return Err(VerificationError::ModProofMismatch);
     }
-    if !verify_mod_proof(&params, &privacy_commitment, &public_mod_proof) {
+    if !verify_mod_proof_with_context(
+        &params,
+        &privacy_commitment,
+        &public_mod_proof,
+        &proof_context,
+    ) {
         return Err(VerificationError::ModProofInvalid);
     }
 
-    if mod_proof.claimed_value != expected_value
-        || mod_proof.shard_prime != shard_prime
-    {
+    if mod_proof.claimed_value != expected_value || mod_proof.shard_prime != shard_prime {
         return Err(VerificationError::ModProofMismatch);
     }
-    if !verify_mod_proof(&params, &privacy_commitment, &mod_proof) {
+    if !verify_mod_proof_with_context(&params, &privacy_commitment, &mod_proof, &proof_context) {
         return Err(VerificationError::ModProofInvalid);
     }
 
@@ -161,21 +197,28 @@ where
         return Err(VerificationError::VrfProofInvalid);
     }
 
-    let audit_output = derive_vrf_output(
-        &commitment.vrf_output,
-        &vrf_public_key,
-        context.task_id,
-        commitment.epoch,
-        commitment.shard_index,
-        &context.block_hash,
-    )
-    .ok_or(VerificationError::VrfProofInvalid)?;
-
-    let audit_score = evaluate(&audit_output);
+    // Audit selection is resolved later from this verified VRF pre-output plus
+    // a post-submission block hash. Do not expose a submit-time audit decision:
+    // the submit-time context is only for proof binding.
     Ok(VerificationOutcome {
-        should_audit: audit_score <= context.audit_probability,
-        audit_score,
+        should_audit: false,
+        audit_score: Perbill::from_parts(0),
     })
+}
+
+pub(crate) fn validate_public_params_payload<Bytes, Name, Primes>(
+    payload: &PublicParamsPayloadData<Bytes>,
+    task: &TrainingTaskData<Name, Primes>,
+    allow_insecure_demo: bool,
+) -> Result<(), VerificationError>
+where
+    Bytes: AsRef<[u8]>,
+    Primes: AsRef<[u64]>,
+{
+    let params = build_public_params(payload, task)?;
+    params
+        .validate_with_policy(allow_insecure_demo)
+        .map_err(|_| VerificationError::InvalidPublicParams)
 }
 
 fn build_public_params<Bytes, Name, Primes>(
@@ -199,7 +242,7 @@ where
         .take(threshold)
         .fold(BigUint::from(1u8), |acc, prime| acc * BigUint::from(*prime));
 
-    Ok(PublicParams {
+    let params = PublicParams {
         rsa_modulus: decode_biguint(&payload.rsa_modulus)?,
         generator_g: decode_biguint(&payload.generator_g)?,
         generator_h: decode_biguint(&payload.generator_h)?,
@@ -208,7 +251,11 @@ where
         threshold,
         p_min,
         randomness_bound_l: payload.randomness_bound_l,
-    })
+    };
+    params
+        .validate_structure()
+        .map_err(|_| VerificationError::InvalidPublicParams)?;
+    Ok(params)
 }
 
 fn decode_biguint<Bytes: AsRef<[u8]>>(bytes: &Bytes) -> Result<BigUint, VerificationError> {
