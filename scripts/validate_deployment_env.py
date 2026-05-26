@@ -8,6 +8,11 @@ import re
 import sys
 from pathlib import Path
 
+try:
+    from scripts.verify_rsa_ceremony import validate_transcript
+except ImportError:  # pragma: no cover - direct script execution
+    from verify_rsa_ceremony import validate_transcript
+
 
 PUBLIC_DEV_KEYS = {"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"}
 DEV_NODE_FLAGS = {
@@ -78,6 +83,14 @@ def main() -> int:
             findings.append("production mode rejects CHAIN_ALLOW_DEV_KEYS=1")
         if env.get("FLCHAIN_ALLOW_INSECURE_GRPC") == "1":
             findings.append("production mode rejects plaintext gRPC opt-in")
+        if env.get("FLCHAIN_ALLOW_INSECURE_UNMASK") == "1":
+            findings.append("production mode rejects insecure DH unmask shares")
+        if env.get("FLCHAIN_ALLOW_LEGACY_VSS") == "1":
+            findings.append("production mode rejects legacy VSS proof admission")
+        if env.get("FLCHAIN_ALLOW_PYTHON_VSS_FALLBACK") == "1":
+            findings.append("production mode rejects the pure Python VSS fallback")
+        if env.get("USE_RUST_VSS") != "1":
+            findings.append("production mode requires USE_RUST_VSS=1")
         for key in ("CHAIN_SIGNER_URI", "CHAIN_SUDO_URI"):
             if env.get(key) in PUBLIC_DEV_KEYS:
                 findings.append(f"production mode rejects public dev key {key}={env[key]}")
@@ -87,6 +100,22 @@ def main() -> int:
                     findings.append(f"production mode rejects public bind {key}={env[key]}")
         if env.get("FLCHAIN_GRAFANA_ADMIN_PASSWORD"):
             findings.append("do not store FLCHAIN_GRAFANA_ADMIN_PASSWORD in a tracked production env file")
+        transcript_path = env.get("RSA_SETUP_TRANSCRIPT_PATH") or env.get(
+            "FLCHAIN_RSA_SETUP_TRANSCRIPT_PATH"
+        )
+        if not transcript_path:
+            findings.append("production mode requires RSA_SETUP_TRANSCRIPT_PATH")
+        else:
+            try:
+                transcript_file = Path(transcript_path)
+                if not transcript_file.is_absolute():
+                    transcript_file = args.env_file.parent / transcript_file
+                ceremony = validate_transcript(transcript_file)
+                expected_params_id = env.get("RSA_PARAMS_ID", "").lower().removeprefix("0x")
+                if expected_params_id and expected_params_id != ceremony.params_id:
+                    findings.append("RSA_PARAMS_ID does not match the setup transcript")
+            except ValueError as exc:
+                findings.append(str(exc))
 
     if findings:
         print("Deployment env validation failed:", file=sys.stderr)

@@ -184,6 +184,14 @@ class SubstrateRPCClient:
         min_train_steps: int = 50,
         epoch: int = 1,
         parameter_count: int | None = None,
+        verification_profile: str = "V2Sketch",
+        public_params: PublicParams | None = None,
+        params_id: bytes | str | None = None,
+        quantization_bits: int = 24,
+        max_l2_norm: float = 10.0,
+        sketch_dim: int = 128,
+        opened_coords_per_round: int = 32,
+        min_worker_stake: int = 1_000,
     ) -> str:
         existing = self._query_value("TaskRegistry", "Tasks", [task_id])
         if existing is not None:
@@ -196,6 +204,19 @@ class SubstrateRPCClient:
             )
 
         crt_primes = tuple(crt_primes or (59, 61, 67, 71))
+        profile = _verification_profile_value(verification_profile)
+        sketch_config = None
+        if profile == "V2Sketch":
+            params_id_bytes = _params_id_bytes(params_id, public_params)
+            max_l2_norm_quantized = int(float(max_l2_norm) * (1 << int(quantization_bits)))
+            sketch_config = {
+                "quantization_bits": int(quantization_bits),
+                "max_l2_norm_quantized": max_l2_norm_quantized,
+                "sketch_dim": int(sketch_dim),
+                "opened_coords_per_round": int(opened_coords_per_round),
+                "params_id": list(params_id_bytes),
+                "min_worker_stake": int(min_worker_stake),
+            }
         call = self._substrate.compose_call(
             call_module="TaskRegistry",
             call_function="create_task",
@@ -208,6 +229,8 @@ class SubstrateRPCClient:
                     "model_hash": _normalize_hash32(model_hash),
                     "min_train_steps": min_train_steps,
                     "crt_primes": _bounded_vec(list(crt_primes)),
+                    "verification_profile": profile,
+                    "sketch_config": sketch_config,
                 }
             },
         )
@@ -231,6 +254,7 @@ class SubstrateRPCClient:
         params: PublicParams,
         *,
         randomness_bound_l: int | None = None,
+        params_id: bytes | str | None = None,
     ) -> str:
         randomness_bound_l = (
             int(randomness_bound_l)
@@ -249,6 +273,7 @@ class SubstrateRPCClient:
                     "lift_prime": int(params.lift_prime),
                     "threshold": params.threshold,
                     "randomness_bound_l": randomness_bound_l,
+                    "params_id": list(_params_id_bytes(params_id, params)),
                 },
             },
         )
@@ -292,6 +317,7 @@ class SubstrateRPCClient:
             crt_primes=tuple(crt_primes),
             threshold=threshold,
             min_train_steps=min_train_steps,
+            public_params=params,
         )
         self.assign_task(task_id)
 
@@ -446,6 +472,14 @@ class SubstrateRPCClient:
             "vrf_output": _encode_vrf_output(payload["vrf_output"]),
             "submitted_at": int(payload.get("submitted_at", 0)),
             "model_hash": _normalize_hash32(payload["model_hash"]),
+            "verification_profile": _verification_profile_value(
+                payload.get("verification_profile", "V1Norm")
+            ),
+            "update_root": _hex_or_hash32(payload.get("update_root", b"\x00" * 32)),
+            "masked_payload_hash": _hex_or_hash32(
+                payload.get("masked_payload_hash", b"\x00" * 32)
+            ),
+            "params_id": list(_hash32_bytes(payload.get("params_id", b"\x00" * 32))),
         }
 
     def _submit_call(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
@@ -664,6 +698,57 @@ def _bounded_vec(value: Any) -> list[Any]:
 
 def _blob(value: Any) -> list[list[int]]:
     return _bounded_vec(_u8_list(value))
+
+
+def _hash32_bytes(value: str | bytes | bytearray | memoryview) -> bytes:
+    if isinstance(value, str):
+        if value.startswith("0x"):
+            raw = bytes.fromhex(value[2:])
+        elif all(c in "0123456789abcdef" for c in value.lower()) and len(value) == 64:
+            raw = bytes.fromhex(value)
+        else:
+            raw = value.encode()
+    else:
+        raw = bytes(value)
+    if len(raw) != 32:
+        raw = hashlib.sha256(raw).digest()
+    return raw
+
+
+def _params_id_from_public_params(params: PublicParams) -> bytes:
+    hasher = hashlib.sha256()
+    hasher.update(b"flchain-v2-public-params-v1")
+    for value in (params.rsa_modulus, params.generator_g, params.generator_h):
+        raw = _int_to_bytes(int(value))
+        hasher.update(len(raw).to_bytes(4, "big"))
+        hasher.update(raw)
+    for prime in params.crt_primes:
+        hasher.update(int(prime).to_bytes(8, "big"))
+    hasher.update(int(params.threshold).to_bytes(4, "big"))
+    hasher.update(int(params.lift_prime).to_bytes(8, "big"))
+    hasher.update(int(params.randomness_bound_l).to_bytes(8, "big"))
+    return hasher.digest()
+
+
+def _params_id_bytes(
+    params_id: bytes | str | None,
+    public_params: PublicParams | None,
+) -> bytes:
+    if params_id is not None:
+        return _hash32_bytes(params_id)
+    if public_params is None:
+        raise ValueError("V2 task creation requires params_id or public_params")
+    return _params_id_from_public_params(public_params)
+
+
+def _verification_profile_value(value: Any) -> str:
+    raw = str(value)
+    normalized = raw.upper().replace("VERIFICATION_PROFILE_", "")
+    if normalized in {"V1", "V1_NORM", "V1NORM"}:
+        return "V1Norm"
+    if normalized in {"V2", "V2_SKETCH", "V2SKETCH"}:
+        return "V2Sketch"
+    raise ValueError(f"unknown verification profile: {value}")
 
 
 def _normalize_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:

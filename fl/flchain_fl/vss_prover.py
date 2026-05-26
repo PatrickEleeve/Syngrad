@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import os
 import secrets
 from typing import Any
 
@@ -275,6 +276,11 @@ class VSSProver:
     def __init__(self, params: PublicParams, config: VSSConfig) -> None:
         self.params = params
         self.config = config
+        if _rust_vss_required() and not config.use_rust_backend:
+            raise RuntimeError(
+                "production VSS requires the Rust backend; set USE_RUST_VSS=1 "
+                "and do not enable the Python fallback"
+            )
         self.quantizer = GradientQuantizer(
             quantization_bits=config.quantization_bits,
             max_gradient_norm=config.max_gradient_norm,
@@ -315,6 +321,11 @@ class VSSProver:
                 dp_noise_seed=dp_noise_seed,
                 dp_sigma=dp_sigma,
                 proof_context=proof_context,
+            )
+        if _rust_vss_required():
+            raise RuntimeError(
+                "production VSS requires USE_RUST_VSS=1; the pure Python VSS "
+                "fallback is local-development only"
             )
 
         shard_prime = self.config.crt_primes[shard_index]
@@ -471,3 +482,17 @@ def _largest_demo_lift_prime(p_min: int, crt_primes: tuple[int, ...]) -> int:
             return candidate
         candidate -= 2
     return 2
+
+
+def _rust_vss_required() -> bool:
+    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "").strip().lower()
+    env_mode = os.getenv("FLCHAIN_ENV", "").strip().lower()
+    if (
+        os.getenv("FLCHAIN_REQUIRE_RUST_VSS", "0") == "1"
+        or deployment_mode == "production"
+        or env_mode == "production"
+    ):
+        return True
+    if os.getenv("FLCHAIN_ALLOW_PYTHON_VSS_FALLBACK", "0") == "1":
+        return False
+    return os.getenv("USE_RUST_VSS", "0") == "1"

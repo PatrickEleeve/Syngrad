@@ -3,7 +3,7 @@ use flchain_privacy::{
     AuxiliaryCommitment, IntegerCommitment, ModProof, ProofContext, PublicParams, RangeProof,
     SquareProof, verify_mod_proof_with_context, verify_range_proof_with_context,
 };
-use flchain_task_registry::TrainingTaskData;
+use flchain_task_registry::{TrainingTaskData, VerificationProfile};
 use num_bigint::BigUint;
 use sp_runtime::Perbill;
 use sp_std::vec::Vec;
@@ -22,6 +22,14 @@ pub enum VerificationError {
     InvalidBigUintEncoding,
     #[error("model hash does not match task")]
     ModelMismatch,
+    #[error("verification profile does not match task")]
+    VerificationProfileMismatch,
+    #[error("V2 sketch metadata is missing")]
+    SketchMetadataMissing,
+    #[error("V2 sketch metadata is invalid")]
+    SketchMetadataInvalid,
+    #[error("public parameter id does not match task sketch config")]
+    ParamsIdMismatch,
     #[error("commitment epoch does not match task epoch")]
     EpochMismatch,
     #[error("worker did not satisfy minimum training steps")]
@@ -100,6 +108,7 @@ where
     if commitment.model_hash != task.model_hash {
         return Err(VerificationError::ModelMismatch);
     }
+    validate_commitment_profile(commitment, task, params_payload)?;
     if commitment.epoch != task.epoch {
         return Err(VerificationError::EpochMismatch);
     }
@@ -216,9 +225,51 @@ where
     Primes: AsRef<[u64]>,
 {
     let params = build_public_params(payload, task)?;
+    if task.verification_profile == VerificationProfile::V2Sketch {
+        let sketch_config = task
+            .sketch_config
+            .ok_or(VerificationError::SketchMetadataMissing)?;
+        if payload.params_id != sketch_config.params_id || payload.params_id.iter().all(|b| *b == 0)
+        {
+            return Err(VerificationError::ParamsIdMismatch);
+        }
+    }
     params
         .validate_with_policy(allow_insecure_demo)
         .map_err(|_| VerificationError::InvalidPublicParams)
+}
+
+fn validate_commitment_profile<AccountId, Bytes, Name, Primes>(
+    commitment: &GradientCommitmentData<AccountId, Bytes>,
+    task: &TrainingTaskData<Name, Primes>,
+    params_payload: &PublicParamsPayloadData<Bytes>,
+) -> Result<(), VerificationError>
+where
+    Bytes: AsRef<[u8]>,
+{
+    if commitment.verification_profile != task.verification_profile {
+        return Err(VerificationError::VerificationProfileMismatch);
+    }
+
+    match task.verification_profile {
+        VerificationProfile::V1Norm => Ok(()),
+        VerificationProfile::V2Sketch => {
+            let sketch_config = task
+                .sketch_config
+                .ok_or(VerificationError::SketchMetadataMissing)?;
+            if commitment.update_root.iter().all(|byte| *byte == 0)
+                || commitment.masked_payload_hash.iter().all(|byte| *byte == 0)
+            {
+                return Err(VerificationError::SketchMetadataInvalid);
+            }
+            if commitment.params_id != sketch_config.params_id
+                || params_payload.params_id != sketch_config.params_id
+            {
+                return Err(VerificationError::ParamsIdMismatch);
+            }
+            Ok(())
+        }
+    }
 }
 
 fn build_public_params<Bytes, Name, Primes>(

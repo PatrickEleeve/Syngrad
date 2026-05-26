@@ -4,10 +4,13 @@ from flchain_fl.sketch import (
     SketchConfig,
     aggregate_sketches,
     chunk_vector,
+    coordinate_merkle_proof,
+    coordinate_merkle_root,
     derive_signed_coordinates,
     merkle_proof,
     merkle_root,
     sketch_vector,
+    verify_coordinate_opening,
     vector_merkle_root,
     verify_merkle_proof,
 )
@@ -54,6 +57,17 @@ def test_vector_merkle_root_matches_manual_chunks():
     assert vector_merkle_root(values, chunk_size=2) == merkle_root(
         chunk_vector(values, chunk_size=2)
     )
+
+
+def test_coordinate_merkle_opening_verifies_selected_value_only():
+    values = [10, -20, 30, -40]
+    salts = [bytes([index]) * 16 for index in range(len(values))]
+    root = coordinate_merkle_root(values, salts)
+    proof = coordinate_merkle_proof(values, salts, 2)
+
+    assert verify_coordinate_opening(root, 2, 30, salts[2], proof)
+    assert not verify_coordinate_opening(root, 2, 31, salts[2], proof)
+    assert not verify_coordinate_opening(root, 1, 30, salts[2], proof)
 
 
 def test_invalid_sketch_config_rejected():

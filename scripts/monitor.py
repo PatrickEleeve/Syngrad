@@ -210,6 +210,8 @@ def render_prometheus_metrics(
     status: NetworkStatus,
     *,
     epoch_duration_blocks: int = DEFAULT_EPOCH_DURATION_BLOCKS,
+    chaos_report_path: str | None = None,
+    convergence_report_path: str | None = None,
 ) -> str:
     """Render a Prometheus text exposition snapshot for the current status."""
     epoch_duration_blocks = max(1, epoch_duration_blocks)
@@ -242,8 +244,87 @@ def render_prometheus_metrics(
             rendered.append(f"# TYPE {name} {metric_type}")
             seen.add(name)
         rendered.append(_prometheus_line(name, value, labels))
+    rendered.extend(
+        _render_phase4_report_metrics(
+            chaos_report_path or os.getenv("FLCHAIN_CHAOS_REPORT_PATH"),
+            convergence_report_path or os.getenv("FLCHAIN_CONVERGENCE_REPORT_PATH"),
+            seen,
+        )
+    )
     rendered.append("")
     return "\n".join(rendered)
+
+
+def _render_phase4_report_metrics(
+    chaos_report_path: str | None,
+    convergence_report_path: str | None,
+    seen: set[str],
+) -> list[str]:
+    rendered: list[str] = []
+    chaos_report = _load_json_report(chaos_report_path)
+    if chaos_report:
+        summary = chaos_report.get("summary", chaos_report)
+        _append_metric(
+            rendered,
+            seen,
+            "flchain_phase4_chaos_success",
+            "gauge",
+            int(bool(summary.get("success", False))),
+        )
+        _append_metric(
+            rendered,
+            seen,
+            "flchain_phase4_chaos_dropout_rate",
+            "gauge",
+            float(summary.get("dropout_rate", 0.0)),
+        )
+        _append_metric(
+            rendered,
+            seen,
+            "flchain_phase4_chaos_tamper_rejected",
+            "gauge",
+            int(bool(summary.get("tamper_rejected", False))),
+        )
+        _append_metric(
+            rendered,
+            seen,
+            "flchain_phase4_chaos_duration_seconds",
+            "gauge",
+            float(summary.get("duration_seconds", 0.0)),
+        )
+
+    convergence_report = _load_json_report(convergence_report_path)
+    if convergence_report:
+        summary = convergence_report.get("summary", convergence_report)
+        _append_metric(
+            rendered,
+            seen,
+            "flchain_phase4_convergence_success",
+            "gauge",
+            int(bool(summary.get("success", False))),
+        )
+        _append_metric(
+            rendered,
+            seen,
+            "flchain_phase4_convergence_final_loss",
+            "gauge",
+            float(summary.get("final_loss", 0.0)),
+        )
+        _append_metric(
+            rendered,
+            seen,
+            "flchain_phase4_convergence_loss_reduction",
+            "gauge",
+            float(summary.get("loss_reduction", 0.0)),
+        )
+        _append_metric(
+            rendered,
+            seen,
+            "flchain_phase4_convergence_rounds",
+            "gauge",
+            int(summary.get("rounds", 0)),
+        )
+    return rendered
 
 
 def run_fl_smoke_test() -> dict[str, Any]:
@@ -438,6 +519,33 @@ def _prometheus_line(
         )
         return f"{name}{{{rendered_labels}}} {value}"
     return f"{name} {value}"
+
+
+def _append_metric(
+    rendered: list[str],
+    seen: set[str],
+    name: str,
+    metric_type: str,
+    value: float | int,
+    labels: dict[str, str] | None = None,
+) -> None:
+    if name not in seen:
+        rendered.append(f"# TYPE {name} {metric_type}")
+        seen.add(name)
+    rendered.append(_prometheus_line(name, value, labels))
+
+
+def _load_json_report(path: str | None) -> dict[str, Any] | None:
+    if not path:
+        return None
+    report_path = Path(path)
+    if not report_path.exists():
+        return None
+    try:
+        value = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _escape_prometheus_label(label: Any) -> str:

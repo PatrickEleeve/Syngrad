@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import json
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -97,3 +98,46 @@ def test_render_prometheus_metrics_exports_snapshot_values(monkeypatch):
     assert "flchain_dpos_active_validators 3" in rendered
     assert "flchain_current_epoch 7" in rendered
     assert "flchain_epoch_blocks_remaining 158" in rendered
+
+
+def test_render_prometheus_metrics_exports_phase4_reports(tmp_path):
+    chaos = tmp_path / "chaos.json"
+    convergence = tmp_path / "convergence.json"
+    chaos.write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "success": True,
+                    "dropout_rate": 0.25,
+                    "tamper_rejected": True,
+                    "duration_seconds": 1.5,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    convergence.write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "success": True,
+                    "final_loss": 0.75,
+                    "loss_reduction": 0.94,
+                    "rounds": 1000,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rendered = render_prometheus_metrics(
+        query_chain_status(None, substrate=None),
+        chaos_report_path=str(chaos),
+        convergence_report_path=str(convergence),
+    )
+
+    assert "flchain_phase4_chaos_success 1" in rendered
+    assert "flchain_phase4_chaos_tamper_rejected 1" in rendered
+    assert "flchain_phase4_chaos_dropout_rate 0.25" in rendered
+    assert "flchain_phase4_convergence_final_loss 0.75" in rendered
+    assert "flchain_phase4_convergence_loss_reduction 0.94" in rendered

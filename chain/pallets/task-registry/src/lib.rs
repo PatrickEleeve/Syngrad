@@ -15,8 +15,9 @@ use sp_runtime::RuntimeDebug;
 pub use pallet::*;
 pub use scheduler::{assign_shards, worker_score};
 pub use types::{
-    ModelHash, ModelSpec, ModelSpecData, ShardAssignment, ShardAssignmentData, TaskId, TaskStatus,
-    TrainingTask, TrainingTaskData, WorkerCapability, WorkerCapabilityData,
+    ModelHash, ModelSpec, ModelSpecData, ShardAssignment, ShardAssignmentData, SketchConfig,
+    TaskId, TaskStatus, TrainingTask, TrainingTaskData, VerificationProfile, WorkerCapability,
+    WorkerCapabilityData,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
@@ -34,6 +35,8 @@ pub struct CreateTaskParams<Name, Primes> {
     pub model_hash: ModelHash,
     pub min_train_steps: u32,
     pub crt_primes: Primes,
+    pub verification_profile: VerificationProfile,
+    pub sketch_config: Option<SketchConfig>,
 }
 
 #[frame_support::pallet]
@@ -43,8 +46,8 @@ pub mod pallet {
     use sp_std::vec::Vec;
 
     use super::{
-        CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData, ShardAssignmentOf, TaskId,
-        TaskStatus, TrainingTaskOf, WorkerCapabilityOf, assign_shards,
+        CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData, ShardAssignmentOf, SketchConfig,
+        TaskId, TaskStatus, TrainingTaskOf, VerificationProfile, WorkerCapabilityOf, assign_shards,
     };
 
     const EPOCH_OBSERVER_TASK_LIMIT: u32 = 1;
@@ -66,6 +69,13 @@ pub mod pallet {
         /// chain-maintained reputation rather than an untrusted signup claim.
         #[pallet::constant]
         type InitialWorkerReliabilityBps: Get<u16>;
+
+        /// Permit V1 norm-only tasks.
+        ///
+        /// Production runtimes should set this to `false`; local/demo tests can
+        /// enable it for backwards-compatible VSS-only flows.
+        #[pallet::constant]
+        type AllowV1Tasks: Get<bool>;
     }
 
     #[pallet::pallet]
@@ -163,6 +173,10 @@ pub mod pallet {
         TooManyPendingTasks,
         CrtPrimeCountMismatch,
         TaskAlreadyCompleted,
+        V1TaskNotAllowed,
+        SketchConfigMissing,
+        SketchConfigUnexpected,
+        InvalidSketchConfig,
     }
 
     #[pallet::call]
@@ -259,6 +273,10 @@ pub mod pallet {
                 params.num_shards as usize == params.crt_primes.len(),
                 Error::<T>::CrtPrimeCountMismatch
             );
+            Self::validate_verification_profile(
+                params.verification_profile,
+                params.sketch_config.as_ref(),
+            )?;
 
             let task_id = NextTaskId::<T>::get();
             PendingTasksByEpoch::<T>::try_mutate(params.epoch, |pending| -> DispatchResult {
@@ -282,6 +300,8 @@ pub mod pallet {
                 min_train_steps: params.min_train_steps,
                 crt_primes: params.crt_primes,
                 status: TaskStatus::Pending,
+                verification_profile: params.verification_profile,
+                sketch_config: params.sketch_config,
             };
 
             Tasks::<T>::insert(task_id, task);
@@ -378,6 +398,31 @@ pub mod pallet {
                     pending.remove(index);
                 }
             });
+        }
+
+        fn validate_verification_profile(
+            profile: VerificationProfile,
+            sketch_config: Option<&SketchConfig>,
+        ) -> DispatchResult {
+            match profile {
+                VerificationProfile::V1Norm => {
+                    ensure!(T::AllowV1Tasks::get(), Error::<T>::V1TaskNotAllowed);
+                    ensure!(sketch_config.is_none(), Error::<T>::SketchConfigUnexpected);
+                }
+                VerificationProfile::V2Sketch => {
+                    let config = sketch_config.ok_or(Error::<T>::SketchConfigMissing)?;
+                    ensure!(
+                        config.quantization_bits > 0
+                            && config.max_l2_norm_quantized > 0
+                            && config.sketch_dim > 0
+                            && config.opened_coords_per_round > 0
+                            && config.min_worker_stake > 0
+                            && config.params_id.iter().any(|byte| *byte != 0),
+                        Error::<T>::InvalidSketchConfig
+                    );
+                }
+            }
+            Ok(())
         }
 
         /// Auto-assign a bounded number of pending tasks for one epoch.

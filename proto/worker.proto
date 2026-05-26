@@ -84,6 +84,7 @@ message MaskedGradientRequest {
   sint64 masked_norm = 4;                  // gradient_norm + Σ PRG(shared_keys), may be negative per pairwise mask sign
   uint32 num_samples = 5;
   GradientCommitment commitment = 6;       // On-chain commitment (with NIZK proofs)
+  map<string, bytes> unmask_commitments = 7; // peer_id → H(task, epoch, keys, signed_i64 share, nonce)
 }
 
 message MaskedGradientResponse {
@@ -123,7 +124,7 @@ message SketchOpeningResponse {
 message UnmaskRequest {
   string worker_id = 1;
   uint32 epoch = 2;
-  map<string, bytes> unmask_seeds = 3;     // dropped_peer_id → signed i64 mask contribution
+  map<string, bytes> unmask_seeds = 3;     // dropped_peer_id → versioned signed_i64 mask contribution + nonce
   uint64 task_id = 4;                       // binds unmasking to a task-specific aggregation round
 }
 

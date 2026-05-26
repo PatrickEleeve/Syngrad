@@ -10,6 +10,11 @@ except ImportError:  # pragma: no cover - exercised when the wheel is not instal
     _rust_privacy = None
 
 
+UNMASK_SHARE_NONCE_BYTES = 32
+UNMASK_SHARE_PAYLOAD_VERSION = 1
+UNMASK_SHARE_PAYLOAD_BYTES = 1 + 8 + UNMASK_SHARE_NONCE_BYTES
+
+
 class SimpleMaskingProtocol:
     """Hash-based pairwise masking (no real key exchange).
 
@@ -193,6 +198,61 @@ class DHMaskingProtocol:
     ) -> int:
         mask = cls.derive_shared_mask(private_key, peer_public_key_bytes, round_id)
         return mask if worker_id < peer_id else -mask
+
+    @staticmethod
+    def encode_unmask_share(contribution: int, nonce: bytes) -> bytes:
+        """Encode a dropout-recovery opening for a precommitted mask share."""
+        if contribution < -(2**63) or contribution > 2**63 - 1:
+            raise OverflowError("unmask contribution out of signed 64-bit range")
+        if len(nonce) != UNMASK_SHARE_NONCE_BYTES:
+            raise ValueError(f"unmask nonce must be {UNMASK_SHARE_NONCE_BYTES} bytes")
+        return (
+            bytes([UNMASK_SHARE_PAYLOAD_VERSION])
+            + int(contribution).to_bytes(8, "big", signed=True)
+            + bytes(nonce)
+        )
+
+    @staticmethod
+    def decode_unmask_share(payload: bytes | bytearray | memoryview) -> tuple[int, bytes]:
+        """Decode a dropout-recovery opening created by :meth:`encode_unmask_share`."""
+        raw = bytes(payload)
+        if len(raw) != UNMASK_SHARE_PAYLOAD_BYTES:
+            raise ValueError(
+                f"authenticated unmask share must be exactly {UNMASK_SHARE_PAYLOAD_BYTES} bytes"
+            )
+        if raw[0] != UNMASK_SHARE_PAYLOAD_VERSION:
+            raise ValueError("unsupported unmask share payload version")
+        contribution = int.from_bytes(raw[1:9], "big", signed=True)
+        nonce = raw[9:]
+        return contribution, nonce
+
+    @staticmethod
+    def unmask_share_commitment(
+        *,
+        task_id: int,
+        epoch: int,
+        revealer_id: str,
+        dropped_peer_id: str,
+        revealer_public_key: bytes,
+        dropped_peer_public_key: bytes,
+        contribution: int,
+        nonce: bytes,
+    ) -> bytes:
+        """Commit to a future dropout unmask share before the dropout set is known."""
+        payload = DHMaskingProtocol.encode_unmask_share(contribution, nonce)
+        hasher = hashlib.sha256()
+        hasher.update(b"flchain-dh-unmask-share-commitment-v1")
+        hasher.update(int(task_id).to_bytes(8, "big"))
+        hasher.update(int(epoch).to_bytes(4, "big"))
+        for text in (revealer_id, dropped_peer_id):
+            encoded = text.encode("utf-8")
+            hasher.update(len(encoded).to_bytes(4, "big"))
+            hasher.update(encoded)
+        for value in (revealer_public_key, dropped_peer_public_key, payload):
+            raw = bytes(value)
+            hasher.update(len(raw).to_bytes(4, "big"))
+            hasher.update(raw)
+        return hasher.digest()
 
     # ------------------------------------------------------------------
     # Masking a value

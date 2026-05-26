@@ -19,6 +19,32 @@ def test_worker_submits_commitment():
     assert "proof" in submissions[0]["vrf_output"]
 
 
+def test_worker_builds_v2_vector_metadata_for_commitment():
+    client = InMemoryChainClient()
+    config = FLConfig()
+    config.verification.profile = "v2_sketch"
+    config.verification.sketch_dim = 3
+    worker = FLWorker(config, client)
+
+    result = worker.process_v2_vector_round(
+        gradient_norm=1.2,
+        quantized_values=[11, -22, 33],
+        shard_index=0,
+        num_samples=32,
+        epoch=1,
+        salts=[b"a" * 16, b"b" * 16, b"c" * 16],
+        sketch_seed=b"s" * 32,
+    )
+
+    assert result.v2_update is not None
+    assert result.v2_update["opening"] is not None
+    submissions = client.list_commitments(1)
+    assert submissions[0]["verification_profile"] == "V2Sketch"
+    assert len(submissions[0]["update_root"]) == 32
+    assert len(submissions[0]["masked_payload_hash"]) == 32
+    assert len(submissions[0]["params_id"]) == 32
+
+
 def test_worker_trains_then_submits_commitment():
     torch = pytest.importorskip("torch")
     nn = torch.nn

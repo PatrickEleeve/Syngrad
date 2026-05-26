@@ -7,7 +7,8 @@ use frame_support::{
 use sp_runtime::BuildStorage;
 
 use crate::{
-    CreateTaskParams, ModelSpec, TaskStatus, TrainingTask, WorkerCapabilityData, assign_shards,
+    CreateTaskParams, ModelSpec, SketchConfig, TaskStatus, TrainingTask, VerificationProfile,
+    WorkerCapabilityData, assign_shards,
 };
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -30,6 +31,18 @@ impl crate::Config for Test {
     type MaxCrtPrimes = ConstU32<8>;
     type MaxAssignmentsPerTask = ConstU32<8>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
+    type AllowV1Tasks = frame_support::traits::ConstBool<true>;
+}
+
+fn v2_sketch_config() -> SketchConfig {
+    SketchConfig {
+        quantization_bits: 24,
+        max_l2_norm_quantized: 10 * (1u128 << 24),
+        sketch_dim: 128,
+        opened_coords_per_round: 32,
+        params_id: [7u8; 32],
+        min_worker_stake: 1_000,
+    }
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
@@ -54,6 +67,8 @@ fn scheduler_assigns_every_shard() {
         min_train_steps: 50,
         crt_primes: vec![59, 61, 67, 71],
         status: TaskStatus::Pending,
+        verification_profile: VerificationProfile::V1Norm,
+        sketch_config: None,
     };
     let workers = vec![
         WorkerCapabilityData {
@@ -110,6 +125,8 @@ fn pallet_registers_workers_and_assigns_tasks() {
                 model_hash: [3u8; 32],
                 min_train_steps: 50,
                 crt_primes: BoundedVec::try_from(vec![59, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
 
@@ -120,6 +137,58 @@ fn pallet_registers_workers_and_assigns_tasks() {
         let assignments = TaskRegistry::task_assignments(0);
         assert_eq!(assignments.len(), 4);
         assert_eq!(assignments[0].worker_id, 1u64);
+    });
+}
+
+#[test]
+fn pallet_accepts_v2_sketch_tasks_with_complete_config() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 5,
+                model_name: BoundedVec::try_from(b"v2-gpt".to_vec()).expect("model name"),
+                parameter_count: 1_000_000,
+                num_shards: 2,
+                model_hash: [4u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
+                verification_profile: VerificationProfile::V2Sketch,
+                sketch_config: Some(v2_sketch_config()),
+            },
+        ));
+
+        let task = TaskRegistry::tasks(0).expect("task stored");
+        assert_eq!(task.verification_profile, VerificationProfile::V2Sketch);
+        assert_eq!(
+            task.sketch_config
+                .expect("sketch config")
+                .opened_coords_per_round,
+            32
+        );
+    });
+}
+
+#[test]
+fn pallet_rejects_v2_sketch_tasks_without_config() {
+    new_test_ext().execute_with(|| {
+        assert_noop!(
+            TaskRegistry::create_task(
+                RuntimeOrigin::root(),
+                CreateTaskParams {
+                    epoch: 5,
+                    model_name: BoundedVec::try_from(b"v2-gpt".to_vec()).expect("model name"),
+                    parameter_count: 1_000_000,
+                    num_shards: 2,
+                    model_hash: [4u8; 32],
+                    min_train_steps: 50,
+                    crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
+                    verification_profile: VerificationProfile::V2Sketch,
+                    sketch_config: None,
+                },
+            ),
+            crate::Error::<Test>::SketchConfigMissing
+        );
     });
 }
 
@@ -211,6 +280,8 @@ fn pallet_completes_task() {
                 model_hash: [9u8; 32],
                 min_train_steps: 10,
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
 
@@ -247,6 +318,8 @@ fn auto_assign_pending_tasks_assigns_and_records_epoch() {
                 model_hash: [1u8; 32],
                 min_train_steps: 10,
                 crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
 
@@ -297,6 +370,8 @@ fn auto_assign_skips_already_assigned_tasks() {
                 model_hash: [2u8; 32],
                 min_train_steps: 10,
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
@@ -312,6 +387,8 @@ fn auto_assign_skips_already_assigned_tasks() {
                 model_hash: [3u8; 32],
                 min_train_steps: 10,
                 crt_primes: BoundedVec::try_from(vec![61]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
 
@@ -338,6 +415,8 @@ fn auto_assign_does_nothing_with_no_workers() {
                 model_hash: [4u8; 32],
                 min_train_steps: 10,
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
 
@@ -378,6 +457,8 @@ fn epoch_observer_processes_only_one_indexed_task() {
                     model_hash: [7u8; 32],
                     min_train_steps: 10,
                     crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
+                    verification_profile: VerificationProfile::V1Norm,
+                    sketch_config: None,
                 },
             ));
         }
@@ -432,6 +513,8 @@ fn epoch_observer_uses_epoch_index_only() {
                 model_hash: [9u8; 32],
                 min_train_steps: 10,
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
         assert_ok!(TaskRegistry::create_task(
@@ -444,6 +527,8 @@ fn epoch_observer_uses_epoch_index_only() {
                 model_hash: [8u8; 32],
                 min_train_steps: 10,
                 crt_primes: BoundedVec::try_from(vec![61]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
 

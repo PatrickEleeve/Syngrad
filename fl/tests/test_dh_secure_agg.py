@@ -99,6 +99,53 @@ class TestDHDifferentRoundsDifferentMasks:
         assert masked_round_1 != masked_round_2
 
 
+def test_unmask_share_commitment_binds_context_and_nonce():
+    sk_a, pk_a = DHMaskingProtocol.generate_keypair()
+    _, pk_b = DHMaskingProtocol.generate_keypair()
+    contribution = DHMaskingProtocol.mask_contribution("alice", sk_a, "bob", pk_b, 9)
+    nonce = b"n" * 32
+
+    payload = DHMaskingProtocol.encode_unmask_share(contribution, nonce)
+    decoded_contribution, decoded_nonce = DHMaskingProtocol.decode_unmask_share(payload)
+    assert decoded_contribution == contribution
+    assert decoded_nonce == nonce
+
+    commitment = DHMaskingProtocol.unmask_share_commitment(
+        task_id=1,
+        epoch=2,
+        revealer_id="alice",
+        dropped_peer_id="bob",
+        revealer_public_key=pk_a,
+        dropped_peer_public_key=pk_b,
+        contribution=contribution,
+        nonce=nonce,
+    )
+    changed_nonce = DHMaskingProtocol.unmask_share_commitment(
+        task_id=1,
+        epoch=2,
+        revealer_id="alice",
+        dropped_peer_id="bob",
+        revealer_public_key=pk_a,
+        dropped_peer_public_key=pk_b,
+        contribution=contribution,
+        nonce=b"x" * 32,
+    )
+    changed_task = DHMaskingProtocol.unmask_share_commitment(
+        task_id=3,
+        epoch=2,
+        revealer_id="alice",
+        dropped_peer_id="bob",
+        revealer_public_key=pk_a,
+        dropped_peer_public_key=pk_b,
+        contribution=contribution,
+        nonce=nonce,
+    )
+
+    assert len(commitment) == 32
+    assert changed_nonce != commitment
+    assert changed_task != commitment
+
+
 def test_dh_protocol_uses_rust_backend_when_cryptography_is_unavailable(monkeypatch):
     pytest.importorskip("flchain_privacy")
 

@@ -68,6 +68,25 @@ pub struct SlashRecord {
     pub epoch: u32,
 }
 
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    TypeInfo,
+    MaxEncodedLen,
+    RuntimeDebug,
+)]
+pub enum SketchVerificationStatus {
+    Verified,
+    SketchMismatch,
+    PayloadInconsistency,
+    MissingOpening,
+}
+
 #[frame_support::pallet]
 pub mod pallet {
     use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
@@ -77,7 +96,8 @@ pub mod pallet {
 
     use super::{
         ContributionScore, DEFAULT_REPUTATION, MAX_REPUTATION, ReputationUpdate, RewardRecipient,
-        SlashReason, SlashRecord, apply_slash, approximate_shapley_weights, update_reputation,
+        SketchVerificationStatus, SlashReason, SlashRecord, apply_slash,
+        approximate_shapley_weights, update_reputation,
     };
 
     #[pallet::config]
@@ -159,6 +179,32 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// Marks epoch contributions that came from V2 sketch-verified tasks.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_requires_sketch)]
+    pub type EpochRequiresSketch<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        Blake2_128Concat,
+        T::AccountId,
+        bool,
+        ValueQuery,
+    >;
+
+    /// Off-chain verifier / aggregation service result for a V2 worker epoch.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_sketch_status)]
+    pub type EpochSketchStatus<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        Blake2_128Concat,
+        T::AccountId,
+        SketchVerificationStatus,
+        OptionQuery,
+    >;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -184,6 +230,11 @@ pub mod pallet {
         EpochRewardsSettled {
             epoch: u32,
             num_recipients: u32,
+        },
+        EpochSketchStatusRecorded {
+            epoch: u32,
+            account: T::AccountId,
+            status: SketchVerificationStatus,
         },
     }
 
@@ -347,6 +398,30 @@ pub mod pallet {
             Ok(())
         }
 
+        #[pallet::call_index(8)]
+        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
+        pub fn record_epoch_v2_contribution(
+            origin: OriginFor<T>,
+            epoch: u32,
+            worker: T::AccountId,
+            total_samples: u32,
+            total_steps: u32,
+            shard_coverage: u32,
+            quality_score: u32,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            Self::record_contribution_internal(
+                epoch,
+                worker.clone(),
+                total_samples,
+                total_steps,
+                shard_coverage,
+                quality_score,
+            );
+            EpochRequiresSketch::<T>::insert(epoch, worker, true);
+            Ok(())
+        }
+
         #[pallet::call_index(6)]
         #[pallet::weight(Weight::from_parts(30_000_000, 0))]
         pub fn record_epoch_audit_failure(
@@ -356,6 +431,24 @@ pub mod pallet {
         ) -> DispatchResult {
             ensure_root(origin)?;
             EpochAuditFailures::<T>::insert(epoch, worker, true);
+            Ok(())
+        }
+
+        #[pallet::call_index(9)]
+        #[pallet::weight(Weight::from_parts(30_000_000, 0))]
+        pub fn record_epoch_sketch_status(
+            origin: OriginFor<T>,
+            epoch: u32,
+            worker: T::AccountId,
+            status: SketchVerificationStatus,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            EpochSketchStatus::<T>::insert(epoch, &worker, status);
+            Self::deposit_event(Event::EpochSketchStatusRecorded {
+                epoch,
+                account: worker,
+                status,
+            });
             Ok(())
         }
 
@@ -416,6 +509,53 @@ pub mod pallet {
             });
         }
 
+        fn record_contribution_internal(
+            epoch: u32,
+            worker: T::AccountId,
+            total_samples: u32,
+            total_steps: u32,
+            shard_coverage: u32,
+            quality_score: u32,
+        ) {
+            EpochWorkerCommitments::<T>::mutate(epoch, &worker, |count| {
+                *count = count.saturating_add(1);
+            });
+            EpochContributions::<T>::mutate(epoch, &worker, |maybe_score| {
+                let mut score = maybe_score.take().unwrap_or_else(|| ContributionScore {
+                    account: worker.clone(),
+                    total_samples: 0,
+                    total_steps: 0,
+                    commitment_count: 0,
+                    shard_coverage: 0,
+                    quality_score: 10_000,
+                });
+                let prior_commitments = score.commitment_count;
+                score.total_samples = score.total_samples.saturating_add(total_samples);
+                score.total_steps = score.total_steps.saturating_add(total_steps);
+                score.commitment_count = score.commitment_count.saturating_add(1);
+                score.shard_coverage = score.shard_coverage.saturating_add(shard_coverage);
+                score.quality_score = if prior_commitments == 0 {
+                    quality_score.min(10_000)
+                } else {
+                    let total_quality = (score.quality_score as u64)
+                        .saturating_mul(prior_commitments as u64)
+                        .saturating_add(quality_score.min(10_000) as u64);
+                    total_quality
+                        .saturating_div(score.commitment_count as u64)
+                        .min(10_000) as u32
+                };
+                *maybe_score = Some(score);
+            });
+        }
+
+        fn remove_epoch_worker_state(epoch: u32, account: &T::AccountId) {
+            EpochAuditFailures::<T>::remove(epoch, account);
+            EpochSketchStatus::<T>::remove(epoch, account);
+            EpochRequiresSketch::<T>::remove(epoch, account);
+            EpochContributions::<T>::remove(epoch, account);
+            EpochWorkerCommitments::<T>::remove(epoch, account);
+        }
+
         /// Settle rewards for the previous epoch.
         ///
         /// Processes at most `MaxRewardRecipients` indexed workers. Larger
@@ -459,9 +599,10 @@ pub mod pallet {
                         SlashReason::AuditFailure,
                         prev_epoch,
                     );
-                    EpochAuditFailures::<T>::remove(prev_epoch, &account);
-                    EpochContributions::<T>::remove(prev_epoch, &account);
-                    EpochWorkerCommitments::<T>::remove(prev_epoch, &account);
+                    Self::remove_epoch_worker_state(prev_epoch, &account);
+                } else if let Some(reason) = Self::v2_sketch_slash_reason(prev_epoch, &account) {
+                    Self::slash_account_for_reason(account.clone(), reason, prev_epoch);
+                    Self::remove_epoch_worker_state(prev_epoch, &account);
                 } else {
                     eligible_contributions.push(contribution);
                 }
@@ -520,6 +661,8 @@ pub mod pallet {
                 });
                 EpochContributions::<T>::remove(prev_epoch, &account);
                 EpochWorkerCommitments::<T>::remove(prev_epoch, &account);
+                EpochRequiresSketch::<T>::remove(prev_epoch, &account);
+                EpochSketchStatus::<T>::remove(prev_epoch, &account);
                 num_recipients = num_recipients.saturating_add(1);
             }
 
@@ -535,6 +678,23 @@ pub mod pallet {
             });
 
             num_recipients
+        }
+
+        fn v2_sketch_slash_reason(epoch: u32, account: &T::AccountId) -> Option<SlashReason> {
+            if !EpochRequiresSketch::<T>::get(epoch, account) {
+                return None;
+            }
+
+            match EpochSketchStatus::<T>::get(epoch, account) {
+                Some(SketchVerificationStatus::Verified) => None,
+                Some(SketchVerificationStatus::SketchMismatch) => Some(SlashReason::SketchMismatch),
+                Some(SketchVerificationStatus::PayloadInconsistency) => {
+                    Some(SlashReason::PayloadInconsistency)
+                }
+                Some(SketchVerificationStatus::MissingOpening) | None => {
+                    Some(SlashReason::MissingSketchOpening)
+                }
+            }
         }
     }
 }

@@ -158,6 +158,79 @@ def vector_merkle_root(
     return merkle_root(chunk_vector(values, chunk_size=chunk_size, int_bytes=int_bytes))
 
 
+def coordinate_leaf_payload(
+    coordinate_index: int,
+    quantized_value: int,
+    salt: bytes,
+    *,
+    int_bytes: int = DEFAULT_VECTOR_INT_BYTES,
+) -> bytes:
+    if coordinate_index < 0:
+        raise ValueError("coordinate_index must be non-negative")
+    if not salt:
+        raise ValueError("salt is required")
+    return (
+        int(coordinate_index).to_bytes(8, "big")
+        + int(quantized_value).to_bytes(int_bytes, "big", signed=True)
+        + len(salt).to_bytes(4, "big")
+        + bytes(salt)
+    )
+
+
+def coordinate_merkle_root(
+    values: Sequence[int],
+    salts: Sequence[bytes],
+    *,
+    int_bytes: int = DEFAULT_VECTOR_INT_BYTES,
+) -> bytes:
+    if len(values) != len(salts):
+        raise ValueError("values and salts must have the same length")
+    leaves = [
+        coordinate_leaf_payload(index, value, salts[index], int_bytes=int_bytes)
+        for index, value in enumerate(values)
+    ]
+    return merkle_root(leaves)
+
+
+def coordinate_merkle_proof(
+    values: Sequence[int],
+    salts: Sequence[bytes],
+    coordinate_index: int,
+    *,
+    int_bytes: int = DEFAULT_VECTOR_INT_BYTES,
+) -> list[bytes]:
+    if coordinate_index < 0 or coordinate_index >= len(values):
+        raise IndexError("coordinate_index out of range")
+    if len(values) != len(salts):
+        raise ValueError("values and salts must have the same length")
+    leaves = [
+        coordinate_leaf_payload(index, value, salts[index], int_bytes=int_bytes)
+        for index, value in enumerate(values)
+    ]
+    return merkle_proof(leaves, coordinate_index)
+
+
+def verify_coordinate_opening(
+    root: bytes,
+    coordinate_index: int,
+    quantized_value: int,
+    salt: bytes,
+    proof: Sequence[bytes],
+    *,
+    int_bytes: int = DEFAULT_VECTOR_INT_BYTES,
+) -> bool:
+    try:
+        leaf = coordinate_leaf_payload(
+            coordinate_index,
+            quantized_value,
+            salt,
+            int_bytes=int_bytes,
+        )
+    except (OverflowError, ValueError):
+        return False
+    return verify_merkle_proof(root, leaf, coordinate_index, proof)
+
+
 def _hash_leaf(chunk: bytes) -> bytes:
     return hashlib.sha256(b"\x00" + len(chunk).to_bytes(8, "big") + chunk).digest()
 

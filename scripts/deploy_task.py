@@ -89,6 +89,7 @@ def main() -> int:
         threshold=args.threshold,
         min_train_steps=args.min_steps,
         epoch=args.epoch,
+        public_params=params,
     )
 
     if client._query_value("FlPow", "TaskPublicParams", [args.task_id]) is None:

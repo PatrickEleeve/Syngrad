@@ -31,6 +31,14 @@ python3 scripts/security_audit.py
 at startup if local dev authority flags, `--rpc-methods Unsafe`, `rpc-cors=all`,
 or public bind defaults are present.
 
+Production validation also requires:
+
+- `USE_RUST_VSS=1`; the pure Python VSS prover is local-development only.
+- `RSA_SETUP_TRANSCRIPT_PATH` pointing to a transcript accepted by
+  `scripts/verify_rsa_ceremony.py`.
+- No `FLCHAIN_ALLOW_INSECURE_UNMASK=1`; DH dropout recovery uses precommitted
+  unmask-share openings by default.
+
 ## Required Replacements
 
 - Use a non-dev chain spec and long-lived validator/session keys.
@@ -47,8 +55,10 @@ or public bind defaults are present.
 ## Remaining Production Work
 
 - Multi-machine validator topology has not been fully validated in this repo.
-- RSA parameter generation still needs a production ceremony or transparent
-  class-group replacement before real training tasks.
+- Distributed RSA generation is consumed as an external ceremony transcript; the
+  repository still does not implement the MPC ceremony itself.
+- Transparent class-group parameters remain future work and are rejected by the
+  current RSA ceremony verifier.
 - The Compose files do not provide TLS termination, secret storage, or key
   rotation. Add those in the deployment platform rather than committing secrets
   to env files.

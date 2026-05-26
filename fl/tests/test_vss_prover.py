@@ -62,3 +62,31 @@ def test_rust_backend_bundle_verifies():
     assert bundle.backend == "rust"
     assert bundle.quantized_norm == 384
     assert bundle.verify(params)
+
+
+def test_production_requires_rust_vss(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    monkeypatch.delenv("FLCHAIN_ALLOW_PYTHON_VSS_FALLBACK", raising=False)
+    config = VSSConfig(quantization_bits=8, crt_primes=(59, 61, 67, 71))
+    params = PublicParams.demo(config.crt_primes)
+
+    with pytest.raises(RuntimeError, match="requires the Rust backend"):
+        VSSProver(params=params, config=config)
+
+
+def test_local_python_vss_fallback_can_be_explicitly_allowed(monkeypatch):
+    monkeypatch.delenv("FLCHAIN_DEPLOYMENT_MODE", raising=False)
+    monkeypatch.setenv("USE_RUST_VSS", "1")
+    monkeypatch.setenv("FLCHAIN_ALLOW_PYTHON_VSS_FALLBACK", "1")
+    config = VSSConfig(quantization_bits=8, crt_primes=(59, 61, 67, 71))
+    params = PublicParams.demo(config.crt_primes)
+
+    prover = VSSProver(params=params, config=config)
+    bundle = prover.commit_and_prove(
+        gradient_norm=1.5,
+        shard_index=0,
+        dp_noise_seed=b"seed",
+        dp_sigma=0.8,
+    )
+
+    assert bundle.backend == "python"

@@ -1,5 +1,5 @@
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
-use flchain_task_registry::{ModelHash, TaskId};
+use flchain_task_registry::{ModelHash, TaskId, VerificationProfile};
 use scale_info::TypeInfo;
 use sp_runtime::{Perbill, RuntimeDebug};
 use sp_std::vec::Vec;
@@ -145,6 +145,7 @@ pub struct PublicParamsPayloadData<Bytes> {
     pub lift_prime: u64,
     pub threshold: u16,
     pub randomness_bound_l: u64,
+    pub params_id: [u8; 32],
 }
 
 #[derive(
@@ -174,6 +175,10 @@ pub struct GradientCommitmentData<AccountId, Bytes> {
     pub vrf_output: VrfOutputData,
     pub submitted_at: u64,
     pub model_hash: ModelHash,
+    pub verification_profile: VerificationProfile,
+    pub update_root: [u8; 32],
+    pub masked_payload_hash: [u8; 32],
+    pub params_id: [u8; 32],
 }
 
 #[derive(

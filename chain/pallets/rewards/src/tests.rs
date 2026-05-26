@@ -10,7 +10,7 @@ use sp_runtime::BuildStorage;
 use sp_runtime::Perbill;
 
 use crate::{
-    ContributionScore, DEFAULT_REPUTATION, RewardRecipient, SlashReason,
+    ContributionScore, DEFAULT_REPUTATION, RewardRecipient, SketchVerificationStatus, SlashReason,
     approximate_shapley_weights,
 };
 
@@ -36,6 +36,7 @@ impl pallet_task_registry::Config for Test {
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
+    type AllowV1Tasks = ConstBool<true>;
 }
 
 parameter_types! {
@@ -124,6 +125,10 @@ fn make_verified_commitment(
         vrf_output: pallet_fl_pow::VrfOutputData::default(),
         submitted_at: 0,
         model_hash: [0u8; 32],
+        verification_profile: pallet_task_registry::VerificationProfile::V1Norm,
+        update_root: [0u8; 32],
+        masked_payload_hash: [0u8; 32],
+        params_id: [0u8; 32],
     }
 }
 
@@ -318,6 +323,102 @@ fn settle_epoch_slashes_failed_audits_and_excludes_rewards() {
         assert_eq!(Rewards::reward_balances(7), 9_000);
         assert_eq!(Rewards::reward_balances(8), 1_100);
         assert_eq!(Rewards::last_settled_epoch(), 1);
+    });
+}
+
+#[test]
+fn settle_epoch_requires_v2_sketch_verification_before_reward() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        assert_ok!(Rewards::record_epoch_v2_contribution(
+            RuntimeOrigin::root(),
+            1,
+            7,
+            256,
+            90,
+            1,
+            10_000,
+        ));
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(
+            Rewards::slash_history(7)[0].reason,
+            SlashReason::MissingSketchOpening
+        );
+        assert_eq!(Rewards::reward_balances(7), 9_000);
+        assert!(Rewards::epoch_contributions(1, 7).is_none());
+    });
+}
+
+#[test]
+fn settle_epoch_rewards_v2_verified_sketch_contributor() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::record_epoch_v2_contribution(
+            RuntimeOrigin::root(),
+            1,
+            7,
+            256,
+            90,
+            1,
+            10_000,
+        ));
+        assert_ok!(Rewards::record_epoch_sketch_status(
+            RuntimeOrigin::root(),
+            1,
+            7,
+            SketchVerificationStatus::Verified,
+        ));
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+
+        assert!(Rewards::reward_balances(7) > 0);
+        assert_eq!(Rewards::slash_count(7), 0);
+        assert!(!Rewards::epoch_requires_sketch(1, 7));
+        assert!(Rewards::epoch_sketch_status(1, 7).is_none());
+    });
+}
+
+#[test]
+fn settle_epoch_slashes_v2_sketch_mismatch() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        assert_ok!(Rewards::record_epoch_v2_contribution(
+            RuntimeOrigin::root(),
+            1,
+            7,
+            256,
+            90,
+            1,
+            10_000,
+        ));
+        assert_ok!(Rewards::record_epoch_sketch_status(
+            RuntimeOrigin::root(),
+            1,
+            7,
+            SketchVerificationStatus::SketchMismatch,
+        ));
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+
+        assert_eq!(
+            Rewards::slash_history(7)[0].reason,
+            SlashReason::SketchMismatch
+        );
+        assert_eq!(Rewards::reward_balances(7), 7_500);
     });
 }
 

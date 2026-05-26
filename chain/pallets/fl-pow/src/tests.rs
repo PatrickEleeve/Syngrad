@@ -9,7 +9,8 @@ use sp_runtime::{BuildStorage, Perbill, traits::SaturatedConversion};
 use codec::Encode;
 use flchain_privacy::{ProofContext, PublicParams, VssBundle, prove_secret_with_context};
 use flchain_task_registry::{
-    CreateTaskParams, ModelSpec, TaskStatus, TrainingTask, TrainingTaskData,
+    CreateTaskParams, ModelSpec, SketchConfig, TaskStatus, TrainingTask, TrainingTaskData,
+    VerificationProfile,
 };
 use num_bigint::BigUint;
 
@@ -49,6 +50,7 @@ impl flchain_task_registry::Config for Test {
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
+    type AllowV1Tasks = ConstBool<true>;
 }
 
 parameter_types! {
@@ -89,6 +91,19 @@ fn task(params: &PublicParams) -> TrainingTask {
         min_train_steps: 50,
         crt_primes: params.crt_primes.clone(),
         status: TaskStatus::Assigned,
+        verification_profile: VerificationProfile::V1Norm,
+        sketch_config: None,
+    }
+}
+
+fn v2_sketch_config() -> SketchConfig {
+    SketchConfig {
+        quantization_bits: 24,
+        max_l2_norm_quantized: 10 * (1u128 << 24),
+        sketch_dim: 128,
+        opened_coords_per_round: 32,
+        params_id: [7u8; 32],
+        min_worker_stake: 1_000,
     }
 }
 
@@ -161,6 +176,7 @@ fn encode_public_params(params: &PublicParams) -> PublicParamsPayload {
         lift_prime: params.lift_prime,
         threshold: params.threshold as u16,
         randomness_bound_l: params.randomness_bound_l,
+        params_id: [0u8; 32],
     }
 }
 
@@ -232,6 +248,13 @@ fn encode_commitment(
         vrf_output,
         submitted_at: 99,
         model_hash: task.model_hash,
+        verification_profile: task.verification_profile,
+        update_root: [0u8; 32],
+        masked_payload_hash: [0u8; 32],
+        params_id: task
+            .sketch_config
+            .map(|config| config.params_id)
+            .unwrap_or([0u8; 32]),
     }
 }
 
@@ -316,6 +339,13 @@ fn encode_bounded_commitment<Name, Primes>(
         vrf_output,
         submitted_at,
         model_hash: task.model_hash,
+        verification_profile: task.verification_profile,
+        update_root: [0u8; 32],
+        masked_payload_hash: [0u8; 32],
+        params_id: task
+            .sketch_config
+            .map(|config| config.params_id)
+            .unwrap_or([0u8; 32]),
     }
 }
 
@@ -391,6 +421,8 @@ fn pallet_verifies_and_stores_commitments() {
                 model_hash: [3u8; 32],
                 min_train_steps: 50,
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
@@ -404,6 +436,7 @@ fn pallet_verifies_and_stores_commitments() {
                 lift_prime: params.lift_prime,
                 threshold: params.threshold as u16,
                 randomness_bound_l: params.randomness_bound_l,
+                params_id: [0u8; 32],
             },
         ));
         assert_ok!(FlPow::update_worker_record(
@@ -455,6 +488,10 @@ fn pallet_verifies_and_stores_commitments() {
             vrf_output: vrf_data,
             submitted_at: 99,
             model_hash: task.model_hash,
+            verification_profile: task.verification_profile,
+            update_root: [0u8; 32],
+            masked_payload_hash: [0u8; 32],
+            params_id: [0u8; 32],
         };
 
         assert_ok!(FlPow::submit_commitment(
@@ -489,6 +526,8 @@ fn parent_hash_only_vrf_submission_is_rejected() {
                 model_hash: [3u8; 32],
                 min_train_steps: 50,
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
@@ -502,6 +541,7 @@ fn parent_hash_only_vrf_submission_is_rejected() {
                 lift_prime: params.lift_prime,
                 threshold: params.threshold as u16,
                 randomness_bound_l: params.randomness_bound_l,
+                params_id: [0u8; 32],
             },
         ));
         assert_ok!(FlPow::update_worker_record(
@@ -532,6 +572,79 @@ fn parent_hash_only_vrf_submission_is_rejected() {
 }
 
 #[test]
+fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+        let sketch_config = v2_sketch_config();
+
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_900,
+            4,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                parameter_count: 7_000_000_000,
+                num_shards: 4,
+                model_hash: [3u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V2Sketch,
+                sketch_config: Some(sketch_config),
+            },
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_ok!(FlPow::set_public_params(
+            RuntimeOrigin::root(),
+            0,
+            PublicParamsPayloadData {
+                rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
+                generator_g: bounded(encode_biguint(&params.generator_g)),
+                generator_h: bounded(encode_biguint(&params.generator_h)),
+                lift_prime: params.lift_prime,
+                threshold: params.threshold as u16,
+                randomness_bound_l: params.randomness_bound_l,
+                params_id: sketch_config.params_id,
+            },
+        ));
+        assert_ok!(FlPow::update_worker_record(
+            RuntimeOrigin::root(),
+            1u64,
+            12_300,
+            100,
+        ));
+        assert_ok!(FlPow::register_vrf_key(
+            RuntimeOrigin::signed(1),
+            vrf_pair.public().0,
+        ));
+
+        let task = TaskRegistry::tasks(0).expect("task stored");
+        let bundle = prove_for(&params, &task, &1u64, 0, task.epoch, 12_345, 19);
+        let submission_context_hash = current_submission_context_hash();
+        let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &submission_context_hash);
+        let mut commitment = encode_bounded_commitment(&task, &bundle, 1u64, 0, 60, vrf_data, 99);
+
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment.clone()),
+            crate::Error::<Test>::SketchMetadataInvalid
+        );
+
+        commitment.update_root = [8u8; 32];
+        commitment.masked_payload_hash = [9u8; 32];
+        assert_ok!(FlPow::submit_commitment(
+            RuntimeOrigin::signed(1),
+            commitment,
+        ));
+    });
+}
+
+#[test]
 fn set_public_params_rejects_malformed_setup() {
     new_test_ext().execute_with(|| {
         let mut params = PublicParams::demo(4, 3);
@@ -547,6 +660,8 @@ fn set_public_params_rejects_malformed_setup() {
                 model_hash: [3u8; 32],
                 min_train_steps: 50,
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
 
@@ -561,6 +676,7 @@ fn set_public_params_rejects_malformed_setup() {
                     lift_prime: params.lift_prime,
                     threshold: params.threshold as u16,
                     randomness_bound_l: params.randomness_bound_l,
+                    params_id: [0u8; 32],
                 },
             ),
             crate::Error::<Test>::InvalidPublicParams
@@ -634,6 +750,8 @@ fn epoch_transition_updates_current_difficulty() {
                 model_hash: [3u8; 32],
                 min_train_steps: 50,
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
@@ -647,6 +765,7 @@ fn epoch_transition_updates_current_difficulty() {
                 lift_prime: params.lift_prime,
                 threshold: params.threshold as u16,
                 randomness_bound_l: params.randomness_bound_l,
+                params_id: [0u8; 32],
             },
         ));
         assert_ok!(FlPow::update_worker_record(
@@ -698,6 +817,10 @@ fn epoch_transition_updates_current_difficulty() {
             vrf_output: vrf_data,
             submitted_at: 0,
             model_hash: task.model_hash,
+            verification_profile: task.verification_profile,
+            update_root: [0u8; 32],
+            masked_payload_hash: [0u8; 32],
+            params_id: [0u8; 32],
         };
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
@@ -768,6 +891,8 @@ fn duplicate_submission_is_rejected() {
                 model_hash: [3u8; 32],
                 min_train_steps: 50,
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
             },
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
@@ -781,6 +906,7 @@ fn duplicate_submission_is_rejected() {
                 lift_prime: params.lift_prime,
                 threshold: params.threshold as u16,
                 randomness_bound_l: params.randomness_bound_l,
+                params_id: [0u8; 32],
             },
         ));
         assert_ok!(FlPow::update_worker_record(
@@ -832,6 +958,10 @@ fn duplicate_submission_is_rejected() {
             vrf_output: vrf_data,
             submitted_at: 1,
             model_hash: task.model_hash,
+            verification_profile: task.verification_profile,
+            update_root: [0u8; 32],
+            masked_payload_hash: [0u8; 32],
+            params_id: [0u8; 32],
         };
 
         assert_ok!(FlPow::submit_commitment(

@@ -247,6 +247,10 @@ pub mod pallet {
         InvalidPublicParams,
         InvalidBigUintEncoding,
         ModelMismatch,
+        VerificationProfileMismatch,
+        SketchMetadataMissing,
+        SketchMetadataInvalid,
+        ParamsIdMismatch,
         EpochMismatch,
         TaskNotAssigned,
         WorkerNotAssigned,
@@ -493,6 +497,12 @@ pub mod pallet {
                 VerificationError::InvalidPublicParams => Error::<T>::InvalidPublicParams,
                 VerificationError::InvalidBigUintEncoding => Error::<T>::InvalidBigUintEncoding,
                 VerificationError::ModelMismatch => Error::<T>::ModelMismatch,
+                VerificationError::VerificationProfileMismatch => {
+                    Error::<T>::VerificationProfileMismatch
+                }
+                VerificationError::SketchMetadataMissing => Error::<T>::SketchMetadataMissing,
+                VerificationError::SketchMetadataInvalid => Error::<T>::SketchMetadataInvalid,
+                VerificationError::ParamsIdMismatch => Error::<T>::ParamsIdMismatch,
                 VerificationError::EpochMismatch => Error::<T>::EpochMismatch,
                 VerificationError::InsufficientSteps => Error::<T>::InsufficientSteps,
                 VerificationError::UnknownShard => Error::<T>::UnknownShard,

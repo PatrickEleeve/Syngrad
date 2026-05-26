@@ -10,9 +10,9 @@ RSA modulus `N`.
 | Mode | Purpose | Admission policy |
 |---|---|---|
 | Demo | Unit tests, local smoke tests, deterministic examples | Allowed only when the runtime sets `AllowInsecureDemoParams = true` |
-| Production single-party | Early controlled deployments | Requires `N >= 2048` bits, structural validation, public ceremony transcript, and immediate destruction of factors |
-| Distributed RSA | Target production setup | Generate `N` through an MPC ceremony so no participant learns the factors |
-| Transparent group | Long-term alternative | Replace RSA setup with class-group parameters once implemented |
+| Production single-party | Deprecated controlled deployments | Rejected by production deployment validation unless an operator runs an explicit local-only override |
+| Distributed RSA | Target production setup | Must be produced by an external MPC ceremony and recorded in a transcript validated by `scripts/verify_rsa_ceremony.py` |
+| Transparent group | Long-term alternative | Documented future work; rejected by the current RSA transcript verifier until class-group commitments are implemented |
 
 ## Code-Level Safety Rails
 
@@ -33,6 +33,12 @@ RSA modulus `N`.
 - The PyO3 binding exposes `PublicParams.generate(...)` and
   `PublicParams.from_components(...)` so Python setup tooling can use the same
   validation path as Rust and the pallet.
+- `scripts/verify_rsa_ceremony.py` validates an externally generated
+  distributed-RSA transcript, rejects single-party production setup, computes
+  the transcript hash, and derives the `RSA_PARAMS_ID` used by V2 tasks.
+- `scripts/validate_deployment_env.py --mode production` requires
+  `RSA_SETUP_TRANSCRIPT_PATH`, `USE_RUST_VSS=1`, and rejects the Python VSS
+  fallback, legacy VSS admission, and insecure dropout unmasking.
 
 ## Minimum Production Ceremony Record
 
@@ -43,8 +49,9 @@ Before a production task accepts commitments, publish a setup record containing:
 - transcript hash or audit artifact proving how `N` was generated
 - final public parameters: `N`, `g`, `h`, `p_0`, `p_1..p_n`, threshold, `P_min`, `L`
 - governance transaction or block hash that stored those parameters on-chain
-- attestation that RSA factors were never known by a single production operator,
-  or, for controlled single-party deployments, that factors were destroyed
+- attestation that RSA factors were never known by a single production operator
 
-Until distributed RSA generation is implemented, this remains a production
-trust assumption rather than a cryptographically transparent setup.
+The repository still does not implement distributed RSA generation itself. It
+now fails production deployment validation unless an external distributed-RSA
+ceremony record is supplied and validated. Class groups remain a future
+replacement for eliminating the RSA setup assumption entirely.

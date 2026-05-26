@@ -135,6 +135,9 @@ declared training is caught with probability 1 − 0.95^k over k epochs.
 - PyO3 bindings exposing context-bound proving/verification and `PublicParams` to Python
 - Pairwise DH secure aggregation with strict registration/key-share/submission gates
 - DH dropout recovery after task-bound survivor unmask-share reveal, gated by `ceil(2n/3)` survivors
+- Precommitted DH unmask-share openings: survivors commit to every peer's
+  recovery share with a nonce during masked submission, then reveal
+  `share + nonce` only for dropped peers; malformed late shares are rejected
 - RDP accountant and DP noise commitment admission checks
 - On-chain NIZK verification in the `fl-pow` pallet (range + modular consistency)
 - On-chain task epoch, shard assignment, VRF, DP attestation, and pending-audit checks
@@ -153,9 +156,11 @@ declared training is caught with probability 1 − 0.95^k over k epochs.
    - *Long-term*: Migrate to Class Groups of imaginary quadratic fields (transparent setup, no
      trusted party at all; see Couteau et al., ePrint 2021/540)
 
-   Production deployments must use ceremony-generated parameters, set
-   `AllowInsecureDemoParams = false` in the runtime, and publish the setup
-   transcript/hash before accepting training tasks.
+   Production deployments must use externally ceremony-generated distributed
+   RSA parameters, set `AllowInsecureDemoParams = false` in the runtime, publish
+   the setup transcript/hash before accepting training tasks, and pass
+   `scripts/verify_rsa_ceremony.py`. The repository still does not implement
+   Boneh-Franklin DKG or class-group commitments; those remain future work.
 
 2. **Scalar Commitment Only**
    We commit to the gradient *norm* (scalar `S`), not the full gradient vector. This
@@ -173,14 +178,16 @@ declared training is caught with probability 1 − 0.95^k over k epochs.
    If the model architecture changes mid-training, the CRT parameters (`crt_primes`,
    `P_min`) must be recomputed.  This is handled by storing them per-task on-chain.
 
-5. **Semi-Honest Dropout Unmasking**
+5. **Dropout Unmasking**
    Dropped-peer mask recovery is implemented by having every survivor reveal the
    signed pairwise mask contribution it derived with each dropped peer for the
-   same `(task_id, epoch)` aggregation round. This is correct under the project's
-   current semi-honest aggregation assumption, and the service refuses to
-   aggregate if any required contribution is missing or if fewer than
-   `ceil(2n/3)` workers survive. Threshold-verified shares and blame for
-   malformed unmask contributions remain future hardening work.
+   same `(task_id, epoch)` aggregation round. Survivors now precommit to each
+   future reveal during masked submission, binding the later share to
+   `(task_id, epoch, revealer, dropped peer, DH public keys, nonce)`. The service
+   refuses to aggregate if any required contribution is missing, malformed, not
+   precommitted, or if fewer than `ceil(2n/3)` workers survive. Full
+   threshold-share commitments and blame attribution remain future hardening
+   work.
 
 6. **Malicious Worker Inputs**
    The current secure aggregation assumes a semi-honest aggregator and does not

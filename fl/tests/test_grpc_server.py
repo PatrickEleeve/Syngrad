@@ -12,6 +12,11 @@ from flchain_fl.proto import flchain_pb2, worker_pb2, worker_pb2_grpc
 from flchain_fl.vss_prover import ProofContext, PublicParams, VSSConfig, VSSProver
 from flchain_fl.worker import AggregatorClient
 from flchain_fl.aggregator import SecureAggregator
+from flchain_fl.sketch import (
+    coordinate_merkle_proof,
+    coordinate_merkle_root,
+    derive_signed_coordinates,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -96,63 +101,83 @@ def test_aggregator_grpc_server_accepts_worker_flow():
 
 
 def test_aggregator_grpc_server_accepts_v2_chunk_and_sketch_opening():
-    server = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
+    vector_values = [11, -22, 33]
+    salts = [bytes([index + 1]) * 16 for index in range(len(vector_values))]
+    update_root = coordinate_merkle_root(vector_values, salts)
+    sketch_seed = b"s" * 32
+    coords = derive_signed_coordinates(sketch_seed, len(vector_values), 3)
+    coordinate_openings = [
+        flchain_pb2.SketchCoordinateOpening(
+            coordinate_index=coord.index,
+            quantized_value=vector_values[coord.index],
+            chunk_index=coord.index,
+            merkle_proof=coordinate_merkle_proof(vector_values, salts, coord.index),
+            chunk_salt=salts[coord.index],
+        )
+        for coord in coords
+    ]
+    sketch_values = [coord.sign * vector_values[coord.index] for coord in coords]
+
+    server = AggregatorGrpcServer(
+        port=0,
+        min_steps=1,
+        secure_agg_protocol="simple",
+        v2_vector_length=len(vector_values),
+        v2_sketch_dim=3,
+    )
     bound_port = server.start()
-    channel = grpc.insecure_channel(f"127.0.0.1:{bound_port}")
-    stub = worker_pb2_grpc.WorkerServiceStub(channel)
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
 
     try:
-        grpc.channel_ready_future(channel).result(timeout=5)
-        registration = stub.Register(
-            worker_pb2.WorkerRegisterRequest(
-                worker_id="worker-v2",
-                epoch=7,
-                capability=flchain_pb2.WorkerCapability(
-                    worker_id="worker-v2",
-                    gpu_memory_gb=16,
-                    bandwidth_mbps=1000,
-                    reliability_bps=9500,
-                    max_concurrent_shards=1,
-                    active=True,
-                ),
-            )
+        client.wait_until_ready(timeout=5)
+        registration = client.register_worker(
+            "worker-v2",
+            7,
+            gpu_memory_gb=16,
+            bandwidth_mbps=1000,
+            reliability_bps=9500,
+            max_concurrent_shards=1,
         )
         assert registration.accepted is True
 
-        chunk_response = stub.SubmitGradientChunk(
-            worker_pb2.GradientChunkRequest(
-                worker_id="worker-v2",
-                task_id=11,
-                epoch=7,
-                shard_index=0,
-                chunk_index=0,
-                masked_chunk=b"masked-gradient-chunk",
-                payload_hash=b"p" * 32,
-                commitment_ref=b"commitment-ref",
-            )
+        chunk_response = client.submit_gradient_chunk(
+            worker_id="worker-v2",
+            task_id=11,
+            epoch=7,
+            shard_index=0,
+            chunk_index=0,
+            masked_chunk=b"masked-gradient-chunk",
+            payload_hash=b"p" * 32,
+            commitment_ref=b"commitment-ref",
         )
         assert chunk_response.accepted is True
         assert chunk_response.chunks_received == 1
 
-        opening_response = stub.SubmitSketchOpening(
-            worker_pb2.SketchOpeningRequest(
+        opening_response = client.submit_sketch_opening(
+            worker_id="worker-v2",
+            task_id=11,
+            epoch=7,
+            opening=flchain_pb2.SketchOpening(
                 worker_id="worker-v2",
                 task_id=11,
                 epoch=7,
-                opening=flchain_pb2.SketchOpening(
-                    worker_id="worker-v2",
-                    task_id=11,
-                    epoch=7,
-                    shard_index=0,
-                    update_root=b"u" * 32,
-                    sketch_seed=b"s" * 32,
-                    sketch_values=[1, -2, 3],
-                ),
-            )
+                shard_index=0,
+                update_root=update_root,
+                sketch_seed=sketch_seed,
+                sketch_values=sketch_values,
+                openings=coordinate_openings,
+                vector_length=len(vector_values),
+            ),
         )
         assert opening_response.accepted is True
+        assert server.service.aggregate_sketch_for(11, 7) == sketch_values
+        assert server.service.verify_round_aggregate_sketch(11, 7, sketch_values) is True
+        aggregate_result = server.service.aggregate_round(11, 7)
+        assert aggregate_result.aggregate_sketch == sketch_values
+        assert len(aggregate_result.participant_set_hash) == 32
+        assert len(aggregate_result.aggregation_transcript_hash) == 32
     finally:
-        channel.close()
+        client.close()
         server.stop(0)
 
 
@@ -538,9 +563,8 @@ def test_aggregator_grpc_server_dh_masked_submissions_aggregate_correctly():
         server.stop(0)
 
 
-def test_aggregator_grpc_server_recovers_dh_dropout_with_unmask_shares(monkeypatch):
+def test_aggregator_grpc_server_recovers_dh_dropout_with_unmask_shares():
     pytest.importorskip("cryptography")
-    monkeypatch.setenv("FLCHAIN_ALLOW_INSECURE_UNMASK", "1")
 
     server = AggregatorGrpcServer(port=0, min_steps=1)
     bound_port = server.start()
@@ -597,14 +621,28 @@ def test_aggregator_grpc_server_recovers_dh_dropout_with_unmask_shares(monkeypat
         with pytest.raises(RuntimeError, match="dropout unmask shares"):
             server.service.aggregate_round(18, 18)
 
-        with pytest.raises(grpc.RpcError) as wrong_task:
+        with pytest.raises(RuntimeError, match="precommitted dropout unmask opening"):
             client_a.reveal_unmask_shares(
                 worker_id="worker-a",
                 task_id=19,
                 epoch=18,
                 dropped_peer_ids=["worker-c"],
             )
-        assert wrong_task.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+
+        round_key = (18, 18)
+        original_opening = client_a._unmask_openings_by_round[round_key]["worker-c"]
+        tampered = bytearray(original_opening)
+        tampered[-1] ^= 0x01
+        client_a._unmask_openings_by_round[round_key]["worker-c"] = bytes(tampered)
+        with pytest.raises(grpc.RpcError) as tampered_share:
+            client_a.reveal_unmask_shares(
+                worker_id="worker-a",
+                task_id=18,
+                epoch=18,
+                dropped_peer_ids=["worker-c"],
+            )
+        assert tampered_share.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+        client_a._unmask_openings_by_round[round_key]["worker-c"] = original_opening
 
         response_a = client_a.reveal_unmask_shares(
             worker_id="worker-a",

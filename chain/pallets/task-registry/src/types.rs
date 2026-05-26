@@ -45,6 +45,44 @@ pub enum TaskStatus {
 
 #[derive(
     Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub enum VerificationProfile {
+    V1Norm,
+    V2Sketch,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct SketchConfig {
+    pub quantization_bits: u16,
+    pub max_l2_norm_quantized: u128,
+    pub sketch_dim: u32,
+    pub opened_coords_per_round: u32,
+    pub params_id: [u8; 32],
+    pub min_worker_stake: u128,
+}
+
+#[derive(
+    Clone,
     Eq,
     PartialEq,
     Encode,
@@ -62,6 +100,8 @@ pub struct TrainingTaskData<Name, Primes> {
     pub min_train_steps: u32,
     pub crt_primes: Primes,
     pub status: TaskStatus,
+    pub verification_profile: VerificationProfile,
+    pub sketch_config: Option<SketchConfig>,
 }
 
 #[derive(

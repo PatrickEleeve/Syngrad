@@ -19,6 +19,9 @@ pub enum SlashReason {
     ByzantineGradient,
     MalformedProof,
     Inactivity,
+    SketchMismatch,
+    PayloadInconsistency,
+    MissingSketchOpening,
 }
 
 impl SlashReason {
@@ -28,6 +31,9 @@ impl SlashReason {
             Self::ByzantineGradient => 3_500,
             Self::MalformedProof => 1_500,
             Self::Inactivity => 200,
+            Self::SketchMismatch => 2_500,
+            Self::PayloadInconsistency => 3_000,
+            Self::MissingSketchOpening => 1_000,
         }
     }
 
@@ -37,6 +43,9 @@ impl SlashReason {
             Self::ByzantineGradient => 500,
             Self::MalformedProof => 300,
             Self::Inactivity => 50,
+            Self::SketchMismatch => 400,
+            Self::PayloadInconsistency => 500,
+            Self::MissingSketchOpening => 250,
         }
     }
 
@@ -46,6 +55,9 @@ impl SlashReason {
             Self::ByzantineGradient => 4_000,
             Self::MalformedProof => 2_500,
             Self::Inactivity => 750,
+            Self::SketchMismatch => 3_000,
+            Self::PayloadInconsistency => 3_500,
+            Self::MissingSketchOpening => 2_000,
         }
     }
 }

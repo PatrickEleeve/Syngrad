@@ -39,7 +39,7 @@ value.
 
 1. The task scheduler assigns model shards and publishes the task profile.
 2. Workers train locally with DP-SGD, quantize their gradient shard, and compute:
-   - `update_root`: Merkle root of salted quantized vector chunks.
+   - `update_root`: Merkle root of salted quantized coordinate leaves.
    - `masked_payload_hash`: hash of the encrypted or DH-masked vector payload.
    - `norm_commitment`: integer commitment to the quantized L2 norm.
 3. Workers submit the metadata and norm NIZKs on-chain before the sketch seed is
@@ -82,13 +82,23 @@ Production requirements:
 
 - RSA modulus is at least 2048 bits.
 - `AllowInsecureDemoParams = false`.
-- A setup transcript hash is stored before tasks accept V2 commitments.
+- A distributed-RSA setup transcript validates with
+  `scripts/verify_rsa_ceremony.py`, and its `params_id` is stored before tasks
+  accept V2 commitments.
 - `randomness_bound_l` must be large enough to provide lifting randomness; if it
   collapses to `1`, production parameter admission fails.
 
 Long term, the group abstraction should migrate to class groups of imaginary
 quadratic fields. The public API should keep a `params_id` indirection so V2
 tasks do not depend on RSA-specific identifiers forever.
+
+## Phase 4 Operations
+
+Phase 4 handoff is documented in `docs/PHASE4_OPERATIONS.md` and includes:
+
+- `scripts/phase4_chaos.py` for dropout, delayed unmasking, and tamper rejection.
+- `scripts/long_run_convergence.py` for deterministic long-run convergence gates.
+- Grafana panels backed by `scripts/monitor.py` report metrics.
 
 ## Data Interfaces
 
@@ -109,11 +119,12 @@ Workers also submit `GradientChunk` records to the aggregator:
 
 Sketch openings contain:
 
+- vector length used to derive delayed-randomness coordinates
 - selected coordinate index
 - signed quantized value
-- chunk index
+- chunk index for payload transport
 - Merkle proof
-- chunk salt
+- coordinate salt
 
 ## Reward And Slashing
 

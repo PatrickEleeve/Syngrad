@@ -11,6 +11,8 @@ from typing import Any
 
 from .ipfs_client import IPFSClient, LocalFileStorage
 from .model_sharding import ModelShard, shard_for_index
+from .secure_agg import DHMaskingProtocol
+from .sketch import aggregate_sketches, derive_signed_coordinates, verify_coordinate_opening
 from .vss_prover import CommitmentBundle, ModProof, ProofContext, PublicParams, RangeProof
 
 try:
@@ -36,6 +38,7 @@ MAX_TRAIN_STEPS = 1_000_000
 MAX_QUANTIZED_NORM = 2**128 - 1
 MAX_MODEL_HASH_LEN = 256
 MAX_MODEL_CID_LEN = 512
+MAX_VECTOR_LENGTH = int(os.getenv("AGGREGATOR_MAX_VECTOR_LENGTH", str(2**32 - 1)))
 DEFAULT_MAX_GRPC_MESSAGE_BYTES = int(
     os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(4 * 1024 * 1024))
 )
@@ -49,6 +52,9 @@ class AggregatedResult:
     num_workers: int
     epoch: int | None = None
     checkpoint_cid: str | None = None
+    participant_set_hash: bytes | None = None
+    aggregation_transcript_hash: bytes | None = None
+    aggregate_sketch: list[int] | None = None
 
 
 @dataclass(slots=True)
@@ -299,6 +305,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         model_cid: str = "",
         secure_agg_protocol: str = "dh",
         auth_token: str | None = None,
+        v2_vector_length: int | None = None,
+        v2_sketch_dim: int = 128,
+        v2_int_bytes: int = 16,
     ) -> None:
         self.public_params = public_params or PublicParams.demo((59, 61, 67, 71))
         self.min_steps = _validate_uint_range(min_steps, "min_steps", 1, MAX_TRAIN_STEPS)
@@ -311,6 +320,13 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if len(model_cid) > MAX_MODEL_CID_LEN:
             raise ValueError("model_cid is too long")
         self._model_cid = model_cid
+        self._v2_vector_length = (
+            None
+            if v2_vector_length is None
+            else _validate_uint_range(v2_vector_length, "v2_vector_length", 1, MAX_VECTOR_LENGTH)
+        )
+        self._v2_sketch_dim = _validate_uint_range(v2_sketch_dim, "v2_sketch_dim", 1, 1_000_000)
+        self._v2_int_bytes = _validate_uint_range(v2_int_bytes, "v2_int_bytes", 1, 64)
         self._auth_token = auth_token or os.getenv("AGGREGATOR_AUTH_TOKEN")
         self._lock = Lock()
         self._max_seen_epoch = -1
@@ -319,6 +335,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._chunks_by_round: dict[tuple[int, int], dict[str, dict[int, dict[str, Any]]]] = {}
         self._sketch_openings_by_round: dict[tuple[int, int], dict[str, dict[str, Any]]] = {}
         self._public_keys_by_epoch: dict[int, dict[str, bytes]] = {}
+        self._unmask_commitments_by_round: dict[tuple[int, int], dict[str, dict[str, bytes]]] = {}
         self._unmask_shares_by_round: dict[tuple[int, int], dict[str, dict[str, int]]] = {}
 
     def Register(self, request, context):  # noqa: N802
@@ -466,6 +483,30 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"peer DH key shares are missing: {', '.join(missing_peer_keys)}",
                     )
+                expected_commitment_peers = {worker_id for worker_id in workers if worker_id != request.worker_id}
+                submitted_commitment_peers = set(request.unmask_commitments)
+                missing_commitments = sorted(expected_commitment_peers - submitted_commitment_peers)
+                unexpected_commitments = sorted(submitted_commitment_peers - expected_commitment_peers)
+                if missing_commitments:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        f"missing DH unmask commitments for peers: {', '.join(missing_commitments)}",
+                    )
+                if unexpected_commitments:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        f"unexpected DH unmask commitments for peers: {', '.join(unexpected_commitments)}",
+                    )
+                bad_commitment_peers = sorted(
+                    peer_id
+                    for peer_id, commitment in request.unmask_commitments.items()
+                    if len(commitment) != 32
+                )
+                if bad_commitment_peers:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        f"DH unmask commitments must be 32 bytes: {', '.join(bad_commitment_peers)}",
+                    )
             submissions = self._submissions_by_round.setdefault(key, {})
             if len(submissions) >= MAX_SUBMISSIONS_PER_ROUND and request.worker_id not in submissions:
                 context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "round submission limit reached")
@@ -503,8 +544,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "num_samples": request.num_samples,
                 "commitment": request.commitment,
                 "commitment_bytes": _proto_bytes(request.commitment),
+                "unmask_commitments": {
+                    peer_id: bytes(commitment)
+                    for peer_id, commitment in request.unmask_commitments.items()
+                },
                 "verified": True,
             }
+            if self._secure_agg_protocol == "dh":
+                commitments = self._unmask_commitments_by_round.setdefault(key, {})
+                commitments[request.worker_id] = {
+                    peer_id: bytes(commitment)
+                    for peer_id, commitment in request.unmask_commitments.items()
+                }
             total_received = len(submissions)
 
         return worker_pb2.MaskedGradientResponse(
@@ -587,6 +638,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "opening sketch_values are required")
         if len(opening.openings) > MAX_SUBMISSIONS_PER_ROUND:
             context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "too many coordinate openings")
+        self._verify_sketch_opening_or_abort(opening, context)
 
         key = (int(request.task_id), int(request.epoch))
         with self._lock:
@@ -615,6 +667,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "epoch": int(request.epoch),
                 "opening": opening,
                 "opening_bytes": opening_bytes,
+                "sketch_values": [int(value) for value in opening.sketch_values],
             }
 
         return worker_pb2.SketchOpeningResponse(accepted=True)
@@ -652,11 +705,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._authorize(context)
         if self._secure_agg_protocol != "dh":
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DH unmasking is disabled")
-        if not _allow_insecure_unmask():
-            context.abort(
-                grpc.StatusCode.UNIMPLEMENTED,
-                "dropout unmask shares require authenticated seed-share verification",
-            )
         _validate_worker_id(request.worker_id, context)
         _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
         _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
@@ -695,7 +743,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         f"dropped peer DH key share is missing: {dropped_peer_id}",
                     )
                 try:
-                    parsed[dropped_peer_id] = _signed_i64_from_bytes(raw)
+                    parsed[dropped_peer_id] = self._verify_unmask_share_locked(
+                        task_id=int(request.task_id),
+                        epoch=int(request.epoch),
+                        revealer_id=request.worker_id,
+                        dropped_peer_id=dropped_peer_id,
+                        raw=bytes(raw),
+                        context=context,
+                    )
                 except ValueError as exc:
                     context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             round_shares = self._unmask_shares_by_round.setdefault(round_key, {})
@@ -703,9 +758,66 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
 
         return worker_pb2.UnmaskResponse(accepted=True)
 
+    def _verify_unmask_share_locked(
+        self,
+        *,
+        task_id: int,
+        epoch: int,
+        revealer_id: str,
+        dropped_peer_id: str,
+        raw: bytes,
+        context,
+    ) -> int:
+        if _allow_insecure_unmask() and len(raw) == 8:
+            return _signed_i64_from_bytes(raw)
+
+        contribution, nonce = DHMaskingProtocol.decode_unmask_share(raw)
+        round_key = (task_id, epoch)
+        commitments = self._unmask_commitments_by_round.get(round_key, {})
+        worker_commitments = commitments.get(revealer_id, {})
+        expected_commitment = worker_commitments.get(dropped_peer_id)
+        if expected_commitment is None:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"missing precommitted DH unmask share for dropped peer: {dropped_peer_id}",
+            )
+        keys = self._public_keys_by_epoch.get(epoch, {})
+        actual_commitment = DHMaskingProtocol.unmask_share_commitment(
+            task_id=task_id,
+            epoch=epoch,
+            revealer_id=revealer_id,
+            dropped_peer_id=dropped_peer_id,
+            revealer_public_key=keys[revealer_id],
+            dropped_peer_public_key=keys[dropped_peer_id],
+            contribution=contribution,
+            nonce=nonce,
+        )
+        if not hmac.compare_digest(expected_commitment, actual_commitment):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "DH unmask share does not match the precommitted opening",
+            )
+        return contribution
+
     def submissions_for(self, task_id: int, epoch: int) -> list[dict[str, Any]]:
         with self._lock:
             return list(self._submissions_by_round.get((task_id, epoch), {}).values())
+
+    def sketch_openings_for(self, task_id: int, epoch: int) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._sketch_openings_by_round.get((task_id, epoch), {}).values())
+
+    def aggregate_sketch_for(self, task_id: int, epoch: int) -> list[int]:
+        openings = self.sketch_openings_for(task_id, epoch)
+        return aggregate_sketches(record["sketch_values"] for record in openings)
+
+    def verify_round_aggregate_sketch(
+        self,
+        task_id: int,
+        epoch: int,
+        aggregate_sketch: list[int],
+    ) -> bool:
+        return self.aggregate_sketch_for(task_id, epoch) == [int(value) for value in aggregate_sketch]
 
     def aggregate_round(
         self,
@@ -750,8 +862,35 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             persist_checkpoint=persist_checkpoint,
         )
         with self._lock:
+            chunks = {
+                worker_id: dict(worker_chunks)
+                for worker_id, worker_chunks in self._chunks_by_round.get((task_id, epoch), {}).items()
+            }
+            openings = dict(self._sketch_openings_by_round.get((task_id, epoch), {}))
+            participant_ids = sorted(
+                set(chunks)
+                | set(openings)
+                | {str(submission["worker_id"]) for submission in submissions}
+            )
+            if participant_ids or openings:
+                result.aggregate_sketch = aggregate_sketches(
+                    record["sketch_values"] for record in openings.values()
+                )
+                result.participant_set_hash = _participant_set_hash(participant_ids)
+                result.aggregation_transcript_hash = _aggregation_transcript_hash(
+                    task_id=task_id,
+                    epoch=epoch,
+                    participant_ids=participant_ids,
+                    chunks=chunks,
+                    openings=openings,
+                    aggregate_sketch=result.aggregate_sketch,
+                    checkpoint_cid=result.checkpoint_cid,
+                )
             self._submissions_by_round.pop((task_id, epoch), None)
+            self._unmask_commitments_by_round.pop((task_id, epoch), None)
             self._unmask_shares_by_round.pop((task_id, epoch), None)
+            self._chunks_by_round.pop((task_id, epoch), None)
+            self._sketch_openings_by_round.pop((task_id, epoch), None)
         return result
 
     def latest_checkpoint_cid(self, task_id: int) -> str | None:
@@ -801,6 +940,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._public_keys_by_epoch.pop(epoch, None)
         for round_key in [key for key in self._unmask_shares_by_round if key[1] <= cutoff]:
             self._unmask_shares_by_round.pop(round_key, None)
+        for round_key in [key for key in self._unmask_commitments_by_round if key[1] <= cutoff]:
+            self._unmask_commitments_by_round.pop(round_key, None)
         for round_key in [key for key in self._submissions_by_round if key[1] <= cutoff]:
             self._submissions_by_round.pop(round_key, None)
         for round_key in [key for key in self._chunks_by_round if key[1] <= cutoff]:
@@ -822,6 +963,76 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             return int(shard.shard_index)
         return assignment_index % max(1, len(self.public_params.crt_primes))
 
+    def _verify_sketch_opening_or_abort(self, opening, context) -> None:
+        vector_length = int(opening.vector_length or self._v2_vector_length or 0)
+        if vector_length <= 0:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "opening vector_length is required")
+        _validate_uint_range(vector_length, "vector_length", 1, MAX_VECTOR_LENGTH, context)
+        if len(opening.openings) != len(opening.sketch_values):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "opening count must match sketch_values length",
+            )
+
+        expected_count = min(self._v2_sketch_dim, vector_length)
+        if len(opening.openings) != expected_count:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"expected {expected_count} coordinate openings",
+            )
+
+        expected_coords = derive_signed_coordinates(
+            bytes(opening.sketch_seed),
+            vector_length,
+            expected_count,
+        )
+        for offset, (expected, coordinate_opening) in enumerate(
+            zip(expected_coords, opening.openings, strict=True)
+        ):
+            coordinate_index = _validate_uint_range(
+                coordinate_opening.coordinate_index,
+                "coordinate_index",
+                0,
+                vector_length - 1,
+                context,
+            )
+            if coordinate_index != expected.index:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"coordinate opening {offset} index mismatch",
+                )
+            quantized_value = _validate_int_range(
+                coordinate_opening.quantized_value,
+                "quantized_value",
+                -(2**63),
+                2**63 - 1,
+                context,
+            )
+            if int(opening.sketch_values[offset]) != expected.sign * quantized_value:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"sketch value {offset} does not match opened coordinate",
+                )
+            if not coordinate_opening.chunk_salt:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "coordinate salt is required")
+            if any(len(item) != 32 for item in coordinate_opening.merkle_proof):
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "merkle proof entries must be 32 bytes",
+                )
+            if not verify_coordinate_opening(
+                bytes(opening.update_root),
+                coordinate_index,
+                quantized_value,
+                bytes(coordinate_opening.chunk_salt),
+                [bytes(item) for item in coordinate_opening.merkle_proof],
+                int_bytes=self._v2_int_bytes,
+            ):
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"coordinate opening {offset} failed merkle verification",
+                )
+
 
 class AggregatorGrpcServer:
     def __init__(
@@ -842,6 +1053,9 @@ class AggregatorGrpcServer:
         secure_agg_protocol: str = "dh",
         auth_token: str | None = None,
         max_message_bytes: int = DEFAULT_MAX_GRPC_MESSAGE_BYTES,
+        v2_vector_length: int | None = None,
+        v2_sketch_dim: int = 128,
+        v2_int_bytes: int = 16,
     ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to start the aggregator server")
@@ -866,6 +1080,9 @@ class AggregatorGrpcServer:
             model_cid=model_cid,
             secure_agg_protocol=secure_agg_protocol,
             auth_token=effective_auth_token,
+            v2_vector_length=v2_vector_length,
+            v2_sketch_dim=v2_sketch_dim,
+            v2_int_bytes=v2_int_bytes,
         )
         max_message_bytes = max(1024, int(max_message_bytes))
         self._server = grpc.server(
@@ -933,6 +1150,54 @@ def _proto_bytes(message) -> bytes:
         return message.SerializeToString()
 
 
+def _participant_set_hash(participant_ids: list[str]) -> bytes:
+    hasher = hashlib.sha256()
+    hasher.update(b"flchain-v2-participant-set-v1")
+    for worker_id in participant_ids:
+        encoded = worker_id.encode()
+        hasher.update(len(encoded).to_bytes(4, "big"))
+        hasher.update(encoded)
+    return hasher.digest()
+
+
+def _aggregation_transcript_hash(
+    *,
+    task_id: int,
+    epoch: int,
+    participant_ids: list[str],
+    chunks: dict[str, dict[int, dict[str, Any]]],
+    openings: dict[str, dict[str, Any]],
+    aggregate_sketch: list[int],
+    checkpoint_cid: str | None,
+) -> bytes:
+    hasher = hashlib.sha256()
+    hasher.update(b"flchain-v2-aggregation-transcript-v1")
+    hasher.update(int(task_id).to_bytes(8, "big"))
+    hasher.update(int(epoch).to_bytes(4, "big"))
+    for worker_id in participant_ids:
+        encoded = worker_id.encode()
+        hasher.update(len(encoded).to_bytes(4, "big"))
+        hasher.update(encoded)
+        for chunk_index, chunk in sorted(chunks.get(worker_id, {}).items()):
+            hasher.update(int(chunk_index).to_bytes(4, "big"))
+            for field in ("payload_hash", "commitment_ref"):
+                value = bytes(chunk[field])
+                hasher.update(len(value).to_bytes(4, "big"))
+                hasher.update(value)
+        opening_record = openings.get(worker_id)
+        if opening_record is not None:
+            opening_bytes = bytes(opening_record["opening_bytes"])
+            hasher.update(len(opening_bytes).to_bytes(4, "big"))
+            hasher.update(opening_bytes)
+    for value in aggregate_sketch:
+        hasher.update(int(value).to_bytes(16, "big", signed=True))
+    if checkpoint_cid:
+        encoded = checkpoint_cid.encode()
+        hasher.update(len(encoded).to_bytes(4, "big"))
+        hasher.update(encoded)
+    return hasher.digest()
+
+
 def _same_submission(request, existing: dict[str, Any]) -> bool:
     existing_commitment = existing.get("commitment_bytes")
     if existing_commitment is None and existing.get("commitment") is not None:
@@ -944,6 +1209,10 @@ def _same_submission(request, existing: dict[str, Any]) -> bool:
         and existing.get("masked_norm") == request.masked_norm
         and existing.get("num_samples") == request.num_samples
         and existing_commitment == _proto_bytes(request.commitment)
+        and existing.get("unmask_commitments", {}) == {
+            peer_id: bytes(commitment)
+            for peer_id, commitment in request.unmask_commitments.items()
+        }
     )
 
 

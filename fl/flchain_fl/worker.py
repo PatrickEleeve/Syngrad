@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import secrets
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -20,10 +21,17 @@ except ImportError:  # pragma: no cover - exercised when the wheel is not instal
     _rust_privacy = None
 
 from .chain_client import InMemoryChainClient, SubstrateRPCClient
+from .chain_client import _params_id_from_public_params
 from .config import FLConfig
 from .data_loader import TorchDataLoader
 from .dp import DifferentialPrivacy, RDPAccountant
 from .secure_agg import DHMaskingProtocol, PairwiseMaskingProtocol
+from .sketch import (
+    coordinate_merkle_proof,
+    coordinate_merkle_root,
+    derive_signed_coordinates,
+    encode_int_vector,
+)
 from .trainer import LocalTrainer, TrainerConfig, TrainResult
 from .vss_prover import CommitmentBundle, ProofContext, PublicParams, VSSConfig, VSSProver
 
@@ -49,6 +57,7 @@ class WorkerResult:
     num_samples: int
     num_steps: int = 0
     loss: float = 0.0
+    v2_update: dict[str, Any] | None = None
 
 
 class AggregatorClient:
@@ -89,6 +98,7 @@ class AggregatorClient:
         self._sleep = time.sleep
         self._dh_keypairs_by_epoch: dict[int, tuple[object, bytes]] = {}
         self._peer_public_keys_by_epoch: dict[int, dict[str, bytes]] = {}
+        self._unmask_openings_by_round: dict[tuple[int, int], dict[str, bytes]] = {}
         effective_auth_token = auth_token or os.getenv("AGGREGATOR_AUTH_TOKEN")
         self._auth_metadata = (
             (("authorization", f"Bearer {effective_auth_token}"),)
@@ -227,19 +237,40 @@ class AggregatorClient:
         num_samples: int,
         num_steps: int,
         model_hash: str,
+        v2_update: dict[str, Any] | None = None,
     ):
         self._cleanup_session_state(epoch)
         weighted_norm = bundle.quantized_norm * num_samples
+        unmask_commitments: dict[str, bytes] = {}
         if self._secure_agg_protocol == "dh":
             peer_keys = self.share_key(worker_id, epoch)
-            private_key, _ = self._ensure_dh_keypair(epoch)
-            masked_norm = DHMaskingProtocol.mask_value(
-                worker_id,
-                private_key,
-                peer_keys,
-                _secure_agg_round_id(task_id, epoch),
-                weighted_norm,
-            )
+            private_key, public_key = self._ensure_dh_keypair(epoch)
+            round_id = _secure_agg_round_id(task_id, epoch)
+            masked_norm = weighted_norm
+            openings: dict[str, bytes] = {}
+            for peer_id, peer_public_key in peer_keys.items():
+                contribution = DHMaskingProtocol.mask_contribution(
+                    worker_id,
+                    private_key,
+                    peer_id,
+                    peer_public_key,
+                    round_id,
+                )
+                masked_norm += contribution
+                nonce = secrets.token_bytes(32)
+                opening = DHMaskingProtocol.encode_unmask_share(contribution, nonce)
+                openings[peer_id] = opening
+                unmask_commitments[peer_id] = DHMaskingProtocol.unmask_share_commitment(
+                    task_id=task_id,
+                    epoch=epoch,
+                    revealer_id=worker_id,
+                    dropped_peer_id=peer_id,
+                    revealer_public_key=public_key,
+                    dropped_peer_public_key=peer_public_key,
+                    contribution=contribution,
+                    nonce=nonce,
+                )
+            self._unmask_openings_by_round[(task_id, epoch)] = openings
         else:
             masked_norm = PairwiseMaskingProtocol.mask_value(
                 worker_id,
@@ -262,11 +293,67 @@ class AggregatorClient:
                 num_samples=num_samples,
                 num_steps=num_steps,
                 model_hash=model_hash,
+                v2_update=v2_update,
             ),
+            unmask_commitments=unmask_commitments,
         )
         return self._call_with_retry(
             "submit_masked_gradient",
             lambda: self._stub.SubmitMaskedGradient(
+                request,
+                **self._rpc_call_kwargs(),
+            ),
+        )
+
+    def submit_gradient_chunk(
+        self,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        chunk_index: int,
+        masked_chunk: bytes,
+        payload_hash: bytes,
+        commitment_ref: bytes,
+    ):
+        self._cleanup_session_state(epoch)
+        request = worker_pb2.GradientChunkRequest(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            shard_index=shard_index,
+            chunk_index=chunk_index,
+            masked_chunk=masked_chunk,
+            payload_hash=payload_hash,
+            commitment_ref=commitment_ref,
+        )
+        return self._call_with_retry(
+            "submit_gradient_chunk",
+            lambda: self._stub.SubmitGradientChunk(
+                request,
+                **self._rpc_call_kwargs(),
+            ),
+        )
+
+    def submit_sketch_opening(
+        self,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        opening,
+    ):
+        self._cleanup_session_state(epoch)
+        request = worker_pb2.SketchOpeningRequest(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            opening=opening,
+        )
+        return self._call_with_retry(
+            "submit_sketch_opening",
+            lambda: self._stub.SubmitSketchOpening(
                 request,
                 **self._rpc_call_kwargs(),
             ),
@@ -284,20 +371,19 @@ class AggregatorClient:
 
         self._cleanup_session_state(epoch)
         peer_keys = self.share_key(worker_id, epoch)
-        private_key, _ = self._ensure_dh_keypair(epoch)
         unmask_contributions: dict[str, bytes] = {}
+        openings = self._unmask_openings_by_round.get((task_id, epoch), {})
         for dropped_peer_id in dropped_peer_ids:
             peer_key = peer_keys.get(dropped_peer_id)
             if peer_key is None:
                 raise ValueError(f"missing DH public key for dropped peer {dropped_peer_id}")
-            contribution = DHMaskingProtocol.mask_contribution(
-                worker_id,
-                private_key,
-                dropped_peer_id,
-                peer_key,
-                _secure_agg_round_id(task_id, epoch),
-            )
-            unmask_contributions[dropped_peer_id] = _signed_i64_to_bytes(contribution)
+            opening = openings.get(dropped_peer_id)
+            if opening is None:
+                raise RuntimeError(
+                    "missing precommitted dropout unmask opening; submit the masked "
+                    "gradient before revealing dropout shares"
+                )
+            unmask_contributions[dropped_peer_id] = opening
 
         request = worker_pb2.UnmaskRequest(
             worker_id=worker_id,
@@ -359,6 +445,8 @@ class AggregatorClient:
             self._dh_keypairs_by_epoch.pop(epoch, None)
         for epoch in [epoch for epoch in self._peer_public_keys_by_epoch if epoch <= cutoff]:
             self._peer_public_keys_by_epoch.pop(epoch, None)
+        for round_key in [round_key for round_key in self._unmask_openings_by_round if round_key[1] <= cutoff]:
+            self._unmask_openings_by_round.pop(round_key, None)
 
 
 class FLWorker:
@@ -426,6 +514,7 @@ class FLWorker:
         *,
         num_steps: int | None = None,
         loss: float = 0.0,
+        v2_update: dict[str, Any] | None = None,
     ) -> WorkerResult:
         self._record_privacy_spend()
         privatized_norm, dp_seed = self.dp.privatize_norm(gradient_norm)
@@ -463,6 +552,7 @@ class FLWorker:
                     shard_index,
                     self.chain_client,
                 ),
+                **(v2_update.get("commitment_metadata", {}) if v2_update else {}),
             },
         )
         return WorkerResult(
@@ -473,6 +563,45 @@ class FLWorker:
             num_samples=num_samples,
             num_steps=num_steps if num_steps is not None else self.config.worker.local_steps,
             loss=loss,
+            v2_update=v2_update,
+        )
+
+    def process_v2_vector_round(
+        self,
+        *,
+        gradient_norm: float,
+        quantized_values: list[int],
+        shard_index: int,
+        num_samples: int,
+        epoch: int,
+        num_steps: int | None = None,
+        loss: float = 0.0,
+        salts: list[bytes] | None = None,
+        sketch_seed: bytes | None = None,
+        masked_payload: bytes | None = None,
+    ) -> WorkerResult:
+        if not quantized_values:
+            raise ValueError("quantized_values must not be empty")
+        v2_update = _build_v2_update_metadata(
+            worker_id=self.config.worker.worker_id,
+            task_id=self.config.chain.task_id,
+            epoch=epoch,
+            shard_index=shard_index,
+            quantized_values=quantized_values,
+            params_id=_params_id_from_public_params(self.params),
+            salts=salts,
+            sketch_seed=sketch_seed,
+            sketch_dim=self.config.verification.sketch_dim,
+            masked_payload=masked_payload,
+        )
+        return self.process_round(
+            gradient_norm=gradient_norm,
+            shard_index=shard_index,
+            num_samples=num_samples,
+            epoch=epoch,
+            num_steps=num_steps,
+            loss=loss,
+            v2_update=v2_update,
         )
 
     def process_training_round(
@@ -594,7 +723,9 @@ def _bundle_to_proto_commitment(
     num_samples: int,
     num_steps: int,
     model_hash: str,
+    v2_update: dict[str, Any] | None = None,
 ):
+    metadata = v2_update.get("commitment_metadata", {}) if v2_update else {}
     return flchain_pb2.GradientCommitment(
         worker_id=worker_id,
         task_id=task_id,
@@ -613,6 +744,14 @@ def _bundle_to_proto_commitment(
         vrf_output=flchain_pb2.VrfOutputData(output=b"\x00" * 32, proof=b""),
         model_hash=model_hash,
         proof_worker=bundle.proof_context.worker if bundle.proof_context else b"",
+        verification_profile=(
+            flchain_pb2.VERIFICATION_PROFILE_V2_SKETCH
+            if metadata.get("verification_profile") == "V2Sketch"
+            else flchain_pb2.VERIFICATION_PROFILE_V1_NORM
+        ),
+        update_root=metadata.get("update_root", b""),
+        masked_payload_hash=metadata.get("masked_payload_hash", b""),
+        params_id=metadata.get("params_id", b""),
     )
 
 
@@ -630,6 +769,76 @@ def _model_hash_bytes(value: str) -> bytes:
     if len(raw) != 32:
         raw = hashlib.sha256(raw).digest()
     return raw
+
+
+def _build_v2_update_metadata(
+    *,
+    worker_id: str,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    quantized_values: list[int],
+    params_id: bytes,
+    salts: list[bytes] | None = None,
+    sketch_seed: bytes | None = None,
+    sketch_dim: int = 128,
+    masked_payload: bytes | None = None,
+) -> dict[str, Any]:
+    if not quantized_values:
+        raise ValueError("quantized_values must not be empty")
+    salts = salts or [os.urandom(16) for _ in quantized_values]
+    if len(salts) != len(quantized_values):
+        raise ValueError("salts and quantized_values must have the same length")
+    sketch_seed = sketch_seed or os.urandom(32)
+    if len(sketch_seed) != 32:
+        raise ValueError("sketch_seed must be 32 bytes")
+    if len(params_id) != 32:
+        raise ValueError("params_id must be 32 bytes")
+
+    update_root = coordinate_merkle_root(quantized_values, salts)
+    payload = masked_payload or encode_int_vector(quantized_values)
+    masked_payload_hash = hashlib.sha256(payload).digest()
+    coords = derive_signed_coordinates(sketch_seed, len(quantized_values), sketch_dim)
+    sketch_values = [coord.sign * int(quantized_values[coord.index]) for coord in coords]
+
+    opening = None
+    if flchain_pb2 is not None:
+        openings = [
+            flchain_pb2.SketchCoordinateOpening(
+                coordinate_index=coord.index,
+                quantized_value=int(quantized_values[coord.index]),
+                chunk_index=coord.index,
+                merkle_proof=coordinate_merkle_proof(quantized_values, salts, coord.index),
+                chunk_salt=salts[coord.index],
+            )
+            for coord in coords
+        ]
+        opening = flchain_pb2.SketchOpening(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            shard_index=shard_index,
+            update_root=update_root,
+            sketch_seed=sketch_seed,
+            sketch_values=sketch_values,
+            openings=openings,
+            vector_length=len(quantized_values),
+        )
+
+    return {
+        "commitment_metadata": {
+            "verification_profile": "V2Sketch",
+            "update_root": update_root,
+            "masked_payload_hash": masked_payload_hash,
+            "params_id": params_id,
+        },
+        "opening": opening,
+        "update_root": update_root,
+        "masked_payload_hash": masked_payload_hash,
+        "sketch_seed": sketch_seed,
+        "sketch_values": sketch_values,
+        "vector_length": len(quantized_values),
+    }
 
 
 def _bytes_to_int(value: bytes | bytearray | memoryview) -> int:
@@ -963,6 +1172,7 @@ def main() -> int:
                     num_samples=result.num_samples,
                     num_steps=result.num_steps,
                     model_hash=config.chain.model_hash,
+                    v2_update=result.v2_update,
                 )
 
             print(

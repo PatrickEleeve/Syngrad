@@ -57,7 +57,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 2,
+    spec_version: 3,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -194,6 +194,7 @@ impl pallet_task_registry::Config for Runtime {
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
+    type AllowV1Tasks = ConstBool<false>;
 }
 
 impl pallet_fl_pow::Config for Runtime {
@@ -398,7 +399,7 @@ mod tests {
     use flchain_fl_pow::PublicParamsPayloadData;
     use flchain_privacy::PublicParams;
     use flchain_rewards::{RewardRecipient, SlashReason};
-    use flchain_task_registry::CreateTaskParams;
+    use flchain_task_registry::{CreateTaskParams, SketchConfig, VerificationProfile};
     use frame_support::BoundedVec;
 
     fn account(seed: u8) -> AccountId {
@@ -407,6 +408,17 @@ mod tests {
 
     fn fund(account: &AccountId, amount: u128) {
         let _ = <Balances as Currency<AccountId>>::make_free_balance_be(account, amount);
+    }
+
+    fn v2_sketch_config() -> SketchConfig {
+        SketchConfig {
+            quantization_bits: 24,
+            max_l2_norm_quantized: 10 * (1u128 << 24),
+            sketch_dim: 128,
+            opened_coords_per_round: 32,
+            params_id: [7u8; 32],
+            min_worker_stake: 1_000,
+        }
     }
 
     #[test]
@@ -498,6 +510,8 @@ mod tests {
                     model_hash: [1u8; 32],
                     min_train_steps: 50,
                     crt_primes: BoundedVec::try_from(vec![59u64]).expect("crt primes"),
+                    verification_profile: VerificationProfile::V2Sketch,
+                    sketch_config: Some(v2_sketch_config()),
                 },
             ));
             assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
@@ -529,6 +543,8 @@ mod tests {
                     model_hash: [1u8; 32],
                     min_train_steps: 50,
                     crt_primes: BoundedVec::try_from(vec![59u64]).expect("crt primes"),
+                    verification_profile: VerificationProfile::V2Sketch,
+                    sketch_config: Some(v2_sketch_config()),
                 },
             ));
             assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
@@ -546,6 +562,7 @@ mod tests {
                         lift_prime: params.lift_prime,
                         threshold: params.threshold as u16,
                         randomness_bound_l: params.randomness_bound_l,
+                        params_id: [7u8; 32],
                     },
                 ),
                 flchain_fl_pow::Error::<super::Runtime>::InvalidPublicParams

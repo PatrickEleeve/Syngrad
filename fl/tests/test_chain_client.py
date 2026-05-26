@@ -7,8 +7,10 @@ from flchain_fl.chain_client import (
     _blob,
     _bounded_vec,
     _encode_vrf_output,
+    _params_id_from_public_params,
     _runtime_mod_proof,
     _runtime_range_proof,
+    _verification_profile_value,
     _validate_signer_uri,
 )
 from flchain_fl.vss_prover import PublicParams, VSSConfig, VSSProver
@@ -65,6 +67,18 @@ def test_encode_vrf_output_uses_real_vrf_pre_output_shape():
 
     assert encoded["pre_output"] == [0x11] * 32
     assert encoded["proof"] == [0x22] * 64
+
+
+def test_v2_params_id_is_deterministic_for_public_params():
+    params = PublicParams.demo((59, 61, 67, 71), threshold=2)
+
+    assert _params_id_from_public_params(params) == _params_id_from_public_params(params)
+    assert len(_params_id_from_public_params(params)) == 32
+
+
+def test_verification_profile_normalization_accepts_proto_and_runtime_names():
+    assert _verification_profile_value("V2_SKETCH") == "V2Sketch"
+    assert _verification_profile_value("VERIFICATION_PROFILE_V1_NORM") == "V1Norm"
 
 
 def test_validate_signer_uri_rejects_public_dev_keys_unless_explicitly_allowed(monkeypatch):

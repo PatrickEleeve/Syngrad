@@ -69,7 +69,7 @@ message SketchConfig {
   double max_l2_norm = 2;
   uint32 sketch_dim = 3;
   uint32 opened_coords_per_round = 4;
-  string rsa_params_id = 5;
+  bytes rsa_params_id = 5;
   uint64 min_worker_stake = 6;
 }
 
@@ -78,7 +78,7 @@ message SketchCoordinateOpening {
   sint64 quantized_value = 2;
   uint32 chunk_index = 3;
   repeated bytes merkle_proof = 4;
-  bytes chunk_salt = 5;
+  bytes chunk_salt = 5;                    // Per-coordinate salt; field name kept for wire compatibility
 }
 
 message SketchOpening {
@@ -90,6 +90,7 @@ message SketchOpening {
   bytes sketch_seed = 6;
   repeated sint64 sketch_values = 7;
   repeated SketchCoordinateOpening openings = 8;
+  uint64 vector_length = 9;
 }
 
 // --- VRF Output with Proof ---
@@ -136,9 +137,9 @@ message GradientCommitment {
 
   // V2 sketch profile metadata. Empty for V1 norm-only demo tasks.
   VerificationProfile verification_profile = 16;
-  bytes update_root = 17;                     // Merkle root of salted quantized vector chunks
+  bytes update_root = 17;                     // Merkle root of salted quantized coordinate leaves
   bytes masked_payload_hash = 18;             // Hash of the masked vector payload sent off-chain
-  string params_id = 19;                      // RSA ceremony / public-parameter identifier
+  bytes params_id = 19;                       // 32-byte RSA ceremony / public-parameter identifier
 }
 
 // --- VSS Public Parameters ---
