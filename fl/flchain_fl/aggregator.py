@@ -1349,21 +1349,49 @@ def _biguint_bytes(value: int) -> bytes:
     return _int_to_bytes(value)
 
 
+def _empty_proof_context_transcript_parts() -> tuple[bytes, ...]:
+    # Mirrors Rust ProofContext::empty().transcript_bytes(): the domain tag
+    # followed by zero-valued task_id (u64), epoch (u32), shard_index (u16),
+    # an empty worker id, and a 32-byte zero model hash.
+    return (
+        b"flchain-proof-context-v1",
+        (0).to_bytes(8, "big"),
+        (0).to_bytes(4, "big"),
+        (0).to_bytes(2, "big"),
+        b"",
+        bytes(32),
+    )
+
+
 def _hash_biguint_parts(
     domain: bytes,
     values: list[int],
     extra: list[bytes] | None = None,
     proof_context: ProofContext | None = None,
 ) -> int:
+    # Must reproduce the Rust Fiat-Shamir transcript exactly
+    # (challenge_from_biguints_with_context + hash_to_biguint): every part is
+    # absorbed with an 8-byte big-endian length prefix, and the proof-context
+    # transcript is always included (an absent context uses the empty-context
+    # encoding, matching ProofContext::empty() on the Rust side).
     hasher = hashlib.sha256()
-    hasher.update(domain)
-    if proof_context is not None:
-        for raw in proof_context.transcript_parts():
-            hasher.update(raw)
+
+    def absorb(part: bytes) -> None:
+        hasher.update(len(part).to_bytes(8, "big"))
+        hasher.update(part)
+
+    absorb(domain)
+    context_parts = (
+        proof_context.transcript_parts()
+        if proof_context is not None
+        else _empty_proof_context_transcript_parts()
+    )
+    for raw in context_parts:
+        absorb(raw)
     for value in values:
-        hasher.update(_biguint_bytes(value))
+        absorb(_biguint_bytes(value))
     for raw in extra or []:
-        hasher.update(raw)
+        absorb(raw)
     return int.from_bytes(hasher.digest(), "big")
 
 
@@ -1551,6 +1579,7 @@ def _verify_boudot_mod_proof(
 ) -> bool:
     shard_prime = int(proof.shard_prime)
     shard_residue = int(proof.shard_residue)
+    claimed_value = int(proof.claimed_value)
 
     try:
         inverse = pow(pow(params.generator_g, shard_residue, params.rsa_modulus), -1, params.rsa_modulus)
@@ -1569,6 +1598,7 @@ def _verify_boudot_mod_proof(
             params.generator_g,
             params.generator_h,
             commitment_value,
+            claimed_value,
             commitment_t,
         ],
         extra=[
