@@ -87,22 +87,24 @@ Version tags use the `vX.Y.Z` format.
   `fl/tests/test_vss_prover.py::test_demo_params_are_not_production_valid`
   (the `PublicParams` validation message drifted from "2048 bits" to
   "… minimum is 2048"). Surfaced when rebuilding the `flchain_privacy` wheel.
-
-### Known failing (pre-existing, not from this change)
-
-- `fl/tests/test_grpc_server.py::test_aggregator_grpc_server_accepts_rust_vss_commitment`
-  fails with "Boudot range proof verification failed". Reproduced on pristine
-  `HEAD` with a freshly built wheel and no other changes; it is a drift in the
-  Python VSS prover / proto round-trip for the demo quantization path, unrelated
-  to secure aggregation. Tracked as a separate follow-up.
+- **Boudot proof Fiat–Shamir mismatch in the gRPC aggregator verifier**
+  (`fl/flchain_fl/aggregator.py`). The Python re-implementation of the on-chain
+  verifier recomputed the challenge differently from the Rust prover, so
+  `test_grpc_server.py::test_aggregator_grpc_server_accepts_rust_vss_commitment`
+  failed with "Boudot range proof verification failed". Two causes: (1)
+  `_hash_biguint_parts` concatenated transcript parts without the 8-byte
+  big-endian length prefix that Rust `hash_to_biguint` uses, and omitted the
+  proof-context transcript when no context was supplied (now uses the
+  `ProofContext::empty()` encoding); (2) `_verify_boudot_mod_proof` omitted
+  `claimed_value` from the hashed challenge inputs. Pure-Python fix; no Rust
+  source changed.
 
 ### Verified
 
-- `CARGO_TARGET_DIR=/tmp/flchain-cargo-target cargo test --workspace` — 133 passed, 2 ignored
+- `CARGO_TARGET_DIR=/tmp/flchain-cargo-target cargo test --workspace` — 139 passed, 2 ignored
 - `CARGO_TARGET_DIR=/tmp/flchain-cargo-target cargo test -p flchain-privacy secure_agg` — 15 passed
 - `maturin build -m privacy/python/Cargo.toml --release` + wheel reinstall
-- `cd fl && python3 -m pytest` — 127 passed, 1 pre-existing failure (see above)
-- `cd fl && python3 -m pytest tests/test_threshold_unmask.py tests/test_dh_secure_agg.py tests/test_dropout.py` — 24 passed
+- `cd fl && python3 -m pytest` — 139 passed, 0 failed
 - `docker compose -f docker/docker-compose.yml config`
 - `docker compose -f docker/docker-compose.yml --profile multi-validator --profile multi-worker --profile monitoring config`
 
