@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import struct
+from dataclasses import dataclass, field
 
 try:
     import flchain_privacy as _rust_privacy
@@ -301,3 +302,205 @@ class DHMaskingProtocol:
                 round_id,
             )
         return masked
+
+
+# ---------------------------------------------------------------------------
+# Verifiable t-of-n dropout recovery
+# ---------------------------------------------------------------------------
+
+
+class ShareRejected(ValueError):
+    """Raised when a submitted unmask share fails verification."""
+
+
+@dataclass
+class DealerRegistration:
+    """Public description of a dropped worker that secret-shared its key.
+
+    ``threshold`` is the minimum number of distinct, signature-valid shares
+    required to reconstruct ``x25519_public_key``'s private counterpart.
+    """
+
+    worker_id: str
+    x25519_public_key: bytes
+    identity_public_key: bytes
+    threshold: int
+
+    def as_dict(self) -> dict:
+        return {
+            "worker_id": self.worker_id,
+            "x25519_public_key": bytes(self.x25519_public_key),
+            "identity_public_key": bytes(self.identity_public_key),
+        }
+
+
+def split_and_sign_key_shares(
+    *,
+    round_id: int,
+    worker_id: str,
+    x25519_private_key: bytes,
+    x25519_public_key: bytes,
+    identity_signing_key: bytes,
+    identity_public_key: bytes,
+    holder_ids: list[int],
+    threshold: int,
+    backend=None,
+) -> list[dict]:
+    """Dealer-side setup: Shamir-split a worker's X25519 private key and sign
+    each share with its Ed25519 identity key.
+
+    Returns a list of signed-share dicts ``{holder_id, share, signature}``,
+    one per entry of ``holder_ids``, ready to distribute to the holders.
+    """
+    backend = backend or _rust_privacy
+    if backend is None:
+        raise RuntimeError(
+            "verifiable dropout recovery requires the flchain_privacy Rust backend"
+        )
+    dealer = {
+        "worker_id": worker_id,
+        "x25519_public_key": bytes(x25519_public_key),
+        "identity_public_key": bytes(identity_public_key),
+    }
+    shares = backend.shamir_split_key(bytes(x25519_private_key), threshold, list(holder_ids))
+    return list(
+        backend.sign_key_shares(bytes(identity_signing_key), round_id, dealer, shares)
+    )
+
+
+@dataclass
+class ThresholdUnmaskCoordinator:
+    """Verifiable t-of-n dropout recovery for DH secure aggregation.
+
+    Unlike the semi-honest value-based unmask path (where survivors simply
+    *report* their pairwise mask contributions and the aggregator trusts the
+    reported integers), this coordinator only accepts Shamir shares of a
+    dropped worker's X25519 private key that carry a valid Ed25519 signature
+    from that worker. It then requires at least ``threshold`` distinct valid
+    shares per dropped worker before the Rust backend reconstructs the key,
+    re-derives the residual pairwise masks, and cancels them.
+
+    Malicious-share defences (all enforced here *and* re-checked in Rust):
+      * forged / tampered shares  -> signature verification fails
+      * replayed shares           -> signature is bound to ``round_id``
+      * re-attributed shares       -> signature is bound to the dealer + holder
+      * duplicate shares           -> deduplicated by ``holder_id``
+      * insufficient shares        -> reconstruction refuses below threshold
+      * wrong reconstructed key     -> X25519 public-key check aborts recovery
+    """
+
+    round_id: int
+    backend: object = None
+    _dealers: dict[str, DealerRegistration] = field(default_factory=dict)
+    _shares: dict[str, dict[int, dict]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.backend is None:
+            self.backend = _rust_privacy
+        if self.backend is None:
+            raise RuntimeError(
+                "verifiable dropout recovery requires the flchain_privacy Rust backend"
+            )
+
+    def register_dropped_worker(
+        self,
+        worker_id: str,
+        *,
+        x25519_public_key: bytes,
+        identity_public_key: bytes,
+        threshold: int,
+    ) -> None:
+        """Register a dropped worker whose masks must be cancelled."""
+        if threshold < 1:
+            raise ValueError("threshold must be at least 1")
+        self._dealers[worker_id] = DealerRegistration(
+            worker_id=worker_id,
+            x25519_public_key=bytes(x25519_public_key),
+            identity_public_key=bytes(identity_public_key),
+            threshold=int(threshold),
+        )
+        self._shares.setdefault(worker_id, {})
+
+    def submit_share(self, dropped_worker_id: str, signed_share: dict) -> bool:
+        """Verify and record one survivor's signed share of a dropped key.
+
+        Raises :class:`ShareRejected` for an unknown dealer, a signature that
+        does not verify (forged, tampered, replayed, or re-attributed), or a
+        duplicate holder id. Returns ``True`` when the share is accepted.
+        """
+        dealer = self._dealers.get(dropped_worker_id)
+        if dealer is None:
+            raise ShareRejected(f"unknown dropped worker: {dropped_worker_id}")
+
+        holder_id = int(signed_share["holder_id"])
+        existing = self._shares[dropped_worker_id]
+        if holder_id in existing:
+            raise ShareRejected(
+                f"duplicate share from holder {holder_id} for {dropped_worker_id}"
+            )
+
+        valid = self.backend.verify_key_share(
+            self.round_id, dealer.as_dict(), signed_share
+        )
+        if not valid:
+            raise ShareRejected(
+                f"signature verification failed for holder {holder_id} "
+                f"(dropped worker {dropped_worker_id}, round {self.round_id})"
+            )
+
+        existing[holder_id] = {
+            "holder_id": holder_id,
+            "share": bytes(signed_share["share"]),
+            "signature": bytes(signed_share["signature"]),
+        }
+        return True
+
+    def shares_for(self, dropped_worker_id: str) -> list[dict]:
+        return list(self._shares.get(dropped_worker_id, {}).values())
+
+    def is_ready(self, dropped_worker_id: str) -> bool:
+        """True when enough valid shares exist to reconstruct this worker."""
+        dealer = self._dealers.get(dropped_worker_id)
+        if dealer is None:
+            return False
+        return len(self._shares.get(dropped_worker_id, {})) >= dealer.threshold
+
+    def pending(self) -> list[str]:
+        """Dropped workers that do not yet have enough valid shares."""
+        return [wid for wid in self._dealers if not self.is_ready(wid)]
+
+    def recover(
+        self,
+        *,
+        survivor_masked_values: dict[str, int],
+        survivor_public_keys: dict[str, bytes],
+    ) -> int:
+        """Reconstruct the true survivor aggregate, cancelling every dropped
+        worker's pairwise masks.
+
+        Raises :class:`ShareRejected` if any registered dropped worker is
+        still below its share threshold.
+        """
+        not_ready = self.pending()
+        if not_ready:
+            raise ShareRejected(
+                "insufficient shares to recover dropped workers: "
+                + ", ".join(sorted(not_ready))
+            )
+
+        dropped = [
+            {
+                "dealer": dealer.as_dict(),
+                "threshold": dealer.threshold,
+                "shares": self.shares_for(worker_id),
+            }
+            for worker_id, dealer in self._dealers.items()
+        ]
+        return int(
+            self.backend.recover_aggregate(
+                self.round_id,
+                {k: int(v) for k, v in survivor_masked_values.items()},
+                {k: bytes(v) for k, v in survivor_public_keys.items()},
+                dropped,
+            )
+        )

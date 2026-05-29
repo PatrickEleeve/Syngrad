@@ -8,6 +8,29 @@ Version tags use the `vX.Y.Z` format.
 
 ### Added
 
+- **Verifiable t-of-n dropout recovery for secure aggregation** (closes the
+  README "DH dropout recovery … malicious-share validation and threshold-verified
+  unmask shares remain future hardening work" gap). Replaces the semi-honest,
+  value-based unmask path (where survivors simply *reported* their pairwise mask
+  contributions) with a cryptographically verified Shamir + Ed25519 scheme:
+  - `privacy/src/secure_agg/shamir.rs`: Shamir secret sharing over GF(2^8) for
+    32-byte X25519 private keys (split + Lagrange reconstruction at x=0).
+  - `privacy/src/secure_agg/identity.rs`: per-worker Ed25519 identity keys; each
+    dropped worker signs every key share, binding it to `(round, dealer,
+    holder, x25519 pubkey, identity pubkey)` so forged, tampered, replayed, and
+    re-attributed shares are all rejected.
+  - `privacy/src/secure_agg/recovery.rs`: `reconstruct_dropped_key`,
+    `dropped_worker_residual`, and `recover_aggregate` — verify signatures,
+    require ≥ `ceil(2n/3)` distinct valid shares, reconstruct the dropped key,
+    confirm it regenerates the registered X25519 public key, and cancel the
+    residual pairwise masks.
+  - PyO3 bindings (`privacy/python/src/lib.rs`): `generate_identity_keypair`,
+    `identity_public_key`, `shamir_split_key`, `sign_key_shares`,
+    `verify_key_share`, `reconstruct_dropped_key`, `recover_aggregate`, and
+    `minimum_threshold`.
+  - `fl/flchain_fl/secure_agg.py`: `ThresholdUnmaskCoordinator` and
+    `split_and_sign_key_shares`, which reject forged/duplicate/wrong-round/
+    re-attributed shares and only reconstruct once the share threshold is met.
 - **Aura consensus** in `chain/node/src/service.rs` and runtime: replaced manual-seal with
   slot-based Aura block authoring, enabling real multi-validator networks. Aura authorities
   are seeded from the dev/local-testnet genesis preset.
@@ -60,12 +83,26 @@ Version tags use the `vX.Y.Z` format.
   suppress the `wasm32v1-none` informational warnings from substrate-wasm-builder.
 - Marked production RSA parameter-generation smoke tests as ignored by default so
   `cargo test --workspace` does not spend minutes generating 2048-bit safe primes.
+- Corrected the stale assertion in
+  `fl/tests/test_vss_prover.py::test_demo_params_are_not_production_valid`
+  (the `PublicParams` validation message drifted from "2048 bits" to
+  "… minimum is 2048"). Surfaced when rebuilding the `flchain_privacy` wheel.
+
+### Known failing (pre-existing, not from this change)
+
+- `fl/tests/test_grpc_server.py::test_aggregator_grpc_server_accepts_rust_vss_commitment`
+  fails with "Boudot range proof verification failed". Reproduced on pristine
+  `HEAD` with a freshly built wheel and no other changes; it is a drift in the
+  Python VSS prover / proto round-trip for the demo quantization path, unrelated
+  to secure aggregation. Tracked as a separate follow-up.
 
 ### Verified
 
-- `CARGO_TARGET_DIR=/tmp/flchain-cargo-target cargo check --workspace`
-- `CARGO_TARGET_DIR=/tmp/flchain-cargo-target cargo test --workspace` — 87 passed, 2 ignored
-- `cd fl && .venv/bin/python -m pytest -vv -s` — 76 passed, 6 skipped
+- `CARGO_TARGET_DIR=/tmp/flchain-cargo-target cargo test --workspace` — 133 passed, 2 ignored
+- `CARGO_TARGET_DIR=/tmp/flchain-cargo-target cargo test -p flchain-privacy secure_agg` — 15 passed
+- `maturin build -m privacy/python/Cargo.toml --release` + wheel reinstall
+- `cd fl && python3 -m pytest` — 127 passed, 1 pre-existing failure (see above)
+- `cd fl && python3 -m pytest tests/test_threshold_unmask.py tests/test_dh_secure_agg.py tests/test_dropout.py` — 24 passed
 - `docker compose -f docker/docker-compose.yml config`
 - `docker compose -f docker/docker-compose.yml --profile multi-validator --profile multi-worker --profile monitoring config`
 

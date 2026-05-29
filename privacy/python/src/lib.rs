@@ -10,13 +10,18 @@ use sp_core::Pair;
 use sp_core::crypto::VrfSecret;
 use sp_core::sr25519::{self, vrf::VrfInput};
 
+use std::collections::HashMap;
+
 use privacy_crate::nizk::{AuxiliaryCommitment, SquareProof};
 use privacy_crate::{
-    IntegerCommitment, ModProof, ProofContext, PublicParams, RangeProof, RdpAccountant, ShardShare,
-    VssBundle, commit_integer, derive_pairwise_mask, derive_pairwise_mask_with_context,
-    generate_dh_keypair, generate_mod_proof, generate_range_proof, prove_secret,
-    prove_secret_with_context, reconstruct_master_secret, reconstruct_secret, verify_bundle,
-    verify_bundle_with_context, verify_mod_proof, verify_range_proof,
+    DealerInfo, DroppedWorker, IntegerCommitment, KeyShare, ModProof, ProofContext, PublicParams,
+    RangeProof, RdpAccountant, ShardShare, SignedKeyShare, VssBundle, commit_integer,
+    derive_pairwise_mask, derive_pairwise_mask_with_context, generate_dh_keypair,
+    generate_identity_keypair, generate_mod_proof, generate_range_proof, identity_public_key,
+    minimum_threshold, prove_secret, prove_secret_with_context, reconstruct_dropped_key,
+    reconstruct_master_secret, reconstruct_secret, recover_aggregate, sign_key_shares, split_secret,
+    verify_bundle, verify_bundle_with_context, verify_key_share, verify_mod_proof,
+    verify_range_proof,
 };
 
 // ---------------------------------------------------------------------------
@@ -134,6 +139,118 @@ fn extract_32_bytes(bytes: &Bound<'_, PyBytes>, field: &str) -> PyResult<[u8; 32
         .as_bytes()
         .try_into()
         .map_err(|_| PyValueError::new_err(format!("{field} must be exactly 32 bytes")))
+}
+
+fn extract_64_bytes(bytes: &Bound<'_, PyBytes>, field: &str) -> PyResult<[u8; 64]> {
+    bytes
+        .as_bytes()
+        .try_into()
+        .map_err(|_| PyValueError::new_err(format!("{field} must be exactly 64 bytes")))
+}
+
+// ---------------------------------------------------------------------------
+// Threshold dropout-recovery helpers (Shamir + Ed25519 signed shares)
+// ---------------------------------------------------------------------------
+
+fn dealer_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<DealerInfo> {
+    let worker_id = dict
+        .get_item("worker_id")?
+        .ok_or_else(|| PyValueError::new_err("missing key: worker_id"))?
+        .extract::<String>()?;
+    let x_item = dict
+        .get_item("x25519_public_key")?
+        .ok_or_else(|| PyValueError::new_err("missing key: x25519_public_key"))?;
+    let x_bytes: Bound<'_, PyBytes> = x_item.downcast_into()?;
+    let identity_item = dict
+        .get_item("identity_public_key")?
+        .ok_or_else(|| PyValueError::new_err("missing key: identity_public_key"))?;
+    let identity_bytes: Bound<'_, PyBytes> = identity_item.downcast_into()?;
+    Ok(DealerInfo {
+        worker_id,
+        x25519_public_key: extract_32_bytes(&x_bytes, "x25519_public_key")?,
+        identity_public_key: extract_32_bytes(&identity_bytes, "identity_public_key")?,
+    })
+}
+
+fn key_share_to_dict<'py>(py: Python<'py>, share: &KeyShare) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("holder_id", share.holder_id)?;
+    dict.set_item("share", PyBytes::new(py, &share.bytes))?;
+    Ok(dict)
+}
+
+fn key_share_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<KeyShare> {
+    let holder_id = dict
+        .get_item("holder_id")?
+        .ok_or_else(|| PyValueError::new_err("missing key: holder_id"))?
+        .extract::<u8>()?;
+    let share_item = dict
+        .get_item("share")?
+        .ok_or_else(|| PyValueError::new_err("missing key: share"))?;
+    let share_bytes: Bound<'_, PyBytes> = share_item.downcast_into()?;
+    Ok(KeyShare {
+        holder_id,
+        bytes: extract_32_bytes(&share_bytes, "share")?,
+    })
+}
+
+fn signed_share_to_dict<'py>(
+    py: Python<'py>,
+    signed: &SignedKeyShare,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("holder_id", signed.holder_id)?;
+    dict.set_item("share", PyBytes::new(py, &signed.share))?;
+    dict.set_item("signature", PyBytes::new(py, &signed.signature))?;
+    Ok(dict)
+}
+
+fn signed_share_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<SignedKeyShare> {
+    let holder_id = dict
+        .get_item("holder_id")?
+        .ok_or_else(|| PyValueError::new_err("missing key: holder_id"))?
+        .extract::<u8>()?;
+    let share_item = dict
+        .get_item("share")?
+        .ok_or_else(|| PyValueError::new_err("missing key: share"))?;
+    let share_bytes: Bound<'_, PyBytes> = share_item.downcast_into()?;
+    let sig_item = dict
+        .get_item("signature")?
+        .ok_or_else(|| PyValueError::new_err("missing key: signature"))?;
+    let sig_bytes: Bound<'_, PyBytes> = sig_item.downcast_into()?;
+    Ok(SignedKeyShare {
+        holder_id,
+        share: extract_32_bytes(&share_bytes, "share")?,
+        signature: extract_64_bytes(&sig_bytes, "signature")?,
+    })
+}
+
+fn signed_shares_from_list(list: &Bound<'_, PyList>) -> PyResult<Vec<SignedKeyShare>> {
+    let mut out = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        let dict: Bound<'_, PyDict> = item.downcast_into()?;
+        out.push(signed_share_from_dict(&dict)?);
+    }
+    Ok(out)
+}
+
+fn pubkey_map_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, [u8; 32]>> {
+    let mut out = HashMap::with_capacity(dict.len());
+    for (key, value) in dict.iter() {
+        let worker_id: String = key.extract()?;
+        let pk_bytes: Bound<'_, PyBytes> = value.downcast_into()?;
+        out.insert(worker_id, extract_32_bytes(&pk_bytes, "public_key")?);
+    }
+    Ok(out)
+}
+
+fn masked_value_map_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, i64>> {
+    let mut out = HashMap::with_capacity(dict.len());
+    for (key, value) in dict.iter() {
+        let worker_id: String = key.extract()?;
+        out.insert(worker_id, value.extract::<i64>()?);
+    }
+    Ok(out)
 }
 
 fn build_vrf_input(task_id: u64, epoch: u32, shard_index: u16, block_hash: &[u8; 32]) -> VrfInput {
@@ -884,6 +1001,147 @@ fn py_derive_x25519_mask_for_pair(
 }
 
 // ---------------------------------------------------------------------------
+// Threshold dropout recovery (PyO3 surface)
+// ---------------------------------------------------------------------------
+
+#[pyfunction(name = "minimum_threshold")]
+fn py_minimum_threshold(total_workers: usize) -> usize {
+    minimum_threshold(total_workers)
+}
+
+#[pyfunction(name = "generate_identity_keypair")]
+fn py_generate_identity_keypair(py: Python<'_>) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
+    let keypair = generate_identity_keypair().map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((
+        PyBytes::new(py, &keypair.signing_key).unbind(),
+        PyBytes::new(py, &keypair.verifying_key).unbind(),
+    ))
+}
+
+#[pyfunction(name = "identity_public_key")]
+fn py_identity_public_key(py: Python<'_>, signing_key: &Bound<'_, PyBytes>) -> PyResult<Py<PyBytes>> {
+    let sk = extract_32_bytes(signing_key, "signing_key")?;
+    Ok(PyBytes::new(py, &identity_public_key(&sk)).unbind())
+}
+
+#[pyfunction(name = "shamir_split_key")]
+fn py_shamir_split_key<'py>(
+    py: Python<'py>,
+    secret: &Bound<'_, PyBytes>,
+    threshold: u8,
+    holder_ids: Vec<u8>,
+) -> PyResult<Bound<'py, PyList>> {
+    let secret = extract_32_bytes(secret, "secret")?;
+    let shares =
+        split_secret(&secret, threshold, &holder_ids).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let list = PyList::empty(py);
+    for share in &shares {
+        list.append(key_share_to_dict(py, share)?)?;
+    }
+    Ok(list)
+}
+
+#[pyfunction(name = "sign_key_shares")]
+fn py_sign_key_shares<'py>(
+    py: Python<'py>,
+    signing_key: &Bound<'_, PyBytes>,
+    round: u64,
+    dealer: &Bound<'_, PyDict>,
+    shares: &Bound<'_, PyList>,
+) -> PyResult<Bound<'py, PyList>> {
+    let sk = extract_32_bytes(signing_key, "signing_key")?;
+    let dealer = dealer_from_dict(dealer)?;
+    let mut key_shares = Vec::with_capacity(shares.len());
+    for item in shares.iter() {
+        let dict: Bound<'_, PyDict> = item.downcast_into()?;
+        key_shares.push(key_share_from_dict(&dict)?);
+    }
+    let signed = sign_key_shares(&sk, round, &dealer, &key_shares)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let list = PyList::empty(py);
+    for s in &signed {
+        list.append(signed_share_to_dict(py, s)?)?;
+    }
+    Ok(list)
+}
+
+/// Verify a signed key share. Returns `True` if valid, `False` if the
+/// signature does not verify, and raises for structurally invalid inputs
+/// (e.g. a malformed dealer identity key).
+#[pyfunction(name = "verify_key_share")]
+fn py_verify_key_share(
+    round: u64,
+    dealer: &Bound<'_, PyDict>,
+    signed_share: &Bound<'_, PyDict>,
+) -> PyResult<bool> {
+    let dealer = dealer_from_dict(dealer)?;
+    let signed = signed_share_from_dict(signed_share)?;
+    match verify_key_share(round, &dealer, &signed) {
+        Ok(_) => Ok(true),
+        Err(privacy_crate::SecureAggError::InvalidShareSignature(_)) => Ok(false),
+        Err(e) => Err(PyValueError::new_err(e.to_string())),
+    }
+}
+
+#[pyfunction(name = "reconstruct_dropped_key")]
+fn py_reconstruct_dropped_key<'py>(
+    py: Python<'py>,
+    round: u64,
+    dealer: &Bound<'_, PyDict>,
+    threshold: u8,
+    signed_shares: &Bound<'_, PyList>,
+) -> PyResult<Py<PyBytes>> {
+    let dealer = dealer_from_dict(dealer)?;
+    let signed = signed_shares_from_list(signed_shares)?;
+    let key = reconstruct_dropped_key(round, &dealer, threshold, &signed)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new(py, &key).unbind())
+}
+
+/// Recover the true survivor aggregate, verifying and cancelling every
+/// dropped worker's pairwise masks from `threshold`-of-`n` signed shares.
+///
+/// `dropped` is a list of dicts: `{"dealer": {...}, "threshold": int,
+/// "shares": [signed-share-dict, ...]}`.
+#[pyfunction(name = "recover_aggregate")]
+fn py_recover_aggregate(
+    round: u64,
+    survivor_masked_values: &Bound<'_, PyDict>,
+    survivor_public_keys: &Bound<'_, PyDict>,
+    dropped: &Bound<'_, PyList>,
+) -> PyResult<i64> {
+    let masked = masked_value_map_from_dict(survivor_masked_values)?;
+    let survivor_keys = pubkey_map_from_dict(survivor_public_keys)?;
+
+    let mut dropped_workers = Vec::with_capacity(dropped.len());
+    for item in dropped.iter() {
+        let dict: Bound<'_, PyDict> = item.downcast_into()?;
+        let dealer_item = dict
+            .get_item("dealer")?
+            .ok_or_else(|| PyValueError::new_err("missing key: dealer"))?;
+        let dealer_dict: Bound<'_, PyDict> = dealer_item.downcast_into()?;
+        let dealer = dealer_from_dict(&dealer_dict)?;
+        let threshold = dict
+            .get_item("threshold")?
+            .ok_or_else(|| PyValueError::new_err("missing key: threshold"))?
+            .extract::<u8>()?;
+        let shares_item = dict
+            .get_item("shares")?
+            .ok_or_else(|| PyValueError::new_err("missing key: shares"))?;
+        let shares_list: Bound<'_, PyList> = shares_item.downcast_into()?;
+        let submitted_shares = signed_shares_from_list(&shares_list)?;
+        dropped_workers.push(DroppedWorker {
+            dealer,
+            threshold,
+            submitted_shares,
+        });
+    }
+
+    recover_aggregate(round, &masked, &survivor_keys, &dropped_workers)
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
 // RDP Accountant
 // ---------------------------------------------------------------------------
 
@@ -943,6 +1201,16 @@ fn flchain_privacy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_generate_x25519_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_x25519_mask, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_x25519_mask_for_pair, m)?)?;
+
+    // Threshold dropout recovery
+    m.add_function(wrap_pyfunction!(py_minimum_threshold, m)?)?;
+    m.add_function(wrap_pyfunction!(py_generate_identity_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(py_identity_public_key, m)?)?;
+    m.add_function(wrap_pyfunction!(py_shamir_split_key, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sign_key_shares, m)?)?;
+    m.add_function(wrap_pyfunction!(py_verify_key_share, m)?)?;
+    m.add_function(wrap_pyfunction!(py_reconstruct_dropped_key, m)?)?;
+    m.add_function(wrap_pyfunction!(py_recover_aggregate, m)?)?;
 
     Ok(())
 }

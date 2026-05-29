@@ -30,6 +30,24 @@ pub enum SecureAggError {
     InsufficientParticipants { active: usize, required: usize },
     #[error("masked value overflowed signed 64-bit range")]
     MaskOverflow,
+    #[error("threshold must be at least 1")]
+    InvalidThreshold,
+    #[error("insufficient key shares: got {got}, need at least {required}")]
+    InsufficientShares { got: usize, required: usize },
+    #[error("holder id must be non-zero")]
+    InvalidHolderId,
+    #[error("duplicate holder id {0}")]
+    DuplicateHolderId(u8),
+    #[error("operating system RNG is unavailable")]
+    RngUnavailable,
+    #[error("invalid ed25519 verifying key for worker {0}")]
+    InvalidVerifyingKey(String),
+    #[error("invalid ed25519 signature on share from holder {0}")]
+    InvalidShareSignature(u8),
+    #[error("reconstructed key does not match registered public key for worker {0}")]
+    ReconstructionMismatch(String),
+    #[error("no surviving holders submitted shares for dropped worker {0}")]
+    NoSharesForDropped(String),
 }
 
 pub fn generate_dh_keypair() -> DhKeypair {
