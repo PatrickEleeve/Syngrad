@@ -59,7 +59,7 @@ Phase 4  Hardening           [##--------] ~20% (Docker hardening and tests done;
 - **Transaction validity** now uses standard `CheckNonce` plus balances and transaction payment in the runtime. Remaining production work is operational funding/key management for non-dev accounts, not a custom nonce bypass.
 - **Node / runtime builds** are still heavy because of the Substrate dependency graph; use `FLCHAIN_SKIP_NODE_BUILD=1` once `target/debug/flchain-node` already exists to speed up repeat smoke runs.
 - **Pure-Python VSS fallback** uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path.
-- **DH dropout recovery** is implemented for the current semi-honest secure-aggregation model. Malicious-share validation and threshold-verified unmask shares remain future hardening work.
+- **DH dropout recovery** now supports verifiable threshold unmasking: each worker secret-shares its X25519 key (Shamir over GF(2^8)) and signs every share with an Ed25519 identity key, so the aggregator rejects forged/duplicate/replayed/re-attributed shares and reconstructs a dropped worker's masks only from `ceil(2n/3)` signature-valid shares (see `privacy/src/secure_agg/{shamir,identity,recovery}.rs` and `ThresholdUnmaskCoordinator` in `fl/flchain_fl/secure_agg.py`). The legacy semi-honest value-based unmask path remains available behind `FLCHAIN_ALLOW_INSECURE_UNMASK=1`. Wiring the coordinator into the gRPC `RevealUnmaskShares` round-flow (replacing the value-based proto) is the remaining integration step.
 - **Manual sealing** is still available as an escape hatch by exporting `CHAIN_AUTO_SEAL=1`, but the default local path now waits for DPoS/Aura-authored blocks instead.
 
 ## Layout

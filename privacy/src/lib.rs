@@ -27,9 +27,12 @@ pub use nizk::{
 };
 #[cfg(feature = "std")]
 pub use secure_agg::{
-    DEFAULT_MASK_BYTES, DhKeypair, SecureAggError, aggregate_masked_values, derive_pairwise_mask,
-    derive_pairwise_mask_with_context, generate_dh_keypair, mask_scalar, minimum_threshold,
-    public_key_from_private, sum_masked_values,
+    DEFAULT_MASK_BYTES, DealerInfo, DhKeypair, DroppedWorker, IdentityKeypair, KeyShare,
+    SECRET_LEN, SecureAggError, SignedKeyShare, aggregate_masked_values, derive_pairwise_mask,
+    derive_pairwise_mask_with_context, dropped_worker_residual, generate_dh_keypair,
+    generate_identity_keypair, identity_public_key, mask_scalar, minimum_threshold,
+    public_key_from_private, reconstruct_dropped_key, reconstruct_secret as reconstruct_key_secret,
+    recover_aggregate, sign_key_shares, split_secret, sum_masked_values, verify_key_share,
 };
 #[cfg(feature = "std")]
 pub use vss::{
