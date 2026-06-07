@@ -128,7 +128,7 @@ pub fn prove_secret_with_context(
 
 fn sample_commitment_randomness(params: &PublicParams, rng: &mut StdRng) -> BigUint {
     let bit_len = params.rsa_modulus.bits() + 128;
-    let byte_len = ((bit_len + 7) / 8) as usize;
+    let byte_len = bit_len.div_ceil(8) as usize;
     let mut bytes = vec![0u8; byte_len.max(1)];
     rng.fill_bytes(&mut bytes);
     if let Some(first) = bytes.first_mut() {

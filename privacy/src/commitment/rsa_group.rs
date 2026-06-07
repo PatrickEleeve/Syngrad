@@ -147,28 +147,27 @@ fn miller_rabin(n: &BigUint, rounds: u32) -> bool {
 fn random_in_range(rng: &mut impl rand::RngCore, low: &BigUint, high: &BigUint) -> BigUint {
     assert!(high >= low, "high must be >= low");
     let range = high - low + BigUint::one();
-    let byte_len = (range.bits() as usize + 7) / 8;
-    loop {
-        let mut bytes = vec![0u8; byte_len];
-        rng.fill_bytes(&mut bytes[..]);
-        let candidate = BigUint::from_bytes_be(&bytes) % &range;
-        // No modular bias issues for cryptographic use since we just need a
-        // random witness for Miller-Rabin, not uniform key generation.
-        return low + candidate;
-    }
+    let byte_len = range.bits().div_ceil(8) as usize;
+    let mut bytes = vec![0u8; byte_len];
+    rng.fill_bytes(&mut bytes[..]);
+    let candidate = BigUint::from_bytes_be(&bytes) % &range;
+    // No modular bias issues for cryptographic use since we just need a
+    // random witness for Miller-Rabin, not uniform key generation.
+    low + candidate
 }
 
 /// Generate a random odd BigUint of exactly `bits` bit length.
 #[cfg(feature = "std")]
 fn random_odd(rng: &mut impl rand::RngCore, bits: usize) -> BigUint {
     assert!(bits >= 2, "bit length must be at least 2");
-    let byte_len = (bits + 7) / 8;
+    let byte_len = bits.div_ceil(8);
     let mut bytes = vec![0u8; byte_len];
     rng.fill_bytes(&mut bytes[..]);
     // Set the high bit so the number has exactly `bits` bits
-    let high_bit_byte = byte_len - (bits + 7) / 8; // always 0 for whole bytes
+    let high_bit_byte = byte_len - bits.div_ceil(8); // always 0 for whole bytes
     let high_bit_pos = (bits - 1) % 8;
     // Clear any bits above the target length
+    #[allow(clippy::manual_is_multiple_of)]
     if bits % 8 != 0 {
         bytes[0] &= (1u8 << (bits % 8)) - 1;
     }
@@ -335,7 +334,7 @@ pub fn select_generators(n: &BigUint) -> (BigUint, BigUint) {
 /// membership in QR_N.
 #[cfg(feature = "std")]
 fn hash_to_qr_n(label: &[u8], n: &BigUint) -> BigUint {
-    let n_bytes = (n.bits() as usize + 7) / 8;
+    let n_bytes = n.bits().div_ceil(8) as usize;
     let mut accumulated = Vec::with_capacity(n_bytes + 32);
 
     let mut counter: u32 = 0;

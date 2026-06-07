@@ -45,6 +45,7 @@ impl SubstrateCli for Cli {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn main() -> Result<()> {
     let cli = Cli::parse();
 

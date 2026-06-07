@@ -98,6 +98,7 @@ pub fn split_secret(
         .collect();
 
     let mut coeffs = vec![0u8; threshold as usize];
+    #[allow(clippy::needless_range_loop)]
     for byte_index in 0..SECRET_LEN {
         coeffs[0] = secret[byte_index];
         if degree > 0 {
@@ -145,6 +146,7 @@ pub fn reconstruct_secret(
     }
 
     let mut secret = [0u8; SECRET_LEN];
+    #[allow(clippy::needless_range_loop)]
     for byte_index in 0..SECRET_LEN {
         let mut value = 0u8;
         for (j, share_j) in selected.iter().enumerate() {

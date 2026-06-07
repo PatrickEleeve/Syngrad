@@ -189,6 +189,7 @@ fn integer_sqrt(n: &BigUint) -> BigUint {
 ///
 /// The auxiliary root commitment is A = g^w mod N (no h-blinding), which makes
 /// the consistency relation E = A^w * h^(r_e) straightforward.
+#[allow(clippy::too_many_arguments)]
 fn generate_square_proof(
     params: &PublicParams,
     w: &BigUint,
@@ -333,7 +334,7 @@ fn square_challenge(
 /// Parameters:
 ///   - `params`: public parameters (RSA modulus, generators, P_min)
 ///   - `_commitment`: the integer commitment C_S (unused; consistency enforced by
-///      the mod proofs in the outer bundle)
+///     the mod proofs in the outer bundle)
 ///   - `claimed_value`: the secret value S (must be 0 <= S < P_min)
 ///   - `randomness`: the blinding factor r used in C_S (used to derive sub-blindings)
 ///   - `blinding`: additional entropy used to derive sub-proof blindings

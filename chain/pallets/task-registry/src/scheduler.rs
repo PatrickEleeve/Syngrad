@@ -18,7 +18,7 @@ pub fn assign_shards<Name, Primes, AccountId: Clone>(
     }
 
     let mut ranked = workers.to_vec();
-    ranked.sort_by(|left, right| worker_score(right).cmp(&worker_score(left)));
+    ranked.sort_by_key(|w| core::cmp::Reverse(worker_score(w)));
 
     (0..task.model.num_shards)
         .map(|shard_index| {

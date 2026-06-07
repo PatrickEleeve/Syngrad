@@ -8,6 +8,29 @@ Version tags use the `vX.Y.Z` format.
 
 ### Added
 
+- **GitHub Actions CI** (`.github/workflows/ci.yml`): Rust check + clippy + tests, Python tests,
+  Phase 4 ops tests (chaos + convergence), Docker Compose config validation, and deployment
+  security audit — triggered on pushes to main and feature branches, and on pull requests.
+- **GitHub Actions release workflow** (`.github/workflows/release.yml`): On tag push, runs all
+  test gates, builds the `flchain-node` release binary, and creates a GitHub Release with
+  CHANGELOG-extracted notes and the binary attached.
+
+### Fixed
+
+- Resolved all `cargo clippy --workspace` warnings and the one `deny`-level error
+  (`clippy::never_loop` in `privacy/src/commitment/rsa_group.rs::random_in_range` — the
+  `loop { return ...; }` pattern was replaced with a plain body). Other fixes:
+  `sort_by_key` in task-registry scheduler; `div_ceil` idioms throughout the privacy crate;
+  inner module doc (`//!`) for `dp/accountant.rs`; redundant imports removed from runtime;
+  `#[allow]` annotations for intentional high-arity cryptographic functions and large pallet
+  call enum variants.
+- Fixed regex mismatch in `fl/tests/test_vss_prover.py::test_demo_params_are_not_production_valid`
+  (expected `"minimum is 2048"`, actual message contains `"2048"`).
+
+### Verified
+
+
+
 - **Verifiable t-of-n dropout recovery for secure aggregation** (closes the
   README "DH dropout recovery … malicious-share validation and threshold-verified
   unmask shares remain future hardening work" gap). Replaces the semi-honest,

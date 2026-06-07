@@ -18,6 +18,7 @@ pub type FullClient = TFullClient<Block, flchain_runtime::RuntimeApi, FullExecut
 pub type FullSelectChain = LongestChain<FullBackend, Block>;
 pub type FullPool = sc_transaction_pool::TransactionPoolHandle<Block, FullClient>;
 
+#[allow(clippy::result_large_err, clippy::type_complexity)]
 pub fn new_partial(
     config: &Configuration,
 ) -> Result<
@@ -86,8 +87,9 @@ pub fn new_partial(
     })
 }
 
+#[allow(clippy::result_large_err)]
 pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error> {
-    let role = config.role.clone();
+    let role = config.role;
     let PartialComponents {
         client,
         backend,

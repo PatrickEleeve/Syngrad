@@ -1,15 +1,15 @@
-/// Rényi Differential Privacy (RDP) accountant.
-///
-/// Tracks cumulative RDP epsilon at multiple Rényi orders and converts to
-/// standard (epsilon, delta)-DP using the optimal conversion formula.
-///
-/// RDP formulas used:
-///   - Per-step at order alpha for the Gaussian mechanism:
-///         epsilon(alpha) = alpha / (2 * sigma^2)
-///   - With Poisson subsampling at rate q (small-q approximation):
-///         epsilon_sub(alpha) ≈ q^2 * alpha / (2 * sigma^2)
-///   - RDP to (epsilon, delta)-DP conversion (optimize over alpha):
-///         epsilon = rdp_epsilon - ln(delta) / (alpha - 1) + ln(1 - 1/alpha)
+//! Rényi Differential Privacy (RDP) accountant.
+//!
+//! Tracks cumulative RDP epsilon at multiple Rényi orders and converts to
+//! standard (epsilon, delta)-DP using the optimal conversion formula.
+//!
+//! RDP formulas used:
+//!   - Per-step at order alpha for the Gaussian mechanism:
+//!     `epsilon(alpha) = alpha / (2 * sigma^2)`
+//!   - With Poisson subsampling at rate q (small-q approximation):
+//!     `epsilon_sub(alpha) ≈ q^2 * alpha / (2 * sigma^2)`
+//!   - RDP to (epsilon, delta)-DP conversion (optimize over alpha):
+//!     `epsilon = rdp_epsilon - ln(delta) / (alpha - 1) + ln(1 - 1/alpha)`
 
 /// Default Rényi orders for moments accounting.
 const DEFAULT_ORDERS: &[f64] = &[1.5, 2.0, 3.0, 4.0, 5.0, 8.0, 16.0, 32.0, 64.0];
