@@ -17,6 +17,7 @@ pub struct ModProof {
     pub response_zr: BigUint,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn generate_mod_proof(
     params: &PublicParams,
     commitment: &IntegerCommitment,
@@ -40,6 +41,7 @@ pub fn generate_mod_proof(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn generate_mod_proof_with_context(
     params: &PublicParams,
     commitment: &IntegerCommitment,

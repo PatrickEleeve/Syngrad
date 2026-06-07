@@ -100,6 +100,7 @@ fn proof_context_from_optional_dict(context: Option<&Bound<'_, PyDict>>) -> PyRe
     ))
 }
 
+#[allow(clippy::manual_is_multiple_of)]
 fn is_prime_u64(n: u64) -> bool {
     if n < 2 {
         return false;
@@ -120,6 +121,7 @@ fn is_prime_u64(n: u64) -> bool {
     true
 }
 
+#[allow(clippy::manual_is_multiple_of)]
 fn largest_demo_lift_prime(upper_bound: u64, shard_primes: &[u64]) -> u64 {
     let mut candidate = upper_bound.saturating_sub(1);
     if candidate % 2 == 0 {
@@ -352,6 +354,7 @@ impl PyPublicParams {
     }
 
     #[classmethod]
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         rsa_modulus,
         generator_g,
@@ -674,6 +677,7 @@ fn dict_to_mod_proof(dict: &Bound<'_, PyDict>) -> PyResult<ModProof> {
 }
 
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (params, commitment, claimed_value, randomness, shard_prime, blinding_k, blinding_r))]
 fn py_generate_mod_proof<'py>(
     py: Python<'py>,

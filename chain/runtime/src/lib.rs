@@ -14,8 +14,6 @@ use frame_support::{
     traits::{ConstBool, ConstU8, ConstU16, ConstU32, ConstU64, ConstU128},
     weights::{ConstantMultiplier, IdentityFee},
 };
-use pallet_balances;
-use pallet_sudo;
 use pallet_transaction_payment::{self, FungibleAdapter};
 use sp_api::impl_runtime_apis;
 use sp_consensus_aura::sr25519::AuthorityId as AuraId;
