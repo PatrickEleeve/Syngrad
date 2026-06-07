@@ -137,8 +137,12 @@ jobs:
             --profile monitoring \
             config > /dev/null
 
-      - name: Validate low-memory compose config
-        run: docker compose -f docker/docker-compose.lowmem.yml config > /dev/null
+      - name: Validate low-memory compose config (override)
+        run: |
+          docker compose \
+            -f docker/docker-compose.yml \
+            -f docker/docker-compose.lowmem.yml \
+            config > /dev/null
 
   # ─── Security audit ───────────────────────────────────────────────────────────
   security:
