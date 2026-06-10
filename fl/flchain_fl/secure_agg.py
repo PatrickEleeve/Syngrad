@@ -15,6 +15,44 @@ UNMASK_SHARE_NONCE_BYTES = 32
 UNMASK_SHARE_PAYLOAD_VERSION = 1
 UNMASK_SHARE_PAYLOAD_BYTES = 1 + 8 + UNMASK_SHARE_NONCE_BYTES
 
+# Secure-aggregation output group Z_{2^k}. Pairwise masks are drawn uniformly
+# over the full k bits and combined with the value MODULO 2^k, so a single
+# masked value is uniformly random over the group (Bonawitz et al.). 64 bits
+# covers the quantized value range plus log2(n) summation headroom.
+MASK_MODULUS_BITS = 64
+DH_MASK_BYTES = MASK_MODULUS_BITS // 8  # full-width pairwise masks (8 bytes)
+
+
+def reduce_centered(value: int, *, bits: int = MASK_MODULUS_BITS) -> int:
+    """Reduce ``value`` modulo ``2^bits`` and lift it to a centered signed
+    integer in ``[-2^(bits-1), 2^(bits-1))``."""
+    modulus = 1 << bits
+    reduced = value % modulus
+    if reduced >= (1 << (bits - 1)):
+        reduced -= modulus
+    return reduced
+
+
+def recover_masked_sum(masked_values, *, bits: int = MASK_MODULUS_BITS) -> int:
+    """Sum masked values over ``Z_{2^bits}`` (masks cancel mod 2^bits) and
+    return the centered plaintext sum."""
+    return reduce_centered(sum(int(v) for v in masked_values), bits=bits)
+
+
+@dataclass(slots=True)
+class SecureAggConfig:
+    """Configuration for the DH secure-aggregation masking layer."""
+
+    mask_modulus_bits: int = MASK_MODULUS_BITS
+
+    def __post_init__(self) -> None:
+        if not (8 <= self.mask_modulus_bits <= 64) or self.mask_modulus_bits % 8 != 0:
+            raise ValueError("mask_modulus_bits must be a multiple of 8 in [8, 64]")
+
+    @property
+    def mask_bytes(self) -> int:
+        return self.mask_modulus_bits // 8
+
 
 class SimpleMaskingProtocol:
     """Hash-based pairwise masking (no real key exchange).
@@ -134,7 +172,7 @@ class DHMaskingProtocol:
         peer_public_key_bytes: bytes,
         round_id: int,
         *,
-        mask_bytes: int = 6,
+        mask_bytes: int = DH_MASK_BYTES,
     ) -> int:
         """Derive a deterministic integer mask from a DH shared secret.
 
@@ -151,12 +189,13 @@ class DHMaskingProtocol:
         round_id:
             Current FL round / epoch identifier.
         mask_bytes:
-            Number of bytes to derive (default 6 -> 48-bit mask), sized to
-            remain well within the signed 64-bit transport range.
+            Number of bytes to derive (default 8 -> full 64-bit mask). The mask
+            is combined with the value modulo ``2^(8*mask_bytes)`` so a single
+            masked value is uniformly random over the whole output group.
 
         Returns
         -------
-        A non-negative integer mask.
+        A non-negative integer mask of ``mask_bytes`` bytes.
         """
         if isinstance(private_key, (bytes, bytearray, memoryview)):
             if _rust_privacy is None or not hasattr(_rust_privacy, "derive_x25519_mask"):
@@ -198,7 +237,10 @@ class DHMaskingProtocol:
         round_id: int,
     ) -> int:
         mask = cls.derive_shared_mask(private_key, peer_public_key_bytes, round_id)
-        return mask if worker_id < peer_id else -mask
+        # Combine modulo 2^k and center-lift: +mask if own id sorts first, else
+        # -mask. The two peers' centered contributions sum to 0 (mod 2^k).
+        signed = mask if worker_id < peer_id else -mask
+        return reduce_centered(signed)
 
     @staticmethod
     def encode_unmask_share(contribution: int, nonce: bytes) -> bytes:
@@ -290,7 +332,8 @@ class DHMaskingProtocol:
 
         Returns
         -------
-        The masked integer value.
+        The masked value, centered modulo ``2^MASK_MODULUS_BITS``. Recover the
+        plaintext sum across participants with :func:`recover_masked_sum`.
         """
         masked = value
         for peer_id, peer_pk_bytes in peer_keys.items():
@@ -301,7 +344,7 @@ class DHMaskingProtocol:
                 peer_pk_bytes,
                 round_id,
             )
-        return masked
+        return reduce_centered(masked)
 
 
 # ---------------------------------------------------------------------------

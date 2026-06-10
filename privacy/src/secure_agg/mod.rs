@@ -10,12 +10,14 @@ pub use identity::{
     sign_key_shares, verify_key_share,
 };
 pub use masking::{
-    DEFAULT_MASK_BYTES, DhKeypair, SecureAggError, derive_pairwise_mask,
-    derive_pairwise_mask_with_context, generate_dh_keypair, mask_scalar, public_key_from_private,
+    DEFAULT_MASK_BYTES, DEFAULT_MASK_MODULUS_BITS, DhKeypair, SecureAggError, center_lift,
+    derive_pairwise_mask, derive_pairwise_mask_with_context, generate_dh_keypair,
+    mask_bytes_for_modulus, mask_scalar, mask_scalar_mod, public_key_from_private,
 };
-pub use protocol::{aggregate_masked_values, sum_masked_values};
+pub use protocol::{aggregate_masked_values, sum_masked_values, sum_masked_values_mod};
 pub use recovery::{
-    DroppedWorker, dropped_worker_residual, reconstruct_dropped_key, recover_aggregate,
+    DroppedWorker, dropped_worker_residual, dropped_worker_residual_mod, reconstruct_dropped_key,
+    recover_aggregate, recover_aggregate_mod,
 };
 pub use shamir::{KeyShare, SECRET_LEN, reconstruct_secret, split_secret};
 pub use threshold::minimum_threshold;

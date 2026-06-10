@@ -25,7 +25,7 @@ from .chain_client import _params_id_from_public_params
 from .config import FLConfig
 from .data_loader import TorchDataLoader
 from .dp import DifferentialPrivacy, RDPAccountant
-from .secure_agg import DHMaskingProtocol, PairwiseMaskingProtocol
+from .secure_agg import DHMaskingProtocol, PairwiseMaskingProtocol, reduce_centered
 from .sketch import (
     coordinate_merkle_proof,
     coordinate_merkle_root,
@@ -270,6 +270,9 @@ class AggregatorClient:
                     contribution=contribution,
                     nonce=nonce,
                 )
+            # Center the masked value into the signed output group so masks
+            # cancel modulo 2^k when the aggregator sums all submissions.
+            masked_norm = reduce_centered(masked_norm)
             self._unmask_openings_by_round[(task_id, epoch)] = openings
         else:
             masked_norm = PairwiseMaskingProtocol.mask_value(

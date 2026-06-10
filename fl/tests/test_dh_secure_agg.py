@@ -5,7 +5,11 @@ import pytest
 # DHMaskingProtocol requires the cryptography package.
 pytest.importorskip("cryptography")
 
-from flchain_fl.secure_agg import DHMaskingProtocol
+from flchain_fl.secure_agg import (
+    MASK_MODULUS_BITS,
+    DHMaskingProtocol,
+    recover_masked_sum,
+)
 
 
 class TestDHKeypairGeneration:
@@ -47,8 +51,15 @@ class TestDHMasksCancel:
             "carol", sk_c, {"alice": pk_a, "bob": pk_b}, round_id, values["carol"]
         )
 
-        # Masks cancel: sum of masked values == sum of original values.
-        assert masked_a + masked_b + masked_c == sum(values.values())
+        # Masks cancel modulo 2^k: the centered sum equals the plaintext sum.
+        assert recover_masked_sum([masked_a, masked_b, masked_c]) == sum(values.values())
+        # A single masked value is centered uniformly over the group and must
+        # not leak the (small) plaintext via its magnitude.
+        assert any(
+            m != v for m, v in zip(
+                (masked_a, masked_b, masked_c), values.values()
+            )
+        )
 
     def test_dh_masks_cancel_two_workers(self):
         sk_a, pk_a = DHMaskingProtocol.generate_keypair()
@@ -60,7 +71,7 @@ class TestDHMasksCancel:
         masked_a = DHMaskingProtocol.mask_value("a", sk_a, {"b": pk_b}, round_id, val_a)
         masked_b = DHMaskingProtocol.mask_value("b", sk_b, {"a": pk_a}, round_id, val_b)
 
-        assert masked_a + masked_b == val_a + val_b
+        assert recover_masked_sum([masked_a, masked_b]) == val_a + val_b
 
     def test_dh_masks_cancel_five_workers(self):
         workers = ["w0", "w1", "w2", "w3", "w4"]
@@ -68,14 +79,39 @@ class TestDHMasksCancel:
         values = {w: (i + 1) * 111 for i, w in enumerate(workers)}
 
         round_id = 99
-        masked_sum = 0
+        masked_values = []
         for w in workers:
             sk, _ = keypairs[w]
             peer_keys = {p: keypairs[p][1] for p in workers if p != w}
             masked = DHMaskingProtocol.mask_value(w, sk, peer_keys, round_id, values[w])
-            masked_sum += masked
+            masked_values.append(masked)
 
-        assert masked_sum == sum(values.values())
+        assert recover_masked_sum(masked_values) == sum(values.values())
+
+
+class TestDHMaskIsFullWidth:
+    """Regression: the pad must span the full output group, not 48 bits.
+
+    The old scheme used 48-bit masks added in plain integer space, leaking the
+    neighborhood of small values. With full-width modular masking, a fixed small
+    value's masked output should set bits above 48 across random peer keys.
+    """
+
+    def test_single_masked_value_uses_full_width(self):
+        sk_a, _ = DHMaskingProtocol.generate_keypair()
+        value = 1234
+        saw_high_bits = False
+        for _ in range(64):
+            _, pk_b = DHMaskingProtocol.generate_keypair()
+            masked = DHMaskingProtocol.mask_value(
+                "a", sk_a, {"zzz": pk_b}, 5, value
+            )
+            # Interpret the centered value in the unsigned group.
+            unsigned = masked % (1 << MASK_MODULUS_BITS)
+            if unsigned >> 48 != 0:
+                saw_high_bits = True
+                break
+        assert saw_high_bits, "masked output never set bits above 48 (not full-width)"
 
 
 class TestDHDifferentRoundsDifferentMasks:
@@ -164,4 +200,4 @@ def test_dh_protocol_uses_rust_backend_when_cryptography_is_unavailable(monkeypa
     assert isinstance(pk_a, bytes)
     assert len(sk_a) == 32
     assert len(pk_a) == 32
-    assert masked_a + masked_b == 579
+    assert recover_masked_sum([masked_a, masked_b]) == 579

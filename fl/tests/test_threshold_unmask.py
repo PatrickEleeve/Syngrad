@@ -21,21 +21,26 @@ if not hasattr(_rust, "recover_aggregate"):  # pragma: no cover - stale wheel
 from flchain_fl.secure_agg import (
     ShareRejected,
     ThresholdUnmaskCoordinator,
+    reduce_centered,
     split_and_sign_key_shares,
 )
 
-DEFAULT_MASK_BYTES = 6
+# Must match the Rust default secure-aggregation modulus (DEFAULT_MASK_MODULUS_BITS
+# = 64 -> 8-byte pairwise masks) so recover_aggregate cancels the residual masks.
+MASK_MODULUS_BITS = 64
+DEFAULT_MASK_BYTES = MASK_MODULUS_BITS // 8
 
 
 def _mask_scalar_ctx(worker_id, priv, pub, peer_pubs, round_id, value):
-    """Mirror the Rust ``mask_scalar`` (context-bound pairwise masks)."""
+    """Mirror the Rust ``mask_scalar`` (full-width, context-bound, modular)."""
     masked = value
     for peer_id, peer_pub in peer_pubs.items():
         mask = _rust.derive_x25519_mask_for_pair(
             priv, worker_id, pub, peer_id, peer_pub, round_id, DEFAULT_MASK_BYTES
         )
         masked += mask if worker_id < peer_id else -mask
-    return masked
+    # Center modulo 2^k so the value fits the signed-64-bit recovery transport.
+    return reduce_centered(masked, bits=MASK_MODULUS_BITS)
 
 
 class _Participant:

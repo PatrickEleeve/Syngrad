@@ -11,7 +11,7 @@ from typing import Any
 
 from .ipfs_client import IPFSClient, LocalFileStorage
 from .model_sharding import ModelShard, shard_for_index
-from .secure_agg import DHMaskingProtocol
+from .secure_agg import DHMaskingProtocol, reduce_centered
 from .sketch import aggregate_sketches, derive_signed_coordinates, verify_coordinate_opening
 from .vss_prover import CommitmentBundle, ModProof, ProofContext, PublicParams, RangeProof
 
@@ -117,7 +117,11 @@ class SecureAggregator:
             return result
 
         if all("masked_norm" in submission for submission in submissions):
-            total_weighted_norm = sum(int(submission["masked_norm"]) for submission in submissions)
+            # Masks cancel modulo 2^k; reduce the survivor sum back into the
+            # centered signed range before interpreting it as the true total.
+            total_weighted_norm = reduce_centered(
+                sum(int(submission["masked_norm"]) for submission in submissions)
+            )
             total_samples = sum(int(submission["num_samples"]) for submission in submissions)
         else:
             total_weighted_norm = sum(
@@ -852,7 +856,11 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     unmask_shares=unmask_shares,
                 )
                 submissions = [dict(submission) for submission in submissions]
-                submissions[0]["masked_norm"] = int(submissions[0]["masked_norm"]) - recovery
+                # Cancel the dropped workers' residual masks in the same modular
+                # space and keep the value centered in the signed range.
+                submissions[0]["masked_norm"] = reduce_centered(
+                    int(submissions[0]["masked_norm"]) - recovery
+                )
         result = self._secure_aggregator.aggregate(
             task_id=task_id,
             submissions=submissions,

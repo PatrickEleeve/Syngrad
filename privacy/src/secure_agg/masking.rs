@@ -6,7 +6,39 @@ use sha2::Sha256;
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+/// Legacy per-pairwise-mask width (bytes) for [`derive_pairwise_mask`]. Retained
+/// for backward compatibility with callers that request a specific width.
 pub const DEFAULT_MASK_BYTES: usize = 6;
+
+/// Default secure-aggregation output-group width `k` (bits). Masks are drawn
+/// uniformly over `Z_{2^k}` and combined with the value MODULO `2^k`, so a
+/// single masked value is uniformly random over the whole group (Bonawitz et
+/// al.). 64 bits comfortably covers the quantized value range plus the
+/// `log2(n)` summation headroom for realistic worker counts.
+pub const DEFAULT_MASK_MODULUS_BITS: u32 = 64;
+
+/// Number of HKDF output bytes needed to cover a `k`-bit modulus (`ceil(k/8)`,
+/// clamped to the 1..=8 range supported by the u64 mask carrier).
+pub fn mask_bytes_for_modulus(mask_modulus_bits: u32) -> usize {
+    (mask_modulus_bits.div_ceil(8).clamp(1, 8)) as usize
+}
+
+/// Reduce a wrapping `u64` accumulator modulo `2^k` and lift it to a centered
+/// signed value: residues in `[2^{k-1}, 2^k)` map to negatives. For `k == 64`
+/// this is exactly the two's-complement reinterpretation of the accumulator.
+pub fn center_lift(acc: u64, mask_modulus_bits: u32) -> i64 {
+    if mask_modulus_bits >= 64 {
+        return acc as i64;
+    }
+    let modulus = 1u128 << mask_modulus_bits;
+    let half = 1u128 << (mask_modulus_bits - 1);
+    let reduced = u128::from(acc) & (modulus - 1);
+    if reduced >= half {
+        (reduced as i128 - modulus as i128) as i64
+    } else {
+        reduced as i64
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DhKeypair {
@@ -115,6 +147,7 @@ pub fn derive_pairwise_mask_with_context(
     expand_mask(shared_secret.as_bytes(), round, mask_bytes, &transcript)
 }
 
+/// Mask `value` against every peer using the default `2^64` output group.
 pub fn mask_scalar(
     value: i64,
     worker_id: &str,
@@ -123,26 +156,55 @@ pub fn mask_scalar(
     peer_keys: &HashMap<String, [u8; 32]>,
     round: u64,
 ) -> Result<i64, SecureAggError> {
-    let mut masked = i128::from(value);
+    mask_scalar_mod(
+        value,
+        worker_id,
+        private_key,
+        own_public_key,
+        peer_keys,
+        round,
+        DEFAULT_MASK_MODULUS_BITS,
+    )
+}
+
+/// Mask `value` against every peer over the output group `Z_{2^mask_modulus_bits}`.
+///
+/// Each pairwise mask is a full `mask_modulus_bits`-wide value and is added
+/// (when `own_id < peer_id`) or subtracted MODULO `2^k` using wrapping
+/// arithmetic, so the returned (centered) masked value is uniformly random over
+/// the group regardless of `value`. Pairwise masks cancel mod `2^k` when all
+/// participants' masked values are summed.
+pub fn mask_scalar_mod(
+    value: i64,
+    worker_id: &str,
+    private_key: &[u8; 32],
+    own_public_key: &[u8; 32],
+    peer_keys: &HashMap<String, [u8; 32]>,
+    round: u64,
+    mask_modulus_bits: u32,
+) -> Result<i64, SecureAggError> {
+    let mask_bytes = mask_bytes_for_modulus(mask_modulus_bits);
+    // Work in the wrapping group Z_{2^64}; reduce/center to k bits at the end.
+    let mut acc = value as u64;
 
     for (peer_id, peer_public_key) in peer_keys {
-        let mask = i128::from(derive_pairwise_mask_with_context(
+        let mask = derive_pairwise_mask_with_context(
             private_key,
             worker_id,
             own_public_key,
             peer_id,
             peer_public_key,
             round,
-            DEFAULT_MASK_BYTES,
-        )?);
+            mask_bytes,
+        )?;
         if worker_id < peer_id.as_str() {
-            masked += mask;
+            acc = acc.wrapping_add(mask);
         } else {
-            masked -= mask;
+            acc = acc.wrapping_sub(mask);
         }
     }
 
-    i64::try_from(masked).map_err(|_| SecureAggError::MaskOverflow)
+    Ok(center_lift(acc, mask_modulus_bits))
 }
 
 fn expand_mask(

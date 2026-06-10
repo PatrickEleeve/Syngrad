@@ -19,7 +19,8 @@ use std::collections::HashMap;
 
 use crate::secure_agg::identity::{DealerInfo, SignedKeyShare, verify_key_share};
 use crate::secure_agg::masking::{
-    DEFAULT_MASK_BYTES, SecureAggError, derive_pairwise_mask_with_context, public_key_from_private,
+    DEFAULT_MASK_MODULUS_BITS, SecureAggError, center_lift, derive_pairwise_mask_with_context,
+    mask_bytes_for_modulus, public_key_from_private,
 };
 use crate::secure_agg::shamir::reconstruct_secret;
 
@@ -77,30 +78,55 @@ pub fn dropped_worker_residual(
     dealer: &DealerInfo,
     dropped_private_key: &[u8; 32],
     survivor_public_keys: &HashMap<String, [u8; 32]>,
-) -> Result<i128, SecureAggError> {
+) -> Result<u64, SecureAggError> {
+    dropped_worker_residual_mod(
+        round,
+        dealer,
+        dropped_private_key,
+        survivor_public_keys,
+        DEFAULT_MASK_MODULUS_BITS,
+    )
+}
+
+/// Recompute, over the output group `Z_{2^mask_modulus_bits}`, the residual
+/// pairwise-mask term a dropped worker contributed to the survivor sum.
+///
+/// For each survivor `P` the survivor sum still contains `P`'s term for the
+/// `(P, dropped)` pair, `sign(P, dropped) * mask_{P,dropped}` (with
+/// `sign(a,b) = +1` iff `a < b`). The returned value is that residual in the
+/// wrapping `2^k` group and must be SUBTRACTED (mod `2^k`) from the survivor
+/// sum to cancel it.
+pub fn dropped_worker_residual_mod(
+    round: u64,
+    dealer: &DealerInfo,
+    dropped_private_key: &[u8; 32],
+    survivor_public_keys: &HashMap<String, [u8; 32]>,
+    mask_modulus_bits: u32,
+) -> Result<u64, SecureAggError> {
     if survivor_public_keys.is_empty() {
         return Err(SecureAggError::NoSharesForDropped(dealer.worker_id.clone()));
     }
-    let mut residual: i128 = 0;
+    let mask_bytes = mask_bytes_for_modulus(mask_modulus_bits);
+    let mut residual: u64 = 0;
     for (survivor_id, survivor_pk) in survivor_public_keys {
         // A survivor is never its own peer.
         if survivor_id == &dealer.worker_id {
             continue;
         }
-        let mask = i128::from(derive_pairwise_mask_with_context(
+        let mask = derive_pairwise_mask_with_context(
             dropped_private_key,
             &dealer.worker_id,
             &dealer.x25519_public_key,
             survivor_id,
             survivor_pk,
             round,
-            DEFAULT_MASK_BYTES,
-        )?);
+            mask_bytes,
+        )?;
         // sign(survivor, dropped): +1 if survivor_id < dropped worker id.
         if survivor_id.as_str() < dealer.worker_id.as_str() {
-            residual += mask;
+            residual = residual.wrapping_add(mask);
         } else {
-            residual -= mask;
+            residual = residual.wrapping_sub(mask);
         }
     }
     Ok(residual)
@@ -126,9 +152,28 @@ pub fn recover_aggregate(
     survivor_public_keys: &HashMap<String, [u8; 32]>,
     dropped: &[DroppedWorker],
 ) -> Result<i64, SecureAggError> {
-    let mut total: i128 = survivor_masked_values
+    recover_aggregate_mod(
+        round,
+        survivor_masked_values,
+        survivor_public_keys,
+        dropped,
+        DEFAULT_MASK_MODULUS_BITS,
+    )
+}
+
+/// Recover the true survivor aggregate over the output group
+/// `Z_{2^mask_modulus_bits}`, cancelling every dropped worker's residual
+/// pairwise masks in the SAME modular space and centered-lifting the result.
+pub fn recover_aggregate_mod(
+    round: u64,
+    survivor_masked_values: &HashMap<String, i64>,
+    survivor_public_keys: &HashMap<String, [u8; 32]>,
+    dropped: &[DroppedWorker],
+    mask_modulus_bits: u32,
+) -> Result<i64, SecureAggError> {
+    let mut total: u64 = survivor_masked_values
         .values()
-        .fold(0i128, |acc, v| acc + i128::from(*v));
+        .fold(0u64, |acc, v| acc.wrapping_add(*v as u64));
 
     for worker in dropped {
         let key = reconstruct_dropped_key(
@@ -137,12 +182,17 @@ pub fn recover_aggregate(
             worker.threshold,
             &worker.submitted_shares,
         )?;
-        let residual =
-            dropped_worker_residual(round, &worker.dealer, &key, survivor_public_keys)?;
-        total -= residual;
+        let residual = dropped_worker_residual_mod(
+            round,
+            &worker.dealer,
+            &key,
+            survivor_public_keys,
+            mask_modulus_bits,
+        )?;
+        total = total.wrapping_sub(residual);
     }
 
-    i64::try_from(total).map_err(|_| SecureAggError::MaskOverflow)
+    Ok(center_lift(total, mask_modulus_bits))
 }
 
 #[cfg(test)]
@@ -217,15 +267,7 @@ mod tests {
                 .filter(|(id, _)| id.as_str() != p.id)
                 .map(|(id, pk)| (id.clone(), *pk))
                 .collect();
-            let m = mask_scalar(
-                *value,
-                &p.id,
-                &p.dh_private,
-                &p.dh_public,
-                &peers,
-                round,
-            )
-            .unwrap();
+            let m = mask_scalar(*value, &p.id, &p.dh_private, &p.dh_public, &peers, round).unwrap();
             masked.insert(p.id.clone(), m);
         }
 
@@ -255,8 +297,8 @@ mod tests {
             threshold,
             submitted_shares: signed,
         };
-        let recovered = recover_aggregate(round, &masked, &survivor_public, &[dropped_worker])
-            .unwrap();
+        let recovered =
+            recover_aggregate(round, &masked, &survivor_public, &[dropped_worker]).unwrap();
         (recovered, expected)
     }
 
