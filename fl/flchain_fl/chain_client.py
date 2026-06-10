@@ -468,6 +468,9 @@ class SubstrateRPCClient:
             "gradient_norm_quantized": int(bundle.quantized_norm),
             "num_samples": int(payload["num_samples"]),
             "num_steps": int(payload["num_steps"]),
+            "dp_sigma_quantized": int(
+                payload.get("dp_sigma_quantized", getattr(bundle, "dp_sigma_quantized", 0))
+            ),
             "dp_noise_commitment": _hex_or_hash32(payload["dp_noise_commitment"]),
             "vrf_output": _encode_vrf_output(payload["vrf_output"]),
             "submitted_at": int(payload.get("submitted_at", 0)),

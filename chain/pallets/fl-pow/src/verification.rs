@@ -48,6 +48,8 @@ pub enum VerificationError {
     PublicValueOutOfRange,
     #[error("DP attestation is missing or all-zero")]
     DpAttestationInvalid,
+    #[error("declared DP sigma is below the required minimum")]
+    DpSigmaTooLow,
     #[error("worker record is missing")]
     WorkerNotRegistered,
     #[error("commitment is a statistical anomaly")]
@@ -129,6 +131,14 @@ where
     };
     if distinct_bytes < 8 {
         return Err(VerificationError::DpAttestationInvalid);
+    }
+    // Minimum-sigma gate: the DP layer is only meaningful if the worker
+    // actually injected noise. `dp_sigma_quantized` is a committed field bound
+    // into the `dp_noise_commitment` preimage by the worker, so a worker cannot
+    // claim a high sigma here while having used a lower one without that
+    // mismatch surfacing during audit re-execution.
+    if commitment.dp_sigma_quantized < context.min_dp_sigma_quantized {
+        return Err(VerificationError::DpSigmaTooLow);
     }
 
     let shard_prime = *task

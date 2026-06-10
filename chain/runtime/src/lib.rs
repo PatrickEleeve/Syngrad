@@ -204,6 +204,9 @@ impl pallet_fl_pow::Config for Runtime {
     type TargetRoundTimeMs = ConstU64<30_000>;
     type AuditProbability = AuditProbability;
     type MaxNormDeviationMultiplier = MaxNormDeviationMultiplier;
+    // Minimum DP sigma floor: sigma >= 0.1 at the worker's 1e6 fixed-point
+    // quantization scale (see fl/flchain_fl/vss_prover.py::DP_SIGMA_QUANT_SCALE).
+    type MinDpSigmaQuantized = ConstU64<100_000>;
     // The canonical runtime rejects the hardcoded small RSA demo group.
     // Tests and pallet mocks opt into demo params explicitly.
     type AllowInsecureDemoParams = ConstBool<false>;

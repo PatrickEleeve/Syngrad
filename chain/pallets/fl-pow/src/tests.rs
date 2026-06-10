@@ -67,6 +67,9 @@ impl crate::Config for Test {
     type TargetRoundTimeMs = ConstU64<30_000>;
     type AuditProbability = AuditProbability;
     type MaxNormDeviationMultiplier = MaxNormDeviationMultiplier;
+    // Disabled by default for the general extrinsic-path tests; the dedicated
+    // minimum-sigma tests exercise the gate via an explicit VerificationContext.
+    type MinDpSigmaQuantized = ConstU64<0>;
     type AllowInsecureDemoParams = ConstBool<true>;
 }
 
@@ -244,6 +247,7 @@ fn encode_commitment(
         gradient_norm_quantized: bundle.secret.clone().try_into().expect("u128 secret"),
         num_samples: 128,
         num_steps,
+        dp_sigma_quantized: 800_000,
         dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
         vrf_output,
         submitted_at: 99,
@@ -335,6 +339,7 @@ fn encode_bounded_commitment<Name, Primes>(
         gradient_norm_quantized: bundle.secret.clone().try_into().expect("u128 secret"),
         num_samples: 128,
         num_steps,
+        dp_sigma_quantized: 800_000,
         dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
         vrf_output,
         submitted_at,
@@ -396,6 +401,57 @@ fn insufficient_steps_are_rejected() {
     let error = verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
         .unwrap_err();
     assert_eq!(error, VerificationError::InsufficientSteps);
+}
+
+#[test]
+fn dp_sigma_below_minimum_is_rejected() {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    // encode_commitment sets dp_sigma_quantized = 800_000.
+    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        min_dp_sigma_quantized: 900_000, // above the declared 800_000
+        ..VerificationContext::default()
+    };
+
+    let error = verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
+        .unwrap_err();
+    assert_eq!(error, VerificationError::DpSigmaTooLow);
+}
+
+#[test]
+fn dp_sigma_at_minimum_is_accepted() {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        min_dp_sigma_quantized: 800_000, // exactly the declared sigma
+        ..VerificationContext::default()
+    };
+
+    assert!(
+        verify_commitment(&commitment, &task, &encode_public_params(&params), &context).is_ok()
+    );
 }
 
 #[test]
@@ -484,7 +540,8 @@ fn pallet_verifies_and_stores_commitments() {
             gradient_norm_quantized: 12_345,
             num_samples: 128,
             num_steps: 60,
-            dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+            dp_sigma_quantized: 800_000,
+        dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
             vrf_output: vrf_data,
             submitted_at: 99,
             model_hash: task.model_hash,
@@ -813,7 +870,8 @@ fn epoch_transition_updates_current_difficulty() {
             gradient_norm_quantized: 12_345,
             num_samples: 128,
             num_steps: 60,
-            dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+            dp_sigma_quantized: 800_000,
+        dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
             vrf_output: vrf_data,
             submitted_at: 0,
             model_hash: task.model_hash,
@@ -954,7 +1012,8 @@ fn duplicate_submission_is_rejected() {
             gradient_norm_quantized: 12_345,
             num_samples: 128,
             num_steps: 60,
-            dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+            dp_sigma_quantized: 800_000,
+        dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
             vrf_output: vrf_data,
             submitted_at: 1,
             model_hash: task.model_hash,

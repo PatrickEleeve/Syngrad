@@ -544,6 +544,7 @@ class FLWorker:
                 "commitment": bundle.commitment,
                 "bundle": bundle,
                 "dp_noise_commitment": bundle.dp_noise_commitment,
+                "dp_sigma_quantized": bundle.dp_sigma_quantized,
                 "model_hash": self.config.chain.model_hash,
                 "vrf_output": _sign_vrf(
                     self._vrf_keypair,
