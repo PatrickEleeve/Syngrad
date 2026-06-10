@@ -19,8 +19,8 @@ pub use types::{
     AuditRequest, AuditRequestData, AuditResult, AuditResultData, AuditSelection,
     AuditSelectionData, AuxiliaryCommitmentPayloadData, GradientCommitment, GradientCommitmentData,
     IntegerCommitmentPayload, IntegerCommitmentPayloadData, ModProofPayload, ModProofPayloadData,
-    PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload, RangeProofPayloadData,
-    NO_BASELINE_STD_SENTINEL, SquareProofPayloadData, VerificationContext, VerificationOutcome,
+    NO_BASELINE_STD_SENTINEL, PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload,
+    RangeProofPayloadData, SquareProofPayloadData, VerificationContext, VerificationOutcome,
     VrfOutput, VrfOutputData, WorkerRecord,
 };
 pub(crate) use verification::validate_public_params_payload;

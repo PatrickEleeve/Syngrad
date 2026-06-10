@@ -477,7 +477,10 @@ fn fresh_worker_without_baseline_is_forced_into_audit() {
     };
     let outcome =
         verify_commitment(&commitment, &task, &encode_public_params(&params), &fresh).unwrap();
-    assert!(outcome.should_audit, "fresh worker submission must be audited");
+    assert!(
+        outcome.should_audit,
+        "fresh worker submission must be audited"
+    );
 
     // A worker with a real baseline is trusted (subject to the deviation test).
     let calibrated = VerificationContext {
@@ -489,9 +492,17 @@ fn fresh_worker_without_baseline_is_forced_into_audit() {
         task_id: task.id,
         ..VerificationContext::default()
     };
-    let outcome =
-        verify_commitment(&commitment, &task, &encode_public_params(&params), &calibrated).unwrap();
-    assert!(!outcome.should_audit, "calibrated worker must not be force-audited");
+    let outcome = verify_commitment(
+        &commitment,
+        &task,
+        &encode_public_params(&params),
+        &calibrated,
+    )
+    .unwrap();
+    assert!(
+        !outcome.should_audit,
+        "calibrated worker must not be force-audited"
+    );
 }
 
 #[test]
@@ -581,7 +592,7 @@ fn pallet_verifies_and_stores_commitments() {
             num_samples: 128,
             num_steps: 60,
             dp_sigma_quantized: 800_000,
-        dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+            dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
             vrf_output: vrf_data,
             submitted_at: 99,
             model_hash: task.model_hash,
@@ -911,7 +922,7 @@ fn epoch_transition_updates_current_difficulty() {
             num_samples: 128,
             num_steps: 60,
             dp_sigma_quantized: 800_000,
-        dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+            dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
             vrf_output: vrf_data,
             submitted_at: 0,
             model_hash: task.model_hash,
@@ -1053,7 +1064,7 @@ fn duplicate_submission_is_rejected() {
             num_samples: 128,
             num_steps: 60,
             dp_sigma_quantized: 800_000,
-        dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+            dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
             vrf_output: vrf_data,
             submitted_at: 1,
             model_hash: task.model_hash,

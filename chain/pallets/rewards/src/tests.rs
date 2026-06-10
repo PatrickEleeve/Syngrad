@@ -53,6 +53,7 @@ impl pallet_fl_pow::Config for Test {
     type TargetRoundTimeMs = ConstU64<30_000>;
     type AuditProbability = AuditProbability;
     type MaxNormDeviationMultiplier = MaxNormDeviationMultiplier;
+    type MinDpSigmaQuantized = ConstU64<0>;
     type AllowInsecureDemoParams = ConstBool<true>;
 }
 
@@ -121,6 +122,7 @@ fn make_verified_commitment(
         gradient_norm_quantized: norm,
         num_samples,
         num_steps,
+        dp_sigma_quantized: 800_000,
         dp_noise_commitment: [0u8; 32],
         vrf_output: pallet_fl_pow::VrfOutputData::default(),
         submitted_at: 0,
