@@ -534,8 +534,12 @@ pub mod pallet {
 
             let parent_hash = frame_system::Pallet::<T>::parent_hash();
             let hash_bytes = parent_hash.as_ref();
+            // The hash type is not guaranteed to be >= 32 bytes; copying a fixed
+            // [..32] slice would panic in `on_initialize` and halt block
+            // production. Copy length-safely instead.
             let mut entropy = [0u8; 32];
-            entropy.copy_from_slice(&hash_bytes[..32]);
+            let copy_len = hash_bytes.len().min(32);
+            entropy[..copy_len].copy_from_slice(&hash_bytes[..copy_len]);
 
             for selection in selections {
                 let audit_output = derive_delayed_audit_output(&selection, &entropy);
