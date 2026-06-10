@@ -455,6 +455,46 @@ fn dp_sigma_at_minimum_is_accepted() {
 }
 
 #[test]
+fn fresh_worker_without_baseline_is_forced_into_audit() {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+
+    // Sentinel std => no calibrated baseline: the deviation test must NOT pass
+    // the submission through on trust; it must force an audit instead.
+    let fresh = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 0,
+            std_norm_quantized: crate::NO_BASELINE_STD_SENTINEL,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        ..VerificationContext::default()
+    };
+    let outcome =
+        verify_commitment(&commitment, &task, &encode_public_params(&params), &fresh).unwrap();
+    assert!(outcome.should_audit, "fresh worker submission must be audited");
+
+    // A worker with a real baseline is trusted (subject to the deviation test).
+    let calibrated = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        ..VerificationContext::default()
+    };
+    let outcome =
+        verify_commitment(&commitment, &task, &encode_public_params(&params), &calibrated).unwrap();
+    assert!(!outcome.should_audit, "calibrated worker must not be force-audited");
+}
+
+#[test]
 fn pallet_verifies_and_stores_commitments() {
     new_test_ext().execute_with(|| {
         let params = PublicParams::demo(4, 3);

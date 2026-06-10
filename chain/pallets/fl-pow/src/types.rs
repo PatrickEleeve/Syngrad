@@ -6,6 +6,13 @@ use sp_std::vec::Vec;
 
 pub type VrfOutput = [u8; 32];
 
+/// Sentinel `std_norm_quantized` value used for a freshly-registered worker
+/// that has no calibrated norm baseline yet. A deviation test against this
+/// placeholder is meaningless (it would admit almost any value), so the
+/// verifier falls back to an absolute bound and forces an audit for such
+/// submissions instead of trusting them. See `verification.rs`.
+pub const NO_BASELINE_STD_SENTINEL: u128 = 1_000_000_000;
+
 /// VRF proof payload: contains the sr25519 VRF pre-output and proof that bind
 /// the audit randomness to the worker's registered public key and the
 /// commitment context `(task_id, epoch, shard_index, submission_context_hash)`.

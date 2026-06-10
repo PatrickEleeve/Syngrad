@@ -20,8 +20,8 @@ pub use types::{
     AuditSelectionData, AuxiliaryCommitmentPayloadData, GradientCommitment, GradientCommitmentData,
     IntegerCommitmentPayload, IntegerCommitmentPayloadData, ModProofPayload, ModProofPayloadData,
     PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload, RangeProofPayloadData,
-    SquareProofPayloadData, VerificationContext, VerificationOutcome, VrfOutput, VrfOutputData,
-    WorkerRecord,
+    NO_BASELINE_STD_SENTINEL, SquareProofPayloadData, VerificationContext, VerificationOutcome,
+    VrfOutput, VrfOutputData, WorkerRecord,
 };
 pub(crate) use verification::validate_public_params_payload;
 pub use verification::{VerificationError, verify_commitment};

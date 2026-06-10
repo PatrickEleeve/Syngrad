@@ -10,8 +10,8 @@ use sp_std::vec::Vec;
 use thiserror::Error;
 
 use crate::{
-    GradientCommitmentData, PublicParamsPayloadData, VerificationContext, VerificationOutcome,
-    verify_vrf_proof,
+    GradientCommitmentData, NO_BASELINE_STD_SENTINEL, PublicParamsPayloadData, VerificationContext,
+    VerificationOutcome, verify_vrf_proof,
 };
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -192,13 +192,29 @@ where
         .worker_record
         .as_ref()
         .ok_or(VerificationError::WorkerNotRegistered)?;
-    let allowed_deviation =
-        context.max_norm_deviation_multiplier * worker_record.std_norm_quantized.max(1);
-    let deviation = commitment
-        .gradient_norm_quantized
-        .abs_diff(worker_record.avg_norm_quantized);
-    if deviation > allowed_deviation {
-        return Err(VerificationError::StatisticalAnomaly);
+    // A worker whose record still carries the placeholder/sentinel std (or an
+    // implausibly large one) has no calibrated baseline yet. A deviation test
+    // against that sentinel is effectively a no-op — it would admit nearly any
+    // value — so fall back to the absolute semantic bound and force these
+    // pre-baseline submissions into the audit set rather than trusting them.
+    let has_baseline = worker_record.std_norm_quantized < NO_BASELINE_STD_SENTINEL;
+    let mut force_audit = false;
+    if has_baseline {
+        let allowed_deviation =
+            context.max_norm_deviation_multiplier * worker_record.std_norm_quantized.max(1);
+        let deviation = commitment
+            .gradient_norm_quantized
+            .abs_diff(worker_record.avg_norm_quantized);
+        if deviation > allowed_deviation {
+            return Err(VerificationError::StatisticalAnomaly);
+        }
+    } else {
+        // Absolute bound: the norm must lie within the proven reconstruction
+        // range. (Defense in depth — also enforced above via `lift_prime`.)
+        if commitment.gradient_norm_quantized >= u128::from(params.lift_prime) {
+            return Err(VerificationError::StatisticalAnomaly);
+        }
+        force_audit = true;
     }
 
     // VRF proof verification: ensure the worker cannot forge the audit score.
@@ -216,11 +232,12 @@ where
         return Err(VerificationError::VrfProofInvalid);
     }
 
-    // Audit selection is resolved later from this verified VRF pre-output plus
-    // a post-submission block hash. Do not expose a submit-time audit decision:
-    // the submit-time context is only for proof binding.
+    // Probabilistic audit selection is resolved later from this verified VRF
+    // pre-output plus a post-submission block hash; that decision is not exposed
+    // at submit time. `should_audit` here is the *deterministic* policy override
+    // that forces an audit when the worker has no calibrated baseline yet.
     Ok(VerificationOutcome {
-        should_audit: false,
+        should_audit: force_audit,
         audit_score: Perbill::from_parts(0),
     })
 }
