@@ -6,6 +6,58 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Security
+
+Security-audit remediation (2026-06), one fix per finding:
+
+- **(High) Secure-aggregation masking is now full-width and modular.** Pairwise
+  masks were only 48 bits (`DEFAULT_MASK_BYTES = 6`) and were combined in plain
+  `i128`/`i64` space with no modular reduction, leaking the high bits/neighborhood
+  of each worker's value to an honest-but-curious aggregator. Masking now operates
+  over the output group `Z_{2^k}` (default `k = 64`, configurable via
+  `mask_modulus_bits` / `SecureAggConfig`): masks are full `k`-bit values combined
+  modulo `2^k`, so a single masked value is uniformly random. `sum_masked_values`
+  and dropout recovery cancel residual masks in the same modular space and
+  centered-lift the result. (`privacy/src/secure_agg/{masking,protocol,recovery}.rs`,
+  `fl/flchain_fl/{secure_agg,worker,aggregator}.py`; Rust property tests + Python
+  regression tests.)
+- **(High) DP noise attestation is now enforced on-chain.** Verification only
+  checked that `dp_noise_commitment` had ≥8 distinct bytes, so a worker could skip
+  DP entirely. Added a committed, integer-quantized `dp_sigma_quantized` field to
+  the on-chain commitment and a `MinDpSigmaQuantized` runtime floor (new
+  `DpSigmaTooLow` error); the worker binds the quantized sigma into the
+  `dp_noise_commitment` preimage (`verify_dp_noise_commitment` provides the
+  audit-replay check; live re-execution wiring is a marked TODO).
+  (`chain/pallets/fl-pow/*`, `chain/runtime/src/lib.rs`,
+  `fl/flchain_fl/{vss_prover,worker,chain_client}.py`.)
+- **(Medium) RDP accountant no longer under-counts subsampled-Gaussian budget.**
+  Replaced the leading-order `q^2·α/(2σ²)` term with the full Mironov integer-order
+  binomial upper bound (log-sum-exp, dependency-free), correctly handling the
+  `q → 1` boundary. Regression test asserts conservativeness vs. the Opacus
+  reference, finiteness, and monotonicity. (`fl/flchain_fl/dp.py`.)
+- **(Medium) Docker Compose is secure-by-default and gated at startup.** Flipped
+  the insecure defaults (`FLCHAIN_ALLOW_INSECURE_GRPC → 0`,
+  `FLCHAIN_DEPLOYMENT_MODE → production`, `CHAIN_ALLOW_DEV_KEYS → 0`) so the stack
+  fails closed; local dev opts down via the now banner-marked `compose.env.example`.
+  Added a self-contained aggregator startup preflight that refuses to launch in
+  production with insecure opt-ins or a plaintext public bind.
+  (`docker/docker-compose.yml`, `docker/compose.env.example`,
+  `fl/flchain_fl/aggregator.py`.)
+- **(Medium) Removed a potential `on_initialize` panic.** `resolve_audit_selections`
+  copied a fixed `[..32]` slice from the parent hash, which would panic (halting
+  block production) for a shorter hash; the copy is now length-safe, and
+  `vrf::evaluate` uses a non-panicking fixed-buffer conversion.
+  (`chain/pallets/fl-pow/src/{lib,vrf}.rs`.)
+- **(Low) Statistical-anomaly baseline is no longer a no-op for fresh workers.**
+  A placeholder/sentinel std baseline made the deviation test admit nearly any
+  norm. Fresh workers (no calibrated baseline) now fall back to the absolute
+  reconstruction bound and are forced into the audit set instead of trusting them.
+  (`chain/pallets/fl-pow/src/{types,verification,lib}.rs`.)
+- **(Low) `chain_client` no longer silently retargets the caller's account.**
+  `_resolve_account_id` substituted `self.account_id` for any non-`0x`, short
+  `worker_id`; it now raises `ValueError` for unresolvable ids while keeping
+  `worker_id=None → self.account_id`. (`fl/flchain_fl/chain_client.py`.)
+
 ### Added
 
 - **GitHub Actions CI** (`.github/workflows/ci.yml`): Rust check + clippy + tests, Python tests,
