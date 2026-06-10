@@ -193,6 +193,27 @@ def _make_test_client(substrate):
     return client
 
 
+def test_resolve_account_id_none_targets_self():
+    client = _make_test_client(_FlakySubstrate())
+    assert client._resolve_account_id(None) == client.account_id
+
+
+def test_resolve_account_id_passes_through_explicit_targets():
+    client = _make_test_client(_FlakySubstrate())
+    ss58 = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+    hex_id = "0x" + "ab" * 32
+    assert client._resolve_account_id(ss58) == ss58
+    assert client._resolve_account_id(hex_id) == hex_id
+
+
+def test_resolve_account_id_rejects_unparseable_label():
+    client = _make_test_client(_FlakySubstrate())
+    # A short, non-hex label cannot be resolved to an account id and must NOT
+    # silently fall back to the caller's own account.
+    with pytest.raises(ValueError, match="cannot resolve worker_id"):
+        client._resolve_account_id("worker-0")
+
+
 def test_query_value_retries_transient_failures():
     client = _make_test_client(_FlakySubstrate())
     result = client._query_value("FlPow", "WorkerRecords", ["5Alice"])
