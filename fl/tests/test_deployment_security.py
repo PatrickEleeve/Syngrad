@@ -147,6 +147,37 @@ def test_aggregator_startup_preflight_blocks_insecure_production():
     )
 
 
+def test_missing_rsa_transcript_is_a_clean_finding_not_a_crash(tmp_path):
+    # A nonexistent RSA_SETUP_TRANSCRIPT_PATH must produce a normal validation
+    # failure (exit 1 + finding), not an uncaught FileNotFoundError traceback.
+    env_file = tmp_path / "prod.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "FLCHAIN_DEPLOYMENT_MODE=production",
+                "FLCHAIN_CHAIN_SPEC=prod",
+                "CHAIN_SIGNER_URI=private-signer",
+                "CHAIN_SUDO_URI=private-sudo",
+                "USE_RUST_VSS=1",
+                "RSA_SETUP_TRANSCRIPT_PATH=/does/not/exist.json",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [sys.executable, "scripts/validate_deployment_env.py", "--mode", "production", str(env_file)],
+        cwd=str(ROOT),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert "transcript could not be validated" in result.stderr
+
+
 def test_production_env_requires_rust_vss_and_ceremony(tmp_path):
     env_file = tmp_path / "prod.env"
     env_file.write_text(
