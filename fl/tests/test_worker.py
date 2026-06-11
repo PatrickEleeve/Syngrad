@@ -1,7 +1,39 @@
 import pytest
 
 from flchain_fl import FLConfig, FLWorker, InMemoryChainClient, LocalTrainer, TrainerConfig
-from flchain_fl.worker import _allow_insecure_grpc_target
+from flchain_fl.worker import _allow_insecure_grpc_target, _env_flag, _sign_vrf
+
+
+def test_env_flag_only_accepts_explicit_truthy_values(monkeypatch):
+    for truthy in ("1", "true", "TRUE", "yes", "on"):
+        monkeypatch.setenv("FLCHAIN_TEST_FLAG", truthy)
+        assert _env_flag("FLCHAIN_TEST_FLAG") is True
+    for falsy in ("0", "false", "no", "off", ""):
+        monkeypatch.setenv("FLCHAIN_TEST_FLAG", falsy)
+        assert _env_flag("FLCHAIN_TEST_FLAG") is False
+    monkeypatch.delenv("FLCHAIN_TEST_FLAG", raising=False)
+    assert _env_flag("FLCHAIN_TEST_FLAG", default=True) is True
+
+
+class _FailingSubstrate:
+    """A substrate-backed client whose chain-head fetch always fails."""
+
+    _substrate = object()  # presence of this attr selects the real-chain path
+
+    def __init__(self):
+        self._substrate = self
+
+    def get_chain_head(self):
+        raise RuntimeError("transient RPC failure")
+
+
+def test_sign_vrf_refuses_zero_block_hash_on_real_chain():
+    # On the real chain, a failed parent-hash fetch must NOT fall back to an
+    # all-zero block hash (which would let a worker grind the audit VRF); it
+    # must raise instead.
+    client = _FailingSubstrate()
+    with pytest.raises(RuntimeError, match="parent block hash"):
+        _sign_vrf((b"\x01" * 32, b"\x02" * 32), task_id=1, epoch=1, shard_index=0, chain_client=client)
 
 
 def test_worker_submits_commitment():

@@ -275,11 +275,16 @@ class AggregatorClient:
             masked_norm = reduce_centered(masked_norm)
             self._unmask_openings_by_round[(task_id, epoch)] = openings
         else:
-            masked_norm = PairwiseMaskingProtocol.mask_value(
-                worker_id,
-                peer_worker_ids,
-                epoch,
-                weighted_norm,
+            # Center into the same signed output group as the DH path so the
+            # value always fits the sint64 transport and the aggregator's
+            # modular reduction recovers the true sum consistently.
+            masked_norm = reduce_centered(
+                PairwiseMaskingProtocol.mask_value(
+                    worker_id,
+                    peer_worker_ids,
+                    epoch,
+                    weighted_norm,
+                )
             )
         request = worker_pb2.MaskedGradientRequest(
             worker_id=worker_id,
@@ -673,8 +678,17 @@ def _sign_vrf(
             header = chain_client._substrate.get_block_header(head)
             parent_hex = header.get("header", {}).get("parentHash", "0x" + "00" * 32)
             block_hash = bytes.fromhex(parent_hex.removeprefix("0x"))
-        except Exception:
-            pass
+        except Exception as exc:
+            # Do NOT silently fall back to an all-zero block hash on the real
+            # chain: signing the audit VRF over a known constant input destroys
+            # the freshness binding and lets a worker grind shard_index/epoch to
+            # dodge the probabilistic audit. Fail the round instead.
+            raise RuntimeError(
+                "could not fetch the parent block hash for VRF freshness; "
+                "refusing to sign the audit VRF over a constant input"
+            ) from exc
+        if len(block_hash) != 32:
+            raise RuntimeError("parent block hash is not 32 bytes")
 
     if _rust_privacy is not None and hasattr(_rust_privacy, "sign_sr25519_vrf"):
         result = _rust_privacy.sign_sr25519_vrf(
@@ -1054,9 +1068,18 @@ def build_demo_trainer(
     )
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Parse a boolean env var, treating only explicit truthy values as True so
+    that e.g. ``CHAIN_AUTO_SEAL=false`` does not accidentally enable a feature."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _build_chain_client(config: FLConfig, chain_backend: str):
     if chain_backend == "substrate":
-        auto_seal = os.getenv("CHAIN_AUTO_SEAL", "0") != "0"
+        auto_seal = _env_flag("CHAIN_AUTO_SEAL", False)
         signer_uri = os.getenv("CHAIN_SIGNER_URI")
         sudo_uri = os.getenv("CHAIN_SUDO_URI")
         if not signer_uri:
