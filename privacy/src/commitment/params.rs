@@ -389,7 +389,10 @@ fn is_prime_u64(n: u64) -> bool {
         return false;
     }
     let mut i = 5u64;
-    while i * i <= n {
+    // Use checked multiplication: `i * i` would overflow u64 for n near
+    // u64::MAX (wrong result in release, panic in debug). When the square
+    // overflows n, no further factor can divide n, so we are done.
+    while i.checked_mul(i).map(|sq| sq <= n).unwrap_or(false) {
         if n % i == 0 || n % (i + 2) == 0 {
             return false;
         }
