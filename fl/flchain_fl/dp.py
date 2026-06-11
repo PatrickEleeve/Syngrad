@@ -1,36 +1,58 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import math
 import secrets
-import struct
+
+# Width of the genuine random DP noise seed committed on-chain.
+DP_SEED_BYTES = 32
+
+
+def gaussian_from_seed(seed: bytes, mean: float, std: float) -> float:
+    """Deterministically derive one Gaussian sample from a 32-byte seed.
+
+    Uses a SHA-256 counter stream to produce two uniforms + the Box-Muller
+    transform. Because it is a pure function of ``(seed, mean, std)``, an
+    auditor who learns the committed seed (and the public sigma / clip bound)
+    can reproduce the exact DP noise during audit re-execution — which the old
+    `%.6f`-rounded, independently-drawn noise made impossible.
+    """
+
+    def _uniform(counter: int) -> float:
+        block = hashlib.sha256(seed + counter.to_bytes(8, "big")).digest()
+        # 53-bit mantissa from the first 8 bytes -> uniform in (0, 1).
+        val = (int.from_bytes(block[:8], "big") >> 11) / (1 << 53)
+        return val or 1e-308
+
+    u1 = _uniform(0)
+    u2 = _uniform(1)
+    z = math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
+    return mean + std * z
 
 
 @dataclass(slots=True)
 class DifferentialPrivacy:
     max_gradient_norm: float
     sigma: float
-    _nonce: int = field(init=False, repr=False, default=0)
 
-    def _csprng_gauss(self, mean: float, std: float) -> float:
-        """Generate a Gaussian sample using the Box-Muller transform with
-        cryptographically secure random bytes (``secrets.token_bytes``)."""
-        # Draw two uniform (0, 1) floats from OS entropy.
-        u1 = (struct.unpack(">Q", secrets.token_bytes(8))[0] >> 11) / (1 << 53) or 1e-308
-        u2 = (struct.unpack(">Q", secrets.token_bytes(8))[0] >> 11) / (1 << 53)
-        z = math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
-        return mean + std * z
+    def noise_std(self) -> float:
+        return self.sigma * max(self.max_gradient_norm, 1e-9)
 
     def privatize_norm(self, gradient_norm: float) -> tuple[float, bytes]:
+        """Clip the norm and add calibrated Gaussian noise.
+
+        Returns ``(privatized_norm, seed)`` where ``seed`` is a genuine 256-bit
+        random value that DETERMINISTICALLY produced the noise. The on-chain
+        ``dp_noise_commitment`` is taken over this seed, so the attestation is
+        actually reproducible at audit time (unlike the previous low-entropy
+        ``H(nonce:clipped:sigma:noise)`` seed derived *from* the noise).
+        """
         clipped = max(0.0, min(gradient_norm, self.max_gradient_norm))
-        noise = self._csprng_gauss(0.0, self.sigma * max(self.max_gradient_norm, 1e-9))
+        seed = secrets.token_bytes(DP_SEED_BYTES)
+        noise = gaussian_from_seed(seed, 0.0, self.noise_std())
         privatized = max(0.0, clipped + noise)
-        self._nonce += 1
-        attestation_seed = hashlib.sha256(
-            f"{self._nonce}:{clipped:.6f}:{self.sigma:.6f}:{noise:.6f}".encode()
-        ).digest()
-        return privatized, attestation_seed
+        return privatized, seed
 
 
 # Default alpha orders for RDP moments accounting.
