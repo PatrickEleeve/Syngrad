@@ -200,8 +200,11 @@ where
     let has_baseline = worker_record.std_norm_quantized < NO_BASELINE_STD_SENTINEL;
     let mut force_audit = false;
     if has_baseline {
-        let allowed_deviation =
-            context.max_norm_deviation_multiplier * worker_record.std_norm_quantized.max(1);
+        // Saturating: both operands are governance-/record-controlled u128s, so
+        // a large multiplier must not overflow (debug panic / release wrap).
+        let allowed_deviation = context
+            .max_norm_deviation_multiplier
+            .saturating_mul(worker_record.std_norm_quantized.max(1));
         let deviation = commitment
             .gradient_norm_quantized
             .abs_diff(worker_record.avg_norm_quantized);
