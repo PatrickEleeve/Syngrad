@@ -608,6 +608,27 @@ fn pallet_verifies_and_stores_commitments() {
         ));
         assert_eq!(FlPow::verified_commitments(0).len(), 1);
         assert_eq!(FlPow::verified_commitments(0)[0].submitted_at, 0);
+
+        // Finding A1: VerifiedCommitments has a root-only drain path so a
+        // long-running task can reclaim slots instead of bricking.
+        assert_noop!(
+            FlPow::prune_verified_commitments(RuntimeOrigin::signed(1), 0, 2),
+            sp_runtime::DispatchError::BadOrigin,
+        );
+        // Pruning epochs strictly before the commitment's epoch (1) keeps it.
+        assert_ok!(FlPow::prune_verified_commitments(
+            RuntimeOrigin::root(),
+            0,
+            1
+        ));
+        assert_eq!(FlPow::verified_commitments(0).len(), 1);
+        // Pruning before epoch 2 removes the epoch-1 commitment, freeing the slot.
+        assert_ok!(FlPow::prune_verified_commitments(
+            RuntimeOrigin::root(),
+            0,
+            2
+        ));
+        assert_eq!(FlPow::verified_commitments(0).len(), 0);
     });
 }
 

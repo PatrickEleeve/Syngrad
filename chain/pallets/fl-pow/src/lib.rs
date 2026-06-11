@@ -246,6 +246,11 @@ pub mod pallet {
             new_k: u32,
             observed_round_time_ms: u64,
         },
+        VerifiedCommitmentsPruned {
+            task_id: flchain_task_registry::TaskId,
+            before_epoch: u32,
+            removed: u32,
+        },
     }
 
     #[pallet::error]
@@ -518,6 +523,35 @@ pub mod pallet {
             });
             Ok(())
         }
+
+        /// Prune verified commitments for `task_id` from epochs strictly before
+        /// `before_epoch`, reclaiming slots in the per-task `VerifiedCommitments`
+        /// buffer.
+        ///
+        /// Without a drain path the bounded per-task buffer fills across epochs
+        /// and the task permanently rejects new commitments with
+        /// `TooManyVerifiedCommitments`. Root-only: the off-chain aggregator
+        /// must have already consumed the older epochs being pruned.
+        #[pallet::call_index(5)]
+        #[pallet::weight(T::DbWeight::get().reads_writes(1, 1))]
+        pub fn prune_verified_commitments(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            before_epoch: u32,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            let removed = VerifiedCommitments::<T>::mutate(task_id, |entries| {
+                let before = entries.len();
+                entries.retain(|commitment| commitment.epoch >= before_epoch);
+                (before - entries.len()) as u32
+            });
+            Self::deposit_event(Event::VerifiedCommitmentsPruned {
+                task_id,
+                before_epoch,
+                removed,
+            });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
@@ -606,6 +640,10 @@ pub mod pallet {
             let Some(observed_round_time_ms) = Self::epoch_round_time_ms(epoch) else {
                 return;
             };
+            // The per-epoch submission range has now been consumed; clear it so
+            // EpochSubmissionRange does not grow without bound over the chain's
+            // lifetime.
+            EpochSubmissionRange::<T>::remove(epoch);
 
             let previous_k = CurrentDifficultyK::<T>::get().max(T::MinTrainSteps::get());
             let new_k = super::adjust_difficulty(
