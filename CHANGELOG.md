@@ -8,6 +8,43 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+Follow-up audit round (2026-06) — additional defects found while sweeping the
+chain pallets, runtime, and Python/scripts surfaces:
+
+- **(High) `validate_deployment_env.py` no longer crashes on a missing RSA
+  transcript.** Only `ValueError` was caught, so a nonexistent
+  `RSA_SETUP_TRANSCRIPT_PATH` raised an uncaught `FileNotFoundError`, crashing
+  the production deployment gate instead of emitting a clean finding. Now catches
+  `OSError` too. (`scripts/validate_deployment_env.py`.)
+- **(Medium) Worker VRF no longer signs over a constant block hash.** `_sign_vrf`
+  silently fell back to an all-zero parent hash when the RPC fetch failed, even on
+  the real chain — letting a worker grind `shard_index`/`epoch` to dodge the
+  probabilistic audit. It now raises instead of signing over a known input.
+  (`fl/flchain_fl/worker.py`.)
+- **(Medium) DP attestation seed is now genuine and reproducible.** The seed was
+  `H(nonce:clipped:sigma:noise)` — low-entropy and `%.6f`-rounded, so an auditor
+  could never reproduce the noise. It is now a real 256-bit random seed from which
+  the Gaussian noise is derived deterministically. (`fl/flchain_fl/dp.py`.)
+- **(Medium) `VerifiedCommitments` storage exhaustion has a recovery path.** The
+  append-only per-task buffer was never drained, so a long-running task filled the
+  cap and permanently rejected new commitments. Added a root-only
+  `prune_verified_commitments(task_id, before_epoch)` extrinsic and made
+  `EpochSubmissionRange` self-clearing at epoch settlement.
+  (`chain/pallets/fl-pow/src/{lib,tests}.rs`.)
+- **(Medium) DPoS `on_initialize` weight is now realistic.** The epoch-boundary
+  hook under-declared a flat ~50k weight while iterating up to `MaxCandidates`
+  and running an election + observers; it now derives a `DbWeight`-based,
+  bound-scaled weight. (`chain/pallets/dpos/src/lib.rs`.)
+- **(Low) Hardening:** integer-only difficulty adjustment (no float in the WASM
+  runtime); `saturating_mul` in the statistical-anomaly bound; `checked_mul` in
+  `is_prime_u64`; centered (`reduce_centered`) masked value in the `simple`
+  aggregation branch for sint64-transport consistency; and explicit-truthy parsing
+  of `CHAIN_AUTO_SEAL`.
+  (`chain/pallets/fl-pow/src/{difficulty,verification}.rs`,
+  `privacy/src/commitment/params.rs`, `fl/flchain_fl/worker.py`.)
+
+---
+
 Security-audit remediation (2026-06), one fix per finding:
 
 - **(High) Secure-aggregation masking is now full-width and modular.** Pairwise
