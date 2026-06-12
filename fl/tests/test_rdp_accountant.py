@@ -1,5 +1,7 @@
 """Tests for the RDPAccountant class in flchain_fl.dp."""
 
+import math
+
 import pytest
 
 from flchain_fl.dp import RDPAccountant
@@ -139,6 +141,78 @@ class TestCanContinueRespectsBudget:
         accountant.record_step(sigma=1.0)
         # Very generous budget -- should still have room.
         assert accountant.can_continue(target_epsilon=1000.0, delta=1e-5) is True
+
+
+class TestSubsampledRdpIsConservative:
+    """The subsampled-Gaussian bound must over-estimate (never under-count)
+    the true privacy spend, and must stay finite and monotonic in steps.
+
+    Regression guard for the under-counting bug: the old accountant used only
+    the leading-order ``q^2 * alpha / (2 sigma^2)`` term, which reports *less*
+    spend than the true subsampled-Gaussian RDP, silently overspending budget.
+    """
+
+    QS = (0.001, 0.01, 0.1, 0.5)
+    SIGMAS = (0.5, 1.0, 2.0)
+
+    def test_finite_and_monotonic_in_steps(self):
+        delta = 1e-5
+        for q in self.QS:
+            for sigma in self.SIGMAS:
+                acc = RDPAccountant()
+                prev = -math.inf
+                for _ in range(25):
+                    acc.record_step(sigma=sigma, sampling_rate=q)
+                    eps = acc.get_epsilon(delta)
+                    assert math.isfinite(eps), f"epsilon not finite (q={q}, sigma={sigma})"
+                    assert eps > prev, (
+                        f"epsilon not strictly increasing (q={q}, sigma={sigma}): "
+                        f"{prev} -> {eps}"
+                    )
+                    prev = eps
+
+    def test_at_least_as_conservative_as_opacus(self):
+        # Cross-check against Opacus' reference accountant when available. The
+        # CI environment does not install Opacus, so skip rather than fail.
+        rdp_analysis = pytest.importorskip("opacus.accountants.analysis.rdp")
+        compute_rdp = rdp_analysis.compute_rdp
+        get_privacy_spent = rdp_analysis.get_privacy_spent
+
+        delta = 1e-5
+        orders = [1 + x / 10.0 for x in range(1, 100)] + list(range(12, 64))
+        for q in self.QS:
+            for sigma in self.SIGMAS:
+                for steps in (1, 10, 50):
+                    acc = RDPAccountant()
+                    for _ in range(steps):
+                        acc.record_step(sigma=sigma, sampling_rate=q)
+                    ours = acc.get_epsilon(delta)
+
+                    rdp = compute_rdp(
+                        q=q, noise_multiplier=sigma, steps=steps, orders=orders
+                    )
+                    ref_eps, _ = get_privacy_spent(orders=orders, rdp=rdp, delta=delta)
+
+                    assert ours + 1e-9 >= ref_eps, (
+                        f"accountant under-counts vs Opacus (q={q}, sigma={sigma}, "
+                        f"steps={steps}): ours={ours:.6f} < opacus={ref_eps:.6f}"
+                    )
+
+    def test_q_near_one_does_not_undercount_full_batch(self):
+        # q = 0.999 must spend essentially as much as full-batch (q = 1.0),
+        # not collapse to the tiny leading-order term.
+        delta = 1e-5
+        sigma = 1.0
+        near = RDPAccountant()
+        full = RDPAccountant()
+        for _ in range(20):
+            near.record_step(sigma=sigma, sampling_rate=0.999)
+            full.record_step(sigma=sigma, sampling_rate=1.0)
+        eps_near = near.get_epsilon(delta)
+        eps_full = full.get_epsilon(delta)
+        assert eps_near == pytest.approx(eps_full, rel=0.05), (
+            f"q=0.999 ({eps_near:.4f}) should track full-batch ({eps_full:.4f})"
+        )
 
 
 class TestRemainingBudgetDecreases:

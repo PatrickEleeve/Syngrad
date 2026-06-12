@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use flchain_privacy::{
-    aggregate_masked_values, derive_pairwise_mask, derive_pairwise_mask_with_context,
-    generate_dh_keypair, minimum_threshold, sum_masked_values,
+    DealerInfo, DroppedWorker, aggregate_masked_values, derive_pairwise_mask,
+    derive_pairwise_mask_with_context, generate_dh_keypair, generate_identity_keypair, mask_scalar,
+    minimum_threshold, recover_aggregate, sign_key_shares, split_secret, sum_masked_values,
 };
 
 #[test]
@@ -145,4 +146,169 @@ fn minimum_threshold_requires_two_thirds_participation() {
     assert_eq!(minimum_threshold(2), 2);
     assert_eq!(minimum_threshold(3), 2);
     assert_eq!(minimum_threshold(10), 7);
+}
+
+/// A single masked value reveals nothing about the underlying value: masking
+/// two different (equal-width) values against the same random keysets differs
+/// only by the deterministic plaintext shift mod 2^64, i.e. the masked output
+/// is a uniform-mod-2^64 one-time pad. Also asserts the mask spans the full
+/// 64-bit width (regression against the old 48-bit, non-modular scheme).
+#[test]
+fn single_masked_value_is_a_full_width_uniform_pad() {
+    let own = generate_dh_keypair();
+    let round = 7u64;
+    let v1: i64 = 12_345;
+    let v2: i64 = 9_876_543;
+
+    let mut saw_high_bits = false;
+    for _ in 0..64 {
+        let peer = generate_dh_keypair();
+        // Use a peer id that sorts after "self" so the sign is deterministic.
+        let mut peers = HashMap::new();
+        peers.insert("zzz-peer".to_string(), peer.public_key);
+
+        let masked1 =
+            mask_scalar(v1, "self", &own.private_key, &own.public_key, &peers, round).unwrap();
+        let masked2 =
+            mask_scalar(v2, "self", &own.private_key, &own.public_key, &peers, round).unwrap();
+
+        // masked(v2) - masked(v1) == v2 - v1  (mod 2^64): the pad cancels.
+        assert_eq!(
+            (masked2 as u64).wrapping_sub(masked1 as u64),
+            (v2 as u64).wrapping_sub(v1 as u64),
+        );
+
+        // The pad must use bits above the old 48-bit width at least sometimes.
+        if (masked1 as u64) >> 48 != 0 {
+            saw_high_bits = true;
+        }
+    }
+    assert!(
+        saw_high_bits,
+        "masked outputs never set bits above 48 — mask is not full 64-bit width"
+    );
+}
+
+/// Masks cancel modulo 2^64 and the centered sum recovers the true plaintext
+/// sum for a range of participant counts.
+#[test]
+fn masked_values_cancel_for_various_n() {
+    for n in [2usize, 3, 5, 10] {
+        let mut values = HashMap::new();
+        let mut private_keys = HashMap::new();
+        let mut public_keys = HashMap::new();
+
+        for i in 0..n {
+            let worker_id = format!("worker-{i:02}");
+            let keypair = generate_dh_keypair();
+            // Mix of positive and negative values.
+            let value = if i % 2 == 0 {
+                (i as i64 + 1) * 1_000
+            } else {
+                -((i as i64 + 1) * 250)
+            };
+            values.insert(worker_id.clone(), value);
+            private_keys.insert(worker_id.clone(), keypair.private_key);
+            public_keys.insert(worker_id, keypair.public_key);
+        }
+
+        let masked = aggregate_masked_values(99, &values, &private_keys, &public_keys).unwrap();
+        let masked_sum = sum_masked_values(&masked).unwrap();
+        let plaintext_sum: i64 = values.values().sum();
+        assert_eq!(masked_sum, plaintext_sum, "n = {n}");
+    }
+}
+
+/// Dropout recovery works in the same modular space: after one worker drops,
+/// recovering and cancelling its residual masks yields the survivor sum.
+#[test]
+fn masked_values_cancel_with_one_dropout_modular() {
+    let round = 1234u64;
+    let n = 5usize;
+    let threshold = minimum_threshold(n) as u8;
+
+    struct P {
+        id: String,
+        holder: u8,
+        dh_priv: [u8; 32],
+        dh_pub: [u8; 32],
+        id_sign: [u8; 32],
+        id_pub: [u8; 32],
+        value: i64,
+    }
+
+    let participants: Vec<P> = (0..n)
+        .map(|i| {
+            let dh = generate_dh_keypair();
+            let idk = generate_identity_keypair().unwrap();
+            P {
+                id: format!("w{i}"),
+                holder: (i + 1) as u8,
+                dh_priv: dh.private_key,
+                dh_pub: dh.public_key,
+                id_sign: idk.signing_key,
+                id_pub: idk.verifying_key,
+                value: (i as i64 + 1) * 1_000,
+            }
+        })
+        .collect();
+
+    let all_pub: HashMap<String, [u8; 32]> = participants
+        .iter()
+        .map(|p| (p.id.clone(), p.dh_pub))
+        .collect();
+
+    // Everyone masks against every peer (including the soon-dropped worker).
+    let mut masked: HashMap<String, i64> = HashMap::new();
+    for p in &participants {
+        let peers: HashMap<String, [u8; 32]> = all_pub
+            .iter()
+            .filter(|(id, _)| id.as_str() != p.id)
+            .map(|(id, pk)| (id.clone(), *pk))
+            .collect();
+        masked.insert(
+            p.id.clone(),
+            mask_scalar(p.value, &p.id, &p.dh_priv, &p.dh_pub, &peers, round).unwrap(),
+        );
+    }
+
+    let dropped = &participants[2];
+    masked.remove(&dropped.id);
+    let expected: i64 = participants
+        .iter()
+        .filter(|p| p.id != dropped.id)
+        .map(|p| p.value)
+        .sum();
+
+    let survivor_pub: HashMap<String, [u8; 32]> = participants
+        .iter()
+        .filter(|p| p.id != dropped.id)
+        .map(|p| (p.id.clone(), p.dh_pub))
+        .collect();
+    let holder_ids: Vec<u8> = participants
+        .iter()
+        .filter(|p| p.id != dropped.id)
+        .map(|p| p.holder)
+        .collect();
+
+    let dealer = DealerInfo {
+        worker_id: dropped.id.clone(),
+        x25519_public_key: dropped.dh_pub,
+        identity_public_key: dropped.id_pub,
+    };
+    let shares = split_secret(&dropped.dh_priv, threshold, &holder_ids).unwrap();
+    let signed = sign_key_shares(&dropped.id_sign, round, &dealer, &shares).unwrap();
+
+    let recovered = recover_aggregate(
+        round,
+        &masked,
+        &survivor_pub,
+        &[DroppedWorker {
+            dealer,
+            threshold,
+            submitted_shares: signed,
+        }],
+    )
+    .unwrap();
+    assert_eq!(recovered, expected);
 }

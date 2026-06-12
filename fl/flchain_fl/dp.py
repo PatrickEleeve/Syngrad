@@ -1,40 +1,68 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import math
 import secrets
-import struct
+
+# Width of the genuine random DP noise seed committed on-chain.
+DP_SEED_BYTES = 32
+
+
+def gaussian_from_seed(seed: bytes, mean: float, std: float) -> float:
+    """Deterministically derive one Gaussian sample from a 32-byte seed.
+
+    Uses a SHA-256 counter stream to produce two uniforms + the Box-Muller
+    transform. Because it is a pure function of ``(seed, mean, std)``, an
+    auditor who learns the committed seed (and the public sigma / clip bound)
+    can reproduce the exact DP noise during audit re-execution — which the old
+    `%.6f`-rounded, independently-drawn noise made impossible.
+    """
+
+    def _uniform(counter: int) -> float:
+        block = hashlib.sha256(seed + counter.to_bytes(8, "big")).digest()
+        # 53-bit mantissa from the first 8 bytes -> uniform in (0, 1).
+        val = (int.from_bytes(block[:8], "big") >> 11) / (1 << 53)
+        return val or 1e-308
+
+    u1 = _uniform(0)
+    u2 = _uniform(1)
+    z = math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
+    return mean + std * z
 
 
 @dataclass(slots=True)
 class DifferentialPrivacy:
     max_gradient_norm: float
     sigma: float
-    _nonce: int = field(init=False, repr=False, default=0)
 
-    def _csprng_gauss(self, mean: float, std: float) -> float:
-        """Generate a Gaussian sample using the Box-Muller transform with
-        cryptographically secure random bytes (``secrets.token_bytes``)."""
-        # Draw two uniform (0, 1) floats from OS entropy.
-        u1 = (struct.unpack(">Q", secrets.token_bytes(8))[0] >> 11) / (1 << 53) or 1e-308
-        u2 = (struct.unpack(">Q", secrets.token_bytes(8))[0] >> 11) / (1 << 53)
-        z = math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
-        return mean + std * z
+    def noise_std(self) -> float:
+        return self.sigma * max(self.max_gradient_norm, 1e-9)
 
     def privatize_norm(self, gradient_norm: float) -> tuple[float, bytes]:
+        """Clip the norm and add calibrated Gaussian noise.
+
+        Returns ``(privatized_norm, seed)`` where ``seed`` is a genuine 256-bit
+        random value that DETERMINISTICALLY produced the noise. The on-chain
+        ``dp_noise_commitment`` is taken over this seed, so the attestation is
+        actually reproducible at audit time (unlike the previous low-entropy
+        ``H(nonce:clipped:sigma:noise)`` seed derived *from* the noise).
+        """
         clipped = max(0.0, min(gradient_norm, self.max_gradient_norm))
-        noise = self._csprng_gauss(0.0, self.sigma * max(self.max_gradient_norm, 1e-9))
+        seed = secrets.token_bytes(DP_SEED_BYTES)
+        noise = gaussian_from_seed(seed, 0.0, self.noise_std())
         privatized = max(0.0, clipped + noise)
-        self._nonce += 1
-        attestation_seed = hashlib.sha256(
-            f"{self._nonce}:{clipped:.6f}:{self.sigma:.6f}:{noise:.6f}".encode()
-        ).digest()
-        return privatized, attestation_seed
+        return privatized, seed
 
 
 # Default alpha orders for RDP moments accounting.
-DEFAULT_ALPHAS: tuple[float, ...] = (1.5, 2.0, 3.0, 4.0, 5.0, 8.0, 16.0, 32.0, 64.0)
+#
+# Integer orders are required for the closed-form subsampled-Gaussian binomial
+# bound below (the moment-generating function of the sampled Gaussian mechanism
+# only has a tractable closed form at integer orders). Using a dense integer
+# grid keeps the (epsilon, delta) conversion close to the optimum while
+# guaranteeing the bound stays an over-estimate of the true privacy loss.
+DEFAULT_ALPHAS: tuple[float, ...] = tuple(float(a) for a in range(2, 65))
 
 
 class RDPAccountant:
@@ -47,10 +75,20 @@ class RDPAccountant:
     RDP formulas used:
       - Per-step at order alpha for the Gaussian mechanism:
             epsilon(alpha) = alpha / (2 * sigma^2)
-      - With Poisson subsampling at rate q (small q approximation):
-            epsilon_sub(alpha) ~ q^2 * alpha / (2 * sigma^2)
+      - With Poisson subsampling at rate q, the *full* Mironov et al. (2019)
+        upper bound on the Renyi divergence of the Sampled Gaussian Mechanism
+        is used instead of the leading-order ``q^2 * alpha / (2 sigma^2)``
+        term, which under-counts privacy spend (and silently overspends the
+        budget) for anything but the smallest sampling rates.
       - RDP to (epsilon, delta)-DP conversion (optimize over alpha):
             epsilon = rdp_epsilon - log(delta) / (alpha - 1) + log(1 - 1/alpha)
+
+    Reference: I. Mironov, K. Talwar, L. Zhang, "Renyi Differential Privacy of
+    the Sampled Gaussian Mechanism", 2019 (the integer-order binomial bound).
+    The same bound underlies Opacus's ``RDPAccountant``; this implementation is
+    a dependency-free reimplementation that is provably conservative relative to
+    it (it omits the tighter fractional orders, so its reported epsilon is an
+    upper bound on Opacus's).
     """
 
     def __init__(self, alphas: tuple[float, ...] | list[float] = DEFAULT_ALPHAS) -> None:
@@ -88,15 +126,71 @@ class RDPAccountant:
     def _subsampled_gaussian_rdp(alpha: float, sigma: float, sampling_rate: float) -> float:
         """Per-step RDP epsilon for the subsampled Gaussian mechanism.
 
-        Uses the small-q approximation:
-            epsilon_sub(alpha) ~ q^2 * alpha / (2 * sigma^2)
+        Implements the full integer-order binomial upper bound of Mironov et al.
+        (2019) on the Renyi divergence of the Sampled Gaussian Mechanism::
 
-        This is the leading-order term of the subsampled RDP bound and is
-        tight when *sampling_rate* is small relative to 1.
+            R_alpha <= 1/(alpha-1) *
+                log( sum_{k=0}^{alpha} C(alpha, k) (1-q)^{alpha-k} q^k
+                                       * exp( (k^2 - k) / (2 sigma^2) ) )
+
+        rather than the leading-order ``q^2 * alpha / (2 sigma^2)`` term, which
+        materially under-counts privacy spend as ``q`` grows toward 1. The sum
+        is evaluated in log-space (log-sum-exp) for numerical stability.
+
+        At ``q == 1`` only the ``k == alpha`` term survives and the bound
+        collapses to the exact Gaussian RDP ``alpha / (2 sigma^2)``, so the
+        ``q ~ 1`` boundary is handled correctly without a special case.
         """
         if sigma <= 0.0:
             return float("inf")
-        return sampling_rate * sampling_rate * alpha / (2.0 * sigma * sigma)
+        q = sampling_rate
+        if q <= 0.0:
+            return 0.0
+        if q >= 1.0:
+            return RDPAccountant._gaussian_rdp(alpha, sigma)
+
+        # The closed-form bound is defined for integer orders; round up to the
+        # next integer (RDP is monotonic in the order, so this stays an upper
+        # bound) when a non-integer alpha is supplied via a custom order set.
+        a_int = int(alpha) if float(alpha).is_integer() else int(math.ceil(alpha))
+        if a_int < 2:
+            a_int = 2
+
+        log_q = math.log(q)
+        log_1mq = math.log1p(-q)
+        two_sigma_sq = 2.0 * sigma * sigma
+
+        log_terms: list[float] = []
+        for k in range(a_int + 1):
+            log_binom = (
+                math.lgamma(a_int + 1)
+                - math.lgamma(k + 1)
+                - math.lgamma(a_int - k + 1)
+            )
+            log_term = (
+                log_binom
+                + (a_int - k) * log_1mq
+                + k * log_q
+                + (k * k - k) / two_sigma_sq
+            )
+            log_terms.append(log_term)
+
+        log_a = RDPAccountant._log_sum_exp(log_terms)
+        return log_a / (a_int - 1.0)
+
+    @staticmethod
+    def _log_sum_exp(values: list[float]) -> float:
+        """Numerically stable ``log(sum(exp(values)))``."""
+        finite = [v for v in values if v != float("-inf")]
+        if not finite:
+            return float("-inf")
+        m = max(finite)
+        if m == float("inf"):
+            return float("inf")
+        total = 0.0
+        for v in values:
+            total += math.exp(v - m)
+        return m + math.log(total)
 
     def record_step(self, sigma: float, sampling_rate: float = 1.0) -> None:
         """Record one DP-SGD step and accumulate RDP epsilon.

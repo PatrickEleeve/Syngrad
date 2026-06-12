@@ -6,6 +6,95 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Security
+
+Follow-up audit round (2026-06) — additional defects found while sweeping the
+chain pallets, runtime, and Python/scripts surfaces:
+
+- **(High) `validate_deployment_env.py` no longer crashes on a missing RSA
+  transcript.** Only `ValueError` was caught, so a nonexistent
+  `RSA_SETUP_TRANSCRIPT_PATH` raised an uncaught `FileNotFoundError`, crashing
+  the production deployment gate instead of emitting a clean finding. Now catches
+  `OSError` too. (`scripts/validate_deployment_env.py`.)
+- **(Medium) Worker VRF no longer signs over a constant block hash.** `_sign_vrf`
+  silently fell back to an all-zero parent hash when the RPC fetch failed, even on
+  the real chain — letting a worker grind `shard_index`/`epoch` to dodge the
+  probabilistic audit. It now raises instead of signing over a known input.
+  (`fl/flchain_fl/worker.py`.)
+- **(Medium) DP attestation seed is now genuine and reproducible.** The seed was
+  `H(nonce:clipped:sigma:noise)` — low-entropy and `%.6f`-rounded, so an auditor
+  could never reproduce the noise. It is now a real 256-bit random seed from which
+  the Gaussian noise is derived deterministically. (`fl/flchain_fl/dp.py`.)
+- **(Medium) `VerifiedCommitments` storage exhaustion has a recovery path.** The
+  append-only per-task buffer was never drained, so a long-running task filled the
+  cap and permanently rejected new commitments. Added a root-only
+  `prune_verified_commitments(task_id, before_epoch)` extrinsic and made
+  `EpochSubmissionRange` self-clearing at epoch settlement.
+  (`chain/pallets/fl-pow/src/{lib,tests}.rs`.)
+- **(Medium) DPoS `on_initialize` weight is now realistic.** The epoch-boundary
+  hook under-declared a flat ~50k weight while iterating up to `MaxCandidates`
+  and running an election + observers; it now derives a `DbWeight`-based,
+  bound-scaled weight. (`chain/pallets/dpos/src/lib.rs`.)
+- **(Low) Hardening:** integer-only difficulty adjustment (no float in the WASM
+  runtime); `saturating_mul` in the statistical-anomaly bound; `checked_mul` in
+  `is_prime_u64`; centered (`reduce_centered`) masked value in the `simple`
+  aggregation branch for sint64-transport consistency; and explicit-truthy parsing
+  of `CHAIN_AUTO_SEAL`.
+  (`chain/pallets/fl-pow/src/{difficulty,verification}.rs`,
+  `privacy/src/commitment/params.rs`, `fl/flchain_fl/worker.py`.)
+
+---
+
+Security-audit remediation (2026-06), one fix per finding:
+
+- **(High) Secure-aggregation masking is now full-width and modular.** Pairwise
+  masks were only 48 bits (`DEFAULT_MASK_BYTES = 6`) and were combined in plain
+  `i128`/`i64` space with no modular reduction, leaking the high bits/neighborhood
+  of each worker's value to an honest-but-curious aggregator. Masking now operates
+  over the output group `Z_{2^k}` (default `k = 64`, configurable via
+  `mask_modulus_bits` / `SecureAggConfig`): masks are full `k`-bit values combined
+  modulo `2^k`, so a single masked value is uniformly random. `sum_masked_values`
+  and dropout recovery cancel residual masks in the same modular space and
+  centered-lift the result. (`privacy/src/secure_agg/{masking,protocol,recovery}.rs`,
+  `fl/flchain_fl/{secure_agg,worker,aggregator}.py`; Rust property tests + Python
+  regression tests.)
+- **(High) DP noise attestation is now enforced on-chain.** Verification only
+  checked that `dp_noise_commitment` had ≥8 distinct bytes, so a worker could skip
+  DP entirely. Added a committed, integer-quantized `dp_sigma_quantized` field to
+  the on-chain commitment and a `MinDpSigmaQuantized` runtime floor (new
+  `DpSigmaTooLow` error); the worker binds the quantized sigma into the
+  `dp_noise_commitment` preimage (`verify_dp_noise_commitment` provides the
+  audit-replay check; live re-execution wiring is a marked TODO).
+  (`chain/pallets/fl-pow/*`, `chain/runtime/src/lib.rs`,
+  `fl/flchain_fl/{vss_prover,worker,chain_client}.py`.)
+- **(Medium) RDP accountant no longer under-counts subsampled-Gaussian budget.**
+  Replaced the leading-order `q^2·α/(2σ²)` term with the full Mironov integer-order
+  binomial upper bound (log-sum-exp, dependency-free), correctly handling the
+  `q → 1` boundary. Regression test asserts conservativeness vs. the Opacus
+  reference, finiteness, and monotonicity. (`fl/flchain_fl/dp.py`.)
+- **(Medium) Docker Compose is secure-by-default and gated at startup.** Flipped
+  the insecure defaults (`FLCHAIN_ALLOW_INSECURE_GRPC → 0`,
+  `FLCHAIN_DEPLOYMENT_MODE → production`, `CHAIN_ALLOW_DEV_KEYS → 0`) so the stack
+  fails closed; local dev opts down via the now banner-marked `compose.env.example`.
+  Added a self-contained aggregator startup preflight that refuses to launch in
+  production with insecure opt-ins or a plaintext public bind.
+  (`docker/docker-compose.yml`, `docker/compose.env.example`,
+  `fl/flchain_fl/aggregator.py`.)
+- **(Medium) Removed a potential `on_initialize` panic.** `resolve_audit_selections`
+  copied a fixed `[..32]` slice from the parent hash, which would panic (halting
+  block production) for a shorter hash; the copy is now length-safe, and
+  `vrf::evaluate` uses a non-panicking fixed-buffer conversion.
+  (`chain/pallets/fl-pow/src/{lib,vrf}.rs`.)
+- **(Low) Statistical-anomaly baseline is no longer a no-op for fresh workers.**
+  A placeholder/sentinel std baseline made the deviation test admit nearly any
+  norm. Fresh workers (no calibrated baseline) now fall back to the absolute
+  reconstruction bound and are forced into the audit set instead of trusting them.
+  (`chain/pallets/fl-pow/src/{types,verification,lib}.rs`.)
+- **(Low) `chain_client` no longer silently retargets the caller's account.**
+  `_resolve_account_id` substituted `self.account_id` for any non-`0x`, short
+  `worker_id`; it now raises `ValueError` for unresolvable ids while keeping
+  `worker_id=None → self.account_id`. (`fl/flchain_fl/chain_client.py`.)
+
 ### Added
 
 - **GitHub Actions CI** (`.github/workflows/ci.yml`): Rust check + clippy + tests, Python tests,

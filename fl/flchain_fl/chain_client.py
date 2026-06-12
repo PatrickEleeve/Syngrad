@@ -468,6 +468,9 @@ class SubstrateRPCClient:
             "gradient_norm_quantized": int(bundle.quantized_norm),
             "num_samples": int(payload["num_samples"]),
             "num_steps": int(payload["num_steps"]),
+            "dp_sigma_quantized": int(
+                payload.get("dp_sigma_quantized", getattr(bundle, "dp_sigma_quantized", 0))
+            ),
             "dp_noise_commitment": _hex_or_hash32(payload["dp_noise_commitment"]),
             "vrf_output": _encode_vrf_output(payload["vrf_output"]),
             "submitted_at": int(payload.get("submitted_at", 0)),
@@ -633,11 +636,21 @@ class SubstrateRPCClient:
             ) from exc
 
     def _resolve_account_id(self, worker_id: str | None) -> str:
+        # ``None`` is the documented convenience for "the caller's own account".
         if worker_id is None:
             return self.account_id
+        # A 0x-prefixed account id or a full-length SS58 address is used as-is.
         if worker_id.startswith("0x") or len(worker_id) >= 32:
             return worker_id
-        return self.account_id
+        # Anything else (e.g. a human-readable label like "worker-0") cannot be
+        # resolved to an on-chain account. Silently substituting ``self.account_id``
+        # here would query/operate on the caller's OWN account instead of the
+        # intended target, so fail loudly instead.
+        raise ValueError(
+            f"cannot resolve worker_id {worker_id!r} to an account id: "
+            "pass an explicit 0x-prefixed account id or SS58 address "
+            "(use worker_id=None to target your own account)"
+        )
 
     def _retry_rpc(self, operation: str, invoke):
         attempt = 0

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::secure_agg::masking::{DEFAULT_MASK_MODULUS_BITS, center_lift};
 use crate::secure_agg::{SecureAggError, mask_scalar, minimum_threshold, public_key_from_private};
 
 pub fn aggregate_masked_values(
@@ -56,9 +57,22 @@ pub fn aggregate_masked_values(
     Ok(masked)
 }
 
+/// Sum masked values over the default `2^64` output group (masks cancel mod
+/// `2^k`), returning the centered aggregate.
 pub fn sum_masked_values(masked_values: &HashMap<String, i64>) -> Result<i64, SecureAggError> {
-    let sum = masked_values
+    Ok(sum_masked_values_mod(
+        masked_values,
+        DEFAULT_MASK_MODULUS_BITS,
+    ))
+}
+
+/// Sum masked values over the output group `Z_{2^mask_modulus_bits}` using
+/// wrapping arithmetic and centered-lift the result. Because the pairwise masks
+/// cancel modulo `2^k`, this recovers the true (signed) sum whenever it fits in
+/// `[-2^{k-1}, 2^{k-1})`.
+pub fn sum_masked_values_mod(masked_values: &HashMap<String, i64>, mask_modulus_bits: u32) -> i64 {
+    let acc = masked_values
         .values()
-        .fold(0i128, |acc, value| acc + i128::from(*value));
-    i64::try_from(sum).map_err(|_| SecureAggError::MaskOverflow)
+        .fold(0u64, |acc, value| acc.wrapping_add(*value as u64));
+    center_lift(acc, mask_modulus_bits)
 }

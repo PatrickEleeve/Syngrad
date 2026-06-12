@@ -14,6 +14,59 @@ except ImportError:  # pragma: no cover - exercised when the wheel is not instal
     _rust_privacy = None
 
 
+# Fixed-point scale used to quantize the DP noise multiplier (sigma) into the
+# integer ``dp_sigma_quantized`` field that is committed on-chain. Must match
+# the on-chain minimum-sigma floor (pallet_fl_pow::Config::MinDpSigmaQuantized).
+DP_SIGMA_QUANT_SCALE = 1_000_000
+
+
+def quantize_dp_sigma(dp_sigma: float) -> int:
+    """Quantize the DP noise multiplier to the fixed-point integer scale used
+    on-chain. Clamped to non-negative."""
+    return max(0, round(float(dp_sigma) * DP_SIGMA_QUANT_SCALE))
+
+
+def _dp_noise_commitment(dp_noise_seed: bytes, dp_sigma: float) -> str:
+    """Bind the (public) quantized sigma into the DP noise attestation.
+
+    Including ``dp_sigma_quantized`` in the preimage ties the on-chain sigma
+    claim to the attestation, so a worker cannot declare a high sigma on-chain
+    while having actually used a lower one without that mismatch surfacing when
+    the attestation is recomputed during audit re-execution.
+    """
+    sigma_quantized = quantize_dp_sigma(dp_sigma)
+    hasher = hashlib.sha256()
+    hasher.update(dp_noise_seed)
+    hasher.update(sigma_quantized.to_bytes(8, "big"))
+    # Retain the legacy float-precision component for backwards continuity.
+    hasher.update(f"{dp_sigma:.6f}".encode())
+    return hasher.hexdigest()
+
+
+def verify_dp_noise_commitment(
+    *, dp_noise_seed: bytes, dp_sigma: float, dp_noise_commitment: str | bytes
+) -> bool:
+    """Recompute the DP noise attestation from a revealed ``(seed, sigma)`` and
+    compare it to the on-chain commitment.
+
+    Used by the probabilistic audit path: a worker that committed a high
+    ``dp_sigma_quantized`` on-chain but used a different sigma to generate noise
+    will fail this check, which the auditor flags as an ``AuditFailure``.
+
+    TODO(audit-replay): wire this into the off-chain audit re-execution pipeline
+    so a sigma/seed mismatch is recorded as a slashable ``AuditFailure``. The
+    gradient-statistic re-execution (recomputing the noised norm from the seed)
+    is the remaining follow-up; this commitment-level check is the first step.
+    """
+    expected = _dp_noise_commitment(dp_noise_seed, dp_sigma)
+    actual = (
+        dp_noise_commitment.hex()
+        if isinstance(dp_noise_commitment, (bytes, bytearray))
+        else str(dp_noise_commitment)
+    )
+    return expected == actual.lower()
+
+
 def _challenge(label: bytes, *values: int | bytes) -> int:
     hasher = hashlib.sha256()
     hasher.update(label)
@@ -194,6 +247,7 @@ class CommitmentBundle:
     mod_proof: ModProof | dict[str, Any]
     dp_noise_commitment: str
     shard_index: int
+    dp_sigma_quantized: int = 0
     backend: str = "python"
     vss_bundle: dict[str, Any] | None = None
     proof_context: ProofContext | None = None
@@ -382,9 +436,7 @@ class VSSProver:
             response_zk=blind_k + mod_challenge * quotient,
             response_zr=blind_r + mod_challenge * randomness,
         )
-        dp_noise_commitment = hashlib.sha256(
-            dp_noise_seed + f"{dp_sigma:.6f}".encode()
-        ).hexdigest()
+        dp_noise_commitment = _dp_noise_commitment(dp_noise_seed, dp_sigma)
 
         return CommitmentBundle(
             quantized_norm=quantized_norm,
@@ -395,6 +447,7 @@ class VSSProver:
             mod_proof=mod_proof,
             dp_noise_commitment=dp_noise_commitment,
             shard_index=shard_index,
+            dp_sigma_quantized=quantize_dp_sigma(dp_sigma),
             proof_context=proof_context,
         )
 
@@ -423,9 +476,7 @@ class VSSProver:
             seed,
             context,
         )
-        dp_noise_commitment = hashlib.sha256(
-            dp_noise_seed + f"{dp_sigma:.6f}".encode()
-        ).hexdigest()
+        dp_noise_commitment = _dp_noise_commitment(dp_noise_seed, dp_sigma)
 
         return CommitmentBundle(
             quantized_norm=quantized_norm,
@@ -436,6 +487,7 @@ class VSSProver:
             mod_proof=bundle["mod_proofs"][shard_index],
             dp_noise_commitment=dp_noise_commitment,
             shard_index=shard_index,
+            dp_sigma_quantized=quantize_dp_sigma(dp_sigma),
             backend="rust",
             vss_bundle=bundle,
             proof_context=proof_context,

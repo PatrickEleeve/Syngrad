@@ -11,7 +11,7 @@ from typing import Any
 
 from .ipfs_client import IPFSClient, LocalFileStorage
 from .model_sharding import ModelShard, shard_for_index
-from .secure_agg import DHMaskingProtocol
+from .secure_agg import DHMaskingProtocol, reduce_centered
 from .sketch import aggregate_sketches, derive_signed_coordinates, verify_coordinate_opening
 from .vss_prover import CommitmentBundle, ModProof, ProofContext, PublicParams, RangeProof
 
@@ -117,7 +117,11 @@ class SecureAggregator:
             return result
 
         if all("masked_norm" in submission for submission in submissions):
-            total_weighted_norm = sum(int(submission["masked_norm"]) for submission in submissions)
+            # Masks cancel modulo 2^k; reduce the survivor sum back into the
+            # centered signed range before interpreting it as the true total.
+            total_weighted_norm = reduce_centered(
+                sum(int(submission["masked_norm"]) for submission in submissions)
+            )
             total_samples = sum(int(submission["num_samples"]) for submission in submissions)
         else:
             total_weighted_norm = sum(
@@ -852,7 +856,11 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     unmask_shares=unmask_shares,
                 )
                 submissions = [dict(submission) for submission in submissions]
-                submissions[0]["masked_norm"] = int(submissions[0]["masked_norm"]) - recovery
+                # Cancel the dropped workers' residual masks in the same modular
+                # space and keep the value centered in the signed range.
+                submissions[0]["masked_norm"] = reduce_centered(
+                    int(submissions[0]["masked_norm"]) - recovery
+                )
         result = self._secure_aggregator.aggregate(
             task_id=task_id,
             submissions=submissions,
@@ -1290,6 +1298,48 @@ def _is_loopback_bind(host: str) -> bool:
     return False
 
 
+# Insecure local-dev opt-ins that must never be enabled in production. Mirrors
+# the env rules enforced by scripts/validate_deployment_env.py, kept here so the
+# aggregator container (which ships only ``fl/``) can self-validate at startup.
+_PRODUCTION_FORBIDDEN_OPT_INS = (
+    "FLCHAIN_ALLOW_INSECURE_GRPC",
+    "FLCHAIN_ALLOW_INSECURE_UNMASK",
+    "FLCHAIN_ALLOW_SIMPLE_AGG",
+    "FLCHAIN_ALLOW_UNAUTHENTICATED_GRPC",
+    "FLCHAIN_ALLOW_EXTERNAL_PROOF_WORKER",
+    "FLCHAIN_ALLOW_LEGACY_VSS",
+    "FLCHAIN_ALLOW_PYTHON_VSS_FALLBACK",
+)
+
+
+def evaluate_production_preflight(env: dict[str, str], *, host: str, has_tls: bool) -> list[str]:
+    """Return a list of deployment-security findings for production mode.
+
+    Empty list means the environment is safe to start in production.
+    """
+    findings: list[str] = []
+    for key in _PRODUCTION_FORBIDDEN_OPT_INS:
+        if env.get(key) == "1":
+            findings.append(f"production mode rejects {key}=1")
+    if not _is_loopback_bind(host) and not has_tls:
+        findings.append(
+            f"production mode rejects plaintext gRPC on a public bind ({host}); "
+            "configure TLS_CERT_PATH/TLS_KEY_PATH or bind to loopback"
+        )
+    return findings
+
+
+def _run_startup_preflight(*, host: str, has_tls: bool, env: dict[str, str] | None = None) -> None:
+    """Fail fast at startup when running in production with insecure settings."""
+    environ = env if env is not None else dict(os.environ)
+    if environ.get("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() != "production":
+        return
+    findings = evaluate_production_preflight(environ, host=host, has_tls=has_tls)
+    if findings:
+        details = "; ".join(findings)
+        raise RuntimeError(f"aggregator deployment preflight failed: {details}")
+
+
 def _expected_proof_worker_bytes(worker_id: str) -> bytes:
     normalized = worker_id[2:] if worker_id.startswith("0x") else ""
     if normalized and len(normalized) % 2 == 0:
@@ -1655,6 +1705,11 @@ def main() -> int:
     secure_agg_protocol = os.getenv("SECURE_AGG_PROTOCOL", "dh")
     auth_token = os.getenv("AGGREGATOR_AUTH_TOKEN")
     max_message_bytes = int(os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(DEFAULT_MAX_GRPC_MESSAGE_BYTES)))
+
+    # Secure-by-default preflight: refuse to start a production aggregator with
+    # insecure local-dev opt-ins or a plaintext public bind.
+    _run_startup_preflight(host=host, has_tls=bool(tls_cert and tls_key))
+
     checkpoint_store = _build_checkpoint_store()
 
     server = AggregatorGrpcServer(

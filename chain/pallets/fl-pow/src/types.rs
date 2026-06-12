@@ -6,6 +6,13 @@ use sp_std::vec::Vec;
 
 pub type VrfOutput = [u8; 32];
 
+/// Sentinel `std_norm_quantized` value used for a freshly-registered worker
+/// that has no calibrated norm baseline yet. A deviation test against this
+/// placeholder is meaningless (it would admit almost any value), so the
+/// verifier falls back to an absolute bound and forces an audit for such
+/// submissions instead of trusting them. See `verification.rs`.
+pub const NO_BASELINE_STD_SENTINEL: u128 = 1_000_000_000;
+
 /// VRF proof payload: contains the sr25519 VRF pre-output and proof that bind
 /// the audit randomness to the worker's registered public key and the
 /// commitment context `(task_id, epoch, shard_index, submission_context_hash)`.
@@ -171,6 +178,11 @@ pub struct GradientCommitmentData<AccountId, Bytes> {
     pub gradient_norm_quantized: u128,
     pub num_samples: u32,
     pub num_steps: u32,
+    /// Worker-declared DP noise multiplier (sigma), quantized to a fixed
+    /// integer scale agreed with the FL worker. Committed on-chain so the
+    /// verifier can enforce a minimum-sigma floor and so the value is bound
+    /// into the DP noise attestation preimage (see `dp_noise_commitment`).
+    pub dp_sigma_quantized: u64,
     pub dp_noise_commitment: [u8; 32],
     pub vrf_output: VrfOutputData,
     pub submitted_at: u64,
@@ -267,6 +279,10 @@ pub struct VerificationContext {
     pub min_train_steps: u32,
     pub audit_probability: Perbill,
     pub max_norm_deviation_multiplier: u128,
+    /// Minimum acceptable quantized DP sigma. Commitments declaring a smaller
+    /// sigma are rejected, forcing workers to actually add differential-privacy
+    /// noise rather than submitting a placeholder attestation.
+    pub min_dp_sigma_quantized: u64,
     /// Domain-separated hash of chain context known at submission verification
     /// time. The pallet derives it from the parent hash and current block
     /// number before checking the worker VRF proof.
@@ -282,6 +298,7 @@ impl Default for VerificationContext {
             min_train_steps: 50,
             audit_probability: Perbill::from_percent(5),
             max_norm_deviation_multiplier: 3,
+            min_dp_sigma_quantized: 0,
             block_hash: [9u8; 32],
             worker_record: None,
             task_id: 0,

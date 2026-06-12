@@ -19,8 +19,8 @@ use privacy_crate::{
     derive_pairwise_mask, derive_pairwise_mask_with_context, generate_dh_keypair,
     generate_identity_keypair, generate_mod_proof, generate_range_proof, identity_public_key,
     minimum_threshold, prove_secret, prove_secret_with_context, reconstruct_dropped_key,
-    reconstruct_master_secret, reconstruct_secret, recover_aggregate, sign_key_shares, split_secret,
-    verify_bundle, verify_bundle_with_context, verify_key_share, verify_mod_proof,
+    reconstruct_master_secret, reconstruct_secret, recover_aggregate, sign_key_shares,
+    split_secret, verify_bundle, verify_bundle_with_context, verify_key_share, verify_mod_proof,
     verify_range_proof,
 };
 
@@ -1023,7 +1023,10 @@ fn py_generate_identity_keypair(py: Python<'_>) -> PyResult<(Py<PyBytes>, Py<PyB
 }
 
 #[pyfunction(name = "identity_public_key")]
-fn py_identity_public_key(py: Python<'_>, signing_key: &Bound<'_, PyBytes>) -> PyResult<Py<PyBytes>> {
+fn py_identity_public_key(
+    py: Python<'_>,
+    signing_key: &Bound<'_, PyBytes>,
+) -> PyResult<Py<PyBytes>> {
     let sk = extract_32_bytes(signing_key, "signing_key")?;
     Ok(PyBytes::new(py, &identity_public_key(&sk)).unbind())
 }
@@ -1036,8 +1039,8 @@ fn py_shamir_split_key<'py>(
     holder_ids: Vec<u8>,
 ) -> PyResult<Bound<'py, PyList>> {
     let secret = extract_32_bytes(secret, "secret")?;
-    let shares =
-        split_secret(&secret, threshold, &holder_ids).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let shares = split_secret(&secret, threshold, &holder_ids)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let list = PyList::empty(py);
     for share in &shares {
         list.append(key_share_to_dict(py, share)?)?;

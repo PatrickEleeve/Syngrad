@@ -114,8 +114,11 @@ def main() -> int:
                 expected_params_id = env.get("RSA_PARAMS_ID", "").lower().removeprefix("0x")
                 if expected_params_id and expected_params_id != ceremony.params_id:
                     findings.append("RSA_PARAMS_ID does not match the setup transcript")
-            except ValueError as exc:
-                findings.append(str(exc))
+            except (ValueError, OSError) as exc:
+                # A missing/unreadable transcript file raises OSError
+                # (FileNotFoundError), not ValueError — turn it into a clean
+                # finding rather than crashing the deployment gate.
+                findings.append(f"RSA setup transcript could not be validated: {exc}")
 
     if findings:
         print("Deployment env validation failed:", file=sys.stderr)

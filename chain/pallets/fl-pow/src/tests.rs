@@ -67,6 +67,9 @@ impl crate::Config for Test {
     type TargetRoundTimeMs = ConstU64<30_000>;
     type AuditProbability = AuditProbability;
     type MaxNormDeviationMultiplier = MaxNormDeviationMultiplier;
+    // Disabled by default for the general extrinsic-path tests; the dedicated
+    // minimum-sigma tests exercise the gate via an explicit VerificationContext.
+    type MinDpSigmaQuantized = ConstU64<0>;
     type AllowInsecureDemoParams = ConstBool<true>;
 }
 
@@ -244,6 +247,7 @@ fn encode_commitment(
         gradient_norm_quantized: bundle.secret.clone().try_into().expect("u128 secret"),
         num_samples: 128,
         num_steps,
+        dp_sigma_quantized: 800_000,
         dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
         vrf_output,
         submitted_at: 99,
@@ -335,6 +339,7 @@ fn encode_bounded_commitment<Name, Primes>(
         gradient_norm_quantized: bundle.secret.clone().try_into().expect("u128 secret"),
         num_samples: 128,
         num_steps,
+        dp_sigma_quantized: 800_000,
         dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
         vrf_output,
         submitted_at,
@@ -396,6 +401,108 @@ fn insufficient_steps_are_rejected() {
     let error = verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
         .unwrap_err();
     assert_eq!(error, VerificationError::InsufficientSteps);
+}
+
+#[test]
+fn dp_sigma_below_minimum_is_rejected() {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    // encode_commitment sets dp_sigma_quantized = 800_000.
+    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        min_dp_sigma_quantized: 900_000, // above the declared 800_000
+        ..VerificationContext::default()
+    };
+
+    let error = verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
+        .unwrap_err();
+    assert_eq!(error, VerificationError::DpSigmaTooLow);
+}
+
+#[test]
+fn dp_sigma_at_minimum_is_accepted() {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        min_dp_sigma_quantized: 800_000, // exactly the declared sigma
+        ..VerificationContext::default()
+    };
+
+    assert!(
+        verify_commitment(&commitment, &task, &encode_public_params(&params), &context).is_ok()
+    );
+}
+
+#[test]
+fn fresh_worker_without_baseline_is_forced_into_audit() {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+
+    // Sentinel std => no calibrated baseline: the deviation test must NOT pass
+    // the submission through on trust; it must force an audit instead.
+    let fresh = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 0,
+            std_norm_quantized: crate::NO_BASELINE_STD_SENTINEL,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        ..VerificationContext::default()
+    };
+    let outcome =
+        verify_commitment(&commitment, &task, &encode_public_params(&params), &fresh).unwrap();
+    assert!(
+        outcome.should_audit,
+        "fresh worker submission must be audited"
+    );
+
+    // A worker with a real baseline is trusted (subject to the deviation test).
+    let calibrated = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        ..VerificationContext::default()
+    };
+    let outcome = verify_commitment(
+        &commitment,
+        &task,
+        &encode_public_params(&params),
+        &calibrated,
+    )
+    .unwrap();
+    assert!(
+        !outcome.should_audit,
+        "calibrated worker must not be force-audited"
+    );
 }
 
 #[test]
@@ -484,6 +591,7 @@ fn pallet_verifies_and_stores_commitments() {
             gradient_norm_quantized: 12_345,
             num_samples: 128,
             num_steps: 60,
+            dp_sigma_quantized: 800_000,
             dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
             vrf_output: vrf_data,
             submitted_at: 99,
@@ -500,6 +608,27 @@ fn pallet_verifies_and_stores_commitments() {
         ));
         assert_eq!(FlPow::verified_commitments(0).len(), 1);
         assert_eq!(FlPow::verified_commitments(0)[0].submitted_at, 0);
+
+        // Finding A1: VerifiedCommitments has a root-only drain path so a
+        // long-running task can reclaim slots instead of bricking.
+        assert_noop!(
+            FlPow::prune_verified_commitments(RuntimeOrigin::signed(1), 0, 2),
+            sp_runtime::DispatchError::BadOrigin,
+        );
+        // Pruning epochs strictly before the commitment's epoch (1) keeps it.
+        assert_ok!(FlPow::prune_verified_commitments(
+            RuntimeOrigin::root(),
+            0,
+            1
+        ));
+        assert_eq!(FlPow::verified_commitments(0).len(), 1);
+        // Pruning before epoch 2 removes the epoch-1 commitment, freeing the slot.
+        assert_ok!(FlPow::prune_verified_commitments(
+            RuntimeOrigin::root(),
+            0,
+            2
+        ));
+        assert_eq!(FlPow::verified_commitments(0).len(), 0);
     });
 }
 
@@ -813,6 +942,7 @@ fn epoch_transition_updates_current_difficulty() {
             gradient_norm_quantized: 12_345,
             num_samples: 128,
             num_steps: 60,
+            dp_sigma_quantized: 800_000,
             dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
             vrf_output: vrf_data,
             submitted_at: 0,
@@ -954,6 +1084,7 @@ fn duplicate_submission_is_rejected() {
             gradient_norm_quantized: 12_345,
             num_samples: 128,
             num_steps: 60,
+            dp_sigma_quantized: 800_000,
             dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
             vrf_output: vrf_data,
             submitted_at: 1,

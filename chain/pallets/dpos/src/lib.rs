@@ -296,11 +296,27 @@ pub mod pallet {
 
                 Self::deposit_event(Event::EpochChanged { epoch: new_epoch });
 
-                // Conservative weight: reads + writes + observer callbacks.
-                Weight::from_parts(50_000, 0)
+                // Weight that actually scales with the epoch-boundary work:
+                // `effective_candidates` iterates up to MaxCandidates entries
+                // (+ a delegated-stake read each), the election sorts them,
+                // ActiveDelegates is rewritten, and the registered epoch
+                // observers run. The fixed +8 reads/writes leave headroom for
+                // the observer callbacks (difficulty adjust, task auto-assign).
+                // NOTE: the observer callbacks are not separately benchmarked;
+                // this is a deliberately conservative upper bound.
+                let candidates = T::MaxCandidates::get() as u64;
+                let delegates = T::MaxActiveDelegates::get() as u64;
+                let reads = candidates
+                    .saturating_mul(2)
+                    .saturating_add(delegates)
+                    .saturating_add(8);
+                let writes = delegates.saturating_add(8);
+                T::DbWeight::get()
+                    .reads_writes(reads, writes)
+                    .saturating_add(Weight::from_parts(candidates.saturating_mul(10_000), 0))
             } else {
-                // No epoch transition this block.
-                Weight::from_parts(1_000, 0)
+                // No epoch transition this block: one storage read (EpochStartBlock).
+                T::DbWeight::get().reads(1)
             }
         }
     }

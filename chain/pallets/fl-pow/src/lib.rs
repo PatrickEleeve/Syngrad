@@ -19,9 +19,9 @@ pub use types::{
     AuditRequest, AuditRequestData, AuditResult, AuditResultData, AuditSelection,
     AuditSelectionData, AuxiliaryCommitmentPayloadData, GradientCommitment, GradientCommitmentData,
     IntegerCommitmentPayload, IntegerCommitmentPayloadData, ModProofPayload, ModProofPayloadData,
-    PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload, RangeProofPayloadData,
-    SquareProofPayloadData, VerificationContext, VerificationOutcome, VrfOutput, VrfOutputData,
-    WorkerRecord,
+    NO_BASELINE_STD_SENTINEL, PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload,
+    RangeProofPayloadData, SquareProofPayloadData, VerificationContext, VerificationOutcome,
+    VrfOutput, VrfOutputData, WorkerRecord,
 };
 pub(crate) use verification::validate_public_params_payload;
 pub use verification::{VerificationError, verify_commitment};
@@ -108,6 +108,15 @@ pub mod pallet {
 
         #[pallet::constant]
         type MaxNormDeviationMultiplier: Get<u128>;
+
+        /// Minimum acceptable quantized DP sigma (noise multiplier).
+        ///
+        /// Commitments declaring a smaller sigma are rejected, so workers must
+        /// actually add differential-privacy noise rather than submitting a
+        /// placeholder DP attestation. The scale is the fixed-point factor the
+        /// FL worker uses to quantize sigma; a value of `0` disables the floor.
+        #[pallet::constant]
+        type MinDpSigmaQuantized: Get<u64>;
 
         /// Permit the hardcoded small RSA demo modulus.
         ///
@@ -237,6 +246,11 @@ pub mod pallet {
             new_k: u32,
             observed_round_time_ms: u64,
         },
+        VerifiedCommitmentsPruned {
+            task_id: flchain_task_registry::TaskId,
+            before_epoch: u32,
+            removed: u32,
+        },
     }
 
     #[pallet::error]
@@ -263,6 +277,7 @@ pub mod pallet {
         ModProofInvalid,
         PublicValueOutOfRange,
         DpAttestationInvalid,
+        DpSigmaTooLow,
         WorkerRecordMissing,
         StatisticalAnomaly,
         VrfKeyMissing,
@@ -369,12 +384,30 @@ pub mod pallet {
                 min_train_steps: CurrentDifficultyK::<T>::get().max(T::MinTrainSteps::get()),
                 audit_probability: T::AuditProbability::get(),
                 max_norm_deviation_multiplier: T::MaxNormDeviationMultiplier::get(),
+                min_dp_sigma_quantized: T::MinDpSigmaQuantized::get(),
                 block_hash: submission_context_hash,
                 worker_record,
                 task_id: commitment.task_id,
             };
-            verify_commitment(&commitment, &task, &params, &context)
+            let outcome = verify_commitment(&commitment, &task, &params, &context)
                 .map_err(Self::map_verification_error)?;
+
+            // A worker without a calibrated baseline is forced into the audit
+            // set immediately rather than passed through on trust.
+            if outcome.should_audit {
+                PendingAudits::<T>::try_mutate(commitment.task_id, |entries| {
+                    entries
+                        .try_push(AuditRequestOf::<T> {
+                            worker: who.clone(),
+                            task_id: commitment.task_id,
+                            epoch: commitment.epoch,
+                            shard_index: commitment.shard_index,
+                            audit_score_parts: 0,
+                            requested_at: submission_block,
+                        })
+                        .map_err(|_| Error::<T>::TooManyPendingAudits)
+                })?;
+            }
 
             let resolve_at = submission_block.saturating_add(1);
             PendingAuditSelections::<T>::try_mutate(resolve_at, |entries| {
@@ -490,6 +523,35 @@ pub mod pallet {
             });
             Ok(())
         }
+
+        /// Prune verified commitments for `task_id` from epochs strictly before
+        /// `before_epoch`, reclaiming slots in the per-task `VerifiedCommitments`
+        /// buffer.
+        ///
+        /// Without a drain path the bounded per-task buffer fills across epochs
+        /// and the task permanently rejects new commitments with
+        /// `TooManyVerifiedCommitments`. Root-only: the off-chain aggregator
+        /// must have already consumed the older epochs being pruned.
+        #[pallet::call_index(5)]
+        #[pallet::weight(T::DbWeight::get().reads_writes(1, 1))]
+        pub fn prune_verified_commitments(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            before_epoch: u32,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            let removed = VerifiedCommitments::<T>::mutate(task_id, |entries| {
+                let before = entries.len();
+                entries.retain(|commitment| commitment.epoch >= before_epoch);
+                (before - entries.len()) as u32
+            });
+            Self::deposit_event(Event::VerifiedCommitmentsPruned {
+                task_id,
+                before_epoch,
+                removed,
+            });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
@@ -513,6 +575,7 @@ pub mod pallet {
                 VerificationError::ModProofInvalid => Error::<T>::ModProofInvalid,
                 VerificationError::PublicValueOutOfRange => Error::<T>::PublicValueOutOfRange,
                 VerificationError::DpAttestationInvalid => Error::<T>::DpAttestationInvalid,
+                VerificationError::DpSigmaTooLow => Error::<T>::DpSigmaTooLow,
                 VerificationError::WorkerNotRegistered => Error::<T>::WorkerRecordMissing,
                 VerificationError::StatisticalAnomaly => Error::<T>::StatisticalAnomaly,
                 VerificationError::VrfKeyMissing => Error::<T>::VrfKeyMissing,
@@ -534,8 +597,12 @@ pub mod pallet {
 
             let parent_hash = frame_system::Pallet::<T>::parent_hash();
             let hash_bytes = parent_hash.as_ref();
+            // The hash type is not guaranteed to be >= 32 bytes; copying a fixed
+            // [..32] slice would panic in `on_initialize` and halt block
+            // production. Copy length-safely instead.
             let mut entropy = [0u8; 32];
-            entropy.copy_from_slice(&hash_bytes[..32]);
+            let copy_len = hash_bytes.len().min(32);
+            entropy[..copy_len].copy_from_slice(&hash_bytes[..copy_len]);
 
             for selection in selections {
                 let audit_output = derive_delayed_audit_output(&selection, &entropy);
@@ -573,6 +640,10 @@ pub mod pallet {
             let Some(observed_round_time_ms) = Self::epoch_round_time_ms(epoch) else {
                 return;
             };
+            // The per-epoch submission range has now been consumed; clear it so
+            // EpochSubmissionRange does not grow without bound over the chain's
+            // lifetime.
+            EpochSubmissionRange::<T>::remove(epoch);
 
             let previous_k = CurrentDifficultyK::<T>::get().max(T::MinTrainSteps::get());
             let new_k = super::adjust_difficulty(

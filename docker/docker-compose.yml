@@ -49,13 +49,13 @@ x-node-common: &node-common
   logging: *common-logging
 
 x-worker-env: &worker-env
-  FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-local}
+  FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
   CHAIN_BACKEND: ${CHAIN_BACKEND:-substrate}
   CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
   CHAIN_SIGNER_URI: ${CHAIN_SIGNER_URI:-//Alice}
   CHAIN_SUDO_URI: ${CHAIN_SUDO_URI:-//Alice}
-  CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-1}
-  FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-1}
+  CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-0}
+  FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-0}
   TASK_ID: ${TASK_ID:-0}
   USE_RUST_VSS: ${USE_RUST_VSS:-1}
   AGGREGATOR_URL: ${AGGREGATOR_URL:-aggregator:8080}
@@ -129,7 +129,7 @@ services:
       - "--base-path"
       - "/data"
     environment:
-      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-local}
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
       FLCHAIN_RPC_BIND_HOST: ${FLCHAIN_RPC_BIND_HOST:-127.0.0.1}
       FLCHAIN_P2P_BIND_HOST: ${FLCHAIN_P2P_BIND_HOST:-127.0.0.1}
       FLCHAIN_NODE_PROMETHEUS_BIND_HOST: ${FLCHAIN_NODE_PROMETHEUS_BIND_HOST:-127.0.0.1}
@@ -173,7 +173,7 @@ services:
       - "--bootnodes"
       - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
     environment:
-      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-local}
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
       FLCHAIN_NODE_EXTRA_ARGS: "--bob --unsafe-force-node-key-generation"
     ports:
       - "127.0.0.1:9945:9945"
@@ -205,7 +205,7 @@ services:
       - "--bootnodes"
       - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
     environment:
-      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-local}
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
       FLCHAIN_NODE_EXTRA_ARGS: "--charlie --unsafe-force-node-key-generation"
     ports:
       - "127.0.0.1:9946:9946"
@@ -237,7 +237,7 @@ services:
       - "--bootnodes"
       - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
     environment:
-      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-local}
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
       FLCHAIN_NODE_EXTRA_ARGS: "--dave --unsafe-force-node-key-generation"
     ports:
       - "127.0.0.1:9947:9947"
@@ -262,7 +262,7 @@ services:
     environment:
       AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
       AGGREGATOR_PORT: ${FLCHAIN_AGGREGATOR_PORT:-8080}
-      FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-1}
+      FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-0}
       HOME: /tmp/flchain
       XDG_CACHE_HOME: /tmp/.cache
     tmpfs:

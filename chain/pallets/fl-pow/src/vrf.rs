@@ -13,7 +13,13 @@ const VRF_OUTPUT_CONTEXT: &[u8] = b"FLCHAIN-AUDIT-SCORE-V1";
 
 /// Derive the audit score from verified VRF output bytes.
 pub fn evaluate(output: &VrfOutput) -> Perbill {
-    let sample = u64::from_be_bytes(output[..8].try_into().expect("8-byte vrf output"));
+    // Defensive, non-panicking conversion: copy up to the first 8 bytes into a
+    // fixed buffer rather than slicing-and-unwrapping, so a future change to the
+    // VRF output width can never panic on-chain.
+    let mut buf = [0u8; 8];
+    let n = output.len().min(8);
+    buf[..n].copy_from_slice(&output[..n]);
+    let sample = u64::from_be_bytes(buf);
     Perbill::from_rational(sample, u64::MAX)
 }
 

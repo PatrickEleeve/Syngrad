@@ -57,7 +57,9 @@ pub fn generate_identity_keypair() -> Result<IdentityKeypair, SecureAggError> {
 
 /// Recover the public verifying key bytes for an identity signing key.
 pub fn identity_public_key(signing_key: &[u8; 32]) -> [u8; 32] {
-    SigningKey::from_bytes(signing_key).verifying_key().to_bytes()
+    SigningKey::from_bytes(signing_key)
+        .verifying_key()
+        .to_bytes()
 }
 
 /// Canonical, length-prefixed transcript that a dealer signs for one share.
@@ -92,7 +94,9 @@ pub fn sign_key_shares(
 ) -> Result<Vec<SignedKeyShare>, SecureAggError> {
     // The signing key must correspond to the dealer's advertised identity key.
     if identity_public_key(signing_key) != dealer.identity_public_key {
-        return Err(SecureAggError::InvalidVerifyingKey(dealer.worker_id.clone()));
+        return Err(SecureAggError::InvalidVerifyingKey(
+            dealer.worker_id.clone(),
+        ));
     }
     let key = SigningKey::from_bytes(signing_key);
     Ok(shares
