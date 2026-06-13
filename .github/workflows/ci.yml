@@ -82,6 +82,61 @@ jobs:
             --ignore=tests/test_e2e.py \
             --ignore=tests/test_ipfs_client.py
 
+  # ─── Privacy PyO3 wheel: production VSS path ─────────────────────────────────
+  # The production deployment gate requires USE_RUST_VSS=1, i.e. the Rust-backed
+  # flchain_privacy wheel. The `python` job above runs without the wheel, so the
+  # rust-backend tests importorskip and are silently skipped. This job builds the
+  # wheel and exercises the production crypto path so it cannot regress unnoticed.
+  privacy-wheel:
+    name: Privacy PyO3 wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+            cargo-build-${{ runner.os }}-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Build and install flchain_privacy wheel
+        run: |
+          pip install maturin
+          maturin build -m privacy/python/Cargo.toml --release -o dist/
+          pip install dist/flchain_privacy_python-*.whl
+
+      - name: Install FL package
+        run: pip install -e "fl[dev]"
+
+      - name: pytest (PyO3 bindings + Rust-backed VSS path)
+        run: |
+          python -m pytest privacy/python/tests/ fl/tests/ -v \
+            --ignore=fl/tests/test_e2e.py \
+            --ignore=fl/tests/test_ipfs_client.py
+
   # ─── Phase 4 operations: chaos + convergence ─────────────────────────────────
   phase4-ops:
     name: Phase 4 operations tests

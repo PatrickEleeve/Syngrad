@@ -6,6 +6,20 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### CI / Testing
+
+- **Production VSS path is now covered in CI.** The `flchain_privacy` PyO3 wheel
+  (required by the production deployment gate, `USE_RUST_VSS=1`) was never built
+  in CI, so every Rust-backend test — `privacy/python/tests/` and the
+  `importorskip`-guarded cases in `fl/tests/` (e.g.
+  `test_rust_backend_bundle_verifies`) — was silently skipped. A new
+  `privacy-wheel` CI job builds the wheel with `maturin` and runs those suites,
+  un-skipping 16 production-path tests. This surfaced a stale binding test that
+  called `fp.commit_integer` / `fp.prove_secret` instead of the actual exported
+  names `fp.py_commit_integer` / `fp.py_prove_secret` (the names the worker uses
+  via `vss_prover.py`); the test is corrected.
+  (`.github/workflows/ci.yml`, `privacy/python/tests/test_bindings.py`.)
+
 ### Security
 
 Follow-up audit round (2026-06) — additional defects found while sweeping the
