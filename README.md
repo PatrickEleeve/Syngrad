@@ -149,14 +149,14 @@ docker compose --env-file docker/compose.env.example -f docker/docker-compose.ym
 ```
 
 The Docker deployment now externalizes the main hardening knobs through env
-interpolation. Start from [docker/compose.env.example](/Users/patrick/Documents/FLChain/docker/compose.env.example),
+interpolation. Start from [docker/compose.env.example](docker/compose.env.example),
 copy it to a private env file, and replace the dev identities before using the
 stack outside local testing. The validated single-node Compose path still keeps
 `rpc-cors=all` inside the Docker network so the worker can reach the node by
 service name, while published RPC and P2P ports remain bound to localhost.
 The example env file is intentionally local-only; production env files should
 pass `python3 scripts/validate_deployment_env.py --mode production <env-file>`
-before launch. See [DEPLOYMENT_SECURITY.md](/Users/patrick/Documents/FLChain/docs/DEPLOYMENT_SECURITY.md)
+before launch. See [DEPLOYMENT_SECURITY.md](docs/DEPLOYMENT_SECURITY.md)
 for the local-only defaults and production checklist.
 
 ```bash
@@ -252,4 +252,4 @@ worker health probe on top of the earlier non-root and localhost-bind changes.
 2. F. Boudot. *"Efficient proofs that a committed number lies in an interval."* EUROCRYPT '00.
 3. K. Bonawitz et al. *"Practical Secure Aggregation for Privacy-Preserving Machine Learning."* CCS '17.
 
-See [ARCHITECTURE.md](/Users/patrick/Documents/FLChain/docs/ARCHITECTURE.md), [PRIVACY.md](/Users/patrick/Documents/FLChain/docs/PRIVACY.md), and [API.md](/Users/patrick/Documents/FLChain/docs/API.md) for the current protocol and interface docs.
+See [ARCHITECTURE.md](docs/ARCHITECTURE.md), [PRIVACY.md](docs/PRIVACY.md), and [API.md](docs/API.md) for the current protocol and interface docs.

@@ -5,7 +5,7 @@ FLChain stack.
 
 ## Worker ↔ Aggregator gRPC
 
-Defined in [worker.proto](/Users/patrick/Documents/FLChain/proto/worker.proto).
+Defined in [worker.proto](../proto/worker.proto).
 
 - `Register(WorkerRegisterRequest) -> WorkerRegisterResponse`
   Registers a worker for an epoch and returns shard assignment, peer worker IDs,
@@ -22,7 +22,7 @@ Defined in [worker.proto](/Users/patrick/Documents/FLChain/proto/worker.proto).
 
 ## Chain Bridge gRPC
 
-Defined in [chain.proto](/Users/patrick/Documents/FLChain/proto/chain.proto).
+Defined in [chain.proto](../proto/chain.proto).
 
 - `SubmitCommitment`
   Submits a `GradientCommitment` to the `fl-pow` pallet verification pipeline.
@@ -43,7 +43,7 @@ Defined in [chain.proto](/Users/patrick/Documents/FLChain/proto/chain.proto).
 
 ## Task Lifecycle gRPC
 
-Defined in [task.proto](/Users/patrick/Documents/FLChain/proto/task.proto).
+Defined in [task.proto](../proto/task.proto).
 
 - `CreateTask`
   Creates a training task with shard count, CRT primes, and minimum step count.
