@@ -11,13 +11,13 @@ def test_demo_rejects_duplicate_crt_primes():
 def test_biguint_inputs_must_be_canonical():
     params = fp.PublicParams.demo([59, 61, 67], threshold=2)
     with pytest.raises(ValueError):
-        fp.commit_integer(params, b"\x00\x01", b"\x01")
+        fp.py_commit_integer(params, b"\x00\x01", b"\x01")
 
 
 def test_context_requires_32_byte_model_hash():
     params = fp.PublicParams.demo([59, 61, 67], threshold=2)
     with pytest.raises(ValueError):
-        fp.prove_secret(
+        fp.py_prove_secret(
             params,
             b"\x05",
             0,
@@ -36,7 +36,7 @@ def test_secret_must_fit_lift_prime():
     too_large = params.lift_prime
     encoded = too_large.to_bytes((too_large.bit_length() + 7) // 8, "big")
     with pytest.raises(ValueError):
-        fp.prove_secret(params, encoded, 0)
+        fp.py_prove_secret(params, encoded, 0)
 
 
 def test_context_bound_x25519_mask_binding():

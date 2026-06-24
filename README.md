@@ -32,7 +32,7 @@ safer RPC defaults.
 | `chain/pallets/dpos/` — DPoS pallet, election, rotation, genesis seeding | Partial | 17 |
 | `chain/runtime/` — `construct_runtime!`, runtime APIs, WASM blob | Done | 6 |
 | `chain/node/` — Substrate node binary (Aura / DPoS-gated dev authoring) | Done | — |
-| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 81 passed / 6 skipped |
+| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 133 passed / 3 skipped (with PyO3 wheel) |
 
 ### Protocol Hardening Now Enforced
 
@@ -58,7 +58,7 @@ Phase 4  Hardening           [##--------] ~20% (Docker hardening and tests done;
 - **RSA setup ceremony** still assumes trusted safe-prime generation; public parameter validation and a demo/production admission gate are now in code, but distributed or transparent setup remains future operational work.
 - **Transaction validity** now uses standard `CheckNonce` plus balances and transaction payment in the runtime. Remaining production work is operational funding/key management for non-dev accounts, not a custom nonce bypass.
 - **Node / runtime builds** are still heavy because of the Substrate dependency graph; use `FLCHAIN_SKIP_NODE_BUILD=1` once `target/debug/flchain-node` already exists to speed up repeat smoke runs.
-- **Pure-Python VSS fallback** uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path.
+- **Pure-Python VSS fallback** uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path. The `privacy-wheel` CI job now builds the `flchain_privacy` wheel and runs the Rust-backend test suites (`privacy/python/tests/` plus the previously `importorskip`-guarded `fl/tests/` cases), so the production path is exercised on every push.
 - **DH dropout recovery** now supports verifiable threshold unmasking: each worker secret-shares its X25519 key (Shamir over GF(2^8)) and signs every share with an Ed25519 identity key, so the aggregator rejects forged/duplicate/replayed/re-attributed shares and reconstructs a dropped worker's masks only from `ceil(2n/3)` signature-valid shares (see `privacy/src/secure_agg/{shamir,identity,recovery}.rs` and `ThresholdUnmaskCoordinator` in `fl/flchain_fl/secure_agg.py`). The legacy semi-honest value-based unmask path remains available behind `FLCHAIN_ALLOW_INSECURE_UNMASK=1`. Wiring the coordinator into the gRPC `RevealUnmaskShares` round-flow (replacing the value-based proto) is the remaining integration step.
 - **Manual sealing** is still available as an escape hatch by exporting `CHAIN_AUTO_SEAL=1`, but the default local path now waits for DPoS/Aura-authored blocks instead.
 
@@ -149,14 +149,14 @@ docker compose --env-file docker/compose.env.example -f docker/docker-compose.ym
 ```
 
 The Docker deployment now externalizes the main hardening knobs through env
-interpolation. Start from [docker/compose.env.example](/Users/patrick/Documents/FLChain/docker/compose.env.example),
+interpolation. Start from [docker/compose.env.example](docker/compose.env.example),
 copy it to a private env file, and replace the dev identities before using the
 stack outside local testing. The validated single-node Compose path still keeps
 `rpc-cors=all` inside the Docker network so the worker can reach the node by
 service name, while published RPC and P2P ports remain bound to localhost.
 The example env file is intentionally local-only; production env files should
 pass `python3 scripts/validate_deployment_env.py --mode production <env-file>`
-before launch. See [DEPLOYMENT_SECURITY.md](/Users/patrick/Documents/FLChain/docs/DEPLOYMENT_SECURITY.md)
+before launch. See [DEPLOYMENT_SECURITY.md](docs/DEPLOYMENT_SECURITY.md)
 for the local-only defaults and production checklist.
 
 ```bash
@@ -252,4 +252,4 @@ worker health probe on top of the earlier non-root and localhost-bind changes.
 2. F. Boudot. *"Efficient proofs that a committed number lies in an interval."* EUROCRYPT '00.
 3. K. Bonawitz et al. *"Practical Secure Aggregation for Privacy-Preserving Machine Learning."* CCS '17.
 
-See [ARCHITECTURE.md](/Users/patrick/Documents/FLChain/docs/ARCHITECTURE.md), [PRIVACY.md](/Users/patrick/Documents/FLChain/docs/PRIVACY.md), and [API.md](/Users/patrick/Documents/FLChain/docs/API.md) for the current protocol and interface docs.
+See [ARCHITECTURE.md](docs/ARCHITECTURE.md), [PRIVACY.md](docs/PRIVACY.md), and [API.md](docs/API.md) for the current protocol and interface docs.
