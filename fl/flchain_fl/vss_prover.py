@@ -53,10 +53,9 @@ def verify_dp_noise_commitment(
     ``dp_sigma_quantized`` on-chain but used a different sigma to generate noise
     will fail this check, which the auditor flags as an ``AuditFailure``.
 
-    TODO(audit-replay): wire this into the off-chain audit re-execution pipeline
-    so a sigma/seed mismatch is recorded as a slashable ``AuditFailure``. The
-    gradient-statistic re-execution (recomputing the noised norm from the seed)
-    is the remaining follow-up; this commitment-level check is the first step.
+    This is the commitment-binding half of the DP audit re-execution; the full
+    check (including the optional gradient-statistic re-execution) is available
+    via ``flchain_fl.dp_audit.audit_dp_attestation``.
     """
     expected = _dp_noise_commitment(dp_noise_seed, dp_sigma)
     actual = (
