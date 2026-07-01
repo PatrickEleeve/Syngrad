@@ -53,6 +53,7 @@ impl crate::Config for Test {
     type BlocksPerEpoch = ConstU32<10>;
     type EpochObservers = MockEpochObserver;
     type StakeCurrency = Balances;
+    type WeightInfo = ();
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
