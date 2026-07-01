@@ -1019,7 +1019,7 @@ def _public_params_from_proto(proto_params) -> PublicParams:
         for prime in sorted(crt_primes)[:threshold]:
             p_min *= prime
 
-    return PublicParams(
+    params = PublicParams(
         rsa_modulus=_bytes_to_int(proto_params.rsa_modulus),
         generator_g=_bytes_to_int(proto_params.generator_g),
         generator_h=_bytes_to_int(proto_params.generator_h),
@@ -1029,6 +1029,15 @@ def _public_params_from_proto(proto_params) -> PublicParams:
         threshold=threshold,
         randomness_bound_l=int(proto_params.randomness_bound_l or 1),
     )
+    # Defense in depth: the aggregator is only semi-honest, so validate the VSS
+    # public params it hands us before trusting them (production mode rejects the
+    # small demo group). The chain independently re-validates at submission, but
+    # this fails fast rather than wasting a training round on degenerate params.
+    allow_insecure_demo = (
+        os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() != "production"
+    )
+    params.validate(allow_insecure_demo=allow_insecure_demo)
+    return params
 
 
 def build_demo_trainer(
