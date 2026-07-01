@@ -25,14 +25,14 @@ safer RPC defaults.
 
 | Component | Status | Tests |
 |---|---|---|
-| `privacy/` — VSS, NIZK, secure aggregation, DP | Done | lifted-secret VSS + Boudot `R_range` + `R_mod` |
-| `chain/pallets/fl-pow/` — FRAME pallet, on-chain NIZK verification | Done | 11 |
-| `chain/pallets/task-registry/` — task lifecycle, shard scheduler | Done | 8 |
-| `chain/pallets/rewards/` — Shapley weights, slashing, reputation | Done | 12 |
-| `chain/pallets/dpos/` — DPoS pallet, election, rotation, genesis seeding | Partial | 17 |
+| `privacy/` — VSS, NIZK, modular secure aggregation, DP | Done | 69 (incl. VSS + Boudot `R_range`/`R_mod` + secure-agg round-trips) |
+| `chain/pallets/fl-pow/` — FRAME pallet, on-chain NIZK verification | Done | 17 |
+| `chain/pallets/task-registry/` — task lifecycle, shard scheduler | Done | 15 |
+| `chain/pallets/rewards/` — Shapley weights, slashing, reputation | Done | 17 |
+| `chain/pallets/dpos/` — DPoS pallet, election, rotation, genesis seeding, benchmark-ready weights | Done | 21 (+5 pallet benchmarks under `runtime-benchmarks`) |
 | `chain/runtime/` — `construct_runtime!`, runtime APIs, WASM blob | Done | 6 |
 | `chain/node/` — Substrate node binary (Aura / DPoS-gated dev authoring) | Done | — |
-| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 133 passed / 3 skipped (with PyO3 wheel) |
+| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 155 (with the PyO3 wheel + `torch`/`opacus`; the wheel-less CI job skips those) |
 
 ### Protocol Hardening Now Enforced
 
@@ -43,19 +43,29 @@ safer RPC defaults.
 - The FL-PoW pallet rejects mismatched task epochs, unassigned shard submissions, missing DP attestations, malformed setup parameters, and forged VRF audit proofs.
 - VRF-selected commitments enter an on-chain pending-audit queue; audit resolutions are stored on-chain for later slashing/reputation workflows.
 
+### Security-Audit Remediation (2026-06)
+
+Two audit rounds plus follow-ups (see `CHANGELOG.md`) hardened the stack:
+
+- **Secure aggregation** now masks over the output group `Z_{2^k}` (default 64-bit, configurable) with full-width masks combined modulo `2^k`, so a single masked value is uniformly random to an honest-but-curious aggregator (previously 48-bit, non-modular).
+- **Differential privacy is enforced on-chain**: a committed `dp_sigma_quantized` field plus a `MinDpSigmaQuantized` floor (`DpSigmaTooLow`) reject workers that skip DP. The RDP accountant uses the full Mironov subsampled-Gaussian bound, the DP seed is a genuine reproducible 256-bit value, and `fl/flchain_fl/dp_audit.py` re-executes the DP attestation off-chain. Opacus DP-SGD is available for the training loop (`dp.attach_dp_to_model`).
+- **Consensus safety**: length-safe parent-hash handling (no `on_initialize` panic), fresh workers without a calibrated baseline are forced into the audit set, and DPoS weights are declared via a benchmark-ready `WeightInfo` trait.
+- **Deployment is secure-by-default**: Compose defaults to production mode with insecure gRPC and dev keys off, and the aggregator refuses to start in production with insecure opt-ins or a plaintext public bind.
+
 ### Development Phases
 
 ```
 Phase 1  Foundation          [##########] complete
 Phase 2  Privacy / VSS       [##########] complete
-Phase 3  Incentives & Scale  [#########-] ~90%  (multi-node validation pending)
-Phase 4  Hardening           [##--------] ~20% (Docker hardening and tests done; production ops pending)
+Phase 3  Incentives & Scale  [##########] ~95% (rewards/slashing/reputation, VRF audit, adaptive difficulty, model sharding, low-mem multi-node; large-scale multi-machine validation pending)
+Phase 4  Hardening           [########--] ~85% (two security-audit rounds, Byzantine/dropout/chaos tests, IPFS checkpoints, Prometheus/Grafana monitoring, secure-by-default deploy, pallet benchmarks; production multi-validator topology + on-hardware weight generation pending)
 ```
 
 ### Known Gaps
 
-- **Deployment validation** is still the largest remaining gap: the repository does not yet ship a fully validated multi-validator, multi-machine production topology. Local Compose and host scripts are explicitly local-only; `FLCHAIN_DEPLOYMENT_MODE=production` now rejects dev authority flags, Unsafe RPC, `rpc-cors=all`, and public bind defaults unless an operator explicitly opts in.
+- **Deployment validation** is still the largest remaining gap: the repository does not yet ship a fully validated multi-validator, multi-machine production topology. Docker Compose is now secure-by-default (`FLCHAIN_DEPLOYMENT_MODE=production`, insecure gRPC and dev keys off); local dev opts down via the banner-marked `docker/compose.env.example`, and `production` mode rejects dev authority flags, Unsafe RPC, `rpc-cors=all`, and public binds unless an operator explicitly opts in.
 - **RSA setup ceremony** still assumes trusted safe-prime generation; public parameter validation and a demo/production admission gate are now in code, but distributed or transparent setup remains future operational work.
+- **Pallet weights** are conservative `DbWeight`-scaled bounds behind a `WeightInfo` trait; the DPoS benchmarks run on-hardware in CI, but generating tuned production weight constants on representative validator hardware remains an ops step (see [docs/BENCHMARKING.md](docs/BENCHMARKING.md)).
 - **Transaction validity** now uses standard `CheckNonce` plus balances and transaction payment in the runtime. Remaining production work is operational funding/key management for non-dev accounts, not a custom nonce bypass.
 - **Node / runtime builds** are still heavy because of the Substrate dependency graph; use `FLCHAIN_SKIP_NODE_BUILD=1` once `target/debug/flchain-node` already exists to speed up repeat smoke runs.
 - **Pure-Python VSS fallback** uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path. The `privacy-wheel` CI job now builds the `flchain_privacy` wheel and runs the Rust-backend test suites (`privacy/python/tests/` plus the previously `importorskip`-guarded `fl/tests/` cases), so the production path is exercised on every push.
@@ -243,8 +253,8 @@ worker health probe on top of the earlier non-root and localhost-bind changes.
 | Blockchain | Substrate (Polkadot SDK), FRAME pallets |
 | Consensus | FL-PoW verification + DPoS-gated slot authoring on dev; next validation target is multi-validator deployment |
 | Cryptography | Integer Commitments over QR_N, Σ-protocol NIZKs (Fiat-Shamir) |
-| FL Engine | Python: worker/aggregator with pairwise masking secure aggregation |
-| Privacy | Differential privacy (Gaussian noise), VSS input validation |
+| FL Engine | Python: worker/aggregator with full-width modular secure aggregation (Bonawitz), optional Opacus DP-SGD |
+| Privacy | VSS input validation, differential privacy (RDP accountant + on-chain minimum-sigma), reproducible DP noise attestation |
 
 ## References
 
@@ -252,4 +262,6 @@ worker health probe on top of the earlier non-root and localhost-bind changes.
 2. F. Boudot. *"Efficient proofs that a committed number lies in an interval."* EUROCRYPT '00.
 3. K. Bonawitz et al. *"Practical Secure Aggregation for Privacy-Preserving Machine Learning."* CCS '17.
 
-See [ARCHITECTURE.md](docs/ARCHITECTURE.md), [PRIVACY.md](docs/PRIVACY.md), and [API.md](docs/API.md) for the current protocol and interface docs.
+See [ARCHITECTURE.md](docs/ARCHITECTURE.md), [PRIVACY.md](docs/PRIVACY.md), [API.md](docs/API.md),
+[DEPLOYMENT_SECURITY.md](docs/DEPLOYMENT_SECURITY.md), and [BENCHMARKING.md](docs/BENCHMARKING.md)
+for the current protocol, interface, deployment, and weights documentation.

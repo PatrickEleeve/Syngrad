@@ -6,6 +6,25 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+## [v0.2.0] - 2026-07-01
+
+Security-hardening release: two full security-audit rounds, their follow-ups, and
+completion of the remaining roadmap items, all since `v0.1.0`.
+
+### Weights, benchmarking & docs
+
+- **DPoS pallet benchmarks** (`chain/pallets/dpos/src/benchmarking.rs`):
+  `frame-benchmarking` v2 benchmarks for every extrinsic, executed on-hardware in
+  CI via `cargo test -p flchain-dpos --features runtime-benchmarks`. Weights stay
+  behind the conservative `WeightInfo` trait; `docs/BENCHMARKING.md` documents
+  generating production weights on validator hardware.
+- **Docs refresh**: `README.md` status/phases/tech-stack plus
+  `docs/{ARCHITECTURE,PRIVACY,CONSENSUS}.md` updated to match the current code
+  (full-width modular secure aggregation, on-chain DP-sigma floor, fresh-worker
+  forced audit, optional Opacus DP-SGD path).
+- **Runtime `spec_version` bumped to 4** to reflect the accumulated runtime
+  changes since `v0.1.0`.
+
 ### Completeness / follow-ups
 
 Closes the two design-choice follow-ups flagged in the completion review:

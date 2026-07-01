@@ -56,7 +56,7 @@ impl crate::Config for Test {
     type WeightInfo = ();
 }
 
-fn new_test_ext() -> sp_io::TestExternalities {
+pub(crate) fn new_test_ext() -> sp_io::TestExternalities {
     ObservedEpochs::mutate(|v| v.clear());
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
