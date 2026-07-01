@@ -39,6 +39,31 @@ def recover_masked_sum(masked_values, *, bits: int = MASK_MODULUS_BITS) -> int:
     return reduce_centered(sum(int(v) for v in masked_values), bits=bits)
 
 
+# Aggregation recovers the true sum only if it fits the centered signed group
+# (``|sum| < 2^(bits-1)``). Reserve ``ceil(log2(max_workers))`` bits of headroom
+# so the SUM across all workers cannot silently wrap; a per-worker value above
+# this bound would corrupt the aggregate, so we fail loudly at submission time
+# instead.
+def assert_weighted_norm_fits(
+    weighted_norm: int,
+    *,
+    bits: int = MASK_MODULUS_BITS,
+    max_workers: int = 1024,
+) -> None:
+    headroom_bits = max(1, (max(1, max_workers) - 1).bit_length())
+    limit_bits = bits - 1 - headroom_bits
+    if limit_bits < 1:
+        raise ValueError("mask_modulus_bits too small for the worker headroom")
+    limit = 1 << limit_bits
+    if abs(int(weighted_norm)) >= limit:
+        raise OverflowError(
+            f"weighted gradient norm {weighted_norm} exceeds the secure-aggregation "
+            f"transport bound 2^{limit_bits} (mask_modulus_bits={bits}, "
+            f"max_workers={max_workers}); reduce quantization_bits or batch size, "
+            f"or widen mask_modulus_bits/transport width"
+        )
+
+
 @dataclass(slots=True)
 class SecureAggConfig:
     """Configuration for the DH secure-aggregation masking layer."""

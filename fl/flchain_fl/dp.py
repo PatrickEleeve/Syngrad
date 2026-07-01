@@ -55,6 +55,26 @@ class DifferentialPrivacy:
         return privatized, seed
 
 
+def reproduce_privatized_norm(
+    dp_noise_seed: bytes,
+    *,
+    dp_sigma: float,
+    max_gradient_norm: float,
+    clipped_norm: float,
+) -> float:
+    """Recompute the privatized norm an honest worker would have produced.
+
+    Pure function of the committed DP seed plus public parameters, so an auditor
+    that re-derives ``clipped_norm`` (by re-executing the worker's clipped
+    gradient statistic) can reproduce the exact noised value and compare it to
+    the worker's submission. This is the gradient-statistic half of the DP audit
+    re-execution (see ``dp_audit.audit_dp_attestation``).
+    """
+    std = dp_sigma * max(max_gradient_norm, 1e-9)
+    noise = gaussian_from_seed(dp_noise_seed, 0.0, std)
+    return max(0.0, clipped_norm + noise)
+
+
 # Default alpha orders for RDP moments accounting.
 #
 # Integer orders are required for the closed-form subsampled-Gaussian binomial

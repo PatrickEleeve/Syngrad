@@ -25,7 +25,12 @@ from .chain_client import _params_id_from_public_params
 from .config import FLConfig
 from .data_loader import TorchDataLoader
 from .dp import DifferentialPrivacy, RDPAccountant
-from .secure_agg import DHMaskingProtocol, PairwiseMaskingProtocol, reduce_centered
+from .secure_agg import (
+    DHMaskingProtocol,
+    PairwiseMaskingProtocol,
+    assert_weighted_norm_fits,
+    reduce_centered,
+)
 from .sketch import (
     coordinate_merkle_proof,
     coordinate_merkle_root,
@@ -241,6 +246,9 @@ class AggregatorClient:
     ):
         self._cleanup_session_state(epoch)
         weighted_norm = bundle.quantized_norm * num_samples
+        # Fail loudly if this value could overflow the secure-aggregation
+        # transport group and silently corrupt the aggregate (rather than wrap).
+        assert_weighted_norm_fits(weighted_norm)
         unmask_commitments: dict[str, bytes] = {}
         if self._secure_agg_protocol == "dh":
             peer_keys = self.share_key(worker_id, epoch)
@@ -1011,7 +1019,7 @@ def _public_params_from_proto(proto_params) -> PublicParams:
         for prime in sorted(crt_primes)[:threshold]:
             p_min *= prime
 
-    return PublicParams(
+    params = PublicParams(
         rsa_modulus=_bytes_to_int(proto_params.rsa_modulus),
         generator_g=_bytes_to_int(proto_params.generator_g),
         generator_h=_bytes_to_int(proto_params.generator_h),
@@ -1021,6 +1029,15 @@ def _public_params_from_proto(proto_params) -> PublicParams:
         threshold=threshold,
         randomness_bound_l=int(proto_params.randomness_bound_l or 1),
     )
+    # Defense in depth: the aggregator is only semi-honest, so validate the VSS
+    # public params it hands us before trusting them (production mode rejects the
+    # small demo group). The chain independently re-validates at submission, but
+    # this fails fast rather than wasting a training round on degenerate params.
+    allow_insecure_demo = (
+        os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() != "production"
+    )
+    params.validate(allow_insecure_demo=allow_insecure_demo)
+    return params
 
 
 def build_demo_trainer(

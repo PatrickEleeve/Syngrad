@@ -1,7 +1,45 @@
+from types import SimpleNamespace
+
 import pytest
 
 from flchain_fl import FLConfig, FLWorker, InMemoryChainClient, LocalTrainer, TrainerConfig
-from flchain_fl.worker import _allow_insecure_grpc_target, _env_flag, _sign_vrf
+from flchain_fl.worker import (
+    _allow_insecure_grpc_target,
+    _env_flag,
+    _int_to_bytes,
+    _public_params_from_proto,
+    _sign_vrf,
+)
+from flchain_fl.vss_prover import PublicParams
+
+
+def _fake_params_proto(params: PublicParams) -> SimpleNamespace:
+    return SimpleNamespace(
+        rsa_modulus=_int_to_bytes(params.rsa_modulus),
+        generator_g=_int_to_bytes(params.generator_g),
+        generator_h=_int_to_bytes(params.generator_h),
+        lift_prime=params.lift_prime,
+        crt_primes=list(params.crt_primes),
+        threshold=params.threshold,
+        p_min=params.p_min,
+        randomness_bound_l=params.randomness_bound_l,
+    )
+
+
+def test_public_params_from_proto_validates_aggregator_params(monkeypatch):
+    demo = PublicParams.demo((59, 61, 67, 71), threshold=2)
+    proto = _fake_params_proto(demo)
+
+    # Local/dev: the small demo group is accepted.
+    monkeypatch.delenv("FLCHAIN_DEPLOYMENT_MODE", raising=False)
+    adopted = _public_params_from_proto(proto)
+    assert adopted.rsa_modulus == demo.rsa_modulus
+
+    # Production: a semi-honest aggregator cannot foist the insecure demo group
+    # on the worker — validation rejects it before any training round.
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    with pytest.raises(ValueError):
+        _public_params_from_proto(proto)
 
 
 def test_env_flag_only_accepts_explicit_truthy_values(monkeypatch):
