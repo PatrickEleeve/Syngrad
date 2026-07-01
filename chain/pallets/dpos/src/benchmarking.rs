@@ -6,8 +6,8 @@
 //! `runtime-benchmarks` feature and run `benchmark pallet --pallet pallet_dpos
 //! --extrinsic '*'` on representative validator hardware, then replace the
 //! `weights::SubstrateWeight` constants with the generated `weights.rs`.
-
-#![cfg(feature = "runtime-benchmarks")]
+//!
+//! (The module is `#[cfg(feature = "runtime-benchmarks")]`-gated in `lib.rs`.)
 
 use super::*;
 use frame_benchmarking::v2::*;
