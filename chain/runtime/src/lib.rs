@@ -185,6 +185,7 @@ impl pallet_dpos::Config for Runtime {
     type BlocksPerEpoch = BlocksPerEpoch;
     type EpochObservers = (TaskRegistry, Rewards, FlPow);
     type StakeCurrency = Balances;
+    type WeightInfo = pallet_dpos::weights::SubstrateWeight<Runtime>;
 }
 
 impl pallet_task_registry::Config for Runtime {

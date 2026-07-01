@@ -75,6 +75,52 @@ def reproduce_privatized_norm(
     return max(0.0, clipped_norm + noise)
 
 
+@dataclass(slots=True)
+class DPConfig:
+    """DP-SGD configuration for Opacus-backed per-sample gradient privacy."""
+
+    max_grad_norm: float = 1.0        # per-sample clipping bound C
+    noise_multiplier: float = 1.1     # sigma (fallback when target_epsilon is None)
+    target_epsilon: float | None = 8.0
+    target_delta: float = 1e-5
+    accountant_type: str = "rdp"      # RDP gives tighter bounds than basic composition
+
+
+def attach_dp_to_model(model, optimizer, data_loader, config: DPConfig, *, epochs: int = 1):
+    """Wrap a PyTorch ``model``/``optimizer``/``data_loader`` with Opacus DP-SGD.
+
+    This is the real per-sample-clipping DP-SGD training path (distinct from the
+    scalar-norm attestation in :class:`DifferentialPrivacy`, which is what the
+    VSS layer commits to). Opacus is imported lazily so this module stays free of
+    a hard torch/opacus dependency for the lightweight code paths.
+
+    Returns ``(model, optimizer, data_loader, privacy_engine)``. Use
+    ``privacy_engine.get_epsilon(delta)`` to read the spent budget.
+    """
+    from opacus import PrivacyEngine  # lazy: heavy optional dependency
+
+    privacy_engine = PrivacyEngine(accountant=config.accountant_type)
+    if config.target_epsilon is not None:
+        model, optimizer, data_loader = privacy_engine.make_private_with_epsilon(
+            module=model,
+            optimizer=optimizer,
+            data_loader=data_loader,
+            epochs=epochs,
+            target_epsilon=config.target_epsilon,
+            target_delta=config.target_delta,
+            max_grad_norm=config.max_grad_norm,
+        )
+    else:
+        model, optimizer, data_loader = privacy_engine.make_private(
+            module=model,
+            optimizer=optimizer,
+            data_loader=data_loader,
+            noise_multiplier=config.noise_multiplier,
+            max_grad_norm=config.max_grad_norm,
+        )
+    return model, optimizer, data_loader, privacy_engine
+
+
 # Default alpha orders for RDP moments accounting.
 #
 # Integer orders are required for the closed-form subsampled-Gaussian binomial

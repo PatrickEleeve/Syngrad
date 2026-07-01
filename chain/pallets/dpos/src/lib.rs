@@ -4,6 +4,7 @@ extern crate alloc;
 
 mod election;
 mod rotation;
+pub mod weights;
 
 #[cfg(test)]
 mod tests;
@@ -92,6 +93,7 @@ pub mod pallet {
     use frame_system::pallet_prelude::*;
 
     use super::{DelegateCandidate, Delegation, EpochObserver, elect_delegates};
+    use crate::weights::WeightInfo;
 
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
@@ -114,6 +116,9 @@ pub mod pallet {
 
         /// Currency used to lock candidate bonds and delegated stake.
         type StakeCurrency: ReservableCurrency<Self::AccountId, Balance = u128>;
+
+        /// Weight information for the pallet's extrinsics and epoch-boundary hook.
+        type WeightInfo: crate::weights::WeightInfo;
     }
 
     #[pallet::pallet]
@@ -296,27 +301,14 @@ pub mod pallet {
 
                 Self::deposit_event(Event::EpochChanged { epoch: new_epoch });
 
-                // Weight that actually scales with the epoch-boundary work:
-                // `effective_candidates` iterates up to MaxCandidates entries
-                // (+ a delegated-stake read each), the election sorts them,
-                // ActiveDelegates is rewritten, and the registered epoch
-                // observers run. The fixed +8 reads/writes leave headroom for
-                // the observer callbacks (difficulty adjust, task auto-assign).
-                // NOTE: the observer callbacks are not separately benchmarked;
-                // this is a deliberately conservative upper bound.
-                let candidates = T::MaxCandidates::get() as u64;
-                let delegates = T::MaxActiveDelegates::get() as u64;
-                let reads = candidates
-                    .saturating_mul(2)
-                    .saturating_add(delegates)
-                    .saturating_add(8);
-                let writes = delegates.saturating_add(8);
-                T::DbWeight::get()
-                    .reads_writes(reads, writes)
-                    .saturating_add(Weight::from_parts(candidates.saturating_mul(10_000), 0))
+                // Weight scales with the epoch-boundary work (election over the
+                // candidate set + epoch observers); see `weights::WeightInfo`.
+                // NOTE: the observer callbacks are not separately benchmarked, so
+                // this remains a conservative upper bound.
+                T::WeightInfo::on_new_epoch(T::MaxCandidates::get())
             } else {
                 // No epoch transition this block: one storage read (EpochStartBlock).
-                T::DbWeight::get().reads(1)
+                T::WeightInfo::on_initialize_noop()
             }
         }
     }
@@ -324,7 +316,7 @@ pub mod pallet {
     #[pallet::call]
     impl<T: Config> Pallet<T> {
         #[pallet::call_index(0)]
-        #[pallet::weight(Weight::from_parts(100_000_000, 0))]
+        #[pallet::weight(T::WeightInfo::register_candidate())]
         pub fn register_candidate(
             origin: OriginFor<T>,
             delegate_id: T::AccountId,
@@ -378,7 +370,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(1)]
-        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
+        #[pallet::weight(T::WeightInfo::unregister_candidate())]
         pub fn unregister_candidate(
             origin: OriginFor<T>,
             delegate_id: T::AccountId,
@@ -398,7 +390,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(2)]
-        #[pallet::weight(Weight::from_parts(500_000_000, 0))]
+        #[pallet::weight(T::WeightInfo::run_election(T::MaxCandidates::get()))]
         pub fn run_election(origin: OriginFor<T>) -> DispatchResult {
             ensure_root(origin)?;
 
@@ -425,7 +417,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(3)]
-        #[pallet::weight(Weight::from_parts(100_000_000, 0))]
+        #[pallet::weight(T::WeightInfo::delegate())]
         pub fn delegate(
             origin: OriginFor<T>,
             delegate: T::AccountId,
@@ -474,7 +466,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(4)]
-        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
+        #[pallet::weight(T::WeightInfo::undelegate())]
         pub fn undelegate(origin: OriginFor<T>) -> DispatchResult {
             let delegator = ensure_signed(origin)?;
             let delegation =

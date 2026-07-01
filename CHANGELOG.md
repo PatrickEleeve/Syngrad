@@ -8,6 +8,21 @@ Version tags use the `vX.Y.Z` format.
 
 ### Completeness / follow-ups
 
+Closes the two design-choice follow-ups flagged in the completion review:
+
+- **Opacus DP-SGD integration.** `dp.DPConfig` + `dp.attach_dp_to_model` wrap a
+  PyTorch model/optimizer/data-loader with Opacus per-sample-clipping DP-SGD
+  (the roadmap's "Opacus DP-SGD in the training loop"), distinct from the
+  scalar-norm attestation the VSS layer commits to. Opacus is imported lazily so
+  the lightweight paths keep no hard torch/opacus dependency; tests are gated on
+  the privacy extras. (`fl/flchain_fl/dp.py`.)
+- **Benchmark-ready DPoS weights.** Extrinsic and `on_initialize` weights now go
+  through a `weights::WeightInfo` trait (`SubstrateWeight<T>` derives them from
+  `DbWeight` scaled by the pallet bounds), so they are centralized, overridable,
+  and ready to be replaced with `frame-benchmarking`-generated constants without
+  further refactoring. (`chain/pallets/dpos/src/{weights,lib}.rs`,
+  `chain/runtime/src/lib.rs`.)
+
 Closes the remaining follow-up items flagged during the security audit:
 
 - **DP audit re-execution is now implemented** (was a TODO). `dp_audit.audit_dp_attestation`
