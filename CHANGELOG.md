@@ -6,6 +6,25 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Completeness / follow-ups
+
+Closes the remaining follow-up items flagged during the security audit:
+
+- **DP audit re-execution is now implemented** (was a TODO). `dp_audit.audit_dp_attestation`
+  verifies the `dp_noise_commitment` binds the revealed `(seed, sigma)`, that the
+  committed `dp_sigma_quantized` matches, that the sigma meets the on-chain floor,
+  and — given a re-executed clipped norm — reproduces the exact noised norm from
+  the seed (`dp.reproduce_privatized_norm`) and compares it, flagging mismatches
+  as slashable `AuditFailure`s. (`fl/flchain_fl/dp_audit.py`, `fl/flchain_fl/dp.py`.)
+- **Masked-sum transport overflow is now caught, not silently wrapped.**
+  `secure_agg.assert_weighted_norm_fits` reserves `log2(max_workers)` headroom bits
+  and raises a clear `OverflowError` at submission when `quantized_norm × num_samples`
+  would exceed the centered `2^(k-1)` transport bound. (`fl/flchain_fl/{secure_agg,worker}.py`.)
+- **Worker validates aggregator-supplied VSS params.** The semi-honest aggregator's
+  `Register` params are now validated before use (production rejects the demo group),
+  so degenerate params fail fast rather than wasting a training round; the chain
+  still re-validates independently. (`fl/flchain_fl/worker.py`.)
+
 ### CI / Testing
 
 - **Production VSS path is now covered in CI.** The `flchain_privacy` PyO3 wheel
