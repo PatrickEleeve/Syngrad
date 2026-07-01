@@ -49,7 +49,7 @@ Epoch N
 │       - Range proof π_range (Boudot square decomposition)
 │       - Modular consistency proof π_mod (Σ-protocol)
 │       - Gradient statistics (norm_quantized, num_samples, num_steps)
-│       - DP noise attestation H(seed ‖ σ)
+│       - DP noise attestation H(seed ‖ σ) and committed dp_sigma_quantized
 │       - VRF output (for audit selection)
 │
 ├─ [FL-PoW] On-chain NIZK verification
@@ -132,10 +132,11 @@ The five-phase verification pipeline in `chain/pallets/fl-pow/src/verification.r
 4. worker is registered (`WorkerRecords` contains an entry)
 5. worker was assigned to the submitted shard by `task-registry`
 6. `dp_noise_commitment` is present and non-zero
+7. `dp_sigma_quantized >= MinDpSigmaQuantized` (the DP noise floor)
 ```
 
 Errors: `ModelMismatch`, `EpochMismatch`, `WorkerNotAssigned`,
-`InsufficientSteps`, `WorkerNotRegistered`, `DpAttestationInvalid`
+`InsufficientSteps`, `WorkerNotRegistered`, `DpAttestationInvalid`, `DpSigmaTooLow`
 
 ### Phase 2 — Range Proof Verification (O(1), always, ~50 ms)
 
@@ -200,13 +201,21 @@ Error (on audit failure): `AuditFailure` → escalating slash and reputation pen
 
 ### Phase 5 — Statistical Anomaly Check (O(1), always)
 
+For a worker with a **calibrated baseline** (`std_norm < NO_BASELINE_STD_SENTINEL`):
+
 ```
 norm_deviation = |S - worker_record.avg_norm|
-if norm_deviation > MaxNormDeviationMultiplier * worker_record.std_norm:
+if norm_deviation > MaxNormDeviationMultiplier * worker_record.std_norm:  // saturating
     return Err(StatisticalAnomaly)
 ```
 
 `MaxNormDeviationMultiplier = 3` (3-sigma rule).
+
+For a **fresh worker with no calibrated baseline** (placeholder/sentinel std), the
+deviation test is meaningless, so instead the norm is checked against the
+absolute reconstruction bound (`S < lift_prime`, else `StatisticalAnomaly`) and
+the submission is **unconditionally forced into the audit set** (`should_audit`)
+rather than trusted on a pass-through.
 
 Error: `StatisticalAnomaly` → slashing at 5% of stake
 

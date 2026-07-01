@@ -20,10 +20,19 @@ Implemented in `fl/flchain_fl/dp.py` and enforced by `FLWorker`.
 - Gradient norm clipping at `max_gradient_norm = C`
 - Calibrated Gaussian noise: `N(0, σ²C²I)` added before commitment/upload
 - Rényi Differential Privacy (RDP) accountant blocks rounds that would exceed
-  `dp_target_epsilon`
+  `dp_target_epsilon`. The accountant uses the full Mironov subsampled-Gaussian
+  binomial bound (not the leading-order term), so it does not under-count.
 - `dp_target_epsilon = 100.0`, `dp_delta = 1e-5`, `dp_sigma = 0.8` by default
-  in `PrivacyConfig`
-- Aggregator and FL-PoW both reject missing or all-zero `dp_noise_commitment`
+  in `PrivacyConfig` (the scalar norm-attestation path). `dp.py` also provides
+  an Opacus DP-SGD path (`attach_dp_to_model` + `DPConfig`, defaults
+  `max_grad_norm = 1.0`, `noise_multiplier = 1.1`, `target_epsilon = 8.0`) for
+  per-sample-clipping training.
+- Aggregator and FL-PoW both reject missing or all-zero `dp_noise_commitment`.
+  The on-chain verifier additionally enforces a minimum quantized sigma
+  (`dp_sigma_quantized >= MinDpSigmaQuantized`, else `DpSigmaTooLow`). The DP
+  seed is a genuine reproducible 256-bit value, so an auditor can re-execute the
+  attestation off-chain (`dp_audit.audit_dp_attestation` +
+  `dp.reproduce_privatized_norm`).
 
 **Threat**: an adversary observing the final aggregate learns nothing about any single
 training example beyond what follows from (ε, δ)-DP.
@@ -36,10 +45,15 @@ Implemented in `fl/flchain_fl/secure_agg.py`, following
 Protocol phases per `(task_id, epoch)` aggregation round:
 
 1. **Advertise** — workers register and exchange Curve25519 public keys
-2. **MaskedInput** — each worker sends `g_i + Σ PRG(DH(sk_i, pk_j))`; masks are additive
-   inverses so `Σ masks = 0` on summation
+2. **MaskedInput** — each worker sends `(g_i + Σ_j ±PRG(DH(sk_i, pk_j))) mod 2^k`,
+   i.e. full-width pairwise masks drawn over the output group `Z_{2^k}` (default
+   `k = 64`, configurable via `SecureAggConfig.mask_modulus_bits`) and combined
+   **modulo `2^k`**. The pairwise masks cancel mod `2^k`, and because each mask
+   is a full `k`-bit uniform value, any single masked value is uniformly random
+   over the group — the aggregator learns nothing about `g_i` from it.
 3. **Unmasking** — surviving workers reveal signed pairwise mask contributions for dropped peers
-4. **Aggregate** — aggregator reconstructs `Σ g_i` without seeing any individual `g_i`
+4. **Aggregate** — aggregator sums the masked values mod `2^k` and center-lifts
+   the result to recover `Σ g_i` without seeing any individual `g_i`
 
 Dropout resilience: protocol completes as long as `≥ ⌈2n/3⌉` workers survive Phase 2.
 The gRPC service enforces this rule directly: masks are derived for the specific
@@ -202,7 +216,7 @@ declared training is caught with probability 1 − 0.95^k over k epochs.
 | Parameter | Value | Rationale |
 |---|---|---|
 | RSA modulus bits | 2048 | 112-bit classical security (NIST SP 800-131A) |
-| Quantization bits | 32 | Fixed-point precision; sufficient for 10.0 max norm |
+| Quantization bits | 16 (V1 norm path; 24 for V2 sketch) | Fixed-point precision (`PrivacyConfig.quantization_bits`) |
 | Security slack bits | 128 | Statistical hiding slack in Σ-protocols |
 | Audit probability | 5% | Negative EV for cheating over ~20 epochs |
 | DP noise multiplier | 0.8 default | Configurable; enforced through RDP accountant with default target ε = 100 and δ = 1e-5 |

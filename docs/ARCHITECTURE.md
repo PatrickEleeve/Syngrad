@@ -94,12 +94,12 @@ Python 3.11+ package (`flchain_fl`).  Each component is independently testable.
 fl/flchain_fl/
 ├── worker.py           # Worker daemon: register → train → commit → aggregate
 ├── aggregator.py       # gRPC aggregation server (SecureAggregator + AggregatorGrpcServer)
-├── trainer.py          # LocalTrainer: PyTorch training loop + DP-SGD (Opacus)
+├── trainer.py          # LocalTrainer: PyTorch local SGD loop + optional L2 gradient clipping
 ├── chain_client.py     # Substrate RPC bridge: submit extrinsics, query state
 ├── vss_prover.py       # VSS commitment + proof generation (Python + Rust path)
 ├── gradient_quantizer.py  # float32 gradient norm → fixed-point integer S
-├── secure_agg.py       # Bonawitz pairwise masking protocol
-├── dp.py               # Opacus DP-SGD wrapper + DPConfig
+├── secure_agg.py       # Bonawitz full-width modular masking (Z_2^k) + threshold unmask
+├── dp.py               # scalar-norm DP + RDP accountant + optional Opacus DP-SGD (attach_dp_to_model)
 ├── strategy.py         # FedAvgChain: Shapley-weighted aggregation + IPFS upload
 ├── model_sharding.py   # PipelineParallelism: layer partitioning + shard management
 ├── ipfs_client.py      # IPFS upload/download (falls back to LocalFileStorage)
@@ -268,7 +268,7 @@ up to 4 validators.
 | VSS / NIZKs | Integer commitments over QR_N + Σ-protocols | No trusted setup per circuit; ~25x faster than EZKL/Groth16 |
 | FL framework | Custom gRPC strategy | Shapley weighting; chain-aware filtering; avoids Flower's round-trip latency |
 | Training | PyTorch + DeepSpeed (optional) | Industry standard; GPU + CPU fallback |
-| DP | Opacus | DP-SGD + RDP accountant; PyTorch integration |
+| DP | Custom scalar-norm DP + RDP accountant (Opacus DP-SGD available) | Worker commits a DP-noised gradient norm; the full Mironov RDP accountant tracks epsilon. Opacus per-sample DP-SGD is available via `dp.attach_dp_to_model` but is not the default worker path. |
 | Secure aggregation | Bonawitz protocol (semi-honest) | VSS pre-validation removes need for malicious-secure variant |
 | Model storage | IPFS + local fallback | Content-addressed; decentralised; fallback for dev |
 | P2P networking | libp2p (Substrate built-in) | Battle-tested; supports multiple transports |
