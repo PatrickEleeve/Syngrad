@@ -56,6 +56,9 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+      - name: cargo test (runtime-benchmarks — exercises pallet benchmarks)
+        run: cargo test -p flchain-dpos --features runtime-benchmarks
+
   # ─── Python: lint, unit tests, operations tests ──────────────────────────────
   python:
     name: Python tests
