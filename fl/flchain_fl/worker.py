@@ -25,7 +25,12 @@ from .chain_client import _params_id_from_public_params
 from .config import FLConfig
 from .data_loader import TorchDataLoader
 from .dp import DifferentialPrivacy, RDPAccountant
-from .secure_agg import DHMaskingProtocol, PairwiseMaskingProtocol, reduce_centered
+from .secure_agg import (
+    DHMaskingProtocol,
+    PairwiseMaskingProtocol,
+    assert_weighted_norm_fits,
+    reduce_centered,
+)
 from .sketch import (
     coordinate_merkle_proof,
     coordinate_merkle_root,
@@ -241,6 +246,9 @@ class AggregatorClient:
     ):
         self._cleanup_session_state(epoch)
         weighted_norm = bundle.quantized_norm * num_samples
+        # Fail loudly if this value could overflow the secure-aggregation
+        # transport group and silently corrupt the aggregate (rather than wrap).
+        assert_weighted_norm_fits(weighted_norm)
         unmask_commitments: dict[str, bytes] = {}
         if self._secure_agg_protocol == "dh":
             peer_keys = self.share_key(worker_id, epoch)

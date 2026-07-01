@@ -5,11 +5,33 @@ import pytest
 # DHMaskingProtocol requires the cryptography package.
 pytest.importorskip("cryptography")
 
+import pytest as _pytest
+
 from flchain_fl.secure_agg import (
     MASK_MODULUS_BITS,
     DHMaskingProtocol,
+    assert_weighted_norm_fits,
     recover_masked_sum,
 )
+
+
+class TestWeightedNormTransportGuard:
+    """A weighted norm that would overflow the transport group must fail loudly."""
+
+    def test_in_range_value_is_accepted(self):
+        assert_weighted_norm_fits(2**40)  # well within 2^53 for 1024 workers
+
+    def test_overflowing_value_raises(self):
+        # With 64-bit modulus and 1024-worker headroom the bound is 2^53.
+        with _pytest.raises(OverflowError, match="transport bound"):
+            assert_weighted_norm_fits(2**60)
+
+    def test_headroom_scales_with_worker_count(self):
+        # With a single worker the bound is 2^62 (one reserved headroom bit), so
+        # 2^61 fits; with 1024 workers the bound drops to 2^53 and it does not.
+        assert_weighted_norm_fits(2**61, max_workers=1)
+        with _pytest.raises(OverflowError):
+            assert_weighted_norm_fits(2**61, max_workers=1024)
 
 
 class TestDHKeypairGeneration:
