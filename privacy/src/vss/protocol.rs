@@ -77,8 +77,12 @@ pub fn prove_secret_with_context(
     );
     let shares = derive_shares(&lifted_secret, &params.crt_primes);
     let public_mod_proof = {
-        let blinding_k = sample_commitment_randomness(params, &mut rng);
-        let blinding_r = sample_commitment_randomness(params, &mut rng);
+        // Response-blinding must dominate `challenge * randomness`
+        // (~256 + rsa_bits + 128 bits) with a 128-bit margin, else response_zr
+        // leaks the commitment randomness (Theorem 3 ZK). Sample wider than the
+        // commitment randomness itself.
+        let blinding_k = sample_response_blinding(params, &mut rng);
+        let blinding_r = sample_response_blinding(params, &mut rng);
         generate_mod_proof_with_context(
             params,
             &commitment,
@@ -96,8 +100,8 @@ pub fn prove_secret_with_context(
         .crt_primes
         .iter()
         .map(|prime| {
-            let blinding_k = sample_commitment_randomness(params, &mut rng);
-            let blinding_r = sample_commitment_randomness(params, &mut rng);
+            let blinding_k = sample_response_blinding(params, &mut rng);
+            let blinding_r = sample_response_blinding(params, &mut rng);
             generate_mod_proof_with_context(
                 params,
                 &commitment,
@@ -127,7 +131,17 @@ pub fn prove_secret_with_context(
 }
 
 fn sample_commitment_randomness(params: &PublicParams, rng: &mut StdRng) -> BigUint {
-    let bit_len = params.rsa_modulus.bits() + 128;
+    sample_randomness_bits(params.rsa_modulus.bits() + 128, rng)
+}
+
+/// Sample a first-move (response) blinding wide enough to statistically hide
+/// `challenge * randomness`, where `challenge` is 256 bits and `randomness` is
+/// `rsa_bits + 128` bits: width = `rsa_bits + 128 + 256 + 128` = `rsa_bits + 512`.
+fn sample_response_blinding(params: &PublicParams, rng: &mut StdRng) -> BigUint {
+    sample_randomness_bits(params.rsa_modulus.bits() + 512, rng)
+}
+
+fn sample_randomness_bits(bit_len: u64, rng: &mut StdRng) -> BigUint {
     let byte_len = bit_len.div_ceil(8) as usize;
     let mut bytes = vec![0u8; byte_len.max(1)];
     rng.fill_bytes(&mut bytes);

@@ -70,3 +70,25 @@ def test_context_bound_x25519_mask_binding():
 
     assert alice_mask == bob_mask
     assert alice_mask != replayed
+
+
+def test_rust_rdp_matches_python_accountant():
+    """The Rust RdpAccountant must agree with the pure-Python RDPAccountant
+    (both use the Mironov integer-order binomial subsampled-Gaussian bound and
+    the dense 2..=64 order grid). Guards against the two implementations drifting.
+    """
+    pytest.importorskip("flchain_fl")
+    from flchain_fl.dp import RDPAccountant as PyAccountant
+
+    for sigma in (0.8, 1.1, 4.0):
+        for q in (0.01, 0.1, 0.5, 1.0):
+            rust = fp.RdpAccountant()
+            py = PyAccountant()
+            for _ in range(25):
+                rust.record_step(sigma, q)
+                py.record_step(sigma, q)
+            r_eps = rust.epsilon_spent(1e-5)
+            p_eps = py.get_epsilon(1e-5)
+            assert r_eps == pytest.approx(p_eps, rel=1e-6, abs=1e-9), (
+                f"sigma={sigma} q={q}: rust {r_eps} != python {p_eps}"
+            )
