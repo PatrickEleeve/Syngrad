@@ -1,0 +1,115 @@
+"""Deterministic model <-> flat-vector conversion for V2 vector aggregation.
+
+Workers train locally, compute the parameter delta ``post - pre``, flatten it to
+a single ordered vector (parameters sorted by name so every worker and the
+aggregator agree on the coordinate layout), quantize+mask it, and submit chunks.
+The aggregator unmasks the summed vector, dequantizes, averages, and applies the
+mean delta back onto the tracked global model.
+
+Pure-Python: works on plain dict-of-lists state as well as ``torch`` state dicts
+(via ``.detach().cpu().flatten().tolist()``), so tests and the demo model do not
+require torch.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Sequence
+
+
+@dataclass(frozen=True)
+class TensorSlot:
+    name: str
+    shape: tuple[int, ...]
+    offset: int
+    length: int
+
+
+@dataclass(frozen=True)
+class VectorManifest:
+    """Ordered layout of a flattened model: how to cut a flat vector back into
+    named tensors. Two models with the same manifest share a coordinate space."""
+
+    slots: tuple[TensorSlot, ...]
+    total: int
+
+    def matches_length(self, n: int) -> bool:
+        return n == self.total
+
+
+def _to_flat_list(tensor: Any) -> tuple[list[float], tuple[int, ...]]:
+    # torch.Tensor
+    if hasattr(tensor, "detach") and hasattr(tensor, "flatten"):
+        shape = tuple(int(d) for d in tensor.shape)
+        flat = [float(x) for x in tensor.detach().cpu().flatten().tolist()]
+        return flat, shape
+    # nested lists / plain numbers
+    if isinstance(tensor, (int, float)):
+        return [float(tensor)], ()
+    if isinstance(tensor, Sequence):
+        flat: list[float] = []
+        shape_first_dim = len(tensor)
+        inner_shape: tuple[int, ...] = ()
+        for item in tensor:
+            sub, sub_shape = _to_flat_list(item)
+            inner_shape = sub_shape
+            flat.extend(sub)
+        return flat, (shape_first_dim, *inner_shape)
+    raise TypeError(f"unsupported tensor type: {type(tensor)!r}")
+
+
+def flatten_state(state: dict[str, Any]) -> tuple[list[float], VectorManifest]:
+    """Flatten a model state dict to (vector, manifest). Parameters are ordered
+    by name so the layout is deterministic across peers."""
+    slots: list[TensorSlot] = []
+    vector: list[float] = []
+    offset = 0
+    for name in sorted(state.keys()):
+        flat, shape = _to_flat_list(state[name])
+        slots.append(TensorSlot(name=name, shape=shape, offset=offset, length=len(flat)))
+        vector.extend(flat)
+        offset += len(flat)
+    return vector, VectorManifest(slots=tuple(slots), total=offset)
+
+
+def _reshape(flat: list[float], shape: tuple[int, ...]) -> Any:
+    if not shape:
+        return flat[0]
+    if len(shape) == 1:
+        return list(flat)
+    stride = 1
+    for d in shape[1:]:
+        stride *= d
+    return [_reshape(flat[i * stride : (i + 1) * stride], shape[1:]) for i in range(shape[0])]
+
+
+def unflatten(vector: Sequence[float], manifest: VectorManifest) -> dict[str, Any]:
+    """Inverse of :func:`flatten_state`: cut a flat vector into named nested lists."""
+    if not manifest.matches_length(len(vector)):
+        raise ValueError(
+            f"vector length {len(vector)} does not match manifest total {manifest.total}"
+        )
+    out: dict[str, Any] = {}
+    for slot in manifest.slots:
+        chunk = list(vector[slot.offset : slot.offset + slot.length])
+        out[slot.name] = _reshape(chunk, slot.shape)
+    return out
+
+
+def apply_mean_delta(
+    state: dict[str, Any],
+    mean_delta: Sequence[float],
+    manifest: VectorManifest,
+) -> dict[str, Any]:
+    """Return a new flat-list state = flatten(state) + mean_delta, unflattened.
+
+    ``state`` is flattened with the same ordering, so its layout must match
+    ``manifest``. The returned dict has plain-list tensors (suitable for
+    reloading into a torch model via ``torch.tensor``)."""
+    base, base_manifest = flatten_state(state)
+    if base_manifest.total != manifest.total:
+        raise ValueError("state layout does not match manifest")
+    if len(mean_delta) != manifest.total:
+        raise ValueError("mean_delta length does not match manifest")
+    updated = [base[i] + float(mean_delta[i]) for i in range(manifest.total)]
+    return unflatten(updated, manifest)
