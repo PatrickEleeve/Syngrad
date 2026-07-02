@@ -68,13 +68,33 @@ Two audit rounds plus follow-ups (see `CHANGELOG.md`) hardened the stack:
 ```
 Phase 1  Foundation          [##########] complete
 Phase 2  Privacy / VSS       [##########] complete
-Phase 3  Incentives & Scale  [##########] ~95% (rewards/slashing/reputation, VRF audit, adaptive difficulty, model sharding, low-mem multi-node; large-scale multi-machine validation pending)
-Phase 4  Hardening           [########--] ~85% (two security-audit rounds, Byzantine/dropout/chaos tests, IPFS checkpoints, Prometheus/Grafana monitoring, secure-by-default deploy, pallet benchmarks; production multi-validator topology + on-hardware weight generation pending)
+Phase 3  Incentives & Scale  [##########] ~95% (rewards/slashing on real staked bond, VRF audit w/ hardened entropy, adaptive difficulty, model sharding, low-mem multi-node; large-scale multi-machine validation pending)
+Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a project-status remediation pass: ZK-hiding blinding fix, Mironov RDP bound in Rust, real stake slashing, fl-pow weights; V2 vector-aggregation closed loop foundations in place, gRPC round-driver pending)
 ```
+
+> The single-host 3-validator chain builds and runs; every Rust and Python test
+> suite is green. See **Known Gaps** for the V2 closed loop and multi-machine
+> topology that remain in progress.
 
 ### Known Gaps
 
-- **Deployment validation** is still the largest remaining gap: the repository does not yet ship a fully validated multi-validator, multi-machine production topology. Docker Compose is now secure-by-default (`FLCHAIN_DEPLOYMENT_MODE=production`, insecure gRPC and dev keys off); local dev opts down via the banner-marked `docker/compose.env.example`, and `production` mode rejects dev authority flags, Unsafe RPC, `rpc-cors=all`, and public binds unless an operator explicitly opts in.
+- **V2 vector aggregation closed loop** is the largest remaining functional gap.
+  The per-coordinate secure-aggregation mask stream, model vectorization, and
+  vector quantization are implemented and tested, but the end-to-end gRPC
+  round-driver (worker flatten→quantize→mask→chunk→submit, aggregator
+  unmask→sketch-verify→FedAvg model update→checkpoint redistribution) is not yet
+  wired. Today's shipped FL loop still aggregates the scalar gradient norm on a
+  small demo model; distributed 7B+ LLM pre-training remains the target scenario,
+  not the current scale.
+- **Multi-machine topology**: a single-host 3-validator Docker Compose stack now
+  forms a network (unified genesis, fixed primary node key matching the
+  bootnode), but a validated multi-*machine* production topology (per-host node
+  keys, external bootnode addressing, keystore provisioning) is not yet shipped.
+  Docker Compose is secure-by-default (`FLCHAIN_DEPLOYMENT_MODE=production`,
+  insecure gRPC and dev keys off); local dev opts down via the banner-marked
+  `docker/compose.env.example`, and `production` mode rejects dev authority flags,
+  Unsafe RPC, `rpc-cors=all`, and public binds unless an operator explicitly opts
+  in.
 - **RSA setup ceremony** still assumes trusted safe-prime generation; public parameter validation and a demo/production admission gate are now in code, but distributed or transparent setup remains future operational work.
 - **Pallet weights** are conservative `DbWeight`-scaled bounds behind a `WeightInfo` trait; the DPoS benchmarks run on-hardware in CI, but generating tuned production weight constants on representative validator hardware remains an ops step (see [docs/BENCHMARKING.md](docs/BENCHMARKING.md)).
 - **Transaction validity** now uses standard `CheckNonce` plus balances and transaction payment in the runtime. Remaining production work is operational funding/key management for non-dev accounts, not a custom nonce bypass.
