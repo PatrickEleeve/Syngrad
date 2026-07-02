@@ -4,7 +4,7 @@ use flchain_fl_pow as pallet_fl_pow;
 use flchain_task_registry as pallet_task_registry;
 use frame_support::{
     BoundedVec, assert_ok, construct_runtime, derive_impl, parameter_types,
-    traits::{ConstBool, ConstU16, ConstU32, ConstU64},
+    traits::{ConstBool, ConstU16, ConstU32, ConstU64, ConstU128},
 };
 use sp_runtime::BuildStorage;
 use sp_runtime::Perbill;
@@ -19,6 +19,7 @@ type Block = frame_system::mocking::MockBlock<Test>;
 construct_runtime!(
     pub enum Test {
         System: frame_system,
+        Balances: pallet_balances,
         TaskRegistry: pallet_task_registry,
         FlPow: pallet_fl_pow,
         Rewards: flchain_rewards,
@@ -29,6 +30,16 @@ construct_runtime!(
 impl frame_system::Config for Test {
     type Block = Block;
     type AccountId = u64;
+    type AccountData = pallet_balances::AccountData<u128>;
+}
+
+#[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
+impl pallet_balances::Config for Test {
+    type Balance = u128;
+    type AccountStore = System;
+    type ExistentialDeposit = ConstU128<1>;
+    type ReserveIdentifier = [u8; 8];
+    type MaxReserves = ConstU32<8>;
 }
 
 impl pallet_task_registry::Config for Test {
@@ -37,6 +48,8 @@ impl pallet_task_registry::Config for Test {
     type MaxAssignmentsPerTask = ConstU32<64>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
+    type Currency = Balances;
+    type MinWorkerBond = ConstU128<1_000>;
 }
 
 parameter_types! {
@@ -55,18 +68,27 @@ impl pallet_fl_pow::Config for Test {
     type MaxNormDeviationMultiplier = MaxNormDeviationMultiplier;
     type MinDpSigmaQuantized = ConstU64<0>;
     type AllowInsecureDemoParams = ConstBool<true>;
+    type WeightInfo = ();
+    type AuditEntropyDelayBlocks = ConstU32<1>;
 }
 
 impl crate::Config for Test {
     type MaxRewardRecipients = ConstU32<8>;
     type MaxSlashHistory = ConstU32<4>;
+    type Currency = Balances;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
-    frame_system::GenesisConfig::<Test>::default()
+    let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
-        .expect("mock storage")
-        .into()
+        .expect("mock storage");
+    pallet_balances::GenesisConfig::<Test> {
+        balances: (1u64..=100).map(|a| (a, 1_000_000u128)).collect(),
+        ..Default::default()
+    }
+    .assimilate_storage(&mut storage)
+    .expect("balances genesis");
+    storage.into()
 }
 
 type ProofBlob = BoundedVec<u8, ConstU32<512>>;
@@ -192,6 +214,42 @@ fn slashing_escalates_and_tracks_history() {
         assert!(second_history[1].applied_bps > second_history[0].applied_bps);
         assert!(Rewards::reward_balances(7) < first_balance);
         assert!(Rewards::reputation_scores(7) < DEFAULT_REPUTATION);
+    });
+}
+
+#[test]
+fn slash_burns_reserved_worker_bond_even_with_zero_reward_balance() {
+    use frame_support::traits::NamedReservableCurrency;
+    use flchain_task_registry::WORKER_RESERVE_ID;
+
+    new_test_ext().execute_with(|| {
+        // Register a worker: reserves the 1_000 bond under WORKER_RESERVE_ID.
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(7),
+            48,
+            2_500,
+            9_500,
+            3,
+        ));
+        let bond_before = Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7);
+        assert_eq!(bond_before, 1_000);
+        // Worker has NO internal reward balance — the old code would have been a
+        // no-op economic penalty.
+        assert_eq!(Rewards::reward_balances(7), 0);
+
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            1,
+        ));
+
+        // The reserved bond was slashed (burned).
+        let bond_after = Balances::reserved_balance_named(&WORKER_RESERVE_ID, &7);
+        assert!(
+            bond_after < bond_before,
+            "reserved bond should be slashed: {bond_after} < {bond_before}"
+        );
     });
 }
 

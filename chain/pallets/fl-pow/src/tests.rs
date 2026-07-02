@@ -71,6 +71,8 @@ impl crate::Config for Test {
     // minimum-sigma tests exercise the gate via an explicit VerificationContext.
     type MinDpSigmaQuantized = ConstU64<0>;
     type AllowInsecureDemoParams = ConstBool<true>;
+    type WeightInfo = ();
+    type AuditEntropyDelayBlocks = ConstU32<1>;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {

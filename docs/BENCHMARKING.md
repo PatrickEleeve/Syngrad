@@ -21,6 +21,13 @@ pluggable and benchmark-ready.
 - The checked-in weights are the **conservative `DbWeight`-scaled bounds** in
   `chain/pallets/dpos/src/weights.rs` (`SubstrateWeight<T>`). They are a safe
   over-estimate — appropriate for the testnet — not machine-measured numbers.
+- The **FL-PoW pallet** (`chain/pallets/fl-pow`) now exposes the same
+  `WeightInfo` trait (`chain/pallets/fl-pow/src/weights.rs`). Its
+  `submit_commitment` weight carries a large conservative `ref_time` for the VSS
+  NIZK verification (tens of 2048-bit modular exponentiations) plus a
+  `proof_size` allowance — replacing the previous hardcoded 2 ms that
+  under-counted the on-chain verification and allowed block-stuffing. This is
+  still a bound pending on-hardware benchmarking, not a measured constant.
 
 > **Why not commit measured numbers?** Weight constants are only meaningful when
 > measured on representative validator hardware. Numbers measured on a CI runner

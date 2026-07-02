@@ -184,10 +184,11 @@ Error: `ModProofInvalid`
 ```
 submission_context = H(parent_hash, submission_block)
 verify_vrf_proof(vrf_output, worker_vrf_key, task_id, epoch, shard_index, submission_context)
-enqueue pending audit selection(task_id, worker, epoch, shard_index, vrf_pre_output)
+enqueue pending audit selection at (submission_block + AuditEntropyDelayBlocks)
 
-# Next block:
-delayed_output = H(worker, task_id, epoch, shard_index, vrf_pre_output, submitted_at, post_submission_entropy)
+# AuditEntropyDelayBlocks (default 5) blocks later, in on_initialize:
+entropy = H("FLCHAIN-AUDIT-ENTROPY-V1", block_hash(n-1) || block_hash(n-2) || block_hash(n-3))
+delayed_output = H(worker, task_id, epoch, shard_index, vrf_pre_output, submitted_at, entropy)
 if VRF.evaluate(delayed_output) <= AuditProbability (0.05):
     enqueue pending audit(task_id, worker, epoch, shard_index)
 ```
@@ -196,6 +197,16 @@ Scheduled audits require the worker to re-run training on a 64-sample determinis
 dataset and submit the resulting gradient to an auditor. The auditor resolves the
 pending audit on-chain with `resolve_audit(...)`. A failed audit is then slashable
 through the rewards pallet's `slash_account(..., AuditFailure, epoch)` workflow.
+
+**Residual trust in audit selection (as implemented).** The resolution entropy
+is derived several blocks after submission and folds together the hashes of
+multiple recent blocks (authored, in general, by different delegates). This makes
+it materially harder for a worker to grind the ≤5% audit outcome than the earlier
+single-parent-hash source. It is **not** perfectly unbiasable: a coalition
+controlling a majority of the consecutive block authors across the delay window
+could still bias the outcome. Fully unbiasable selection (e.g. a VRF/randomness
+beacon with a longer commit–reveal window) is future work; the current design
+raises the cost of grinding rather than eliminating it.
 
 Error (on audit failure): `AuditFailure` → escalating slash and reputation penalty.
 

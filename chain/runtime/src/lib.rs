@@ -162,6 +162,12 @@ impl pallet_balances::Config for Runtime {
     type AccountStore = System;
     type ExistentialDeposit = ConstU128<1>;
     type WeightInfo = ();
+    // Named reserves are used for the worker registration bond
+    // (task-registry WORKER_RESERVE_ID = *b"flworker"), slashed by the rewards
+    // pallet. The default prelude uses () for these, which does not support
+    // named reserves.
+    type ReserveIdentifier = [u8; 8];
+    type MaxReserves = ConstU32<8>;
 }
 
 parameter_types! {
@@ -200,6 +206,9 @@ impl pallet_task_registry::Config for Runtime {
     type MaxAssignmentsPerTask = ConstU32<64>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<false>;
+    type Currency = Balances;
+    // Worker registration bond (reserved under WORKER_RESERVE_ID, slashable).
+    type MinWorkerBond = ConstU128<1_000>;
 }
 
 impl pallet_fl_pow::Config for Runtime {
@@ -217,11 +226,15 @@ impl pallet_fl_pow::Config for Runtime {
     // The canonical runtime rejects the hardcoded small RSA demo group.
     // Tests and pallet mocks opt into demo params explicitly.
     type AllowInsecureDemoParams = ConstBool<false>;
+    type WeightInfo = pallet_fl_pow::weights::SubstrateWeight<Runtime>;
+    // Resolve audits 5 blocks after submission, folding several block hashes.
+    type AuditEntropyDelayBlocks = ConstU32<5>;
 }
 
 impl pallet_rewards::Config for Runtime {
     type MaxRewardRecipients = ConstU32<32>;
     type MaxSlashHistory = ConstU32<16>;
+    type Currency = Balances;
 }
 
 pub type Executive = frame_executive::Executive<
@@ -507,6 +520,8 @@ mod tests {
     fn runtime_wires_task_registry_pallet() {
         new_test_ext().execute_with(|| {
             let alice = account(1);
+            // register_worker reserves the MinWorkerBond, so fund alice first.
+            fund(&alice, 1_000_000);
 
             assert_ok!(TaskRegistry::register_worker(
                 RuntimeOrigin::signed(alice),
@@ -540,6 +555,8 @@ mod tests {
         new_test_ext().execute_with(|| {
             let alice = account(1);
             let params = PublicParams::demo(1, 1);
+            // register_worker reserves the MinWorkerBond, so fund alice first.
+            fund(&alice, 1_000_000);
 
             assert_ok!(TaskRegistry::register_worker(
                 RuntimeOrigin::signed(alice.clone()),

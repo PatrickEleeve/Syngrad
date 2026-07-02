@@ -89,10 +89,14 @@ pub enum SketchVerificationStatus {
 
 #[frame_support::pallet]
 pub mod pallet {
+    use frame_support::traits::NamedReservableCurrency;
     use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
     use frame_system::pallet_prelude::*;
     use sp_runtime::Perbill;
+    use sp_runtime::traits::Zero;
     use sp_std::vec::Vec;
+
+    use flchain_task_registry::WORKER_RESERVE_ID;
 
     use super::{
         ContributionScore, DEFAULT_REPUTATION, MAX_REPUTATION, ReputationUpdate, RewardRecipient,
@@ -109,6 +113,14 @@ pub mod pallet {
 
         #[pallet::constant]
         type MaxSlashHistory: Get<u32>;
+
+        /// Staking currency. Must be the same underlying currency (and named
+        /// reserve) the task-registry pallet reserves the worker bond in, so
+        /// slashing here actually reduces the worker's reserved stake.
+        type Currency: frame_support::traits::NamedReservableCurrency<
+                Self::AccountId,
+                ReserveIdentifier = [u8; 8],
+            >;
     }
 
     #[pallet::pallet]
@@ -224,6 +236,13 @@ pub mod pallet {
         AccountSlashed {
             account: T::AccountId,
             amount: u128,
+            applied_bps: u16,
+            reason: SlashReason,
+        },
+        /// The account's reserved on-chain worker bond was slashed (burned) by
+        /// `applied_bps` for `reason`.
+        StakeSlashed {
+            account: T::AccountId,
             applied_bps: u16,
             reason: SlashReason,
         },
@@ -483,6 +502,32 @@ pub mod pallet {
             let outcome = apply_slash(current_balance, &reason, prior_offences);
             RewardBalances::<T>::insert(&account, outcome.remaining_balance);
             SlashCount::<T>::insert(&account, prior_offences.saturating_add(1));
+
+            // Slash the reserved on-chain worker bond by the same fraction, so a
+            // worker with zero internal reward balance still faces a real
+            // economic penalty (the slashed stake is burned). This is the fix for
+            // "slashing only burns internal ledger balances → cheating is not
+            // negative-EV".
+            let reserved = <T as Config>::Currency::reserved_balance_named(
+                &WORKER_RESERVE_ID,
+                &account,
+            );
+            if !reserved.is_zero() && outcome.applied_bps > 0 {
+                let fraction = Perbill::from_rational(outcome.applied_bps as u32, 10_000u32);
+                let stake_slash = fraction * reserved;
+                if !stake_slash.is_zero() {
+                    let (_imbalance, _remainder) = <T as Config>::Currency::slash_reserved_named(
+                        &WORKER_RESERVE_ID,
+                        &account,
+                        stake_slash,
+                    );
+                    Self::deposit_event(Event::StakeSlashed {
+                        account: account.clone(),
+                        applied_bps: outcome.applied_bps,
+                        reason,
+                    });
+                }
+            }
 
             let current_reputation = Self::reputation_scores(&account).max(DEFAULT_REPUTATION);
             let updated_reputation = current_reputation.saturating_sub(reason.reputation_penalty());
