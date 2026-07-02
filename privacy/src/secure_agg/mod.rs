@@ -11,8 +11,9 @@ pub use identity::{
 };
 pub use masking::{
     DEFAULT_MASK_BYTES, DEFAULT_MASK_MODULUS_BITS, DhKeypair, SecureAggError, center_lift,
-    derive_pairwise_mask, derive_pairwise_mask_with_context, generate_dh_keypair,
-    mask_bytes_for_modulus, mask_scalar, mask_scalar_mod, public_key_from_private,
+    derive_pairwise_mask, derive_pairwise_mask_stream, derive_pairwise_mask_stream_seed,
+    derive_pairwise_mask_with_context, generate_dh_keypair, mask_bytes_for_modulus, mask_scalar,
+    mask_scalar_mod, mask_vector_mod, public_key_from_private, stream_mask_at,
 };
 pub use protocol::{aggregate_masked_values, sum_masked_values, sum_masked_values_mod};
 pub use recovery::{

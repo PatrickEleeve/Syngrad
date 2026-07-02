@@ -29,12 +29,14 @@ pub use nizk::{
 pub use secure_agg::{
     DEFAULT_MASK_BYTES, DEFAULT_MASK_MODULUS_BITS, DealerInfo, DhKeypair, DroppedWorker,
     IdentityKeypair, KeyShare, SECRET_LEN, SecureAggError, SignedKeyShare, aggregate_masked_values,
-    center_lift, derive_pairwise_mask, derive_pairwise_mask_with_context, dropped_worker_residual,
+    center_lift, derive_pairwise_mask, derive_pairwise_mask_stream,
+    derive_pairwise_mask_stream_seed, derive_pairwise_mask_with_context, dropped_worker_residual,
     dropped_worker_residual_mod, generate_dh_keypair, generate_identity_keypair,
-    identity_public_key, mask_bytes_for_modulus, mask_scalar, mask_scalar_mod, minimum_threshold,
-    public_key_from_private, reconstruct_dropped_key, reconstruct_secret as reconstruct_key_secret,
-    recover_aggregate, recover_aggregate_mod, sign_key_shares, split_secret, sum_masked_values,
-    sum_masked_values_mod, verify_key_share,
+    identity_public_key, mask_bytes_for_modulus, mask_scalar, mask_scalar_mod, mask_vector_mod,
+    minimum_threshold, public_key_from_private, reconstruct_dropped_key,
+    reconstruct_secret as reconstruct_key_secret, recover_aggregate, recover_aggregate_mod,
+    sign_key_shares, split_secret, stream_mask_at, sum_masked_values, sum_masked_values_mod,
+    verify_key_share,
 };
 #[cfg(feature = "std")]
 pub use vss::{
