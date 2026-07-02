@@ -211,6 +211,21 @@ pub mod pallet {
     pub type CurrentDifficultyK<T: Config> =
         StorageValue<_, u32, ValueQuery, DefaultDifficultyK<T>>;
 
+    #[pallet::type_value]
+    pub fn DefaultAllowInsecureDemoParams<T: Config>() -> bool {
+        T::AllowInsecureDemoParams::get()
+    }
+
+    /// Whether this chain accepts the insecure small RSA demo group in
+    /// `set_public_params`. Configured at genesis (dev/local set `true`;
+    /// production leaves it at the strict `Config::AllowInsecureDemoParams`
+    /// default of `false`). Making it a genesis value lets one runtime binary
+    /// serve a permissive dev chain and a strict production chain.
+    #[pallet::storage]
+    #[pallet::getter(fn allow_insecure_demo_params)]
+    pub type AllowDemoParams<T: Config> =
+        StorageValue<_, bool, ValueQuery, DefaultAllowInsecureDemoParams<T>>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -288,6 +303,32 @@ pub mod pallet {
         DuplicateCommitment,
     }
 
+    #[pallet::genesis_config]
+    pub struct GenesisConfig<T: Config> {
+        /// Whether the chain accepts the insecure demo RSA group. Dev/local
+        /// chain specs set this `true`; production omits it so it defaults to
+        /// the strict `Config::AllowInsecureDemoParams` (`false`).
+        pub allow_insecure_demo_params: bool,
+        #[serde(skip)]
+        pub _config: core::marker::PhantomData<T>,
+    }
+
+    impl<T: Config> Default for GenesisConfig<T> {
+        fn default() -> Self {
+            Self {
+                allow_insecure_demo_params: T::AllowInsecureDemoParams::get(),
+                _config: Default::default(),
+            }
+        }
+    }
+
+    #[pallet::genesis_build]
+    impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
+        fn build(&self) {
+            AllowDemoParams::<T>::put(self.allow_insecure_demo_params);
+        }
+    }
+
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
@@ -309,7 +350,7 @@ pub mod pallet {
             ensure_root(origin)?;
             let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
                 .ok_or(Error::<T>::TaskNotFound)?;
-            validate_public_params_payload(&params, &task, T::AllowInsecureDemoParams::get())
+            validate_public_params_payload(&params, &task, AllowDemoParams::<T>::get())
                 .map_err(Self::map_verification_error)?;
             TaskPublicParams::<T>::insert(task_id, params);
             Self::deposit_event(Event::PublicParamsStored { task_id });

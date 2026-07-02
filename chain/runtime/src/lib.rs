@@ -4,6 +4,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec;
+use codec::{Decode, Encode};
 use flchain_dpos as pallet_dpos;
 use flchain_fl_pow as pallet_fl_pow;
 use flchain_rewards as pallet_rewards;
@@ -89,6 +90,11 @@ parameter_types! {
 // proper pallet-aura is integrated.  For now, dev and local-testnet presets
 // return the hardcoded well-known SR25519 keys via `aura_authorities_for_preset`.
 // ---------------------------------------------------------------------------
+
+/// Key type for Aura authoring keys (`*b"aura"`). Used by
+/// `SessionKeys::generate_session_keys` to place a fresh sr25519 key in the
+/// keystore so `author_rotateKeys` / `key insert --key-type aura` work.
+const AURA_KEY_TYPE: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"aura");
 
 struct AuraStoragePrefix;
 impl frame_support::traits::StorageInstance for AuraStoragePrefix {
@@ -293,14 +299,21 @@ impl_runtime_apis! {
     }
 
     impl sp_session::SessionKeys<Block> for Runtime {
-        fn generate_session_keys(_seed: Option<Vec<u8>>) -> Vec<u8> {
-            Vec::new()
+        fn generate_session_keys(seed: Option<Vec<u8>>) -> Vec<u8> {
+            // This runtime does not integrate pallet-aura/pallet-session, so we
+            // cannot use `impl_opaque_keys!`. Generate the single Aura key
+            // directly in the keystore (key type `aura`) and return its
+            // SCALE-encoded public key, which is what `author_rotateKeys` and
+            // `key insert` round-trip through `decode_session_keys`.
+            let public = sp_io::crypto::sr25519_generate(AURA_KEY_TYPE, seed);
+            public.encode()
         }
 
         fn decode_session_keys(
-            _encoded: Vec<u8>,
+            encoded: Vec<u8>,
         ) -> Option<Vec<(Vec<u8>, sp_core::crypto::KeyTypeId)>> {
-            Some(Vec::new())
+            let public = sp_core::sr25519::Public::decode(&mut &encoded[..]).ok()?;
+            Some(vec![(public.encode(), AURA_KEY_TYPE)])
         }
     }
 
