@@ -15,10 +15,15 @@ Usage:
 
 import argparse
 import math
+import os
 import random
 import statistics
+import sys
 from dataclasses import dataclass, field
 from enum import Enum
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from sim_csv import write_rows
 
 
 class WorkerStrategy(Enum):
@@ -243,6 +248,11 @@ def main():
     parser.add_argument("--byzantine", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--csv",
+        default=None,
+        help="Write per-strategy final stats to this CSV path",
+    )
     args = parser.parse_args()
 
     random.seed(args.seed)
@@ -256,6 +266,28 @@ def main():
 
     workers, epoch_results = run_simulation(config)
     print_summary(workers, epoch_results, config)
+
+    if args.csv:
+        rows = []
+        for strategy in WorkerStrategy:
+            group = [w for w in workers if w.strategy == strategy]
+            if not group:
+                continue
+            rows.append(
+                {
+                    "strategy": strategy.name.lower(),
+                    "count": len(group),
+                    "avg_balance": statistics.mean(w.balance for w in group),
+                    "avg_reputation": statistics.mean(w.reputation for w in group),
+                    "avg_stake": statistics.mean(w.stake for w in group),
+                    "total_slashes": sum(w.slash_count for w in group),
+                    "expected_value": statistics.mean(
+                        w.balance + (w.stake - config.initial_stake) for w in group
+                    ),
+                }
+            )
+        write_rows(args.csv, rows)
+        print(f"  CSV written to {args.csv}")
 
 
 if __name__ == "__main__":

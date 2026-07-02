@@ -17,7 +17,12 @@ Usage:
 
 import argparse
 import math
+import os
+import sys
 from dataclasses import dataclass
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from sim_csv import write_rows
 
 
 @dataclass(slots=True)
@@ -177,6 +182,7 @@ def main():
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--dataset-size", type=int, default=10000)
     parser.add_argument("--workers", type=int, default=20)
+    parser.add_argument("--csv", default=None, help="Write per-round records to this CSV path")
     args = parser.parse_args()
 
     config = PrivacyConfig(
@@ -191,6 +197,10 @@ def main():
 
     results = simulate_budget(config)
     print_summary(results, config)
+
+    if args.csv:
+        write_rows(args.csv, results)
+        print(f"  CSV written to {args.csv}")
 
 
 if __name__ == "__main__":

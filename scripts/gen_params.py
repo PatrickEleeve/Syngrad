@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""
+Generate production-grade VSS public parameters for an FLChain task and cache
+them as JSON.
+
+This is the *testnet* parameter path: it generates a fresh RSA group of unknown
+order single-party via the ``flchain_privacy`` Rust extension. For a real
+production deployment, use a distributed-RSA ceremony instead and validate its
+transcript with ``scripts/verify_rsa_ceremony.py`` (see ``docs/CRYPTO_SETUP.md``);
+the resulting parameters serialize to the same JSON schema this script emits.
+
+The output JSON is consumed by:
+  - ``scripts/deploy_task.py --params-file``   (create_task + set_public_params)
+  - the aggregator via ``FLCHAIN_PARAMS_FILE`` (Register response)
+  - ``scripts/benchmark.py --params-file``      (realistic proof benchmarks)
+  - the worker (chain-first, Register-response fallback; params_id cross-checked)
+
+Examples:
+  python scripts/gen_params.py --out params.json
+  python scripts/gen_params.py --rsa-bits 2048 --num-shards 4 --threshold 2 --out params.json
+  python scripts/gen_params.py --insecure-demo --num-shards 4 --out demo-params.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT_DIR / "fl"))
+
+from flchain_fl import PublicParams, save_public_params
+
+# Small distinct primes used only for the insecure demo group. Mirrors
+# deploy_task.py's demo CRT prime selection.
+DEMO_CRT_PRIMES: tuple[int, ...] = (59, 61, 67, 71, 73, 79, 83, 89)
+
+
+def demo_crt_primes(num_shards: int) -> tuple[int, ...]:
+    if num_shards < 1 or num_shards > len(DEMO_CRT_PRIMES):
+        raise SystemExit(
+            f"--num-shards must be between 1 and {len(DEMO_CRT_PRIMES)} for --insecure-demo"
+        )
+    return DEMO_CRT_PRIMES[:num_shards]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate FLChain VSS public parameters")
+    parser.add_argument("--out", required=True, help="Output JSON path")
+    parser.add_argument("--rsa-bits", type=int, default=2048, help="RSA modulus size (>= 2048)")
+    parser.add_argument("--num-shards", type=int, default=4, help="Number of shards / CRT primes")
+    parser.add_argument("--threshold", type=int, default=2, help="CRT reconstruction threshold")
+    parser.add_argument(
+        "--secret-bits",
+        type=int,
+        default=32,
+        help="Secret-space bit width (quantized norm domain)",
+    )
+    parser.add_argument(
+        "--insecure-demo",
+        action="store_true",
+        help="Emit the small insecure demo group instead of generating a real RSA modulus "
+        "(fast, NOT for production; rejected by production runtimes)",
+    )
+    args = parser.parse_args()
+
+    if args.insecure_demo:
+        primes = demo_crt_primes(args.num_shards)
+        params = PublicParams.demo(primes, threshold=args.threshold)
+        print(
+            f"WARNING: generated INSECURE demo params (modulus {params.rsa_modulus.bit_length()} "
+            "bits). These are rejected by production runtimes.",
+            file=sys.stderr,
+        )
+    else:
+        if args.rsa_bits < 2048:
+            raise SystemExit("--rsa-bits must be at least 2048 for production parameters")
+        print(
+            f"Generating {args.rsa_bits}-bit RSA safe primes; this is CPU-intensive and can "
+            "take several minutes...",
+            file=sys.stderr,
+        )
+        start = time.time()
+        try:
+            params = PublicParams.generate(
+                rsa_bits=args.rsa_bits,
+                num_shards=args.num_shards,
+                privacy_threshold=args.threshold,
+                secret_bits=args.secret_bits,
+            )
+        except ImportError as exc:
+            raise SystemExit(
+                f"{exc}\nBuild the wheel first: "
+                "maturin build --release -m privacy/python/Cargo.toml && pip install the wheel"
+            ) from exc
+        print(f"Generated in {time.time() - start:.1f}s", file=sys.stderr)
+
+    # Sanity-check before writing (production mode rejects demo-width moduli).
+    params.validate(allow_insecure_demo=args.insecure_demo)
+    save_public_params(params, args.out)
+    print(
+        f"Wrote params to {args.out} "
+        f"(params_id={params.params_id().hex()}, is_demo={params.is_demo()})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

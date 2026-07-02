@@ -729,18 +729,9 @@ def _hash32_bytes(value: str | bytes | bytearray | memoryview) -> bytes:
 
 
 def _params_id_from_public_params(params: PublicParams) -> bytes:
-    hasher = hashlib.sha256()
-    hasher.update(b"flchain-v2-public-params-v1")
-    for value in (params.rsa_modulus, params.generator_g, params.generator_h):
-        raw = _int_to_bytes(int(value))
-        hasher.update(len(raw).to_bytes(4, "big"))
-        hasher.update(raw)
-    for prime in params.crt_primes:
-        hasher.update(int(prime).to_bytes(8, "big"))
-    hasher.update(int(params.threshold).to_bytes(4, "big"))
-    hasher.update(int(params.lift_prime).to_bytes(8, "big"))
-    hasher.update(int(params.randomness_bound_l).to_bytes(8, "big"))
-    return hasher.digest()
+    # Delegate to the canonical implementation on PublicParams so the on-chain
+    # params_id and any serialized/off-chain id are computed identically.
+    return params.params_id()
 
 
 def _params_id_bytes(

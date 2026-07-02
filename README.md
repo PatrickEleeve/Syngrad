@@ -23,6 +23,17 @@ containers, privilege dropping for the node, localhost-bound published ports,
 read-only root filesystems for the Python services, bounded container logs, and
 safer RPC defaults.
 
+> **Scope of "end-to-end" today.** The current worker trains a small
+> demonstration model on synthetic data, and secure aggregation operates on the
+> committed scalar gradient *norm* — the on-chain VSS boundedness proof and audit
+> pipeline are real, but the masked gradient *vectors* are not yet unmasked,
+> summed, and folded back into a shared global model. The V2 vector-aggregation →
+> model-update closed loop (per `docs/V2_DESIGN.md`) is **in progress**;
+> distributed pre-training of a 7B+ LLM remains the target scenario, not the
+> current demo scale. Block authoring is Aura over the DPoS-elected authority set
+> with longest-chain fork choice and **no finality gadget** (probabilistic
+> finality; GRANDPA is future work).
+
 | Component | Status | Tests |
 |---|---|---|
 | `privacy/` — VSS, NIZK, modular secure aggregation, DP | Done | 69 (incl. VSS + Boudot `R_range`/`R_mod` + secure-agg round-trips) |

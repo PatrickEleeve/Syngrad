@@ -51,7 +51,7 @@ The blockchain layer provides the trust anchor for the entire system. It is impl
     \item[\texttt{dpos}] Manages delegate election via stake-weighted voting, round-robin block authoring among the top 21 delegates, and epoch transitions.
 \end{description}
 
-The chain uses GRANDPA for BFT finality and custom BABE-derived slot assignment for block production. The WASM runtime enables forkless upgrades, which is critical for a research chain where consensus parameters and verification logic evolve rapidly.
+The chain authors blocks with Aura slots over the DPoS-elected delegate set and selects the canonical chain by the longest-chain rule; the current implementation ships \emph{no finality gadget}, so blocks have probabilistic finality only. Integrating a deterministic BFT finality gadget (e.g.\ GRANDPA) is future work. The WASM runtime enables forkless upgrades, which is critical for a research chain where consensus parameters and verification logic evolve rapidly.
 
 \subsection{Layer 3: Coordination}
 

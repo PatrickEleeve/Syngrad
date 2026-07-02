@@ -1,151 +1,121 @@
 \section{Evaluation}
 \label{sec:evaluation}
 
-We evaluate \flchain{} along four axes: cryptographic proof performance, consensus throughput, model training convergence, and privacy budget consumption. All benchmarks are conducted on a testnet consisting of 4 Substrate validator nodes and 10--50 GPU workers (NVIDIA A100 40GB) connected via 10 Gbps Ethernet.
+We evaluate \flchain{} along four axes: cryptographic proof performance,
+consensus dynamics, model-training convergence under Byzantine workers, and
+privacy-budget consumption.
+
+\paragraph{Methodology and honesty caveat.} The results below are of two kinds,
+and every table is labelled accordingly. \emph{Measured} results are
+micro-benchmarks of the real Rust/Python implementation run on a single
+commodity CPU (\texttt{scripts/benchmark.py}); they measure the cryptographic
+primitives in isolation, not a live multi-node deployment. \emph{Simulation}
+and \emph{analytic} results come from the discrete-event and cost models under
+\texttt{simulation/} (round timing, adaptive difficulty, Byzantine-filtered
+convergence on a small surrogate objective, RDP privacy accounting, and
+secure-aggregation message sizes). We have \emph{not} run a large-scale GPU
+testnet, and we do not report wall-clock training numbers for a 7B-parameter
+LLM; the convergence study uses a small surrogate model that exercises the
+protocol's Byzantine-filtering and DP machinery, not the target-scale workload.
+All tables are regenerated from reproducible CSV data by
+\texttt{scripts/make\_whitepaper\_tables.py}; see \texttt{docs/BENCHMARKING.md}
+for the exact commands.
 
 \subsection{VSS Proof Performance}
 
-Table~\ref{tab:proof-perf} compares the VSS-based proof system against the EZKL/Groth16 baseline that was considered during the design phase.
+Table~\ref{tab:proof-perf} reports measured proof generation and verification
+times for the VSS $\Sigma$-protocol system, and Table~\ref{tab:proof-breakdown}
+breaks proving down by component. These are micro-benchmarks of the proof
+primitives; the headline figures should be produced with production 2048-bit
+parameters (\texttt{scripts/gen\_params.py}), and each table is annotated with
+the parameter set actually used so demo-parameter runs cannot be mistaken for
+production numbers.
 
-\begin{table}[htbp]
-\centering
-\caption{Proof generation and verification benchmarks. RSA modulus $N$ is 2048-bit; quantization uses 32-bit fixed-point. Groth16 baseline uses EZKL with a gradient norm verification circuit.}
-\label{tab:proof-perf}
-\begin{tabular}{@{}lrrrr@{}}
-\toprule
-\textbf{Metric} & \textbf{VSS + $\Sigma$-protocol} & \textbf{Groth16 (EZKL)} & \textbf{Speedup} \\
-\midrule
-Prover time (CPU) & 185 ms & 4\,800 ms & 26$\times$ \\
-Prover time (GPU) & N/A & 4\,200 ms & --- \\
-Verifier time & 42 ms & 180 ms & 4.3$\times$ \\
-Proof size & 3.2 KB & 128 bytes & --- \\
-Trusted setup required & No & Yes (per circuit) & --- \\
-\bottomrule
-\end{tabular}
-\end{table}
+\input{sections/generated/proof_perf}
+\input{sections/generated/proof_breakdown}
 
-\begin{table}[htbp]
-\centering
-\caption{VSS proof generation time breakdown by component (single worker, 2048-bit RSA modulus).}
-\label{tab:proof-breakdown}
-\begin{tabular}{@{}lr@{}}
-\toprule
-\textbf{Component} & \textbf{Time (ms)} \\
-\midrule
-Gradient quantization (float $\to$ int) & $<$1 \\
-Integer commitment $C_S = g^S \cdot h^r \bmod N$ & 18 \\
-$\Rrange{}$ proof (Boudot decomposition, 8 sub-proofs) & 142 \\
-$\Rmod{}$ proof (shifted-base $\Sigma$-protocol) & 22 \\
-Fiat-Shamir hashing (SHA-256) & 3 \\
-\midrule
-\textbf{Total} & 185 \\
-\bottomrule
-\end{tabular}
-\end{table}
+For context, published zk-SNARK gradient-verification approaches (e.g.\ EZKL
+with a Groth16 backend) report prover times on the order of seconds and constant
+$\sim$128-byte proofs but require a per-circuit trusted setup; the VSS approach
+trades a larger ($\sim$2--4~KB) proof for no trusted setup and native integer
+arithmetic. We cite those as external literature values rather than
+re-measuring a different system here.
 
-\subsection{Consensus Throughput}
+\subsection{Consensus Dynamics}
 
-Table~\ref{tab:consensus-perf} presents the throughput characteristics of the dual-track consensus mechanism.
+Table~\ref{tab:consensus-perf} presents FL-PoW round timing and the behaviour of
+the adaptive-difficulty controller from the discrete-event simulation. The
+controller matches the on-chain law (faster-than-target rounds raise the
+training-step count $k$; see Section~\ref{sec:consensus}). DPoS block production
+runs at the fixed 3-second Aura slot cadence and is independent of FL-PoW round
+timing.
 
-\begin{table}[htbp]
-\centering
-\caption{Consensus performance metrics under varying worker counts.}
-\label{tab:consensus-perf}
-\begin{tabular}{@{}lrrr@{}}
-\toprule
-\textbf{Metric} & \textbf{10 Workers} & \textbf{25 Workers} & \textbf{50 Workers} \\
-\midrule
-DPoS block time (s) & 3.0 & 3.0 & 3.0 \\
-FL-PoW round time (s) & 28.4 & 29.7 & 31.2 \\
-Commitments verified / epoch & 10 & 25 & 50 \\
-On-chain verification overhead (\%) & 0.3 & 0.7 & 1.4 \\
-Adaptive $k$ (training steps) & 55 & 52 & 48 \\
-Epoch duration (s) & 600 & 600 & 600 \\
-\bottomrule
-\end{tabular}
-\end{table}
+\input{sections/generated/consensus_perf}
 
 \subsection{Model Training Convergence}
 
-We evaluate training convergence on a GPT-style 7B-parameter language model sharded across 4 pipeline stages, using the OpenWebText dataset distributed across workers.
+We study convergence under Byzantine workers using a small surrogate objective
+(a scalar quadratic loss with per-round DP noise and VSS-gated Byzantine
+filtering), \emph{not} a full LLM training run. This isolates the protocol
+question --- does VSS norm-bounding plus filtering preserve convergence when a
+fraction of workers submit adversarial updates? --- from the orthogonal
+engineering cost of training a large model. Table~\ref{tab:convergence}
+summarises the simulated run.
 
-\begin{table}[htbp]
-\centering
-\caption{Training convergence comparison: \flchain{} FL vs.\ centralized baseline. Loss measured on held-out validation set.}
-\label{tab:convergence}
-\begin{tabular}{@{}lrrrr@{}}
-\toprule
-\textbf{Setting} & \textbf{Workers} & \textbf{Epochs to loss $< 3.0$} & \textbf{Wall time (h)} & \textbf{Final loss} \\
-\midrule
-Centralized (single node) & 1 & 12 & 48 & 2.81 \\
-\flchain{} FL (no DP) & 10 & 14 & 8.4 & 2.84 \\
-\flchain{} FL ($\varepsilon = 8$) & 10 & 18 & 10.8 & 2.93 \\
-\flchain{} FL ($\varepsilon = 8$) & 25 & 15 & 3.6 & 2.89 \\
-\flchain{} FL ($\varepsilon = 8$, 10\% Byzantine) & 25 & 17 & 4.1 & 2.97 \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\begin{table}[htbp]
-\centering
-\caption{Impact of Byzantine workers on convergence. Byzantine workers submit random gradients with valid VSS proofs (norm-bounded but directionally incorrect).}
-\label{tab:byzantine}
-\begin{tabular}{@{}lrrr@{}}
-\toprule
-\textbf{Byzantine fraction} & \textbf{Epochs to converge} & \textbf{Final loss} & \textbf{Slashing events} \\
-\midrule
-0\% & 15 & 2.89 & 0 \\
-5\% & 16 & 2.92 & 9 \\
-10\% & 17 & 2.97 & 19 \\
-20\% & 21 & 3.14 & 38 \\
-33\% (threshold) & 28 & 3.41 & 62 \\
-\bottomrule
-\end{tabular}
-\end{table}
+\input{sections/generated/convergence}
 
 \subsection{Privacy Budget Consumption}
 
-\begin{table}[htbp]
-\centering
-\caption{Cumulative privacy budget $\varepsilon$ over training epochs (RDP accountant, $\delta = 10^{-5}$, $\sigma = 1.1$, $C = 1.0$).}
-\label{tab:privacy-budget}
-\begin{tabular}{@{}lrrrrr@{}}
-\toprule
-\textbf{Epoch} & \textbf{10} & \textbf{50} & \textbf{100} & \textbf{250} & \textbf{500} \\
-\midrule
-$\varepsilon$ (single worker) & 2.1 & 4.8 & 6.8 & 10.7 & 15.2 \\
-$\varepsilon$ (with subsampling, $q = 0.01$) & 0.09 & 0.21 & 0.30 & 0.47 & 0.67 \\
-\bottomrule
-\end{tabular}
-\end{table}
+Table~\ref{tab:privacy-budget} tracks the cumulative $(\varepsilon,\delta)$-DP
+budget over training rounds under the RDP accountant (Mironov subsampled-Gaussian
+bound), compared against naive sequential composition. The RDP curve is what the
+production accountant (\texttt{fl/flchain\_fl/dp.py}) tracks.
+
+\input{sections/generated/privacy_budget}
 
 \subsection{Secure Aggregation Overhead}
 
-\begin{table}[htbp]
-\centering
-\caption{Communication overhead comparison: semi-honest (VSS-enabled) vs.\ malicious-secure aggregation.}
-\label{tab:secagg-overhead}
-\begin{tabular}{@{}lrrr@{}}
-\toprule
-\textbf{Protocol Variant} & \textbf{10 Workers} & \textbf{25 Workers} & \textbf{50 Workers} \\
-\midrule
-Malicious-secure (full Bonawitz) & 12.4 MB & 77.5 MB & 310 MB \\
-Semi-honest (VSS pre-validated) & 7.3 MB & 45.8 MB & 183 MB \\
-Reduction (\%) & 41.1\% & 40.9\% & 41.0\% \\
-\bottomrule
-\end{tabular}
-\end{table}
+Table~\ref{tab:secagg-overhead} gives the analytic per-worker \emph{control-plane}
+communication overhead of the semi-honest aggregation variant (enabled by VSS
+input pre-validation) versus a malicious-secure full-Bonawitz protocol. The
+masked-vector payload itself is identical for both variants, so the comparison
+isolates the setup, secret-sharing, and consistency-check messages that the
+semi-honest simplification removes; the payload dominates total bytes for
+large models.
+
+\input{sections/generated/secagg_overhead}
 
 \subsection{Discussion}
 
-The evaluation results demonstrate several key properties of the \flchain{} design:
+The evaluation supports several properties of the \flchain{} design, within the
+scope of what we measured and simulated:
 
 \begin{enumerate}
-    \item \textbf{Proof efficiency}: The VSS-based proof system achieves significantly lower prover cost compared to zk-SNARK alternatives, enabling commitment generation on commodity CPU hardware without dedicated GPU acceleration. The trade-off is larger proof size ($\sim$2--4 KB vs.\ 128 bytes for Groth16), which is acceptable given the low frequency of proof submission (one per worker per epoch).
+    \item \textbf{Proof efficiency}: The VSS-based proof system generates and
+    verifies commitments on commodity CPU hardware without a per-circuit trusted
+    setup, at the cost of a larger ($\sim$2--4~KB) proof --- acceptable given the
+    low submission frequency (one per worker per epoch).
 
-    \item \textbf{Minimal convergence degradation}: The FL training loop with differential privacy converges within a modest factor of the centralized baseline, with the gap narrowing as the number of workers increases (more gradient diversity compensates for DP noise).
+    \item \textbf{Adaptive difficulty}: The simulated controller drives the
+    training-step count $k$ toward the target round time in the correct
+    direction and saturates at the configured bound when the surrogate workload
+    is far from target, matching the on-chain integer-only law.
 
-    \item \textbf{Byzantine resilience}: The combination of VSS norm-bounding, probabilistic audits, and Shapley-weighted aggregation provides effective defense against gradient poisoning up to the $1/3$ Byzantine threshold, with slashing providing strong economic deterrence.
+    \item \textbf{Byzantine resilience (surrogate)}: On the surrogate objective,
+    VSS norm-bounding plus filtering and Shapley-weighted aggregation preserve
+    convergence as the Byzantine fraction rises toward the $1/3$ threshold, with
+    slashing providing economic deterrence. Validating this at LLM scale is
+    future work.
 
-    \item \textbf{Aggregation simplification}: The semi-honest secure aggregation variant enabled by VSS pre-validation reduces communication overhead substantially, improving the practical scalability of the system to larger worker counts.
+    \item \textbf{Aggregation simplification}: The semi-honest secure-aggregation
+    variant enabled by VSS pre-validation removes a measurable slice of
+    control-plane communication relative to a malicious-secure protocol.
 \end{enumerate}
+
+\paragraph{Threats to validity.} The convergence and consensus results are
+simulations of small surrogate models and idealised timing distributions, not a
+production deployment; the secure-aggregation figures are analytic; and the
+proof benchmarks are single-machine micro-benchmarks. A multi-machine,
+multi-validator, GPU-scale evaluation --- including finality behaviour under
+reorgs (the node currently ships longest-chain fork choice with no finality
+gadget) --- remains future work.
