@@ -219,8 +219,8 @@ fn slashing_escalates_and_tracks_history() {
 
 #[test]
 fn slash_burns_reserved_worker_bond_even_with_zero_reward_balance() {
-    use frame_support::traits::NamedReservableCurrency;
     use flchain_task_registry::WORKER_RESERVE_ID;
+    use frame_support::traits::NamedReservableCurrency;
 
     new_test_ext().execute_with(|| {
         // Register a worker: reserves the 1_000 bond under WORKER_RESERVE_ID.

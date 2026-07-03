@@ -271,7 +271,10 @@ mod tests {
         for &alpha in &[2.0f64, 5.0, 16.0] {
             let sub = RdpAccountant::subsampled_gaussian_rdp(alpha, sigma, 1.0);
             let gauss = RdpAccountant::gaussian_rdp(alpha, sigma);
-            assert!((sub - gauss).abs() < 1e-9, "alpha={alpha}: {sub} vs {gauss}");
+            assert!(
+                (sub - gauss).abs() < 1e-9,
+                "alpha={alpha}: {sub} vs {gauss}"
+            );
         }
     }
 }

@@ -508,10 +508,8 @@ pub mod pallet {
             // economic penalty (the slashed stake is burned). This is the fix for
             // "slashing only burns internal ledger balances → cheating is not
             // negative-EV".
-            let reserved = <T as Config>::Currency::reserved_balance_named(
-                &WORKER_RESERVE_ID,
-                &account,
-            );
+            let reserved =
+                <T as Config>::Currency::reserved_balance_named(&WORKER_RESERVE_ID, &account);
             if !reserved.is_zero() && outcome.applied_bps > 0 {
                 let fraction = Perbill::from_rational(outcome.applied_bps as u32, 10_000u32);
                 let stake_slash = fraction * reserved;

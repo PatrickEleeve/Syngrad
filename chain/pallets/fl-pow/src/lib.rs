@@ -598,7 +598,9 @@ pub mod pallet {
         /// `TooManyVerifiedCommitments`. Root-only: the off-chain aggregator
         /// must have already consumed the older epochs being pruned.
         #[pallet::call_index(5)]
-        #[pallet::weight(T::WeightInfo::prune_verified_commitments(T::MaxVerifiedCommitmentsPerTask::get()))]
+        #[pallet::weight(T::WeightInfo::prune_verified_commitments(
+            T::MaxVerifiedCommitmentsPerTask::get()
+        ))]
         pub fn prune_verified_commitments(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,

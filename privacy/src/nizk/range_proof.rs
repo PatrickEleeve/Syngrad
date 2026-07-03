@@ -603,7 +603,12 @@ fn derive_blinding(seed: &BigUint, domain: &[u8], index: usize) -> BigUint {
 /// so `z_r` would otherwise leak the commitment randomness. This concatenates
 /// enough SHA-256 blocks (each domain/seed/index/counter-bound) to reach
 /// `target_bits`, preserving deterministic derivation.
-fn derive_blinding_bits(seed: &BigUint, domain: &[u8], index: usize, target_bits: usize) -> BigUint {
+fn derive_blinding_bits(
+    seed: &BigUint,
+    domain: &[u8],
+    index: usize,
+    target_bits: usize,
+) -> BigUint {
     use crate::commitment::biguint_bytes;
     let seed_bytes = biguint_bytes(seed);
     let idx_bytes = (index as u64).to_be_bytes();
@@ -702,8 +707,14 @@ mod tests {
         // Within one 256-bit block of the requested width, and deterministic.
         assert!(blinding.bits() as usize + 256 >= target);
         assert!(blinding.bits() as usize <= target);
-        assert_eq!(blinding, derive_blinding_bits(&seed, b"aw_lower", 0, target));
-        assert_ne!(blinding, derive_blinding_bits(&seed, b"aw_lower", 1, target));
+        assert_eq!(
+            blinding,
+            derive_blinding_bits(&seed, b"aw_lower", 0, target)
+        );
+        assert_ne!(
+            blinding,
+            derive_blinding_bits(&seed, b"aw_lower", 1, target)
+        );
     }
 
     #[test]

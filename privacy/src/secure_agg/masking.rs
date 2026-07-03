@@ -240,7 +240,10 @@ pub fn derive_pairwise_mask_stream_seed(
         peer_worker_id,
         peer_public_key,
     );
-    let hkdf = Hkdf::<Sha256>::new(Some(b"flchain-secure-agg-mask-v1"), shared_secret.as_bytes());
+    let hkdf = Hkdf::<Sha256>::new(
+        Some(b"flchain-secure-agg-mask-v1"),
+        shared_secret.as_bytes(),
+    );
     let mut info = b"flchain-mask-stream-v1".to_vec();
     put_part(&mut info, &round.to_be_bytes());
     put_part(&mut info, &transcript);
