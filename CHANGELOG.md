@@ -6,6 +6,46 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Fixed — block production and multi-validator networking
+
+End-to-end validation of the node revealed that the chain never advanced past
+genesis and that the multi-validator topology could not form. Three defects,
+none caught by CI (which only runs `cargo check`/`clippy` and checks that RPC
+responds, never block height), are fixed and each verified against running
+nodes:
+
+- **The chain produced no blocks at all.** The node runs Aura authoring, but the
+  runtime's `SessionKeys` is a stub, so `sc_service`'s standard dev-key
+  insertion (`generate_initial_session_keys` → runtime `generate_session_keys`)
+  inserted nothing. A keyring authority (`--alice`/`--bob`) therefore started as
+  an AUTHORITY with an empty keystore and could never sign an Aura slot — every
+  node sat at `#0` forever (single-node, Docker, and multi-validator alike).
+  `service::new_full` now inserts the Aura authoring key from `config.dev_key_seed`
+  so keyring nodes author out of the box; production validators still supply
+  their own key via `flchain-node key insert --key-type aura`. Verified: a plain
+  `--alice` node now authors a block every ~3s. (`chain/node/src/service.rs`.)
+- **The `local` chain spec shipped an empty genesis.** `local_testnet_config`
+  called `.with_genesis_config_patch(...)` (Alice sudo, endowed balances, the
+  Alice/Bob/Charlie DPoS candidates) and then `.with_genesis_config_preset_name(...)`,
+  which overrode the patch with `RuntimeGenesisConfig::default()` — no sudo key,
+  no balances, no candidates. `local` thus had an empty active-delegate set (only
+  the single-Alice Aura fallback) and broken sudo/task bootstrap. Removed the
+  preset override so the patch is used (matching `development_config`). Verified
+  on a running `local` chain: `CandidateCount=3`, `Sudo.Key` set, three Aura
+  authorities, and Alice **and** Bob both author. (`chain/node/src/chain_spec.rs`.)
+- **The multi-validator bootnode peer id was wrong.** node-bob/charlie/dave
+  dialed `/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL`,
+  but that peer id does not correspond to any key the primary node uses (the
+  authoritative peer id for the well-known dev node key `0x0…01` is
+  `12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp`), and the primary ran
+  with `--unsafe-force-node-key-generation` (a random key) regardless. Corrected
+  the bootnode peer id and pinned the primary node key in
+  `docker/compose.lowmem.env` (the multi-node path via
+  `scripts/local_multinode_lowmem.sh`) so its peer id is deterministic and
+  matches. Verified: Bob connects and syncs from Alice. Updated the compose
+  header so the multi-validator usage is accurate.
+  (`docker/docker-compose.yml`, `docker/compose.lowmem.env`.)
+
 ## [v0.2.0] - 2026-07-01
 
 Security-hardening release: two full security-audit rounds, their follow-ups, and

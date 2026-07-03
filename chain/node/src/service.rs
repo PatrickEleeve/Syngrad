@@ -9,7 +9,11 @@ use sc_network::{
 };
 use sc_service::{Configuration, PartialComponents, TFullBackend, TFullClient, TaskManager};
 use sp_consensus_aura::sr25519::AuthorityPair as AuraPair;
+use sp_keystore::Keystore;
 use sp_runtime::traits::Block as BlockT;
+
+/// Aura keystore key type (`b"aura"`).
+const AURA_KEY_TYPE: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"aura");
 
 pub type Block = flchain_runtime::Block;
 pub type FullBackend = TFullBackend<Block>;
@@ -100,6 +104,26 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
         transaction_pool,
         ..
     } = new_partial(&config)?;
+
+    // The runtime exposes a stub `SessionKeys` implementation (there is no
+    // pallet-session), so `sc_service`'s standard dev-key insertion path
+    // (`generate_initial_session_keys` -> runtime `generate_session_keys`)
+    // inserts nothing. As a result a keyring authority (`--alice`, `--bob`,
+    // ...) starts as an AUTHORITY but with an empty keystore and can never sign
+    // an Aura slot, so the chain stays stuck at genesis. Insert the Aura
+    // authoring key derived from the dev seed here so keyring-based nodes author
+    // out of the box. Production validators supply their own key with
+    // `flchain-node key insert --key-type aura --suri <secret>`.
+    if let Some(seed) = config.dev_key_seed.as_ref() {
+        keystore_container
+            .keystore()
+            .sr25519_generate_new(AURA_KEY_TYPE, Some(seed.as_str()))
+            .map_err(|err| {
+                sc_service::Error::Other(format!(
+                    "failed to insert dev Aura key from seed {seed:?}: {err}"
+                ))
+            })?;
+    }
 
     let net_config =
         FullNetworkConfiguration::<Block, <Block as BlockT>::Hash, Litep2pNetworkBackend>::new(

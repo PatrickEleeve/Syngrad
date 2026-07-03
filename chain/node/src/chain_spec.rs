@@ -95,6 +95,11 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
                 ],
             },
         }))
-        .with_genesis_config_preset_name(sp_genesis_builder::LOCAL_TESTNET_RUNTIME_PRESET)
+        // NOTE: do NOT add `.with_genesis_config_preset_name(...)` here. The
+        // chain-spec builder keeps a single genesis source, so a preset call
+        // overrides the `with_genesis_config_patch` above and ships an empty
+        // `RuntimeGenesisConfig::default()` genesis (no sudo key, no balances, no
+        // DPoS candidates) — which left `local` with only the single-Alice Aura
+        // fallback and a broken sudo/task bootstrap.
         .build())
 }

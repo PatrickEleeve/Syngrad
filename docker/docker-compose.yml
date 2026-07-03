@@ -21,8 +21,17 @@ x-common-logging: &common-logging
 #   Single-node (default):
 #     docker compose up -d
 #
-#   Multi-validator (4 nodes):
-#     docker compose --profile multi-validator up -d
+#   Multi-validator (Alice + bob/charlie/dave):
+#     The additional validators bootstrap from the primary node via a fixed
+#     bootnode multiaddr, so the primary must run on the `local` chain spec with
+#     a pinned libp2p node key whose peer id matches that multiaddr. The
+#     supported entrypoint is scripts/local_multinode_lowmem.sh, which loads
+#     docker/compose.lowmem.env (it sets FLCHAIN_CHAIN_SPEC=local and pins the
+#     primary node key). To run the raw profile, pass that env file too:
+#       docker compose --env-file docker/compose.lowmem.env \
+#         --profile multi-validator up -d
+#     A bare `docker compose --profile multi-validator up` uses the single-node
+#     defaults (dev spec + random node key) and will NOT form a network.
 #
 #   Multi-worker:
 #     docker compose --profile multi-worker up -d
@@ -171,7 +180,7 @@ services:
       - "--base-path"
       - "/data"
       - "--bootnodes"
-      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
+      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp"
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
       FLCHAIN_NODE_EXTRA_ARGS: "--bob --unsafe-force-node-key-generation"
@@ -203,7 +212,7 @@ services:
       - "--base-path"
       - "/data"
       - "--bootnodes"
-      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
+      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp"
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
       FLCHAIN_NODE_EXTRA_ARGS: "--charlie --unsafe-force-node-key-generation"
@@ -235,7 +244,7 @@ services:
       - "--base-path"
       - "/data"
       - "--bootnodes"
-      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
+      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp"
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
       FLCHAIN_NODE_EXTRA_ARGS: "--dave --unsafe-force-node-key-generation"
