@@ -2,7 +2,7 @@ use crate as flchain_task_registry;
 
 use frame_support::{
     BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl,
-    traits::{ConstU16, ConstU32},
+    traits::{ConstU16, ConstU32, ConstU128},
 };
 use sp_runtime::BuildStorage;
 
@@ -16,6 +16,7 @@ type Block = frame_system::mocking::MockBlock<Test>;
 construct_runtime!(
     pub enum Test {
         System: frame_system,
+        Balances: pallet_balances,
         TaskRegistry: flchain_task_registry,
     }
 );
@@ -24,6 +25,16 @@ construct_runtime!(
 impl frame_system::Config for Test {
     type Block = Block;
     type AccountId = u64;
+    type AccountData = pallet_balances::AccountData<u128>;
+}
+
+#[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
+impl pallet_balances::Config for Test {
+    type Balance = u128;
+    type AccountStore = System;
+    type ExistentialDeposit = ConstU128<1>;
+    type ReserveIdentifier = [u8; 8];
+    type MaxReserves = ConstU32<8>;
 }
 
 impl crate::Config for Test {
@@ -32,6 +43,8 @@ impl crate::Config for Test {
     type MaxAssignmentsPerTask = ConstU32<8>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = frame_support::traits::ConstBool<true>;
+    type Currency = Balances;
+    type MinWorkerBond = ConstU128<1_000>;
 }
 
 fn v2_sketch_config() -> SketchConfig {
@@ -46,10 +59,18 @@ fn v2_sketch_config() -> SketchConfig {
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
-    frame_system::GenesisConfig::<Test>::default()
+    let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
-        .expect("mock storage")
-        .into()
+        .expect("mock storage");
+    // Fund the accounts used by the worker-registration tests so they can
+    // reserve the registration bond.
+    pallet_balances::GenesisConfig::<Test> {
+        balances: (1u64..=100).map(|a| (a, 1_000_000u128)).collect(),
+        ..Default::default()
+    }
+    .assimilate_storage(&mut storage)
+    .expect("balances genesis");
+    storage.into()
 }
 
 #[test]

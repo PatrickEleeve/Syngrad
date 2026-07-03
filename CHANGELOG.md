@@ -6,6 +6,111 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Fixed — block production and multi-validator networking
+
+End-to-end validation of the node revealed that the chain never advanced past
+genesis and that the multi-validator topology could not form. Three defects,
+none caught by CI (which only runs `cargo check`/`clippy` and checks that RPC
+responds, never block height), are fixed and each verified against running
+nodes:
+
+- **The chain produced no blocks at all.** The node runs Aura authoring, but the
+  runtime's `SessionKeys` is a stub, so `sc_service`'s standard dev-key
+  insertion (`generate_initial_session_keys` → runtime `generate_session_keys`)
+  inserted nothing. A keyring authority (`--alice`/`--bob`) therefore started as
+  an AUTHORITY with an empty keystore and could never sign an Aura slot — every
+  node sat at `#0` forever (single-node, Docker, and multi-validator alike).
+  `service::new_full` now inserts the Aura authoring key from `config.dev_key_seed`
+  so keyring nodes author out of the box; production validators still supply
+  their own key via `flchain-node key insert --key-type aura`. Verified: a plain
+  `--alice` node now authors a block every ~3s. (`chain/node/src/service.rs`.)
+- **The `local` chain spec shipped an empty genesis.** `local_testnet_config`
+  called `.with_genesis_config_patch(...)` (Alice sudo, endowed balances, the
+  Alice/Bob/Charlie DPoS candidates) and then `.with_genesis_config_preset_name(...)`,
+  which overrode the patch with `RuntimeGenesisConfig::default()` — no sudo key,
+  no balances, no candidates. `local` thus had an empty active-delegate set (only
+  the single-Alice Aura fallback) and broken sudo/task bootstrap. Removed the
+  preset override so the patch is used (matching `development_config`). Verified
+  on a running `local` chain: `CandidateCount=3`, `Sudo.Key` set, three Aura
+  authorities, and Alice **and** Bob both author. (`chain/node/src/chain_spec.rs`.)
+- **The multi-validator bootnode peer id was wrong.** node-bob/charlie/dave
+  dialed `/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL`,
+  but that peer id does not correspond to any key the primary node uses (the
+  authoritative peer id for the well-known dev node key `0x0…01` is
+  `12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp`), and the primary ran
+  with `--unsafe-force-node-key-generation` (a random key) regardless. Corrected
+  the bootnode peer id and pinned the primary node key in
+  `docker/compose.lowmem.env` (the multi-node path via
+  `scripts/local_multinode_lowmem.sh`) so its peer id is deterministic and
+  matches. Verified: Bob connects and syncs from Alice. Updated the compose
+  header so the multi-validator usage is accurate.
+  (`docker/docker-compose.yml`, `docker/compose.lowmem.env`.)
+
+### Project-status review remediation
+
+(See `docs/` and the plan.) Runtime
+`spec_version` bumped to **5**. **Genesis-breaking**: the local/dev chain genesis
+changed (fl-pow genesis flag, worker bond) — wipe volumes (`docker compose down
+-v`) before restarting an existing chain.
+
+### Docs honesty & reproducible evaluation
+
+- Corrected every "GRANDPA / BFT / instant finality" claim across `docs/`,
+  the whitepaper, `CLAUDE.md`, `AGENTS.md`, and the chain READMEs: the node is
+  Aura over DPoS-elected authorities + longest-chain fork choice with **no
+  finality gadget** (probabilistic finality; GRANDPA is future work).
+- Rewrote the whitepaper evaluation section: removed the fabricated
+  A100/OpenWebText/7B "measurements"; tables are now generated from reproducible
+  CSVs (`scripts/make_whitepaper_tables.py`) and labelled measured / simulation /
+  analytic. Added `scripts/gen_params.py`, `--csv` to all simulations, a new
+  `simulation/sim_secagg_overhead.py`, and fixed `scripts/benchmark.py` (e2e
+  duplicate-worker crash, `--params-file`, component breakdown). Fixed an
+  inverted adaptive-difficulty law in `simulation/sim_consensus.py`.
+
+### Runnability (single machine)
+
+- Fixed `chain_spec.rs` local preset that discarded the genesis patch (no
+  authorities/funds). Implemented `SessionKeys::generate_session_keys` (Aura
+  sr25519 keygen) so `--alice` / `key insert` / `author_rotateKeys` work.
+- Made the insecure-demo-params policy a **genesis flag** (`fl-pow`), so dev/local
+  chains accept demo params (smoke works without minutes-long RSA generation)
+  while production stays strict.
+- Fixed the multi-validator Docker Compose topology (unified chain spec, fixed
+  primary node key matching the bootnode peer id, env-driven bootnode).
+- Consistent public-params pipeline (`gen_params` JSON → `deploy_task
+  --params-file` → aggregator `FLCHAIN_PARAMS_FILE` → worker chain-first with
+  `params_id` cross-check); added `chain_pubkey` to worker registration so a
+  substrate-backed worker's `proof_worker` matches without the escape hatch.
+
+### Security hardening
+
+- **ZK hiding**: widened the range/mod-proof first-move blindings to
+  `rsa_bits+512` (was a single 256-bit hash) so responses no longer leak the
+  commitment randomness (Appendix A Theorem 3).
+- **Rust RDP accountant** now uses the full Mironov subsampled-Gaussian binomial
+  bound (matching the Python accountant) instead of the under-counting
+  leading-order term; added cross-language parity tests.
+- **Real stake & slashing**: workers reserve a bond (`NamedReservableCurrency`,
+  reserve id `flworker`) at registration; the rewards pallet slashes/burns the
+  reserved stake proportionally, so cheating is negative-EV even at zero reward
+  balance.
+- **Audit-selection entropy** delayed by `AuditEntropyDelayBlocks` (default 5)
+  and folded from several recent block hashes (documented residual trust).
+- **FL-PoW weights** behind a `WeightInfo` trait with a realistic conservative
+  `submit_commitment` weight (was a hardcoded 2 ms that under-counted the NIZK
+  verification and enabled block-stuffing).
+
+### V2 vector aggregation (foundations)
+
+- Per-coordinate secure-aggregation mask stream (`privacy` masking.rs +
+  `mask_vector` / `derive_x25519_mask_stream` PyO3 bindings), keyed to the global
+  coordinate index so chunk boundaries do not shift masks.
+- FL-side building blocks: `model_vector.py` (deterministic flatten / unflatten /
+  apply_mean_delta), vector quantization + L2 clipping in `gradient_quantizer.py`,
+  and Rust-backed `DHMaskingProtocol.mask_vector`. The full gRPC round-driver
+  closed loop (unmask → sketch-verify → model update → checkpoint redistribution)
+  and the multi-machine topology remain in progress.
+
 ## [v0.2.0] - 2026-07-01
 
 Security-hardening release: two full security-audit rounds, their follow-ups, and

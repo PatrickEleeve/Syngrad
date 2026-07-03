@@ -16,12 +16,12 @@ use privacy_crate::nizk::{AuxiliaryCommitment, SquareProof};
 use privacy_crate::{
     DealerInfo, DroppedWorker, IntegerCommitment, KeyShare, ModProof, ProofContext, PublicParams,
     RangeProof, RdpAccountant, ShardShare, SignedKeyShare, VssBundle, commit_integer,
-    derive_pairwise_mask, derive_pairwise_mask_with_context, generate_dh_keypair,
-    generate_identity_keypair, generate_mod_proof, generate_range_proof, identity_public_key,
-    minimum_threshold, prove_secret, prove_secret_with_context, reconstruct_dropped_key,
-    reconstruct_master_secret, reconstruct_secret, recover_aggregate, sign_key_shares,
-    split_secret, verify_bundle, verify_bundle_with_context, verify_key_share, verify_mod_proof,
-    verify_range_proof,
+    derive_pairwise_mask, derive_pairwise_mask_stream, derive_pairwise_mask_with_context,
+    generate_dh_keypair, generate_identity_keypair, generate_mod_proof, generate_range_proof,
+    identity_public_key, mask_vector_mod, minimum_threshold, prove_secret,
+    prove_secret_with_context, reconstruct_dropped_key, reconstruct_master_secret,
+    reconstruct_secret, recover_aggregate, sign_key_shares, split_secret, verify_bundle,
+    verify_bundle_with_context, verify_key_share, verify_mod_proof, verify_range_proof,
 };
 
 // ---------------------------------------------------------------------------
@@ -1004,6 +1004,95 @@ fn py_derive_x25519_mask_for_pair(
     .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
+/// Mask a vector of quantized coordinates against every peer over Z_{2^k}.
+/// `peer_public_keys` maps peer worker id -> 32-byte X25519 public key.
+#[pyfunction(name = "mask_vector")]
+#[pyo3(signature = (
+    values,
+    worker_id,
+    private_key,
+    own_public_key,
+    peer_public_keys,
+    round_id,
+    start_index = 0,
+    mask_modulus_bits = 64,
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_mask_vector(
+    values: Vec<i64>,
+    worker_id: &str,
+    private_key: &Bound<'_, PyBytes>,
+    own_public_key: &Bound<'_, PyBytes>,
+    peer_public_keys: HashMap<String, Py<PyBytes>>,
+    round_id: u64,
+    start_index: u64,
+    mask_modulus_bits: u32,
+    py: Python<'_>,
+) -> PyResult<Vec<i64>> {
+    let private_key = extract_32_bytes(private_key, "private_key")?;
+    let own_public_key = extract_32_bytes(own_public_key, "own_public_key")?;
+    let mut peers: HashMap<String, [u8; 32]> = HashMap::with_capacity(peer_public_keys.len());
+    for (peer_id, pk) in peer_public_keys {
+        let bound = pk.bind(py);
+        peers.insert(peer_id, extract_32_bytes(bound, "peer_public_key")?);
+    }
+    mask_vector_mod(
+        &values,
+        worker_id,
+        &private_key,
+        &own_public_key,
+        &peers,
+        round_id,
+        start_index,
+        mask_modulus_bits,
+    )
+    .map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
+/// Re-derive `count` consecutive pairwise masks for a pair/round starting at
+/// `start_index`. Used by the aggregator's dropout recovery once a dropped
+/// worker's X25519 private key has been reconstructed from Shamir shares.
+#[pyfunction(name = "derive_x25519_mask_stream")]
+#[pyo3(signature = (
+    private_key,
+    own_worker_id,
+    own_public_key,
+    peer_worker_id,
+    peer_public_key,
+    round_id,
+    start_index,
+    count,
+    mask_modulus_bits = 64,
+))]
+#[allow(clippy::too_many_arguments)]
+fn py_derive_x25519_mask_stream(
+    private_key: &Bound<'_, PyBytes>,
+    own_worker_id: &str,
+    own_public_key: &Bound<'_, PyBytes>,
+    peer_worker_id: &str,
+    peer_public_key: &Bound<'_, PyBytes>,
+    round_id: u64,
+    start_index: u64,
+    count: usize,
+    mask_modulus_bits: u32,
+) -> PyResult<Vec<u64>> {
+    let private_key = extract_32_bytes(private_key, "private_key")?;
+    let own_public_key = extract_32_bytes(own_public_key, "own_public_key")?;
+    let peer_public_key = extract_32_bytes(peer_public_key, "peer_public_key")?;
+    derive_pairwise_mask_stream(
+        &private_key,
+        own_worker_id,
+        &own_public_key,
+        peer_worker_id,
+        &peer_public_key,
+        round_id,
+        start_index,
+        count,
+        mask_modulus_bits,
+    )
+    .map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
 // ---------------------------------------------------------------------------
 // Threshold dropout recovery (PyO3 surface)
 // ---------------------------------------------------------------------------
@@ -1208,6 +1297,8 @@ fn flchain_privacy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_generate_x25519_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_x25519_mask, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_x25519_mask_for_pair, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mask_vector, m)?)?;
+    m.add_function(wrap_pyfunction!(py_derive_x25519_mask_stream, m)?)?;
 
     // Threshold dropout recovery
     m.add_function(wrap_pyfunction!(py_minimum_threshold, m)?)?;

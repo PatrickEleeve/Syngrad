@@ -136,6 +136,7 @@ class AggregatorClient:
         worker_id: str,
         epoch: int,
         *,
+        chain_pubkey: bytes = b"",
         gpu_memory_gb: int = 16,
         bandwidth_mbps: int = 1_000,
         reliability_bps: int = 9_500,
@@ -145,6 +146,7 @@ class AggregatorClient:
         request = worker_pb2.WorkerRegisterRequest(
             worker_id=worker_id,
             epoch=epoch,
+            chain_pubkey=bytes(chain_pubkey),
             capability=flchain_pb2.WorkerCapability(
                 worker_id=worker_id,
                 gpu_memory_gb=gpu_memory_gb,
@@ -1149,6 +1151,19 @@ def main() -> int:
     if hasattr(chain_client, "wait_until_ready"):
         chain_client.wait_until_ready(timeout=chain_ready_timeout)
     worker = FLWorker(config=config, chain_client=chain_client)
+
+    # Prefer the on-chain public parameters when available so the worker proves
+    # against exactly what validators verify. Falls back to whatever the worker
+    # bootstrapped (Register-response params are cross-checked below).
+    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+    if hasattr(chain_client, "get_public_params"):
+        try:
+            chain_params = chain_client.get_public_params(config.chain.task_id)
+        except Exception:
+            chain_params = None
+        if chain_params is not None:
+            chain_params.validate(allow_insecure_demo=(deployment_mode != "production"))
+            worker.update_public_params(chain_params)
     trainer = build_demo_trainer(
         batch_size=config.worker.batch_size,
         max_grad_norm=config.privacy.max_gradient_norm,
@@ -1186,10 +1201,24 @@ def main() -> int:
                 registration = aggregator_client.register_worker(
                     config.worker.worker_id,
                     epoch,
+                    # Bind the aggregator's expected proof_worker to the same
+                    # identity the on-chain commitment uses (sr25519 pubkey for
+                    # the substrate backend, ascii worker_id for in-memory).
+                    chain_pubkey=chain_client.proof_worker_bytes(config.worker.worker_id),
                 )
                 peer_worker_ids = list(registration.peer_worker_ids)
                 if registration.public_params.crt_primes:
-                    worker.update_public_params(_public_params_from_proto(registration.public_params))
+                    reg_params = _public_params_from_proto(registration.public_params)
+                    # Cross-check against the chain-derived params: a mismatch
+                    # means the aggregator and chain disagree on the group, which
+                    # would make every proof fail on-chain. Fail fast instead.
+                    if reg_params.params_id() != worker.params.params_id():
+                        raise RuntimeError(
+                            "aggregator public params do not match chain params "
+                            f"(params_id {reg_params.params_id().hex()} != "
+                            f"{worker.params.params_id().hex()})"
+                        )
+                    worker.update_public_params(reg_params)
                 if aggregator_client.secure_agg_protocol == "dh":
                     aggregator_client.share_key(config.worker.worker_id, epoch)
                 registered_epoch = epoch

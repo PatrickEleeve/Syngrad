@@ -26,6 +26,15 @@ pub type TrainingTaskOf<T> = TrainingTaskData<ModelNameOf<T>, CrtPrimesOf<T>>;
 pub type WorkerCapabilityOf<T> = WorkerCapabilityData<<T as frame_system::Config>::AccountId>;
 pub type ShardAssignmentOf<T> = ShardAssignmentData<<T as frame_system::Config>::AccountId>;
 
+/// Named-reserve identifier for the worker registration bond. The rewards pallet
+/// slashes this same named reserve, so a caught worker actually loses stake.
+pub const WORKER_RESERVE_ID: [u8; 8] = *b"flworker";
+
+/// Balance type of the pallet's staking currency.
+pub type BalanceOf<T> = <<T as pallet::Config>::Currency as frame_support::traits::Currency<
+    <T as frame_system::Config>::AccountId,
+>>::Balance;
+
 #[derive(Clone, Eq, PartialEq, Encode, Decode, DecodeWithMemTracking, TypeInfo, RuntimeDebug)]
 pub struct CreateTaskParams<Name, Primes> {
     pub epoch: u32,
@@ -47,7 +56,8 @@ pub mod pallet {
 
     use super::{
         CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData, ShardAssignmentOf, SketchConfig,
-        TaskId, TaskStatus, TrainingTaskOf, VerificationProfile, WorkerCapabilityOf, assign_shards,
+        TaskId, TaskStatus, TrainingTaskOf, VerificationProfile, WORKER_RESERVE_ID,
+        WorkerCapabilityOf, assign_shards,
     };
 
     const EPOCH_OBSERVER_TASK_LIMIT: u32 = 1;
@@ -76,6 +86,19 @@ pub mod pallet {
         /// enable it for backwards-compatible VSS-only flows.
         #[pallet::constant]
         type AllowV1Tasks: Get<bool>;
+
+        /// Staking currency for the worker registration bond. Must support named
+        /// reserves so the rewards pallet can slash the bond specifically.
+        type Currency: frame_support::traits::NamedReservableCurrency<
+                Self::AccountId,
+                ReserveIdentifier = [u8; 8],
+            >;
+
+        /// Bond a worker must reserve at registration. Reserved under
+        /// [`WORKER_RESERVE_ID`] and slashable on audit failure / misbehaviour,
+        /// so cheating is negative-EV even for a worker with no reward balance.
+        #[pallet::constant]
+        type MinWorkerBond: Get<super::BalanceOf<Self>>;
     }
 
     #[pallet::pallet]
@@ -144,6 +167,9 @@ pub mod pallet {
             account: T::AccountId,
             active: bool,
         },
+        WorkerDeregistered {
+            account: T::AccountId,
+        },
         TaskCreated {
             task_id: TaskId,
             num_shards: u16,
@@ -177,6 +203,10 @@ pub mod pallet {
         SketchConfigMissing,
         SketchConfigUnexpected,
         InvalidSketchConfig,
+        /// The worker could not reserve the required registration bond.
+        InsufficientBond,
+        /// Deregistration was attempted for an account with no active worker.
+        WorkerNotRegistered,
     }
 
     #[pallet::call]
@@ -193,6 +223,17 @@ pub mod pallet {
             let who = ensure_signed(origin)?;
             ensure!(reliability_bps <= 10_000, Error::<T>::InvalidReliability);
             ensure!(max_concurrent_shards > 0, Error::<T>::InvalidShardCapacity);
+
+            // Reserve the registration bond (idempotent: only on first
+            // registration, when no capabilities record exists yet).
+            if !WorkerCapabilities::<T>::contains_key(&who) {
+                <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
+                    &WORKER_RESERVE_ID,
+                    &who,
+                    T::MinWorkerBond::get(),
+                )
+                .map_err(|_| Error::<T>::InsufficientBond)?;
+            }
 
             ActiveWorkers::<T>::try_mutate(|workers| -> DispatchResult {
                 if !workers.contains(&who) {
@@ -372,6 +413,39 @@ pub mod pallet {
         ) -> DispatchResult {
             ensure_root(origin)?;
             Self::auto_assign_pending_tasks_bounded(epoch, max_tasks);
+            Ok(())
+        }
+
+        /// Deregister the caller and return any remaining registration bond.
+        ///
+        /// NOTE: this unreserves immediately. Production deployments should gate
+        /// deregistration behind an unbonding delay and a "no pending audits"
+        /// check so a worker cannot dodge a pending slash by unbonding first;
+        /// that cooldown is future operational work. The bond that remains here
+        /// is whatever the rewards pallet has not already slashed.
+        #[pallet::call_index(6)]
+        #[pallet::weight(Weight::from_parts(40_000, 0))]
+        pub fn deregister_worker(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(
+                WorkerCapabilities::<T>::contains_key(&who),
+                Error::<T>::WorkerNotRegistered
+            );
+
+            ActiveWorkers::<T>::mutate(|workers| {
+                if let Some(index) = workers.iter().position(|worker| worker == &who) {
+                    workers.remove(index);
+                }
+            });
+            WorkerCapabilities::<T>::remove(&who);
+            let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&WORKER_RESERVE_ID, &who);
+            let _ = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::unreserve_named(&WORKER_RESERVE_ID, &who, reserved);
+
+            Self::deposit_event(Event::WorkerDeregistered { account: who });
             Ok(())
         }
     }

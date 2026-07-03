@@ -15,6 +15,7 @@ sp-std.workspace = true
 
 [dev-dependencies]
 sp-io.workspace = true
+pallet-balances = { workspace = true, features = ["std"] }
 
 [features]
 default = ["std"]

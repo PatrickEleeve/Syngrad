@@ -112,7 +112,7 @@ services:
     <<: *node-common
     command:
       - "--chain"
-      - "${FLCHAIN_CHAIN_SPEC:-dev}"
+      - "${FLCHAIN_CHAIN_SPEC:-local}"
       - "--name"
       - "${FLCHAIN_NODE_NAME:-flchain-node-1}"
       - "--rpc-external"
@@ -134,7 +134,13 @@ services:
       FLCHAIN_P2P_BIND_HOST: ${FLCHAIN_P2P_BIND_HOST:-127.0.0.1}
       FLCHAIN_NODE_PROMETHEUS_BIND_HOST: ${FLCHAIN_NODE_PROMETHEUS_BIND_HOST:-127.0.0.1}
       FLCHAIN_ALLOW_PUBLIC_BIND: ${FLCHAIN_ALLOW_PUBLIC_BIND:-0}
-      FLCHAIN_NODE_EXTRA_ARGS: ${FLCHAIN_NODE_EXTRA_ARGS:---alice --unsafe-force-node-key-generation}
+      # Fixed node key so the peer id is deterministic and matches the bootnode
+      # multiaddr the other validators dial. 0x0000..0001 is Substrate's
+      # well-known dev node key whose peer id is
+      # 12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp (see node-bob/charlie
+      # --bootnodes). --alice loads the Aura key matching the `local` genesis
+      # authority set (Alice/Bob/Charlie). Dev keys — do NOT use in production.
+      FLCHAIN_NODE_EXTRA_ARGS: ${FLCHAIN_NODE_EXTRA_ARGS:---alice --node-key 0000000000000000000000000000000000000000000000000000000000000001}
     ports:
       - "${FLCHAIN_RPC_BIND_HOST:-127.0.0.1}:${FLCHAIN_RPC_PORT:-9944}:9944"
       - "${FLCHAIN_P2P_BIND_HOST:-127.0.0.1}:${FLCHAIN_P2P_PORT:-30333}:30333"
@@ -157,7 +163,7 @@ services:
     profiles: ["multi-validator"]
     command:
       - "--chain"
-      - "local"
+      - "${FLCHAIN_CHAIN_SPEC:-local}"
       - "--name"
       - "flchain-node-bob"
       - "--rpc-external"
@@ -171,10 +177,10 @@ services:
       - "--base-path"
       - "/data"
       - "--bootnodes"
-      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
+      - "${FLCHAIN_BOOTNODE:-/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp}"
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
-      FLCHAIN_NODE_EXTRA_ARGS: "--bob --unsafe-force-node-key-generation"
+      FLCHAIN_NODE_EXTRA_ARGS: "--bob --node-key 0000000000000000000000000000000000000000000000000000000000000002"
     ports:
       - "127.0.0.1:9945:9945"
       - "127.0.0.1:30334:30334"
@@ -189,7 +195,7 @@ services:
     profiles: ["multi-validator"]
     command:
       - "--chain"
-      - "local"
+      - "${FLCHAIN_CHAIN_SPEC:-local}"
       - "--name"
       - "flchain-node-charlie"
       - "--rpc-external"
@@ -203,10 +209,10 @@ services:
       - "--base-path"
       - "/data"
       - "--bootnodes"
-      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
+      - "${FLCHAIN_BOOTNODE:-/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp}"
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
-      FLCHAIN_NODE_EXTRA_ARGS: "--charlie --unsafe-force-node-key-generation"
+      FLCHAIN_NODE_EXTRA_ARGS: "--charlie --node-key 0000000000000000000000000000000000000000000000000000000000000003"
     ports:
       - "127.0.0.1:9946:9946"
       - "127.0.0.1:30335:30335"
@@ -221,7 +227,7 @@ services:
     profiles: ["multi-validator"]
     command:
       - "--chain"
-      - "local"
+      - "${FLCHAIN_CHAIN_SPEC:-local}"
       - "--name"
       - "flchain-node-dave"
       - "--rpc-external"
@@ -235,10 +241,12 @@ services:
       - "--base-path"
       - "/data"
       - "--bootnodes"
-      - "/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCZXwDxQMrnShe1NZJhQL"
+      - "${FLCHAIN_BOOTNODE:-/dns/node/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp}"
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
-      FLCHAIN_NODE_EXTRA_ARGS: "--dave --unsafe-force-node-key-generation"
+      # Dave is a non-authority full node (not in the `local` genesis DPoS set);
+      # it syncs and can serve RPC but does not author blocks.
+      FLCHAIN_NODE_EXTRA_ARGS: "--dave --node-key 0000000000000000000000000000000000000000000000000000000000000004"
     ports:
       - "127.0.0.1:9947:9947"
       - "127.0.0.1:30336:30336"

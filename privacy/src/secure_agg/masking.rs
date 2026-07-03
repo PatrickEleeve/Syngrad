@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use hkdf::Hkdf;
 use rand::TryRngCore;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -205,6 +205,138 @@ pub fn mask_scalar_mod(
     }
 
     Ok(center_lift(acc, mask_modulus_bits))
+}
+
+// ---------------------------------------------------------------------------
+// Vector masking (V2): a per-coordinate mask STREAM keyed to the global
+// coordinate index, so chunk boundaries do not affect which mask lands on which
+// coordinate. Each pairwise (round) derives a 32-byte HKDF stream seed once, and
+// coordinate `i`'s mask is trunc_k(SHA256("...coord" || seed || u64_be(i))).
+// ---------------------------------------------------------------------------
+
+/// Derive the 32-byte pairwise mask-stream seed for a `(pair, round)`, from
+/// which per-coordinate masks are expanded. Validates the pair and that the
+/// private key matches `own_public_key`.
+pub fn derive_pairwise_mask_stream_seed(
+    private_key: &[u8; 32],
+    own_worker_id: &str,
+    own_public_key: &[u8; 32],
+    peer_worker_id: &str,
+    peer_public_key: &[u8; 32],
+    round: u64,
+) -> Result<[u8; 32], SecureAggError> {
+    if own_worker_id.is_empty() || peer_worker_id.is_empty() || own_worker_id == peer_worker_id {
+        return Err(SecureAggError::InvalidParticipantPair);
+    }
+    if public_key_from_private(private_key) != *own_public_key {
+        return Err(SecureAggError::KeyMismatch(own_worker_id.to_string()));
+    }
+    let secret = StaticSecret::from(*private_key);
+    let peer = PublicKey::from(*peer_public_key);
+    let shared_secret = secret.diffie_hellman(&peer);
+    let transcript = pair_context_transcript(
+        own_worker_id,
+        own_public_key,
+        peer_worker_id,
+        peer_public_key,
+    );
+    let hkdf = Hkdf::<Sha256>::new(
+        Some(b"flchain-secure-agg-mask-v1"),
+        shared_secret.as_bytes(),
+    );
+    let mut info = b"flchain-mask-stream-v1".to_vec();
+    put_part(&mut info, &round.to_be_bytes());
+    put_part(&mut info, &transcript);
+    let mut seed = [0u8; 32];
+    hkdf.expand(&info, &mut seed)
+        .map_err(|_| SecureAggError::InvalidMaskBytes)?;
+    Ok(seed)
+}
+
+/// Expand the coordinate `index`'s `mask_bytes`-wide mask from a stream seed.
+pub fn stream_mask_at(seed: &[u8; 32], index: u64, mask_bytes: usize) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"flchain-mask-stream-coord-v1");
+    hasher.update(seed);
+    hasher.update(index.to_be_bytes());
+    let digest = hasher.finalize();
+    let mut truncated = [0u8; 8];
+    let mask_bytes = mask_bytes.clamp(1, 8);
+    truncated[(8 - mask_bytes)..].copy_from_slice(&digest[..mask_bytes]);
+    u64::from_be_bytes(truncated)
+}
+
+/// Derive `count` consecutive pairwise masks starting at global coordinate
+/// `start_index` for a `(pair, round)`.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_pairwise_mask_stream(
+    private_key: &[u8; 32],
+    own_worker_id: &str,
+    own_public_key: &[u8; 32],
+    peer_worker_id: &str,
+    peer_public_key: &[u8; 32],
+    round: u64,
+    start_index: u64,
+    count: usize,
+    mask_modulus_bits: u32,
+) -> Result<Vec<u64>, SecureAggError> {
+    let mask_bytes = mask_bytes_for_modulus(mask_modulus_bits);
+    let seed = derive_pairwise_mask_stream_seed(
+        private_key,
+        own_worker_id,
+        own_public_key,
+        peer_worker_id,
+        peer_public_key,
+        round,
+    )?;
+    Ok((0..count as u64)
+        .map(|i| stream_mask_at(&seed, start_index + i, mask_bytes))
+        .collect())
+}
+
+/// Mask a vector of quantized coordinate `values` against every peer over the
+/// output group `Z_{2^mask_modulus_bits}`. Coordinate `i`'s masks use global
+/// index `start_index + i`, and are added (`own_id < peer_id`) or subtracted mod
+/// `2^k`, so the pairwise masks cancel when all participants' masked vectors are
+/// summed coordinate-wise.
+#[allow(clippy::too_many_arguments)]
+pub fn mask_vector_mod(
+    values: &[i64],
+    worker_id: &str,
+    private_key: &[u8; 32],
+    own_public_key: &[u8; 32],
+    peer_keys: &HashMap<String, [u8; 32]>,
+    round: u64,
+    start_index: u64,
+    mask_modulus_bits: u32,
+) -> Result<Vec<i64>, SecureAggError> {
+    let mask_bytes = mask_bytes_for_modulus(mask_modulus_bits);
+    let mut acc: Vec<u64> = values.iter().map(|&v| v as u64).collect();
+
+    for (peer_id, peer_public_key) in peer_keys {
+        let seed = derive_pairwise_mask_stream_seed(
+            private_key,
+            worker_id,
+            own_public_key,
+            peer_id,
+            peer_public_key,
+            round,
+        )?;
+        let add = worker_id < peer_id.as_str();
+        for (i, slot) in acc.iter_mut().enumerate() {
+            let mask = stream_mask_at(&seed, start_index + i as u64, mask_bytes);
+            *slot = if add {
+                slot.wrapping_add(mask)
+            } else {
+                slot.wrapping_sub(mask)
+            };
+        }
+    }
+
+    Ok(acc
+        .iter()
+        .map(|&a| center_lift(a, mask_modulus_bits))
+        .collect())
 }
 
 fn expand_mask(

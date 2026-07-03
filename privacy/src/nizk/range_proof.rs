@@ -393,6 +393,8 @@ pub fn try_generate_range_proof_with_context(
         return None;
     }
 
+    let blind_bits = range_blinding_bits(params);
+
     // --- Lower bound: S = w1^2 + w2^2 + w3^2 + w4^2 ---
     let lower_squares = four_square_decompose(witness_value)?;
     let lower_blindings = split_blinding(randomness, blinding, b"r_lower");
@@ -403,8 +405,8 @@ pub fn try_generate_range_proof_with_context(
         .enumerate()
         .map(|(i, w_j)| {
             let r_j = lower_blindings[i].clone();
-            let alpha_w = derive_blinding(randomness, b"aw_lower", i);
-            let alpha_r = derive_blinding(blinding, b"ar_lower", i);
+            let alpha_w = derive_blinding_bits(randomness, b"aw_lower", i, blind_bits);
+            let alpha_r = derive_blinding_bits(blinding, b"ar_lower", i, blind_bits);
 
             let (e_val, square_proof) = generate_square_proof(
                 params,
@@ -436,8 +438,8 @@ pub fn try_generate_range_proof_with_context(
         .enumerate()
         .map(|(i, w_j)| {
             let r_j = upper_blindings[i].clone();
-            let alpha_w = derive_blinding(randomness, b"aw_upper", i);
-            let alpha_r = derive_blinding(blinding, b"ar_upper", i);
+            let alpha_w = derive_blinding_bits(randomness, b"aw_upper", i, blind_bits);
+            let alpha_r = derive_blinding_bits(blinding, b"ar_upper", i, blind_bits);
 
             let (e_val, square_proof) = generate_square_proof(
                 params,
@@ -579,12 +581,57 @@ pub fn verify_range_proof_with_context(
 // Blinding derivation helpers
 // ---------------------------------------------------------------------------
 
-/// Derive a blinding value from seed material and an index.
+/// Derive a 256-bit blinding value from seed material and an index.
+///
+/// Used only for `split_blinding`, where each candidate is subsequently reduced
+/// modulo the remaining budget, so 256 bits of entropy is sufficient.
 fn derive_blinding(seed: &BigUint, domain: &[u8], index: usize) -> BigUint {
     use crate::commitment::biguint_bytes;
     let seed_bytes = biguint_bytes(seed);
     let idx_bytes = (index as u64).to_be_bytes();
     hash_to_biguint(&[domain, &seed_bytes, &idx_bytes])
+}
+
+/// Derive a `target_bits`-wide blinding via counter-mode SHA-256 expansion.
+///
+/// The Schnorr-style responses are computed over the integers as
+/// `z = alpha + challenge * secret`. For the transcript to be statistically
+/// hiding (the zero-knowledge property, Theorem 3), the first-move blinding
+/// `alpha` must exceed `challenge * secret` by a statistical-security margin.
+/// A single SHA-256 (256 bits) is far too small to mask `challenge * r_e`, where
+/// `r_e` can be as wide as the commitment randomness (~`rsa_bits + 128` bits),
+/// so `z_r` would otherwise leak the commitment randomness. This concatenates
+/// enough SHA-256 blocks (each domain/seed/index/counter-bound) to reach
+/// `target_bits`, preserving deterministic derivation.
+fn derive_blinding_bits(
+    seed: &BigUint,
+    domain: &[u8],
+    index: usize,
+    target_bits: usize,
+) -> BigUint {
+    use crate::commitment::biguint_bytes;
+    let seed_bytes = biguint_bytes(seed);
+    let idx_bytes = (index as u64).to_be_bytes();
+    let blocks = target_bits.div_ceil(256);
+    let mut acc = BigUint::zero();
+    for counter in 0..blocks {
+        let block = hash_to_biguint(&[
+            domain,
+            &seed_bytes,
+            &idx_bytes,
+            &(counter as u64).to_be_bytes(),
+        ]);
+        acc = (acc << 256usize) | block;
+    }
+    let mask = (BigUint::one() << target_bits) - BigUint::one();
+    acc & mask
+}
+
+/// Statistical-hiding width for the range-proof first-move blindings: it must
+/// dominate `challenge (256 bits) * r_e (up to rsa_bits + 128 bits)` with a
+/// 128-bit margin, i.e. `rsa_bits + 512` bits.
+fn range_blinding_bits(params: &PublicParams) -> usize {
+    params.rsa_modulus.bits() as usize + 512
 }
 
 fn split_blinding(total: &BigUint, seed: &BigUint, domain: &[u8]) -> [BigUint; 4] {
@@ -640,6 +687,34 @@ mod tests {
             let sum = &a * &a + &b * &b + &c * &c + &d * &d;
             assert_eq!(sum, n, "four_square_decompose failed for {val}");
         }
+    }
+
+    #[test]
+    fn test_response_blinding_is_wide_enough_for_hiding() {
+        // Regression for the ZK-hiding fix: the first-move blinding must be wide
+        // enough to statistically hide `challenge (256b) * r_e (up to
+        // rsa_bits+128 b)` with a 128-bit margin. A single SHA-256 (256b) was
+        // far too small and leaked the commitment randomness.
+        let params = PublicParams::demo(4, 3);
+        let target = range_blinding_bits(&params);
+        assert!(
+            target >= params.rsa_modulus.bits() as usize + 384,
+            "blinding target {target} too small for rsa_bits {}",
+            params.rsa_modulus.bits()
+        );
+        let seed = BigUint::from(0x1234_5678_9abc_def0u64);
+        let blinding = derive_blinding_bits(&seed, b"aw_lower", 0, target);
+        // Within one 256-bit block of the requested width, and deterministic.
+        assert!(blinding.bits() as usize + 256 >= target);
+        assert!(blinding.bits() as usize <= target);
+        assert_eq!(
+            blinding,
+            derive_blinding_bits(&seed, b"aw_lower", 0, target)
+        );
+        assert_ne!(
+            blinding,
+            derive_blinding_bits(&seed, b"aw_lower", 1, target)
+        );
     }
 
     #[test]

@@ -187,6 +187,85 @@ class DHMaskingProtocol:
             return bytes(private_key), bytes(public_key_bytes)
 
     # ------------------------------------------------------------------
+    # Vector masking (V2)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def mask_vector(
+        values: list[int],
+        worker_id: str,
+        private_key: bytes,
+        own_public_key: bytes,
+        peer_public_keys: dict[str, bytes],
+        round_id: int,
+        *,
+        start_index: int = 0,
+        mask_modulus_bits: int = MASK_MODULUS_BITS,
+    ) -> list[int]:
+        """Mask a quantized coordinate vector against every peer over Z_{2^k}.
+
+        Delegates to the Rust ``mask_vector`` binding, which is the single source
+        of truth for the per-coordinate mask stream (keyed to the global
+        coordinate index so chunk boundaries do not shift masks). The masked
+        vectors from all participants sum coordinate-wise to the plaintext sum.
+
+        The Rust backend is required (``USE_RUST_VSS=1`` / the production path);
+        there is no pure-Python vector-mask fallback, to avoid a second
+        implementation silently diverging in its byte layout.
+        """
+        if _rust_privacy is None or not hasattr(_rust_privacy, "mask_vector"):
+            raise ImportError(
+                "vector secure aggregation requires the flchain_privacy Rust "
+                "backend (mask_vector); build the wheel and set USE_RUST_VSS=1"
+            )
+        return [
+            int(x)
+            for x in _rust_privacy.mask_vector(
+                [int(v) for v in values],
+                worker_id,
+                bytes(private_key),
+                bytes(own_public_key),
+                {pid: bytes(pk) for pid, pk in peer_public_keys.items()},
+                int(round_id),
+                int(start_index),
+                int(mask_modulus_bits),
+            )
+        ]
+
+    @staticmethod
+    def derive_mask_stream(
+        private_key: bytes,
+        own_worker_id: str,
+        own_public_key: bytes,
+        peer_worker_id: str,
+        peer_public_key: bytes,
+        round_id: int,
+        start_index: int,
+        count: int,
+        *,
+        mask_modulus_bits: int = MASK_MODULUS_BITS,
+    ) -> list[int]:
+        """Re-derive ``count`` pairwise masks for dropout recovery (Rust backend)."""
+        if _rust_privacy is None or not hasattr(_rust_privacy, "derive_x25519_mask_stream"):
+            raise ImportError(
+                "dropout mask-stream recovery requires the flchain_privacy Rust backend"
+            )
+        return [
+            int(x)
+            for x in _rust_privacy.derive_x25519_mask_stream(
+                bytes(private_key),
+                own_worker_id,
+                bytes(own_public_key),
+                peer_worker_id,
+                bytes(peer_public_key),
+                int(round_id),
+                int(start_index),
+                int(count),
+                int(mask_modulus_bits),
+            )
+        ]
+
+    # ------------------------------------------------------------------
     # Shared mask derivation
     # ------------------------------------------------------------------
 

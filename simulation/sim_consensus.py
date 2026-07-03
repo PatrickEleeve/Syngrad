@@ -17,9 +17,14 @@ Usage:
 
 import argparse
 import math
+import os
 import random
 import statistics
+import sys
 from dataclasses import dataclass, field
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from sim_csv import write_rows
 
 
 @dataclass(slots=True)
@@ -61,10 +66,17 @@ def simulate_worker_training(k: int, config: ConsensusConfig) -> float:
 
 
 def adjust_difficulty(current_k: int, actual_time_s: float, target_time_s: float, min_k: int, max_k: int) -> int:
-    """Adaptive difficulty: adjust k to target round time, clamped ±25%."""
-    if actual_time_s <= 0:
-        return current_k
-    ratio = actual_time_s / target_time_s
+    """Adaptive difficulty: adjust k toward the target round time, clamped ±25%.
+
+    Mirrors the on-chain law in ``chain/pallets/fl-pow/src/difficulty.rs``: when
+    rounds finish *faster* than target (actual < target) the ratio target/actual
+    is > 1, so ``k`` (training steps = work per round) *increases*; when rounds
+    are too slow, ``k`` decreases. (An earlier version used the inverse ratio,
+    which drove ``k`` the wrong way.)
+    """
+    if actual_time_s <= 0 or target_time_s <= 0:
+        return max(min_k, min(max_k, current_k))
+    ratio = target_time_s / actual_time_s
     clamped = max(0.75, min(1.25, ratio))
     new_k = int(current_k * clamped)
     return max(min_k, min(max_k, new_k))
@@ -175,6 +187,7 @@ def main():
     parser.add_argument("--target-time", type=float, default=30.0)
     parser.add_argument("--dropout", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--csv", default=None, help="Write per-epoch records to this CSV path")
     args = parser.parse_args()
 
     random.seed(args.seed)
@@ -188,6 +201,10 @@ def main():
 
     results = run_simulation(config)
     print_summary(results, config)
+
+    if args.csv:
+        write_rows(args.csv, results)
+        print(f"  CSV written to {args.csv}")
 
 
 if __name__ == "__main__":

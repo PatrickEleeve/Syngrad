@@ -13,8 +13,8 @@ interaction.
 | Purpose | Block production, tx ordering | Compute contribution proof |
 | Cycle time | ~3 seconds (Aura slot) | ~30 seconds (training round) |
 | Participants | 21 elected delegates | All registered workers |
-| Finality | Instant (BFT range) | Per-epoch aggregation |
-| Output | Finalized block | Verified gradient commitment |
+| Finality | Probabilistic (longest chain; no finality gadget) | Per-epoch aggregation |
+| Output | Authored block | Verified gradient commitment |
 | Pallet | `dpos` | `fl-pow` |
 
 ---
@@ -184,10 +184,11 @@ Error: `ModProofInvalid`
 ```
 submission_context = H(parent_hash, submission_block)
 verify_vrf_proof(vrf_output, worker_vrf_key, task_id, epoch, shard_index, submission_context)
-enqueue pending audit selection(task_id, worker, epoch, shard_index, vrf_pre_output)
+enqueue pending audit selection at (submission_block + AuditEntropyDelayBlocks)
 
-# Next block:
-delayed_output = H(worker, task_id, epoch, shard_index, vrf_pre_output, submitted_at, post_submission_entropy)
+# AuditEntropyDelayBlocks (default 5) blocks later, in on_initialize:
+entropy = H("FLCHAIN-AUDIT-ENTROPY-V1", block_hash(n-1) || block_hash(n-2) || block_hash(n-3))
+delayed_output = H(worker, task_id, epoch, shard_index, vrf_pre_output, submitted_at, entropy)
 if VRF.evaluate(delayed_output) <= AuditProbability (0.05):
     enqueue pending audit(task_id, worker, epoch, shard_index)
 ```
@@ -196,6 +197,16 @@ Scheduled audits require the worker to re-run training on a 64-sample determinis
 dataset and submit the resulting gradient to an auditor. The auditor resolves the
 pending audit on-chain with `resolve_audit(...)`. A failed audit is then slashable
 through the rewards pallet's `slash_account(..., AuditFailure, epoch)` workflow.
+
+**Residual trust in audit selection (as implemented).** The resolution entropy
+is derived several blocks after submission and folds together the hashes of
+multiple recent blocks (authored, in general, by different delegates). This makes
+it materially harder for a worker to grind the ≤5% audit outcome than the earlier
+single-parent-hash source. It is **not** perfectly unbiasable: a coalition
+controlling a majority of the consecutive block authors across the delay window
+could still bias the outcome. Fully unbiasable selection (e.g. a VRF/randomness
+beacon with a longer commit–reveal window) is future work; the current design
+raises the cost of grinding rather than eliminating it.
 
 Error (on audit failure): `AuditFailure` → escalating slash and reputation penalty.
 
@@ -223,16 +234,28 @@ Error: `StatisticalAnomaly` → slashing at 5% of stake
 
 ## Adaptive Difficulty
 
-The minimum training steps `k` is adjusted each epoch to target a 30-second FL-PoW round:
+The minimum training steps `k` is adjusted each epoch to target a 30-second
+FL-PoW round. When rounds finish *faster* than target, `k` (work per round)
+*increases* (multiply by `target/actual > 1`); when they run slow, `k`
+decreases. The runtime is integer-only (floating point is a determinism hazard
+in the WASM consensus path):
 
 ```rust
-// chain/pallets/fl-pow/src/difficulty.rs
+// chain/pallets/fl-pow/src/difficulty.rs (integer-only)
 
-pub fn adjust_difficulty(current_k: u32, actual_ms: u64, target_ms: u64) -> u32 {
-    let ratio = actual_ms as f64 / target_ms as f64;
-    let clamped = ratio.clamp(0.75, 1.25);  // ±25% per epoch, prevents oscillation
-    (current_k as f64 * clamped) as u32
-        .clamp(MIN_TRAIN_STEPS, MAX_TRAIN_STEPS)  // [50, 500]
+pub fn adjust_difficulty(
+    current_k: u32, actual_round_time_ms: u64, target_round_time_ms: u64,
+    min_k: u32, max_k: u32,
+) -> u32 {
+    if target_round_time_ms == 0 || actual_round_time_ms == 0 {
+        return current_k.clamp(min_k, max_k);
+    }
+    // k * (target/actual): faster-than-target rounds raise k, slower rounds lower it.
+    let scaled = (current_k as u128) * (target_round_time_ms as u128)
+        / (actual_round_time_ms as u128);
+    let lower = (current_k as u128) * 3 / 4;   // -25% per epoch
+    let upper = (current_k as u128) * 5 / 4;   // +25% per epoch, prevents oscillation
+    (scaled.clamp(lower, upper) as u32).clamp(min_k, max_k)  // e.g. [50, 500]
 }
 ```
 
@@ -319,11 +342,19 @@ rewards.
 
 ### DPoS Liveness
 
-**Claim**: the chain continues producing blocks as long as ≥ 14 of 21 delegates are honest.
+**Claim**: the chain continues producing blocks as long as a majority of the elected
+delegates are online.
 
 **Argument**: Aura produces a block every slot; if a delegate is offline, the next
-honest delegate produces the block in its own slot.  With ≥ ⌈2/3⌉ honest delegates,
-the BFT safety threshold is met and finality is guaranteed.
+online delegate produces the block in its own slot, so liveness degrades gracefully
+with offline delegates.
+
+**Finality caveat (as implemented)**: the node uses longest-chain fork choice with
+**no finality gadget**, so blocks are only *probabilistically* final — a client should
+wait for several confirmations before treating a block as settled. There is no
+GRANDPA/BFT integration in the codebase today; adding a deterministic finality gadget
+(so that the ⌈2/3⌉-honest threshold yields BFT safety) is future work. Do not rely on
+"instant" or "guaranteed" finality against a reorg-capable adversary.
 
 ### Privacy
 
