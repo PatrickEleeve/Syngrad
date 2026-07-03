@@ -25,6 +25,8 @@ from .chain_client import _params_id_from_public_params
 from .config import FLConfig
 from .data_loader import TorchDataLoader
 from .dp import DifferentialPrivacy, RDPAccountant
+from .gradient_quantizer import quantize_vector
+from .model_vector import flatten_state
 from .secure_agg import (
     DHMaskingProtocol,
     PairwiseMaskingProtocol,
@@ -550,30 +552,46 @@ class FLWorker:
             dp_sigma=self.config.privacy.dp_sigma,
             proof_context=proof_context,
         )
-        submission_index = self.chain_client.submit_commitment(
-            self.config.chain.task_id,
-            {
-                "worker_id": self.config.worker.worker_id,
-                "epoch": epoch,
-                "shard_index": shard_index,
-                "quantized_norm": bundle.quantized_norm,
-                "num_samples": num_samples,
-                "num_steps": num_steps if num_steps is not None else self.config.worker.local_steps,
-                "commitment": bundle.commitment,
-                "bundle": bundle,
-                "dp_noise_commitment": bundle.dp_noise_commitment,
-                "dp_sigma_quantized": bundle.dp_sigma_quantized,
-                "model_hash": self.config.chain.model_hash,
-                "vrf_output": _sign_vrf(
-                    self._vrf_keypair,
-                    self.config.chain.task_id,
-                    epoch,
-                    shard_index,
-                    self.chain_client,
-                ),
-                **(v2_update.get("commitment_metadata", {}) if v2_update else {}),
-            },
-        )
+        payload = {
+            "worker_id": self.config.worker.worker_id,
+            "epoch": epoch,
+            "shard_index": shard_index,
+            "quantized_norm": bundle.quantized_norm,
+            "num_samples": num_samples,
+            "num_steps": num_steps if num_steps is not None else self.config.worker.local_steps,
+            "commitment": bundle.commitment,
+            "bundle": bundle,
+            "dp_noise_commitment": bundle.dp_noise_commitment,
+            "dp_sigma_quantized": bundle.dp_sigma_quantized,
+            "model_hash": self.config.chain.model_hash,
+            **(v2_update.get("commitment_metadata", {}) if v2_update else {}),
+        }
+        # The VRF is signed over the predicted inclusion block's context; if the
+        # extrinsic slips to a later block the chain rejects it with
+        # VrfProofInvalid (fl-pow error 0x1a). Re-sign against the new head and
+        # retry rather than failing the round on an inclusion race.
+        last_error: Exception | None = None
+        submission_index = None
+        for _ in range(3):
+            payload["vrf_output"] = _sign_vrf(
+                self._vrf_keypair,
+                self.config.chain.task_id,
+                epoch,
+                shard_index,
+                self.chain_client,
+            )
+            try:
+                submission_index = self.chain_client.submit_commitment(
+                    self.config.chain.task_id, payload
+                )
+                last_error = None
+                break
+            except ConnectionError as exc:
+                if "0x1a000000" not in str(exc):
+                    raise
+                last_error = exc
+        if last_error is not None:
+            raise last_error
         return WorkerResult(
             submission_index=submission_index,
             bundle=bundle,
@@ -639,6 +657,39 @@ class FLWorker:
             loss=train_result.loss,
         )
 
+    def process_v2_training_round(
+        self,
+        trainer: LocalTrainer,
+        shard_index: int,
+        epoch: int,
+    ) -> WorkerResult:
+        """Train locally and submit a V2Sketch-profile commitment.
+
+        The committed update vector is the flattened model-state delta produced
+        by this round's local steps, L2-clipped and deterministically quantized
+        (same pipeline an auditor re-runs). This is what V2Sketch tasks require
+        on-chain: a nonzero coordinate Merkle root (`update_root`), the masked
+        payload hash, and the task's `params_id`.
+        """
+        before, _ = flatten_state(trainer.model.state_dict())
+        train_result = trainer.train_steps(self.config.worker.local_steps)
+        after, _ = flatten_state(trainer.model.state_dict())
+        delta = [a - b for a, b in zip(after, before, strict=True)]
+        quantized = quantize_vector(
+            delta,
+            scale=1 << self.config.verification.v2_quantization_bits,
+            clip_norm=self.config.verification.max_l2_norm,
+        )
+        return self.process_v2_vector_round(
+            gradient_norm=train_result.gradient_norm,
+            quantized_values=quantized,
+            shard_index=shard_index,
+            num_samples=train_result.num_samples,
+            epoch=epoch,
+            num_steps=train_result.num_steps,
+            loss=train_result.loss,
+        )
+
 
 def _generate_vrf_keypair() -> tuple[bytes, bytes]:
     """Generate an sr25519 VRF keypair as `(public_key, 32-byte seed)`."""
@@ -672,6 +723,36 @@ def _construct_vrf_input(
     return h.digest()
 
 
+def _scale_compact(n: int) -> bytes:
+    """SCALE compact-length encoding (enough for the sizes used here)."""
+    if n < 1 << 6:
+        return bytes([n << 2])
+    if n < 1 << 14:
+        return ((n << 2) | 0b01).to_bytes(2, "little")
+    if n < 1 << 30:
+        return ((n << 2) | 0b10).to_bytes(4, "little")
+    raise ValueError("length too large for compact encoding")
+
+
+def _audit_submission_context_hash(parent_hash: bytes, submission_block: int) -> bytes:
+    """Mirror the pallet's `audit_submission_context_hash`.
+
+    Rust computes `(label, parent_hash_bytes, submission_block).encode()
+    .using_encoded(blake2_256)`: the SCALE tuple encoding is hashed *as a
+    SCALE-encoded Vec<u8>* (i.e. re-length-prefixed) — reproduce both layers.
+    """
+    label = b"FLCHAIN-AUDIT-SUBMISSION-CONTEXT-V1"
+    inner = (
+        _scale_compact(len(label))
+        + label
+        + _scale_compact(len(parent_hash))
+        + parent_hash
+        + submission_block.to_bytes(8, "little")
+    )
+    outer = _scale_compact(len(inner)) + inner
+    return hashlib.blake2b(outer, digest_size=32).digest()
+
+
 def _sign_vrf(
     keypair: tuple[bytes, bytes],
     task_id: int,
@@ -680,25 +761,32 @@ def _sign_vrf(
     chain_client: Any,
 ) -> dict[str, str]:
     """Produce a real sr25519 VRF proof when available."""
-    # Get the parent block hash from the chain (or use zeros for in-memory).
+    # The chain verifies the VRF over a context hash derived from the
+    # *inclusion* block: blake2_256(SCALE(label, parent_hash, block_number)),
+    # where parent_hash/block_number are those of the block executing the
+    # extrinsic. The worker therefore signs for the next block (parent = the
+    # current head); if inclusion slips past it, submission fails closed with
+    # VrfProofInvalid and the caller re-signs against the new head.
     block_hash = b"\x00" * 32
     if hasattr(chain_client, "_substrate"):
         try:
             head = chain_client._substrate.get_chain_head()
             header = chain_client._substrate.get_block_header(head)
-            parent_hex = header.get("header", {}).get("parentHash", "0x" + "00" * 32)
-            block_hash = bytes.fromhex(parent_hex.removeprefix("0x"))
+            head_hash = bytes.fromhex(str(head).removeprefix("0x"))
+            raw_number = header.get("header", {}).get("number", 0)
+            head_number = int(str(raw_number), 0) if isinstance(raw_number, str) else int(raw_number)
         except Exception as exc:
-            # Do NOT silently fall back to an all-zero block hash on the real
+            # Do NOT silently fall back to an all-zero context on the real
             # chain: signing the audit VRF over a known constant input destroys
             # the freshness binding and lets a worker grind shard_index/epoch to
             # dodge the probabilistic audit. Fail the round instead.
             raise RuntimeError(
-                "could not fetch the parent block hash for VRF freshness; "
+                "could not fetch the chain head for VRF freshness; "
                 "refusing to sign the audit VRF over a constant input"
             ) from exc
-        if len(block_hash) != 32:
-            raise RuntimeError("parent block hash is not 32 bytes")
+        if len(head_hash) != 32:
+            raise RuntimeError("chain head hash is not 32 bytes")
+        block_hash = _audit_submission_context_hash(head_hash, head_number + 1)
 
     if _rust_privacy is not None and hasattr(_rust_privacy, "sign_sr25519_vrf"):
         result = _rust_privacy.sign_sr25519_vrf(
@@ -1169,6 +1257,13 @@ def main() -> int:
         max_grad_norm=config.privacy.max_gradient_norm,
     )
 
+    # Submit with the profile the on-chain task actually requires. Runtimes with
+    # AllowV1Tasks=false only accept V2Sketch tasks, and fl-pow rejects any
+    # commitment whose profile differs from the task's.
+    task_profile = "V1Norm"
+    if hasattr(chain_client, "get_task_verification_profile"):
+        task_profile = chain_client.get_task_verification_profile(config.chain.task_id)
+
     aggregator_client = None
     peer_worker_ids: list[str] = []
     aggregator_url = os.getenv("AGGREGATOR_URL")
@@ -1223,11 +1318,18 @@ def main() -> int:
                     aggregator_client.share_key(config.worker.worker_id, epoch)
                 registered_epoch = epoch
 
-            result = worker.process_training_round(
-                trainer=trainer,
-                shard_index=shard_index,
-                epoch=epoch,
-            )
+            if task_profile == "V2Sketch":
+                result = worker.process_v2_training_round(
+                    trainer=trainer,
+                    shard_index=shard_index,
+                    epoch=epoch,
+                )
+            else:
+                result = worker.process_training_round(
+                    trainer=trainer,
+                    shard_index=shard_index,
+                    epoch=epoch,
+                )
 
             if aggregator_client is not None:
                 aggregator_client.heartbeat(

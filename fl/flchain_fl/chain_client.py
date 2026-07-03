@@ -76,6 +76,10 @@ class InMemoryChainClient:
             return []
         return list(self.tasks[task_id].submissions)
 
+    def get_task_verification_profile(self, task_id: int) -> str:
+        del task_id
+        return "V1Norm"
+
     def wait_until_ready(self, timeout: float = 0.0, interval: float = 0.0) -> bool:
         del timeout, interval
         return True
@@ -420,6 +424,16 @@ class SubstrateRPCClient:
     def list_commitments(self, task_id: int) -> list[dict[str, Any]]:
         result = self._query_value("FlPow", "VerifiedCommitments", [task_id])
         return list(result or [])
+
+    def get_task_verification_profile(self, task_id: int) -> str:
+        """Return the on-chain task's verification profile ("V1Norm"/"V2Sketch")."""
+        task = self._query_value("TaskRegistry", "Tasks", [task_id])
+        if task is None:
+            raise ConnectionError(f"task {task_id} not found on chain")
+        profile = task.get("verification_profile") if isinstance(task, dict) else None
+        if isinstance(profile, dict):  # SCALE enum decoded as {"Variant": None}
+            profile = next(iter(profile.keys()), None)
+        return _verification_profile_value(profile)
 
     def get_worker_record(self, worker_id: str) -> dict[str, Any] | None:
         result = self._query_value(

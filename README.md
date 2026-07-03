@@ -91,13 +91,14 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
   probabilistic finality via `LongestChain` only. See the [Unreleased]
   CHANGELOG entries.
 - **V2 vector aggregation closed loop** is the largest remaining functional gap.
-  The per-coordinate secure-aggregation mask stream, model vectorization, and
-  vector quantization are implemented and tested, but the end-to-end gRPC
-  round-driver (worker flatten→quantize→mask→chunk→submit, aggregator
-  unmask→sketch-verify→FedAvg model update→checkpoint redistribution) is not yet
-  wired. Today's shipped FL loop still aggregates the scalar gradient norm on a
-  small demo model; distributed 7B+ LLM pre-training remains the target scenario,
-  not the current scale.
+  The chain-side path is now wired end-to-end: the worker loop reads the task's
+  verification profile, builds the V2 update metadata (flatten→clip→quantize→
+  coordinate Merkle root) from its local model delta, and submits V2Sketch
+  commitments the chain verifies live (see `scripts/local_testnet.sh smoke`).
+  The aggregator-side round-driver (unmask→sketch-verify→FedAvg model
+  update→checkpoint redistribution) is not yet wired; today's aggregation still
+  operates on the scalar gradient norm of a small demo model. Distributed 7B+
+  LLM pre-training remains the target scenario, not the current scale.
 - **Multi-machine topology**: a single-host 3-validator Docker Compose stack now
   forms a network (unified genesis, fixed primary node key matching the
   bootnode), but a validated multi-*machine* production topology (per-host node

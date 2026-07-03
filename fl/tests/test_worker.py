@@ -70,7 +70,7 @@ def test_sign_vrf_refuses_zero_block_hash_on_real_chain():
     # all-zero block hash (which would let a worker grind the audit VRF); it
     # must raise instead.
     client = _FailingSubstrate()
-    with pytest.raises(RuntimeError, match="parent block hash"):
+    with pytest.raises(RuntimeError, match="chain head"):
         _sign_vrf((b"\x01" * 32, b"\x02" * 32), task_id=1, epoch=1, shard_index=0, chain_client=client)
 
 

@@ -6,6 +6,43 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Local dashboard + live-path fixes (single-machine experiments)
+
+End-to-end local experiments (`scripts/local_testnet.sh smoke` against a live
+node) surfaced that the shipped worker loop could not get a commitment accepted
+on-chain at all; each fix below was verified against a running chain, and a new
+read-only dashboard makes the pipeline state visible.
+
+- **New `scripts/dashboard.py` + `dashboard.html`**: a self-contained local
+  dashboard (no external assets, light/dark, read-only, binds 127.0.0.1) that
+  polls chain storage and renders the FL-PoW pipeline live: block/epoch/difficulty
+  KPIs, submitted→verified→audit counts, per-epoch verified-commitment and
+  mean-gradient-norm charts, worker roster (submissions/reputation/rewards/
+  slashes), tasks and DPoS delegates. `python3 scripts/dashboard.py` →
+  http://127.0.0.1:8090/.
+- **Worker submits the profile the task requires.** Since the V2 hardening the
+  runtime only allows V2Sketch tasks (`AllowV1Tasks=false`) and `create_task`
+  defaults to V2Sketch, but the worker training loop only ever built V1Norm
+  commitments — every live submission failed `VerificationProfileMismatch`.
+  The loop now reads the task's on-chain profile and, for V2Sketch, builds the
+  V2 update metadata from the real local model delta (flatten → L2-clip →
+  deterministic quantize → coordinate Merkle root) via the existing
+  `process_v2_vector_round` path.
+- **Worker signs the audit VRF over the correct context.** The audit-entropy
+  hardening changed the chain to verify the submission VRF over
+  `blake2_256(SCALE(label, inclusion-block parent hash, inclusion-block
+  number))`, but the Python worker still signed the raw parent hash of the
+  current head — every live submission failed `VrfProofInvalid`. The worker now
+  mirrors `audit_submission_context_hash` (both SCALE layers), signs for the
+  predicted next block, and re-signs/retries up to 3 times if inclusion slips
+  past it (fail-closed otherwise).
+- `SubstrateRPCClient.get_task_verification_profile` / in-memory equivalent.
+
+Verified live: `local_testnet.sh smoke` passes again (worker trains 50 steps,
+submits a V2Sketch commitment, on-chain NIZK + VRF verification accepts it),
+plus multi-shard and second-task submissions observed through the dashboard.
+
+
 ### Fixed — block production and multi-validator networking
 
 End-to-end validation of the node revealed that the chain never advanced past

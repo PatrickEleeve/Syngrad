@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FLChain — local dashboard</title>
+<style>
+  :root {
+    --surface-1: #fcfcfb;
+    --page: #f9f9f7;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --text-muted: #898781;
+    --grid: #e1e0d9;
+    --baseline: #c3c2b7;
+    --border: rgba(11, 11, 11, 0.10);
+    --series-1: #2a78d6;
+    --series-1-soft: #9ec5f4;
+    --status-good: #0ca30c;
+    --status-warning: #fab219;
+    --status-critical: #d03b3b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --surface-1: #1a1a19;
+      --page: #0d0d0d;
+      --text-primary: #ffffff;
+      --text-secondary: #c3c2b7;
+      --text-muted: #898781;
+      --grid: #2c2c2a;
+      --baseline: #383835;
+      --border: rgba(255, 255, 255, 0.10);
+      --series-1: #3987e5;
+      --series-1-soft: #1c5cab;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    background: var(--page);
+    color: var(--text-primary);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    padding: 20px;
+    max-width: 1180px;
+    margin: 0 auto;
+  }
+  header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 16px; }
+  header h1 { font-size: 19px; font-weight: 650; }
+  header .sub { color: var(--text-muted); font-size: 12px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
+          color: var(--text-secondary); border: 1px solid var(--border);
+          border-radius: 999px; padding: 2px 10px; background: var(--surface-1); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; }
+
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .tile .label { color: var(--text-muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .tile .value { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .tile .hint { color: var(--text-secondary); font-size: 11px; margin-top: 2px; }
+
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px; }
+  @media (max-width: 860px) { .row { grid-template-columns: 1fr; } }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .card h2 { font-size: 13px; font-weight: 650; color: var(--text-secondary); margin-bottom: 8px; }
+  .card .empty { color: var(--text-muted); font-size: 12px; padding: 24px 0; text-align: center; }
+
+  .pipeline { display: flex; gap: 8px; flex-wrap: wrap; }
+  .stage { flex: 1 1 120px; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+  .stage .n { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stage .t { font-size: 11px; color: var(--text-secondary); }
+  .stage .s { font-size: 11px; display: inline-flex; align-items: center; gap: 4px; }
+
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th { text-align: left; color: var(--text-muted); font-size: 11px; font-weight: 500;
+       text-transform: uppercase; letter-spacing: 0.04em; padding: 4px 8px;
+       border-bottom: 1px solid var(--grid); }
+  td { padding: 5px 8px; border-bottom: 1px solid var(--grid); font-size: 13px; }
+  tr:last-child td { border-bottom: none; }
+  td.num, th.num { text-align: right; }
+  .mono { font-family: ui-monospace, monospace; font-size: 12px; }
+  .table-wrap { overflow-x: auto; }
+
+  svg text { fill: var(--text-muted); font: 11px system-ui, sans-serif; }
+  .tooltip { position: fixed; pointer-events: none; background: var(--surface-1);
+             border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px;
+             font-size: 12px; color: var(--text-primary); box-shadow: 0 2px 8px rgba(0,0,0,0.12);
+             display: none; z-index: 10; white-space: nowrap; }
+  .tooltip .k { color: var(--text-muted); }
+  footer { color: var(--text-muted); font-size: 11px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>FLChain</h1>
+  <span class="chip"><span class="dot" id="chain-dot"></span><span id="chain-label">chain</span></span>
+  <span class="chip"><span class="dot" id="agg-dot"></span><span id="agg-label">aggregator</span></span>
+  <span class="chip" id="demo-chip" style="display:none">⚠ insecure demo RSA params</span>
+  <span class="sub" id="stamp"></span>
+</header>
+
+<div class="kpis" id="kpis"></div>
+
+<div class="card" style="margin-bottom:14px">
+  <h2>FL-PoW pipeline — audits &amp; verification</h2>
+  <div class="pipeline" id="pipeline"></div>
+</div>
+
+<div class="row">
+  <div class="card">
+    <h2>Verified commitments per epoch</h2>
+    <div id="chart-commits"></div>
+  </div>
+  <div class="card">
+    <h2>Mean gradient norm (quantized) per epoch</h2>
+    <div id="chart-norm"></div>
+  </div>
+</div>
+
+<div class="row">
+  <div class="card">
+    <h2>Workers</h2>
+    <div class="table-wrap" id="workers"></div>
+  </div>
+  <div class="card">
+    <h2>Tasks &amp; DPoS delegates</h2>
+    <div class="table-wrap" id="tasks"></div>
+    <div class="table-wrap" id="delegates" style="margin-top:10px"></div>
+  </div>
+</div>
+
+<footer>Local read-only view · polls <span class="mono">/api/status</span> every 3 s · data straight from chain storage</footer>
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const tooltip = $("tooltip");
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+function short(account) {
+  return account.length > 14 ? account.slice(0, 7) + "…" + account.slice(-5) : account;
+}
+function fmt(n) { return Number(n).toLocaleString("en-US"); }
+
+function statusDot(el, ok) {
+  el.style.background = ok ? css("--status-good") : css("--status-critical");
+}
+
+function tile(label, value, hint) {
+  return `<div class="tile"><div class="label">${label}</div>` +
+         `<div class="value">${value}</div>` +
+         (hint ? `<div class="hint">${hint}</div>` : "") + `</div>`;
+}
+
+function showTip(evt, html) {
+  tooltip.innerHTML = html;
+  tooltip.style.display = "block";
+  const pad = 12;
+  let x = evt.clientX + pad, y = evt.clientY + pad;
+  const r = tooltip.getBoundingClientRect();
+  if (x + r.width > innerWidth - 8) x = evt.clientX - r.width - pad;
+  if (y + r.height > innerHeight - 8) y = evt.clientY - r.height - pad;
+  tooltip.style.left = x + "px";
+  tooltip.style.top = y + "px";
+}
+function hideTip() { tooltip.style.display = "none"; }
+
+// ---- tiny SVG chart helpers (self-contained; no libraries) ----------------
+
+const W = 520, H = 190, M = { t: 10, r: 12, b: 24, l: 44 };
+
+function scaleLinear(d0, d1, r0, r1) {
+  const span = d1 - d0 || 1;
+  return (v) => r0 + ((v - d0) / span) * (r1 - r0);
+}
+function niceTicks(max, count) {
+  if (max <= 0) return [0, 1];
+  const step = Math.pow(10, Math.floor(Math.log10(max / count || 1)));
+  const err = (max / count) / step;
+  const mult = err >= 7.5 ? 10 : err >= 3.5 ? 5 : err >= 1.5 ? 2 : 1;
+  const s = mult * step;
+  const ticks = [];
+  for (let v = 0; v - s < max; v += s) ticks.push(v);  // last tick covers max
+  return ticks;
+}
+function axisAndGrid(y, yTicks, xLabels, x) {
+  let out = "";
+  for (const t of yTicks) {
+    const yy = y(t);
+    out += `<line x1="${M.l}" x2="${W - M.r}" y1="${yy}" y2="${yy}" stroke="var(--grid)" stroke-width="1"/>`;
+    out += `<text x="${M.l - 6}" y="${yy + 3}" text-anchor="end">${fmt(t)}</text>`;
+  }
+  out += `<line x1="${M.l}" x2="${W - M.r}" y1="${y(0)}" y2="${y(0)}" stroke="var(--baseline)" stroke-width="1"/>`;
+  const maxLabels = 10, stride = Math.ceil(xLabels.length / maxLabels);
+  xLabels.forEach((lab, i) => {
+    if (i % stride !== 0) return;
+    out += `<text x="${x(i)}" y="${H - 6}" text-anchor="middle">${lab}</text>`;
+  });
+  return out;
+}
+
+// Bar chart: values per epoch. Rounded top corners anchored to the baseline.
+function barChart(el, labels, values, tipFor) {
+  if (!labels.length) { el.innerHTML = `<div class="empty">no data yet</div>`; return; }
+  const max = Math.max(...values, 1);
+  const yTicks = niceTicks(max, 4);
+  const y = scaleLinear(0, yTicks[yTicks.length - 1], H - M.b, M.t);
+  const band = (W - M.l - M.r) / labels.length;
+  const bw = Math.max(Math.min(band * 0.7, 48), 3);
+  const x = (i) => M.l + band * i + band / 2;
+  let svg = axisAndGrid(y, yTicks, labels, x);
+  values.forEach((v, i) => {
+    const top = y(v), h = Math.max(y(0) - top, 0), r = Math.min(4, bw / 2, h);
+    svg += `<path d="M${x(i) - bw / 2},${y(0)} v${-(h - r)} q0,${-r} ${r},${-r} h${bw - 2 * r} q${r},0 ${r},${r} v${h - r} z"
+             fill="var(--series-1)" data-i="${i}"/>`;
+    svg += `<rect x="${M.l + band * i}" y="${M.t}" width="${band}" height="${H - M.t - M.b}"
+             fill="transparent" data-i="${i}" class="hit"/>`;
+  });
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">${svg}</svg>`;
+  el.querySelectorAll(".hit").forEach((hit) => {
+    hit.addEventListener("mousemove", (e) => showTip(e, tipFor(+hit.dataset.i)));
+    hit.addEventListener("mouseleave", hideTip);
+  });
+}
+
+// Line chart: one series, direct point markers, crosshair-ish hover per point.
+function lineChart(el, labels, values, tipFor) {
+  if (!labels.length) { el.innerHTML = `<div class="empty">no data yet</div>`; return; }
+  const max = Math.max(...values, 1);
+  const yTicks = niceTicks(max, 4);
+  const y = scaleLinear(0, yTicks[yTicks.length - 1], H - M.b, M.t);
+  const band = (W - M.l - M.r) / Math.max(labels.length - 1, 1);
+  const x = (i) => labels.length === 1 ? (M.l + (W - M.l - M.r) / 2) : M.l + band * i;
+  let svg = axisAndGrid(y, yTicks, labels, x);
+  const path = values.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join(" ");
+  svg += `<path d="${path}" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-linejoin="round"/>`;
+  values.forEach((v, i) => {
+    svg += `<circle cx="${x(i)}" cy="${y(v)}" r="3.5" fill="var(--series-1)" stroke="var(--surface-1)" stroke-width="2"/>`;
+    svg += `<rect x="${x(i) - band / 2}" y="${M.t}" width="${band}" height="${H - M.t - M.b}"
+             fill="transparent" data-i="${i}" class="hit"/>`;
+  });
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">${svg}</svg>`;
+  el.querySelectorAll(".hit").forEach((hit) => {
+    hit.addEventListener("mousemove", (e) => showTip(e, tipFor(+hit.dataset.i)));
+    hit.addEventListener("mouseleave", hideTip);
+  });
+}
+
+// ---- render ----------------------------------------------------------------
+
+function groupByEpoch(commitments) {
+  const map = new Map();
+  for (const c of commitments) {
+    if (!map.has(c.epoch)) map.set(c.epoch, []);
+    map.get(c.epoch).push(c);
+  }
+  return [...map.entries()].sort((a, b) => a[0] - b[0]);
+}
+
+function render(s) {
+  $("stamp").textContent = s.timestamp ? `updated ${s.timestamp}` : "";
+  statusDot($("chain-dot"), !!s.chain_connected);
+  $("chain-label").textContent = s.chain_connected ? `chain · block #${fmt(s.block_height)}` : "chain unreachable";
+  statusDot($("agg-dot"), !!s.aggregator_reachable);
+  $("agg-label").textContent = s.aggregator_reachable ? `aggregator · ${s.aggregator_target}` : "aggregator down";
+  $("demo-chip").style.display = s.allow_insecure_demo_params ? "" : "none";
+
+  if (!s.chain_connected) {
+    $("kpis").innerHTML = tile("status", "offline", s.error || "");
+    return;
+  }
+
+  const workers = s.workers || [], commits = s.commitments || [];
+  const activeWorkers = workers.filter((w) => w.active).length;
+  $("kpis").innerHTML =
+    tile("Block height", fmt(s.block_height), `epoch started at #${fmt(s.epoch_start_block)}`) +
+    tile("Epoch", fmt(s.current_epoch), `election round ${fmt(s.election_round)}`) +
+    tile("Difficulty k", fmt(s.difficulty_k), "min local SGD steps") +
+    tile("Workers", `${fmt(activeWorkers)}`, `${fmt(workers.length)} registered`) +
+    tile("Verified commitments", fmt(commits.length), "across all tasks") +
+    tile("Rewards distributed", fmt(s.total_rewards), "CMP (reward balances)");
+
+  // pipeline strip
+  const a = s.audits || { pending: 0, passed: 0, failed: 0 };
+  const stages = [
+    { t: "submitted → verified", n: commits.length, s: "on-chain NIZK checks passed", color: null },
+    { t: "audits pending", n: a.pending, s: a.pending ? "⏳ awaiting re-execution" : "— none queued", color: a.pending ? "--status-warning" : null },
+    { t: "audits passed", n: a.passed, s: a.passed ? "✓ re-execution matched" : "— none yet", color: a.passed ? "--status-good" : null },
+    { t: "audits failed", n: a.failed, s: a.failed ? "✗ slashable" : "✓ none", color: a.failed ? "--status-critical" : null },
+  ];
+  $("pipeline").innerHTML = stages.map((st) =>
+    `<div class="stage"><div class="n">${fmt(st.n)}</div><div class="t">${st.t}</div>` +
+    `<div class="s"${st.color ? ` style="color:var(${st.color})"` : ""}>${st.s}</div></div>`).join("");
+
+  // charts
+  const byEpoch = groupByEpoch(commits);
+  const labels = byEpoch.map(([e]) => String(e));
+  const counts = byEpoch.map(([, list]) => list.length);
+  barChart($("chart-commits"), labels, counts, (i) => {
+    const [epoch, list] = byEpoch[i];
+    const who = [...new Set(list.map((c) => short(c.worker)))].join(", ");
+    return `<span class="k">epoch</span> ${epoch}<br>` +
+           `<span class="k">commitments</span> ${list.length}<br>` +
+           `<span class="k">workers</span> ${who}`;
+  });
+  const means = byEpoch.map(([, list]) =>
+    Math.round(list.reduce((acc, c) => acc + c.gradient_norm_quantized, 0) / list.length));
+  lineChart($("chart-norm"), labels, means, (i) => {
+    const [epoch, list] = byEpoch[i];
+    const steps = list.reduce((acc, c) => acc + c.num_steps, 0);
+    return `<span class="k">epoch</span> ${epoch}<br>` +
+           `<span class="k">mean norm (quantized)</span> ${fmt(means[i])}<br>` +
+           `<span class="k">total steps</span> ${fmt(steps)} · <span class="k">samples</span> ` +
+           fmt(list.reduce((acc, c) => acc + c.num_samples, 0));
+  });
+
+  // workers table
+  $("workers").innerHTML = workers.length ? `<table>
+    <thead><tr><th>account</th><th>state</th><th class="num">submissions</th>
+    <th class="num">reputation</th><th class="num">rewards</th><th class="num">slashes</th></tr></thead>
+    <tbody>${workers.map((w) => `<tr>
+      <td class="mono" title="${w.account}">${short(w.account)}</td>
+      <td>${w.active ? "active" : "inactive"}${w.has_vrf_key ? " · vrf✓" : ""}</td>
+      <td class="num">${fmt(w.submissions)}</td>
+      <td class="num">${fmt(w.reputation)}</td>
+      <td class="num">${fmt(w.reward_balance)}</td>
+      <td class="num"${w.slash_count ? ` style="color:var(--status-critical);font-weight:600"` : ""}>${fmt(w.slash_count)}</td>
+    </tr>`).join("")}</tbody></table>` : `<div class="empty">no workers registered</div>`;
+
+  // tasks + delegates
+  const tasks = s.tasks || [];
+  $("tasks").innerHTML = tasks.length ? `<table>
+    <thead><tr><th>task</th><th>status</th><th class="num">epoch</th>
+    <th class="num">shards</th><th class="num">min steps</th></tr></thead>
+    <tbody>${tasks.map((t) => `<tr>
+      <td>#${t.id}</td><td>${t.status}</td>
+      <td class="num">${fmt(t.epoch)}</td>
+      <td class="num">${fmt(t.num_shards)}</td>
+      <td class="num">${fmt(t.min_train_steps)}</td>
+    </tr>`).join("")}</tbody></table>` : `<div class="empty">no tasks</div>`;
+
+  const delegates = s.delegates || [];
+  $("delegates").innerHTML = delegates.length ? `<table>
+    <thead><tr><th>delegate</th><th class="num">stake</th><th class="num">reputation</th></tr></thead>
+    <tbody>${delegates.map((d) => `<tr>
+      <td class="mono" title="${d.account}">${short(d.account)}</td>
+      <td class="num">${fmt(d.stake)}</td>
+      <td class="num">${fmt(d.reputation)}</td>
+    </tr>`).join("")}</tbody></table>` : `<div class="empty">no active delegates</div>`;
+}
+
+async function tick() {
+  try {
+    const res = await fetch("/api/status", { cache: "no-store" });
+    render(await res.json());
+  } catch (err) {
+    statusDot($("chain-dot"), false);
+    $("chain-label").textContent = "dashboard backend unreachable";
+  }
+}
+tick();
+setInterval(tick, 3000);
+</script>
+</body>
+</html>
