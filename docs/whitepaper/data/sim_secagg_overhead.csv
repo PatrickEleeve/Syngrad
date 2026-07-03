@@ -1,0 +1,4 @@
+workers,dim,int_bytes,masked_payload_bytes,malicious_control_bytes,semi_honest_control_bytes,control_reduction_pct,malicious_total_bytes,semi_honest_total_bytes,total_reduction_pct,source
+10,1000000,16,16000000,1938,969,50.0,16001938,16000969,0.01,analytic
+25,1000000,16,16000000,4848,2424,50.0,16004848,16002424,0.02,analytic
+50,1000000,16,16000000,9698,4849,50.0,16009698,16004849,0.03,analytic

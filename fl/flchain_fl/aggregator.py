@@ -63,6 +63,10 @@ class RegisteredWorker:
     epoch: int
     capability: dict[str, Any]
     assignment_index: int
+    # On-chain identity supplied at registration (e.g. sr25519 pubkey). When
+    # non-empty this is the expected `proof_worker` for this worker_id; empty
+    # falls back to deriving it from worker_id (in-memory backend).
+    chain_pubkey: bytes = b""
 
 
 class SecureAggregator:
@@ -362,6 +366,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             existing = workers.get(request.worker_id)
             if existing is not None:
                 assignment_index = existing.assignment_index
+                # A worker may re-register within an epoch (e.g. after restart);
+                # keep the chain identity consistent and reject a changed pubkey.
+                new_pubkey = bytes(request.chain_pubkey)
+                if new_pubkey and existing.chain_pubkey and new_pubkey != existing.chain_pubkey:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "chain_pubkey changed for an already-registered worker_id",
+                    )
+                if new_pubkey and not existing.chain_pubkey:
+                    existing.chain_pubkey = new_pubkey
             else:
                 if len(workers) >= MAX_WORKERS_PER_EPOCH:
                     context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "epoch worker limit reached")
@@ -370,6 +384,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     worker_id=request.worker_id,
                     epoch=request.epoch,
                     assignment_index=assignment_index,
+                    chain_pubkey=bytes(request.chain_pubkey),
                     capability={
                         "gpu_memory_gb": request.capability.gpu_memory_gb,
                         "bandwidth_mbps": request.capability.bandwidth_mbps,
@@ -455,11 +470,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             or set(bytes(request.commitment.dp_noise_commitment)) == {0}
         ):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "DP noise commitment is missing or invalid")
-        if not _allow_external_proof_worker():
-            expected_worker = _expected_proof_worker_bytes(request.worker_id)
-            if bytes(request.commitment.proof_worker) != expected_worker:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "proof_worker does not match worker_id")
-
         key = (request.task_id, request.epoch)
         with self._lock:
             self._prepare_epoch_locked(request.epoch, context)
@@ -467,6 +477,17 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             worker_record = workers.get(request.worker_id)
             if worker_record is None:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
+            if not _allow_external_proof_worker():
+                # Prefer the chain identity captured at registration (sr25519
+                # pubkey for the substrate backend); fall back to deriving it
+                # from worker_id for the in-memory backend / legacy clients.
+                registered_pubkey = bytes(getattr(worker_record, "chain_pubkey", b""))
+                expected_worker = registered_pubkey or _expected_proof_worker_bytes(request.worker_id)
+                if bytes(request.commitment.proof_worker) != expected_worker:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "proof_worker does not match the registered worker identity",
+                    )
             expected_shard = self._expected_shard_index(worker_record.assignment_index)
             if request.commitment.shard_index != expected_shard:
                 context.abort(
@@ -1710,6 +1731,24 @@ def main() -> int:
     # insecure local-dev opt-ins or a plaintext public bind.
     _run_startup_preflight(host=host, has_tls=bool(tls_cert and tls_key))
 
+    # Public parameters: load from FLCHAIN_PARAMS_FILE so the aggregator serves
+    # the SAME group the chain task was deployed with (see scripts/gen_params.py
+    # and scripts/deploy_task.py --params-file). Without a file we fall back to
+    # the insecure demo group, which production mode rejects.
+    params_file = os.getenv("FLCHAIN_PARAMS_FILE")
+    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+    public_params = None
+    if params_file:
+        from .vss_prover import load_public_params
+
+        public_params = load_public_params(params_file)
+        public_params.validate(allow_insecure_demo=public_params.is_demo())
+    if deployment_mode == "production" and (public_params is None or public_params.is_demo()):
+        raise RuntimeError(
+            "production aggregator requires FLCHAIN_PARAMS_FILE with non-demo "
+            "(>= 2048-bit) parameters; refusing to serve demo params"
+        )
+
     checkpoint_store = _build_checkpoint_store()
 
     server = AggregatorGrpcServer(
@@ -1726,6 +1765,7 @@ def main() -> int:
         secure_agg_protocol=secure_agg_protocol,
         auth_token=auth_token,
         max_message_bytes=max_message_bytes,
+        public_params=public_params,
     )
     bound_port = server.start()
     print(f"FLChain aggregator listening on {host}:{bound_port}", flush=True)

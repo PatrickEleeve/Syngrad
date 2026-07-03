@@ -105,14 +105,16 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
         ..
     } = new_partial(&config)?;
 
-    // The runtime exposes a stub `SessionKeys` implementation (there is no
-    // pallet-session), so `sc_service`'s standard dev-key insertion path
-    // (`generate_initial_session_keys` -> runtime `generate_session_keys`)
-    // inserts nothing. As a result a keyring authority (`--alice`, `--bob`,
-    // ...) starts as an AUTHORITY but with an empty keystore and can never sign
-    // an Aura slot, so the chain stays stuck at genesis. Insert the Aura
-    // authoring key derived from the dev seed here so keyring-based nodes author
-    // out of the box. Production validators supply their own key with
+    // Insert the Aura authoring key derived from the dev seed so keyring
+    // authorities (`--alice`, `--bob`, ...) author out of the box. The runtime's
+    // `SessionKeys::generate_session_keys` now also derives this key when
+    // `sc_service`'s standard dev-key path invokes it, but that path goes
+    // through the *on-chain* runtime — a chain whose runtime predates the
+    // `generate_session_keys` fix (spec_version < 5) would still insert
+    // nothing, leaving the node an AUTHORITY with an empty keystore, unable to
+    // sign an Aura slot (stuck at #0). Inserting here is idempotent (same seed
+    // → same key) and keeps keyring nodes authoring regardless of the on-chain
+    // runtime version. Production validators supply their own key with
     // `flchain-node key insert --key-type aura --suri <secret>`.
     if let Some(seed) = config.dev_key_seed.as_ref() {
         keystore_container

@@ -178,6 +178,89 @@ class PublicParams:
             raise ValueError("threshold must be between 1 and len(crt_primes)")
         return True
 
+    def params_id(self) -> bytes:
+        """Canonical 32-byte identifier binding all public parameters.
+
+        This is the single source of truth for the V2 ``params_id`` used in
+        ``TrainingTask.sketch_config`` and cross-checked by workers between the
+        chain-served and aggregator-served parameters. ``chain_client`` delegates
+        here so on-chain and off-chain ids never drift.
+        """
+        hasher = hashlib.sha256()
+        hasher.update(b"flchain-v2-public-params-v1")
+        for value in (self.rsa_modulus, self.generator_g, self.generator_h):
+            raw = _int_to_bytes(int(value))
+            hasher.update(len(raw).to_bytes(4, "big"))
+            hasher.update(raw)
+        for prime in self.crt_primes:
+            hasher.update(int(prime).to_bytes(8, "big"))
+        hasher.update(int(self.threshold).to_bytes(4, "big"))
+        hasher.update(int(self.lift_prime).to_bytes(8, "big"))
+        hasher.update(int(self.randomness_bound_l).to_bytes(8, "big"))
+        return hasher.digest()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-friendly dict (hex-encoded big integers).
+
+        The ``params_id`` field is derived, not authoritative — :meth:`from_dict`
+        recomputes and verifies it so a hand-edited file cannot silently ship a
+        mismatched identifier.
+        """
+        return {
+            "schema": "flchain-public-params-v1",
+            "rsa_modulus": format(self.rsa_modulus, "x"),
+            "generator_g": format(self.generator_g, "x"),
+            "generator_h": format(self.generator_h, "x"),
+            "lift_prime": self.lift_prime,
+            "crt_primes": list(self.crt_primes),
+            "p_min": format(self.p_min, "x"),
+            "threshold": self.threshold,
+            "randomness_bound_l": self.randomness_bound_l,
+            "is_demo": self.is_demo(),
+            "params_id": self.params_id().hex(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PublicParams":
+        schema = data.get("schema")
+        if schema not in (None, "flchain-public-params-v1"):
+            raise ValueError(f"unsupported public-params schema: {schema!r}")
+        params = cls(
+            rsa_modulus=int(str(data["rsa_modulus"]), 16),
+            generator_g=int(str(data["generator_g"]), 16),
+            generator_h=int(str(data["generator_h"]), 16),
+            lift_prime=int(data["lift_prime"]),
+            crt_primes=tuple(int(p) for p in data["crt_primes"]),
+            p_min=int(str(data["p_min"]), 16),
+            threshold=int(data["threshold"]),
+            randomness_bound_l=int(data["randomness_bound_l"]),
+        )
+        expected_id = data.get("params_id")
+        if expected_id is not None and params.params_id().hex() != str(expected_id).lower():
+            raise ValueError("params_id does not match the serialized parameters")
+        return params
+
+
+def save_public_params(params: PublicParams, path: str) -> None:
+    """Write ``params`` to ``path`` as JSON (see :meth:`PublicParams.to_dict`)."""
+    import json
+
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(params.to_dict(), handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
+
+def load_public_params(path: str) -> PublicParams:
+    """Load a :class:`PublicParams` JSON file produced by ``scripts/gen_params.py``.
+
+    Shared by ``deploy_task.py``, the aggregator, ``benchmark.py`` and the worker
+    so every component consumes byte-identical parameters.
+    """
+    import json
+
+    with open(path, "r", encoding="utf-8") as handle:
+        return PublicParams.from_dict(json.load(handle))
+
 
 @dataclass(slots=True)
 class VSSConfig:

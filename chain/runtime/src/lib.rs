@@ -4,6 +4,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec;
+use codec::{Decode, Encode};
 use flchain_dpos as pallet_dpos;
 use flchain_fl_pow as pallet_fl_pow;
 use flchain_rewards as pallet_rewards;
@@ -55,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 4,
+    spec_version: 5,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -89,6 +90,11 @@ parameter_types! {
 // proper pallet-aura is integrated.  For now, dev and local-testnet presets
 // return the hardcoded well-known SR25519 keys via `aura_authorities_for_preset`.
 // ---------------------------------------------------------------------------
+
+/// Key type for Aura authoring keys (`*b"aura"`). Used by
+/// `SessionKeys::generate_session_keys` to place a fresh sr25519 key in the
+/// keystore so `author_rotateKeys` / `key insert --key-type aura` work.
+const AURA_KEY_TYPE: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"aura");
 
 struct AuraStoragePrefix;
 impl frame_support::traits::StorageInstance for AuraStoragePrefix {
@@ -156,6 +162,12 @@ impl pallet_balances::Config for Runtime {
     type AccountStore = System;
     type ExistentialDeposit = ConstU128<1>;
     type WeightInfo = ();
+    // Named reserves are used for the worker registration bond
+    // (task-registry WORKER_RESERVE_ID = *b"flworker"), slashed by the rewards
+    // pallet. The default prelude uses () for these, which does not support
+    // named reserves.
+    type ReserveIdentifier = [u8; 8];
+    type MaxReserves = ConstU32<8>;
 }
 
 parameter_types! {
@@ -194,6 +206,9 @@ impl pallet_task_registry::Config for Runtime {
     type MaxAssignmentsPerTask = ConstU32<64>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<false>;
+    type Currency = Balances;
+    // Worker registration bond (reserved under WORKER_RESERVE_ID, slashable).
+    type MinWorkerBond = ConstU128<1_000>;
 }
 
 impl pallet_fl_pow::Config for Runtime {
@@ -211,11 +226,15 @@ impl pallet_fl_pow::Config for Runtime {
     // The canonical runtime rejects the hardcoded small RSA demo group.
     // Tests and pallet mocks opt into demo params explicitly.
     type AllowInsecureDemoParams = ConstBool<false>;
+    type WeightInfo = pallet_fl_pow::weights::SubstrateWeight<Runtime>;
+    // Resolve audits 5 blocks after submission, folding several block hashes.
+    type AuditEntropyDelayBlocks = ConstU32<5>;
 }
 
 impl pallet_rewards::Config for Runtime {
     type MaxRewardRecipients = ConstU32<32>;
     type MaxSlashHistory = ConstU32<16>;
+    type Currency = Balances;
 }
 
 pub type Executive = frame_executive::Executive<
@@ -293,14 +312,21 @@ impl_runtime_apis! {
     }
 
     impl sp_session::SessionKeys<Block> for Runtime {
-        fn generate_session_keys(_seed: Option<Vec<u8>>) -> Vec<u8> {
-            Vec::new()
+        fn generate_session_keys(seed: Option<Vec<u8>>) -> Vec<u8> {
+            // This runtime does not integrate pallet-aura/pallet-session, so we
+            // cannot use `impl_opaque_keys!`. Generate the single Aura key
+            // directly in the keystore (key type `aura`) and return its
+            // SCALE-encoded public key, which is what `author_rotateKeys` and
+            // `key insert` round-trip through `decode_session_keys`.
+            let public = sp_io::crypto::sr25519_generate(AURA_KEY_TYPE, seed);
+            public.encode()
         }
 
         fn decode_session_keys(
-            _encoded: Vec<u8>,
+            encoded: Vec<u8>,
         ) -> Option<Vec<(Vec<u8>, sp_core::crypto::KeyTypeId)>> {
-            Some(Vec::new())
+            let public = sp_core::sr25519::Public::decode(&mut &encoded[..]).ok()?;
+            Some(vec![(public.encode(), AURA_KEY_TYPE)])
         }
     }
 
@@ -494,6 +520,8 @@ mod tests {
     fn runtime_wires_task_registry_pallet() {
         new_test_ext().execute_with(|| {
             let alice = account(1);
+            // register_worker reserves the MinWorkerBond, so fund alice first.
+            fund(&alice, 1_000_000);
 
             assert_ok!(TaskRegistry::register_worker(
                 RuntimeOrigin::signed(alice),
@@ -527,6 +555,8 @@ mod tests {
         new_test_ext().execute_with(|| {
             let alice = account(1);
             let params = PublicParams::demo(1, 1);
+            // register_worker reserves the MinWorkerBond, so fund alice first.
+            fund(&alice, 1_000_000);
 
             assert_ok!(TaskRegistry::register_worker(
                 RuntimeOrigin::signed(alice.clone()),

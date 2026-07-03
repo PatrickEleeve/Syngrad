@@ -18,9 +18,14 @@ Usage:
 
 import argparse
 import math
+import os
 import random
 import statistics
+import sys
 from dataclasses import dataclass
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from sim_csv import write_rows
 
 
 @dataclass(slots=True)
@@ -207,6 +212,7 @@ def main():
     parser.add_argument("--dp-sigma", type=float, default=0.5)
     parser.add_argument("--detect-rate", type=float, default=0.90)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--csv", default=None, help="Write per-round records to this CSV path")
     args = parser.parse_args()
 
     random.seed(args.seed)
@@ -221,6 +227,10 @@ def main():
 
     results = run_simulation(config)
     print_summary(results, config)
+
+    if args.csv:
+        write_rows(args.csv, results)
+        print(f"  CSV written to {args.csv}")
 
 
 if __name__ == "__main__":

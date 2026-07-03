@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
 use flchain_privacy::{
-    DealerInfo, DroppedWorker, aggregate_masked_values, derive_pairwise_mask,
+    DealerInfo, DroppedWorker, aggregate_masked_values, center_lift, derive_pairwise_mask,
     derive_pairwise_mask_with_context, generate_dh_keypair, generate_identity_keypair, mask_scalar,
-    minimum_threshold, recover_aggregate, sign_key_shares, split_secret, sum_masked_values,
+    mask_vector_mod, minimum_threshold, recover_aggregate, sign_key_shares, split_secret,
+    sum_masked_values,
 };
 
 #[test]
@@ -15,6 +16,61 @@ fn pairwise_masks_match_from_both_sides() {
     let bob_mask = derive_pairwise_mask(&bob.private_key, &alice.public_key, 7, 6).unwrap();
 
     assert_eq!(alice_mask, bob_mask);
+}
+
+#[test]
+fn masked_vectors_cancel_coordinatewise_to_plaintext_sum() {
+    // Three workers mask a vector each; summing the masked vectors coordinate-
+    // wise (mod 2^64) must recover the plaintext coordinate sums.
+    let workers = ["w-a", "w-b", "w-c"];
+    let keys: Vec<_> = workers.iter().map(|_| generate_dh_keypair()).collect();
+    let pubkeys: HashMap<String, [u8; 32]> = workers
+        .iter()
+        .zip(&keys)
+        .map(|(id, kp)| (id.to_string(), kp.public_key))
+        .collect();
+
+    let plaintext: Vec<Vec<i64>> = vec![
+        vec![10, -20, 30, 40],
+        vec![1, 2, 3, 4],
+        vec![-5, -6, -7, -8],
+    ];
+    let round = 42u64;
+    let start_index = 1000u64; // arbitrary chunk offset
+    let bits = 64u32;
+
+    let masked: Vec<Vec<i64>> = workers
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let peers: HashMap<String, [u8; 32]> = pubkeys
+                .iter()
+                .filter(|(pid, _)| pid.as_str() != *id)
+                .map(|(pid, pk)| (pid.clone(), *pk))
+                .collect();
+            mask_vector_mod(
+                &plaintext[i],
+                id,
+                &keys[i].private_key,
+                &keys[i].public_key,
+                &peers,
+                round,
+                start_index,
+                bits,
+            )
+            .unwrap()
+        })
+        .collect();
+
+    let dim = plaintext[0].len();
+    for coord in 0..dim {
+        let masked_sum: u64 = masked
+            .iter()
+            .fold(0u64, |acc, v| acc.wrapping_add(v[coord] as u64));
+        let recovered = center_lift(masked_sum, bits);
+        let expected: i64 = plaintext.iter().map(|v| v[coord]).sum();
+        assert_eq!(recovered, expected, "coordinate {coord} did not cancel");
+    }
 }
 
 #[test]

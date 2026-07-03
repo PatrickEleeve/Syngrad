@@ -34,6 +34,7 @@ type ProofBlob = BoundedVec<u8, ConstU32<512>>;
 construct_runtime!(
     pub enum Test {
         System: frame_system,
+        Balances: pallet_balances,
         TaskRegistry: flchain_task_registry,
         FlPow: flchain_fl_pow,
     }
@@ -43,6 +44,16 @@ construct_runtime!(
 impl frame_system::Config for Test {
     type Block = Block;
     type AccountId = u64;
+    type AccountData = pallet_balances::AccountData<u128>;
+}
+
+#[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
+impl pallet_balances::Config for Test {
+    type Balance = u128;
+    type AccountStore = System;
+    type ExistentialDeposit = frame_support::traits::ConstU128<1>;
+    type ReserveIdentifier = [u8; 8];
+    type MaxReserves = ConstU32<8>;
 }
 
 impl flchain_task_registry::Config for Test {
@@ -51,6 +62,8 @@ impl flchain_task_registry::Config for Test {
     type MaxAssignmentsPerTask = ConstU32<64>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
+    type Currency = Balances;
+    type MinWorkerBond = frame_support::traits::ConstU128<1_000>;
 }
 
 parameter_types! {
@@ -71,13 +84,22 @@ impl crate::Config for Test {
     // minimum-sigma tests exercise the gate via an explicit VerificationContext.
     type MinDpSigmaQuantized = ConstU64<0>;
     type AllowInsecureDemoParams = ConstBool<true>;
+    type WeightInfo = ();
+    type AuditEntropyDelayBlocks = ConstU32<1>;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
-    frame_system::GenesisConfig::<Test>::default()
+    let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
-        .expect("mock storage")
-        .into()
+        .expect("mock storage");
+    // Workers must afford the task-registry registration bond.
+    pallet_balances::GenesisConfig::<Test> {
+        balances: (1u64..=100).map(|a| (a, 1_000_000u128)).collect(),
+        ..Default::default()
+    }
+    .assimilate_storage(&mut storage)
+    .expect("balances genesis");
+    storage.into()
 }
 
 fn task(params: &PublicParams) -> TrainingTask {

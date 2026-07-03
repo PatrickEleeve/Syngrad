@@ -63,6 +63,12 @@ pub fn development_config() -> Result<ChainSpec, String> {
                     dpos_candidate("Alice", 1_000_000, 9_500),
                 ],
             },
+            // Dev chain accepts the fast insecure demo RSA group so the local
+            // smoke path works without minutes-long safe-prime generation.
+            // Production chain specs omit this (defaults to strict / false).
+            "flPow": {
+                "allowInsecureDemoParams": true,
+            },
         }))
         .build())
 }
@@ -94,12 +100,16 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
                     dpos_candidate("Charlie", 600_000, 8_500),
                 ],
             },
+            // Local testnet accepts the fast insecure demo RSA group. Production
+            // chain specs omit this (defaults to strict / false).
+            "flPow": {
+                "allowInsecureDemoParams": true,
+            },
         }))
-        // NOTE: do NOT add `.with_genesis_config_preset_name(...)` here. The
-        // chain-spec builder keeps a single genesis source, so a preset call
-        // overrides the `with_genesis_config_patch` above and ships an empty
-        // `RuntimeGenesisConfig::default()` genesis (no sudo key, no balances, no
-        // DPoS candidates) — which left `local` with only the single-Alice Aura
-        // fallback and a broken sudo/task bootstrap.
+        // NOTE: do NOT call `.with_genesis_config_preset_name(...)` here. That
+        // action *replaces* the genesis build action, discarding the patch above
+        // (balances, sudo, dpos candidates) and leaving the local chain with an
+        // empty genesis (no authorities, no funds). The patch is the source of
+        // truth for the local testnet genesis.
         .build())
 }

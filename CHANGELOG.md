@@ -46,6 +46,71 @@ nodes:
   header so the multi-validator usage is accurate.
   (`docker/docker-compose.yml`, `docker/compose.lowmem.env`.)
 
+### Project-status review remediation
+
+(See `docs/` and the plan.) Runtime
+`spec_version` bumped to **5**. **Genesis-breaking**: the local/dev chain genesis
+changed (fl-pow genesis flag, worker bond) — wipe volumes (`docker compose down
+-v`) before restarting an existing chain.
+
+### Docs honesty & reproducible evaluation
+
+- Corrected every "GRANDPA / BFT / instant finality" claim across `docs/`,
+  the whitepaper, `CLAUDE.md`, `AGENTS.md`, and the chain READMEs: the node is
+  Aura over DPoS-elected authorities + longest-chain fork choice with **no
+  finality gadget** (probabilistic finality; GRANDPA is future work).
+- Rewrote the whitepaper evaluation section: removed the fabricated
+  A100/OpenWebText/7B "measurements"; tables are now generated from reproducible
+  CSVs (`scripts/make_whitepaper_tables.py`) and labelled measured / simulation /
+  analytic. Added `scripts/gen_params.py`, `--csv` to all simulations, a new
+  `simulation/sim_secagg_overhead.py`, and fixed `scripts/benchmark.py` (e2e
+  duplicate-worker crash, `--params-file`, component breakdown). Fixed an
+  inverted adaptive-difficulty law in `simulation/sim_consensus.py`.
+
+### Runnability (single machine)
+
+- Fixed `chain_spec.rs` local preset that discarded the genesis patch (no
+  authorities/funds). Implemented `SessionKeys::generate_session_keys` (Aura
+  sr25519 keygen) so `--alice` / `key insert` / `author_rotateKeys` work.
+- Made the insecure-demo-params policy a **genesis flag** (`fl-pow`), so dev/local
+  chains accept demo params (smoke works without minutes-long RSA generation)
+  while production stays strict.
+- Fixed the multi-validator Docker Compose topology (unified chain spec, fixed
+  primary node key matching the bootnode peer id, env-driven bootnode).
+- Consistent public-params pipeline (`gen_params` JSON → `deploy_task
+  --params-file` → aggregator `FLCHAIN_PARAMS_FILE` → worker chain-first with
+  `params_id` cross-check); added `chain_pubkey` to worker registration so a
+  substrate-backed worker's `proof_worker` matches without the escape hatch.
+
+### Security hardening
+
+- **ZK hiding**: widened the range/mod-proof first-move blindings to
+  `rsa_bits+512` (was a single 256-bit hash) so responses no longer leak the
+  commitment randomness (Appendix A Theorem 3).
+- **Rust RDP accountant** now uses the full Mironov subsampled-Gaussian binomial
+  bound (matching the Python accountant) instead of the under-counting
+  leading-order term; added cross-language parity tests.
+- **Real stake & slashing**: workers reserve a bond (`NamedReservableCurrency`,
+  reserve id `flworker`) at registration; the rewards pallet slashes/burns the
+  reserved stake proportionally, so cheating is negative-EV even at zero reward
+  balance.
+- **Audit-selection entropy** delayed by `AuditEntropyDelayBlocks` (default 5)
+  and folded from several recent block hashes (documented residual trust).
+- **FL-PoW weights** behind a `WeightInfo` trait with a realistic conservative
+  `submit_commitment` weight (was a hardcoded 2 ms that under-counted the NIZK
+  verification and enabled block-stuffing).
+
+### V2 vector aggregation (foundations)
+
+- Per-coordinate secure-aggregation mask stream (`privacy` masking.rs +
+  `mask_vector` / `derive_x25519_mask_stream` PyO3 bindings), keyed to the global
+  coordinate index so chunk boundaries do not shift masks.
+- FL-side building blocks: `model_vector.py` (deterministic flatten / unflatten /
+  apply_mean_delta), vector quantization + L2 clipping in `gradient_quantizer.py`,
+  and Rust-backed `DHMaskingProtocol.mask_vector`. The full gRPC round-driver
+  closed loop (unmask → sketch-verify → model update → checkpoint redistribution)
+  and the multi-machine topology remain in progress.
+
 ## [v0.2.0] - 2026-07-01
 
 Security-hardening release: two full security-audit rounds, their follow-ups, and

@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR / "fl"))
 
-from flchain_fl import PublicParams, SubstrateRPCClient
+from flchain_fl import PublicParams, SubstrateRPCClient, load_public_params
 
 
 DEFAULT_CRT_PRIMES: dict[int, tuple[int, ...]] = {
@@ -66,10 +66,41 @@ def main() -> int:
     parser.add_argument("--threshold", type=int, default=2, help="CRT reconstruction threshold")
     parser.add_argument("--signer", default=None, help="Worker signer URI, or CHAIN_SIGNER_URI")
     parser.add_argument("--sudo", default=None, help="Sudo signer URI, or CHAIN_SUDO_URI; defaults to signer")
+    parser.add_argument(
+        "--params-file",
+        default=os.getenv("FLCHAIN_PARAMS_FILE"),
+        help="Public-params JSON from scripts/gen_params.py (or FLCHAIN_PARAMS_FILE). "
+        "Required unless --insecure-demo is passed.",
+    )
+    parser.add_argument(
+        "--insecure-demo",
+        action="store_true",
+        help="Use the small insecure demo group instead of a params file "
+        "(rejected when FLCHAIN_DEPLOYMENT_MODE=production).",
+    )
     args = parser.parse_args()
 
-    crt_primes = generate_crt_primes(args.num_shards)
-    params = PublicParams.demo(crt_primes, threshold=args.threshold)
+    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+    if args.params_file and args.insecure_demo:
+        raise SystemExit("--params-file and --insecure-demo are mutually exclusive")
+    if args.params_file:
+        params = load_public_params(args.params_file)
+        crt_primes = tuple(params.crt_primes)
+        threshold = params.threshold
+        params.validate(allow_insecure_demo=params.is_demo())
+        if params.is_demo() and deployment_mode == "production":
+            raise SystemExit("refusing to deploy demo params in production mode")
+    elif args.insecure_demo:
+        if deployment_mode == "production":
+            raise SystemExit("--insecure-demo is not allowed when FLCHAIN_DEPLOYMENT_MODE=production")
+        crt_primes = generate_crt_primes(args.num_shards)
+        params = PublicParams.demo(crt_primes, threshold=args.threshold)
+        threshold = args.threshold
+    else:
+        raise SystemExit(
+            "no parameters provided: pass --params-file <json> (see scripts/gen_params.py) "
+            "or --insecure-demo for local testing"
+        )
     signer_uri = resolve_signer_uri(args.signer, "CHAIN_SIGNER_URI")
     sudo_uri = resolve_signer_uri(args.sudo or os.getenv("CHAIN_SUDO_URI") or signer_uri, "CHAIN_SUDO_URI")
 
@@ -86,7 +117,7 @@ def main() -> int:
         args.model,
         model_name=args.model,
         crt_primes=crt_primes,
-        threshold=args.threshold,
+        threshold=threshold,
         min_train_steps=args.min_steps,
         epoch=args.epoch,
         public_params=params,
@@ -101,7 +132,9 @@ def main() -> int:
         "model": args.model,
         "normalized_model_hash": client._query_value("TaskRegistry", "Tasks", [args.task_id])["model_hash"],
         "crt_primes": list(crt_primes),
-        "threshold": args.threshold,
+        "threshold": threshold,
+        "params_id": params.params_id().hex(),
+        "is_demo_params": params.is_demo(),
         "min_train_steps": args.min_steps,
         "rpc": args.rpc,
         "task": task,

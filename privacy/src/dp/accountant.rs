@@ -6,13 +6,23 @@
 //! RDP formulas used:
 //!   - Per-step at order alpha for the Gaussian mechanism:
 //!     `epsilon(alpha) = alpha / (2 * sigma^2)`
-//!   - With Poisson subsampling at rate q (small-q approximation):
-//!     `epsilon_sub(alpha) ≈ q^2 * alpha / (2 * sigma^2)`
+//!   - With Poisson subsampling at rate q, the full integer-order binomial upper
+//!     bound of Mironov et al. (2019) on the Rényi divergence of the Sampled
+//!     Gaussian Mechanism (NOT the leading-order `q^2 * alpha / (2 sigma^2)`
+//!     term, which under-counts privacy as q grows):
+//!     `R_alpha <= 1/(alpha-1) * log( sum_{k=0}^{alpha} C(alpha,k)
+//!                    (1-q)^{alpha-k} q^k exp((k^2-k)/(2 sigma^2)) )`
 //!   - RDP to (epsilon, delta)-DP conversion (optimize over alpha):
 //!     `epsilon = rdp_epsilon - ln(delta) / (alpha - 1) + ln(1 - 1/alpha)`
 
-/// Default Rényi orders for moments accounting.
-const DEFAULT_ORDERS: &[f64] = &[1.5, 2.0, 3.0, 4.0, 5.0, 8.0, 16.0, 32.0, 64.0];
+/// Default Rényi orders for moments accounting: the dense integer grid
+/// `2..=64`, matching `fl/flchain_fl/dp.py::DEFAULT_ALPHAS`. Integer orders are
+/// required for the closed-form subsampled-Gaussian binomial bound, and the
+/// dense grid keeps the (epsilon, delta) conversion close to optimal while
+/// guaranteeing cross-language parity with the Python accountant.
+fn default_orders() -> alloc::vec::Vec<f64> {
+    (2..=64).map(|a| a as f64).collect()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RdpAccountant {
@@ -29,7 +39,7 @@ impl Default for RdpAccountant {
 
 impl RdpAccountant {
     pub fn new() -> Self {
-        let orders: alloc::vec::Vec<f64> = DEFAULT_ORDERS.to_vec();
+        let orders = default_orders();
         let rdp_epsilons = alloc::vec![0.0; orders.len()];
         Self {
             orders,
@@ -44,7 +54,7 @@ impl RdpAccountant {
             .filter(|alpha| alpha.is_finite() && *alpha > 1.0)
             .collect();
         let orders = if orders.is_empty() {
-            DEFAULT_ORDERS.to_vec()
+            default_orders()
         } else {
             orders
         };
@@ -117,13 +127,55 @@ impl RdpAccountant {
         alpha / (2.0 * sigma * sigma)
     }
 
-    /// Per-step RDP epsilon for the subsampled Gaussian mechanism (small-q):
-    ///     epsilon_sub(alpha) ≈ q^2 * alpha / (2 * sigma^2)
+    /// Per-step RDP epsilon for the subsampled Gaussian mechanism via the full
+    /// Mironov et al. (2019) integer-order binomial bound (evaluated in
+    /// log-space for stability). Ported to match `fl/flchain_fl/dp.py` exactly.
+    ///
+    /// At `q == 1` only the `k == alpha` term survives and the bound collapses to
+    /// the exact Gaussian RDP `alpha / (2 sigma^2)`.
     fn subsampled_gaussian_rdp(alpha: f64, sigma: f64, sampling_rate: f64) -> f64 {
         if !sigma.is_finite() || sigma <= 0.0 {
             return f64::INFINITY;
         }
-        sampling_rate * sampling_rate * alpha / (2.0 * sigma * sigma)
+        let q = sampling_rate;
+        if q <= 0.0 {
+            return 0.0;
+        }
+        if q >= 1.0 {
+            return Self::gaussian_rdp(alpha, sigma);
+        }
+
+        // The closed-form bound is defined for integer orders; round up (RDP is
+        // monotonic in the order, so this stays an upper bound) and floor at 2.
+        let a_int: usize = if alpha.fract() == 0.0 {
+            alpha as usize
+        } else {
+            alpha.ceil() as usize
+        };
+        let a_int = a_int.max(2);
+
+        let log_q = q.ln();
+        let log_1mq = (-q).ln_1p(); // ln(1 - q)
+        let two_sigma_sq = 2.0 * sigma * sigma;
+
+        // Precompute ln-factorials 0..=a_int so each binomial is O(1).
+        let mut ln_fact = alloc::vec![0.0f64; a_int + 1];
+        for i in 2..=a_int {
+            ln_fact[i] = ln_fact[i - 1] + (i as f64).ln();
+        }
+
+        let mut log_terms = alloc::vec::Vec::with_capacity(a_int + 1);
+        for k in 0..=a_int {
+            let log_binom = ln_fact[a_int] - ln_fact[k] - ln_fact[a_int - k];
+            let kk = k as f64;
+            let log_term = log_binom
+                + (a_int - k) as f64 * log_1mq
+                + kk * log_q
+                + (kk * kk - kk) / two_sigma_sq;
+            log_terms.push(log_term);
+        }
+
+        log_sum_exp(&log_terms) / (a_int as f64 - 1.0)
     }
 
     /// Convert (alpha, rdp_epsilon) to (epsilon, delta)-DP:
@@ -136,6 +188,27 @@ impl RdpAccountant {
         let eps = rdp_epsilon - f64::ln(delta) / (alpha - 1.0) + f64::ln(1.0 - 1.0 / alpha);
         if eps < 0.0 { 0.0 } else { eps }
     }
+}
+
+/// Numerically stable `log(sum(exp(values)))`.
+fn log_sum_exp(values: &[f64]) -> f64 {
+    let mut m = f64::NEG_INFINITY;
+    for &v in values {
+        if v > m {
+            m = v;
+        }
+    }
+    if m == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    if m == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    let mut total = 0.0;
+    for &v in values {
+        total += (v - m).exp();
+    }
+    m + total.ln()
 }
 
 #[cfg(test)]
@@ -174,5 +247,31 @@ mod tests {
         acc.record_step(f64::NAN, f64::NAN);
         assert!(acc.epsilon_spent(f64::NAN).is_infinite());
         assert!(!acc.epsilon_spent(1e-5).is_nan());
+    }
+
+    #[test]
+    fn test_binomial_bound_exceeds_leading_order_term() {
+        // The full Mironov bound must be >= the old leading-order approximation
+        // q^2 * alpha / (2 sigma^2) it replaces (it previously under-counted).
+        let sigma = 1.1;
+        let q = 0.2;
+        for &alpha in &[2.0f64, 4.0, 8.0, 16.0] {
+            let full = RdpAccountant::subsampled_gaussian_rdp(alpha, sigma, q);
+            let leading = q * q * alpha / (2.0 * sigma * sigma);
+            assert!(
+                full >= leading - 1e-12,
+                "alpha={alpha}: full {full} should be >= leading {leading}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_subsampled_collapses_to_gaussian_at_q_one() {
+        let sigma = 1.3;
+        for &alpha in &[2.0f64, 5.0, 16.0] {
+            let sub = RdpAccountant::subsampled_gaussian_rdp(alpha, sigma, 1.0);
+            let gauss = RdpAccountant::gaussian_rdp(alpha, sigma);
+            assert!((sub - gauss).abs() < 1e-9, "alpha={alpha}: {sub} vs {gauss}");
+        }
     }
 }

@@ -23,6 +23,17 @@ containers, privilege dropping for the node, localhost-bound published ports,
 read-only root filesystems for the Python services, bounded container logs, and
 safer RPC defaults.
 
+> **Scope of "end-to-end" today.** The current worker trains a small
+> demonstration model on synthetic data, and secure aggregation operates on the
+> committed scalar gradient *norm* — the on-chain VSS boundedness proof and audit
+> pipeline are real, but the masked gradient *vectors* are not yet unmasked,
+> summed, and folded back into a shared global model. The V2 vector-aggregation →
+> model-update closed loop (per `docs/V2_DESIGN.md`) is **in progress**;
+> distributed pre-training of a 7B+ LLM remains the target scenario, not the
+> current demo scale. Block authoring is Aura over the DPoS-elected authority set
+> with longest-chain fork choice and **no finality gadget** (probabilistic
+> finality; GRANDPA is future work).
+
 | Component | Status | Tests |
 |---|---|---|
 | `privacy/` — VSS, NIZK, modular secure aggregation, DP | Done | 69 (incl. VSS + Boudot `R_range`/`R_mod` + secure-agg round-trips) |
@@ -57,14 +68,45 @@ Two audit rounds plus follow-ups (see `CHANGELOG.md`) hardened the stack:
 ```
 Phase 1  Foundation          [##########] complete
 Phase 2  Privacy / VSS       [##########] complete
-Phase 3  Incentives & Scale  [##########] ~95% (rewards/slashing/reputation, VRF audit, adaptive difficulty, model sharding, low-mem multi-node; large-scale multi-machine validation pending)
-Phase 4  Hardening           [########--] ~87% (two security-audit rounds, Byzantine/dropout/chaos tests, IPFS checkpoints, Prometheus/Grafana monitoring, secure-by-default deploy, pallet benchmarks, verified block authoring + local multi-validator networking; GRANDPA finality, production multi-machine topology + on-hardware weight generation pending)
+Phase 3  Incentives & Scale  [##########] ~95% (rewards/slashing on real staked bond, VRF audit w/ hardened entropy, adaptive difficulty, model sharding, low-mem multi-node; large-scale multi-machine validation pending)
+Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a project-status remediation pass: ZK-hiding blinding fix, Mironov RDP bound in Rust, real stake slashing, fl-pow weights, verified block authoring + local multi-validator networking; V2 vector-aggregation closed loop foundations in place, gRPC round-driver + GRANDPA finality pending)
 ```
+
+> The single-host 3-validator chain builds and runs; every Rust and Python test
+> suite is green. See **Known Gaps** for the V2 closed loop and multi-machine
+> topology that remain in progress.
 
 ### Known Gaps
 
-- **Block authoring is now validated end-to-end.** Aura authoring works out of the box for keyring nodes (the dev-authority Aura key is inserted from the node's dev seed), the `local` chain spec now ships its intended genesis (Alice sudo, endowed balances, Alice/Bob/Charlie DPoS candidates → three Aura authorities), and the multi-validator Docker topology forms a network (corrected bootnode peer id + pinned primary node key). Verified against running nodes: a single `--alice` node authors a block every ~3s, and on `local` both Alice and Bob author their round-robin slots while additional validators sync. See the [Unreleased] CHANGELOG entry.
-- **Remaining consensus/deployment work.** There is still no GRANDPA/BFT finality gadget wired into the node service (blocks reach probabilistic finality via `LongestChain` only), and the repository does not yet ship a validated multi-machine production topology or on-hardware weight generation. Docker Compose is secure-by-default (`FLCHAIN_DEPLOYMENT_MODE=production`, insecure gRPC and dev keys off); local dev opts down via the banner-marked `docker/compose.env.example`, and `production` mode rejects dev authority flags, Unsafe RPC, `rpc-cors=all`, and public binds unless an operator explicitly opts in.
+- **Block authoring is validated end-to-end.** Aura authoring works out of the
+  box for keyring nodes (the runtime implements `generate_session_keys`, and the
+  node additionally inserts the dev-authority Aura key from the dev seed), the
+  `local` chain spec ships its intended genesis (Alice sudo, endowed balances,
+  Alice/Bob/Charlie DPoS candidates → three Aura authorities), and the
+  multi-validator Docker topology forms a network (corrected bootnode peer id +
+  pinned per-node keys). Verified against running nodes: a single `--alice` node
+  authors a block every ~3s, and on `local` both Alice and Bob author their
+  round-robin slots while additional validators sync. There is still **no
+  GRANDPA/BFT finality gadget** wired into the node service — blocks reach
+  probabilistic finality via `LongestChain` only. See the [Unreleased]
+  CHANGELOG entries.
+- **V2 vector aggregation closed loop** is the largest remaining functional gap.
+  The per-coordinate secure-aggregation mask stream, model vectorization, and
+  vector quantization are implemented and tested, but the end-to-end gRPC
+  round-driver (worker flatten→quantize→mask→chunk→submit, aggregator
+  unmask→sketch-verify→FedAvg model update→checkpoint redistribution) is not yet
+  wired. Today's shipped FL loop still aggregates the scalar gradient norm on a
+  small demo model; distributed 7B+ LLM pre-training remains the target scenario,
+  not the current scale.
+- **Multi-machine topology**: a single-host 3-validator Docker Compose stack now
+  forms a network (unified genesis, fixed primary node key matching the
+  bootnode), but a validated multi-*machine* production topology (per-host node
+  keys, external bootnode addressing, keystore provisioning) is not yet shipped.
+  Docker Compose is secure-by-default (`FLCHAIN_DEPLOYMENT_MODE=production`,
+  insecure gRPC and dev keys off); local dev opts down via the banner-marked
+  `docker/compose.env.example`, and `production` mode rejects dev authority flags,
+  Unsafe RPC, `rpc-cors=all`, and public binds unless an operator explicitly opts
+  in.
 - **RSA setup ceremony** still assumes trusted safe-prime generation; public parameter validation and a demo/production admission gate are now in code, but distributed or transparent setup remains future operational work.
 - **Pallet weights** are conservative `DbWeight`-scaled bounds behind a `WeightInfo` trait; the DPoS benchmarks run on-hardware in CI, but generating tuned production weight constants on representative validator hardware remains an ops step (see [docs/BENCHMARKING.md](docs/BENCHMARKING.md)).
 - **Transaction validity** now uses standard `CheckNonce` plus balances and transaction payment in the runtime. Remaining production work is operational funding/key management for non-dev accounts, not a custom nonce bypass.

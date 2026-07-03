@@ -29,6 +29,12 @@ service WorkerService {
 
   // Worker reveals unmask shares for dropped peers
   rpc RevealUnmaskShares(UnmaskRequest) returns (UnmaskResponse);
+
+  // Worker polls for the shared, delayed sketch seed for a round. The aggregator
+  // serves it only once all registered workers' chunks have arrived (or the
+  // round deadline passes), so the opened coordinates cannot be chosen before
+  // commitment. Workers then build sketch openings against this shared seed.
+  rpc GetRoundSketchSeed(SketchSeedRequest) returns (SketchSeedResponse);
 }
 
 // --- Registration ---
@@ -37,6 +43,13 @@ message WorkerRegisterRequest {
   string worker_id = 1;
   uint32 epoch = 2;
   WorkerCapability capability = 3;
+  // The worker's on-chain identity (e.g. sr25519 public key for the substrate
+  // backend). The aggregator records this at registration and uses it as the
+  // expected `proof_worker` for this worker_id, so a substrate-backed worker
+  // (whose commitments are bound to its chain pubkey, not its ascii worker_id)
+  // is accepted without the FLCHAIN_ALLOW_EXTERNAL_PROOF_WORKER escape hatch.
+  // Empty for the in-memory backend, where proof_worker == worker_id bytes.
+  bytes chain_pubkey = 4;
 }
 
 message WorkerRegisterResponse {
@@ -44,6 +57,8 @@ message WorkerRegisterResponse {
   ShardAssignment assignment = 2;
   repeated string peer_worker_ids = 3;     // Peers in this epoch for key exchange
   PublicParams public_params = 4;
+  string global_model_cid = 5;             // Latest global model checkpoint to train from
+  uint32 global_model_epoch = 6;           // Epoch that checkpoint corresponds to
 }
 
 // --- Heartbeat ---
@@ -130,4 +145,17 @@ message UnmaskRequest {
 
 message UnmaskResponse {
   bool accepted = 1;
+}
+
+// --- Delayed shared sketch seed (V2) ---
+
+message SketchSeedRequest {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+}
+
+message SketchSeedResponse {
+  bool ready = 1;         // false => not all chunks in yet / deadline not reached
+  bytes sketch_seed = 2;  // 32-byte shared seed once ready
 }

@@ -9,6 +9,9 @@ mod tests;
 mod types;
 mod verification;
 mod vrf;
+pub mod weights;
+
+pub use weights::WeightInfo;
 
 use codec::Encode;
 use frame_support::BoundedVec;
@@ -73,13 +76,18 @@ pub mod pallet {
     use flchain_task_registry::TaskStatus;
     use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
     use frame_system::pallet_prelude::*;
-    use sp_runtime::{Perbill, traits::SaturatedConversion};
+    use sp_runtime::{
+        Perbill,
+        traits::{One, SaturatedConversion, Saturating},
+    };
+    use sp_std::vec::Vec;
 
     use super::{
         AuditRequestOf, AuditResultOf, AuditSelectionOf, GradientCommitmentOf, PublicParamsOf,
         VerificationContext, VerificationError, WorkerRecord, audit_submission_context_hash,
         derive_delayed_audit_output, evaluate, validate_public_params_payload, verify_commitment,
     };
+    use crate::weights::WeightInfo;
 
     #[pallet::config]
     pub trait Config:
@@ -124,6 +132,20 @@ pub mod pallet {
         /// set it to `true` so demo commitments remain fast and deterministic.
         #[pallet::constant]
         type AllowInsecureDemoParams: Get<bool>;
+
+        /// Weight information for this pallet's extrinsics and hooks.
+        type WeightInfo: crate::weights::WeightInfo;
+
+        /// How many blocks after submission the audit selection is resolved.
+        ///
+        /// The resolution entropy folds several block hashes from around the
+        /// resolution height, so a single block author cannot unilaterally grind
+        /// the ≤`AuditProbability` outcome by choosing one block's contents.
+        /// A larger delay spreads the entropy across more independent authors.
+        /// Must be ≥ 1 (0 is treated as 1). Must stay well under the runtime's
+        /// `BlockHashCount` so the historical hashes are still available.
+        #[pallet::constant]
+        type AuditEntropyDelayBlocks: Get<u32>;
     }
 
     #[pallet::pallet]
@@ -211,6 +233,21 @@ pub mod pallet {
     pub type CurrentDifficultyK<T: Config> =
         StorageValue<_, u32, ValueQuery, DefaultDifficultyK<T>>;
 
+    #[pallet::type_value]
+    pub fn DefaultAllowInsecureDemoParams<T: Config>() -> bool {
+        T::AllowInsecureDemoParams::get()
+    }
+
+    /// Whether this chain accepts the insecure small RSA demo group in
+    /// `set_public_params`. Configured at genesis (dev/local set `true`;
+    /// production leaves it at the strict `Config::AllowInsecureDemoParams`
+    /// default of `false`). Making it a genesis value lets one runtime binary
+    /// serve a permissive dev chain and a strict production chain.
+    #[pallet::storage]
+    #[pallet::getter(fn allow_insecure_demo_params)]
+    pub type AllowDemoParams<T: Config> =
+        StorageValue<_, bool, ValueQuery, DefaultAllowInsecureDemoParams<T>>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -288,19 +325,46 @@ pub mod pallet {
         DuplicateCommitment,
     }
 
+    #[pallet::genesis_config]
+    pub struct GenesisConfig<T: Config> {
+        /// Whether the chain accepts the insecure demo RSA group. Dev/local
+        /// chain specs set this `true`; production omits it so it defaults to
+        /// the strict `Config::AllowInsecureDemoParams` (`false`).
+        pub allow_insecure_demo_params: bool,
+        #[serde(skip)]
+        pub _config: core::marker::PhantomData<T>,
+    }
+
+    impl<T: Config> Default for GenesisConfig<T> {
+        fn default() -> Self {
+            Self {
+                allow_insecure_demo_params: T::AllowInsecureDemoParams::get(),
+                _config: Default::default(),
+            }
+        }
+    }
+
+    #[pallet::genesis_build]
+    impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
+        fn build(&self) {
+            AllowDemoParams::<T>::put(self.allow_insecure_demo_params);
+        }
+    }
+
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
             let resolve_at = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            let count = PendingAuditSelections::<T>::decode_len(resolve_at).unwrap_or(0) as u32;
             Self::resolve_audit_selections(resolve_at);
-            Weight::from_parts(10_000_000, 0)
+            T::WeightInfo::on_initialize(count)
         }
     }
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
         #[pallet::call_index(0)]
-        #[pallet::weight(Weight::from_parts(500_000_000, 0))]
+        #[pallet::weight(T::WeightInfo::set_public_params())]
         pub fn set_public_params(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
@@ -309,7 +373,7 @@ pub mod pallet {
             ensure_root(origin)?;
             let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
                 .ok_or(Error::<T>::TaskNotFound)?;
-            validate_public_params_payload(&params, &task, T::AllowInsecureDemoParams::get())
+            validate_public_params_payload(&params, &task, AllowDemoParams::<T>::get())
                 .map_err(Self::map_verification_error)?;
             TaskPublicParams::<T>::insert(task_id, params);
             Self::deposit_event(Event::PublicParamsStored { task_id });
@@ -317,7 +381,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(1)]
-        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
+        #[pallet::weight(T::WeightInfo::update_worker_record())]
         pub fn update_worker_record(
             origin: OriginFor<T>,
             worker: T::AccountId,
@@ -339,7 +403,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(2)]
-        #[pallet::weight(Weight::from_parts(2_000_000_000, 0))]
+        #[pallet::weight(T::WeightInfo::submit_commitment())]
         pub fn submit_commitment(
             origin: OriginFor<T>,
             commitment: GradientCommitmentOf<T>,
@@ -409,7 +473,8 @@ pub mod pallet {
                 })?;
             }
 
-            let resolve_at = submission_block.saturating_add(1);
+            let delay = T::AuditEntropyDelayBlocks::get().max(1) as u64;
+            let resolve_at = submission_block.saturating_add(delay);
             PendingAuditSelections::<T>::try_mutate(resolve_at, |entries| {
                 entries
                     .try_push(AuditSelectionOf::<T> {
@@ -461,7 +526,7 @@ pub mod pallet {
         /// `update_worker_record`). The VRF public key is stored in the
         /// record and used to verify VRF proofs in `submit_commitment`.
         #[pallet::call_index(3)]
-        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
+        #[pallet::weight(T::WeightInfo::register_vrf_key())]
         pub fn register_vrf_key(origin: OriginFor<T>, vrf_public_key: [u8; 32]) -> DispatchResult {
             let who = ensure_signed(origin)?;
             WorkerRecords::<T>::try_mutate(&who, |maybe_record| -> DispatchResult {
@@ -476,7 +541,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(4)]
-        #[pallet::weight(Weight::from_parts(100_000_000, 0))]
+        #[pallet::weight(T::WeightInfo::resolve_audit())]
         pub fn resolve_audit(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
@@ -533,7 +598,7 @@ pub mod pallet {
         /// `TooManyVerifiedCommitments`. Root-only: the off-chain aggregator
         /// must have already consumed the older epochs being pruned.
         #[pallet::call_index(5)]
-        #[pallet::weight(T::DbWeight::get().reads_writes(1, 1))]
+        #[pallet::weight(T::WeightInfo::prune_verified_commitments(T::MaxVerifiedCommitmentsPerTask::get()))]
         pub fn prune_verified_commitments(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
@@ -589,20 +654,34 @@ pub mod pallet {
             Some(span_blocks.saturating_mul(T::BlockTimeMs::get()))
         }
 
+        /// Derive 32 bytes of audit-resolution entropy by folding several recent
+        /// block hashes (parent and two earlier blocks) together. Mixing hashes
+        /// authored by different delegates makes it materially harder for a
+        /// single colluding block author to grind the audit outcome than the
+        /// previous single-parent-hash source. This is not perfectly unbiasable:
+        /// a majority of consecutive colluding authors can still bias it (see the
+        /// residual-trust note in docs/CONSENSUS.md).
+        fn audit_entropy() -> [u8; 32] {
+            let current = frame_system::Pallet::<T>::block_number();
+            let mut preimage: Vec<u8> = Vec::new();
+            let mut height = current;
+            for _ in 0..3u32 {
+                height = height.saturating_sub(One::one());
+                let hash = frame_system::Pallet::<T>::block_hash(height);
+                preimage.extend_from_slice(hash.as_ref());
+            }
+            (b"FLCHAIN-AUDIT-ENTROPY-V1".as_slice(), preimage)
+                .encode()
+                .using_encoded(sp_io::hashing::blake2_256)
+        }
+
         fn resolve_audit_selections(resolve_at: u64) {
             let selections = PendingAuditSelections::<T>::take(resolve_at);
             if selections.is_empty() {
                 return;
             }
 
-            let parent_hash = frame_system::Pallet::<T>::parent_hash();
-            let hash_bytes = parent_hash.as_ref();
-            // The hash type is not guaranteed to be >= 32 bytes; copying a fixed
-            // [..32] slice would panic in `on_initialize` and halt block
-            // production. Copy length-safely instead.
-            let mut entropy = [0u8; 32];
-            let copy_len = hash_bytes.len().min(32);
-            entropy[..copy_len].copy_from_slice(&hash_bytes[..copy_len]);
+            let entropy = Self::audit_entropy();
 
             for selection in selections {
                 let audit_output = derive_delayed_audit_output(&selection, &entropy);

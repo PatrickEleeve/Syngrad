@@ -174,8 +174,10 @@ Two tracks run asynchronously and synchronise at **epoch** boundaries.
 
 - **Delegate election**: top-21 by stake weight, run each epoch via `Dpos::run_election`
 - **Block authoring**: Aura slot-based (3 s/slot, round-robin among delegates)
-- **Finality**: GRANDPA BFT (instant finality for blocks in BFT range)
+- **Fork choice**: longest chain (`sc-consensus::LongestChain`); the node ships **no finality gadget**, so blocks have **probabilistic finality** only. Deterministic BFT finality (e.g. GRANDPA) is future work — see the note below.
 - **Purpose**: fast transaction ordering (task dispatch, reward settlement, governance)
+
+> **Finality status (as implemented).** The node authors blocks with Aura over the DPoS-elected authority set and selects the canonical chain by longest-chain rule. There is no GRANDPA/BABE integration in the codebase today (`chain/node/src/service.rs` wires only `sc_consensus_aura`). Any "instant finality" / "BFT finality" wording in earlier drafts described a target design, not the shipped node. Integrating a finality gadget is tracked as future work.
 
 ### FL-PoW Track (compute verification)
 
@@ -264,7 +266,7 @@ up to 4 validators.
 | Component | Technology | Rationale |
 |---|---|---|
 | Blockchain | Substrate (Polkadot SDK) | Pallet modularity; WASM forkless upgrades; future parachain path |
-| Consensus | DPoS (Aura slots) + FL-PoW | Fast tx finality decoupled from training cycle |
+| Consensus | DPoS (Aura slots) + FL-PoW | Fast tx ordering decoupled from training cycle; longest-chain fork choice, probabilistic finality (no finality gadget yet) |
 | VSS / NIZKs | Integer commitments over QR_N + Σ-protocols | No trusted setup per circuit; ~25x faster than EZKL/Groth16 |
 | FL framework | Custom gRPC strategy | Shapley weighting; chain-aware filtering; avoids Flower's round-trip latency |
 | Training | PyTorch + DeepSpeed (optional) | Industry standard; GPU + CPU fallback |

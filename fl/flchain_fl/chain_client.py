@@ -279,6 +279,36 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
 
+    def get_public_params(self, task_id: int) -> PublicParams | None:
+        """Reconstruct the on-chain VSS public parameters for ``task_id``.
+
+        Reads ``FlPow.TaskPublicParams`` (the RSA group + lift/threshold) and the
+        task's ``crt_primes`` from ``TaskRegistry.Tasks``, recomputing ``p_min``
+        the same way :meth:`PublicParams.demo`/generation does (product of the
+        ``threshold`` smallest primes). Returns ``None`` if params are not set yet.
+        """
+        stored = self._query_value("FlPow", "TaskPublicParams", [task_id])
+        if stored is None:
+            return None
+        task = self._query_value("TaskRegistry", "Tasks", [task_id])
+        if task is None:
+            return None
+        crt_primes = tuple(int(p) for p in _mapping_get(task, "crt_primes"))
+        threshold = int(_mapping_get(stored, "threshold"))
+        p_min = 1
+        for prime in sorted(crt_primes)[: max(1, threshold)]:
+            p_min *= prime
+        return PublicParams(
+            rsa_modulus=_decode_blob_int(_mapping_get(stored, "rsa_modulus")),
+            generator_g=_decode_blob_int(_mapping_get(stored, "generator_g")),
+            generator_h=_decode_blob_int(_mapping_get(stored, "generator_h")),
+            lift_prime=int(_mapping_get(stored, "lift_prime")),
+            crt_primes=crt_primes,
+            p_min=p_min,
+            threshold=threshold,
+            randomness_bound_l=int(_mapping_get(stored, "randomness_bound_l")),
+        )
+
     def update_worker_record(
         self,
         *,
@@ -701,6 +731,21 @@ def _int_value(value: Any) -> int:
     return int.from_bytes(bytes(value), "big")
 
 
+def _decode_blob_int(value: Any) -> int:
+    """Decode a big-endian ``BoundedVec<u8>`` read back from chain storage.
+
+    substrate-interface may return it as a ``0x`` hex string, a list of ints,
+    or raw bytes; a plain int is passed through.
+    """
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        if value.startswith("0x"):
+            return int.from_bytes(bytes.fromhex(value[2:]), "big")
+        return int.from_bytes(value.encode(), "big")
+    return int.from_bytes(bytes(value), "big")
+
+
 def _bounded_vec(value: Any) -> list[Any]:
     if isinstance(value, list):
         inner = value
@@ -729,18 +774,9 @@ def _hash32_bytes(value: str | bytes | bytearray | memoryview) -> bytes:
 
 
 def _params_id_from_public_params(params: PublicParams) -> bytes:
-    hasher = hashlib.sha256()
-    hasher.update(b"flchain-v2-public-params-v1")
-    for value in (params.rsa_modulus, params.generator_g, params.generator_h):
-        raw = _int_to_bytes(int(value))
-        hasher.update(len(raw).to_bytes(4, "big"))
-        hasher.update(raw)
-    for prime in params.crt_primes:
-        hasher.update(int(prime).to_bytes(8, "big"))
-    hasher.update(int(params.threshold).to_bytes(4, "big"))
-    hasher.update(int(params.lift_prime).to_bytes(8, "big"))
-    hasher.update(int(params.randomness_bound_l).to_bytes(8, "big"))
-    return hasher.digest()
+    # Delegate to the canonical implementation on PublicParams so the on-chain
+    # params_id and any serialized/off-chain id are computed identically.
+    return params.params_id()
 
 
 def _params_id_bytes(
