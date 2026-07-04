@@ -6,6 +6,17 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Multi-epoch experiment driver
+
+- **New `scripts/run_experiment.py`**: drives an N-round local experiment under
+  today's chain semantics (task epochs are fixed at creation): one task per
+  round created with `epoch = round`, a persistent demo model trained across
+  rounds (so the gradient-norm curve reflects real convergence), and a V2Sketch
+  commitment submitted per shard. Auto-sizes the RDP epsilon budget to the
+  planned submission count at the chosen `--dp-sigma` (local demo only;
+  production keeps the strict default). Watch it live on the dashboard.
+- Dashboard chart margin widened so 6-digit y-axis tick labels are not clipped.
+
 ### Local dashboard + live-path fixes (single-machine experiments)
 
 End-to-end local experiments (`scripts/local_testnet.sh smoke` against a live
