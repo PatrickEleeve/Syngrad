@@ -41,6 +41,11 @@ service WorkerService {
   // accumulated delta). Demo-scale transport; large models move to
   // checkpoint CIDs (global_model_cid) instead.
   rpc GetGlobalModel(GlobalModelRequest) returns (GlobalModelResponse);
+
+  // V2 dropout recovery: a survivor reveals the signed per-coordinate mask
+  // stream it applied vs a dropped peer, so the aggregator can subtract the
+  // uncancelled masks. Verified against the hash pre-committed with chunk 0.
+  rpc RevealVectorUnmask(VectorUnmaskRequest) returns (VectorUnmaskResponse);
 }
 
 // --- Registration ---
@@ -124,6 +129,11 @@ message GradientChunkRequest {
   bytes commitment_ref = 8;
   uint32 total_chunks = 9;   // how many chunks make up this worker's vector
   uint32 vector_length = 10; // coordinates in the full (unchunked) vector
+  // Pre-commitments binding a later dropout reveal: peer_id -> H(signed
+  // per-coordinate mask-stream contribution this worker applied vs that peer).
+  // Sent with chunk 0; verified if the peer later drops and this worker
+  // reveals the stream so the aggregator can subtract it.
+  map<string, bytes> unmask_stream_hashes = 11;
 }
 
 message GradientChunkResponse {
@@ -166,6 +176,25 @@ message SketchSeedRequest {
 message SketchSeedResponse {
   bool ready = 1;         // false => not all chunks in yet / deadline not reached
   bytes sketch_seed = 2;  // 32-byte shared seed once ready
+  // Workers that registered/shared keys but were dropped from the round
+  // (missing chunks at the submission deadline, or missing openings at the
+  // opening deadline). Survivors must reveal their pairwise mask streams vs
+  // each of these so the aggregate unmasks correctly.
+  repeated string dropped_worker_ids = 3;
+}
+
+// --- V2 dropout recovery ---
+
+message VectorUnmaskRequest {
+  string worker_id = 1;          // the revealing survivor
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+  string dropped_worker_id = 4;  // the peer whose masks did not cancel
+  bytes stream = 5;              // encode_int_vector of the SIGNED contribution
+}
+
+message VectorUnmaskResponse {
+  bool accepted = 1;
 }
 
 // --- V2 closed loop: global model state ---

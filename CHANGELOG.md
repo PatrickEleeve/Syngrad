@@ -6,6 +6,34 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### V2 vector-path dropout recovery (M1)
+
+The V2 masked-vector round previously deadlocked if any registered worker
+vanished: pairwise masks vs the dead peer never cancelled and the seed never
+fixed. Rounds now survive dropouts at both phases when a deadline is
+configured (`AGGREGATOR_V2_ROUND_DEADLINE_SECONDS` /
+`v2_round_deadline_seconds`):
+
+- **Survivor freezing**: if not all chunks are in by the deadline (measured
+  from the round's first chunk), the seed fixes with the ≥2/3 quorum of
+  complete workers as the frozen survivor set; late chunks/openings from
+  dropped workers are rejected. A second deadline (from seed fix) drops
+  survivors that never submit their sketch opening.
+- **Hash-bound mask-stream reveals**: with chunk 0 — before anyone can know
+  who will drop — each worker precommits
+  `H(signed per-coordinate mask stream vs peer)` for every peer
+  (`unmask_stream_hashes`). If a peer drops, survivors reveal the stream via
+  the new `RevealVectorUnmask` RPC; the aggregator verifies it against the
+  precommitted hash (a poisoned reveal is rejected) and subtracts the
+  uncancelled masks from the aggregate before the sketch audit and FedAvg.
+- Survivors learn the dropped set from `GetRoundSketchSeed`
+  (`dropped_worker_ids`); the client gains `wait_for_round_sketch` and
+  `reveal_vector_unmask`. FedAvg divides by the survivor count and the round
+  result records `survivors` / `dropped`.
+- Tests: recovery to the exact survivor sum after a pre-chunk dropout,
+  tampered reveal rejected by the hash binding, and recovery from a
+  post-chunk / pre-opening dropout.
+
 ### Auditor daemon + epoch settlement — the on-chain economics now run (M1)
 
 The pallets exposed `resolve_audit` / `record_epoch_contribution` /

@@ -83,6 +83,11 @@ class WorkerServiceStub:
                 request_serializer=worker__pb2.GlobalModelRequest.SerializeToString,
                 response_deserializer=worker__pb2.GlobalModelResponse.FromString,
                 _registered_method=True)
+        self.RevealVectorUnmask = channel.unary_unary(
+                '/flchain.v1.WorkerService/RevealVectorUnmask',
+                request_serializer=worker__pb2.VectorUnmaskRequest.SerializeToString,
+                response_deserializer=worker__pb2.VectorUnmaskResponse.FromString,
+                _registered_method=True)
 
 
 class WorkerServiceServicer:
@@ -161,6 +166,15 @@ class WorkerServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def RevealVectorUnmask(self, request, context):
+        """V2 dropout recovery: a survivor reveals the signed per-coordinate mask
+        stream it applied vs a dropped peer, so the aggregator can subtract the
+        uncancelled masks. Verified against the hash pre-committed with chunk 0.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_WorkerServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -208,6 +222,11 @@ def add_WorkerServiceServicer_to_server(servicer, server):
                     servicer.GetGlobalModel,
                     request_deserializer=worker__pb2.GlobalModelRequest.FromString,
                     response_serializer=worker__pb2.GlobalModelResponse.SerializeToString,
+            ),
+            'RevealVectorUnmask': grpc.unary_unary_rpc_method_handler(
+                    servicer.RevealVectorUnmask,
+                    request_deserializer=worker__pb2.VectorUnmaskRequest.FromString,
+                    response_serializer=worker__pb2.VectorUnmaskResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -457,6 +476,33 @@ class WorkerService:
             '/flchain.v1.WorkerService/GetGlobalModel',
             worker__pb2.GlobalModelRequest.SerializeToString,
             worker__pb2.GlobalModelResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RevealVectorUnmask(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/flchain.v1.WorkerService/RevealVectorUnmask',
+            worker__pb2.VectorUnmaskRequest.SerializeToString,
+            worker__pb2.VectorUnmaskResponse.FromString,
             options,
             channel_credentials,
             insecure,
