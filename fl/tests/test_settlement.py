@@ -1,0 +1,112 @@
+"""AuditorDaemon / SettlementDriver logic against a scripted chain client."""
+
+from __future__ import annotations
+
+from flchain_fl.settlement import AuditorDaemon, AuditReveal, SettlementDriver
+from flchain_fl.vss_prover import _dp_noise_commitment, quantize_dp_sigma
+
+
+class _FakeChain:
+    def __init__(self, pending=None, commitments=None):
+        self.pending = pending or []
+        self.commitments = commitments or []
+        self.resolved = []
+        self.failures = []
+        self.contributions = []
+        self.settled = []
+        self.pruned = []
+
+    def list_pending_audits(self, task_id):
+        return [e for e in self.pending if e["task_id"] == task_id]
+
+    def resolve_audit(self, **kwargs):
+        self.resolved.append(kwargs)
+
+    def record_epoch_audit_failure(self, **kwargs):
+        self.failures.append(kwargs)
+
+    def list_commitments(self, task_id):
+        return self.commitments
+
+    def record_epoch_contribution(self, **kwargs):
+        self.contributions.append(kwargs)
+
+    def settle_epoch_rewards_batch(self, **kwargs):
+        self.settled.append(kwargs)
+
+    def prune_verified_commitments(self, task_id, *, before_epoch):
+        self.pruned.append((task_id, before_epoch))
+
+    def get_reward_balance(self, worker):
+        return 400
+
+    def get_reputation(self, worker):
+        return 8000
+
+    def get_slash_count(self, worker):
+        return 0
+
+
+def _reveal(sigma: float = 0.3, *, commitment_sigma: float | None = None) -> AuditReveal:
+    """A reveal whose on-chain commitment was made with ``commitment_sigma``."""
+    seed = b"s" * 32
+    committed = commitment_sigma if commitment_sigma is not None else sigma
+    return AuditReveal(
+        dp_noise_seed=seed,
+        dp_sigma=sigma,
+        dp_sigma_quantized=quantize_dp_sigma(committed),
+        dp_noise_commitment=_dp_noise_commitment(seed, committed),
+    )
+
+
+def _pending(worker="alice", epoch=1, shard=0, task=7):
+    return {"worker": worker, "task_id": task, "epoch": epoch, "shard_index": shard}
+
+
+def test_auditor_passes_consistent_reveal():
+    chain = _FakeChain(pending=[_pending()])
+    outcomes = AuditorDaemon(chain).resolve_pending(7, {(7, 1, 0): _reveal()})
+    assert [o.passed for o in outcomes] == [True]
+    assert chain.resolved[0]["passed"] is True
+    assert chain.resolved[0]["audit_score_bps"] == 10_000
+    assert chain.failures == []
+
+
+def test_auditor_fails_sigma_mismatch_and_records_failure():
+    # Worker committed with sigma 0.3 but reveals 0.9: replay must fail.
+    chain = _FakeChain(pending=[_pending()])
+    outcomes = AuditorDaemon(chain).resolve_pending(
+        7, {(7, 1, 0): _reveal(sigma=0.9, commitment_sigma=0.3)}
+    )
+    assert [o.passed for o in outcomes] == [False]
+    assert chain.resolved[0]["passed"] is False
+    assert chain.resolved[0]["audit_score_bps"] == 0
+    assert chain.failures == [{"epoch": 1, "worker": "alice"}]
+
+
+def test_auditor_treats_missing_reveal_as_failure():
+    chain = _FakeChain(pending=[_pending(epoch=3, shard=2)])
+    outcomes = AuditorDaemon(chain).resolve_pending(7, {})
+    assert [o.passed for o in outcomes] == [False]
+    assert "did not reveal" in outcomes[0].reason
+    assert chain.failures == [{"epoch": 3, "worker": "alice"}]
+
+
+def test_settlement_records_only_target_epoch_and_prunes_settled():
+    chain = _FakeChain(
+        commitments=[
+            {"worker": "alice", "epoch": 1, "num_samples": 100, "num_steps": 50},
+            {"worker": "alice", "epoch": 2, "num_samples": 128, "num_steps": 60},
+        ]
+    )
+    driver = SettlementDriver(chain)
+    assert driver.record_contributions(task_id=7, epoch=2) == 1
+    assert chain.contributions[0]["epoch"] == 2
+    assert chain.contributions[0]["total_samples"] == 128
+
+    snapshot = driver.settle(2, task_id=7, workers=["alice"])
+    assert chain.settled == [{"epoch": 2, "max_recipients": 32}]
+    # Prune keeps the epoch being settled? No: keeps only epochs > settled one.
+    assert chain.pruned == [(7, 3)]
+    assert snapshot.reward_balances["alice"] == 400
+    assert snapshot.reputations["alice"] == 8000

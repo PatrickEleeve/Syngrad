@@ -589,6 +589,9 @@ class FLWorker:
             vrf_public_key=vrf_pub,
         )
         self.prover = self._build_prover()
+        # (task_id, epoch, shard_index) -> DP audit reveal material, bounded.
+        self.audit_reveals: dict[tuple[int, int, int], dict[str, Any]] = {}
+        self._max_audit_reveals = 256
 
     def _build_prover(self) -> VSSProver:
         return VSSProver(
@@ -636,6 +639,18 @@ class FLWorker:
     ) -> WorkerResult:
         self._record_privacy_spend()
         privatized_norm, dp_seed = self.dp.privatize_norm(gradient_norm)
+        # Retain the DP audit material so this worker can answer a
+        # probabilistic audit for this commitment (see flchain_fl.settlement).
+        clipped_norm = max(0.0, min(gradient_norm, self.dp.max_gradient_norm))
+        self.audit_reveals[(self.config.chain.task_id, epoch, shard_index)] = {
+            "dp_noise_seed": dp_seed,
+            "dp_sigma": self.config.privacy.dp_sigma,
+            "claimed_privatized_norm": privatized_norm,
+            "reexecuted_clipped_norm": clipped_norm,
+            "max_gradient_norm": self.dp.max_gradient_norm,
+        }
+        while len(self.audit_reveals) > self._max_audit_reveals:
+            self.audit_reveals.pop(next(iter(self.audit_reveals)))
         proof_context = ProofContext(
             task_id=self.config.chain.task_id,
             epoch=epoch,
@@ -650,6 +665,13 @@ class FLWorker:
             dp_sigma=self.config.privacy.dp_sigma,
             proof_context=proof_context,
         )
+        reveal = self.audit_reveals.get(
+            (self.config.chain.task_id, epoch, shard_index)
+        )
+        if reveal is not None:
+            reveal["dp_sigma_quantized"] = bundle.dp_sigma_quantized
+            reveal["dp_noise_commitment"] = bundle.dp_noise_commitment
+
         payload = {
             "worker_id": self.config.worker.worker_id,
             "epoch": epoch,
