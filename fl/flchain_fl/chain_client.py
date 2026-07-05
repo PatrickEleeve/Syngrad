@@ -458,6 +458,104 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
+    def list_pending_audits(self, task_id: int) -> list[dict[str, Any]]:
+        """Pending probabilistic-audit requests for a task."""
+        result = self._query_value("FlPow", "PendingAudits", [task_id])
+        return [dict(entry) for entry in (result or [])]
+
+    def resolve_audit(
+        self,
+        *,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        passed: bool,
+        audit_score_bps: int,
+    ) -> str:
+        """Submit an audit verdict (root)."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="resolve_audit",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+                "passed": passed,
+                "audit_score_bps": audit_score_bps,
+            },
+        )
+        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+
+    def record_epoch_contribution(
+        self,
+        *,
+        epoch: int,
+        worker: str,
+        total_samples: int,
+        total_steps: int,
+        shard_coverage: int,
+        quality_score: int,
+    ) -> str:
+        """Record a verified commitment as a reward contribution (root)."""
+        call = self._substrate.compose_call(
+            call_module="Rewards",
+            call_function="record_epoch_contribution",
+            call_params={
+                "epoch": epoch,
+                "worker": self._resolve_account_id(worker),
+                "total_samples": total_samples,
+                "total_steps": total_steps,
+                "shard_coverage": shard_coverage,
+                "quality_score": quality_score,
+            },
+        )
+        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+
+    def record_epoch_audit_failure(self, *, epoch: int, worker: str) -> str:
+        """Mark a worker slashable for this epoch's settlement (root)."""
+        call = self._substrate.compose_call(
+            call_module="Rewards",
+            call_function="record_epoch_audit_failure",
+            call_params={"epoch": epoch, "worker": self._resolve_account_id(worker)},
+        )
+        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+
+    def settle_epoch_rewards_batch(self, *, epoch: int, max_recipients: int = 32) -> str:
+        """Settle an epoch: rewards, reputation, and slashes (root)."""
+        call = self._substrate.compose_call(
+            call_module="Rewards",
+            call_function="settle_epoch_rewards_batch",
+            call_params={"epoch": epoch, "max_recipients": max_recipients},
+        )
+        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+
+    def prune_verified_commitments(self, task_id: int, *, before_epoch: int) -> str:
+        """Reclaim verified-commitment buffer slots for settled epochs (root)."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="prune_verified_commitments",
+            call_params={"task_id": task_id, "before_epoch": before_epoch},
+        )
+        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+
+    def get_slash_count(self, worker_id: str) -> int:
+        result = self._query_value(
+            "Rewards", "SlashCount", [self._resolve_account_id(worker_id)]
+        )
+        return int(result or 0)
+
+    def get_reserved_balance(self, worker_id: str) -> int:
+        """Total reserved (bonded) balance — decreases when a slash burns bond."""
+        account = self._query_value(
+            "System", "Account", [self._resolve_account_id(worker_id)]
+        )
+        if not isinstance(account, dict):
+            return 0
+        data = account.get("data", {})
+        return int(data.get("reserved", 0)) if isinstance(data, dict) else 0
+
     def get_task_verification_profile(self, task_id: int) -> str:
         """Return the on-chain task's verification profile ("V1Norm"/"V2Sketch")."""
         task = self._query_value("TaskRegistry", "Tasks", [task_id])

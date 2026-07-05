@@ -6,6 +6,39 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Auditor daemon + epoch settlement — the on-chain economics now run (M1)
+
+The pallets exposed `resolve_audit` / `record_epoch_contribution` /
+`settle_epoch_rewards_batch`, but nothing drove them: audits sat pending
+forever and rewards stayed zero on every live run. Two off-chain drivers
+close the loop (`fl/flchain_fl/settlement.py`):
+
+- **`AuditorDaemon`**: reads `PendingAudits` (which materialize automatically
+  via the entropy-delayed selection in `on_initialize`), re-executes each
+  worker's DP attestation from its revealed `(seed, sigma)` via
+  `dp_audit.audit_dp_attestation`, and submits `resolve_audit`. A worker that
+  refuses to reveal fails the audit — refusing must not be cheaper than
+  failing. Failures are recorded as slashable `EpochAuditFailures`.
+- **`SettlementDriver`**: records every verified commitment of the epoch as a
+  reward contribution, settles the epoch (rewards + reputation + slash
+  execution), and prunes settled epochs from the bounded on-chain
+  verified-commitment buffer so long-running tasks never brick.
+- Workers retain their DP audit material per commitment
+  (`FLWorker.audit_reveals`, bounded) so they can answer audits.
+- `run_experiment.py --settle` drives the economics each round;
+  `--byzantine-shard N` corrupts that shard's revealed sigma to prove the
+  slashing path.
+- Root/sudo-driven for the devnet milestone; promoting these into
+  pallet-to-pallet hooks or a permissioned auditor set is a documented
+  mainnet follow-up.
+
+Verified live (3 rounds x 4 shards, closed loop + settlement): honest run —
+audits all pass, reward balance 400→800→1200, reputation 7900→8971, bond
+intact; Byzantine run (`--byzantine-shard 2`) — one audit failure per round,
+rewards zeroed, slash count 1→2, reserved bond genuinely burned
+(1,001,000 → 1,000,900 → 1,000,788).
+
+
 ### On-chain task epoch progression (M1)
 
 Removes the "one task per training round" workaround: a task now advances

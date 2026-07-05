@@ -1,0 +1,192 @@
+"""Off-chain drivers that make the on-chain economics actually run.
+
+Two daemons close the loop that the pallets expose but nothing previously
+drove:
+
+- :class:`AuditorDaemon` resolves ``PendingAudits``: for each selected
+  commitment it re-executes the DP attestation from the worker's *revealed*
+  ``(seed, sigma)`` (see :mod:`flchain_fl.dp_audit`) and submits
+  ``resolve_audit``; failures (or refusal to reveal) are recorded as
+  slashable ``EpochAuditFailures``.
+- :class:`SettlementDriver` records each epoch's verified commitments as
+  reward contributions and settles the epoch
+  (``settle_epoch_rewards_batch``), which pays rewards, updates reputation,
+  and slashes audit failures; it then prunes the settled epoch's verified
+  commitments so the bounded on-chain buffer never fills.
+
+Both use root (sudo) calls — acceptable for the devnet milestone; a real
+network moves these into pallet-to-pallet hooks or a permissioned auditor
+set (documented follow-up).
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from .dp_audit import audit_dp_attestation
+
+
+@dataclass(frozen=True)
+class AuditReveal:
+    """What a worker reveals to the auditor for one selected commitment."""
+
+    dp_noise_seed: bytes
+    dp_sigma: float
+    dp_sigma_quantized: int
+    dp_noise_commitment: str | bytes
+    claimed_privatized_norm: float | None = None
+    reexecuted_clipped_norm: float | None = None
+    max_gradient_norm: float | None = None
+
+
+@dataclass
+class AuditOutcome:
+    worker: str
+    task_id: int
+    epoch: int
+    shard_index: int
+    passed: bool
+    reason: str
+
+
+PASS_SCORE_BPS = 10_000
+
+
+class AuditorDaemon:
+    """Resolves pending on-chain audits from worker-revealed DP material."""
+
+    def __init__(self, chain_client: Any, *, min_dp_sigma_quantized: int = 0) -> None:
+        self._chain = chain_client
+        self._min_dp_sigma_quantized = int(min_dp_sigma_quantized)
+
+    def resolve_pending(
+        self,
+        task_id: int,
+        reveals: dict[tuple[int, int, int], AuditReveal],
+    ) -> list[AuditOutcome]:
+        """Resolve every pending audit for ``task_id``.
+
+        ``reveals`` maps ``(task_id, epoch, shard_index)`` to the worker's
+        revealed DP material. A missing reveal is itself a failure: refusing
+        to open the attestation must not be cheaper than failing it.
+        """
+        outcomes: list[AuditOutcome] = []
+        for entry in self._chain.list_pending_audits(task_id):
+            worker = str(entry["worker"])
+            epoch = int(entry["epoch"])
+            shard_index = int(entry["shard_index"])
+            reveal = reveals.get((task_id, epoch, shard_index))
+            if reveal is None:
+                passed, reason = False, "worker did not reveal DP audit material"
+            else:
+                result = audit_dp_attestation(
+                    dp_noise_seed=reveal.dp_noise_seed,
+                    dp_sigma=reveal.dp_sigma,
+                    dp_noise_commitment=reveal.dp_noise_commitment,
+                    dp_sigma_quantized=reveal.dp_sigma_quantized,
+                    min_dp_sigma_quantized=self._min_dp_sigma_quantized,
+                    reexecuted_clipped_norm=reveal.reexecuted_clipped_norm,
+                    claimed_privatized_norm=reveal.claimed_privatized_norm,
+                    max_gradient_norm=reveal.max_gradient_norm,
+                )
+                passed, reason = result.passed, result.reason
+
+            self._chain.resolve_audit(
+                task_id=task_id,
+                worker=worker,
+                epoch=epoch,
+                shard_index=shard_index,
+                passed=passed,
+                audit_score_bps=PASS_SCORE_BPS if passed else 0,
+            )
+            if not passed:
+                self._chain.record_epoch_audit_failure(epoch=epoch, worker=worker)
+            outcomes.append(
+                AuditOutcome(
+                    worker=worker,
+                    task_id=task_id,
+                    epoch=epoch,
+                    shard_index=shard_index,
+                    passed=passed,
+                    reason=reason,
+                )
+            )
+        return outcomes
+
+    def wait_and_resolve(
+        self,
+        task_id: int,
+        reveals: dict[tuple[int, int, int], AuditReveal],
+        *,
+        timeout: float = 30.0,
+        interval: float = 2.0,
+    ) -> list[AuditOutcome]:
+        """Poll for audits to materialize (entropy-delayed), then resolve.
+
+        Audit selections resolve ``AuditEntropyDelayBlocks`` after submission,
+        so right after a round the queue may still be empty. Polls until at
+        least one audit appears or the timeout passes (a round may genuinely
+        select none), then resolves everything present.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._chain.list_pending_audits(task_id):
+                break
+            time.sleep(interval)
+        return self.resolve_pending(task_id, reveals)
+
+
+@dataclass
+class SettlementSnapshot:
+    epoch: int
+    contributions_recorded: int
+    reward_balances: dict[str, int] = field(default_factory=dict)
+    reputations: dict[str, int] = field(default_factory=dict)
+    slash_counts: dict[str, int] = field(default_factory=dict)
+
+
+class SettlementDriver:
+    """Records contributions and settles epochs on the rewards pallet."""
+
+    def __init__(self, chain_client: Any, *, quality_score: int = 10_000) -> None:
+        self._chain = chain_client
+        self._quality_score = int(quality_score)
+
+    def record_contributions(self, task_id: int, epoch: int) -> int:
+        """Record every verified commitment of ``epoch`` as a contribution."""
+        recorded = 0
+        for commitment in self._chain.list_commitments(task_id):
+            if int(commitment.get("epoch", -1)) != int(epoch):
+                continue
+            self._chain.record_epoch_contribution(
+                epoch=epoch,
+                worker=str(commitment["worker"]),
+                total_samples=int(commitment.get("num_samples", 0)),
+                total_steps=int(commitment.get("num_steps", 0)),
+                shard_coverage=1,
+                quality_score=self._quality_score,
+            )
+            recorded += 1
+        return recorded
+
+    def settle(
+        self,
+        epoch: int,
+        *,
+        task_id: int | None = None,
+        max_recipients: int = 32,
+        workers: list[str] | None = None,
+    ) -> SettlementSnapshot:
+        """Settle ``epoch`` (rewards + reputation + slashes) and prune it."""
+        self._chain.settle_epoch_rewards_batch(epoch=epoch, max_recipients=max_recipients)
+        if task_id is not None:
+            # The settled epoch's slots can be reclaimed; keep the current one.
+            self._chain.prune_verified_commitments(task_id, before_epoch=epoch + 1)
+        snapshot = SettlementSnapshot(epoch=epoch, contributions_recorded=0)
+        for worker in workers or []:
+            snapshot.reward_balances[worker] = self._chain.get_reward_balance(worker)
+            snapshot.reputations[worker] = self._chain.get_reputation(worker)
+            snapshot.slash_counts[worker] = self._chain.get_slash_count(worker)
+        return snapshot

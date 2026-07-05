@@ -83,6 +83,13 @@ def main() -> int:
                              "update, and redistribution to every worker each round")
     parser.add_argument("--aggregator", default="127.0.0.1:8080",
                         help="aggregator gRPC target (v2 loop only)")
+    parser.add_argument("--settle", action="store_true",
+                        help="run the economics each round: record contributions, resolve "
+                             "pending audits from worker-revealed DP material, settle the "
+                             "epoch (rewards/reputation/slashes), prune settled epochs")
+    parser.add_argument("--byzantine-shard", type=int, default=-1,
+                        help="corrupt this shard's revealed DP sigma so its audit fails "
+                             "and settlement slashes the worker (requires --settle)")
     parser.add_argument("--signer", default="//Alice")
     parser.add_argument("--allow-dev-keys", action="store_true",
                         help="set CHAIN_ALLOW_DEV_KEYS=1 (required for //Alice etc.)")
@@ -347,8 +354,49 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
         # Crank the on-chain round counter (gated on this epoch's verified
         # commitments, which the phase-1 submissions produced).
         chain.advance_task_epoch(task_id)
+
+        if args.settle:
+            _settle_round(args, worker, chain, task_id, epoch)
         if args.round_interval > 0 and round_index < args.rounds:
             time.sleep(args.round_interval)
+
+
+def _settle_round(args, worker, chain, task_id: int, epoch: int) -> None:
+    """Drive the epoch's economics: contributions, audits, settlement."""
+    from flchain_fl.settlement import AuditorDaemon, AuditReveal, SettlementDriver
+
+    settlement = SettlementDriver(chain)
+    recorded = settlement.record_contributions(task_id, epoch)
+
+    reveals = {}
+    for key, material in worker.audit_reveals.items():
+        material = dict(material)
+        if args.byzantine_shard >= 0 and key == (task_id, epoch, args.byzantine_shard):
+            # Byzantine injection: claim a different sigma than committed. The
+            # DP audit replay must catch this and settlement must slash.
+            material["dp_sigma"] = material["dp_sigma"] * 3.0
+        reveals[key] = AuditReveal(**material)
+
+    auditor = AuditorDaemon(chain)
+    outcomes = auditor.wait_and_resolve(task_id, reveals, timeout=30.0)
+
+    account = chain.account_id
+    snapshot = settlement.settle(epoch, task_id=task_id, workers=[account])
+    print(
+        json.dumps(
+            {
+                "settled_epoch": epoch,
+                "contributions_recorded": recorded,
+                "audits_resolved": len(outcomes),
+                "audits_failed": sum(1 for o in outcomes if not o.passed),
+                "reward_balance": snapshot.reward_balances.get(account, 0),
+                "reputation": snapshot.reputations.get(account, 0),
+                "slash_count": snapshot.slash_counts.get(account, 0),
+                "reserved_bond": chain.get_reserved_balance(account),
+            }
+        ),
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
