@@ -136,8 +136,10 @@ scripts/                       Helper scripts (smoke tests)
 
 ## Quick Start
 
-Supported platforms: **macOS** and **Linux**, including **Windows via WSL2**
-(native Windows cannot build the Substrate node — use WSL2 or Docker).
+Supported platforms: **macOS** and **Linux**, including **Windows via WSL2**.
+On **native Windows (PowerShell)** the Substrate node cannot be built
+(upstream limitation) — the node runs in Docker Desktop and the experiment
+layer runs natively; see the PowerShell section below.
 
 ```bash
 # 0. One-command environment setup (idempotent; installs system deps, Rust,
@@ -165,6 +167,22 @@ All helper scripts automatically use the `.venv` created by `setup.sh`
 > not a `/mnt/c/...` Windows mount — Rust builds on Windows mounts are ~10x
 > slower. `http://127.0.0.1:8090/` served inside WSL is directly reachable from
 > the Windows browser.
+
+### Native Windows (PowerShell + Docker Desktop)
+
+The chain node runs in Docker Desktop; the experiment scripts run natively:
+
+```powershell
+.\scripts\setup.ps1            # venv + deps + flchain_privacy wheel (or: setup.ps1 doctor)
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml up -d node
+python scripts\run_experiment.py --rounds 5 --allow-dev-keys
+python scripts\dashboard.py    # → http://127.0.0.1:8090/
+```
+
+`setup.ps1` resolves the `flchain_privacy` wheel in order: a matching wheel in
+`dist\`, a local maturin build (if a Rust toolchain is installed), or the
+latest GitHub release — release wheels for Linux/macOS/Windows are built by
+`.github/workflows/wheels.yml` on every version tag.
 
 Developer one-liners:
 

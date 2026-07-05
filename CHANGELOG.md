@@ -6,6 +6,40 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Native Windows (PowerShell) support + multi-platform wheels
+
+- **New `.github/workflows/wheels.yml`**: builds `flchain_privacy` wheels for
+  Linux (manylinux x86_64), macOS (arm64), and Windows (win_amd64) on Python
+  3.11/3.12; wheels are attached to the GitHub release on every version tag,
+  published as artifacts on manual dispatch, and the matrix self-validates on
+  PRs touching the workflow. The Windows job also parse-checks `setup.ps1`.
+- **New `scripts/setup.ps1`**: native-Windows setup (the node itself runs in
+  Docker Desktop — Substrate cannot be built on native Windows). Creates
+  `.venv`, installs the FL package + extras, and resolves the privacy wheel
+  from `dist\`, a local maturin build, or the latest GitHub release.
+- `run_experiment.py` / `dashboard.py` venv re-exec now handles the Windows
+  venv layout (`Scripts\python.exe`, spawn instead of execv).
+- README documents the PowerShell + Docker Desktop flow.
+
+### Redundancy cleanup (from a full-project duplication audit)
+
+- **Fixed a latent overflow bug**: the Python bindings' copy-pasted
+  `is_prime_u64` used unchecked `i * i` (overflow near `u64::MAX`; the
+  canonical copy in `privacy/src/commitment/params.rs` was already
+  overflow-safe). The bindings now import `is_prime_u64` /
+  `largest_demo_lift_prime` / `biguint_bytes` from the privacy crate instead
+  of carrying diverged copies; fl-pow's test-local `encode_biguint` also now
+  reuses `biguint_bytes`.
+- **New `fl/flchain_fl/_encoding.py`** consolidates byte/int helpers that were
+  copy-pasted across worker/aggregator/chain_client (`int_to_bytes` ×3,
+  `bytes_to_int` ×2, `mapping_get` ×2, `model_hash_bytes` ×2, and the
+  signed-i64 codec pair, which previously lived split across two files with
+  the encode half dead).
+- Remaining (unapplied) audit findings are tracked in the PR description:
+  monitor/dashboard query-helper overlap, proof-serializer near-duplication,
+  retry-loop and int-coercion variants, shared test fixtures/conftest, and the
+  per-pallet mock-runtime boilerplate (intentionally idiomatic).
+
 ### Cross-platform developer setup (macOS / Linux / Windows-WSL2)
 
 - **New `scripts/setup.sh`**: one-command, idempotent environment setup —

@@ -4,7 +4,8 @@ use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 
 use crate::commitment::{
-    IntegerCommitment, PublicParams, hash_to_biguint, is_valid_group_element, mod_inverse,
+    IntegerCommitment, PublicParams, biguint_bytes, hash_to_biguint, is_valid_group_element,
+    mod_inverse,
 };
 use crate::nizk::sigma::{ProofContext, challenge_from_biguints_with_context};
 
@@ -586,7 +587,6 @@ pub fn verify_range_proof_with_context(
 /// Used only for `split_blinding`, where each candidate is subsequently reduced
 /// modulo the remaining budget, so 256 bits of entropy is sufficient.
 fn derive_blinding(seed: &BigUint, domain: &[u8], index: usize) -> BigUint {
-    use crate::commitment::biguint_bytes;
     let seed_bytes = biguint_bytes(seed);
     let idx_bytes = (index as u64).to_be_bytes();
     hash_to_biguint(&[domain, &seed_bytes, &idx_bytes])
@@ -609,7 +609,6 @@ fn derive_blinding_bits(
     index: usize,
     target_bits: usize,
 ) -> BigUint {
-    use crate::commitment::biguint_bytes;
     let seed_bytes = biguint_bytes(seed);
     let idx_bytes = (index as u64).to_be_bytes();
     let blocks = target_bits.div_ceil(256);

@@ -1,0 +1,92 @@
+name: Wheels
+
+# Builds flchain_privacy wheels for Linux / macOS / Windows so users (notably
+# native-Windows PowerShell users, who cannot build the Substrate node and may
+# not have a Rust toolchain) can `pip install` the privacy bindings directly.
+#
+# Triggers:
+#   - version tags: wheels are attached to the GitHub release
+#   - manual dispatch: wheels published as workflow artifacts
+#   - pull requests touching this workflow (one-shot validation of the matrix)
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  pull_request:
+    paths:
+      - ".github/workflows/wheels.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-latest -> manylinux x86_64, macos-latest -> arm64 (Apple
+        # Silicon), windows-latest -> win_amd64.
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release -m privacy/python/Cargo.toml -o dist -i python${{ matrix.python }}
+
+      - name: Smoke-test the wheel
+        shell: bash
+        run: |
+          python -m pip install dist/flchain_privacy*.whl
+          python -c "import flchain_privacy; print('flchain_privacy import ok')"
+
+      - name: Validate setup.ps1 parses
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null; $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("scripts/setup.ps1", [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
+          Write-Host "setup.ps1 parses cleanly"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-py${{ matrix.python }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  attach-to-release:
+    name: Attach wheels to release
+    runs-on: ubuntu-latest
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist/
+
+      # release.yml creates the release for the same tag; softprops
+      # creates-or-updates, so ordering between the two workflows is safe.
+      - name: Attach wheels
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.whl
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}

@@ -7,7 +7,10 @@ use frame_support::{
 use sp_runtime::{BuildStorage, Perbill, traits::SaturatedConversion};
 
 use codec::Encode;
-use flchain_privacy::{ProofContext, PublicParams, VssBundle, prove_secret_with_context};
+use flchain_privacy::{
+    ProofContext, PublicParams, VssBundle, biguint_bytes as encode_biguint,
+    prove_secret_with_context,
+};
 use flchain_task_registry::{
     CreateTaskParams, ModelSpec, SketchConfig, TaskStatus, TrainingTask, TrainingTaskData,
     VerificationProfile,
@@ -162,11 +165,6 @@ fn prove_for<AccountId: Encode, Name, Primes>(
         seed,
         &proof_context(task, worker, shard_index, epoch),
     )
-}
-
-fn encode_biguint(value: &BigUint) -> Vec<u8> {
-    let bytes = value.to_bytes_be();
-    if bytes.is_empty() { vec![0] } else { bytes }
 }
 
 fn test_vrf_keypair() -> sr25519::Pair {
