@@ -9,6 +9,12 @@ from threading import Lock
 import time
 from typing import Any
 
+from ._encoding import (
+    bytes_to_int as _bytes_to_int,
+    int_to_bytes as _int_to_bytes,
+    model_hash_bytes as _model_hash_bytes,
+    signed_i64_from_bytes as _signed_i64_from_bytes,
+)
 from .ipfs_client import IPFSClient, LocalFileStorage
 from .model_sharding import ModelShard, shard_for_index
 from .secure_agg import DHMaskingProtocol, reduce_centered
@@ -1156,22 +1162,6 @@ class AggregatorGrpcServer:
         self._server.stop(grace)
 
 
-def _int_to_bytes(value: int) -> bytes:
-    width = max(1, (value.bit_length() + 7) // 8)
-    return value.to_bytes(width, "big")
-
-
-def _bytes_to_int(value: bytes | bytearray | memoryview) -> int:
-    return int.from_bytes(bytes(value), "big")
-
-
-def _signed_i64_from_bytes(value: bytes | bytearray | memoryview) -> int:
-    raw = bytes(value)
-    if len(raw) != 8:
-        raise ValueError("unmask contribution must be exactly 8 bytes")
-    return int.from_bytes(raw, "big", signed=True)
-
-
 def _proto_bytes(message) -> bytes:
     try:
         return message.SerializeToString(deterministic=True)
@@ -1685,17 +1675,6 @@ def _verify_boudot_mod_proof(
     ) % params.rsa_modulus
     rhs = (commitment_t * pow(adjusted_commitment, challenge, params.rsa_modulus)) % params.rsa_modulus
     return lhs == rhs
-
-
-def _model_hash_bytes(value: str) -> bytes:
-    normalized = value[2:] if value.startswith("0x") else value
-    try:
-        raw = bytes.fromhex(normalized)
-    except ValueError:
-        raw = hashlib.sha256(value.encode()).digest()
-    if len(raw) != 32:
-        raw = hashlib.sha256(raw).digest()
-    return raw
 
 
 def _build_checkpoint_store() -> Any | None:

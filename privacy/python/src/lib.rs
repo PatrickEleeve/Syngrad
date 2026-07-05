@@ -12,6 +12,7 @@ use sp_core::sr25519::{self, vrf::VrfInput};
 
 use std::collections::HashMap;
 
+use privacy_crate::largest_demo_lift_prime;
 use privacy_crate::nizk::{AuxiliaryCommitment, SquareProof};
 use privacy_crate::{
     DealerInfo, DroppedWorker, IntegerCommitment, KeyShare, ModProof, ProofContext, PublicParams,
@@ -29,8 +30,7 @@ use privacy_crate::{
 // ---------------------------------------------------------------------------
 
 fn biguint_to_pybytes(py: Python<'_>, v: &BigUint) -> Py<PyBytes> {
-    let bytes = v.to_bytes_be();
-    PyBytes::new(py, if bytes.is_empty() { &[0u8] } else { &bytes }).unbind()
+    PyBytes::new(py, &privacy_crate::biguint_bytes(v)).unbind()
 }
 
 fn pybytes_to_canonical_biguint(obj: &Bound<'_, PyBytes>, field: &str) -> PyResult<BigUint> {
@@ -98,42 +98,6 @@ fn proof_context_from_optional_dict(context: Option<&Bound<'_, PyDict>>) -> PyRe
         worker_bytes.as_bytes().to_vec(),
         model_hash,
     ))
-}
-
-#[allow(clippy::manual_is_multiple_of)]
-fn is_prime_u64(n: u64) -> bool {
-    if n < 2 {
-        return false;
-    }
-    if n < 4 {
-        return true;
-    }
-    if n % 2 == 0 || n % 3 == 0 {
-        return false;
-    }
-    let mut i = 5u64;
-    while i * i <= n {
-        if n % i == 0 || n % (i + 2) == 0 {
-            return false;
-        }
-        i += 6;
-    }
-    true
-}
-
-#[allow(clippy::manual_is_multiple_of)]
-fn largest_demo_lift_prime(upper_bound: u64, shard_primes: &[u64]) -> u64 {
-    let mut candidate = upper_bound.saturating_sub(1);
-    if candidate % 2 == 0 {
-        candidate = candidate.saturating_sub(1);
-    }
-    while candidate >= 3 {
-        if is_prime_u64(candidate) && !shard_primes.contains(&candidate) {
-            return candidate;
-        }
-        candidate = candidate.saturating_sub(2);
-    }
-    2
 }
 
 fn extract_32_bytes(bytes: &Bound<'_, PyBytes>, field: &str) -> PyResult<[u8; 32]> {

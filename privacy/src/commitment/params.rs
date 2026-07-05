@@ -378,7 +378,7 @@ fn select_crt_primes(num_shards: usize, secret_bits: u32, n: &BigUint) -> Vec<u6
 
 /// Deterministic trial-division primality test for small (u64) values.
 #[allow(clippy::manual_is_multiple_of)]
-fn is_prime_u64(n: u64) -> bool {
+pub fn is_prime_u64(n: u64) -> bool {
     if n < 2 {
         return false;
     }
@@ -401,8 +401,10 @@ fn is_prime_u64(n: u64) -> bool {
     true
 }
 
+/// Largest prime below `upper_bound` that is not one of the shard primes —
+/// used to derive the demo lift prime `p_0`.
 #[allow(clippy::manual_is_multiple_of)]
-fn largest_demo_lift_prime(upper_bound: u64, shard_primes: &[u64]) -> u64 {
+pub fn largest_demo_lift_prime(upper_bound: u64, shard_primes: &[u64]) -> u64 {
     let mut candidate = upper_bound.saturating_sub(1);
     if candidate % 2 == 0 {
         candidate = candidate.saturating_sub(1);

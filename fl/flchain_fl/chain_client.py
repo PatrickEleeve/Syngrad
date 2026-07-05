@@ -7,6 +7,8 @@ import threading
 import time
 from typing import Any
 
+from ._encoding import int_to_bytes as _int_to_bytes
+from ._encoding import mapping_get as _mapping_get
 from .vss_prover import CommitmentBundle, PublicParams
 
 PUBLIC_DEV_KEY_URIS = frozenset({"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"})
@@ -714,17 +716,6 @@ class SubstrateRPCClient:
                     if delay > 0
                     else self._initial_backoff_seconds,
                 )
-
-
-def _mapping_get(value: Any, key: str) -> Any:
-    if isinstance(value, dict):
-        return value[key]
-    return getattr(value, key)
-
-
-def _int_to_bytes(value: int) -> bytes:
-    width = max(1, (value.bit_length() + 7) // 8)
-    return value.to_bytes(width, "big")
 
 
 def _u8_list(value: Any) -> list[int]:

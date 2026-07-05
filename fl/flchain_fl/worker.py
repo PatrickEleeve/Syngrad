@@ -20,6 +20,12 @@ try:
 except ImportError:  # pragma: no cover - exercised when the wheel is not installed
     _rust_privacy = None
 
+from ._encoding import (
+    bytes_to_int as _bytes_to_int,
+    int_to_bytes as _int_to_bytes,
+    mapping_get as _mapping_get,
+    model_hash_bytes as _model_hash_bytes,
+)
 from .chain_client import InMemoryChainClient, SubstrateRPCClient
 from .chain_client import _params_id_from_public_params
 from .config import FLConfig
@@ -871,22 +877,6 @@ def _bundle_to_proto_commitment(
     )
 
 
-def _int_to_bytes(value: int) -> bytes:
-    width = max(1, (value.bit_length() + 7) // 8)
-    return value.to_bytes(width, "big")
-
-
-def _model_hash_bytes(value: str) -> bytes:
-    normalized = value[2:] if value.startswith("0x") else value
-    try:
-        raw = bytes.fromhex(normalized)
-    except ValueError:
-        raw = hashlib.sha256(value.encode()).digest()
-    if len(raw) != 32:
-        raw = hashlib.sha256(raw).digest()
-    return raw
-
-
 def _build_v2_update_metadata(
     *,
     worker_id: str,
@@ -957,16 +947,6 @@ def _build_v2_update_metadata(
     }
 
 
-def _bytes_to_int(value: bytes | bytearray | memoryview) -> int:
-    return int.from_bytes(bytes(value), "big")
-
-
-def _signed_i64_to_bytes(value: int) -> bytes:
-    if value < -(2**63) or value > 2**63 - 1:
-        raise OverflowError("unmask contribution out of signed 64-bit range")
-    return value.to_bytes(8, "big", signed=True)
-
-
 def _secure_agg_round_id(task_id: int, epoch: int) -> int:
     digest = hashlib.sha256(
         b"flchain-secagg-round-v1"
@@ -974,12 +954,6 @@ def _secure_agg_round_id(task_id: int, epoch: int) -> int:
         + int(epoch).to_bytes(8, "big")
     ).digest()
     return int.from_bytes(digest[:8], "big")
-
-
-def _mapping_get(value: Any, key: str) -> Any:
-    if isinstance(value, dict):
-        return value[key]
-    return getattr(value, key)
 
 
 def _proto_int(value: Any) -> int:

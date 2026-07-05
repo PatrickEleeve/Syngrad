@@ -39,8 +39,18 @@ def _reexec_into_venv_if_needed() -> None:
         return
     except ImportError:
         pass
-    venv_python = Path(__file__).resolve().parent.parent / ".venv" / "bin" / "python"
+    root = Path(__file__).resolve().parent.parent
+    venv_python = (
+        root / ".venv" / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else root / ".venv" / "bin" / "python"
+    )
     if venv_python.exists() and Path(sys.executable).resolve() != venv_python.resolve():
+        if os.name == "nt":
+            # execv on Windows mangles argv quoting; spawn instead.
+            import subprocess
+
+            raise SystemExit(subprocess.call([str(venv_python), *sys.argv]))
         os.execv(str(venv_python), [str(venv_python), *sys.argv])
     # No venv either: keep serving — the page will show "chain unreachable"
     # with the import error instead of dying.

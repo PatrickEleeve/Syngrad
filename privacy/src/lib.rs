@@ -16,6 +16,7 @@ pub use commitment::{IntegerCommitment, ParamError, PublicParams, commit_integer
 pub use commitment::{
     RsaModulus, generate_rsa_modulus, generate_safe_prime, is_safe_prime, select_generators,
 };
+pub use commitment::{biguint_bytes, is_prime_u64, largest_demo_lift_prime};
 #[cfg(feature = "std")]
 pub use dp::{RdpAccountant, calibrate_gaussian_sigma, clip_scalar};
 pub use nizk::{
