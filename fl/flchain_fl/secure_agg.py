@@ -191,6 +191,19 @@ class DHMaskingProtocol:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def raw_private_bytes(private_key: object) -> bytes:
+        """Extract the raw 32-byte X25519 private scalar for the Rust backend."""
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            NoEncryption,
+            PrivateFormat,
+        )
+
+        return private_key.private_bytes(
+            Encoding.Raw, PrivateFormat.Raw, NoEncryption()
+        )
+
+    @staticmethod
     def mask_vector(
         values: list[int],
         worker_id: str,

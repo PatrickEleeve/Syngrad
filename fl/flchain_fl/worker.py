@@ -40,6 +40,7 @@ from .secure_agg import (
     reduce_centered,
 )
 from .sketch import (
+    chunk_vector,
     coordinate_merkle_proof,
     coordinate_merkle_root,
     derive_signed_coordinates,
@@ -342,6 +343,8 @@ class AggregatorClient:
         masked_chunk: bytes,
         payload_hash: bytes,
         commitment_ref: bytes,
+        total_chunks: int = 0,
+        vector_length: int = 0,
     ):
         self._cleanup_session_state(epoch)
         request = worker_pb2.GradientChunkRequest(
@@ -353,6 +356,8 @@ class AggregatorClient:
             masked_chunk=masked_chunk,
             payload_hash=payload_hash,
             commitment_ref=commitment_ref,
+            total_chunks=total_chunks,
+            vector_length=vector_length,
         )
         return self._call_with_retry(
             "submit_gradient_chunk",
@@ -361,6 +366,73 @@ class AggregatorClient:
                 **self._rpc_call_kwargs(),
             ),
         )
+
+    def submit_v2_vector(
+        self,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        quantized_values: list[int],
+        commitment_ref: bytes,
+        chunk_size: int = 1024,
+    ) -> int:
+        """Mask the quantized update vector and upload it in chunks.
+
+        Pairwise DH masks are applied per coordinate (keyed to the global
+        coordinate index), so the aggregator's coordinate-wise sum over all
+        workers cancels the masks and yields the true sum of updates. Returns
+        the number of chunks submitted."""
+        if self._secure_agg_protocol != "dh":
+            raise RuntimeError("vector secure aggregation requires the DH protocol")
+        peer_keys = self.share_key(worker_id, epoch)
+        private_key, public_key = self._ensure_dh_keypair(epoch)
+        round_id = _secure_agg_round_id(task_id, epoch)
+        masked = DHMaskingProtocol.mask_vector(
+            [int(v) for v in quantized_values],
+            worker_id,
+            DHMaskingProtocol.raw_private_bytes(private_key),
+            public_key,
+            peer_keys,
+            round_id,
+        )
+        chunks = chunk_vector(masked, chunk_size=chunk_size)
+        for index, chunk in enumerate(chunks):
+            self.submit_gradient_chunk(
+                worker_id=worker_id,
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=shard_index,
+                chunk_index=index,
+                masked_chunk=chunk,
+                payload_hash=hashlib.sha256(chunk).digest(),
+                commitment_ref=commitment_ref,
+                total_chunks=len(chunks),
+                vector_length=len(quantized_values),
+            )
+        return len(chunks)
+
+    def wait_for_round_sketch_seed(
+        self,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        timeout: float = 30.0,
+        interval: float = 0.2,
+    ) -> bytes:
+        """Poll until the round's delayed shared sketch seed is published."""
+        deadline = time.monotonic() + timeout
+        while True:
+            response = self.get_round_sketch_seed(
+                worker_id=worker_id, task_id=task_id, epoch=epoch
+            )
+            if response.ready:
+                return bytes(response.sketch_seed)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timed out waiting for the round sketch seed")
+            time.sleep(interval)
 
     def submit_sketch_opening(
         self,
@@ -383,6 +455,26 @@ class AggregatorClient:
                 request,
                 **self._rpc_call_kwargs(),
             ),
+        )
+
+    def get_round_sketch_seed(self, *, worker_id: str, task_id: int, epoch: int):
+        """Poll the delayed shared sketch seed (ready once all chunks are in)."""
+        request = worker_pb2.SketchSeedRequest(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+        )
+        return self._call_with_retry(
+            "get_round_sketch_seed",
+            lambda: self._stub.GetRoundSketchSeed(request, **self._rpc_call_kwargs()),
+        )
+
+    def get_global_model(self, *, worker_id: str, task_id: int):
+        """Fetch the accumulated global mean-delta vector."""
+        request = worker_pb2.GlobalModelRequest(worker_id=worker_id, task_id=task_id)
+        return self._call_with_retry(
+            "get_global_model",
+            lambda: self._stub.GetGlobalModel(request, **self._rpc_call_kwargs()),
         )
 
     def reveal_unmask_shares(
@@ -904,32 +996,18 @@ def _build_v2_update_metadata(
     update_root = coordinate_merkle_root(quantized_values, salts)
     payload = masked_payload or encode_int_vector(quantized_values)
     masked_payload_hash = hashlib.sha256(payload).digest()
-    coords = derive_signed_coordinates(sketch_seed, len(quantized_values), sketch_dim)
-    sketch_values = [coord.sign * int(quantized_values[coord.index]) for coord in coords]
-
-    opening = None
-    if flchain_pb2 is not None:
-        openings = [
-            flchain_pb2.SketchCoordinateOpening(
-                coordinate_index=coord.index,
-                quantized_value=int(quantized_values[coord.index]),
-                chunk_index=coord.index,
-                merkle_proof=coordinate_merkle_proof(quantized_values, salts, coord.index),
-                chunk_salt=salts[coord.index],
-            )
-            for coord in coords
-        ]
-        opening = flchain_pb2.SketchOpening(
-            worker_id=worker_id,
-            task_id=task_id,
-            epoch=epoch,
-            shard_index=shard_index,
-            update_root=update_root,
-            sketch_seed=sketch_seed,
-            sketch_values=sketch_values,
-            openings=openings,
-            vector_length=len(quantized_values),
-        )
+    opening = build_sketch_opening(
+        worker_id=worker_id,
+        task_id=task_id,
+        epoch=epoch,
+        shard_index=shard_index,
+        quantized_values=quantized_values,
+        salts=salts,
+        update_root=update_root,
+        sketch_seed=sketch_seed,
+        sketch_dim=sketch_dim,
+    )
+    sketch_values = list(opening.sketch_values) if opening is not None else []
 
     return {
         "commitment_metadata": {
@@ -944,7 +1022,55 @@ def _build_v2_update_metadata(
         "sketch_seed": sketch_seed,
         "sketch_values": sketch_values,
         "vector_length": len(quantized_values),
+        # Retained so the closed loop can rebuild the opening later with the
+        # round's delayed shared seed (same commitments, different coords).
+        "quantized_values": list(quantized_values),
+        "salts": list(salts),
     }
+
+
+def build_sketch_opening(
+    *,
+    worker_id: str,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    quantized_values: list[int],
+    salts: list[bytes],
+    update_root: bytes,
+    sketch_seed: bytes,
+    sketch_dim: int,
+):
+    """Build a SketchOpening for ``sketch_seed`` over committed values.
+
+    The aggregator expects exactly ``min(sketch_dim, vector_length)`` opened
+    coordinates, each Merkle-proved against ``update_root``."""
+    if flchain_pb2 is None:
+        return None
+    count = min(int(sketch_dim), len(quantized_values))
+    coords = derive_signed_coordinates(sketch_seed, len(quantized_values), count)
+    sketch_values = [coord.sign * int(quantized_values[coord.index]) for coord in coords]
+    openings = [
+        flchain_pb2.SketchCoordinateOpening(
+            coordinate_index=coord.index,
+            quantized_value=int(quantized_values[coord.index]),
+            chunk_index=coord.index,
+            merkle_proof=coordinate_merkle_proof(quantized_values, salts, coord.index),
+            chunk_salt=salts[coord.index],
+        )
+        for coord in coords
+    ]
+    return flchain_pb2.SketchOpening(
+        worker_id=worker_id,
+        task_id=task_id,
+        epoch=epoch,
+        shard_index=shard_index,
+        update_root=update_root,
+        sketch_seed=sketch_seed,
+        sketch_values=sketch_values,
+        openings=openings,
+        vector_length=len(quantized_values),
+    )
 
 
 def _secure_agg_round_id(task_id: int, epoch: int) -> int:

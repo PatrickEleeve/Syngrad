@@ -83,6 +83,16 @@ def encode_int_vector(values: Sequence[int], *, int_bytes: int = DEFAULT_VECTOR_
     return bytes(encoded)
 
 
+def decode_int_vector(data: bytes, *, int_bytes: int = DEFAULT_VECTOR_INT_BYTES) -> list[int]:
+    """Inverse of :func:`encode_int_vector` (fixed-width big-endian signed ints)."""
+    if len(data) % int_bytes != 0:
+        raise ValueError("encoded vector length is not a multiple of int_bytes")
+    return [
+        int.from_bytes(data[start : start + int_bytes], "big", signed=True)
+        for start in range(0, len(data), int_bytes)
+    ]
+
+
 def chunk_vector(
     values: Sequence[int],
     *,

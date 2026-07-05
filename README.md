@@ -90,15 +90,18 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
   GRANDPA/BFT finality gadget** wired into the node service — blocks reach
   probabilistic finality via `LongestChain` only. See the [Unreleased]
   CHANGELOG entries.
-- **V2 vector aggregation closed loop** is the largest remaining functional gap.
-  The chain-side path is now wired end-to-end: the worker loop reads the task's
-  verification profile, builds the V2 update metadata (flatten→clip→quantize→
-  coordinate Merkle root) from its local model delta, and submits V2Sketch
-  commitments the chain verifies live (see `scripts/local_testnet.sh smoke`).
-  The aggregator-side round-driver (unmask→sketch-verify→FedAvg model
-  update→checkpoint redistribution) is not yet wired; today's aggregation still
-  operates on the scalar gradient norm of a small demo model. Distributed 7B+
-  LLM pre-training remains the target scenario, not the current scale.
+- **V2 vector aggregation closed loop is now wired end-to-end at demo scale.**
+  Workers train from the shared global model, commit the update on-chain
+  (V2Sketch), upload pairwise-masked vector chunks, and open delayed-shared-seed
+  sketch coordinates; the aggregator unmasks the coordinate-wise sum, audits it
+  against the Merkle-verified openings, folds the FedAvg mean delta into the
+  global model, and redistributes it for the next round
+  (`scripts/local_testnet.sh experiment --v2-loop`). Remaining V2 work:
+  vector-path dropout recovery (a worker dropping mid-round stalls the round;
+  the scalar path's threshold recovery is not yet wired for vectors),
+  CID/IPFS-based checkpoint transport for large models (the global delta ships
+  inline over gRPC today), and multi-machine deployment. Distributed 7B+ LLM
+  pre-training remains the target scenario, not the current scale.
 - **Multi-machine topology**: a single-host 3-validator Docker Compose stack now
   forms a network (unified genesis, fixed primary node key matching the
   bootnode), but a validated multi-*machine* production topology (per-host node
