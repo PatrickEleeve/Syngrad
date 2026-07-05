@@ -288,6 +288,10 @@ pub mod pallet {
             before_epoch: u32,
             removed: u32,
         },
+        TaskEpochAdvanced {
+            task_id: flchain_task_registry::TaskId,
+            epoch: u32,
+        },
     }
 
     #[pallet::error]
@@ -323,6 +327,9 @@ pub mod pallet {
         TooManyAuditResults,
         AuditNotFound,
         DuplicateCommitment,
+        /// Epoch advancement requires at least one verified commitment in the
+        /// task's current epoch.
+        EpochNotComplete,
     }
 
     #[pallet::genesis_config]
@@ -617,6 +624,34 @@ pub mod pallet {
                 before_epoch,
                 removed,
             });
+            Ok(())
+        }
+
+        /// Advance an assigned task to its next training epoch.
+        ///
+        /// Permissionless: any signed account may crank the round counter, but
+        /// only once the *current* epoch has produced at least one verified
+        /// commitment — the gate is on-chain state, so no trust in the caller
+        /// is required. Off-chain round coordination (the aggregator finishing
+        /// its unmask/audit) is expected to precede this call; a premature
+        /// advance can at worst skip a round, never forge one.
+        #[pallet::call_index(6)]
+        #[pallet::weight(T::WeightInfo::prune_verified_commitments(
+            T::MaxVerifiedCommitmentsPerTask::get()
+        ))]
+        pub fn advance_task_epoch(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+        ) -> DispatchResult {
+            ensure_signed(origin)?;
+            let task =
+                flchain_task_registry::Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            let has_current_epoch_commitment = VerifiedCommitments::<T>::get(task_id)
+                .iter()
+                .any(|commitment| commitment.epoch == task.epoch);
+            ensure!(has_current_epoch_commitment, Error::<T>::EpochNotComplete);
+            let epoch = flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id)?;
+            Self::deposit_event(Event::TaskEpochAdvanced { task_id, epoch });
             Ok(())
         }
     }

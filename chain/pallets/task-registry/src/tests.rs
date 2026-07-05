@@ -567,3 +567,51 @@ fn epoch_observer_uses_epoch_index_only() {
         assert!(TaskRegistry::pending_tasks_by_epoch(8).is_empty());
     });
 }
+
+#[test]
+fn advance_task_epoch_unchecked_requires_assigned_state() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_900,
+            4,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                parameter_count: 7_000_000_000,
+                num_shards: 4,
+                model_hash: [3u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
+            },
+        ));
+
+        // Pending (not yet assigned) tasks cannot advance.
+        assert_noop!(
+            TaskRegistry::advance_task_epoch_unchecked(0),
+            crate::Error::<Test>::TaskNotAssignable,
+        );
+
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_eq!(TaskRegistry::advance_task_epoch_unchecked(0).unwrap(), 2);
+        assert_eq!(TaskRegistry::tasks(0).unwrap().epoch, 2);
+
+        assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::root(), 0));
+        assert_noop!(
+            TaskRegistry::advance_task_epoch_unchecked(0),
+            crate::Error::<Test>::TaskNotAssignable,
+        );
+
+        assert_noop!(
+            TaskRegistry::advance_task_epoch_unchecked(99),
+            crate::Error::<Test>::TaskNotFound,
+        );
+    });
+}
