@@ -6,7 +6,45 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
-_Nothing yet._
+### V2 vector-aggregation closed loop (round driver)
+
+The largest documented functional gap is now closed at single-machine demo
+scale: the full masked-vector federated round runs end-to-end against the live
+chain and aggregator.
+
+- **Aggregator round driver** (`fl/flchain_fl/aggregator.py`):
+  - `GetRoundSketchSeed` implemented with delayed-seed gating: the shared audit
+    seed is fixed only once every registered worker's masked chunks are fully
+    uploaded, so workers cannot adapt their submissions to the audited
+    coordinates; openings that use any other seed are rejected.
+  - Vector unmasking: each worker's chunks are reassembled and the
+    coordinate-wise sum over Z_{2^64} cancels the pairwise DH masks, yielding
+    the true sum of quantized model deltas.
+  - Sketch audit binding masked submissions to on-chain commitments: at the
+    shared-seed coordinates, the sum of the workers' Merkle-verified opened
+    values must equal the unmasked aggregate — a worker whose masked vector
+    differs from its committed vector aborts the round.
+  - FedAvg: the dequantized mean delta folds into a tracked global model,
+    served back to workers via the new `GetGlobalModel` RPC.
+- **Worker client** (`fl/flchain_fl/worker.py`): `submit_v2_vector` (mask via
+  the Rust per-coordinate stream, chunk, upload), `wait_for_round_sketch_seed`,
+  `get_global_model`, and a reusable `build_sketch_opening` (clamped to the
+  aggregator's `min(sketch_dim, vector_length)` rule); v2 update metadata now
+  retains `quantized_values`/`salts` so the opening can be rebuilt for the
+  delayed shared seed.
+- **Proto**: `GetGlobalModel` RPC + `total_chunks`/`vector_length` on
+  `GradientChunkRequest` (regenerated stubs).
+- **Experiment driver**: `run_experiment.py --v2-loop` drives N workers (one
+  per shard) through the whole loop each round against the live chain.
+  Verified live: 3 rounds x 4 workers — global-model loss 3.94 -> 0.216 ->
+  0.023 across rounds (workers genuinely train from the redistributed FedAvg
+  model), all rounds finalized, all commitments verified on-chain.
+- **Tests**: `test_v2_closed_loop.py` — two-worker unmask+FedAvg correctness
+  over a real gRPC server, a cheating worker (masked vector != committed
+  vector) caught by the sketch audit, and self-chosen-seed openings rejected.
+- Known limitations (documented): vector-path dropout recovery not wired (a
+  mid-round dropout stalls the round), global delta ships inline over gRPC
+  (CID/IPFS transport for large models pending), single-machine only.
 
 ## [v0.3.0] - 2026-07-05
 

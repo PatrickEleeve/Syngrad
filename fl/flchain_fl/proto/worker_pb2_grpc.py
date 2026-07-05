@@ -5,7 +5,7 @@ import warnings
 
 from . import worker_pb2 as worker__pb2
 
-GRPC_GENERATED_VERSION = '1.78.0'
+GRPC_GENERATED_VERSION = '1.81.1'
 GRPC_VERSION = grpc.__version__
 _version_not_supported = False
 
@@ -25,7 +25,7 @@ if _version_not_supported:
     )
 
 
-class WorkerServiceStub(object):
+class WorkerServiceStub:
     """============================================================================
     Worker ↔ Aggregator communication
     ============================================================================
@@ -78,9 +78,14 @@ class WorkerServiceStub(object):
                 request_serializer=worker__pb2.SketchSeedRequest.SerializeToString,
                 response_deserializer=worker__pb2.SketchSeedResponse.FromString,
                 _registered_method=True)
+        self.GetGlobalModel = channel.unary_unary(
+                '/flchain.v1.WorkerService/GetGlobalModel',
+                request_serializer=worker__pb2.GlobalModelRequest.SerializeToString,
+                response_deserializer=worker__pb2.GlobalModelResponse.FromString,
+                _registered_method=True)
 
 
-class WorkerServiceServicer(object):
+class WorkerServiceServicer:
     """============================================================================
     Worker ↔ Aggregator communication
     ============================================================================
@@ -146,6 +151,16 @@ class WorkerServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetGlobalModel(self, request, context):
+        """V2 closed loop: fetch the accumulated global mean-delta vector so a worker
+        can reconstruct the current global model (deterministic common init +
+        accumulated delta). Demo-scale transport; large models move to
+        checkpoint CIDs (global_model_cid) instead.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_WorkerServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -189,6 +204,11 @@ def add_WorkerServiceServicer_to_server(servicer, server):
                     request_deserializer=worker__pb2.SketchSeedRequest.FromString,
                     response_serializer=worker__pb2.SketchSeedResponse.SerializeToString,
             ),
+            'GetGlobalModel': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetGlobalModel,
+                    request_deserializer=worker__pb2.GlobalModelRequest.FromString,
+                    response_serializer=worker__pb2.GlobalModelResponse.SerializeToString,
+            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'flchain.v1.WorkerService', rpc_method_handlers)
@@ -197,7 +217,7 @@ def add_WorkerServiceServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class WorkerService(object):
+class WorkerService:
     """============================================================================
     Worker ↔ Aggregator communication
     ============================================================================
@@ -410,6 +430,33 @@ class WorkerService(object):
             '/flchain.v1.WorkerService/GetRoundSketchSeed',
             worker__pb2.SketchSeedRequest.SerializeToString,
             worker__pb2.SketchSeedResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetGlobalModel(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/flchain.v1.WorkerService/GetGlobalModel',
+            worker__pb2.GlobalModelRequest.SerializeToString,
+            worker__pb2.GlobalModelResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -18,7 +18,12 @@ from ._encoding import (
 from .ipfs_client import IPFSClient, LocalFileStorage
 from .model_sharding import ModelShard, shard_for_index
 from .secure_agg import DHMaskingProtocol, reduce_centered
-from .sketch import aggregate_sketches, derive_signed_coordinates, verify_coordinate_opening
+from .sketch import (
+    aggregate_sketches,
+    decode_int_vector,
+    derive_signed_coordinates,
+    verify_coordinate_opening,
+)
 from .vss_prover import CommitmentBundle, ModProof, ProofContext, PublicParams, RangeProof
 
 try:
@@ -322,6 +327,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         v2_vector_length: int | None = None,
         v2_sketch_dim: int = 128,
         v2_int_bytes: int = 16,
+        v2_quantization_bits: int = 24,
     ) -> None:
         self.public_params = public_params or PublicParams.demo((59, 61, 67, 71))
         self.min_steps = _validate_uint_range(min_steps, "min_steps", 1, MAX_TRAIN_STEPS)
@@ -341,6 +347,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         )
         self._v2_sketch_dim = _validate_uint_range(v2_sketch_dim, "v2_sketch_dim", 1, 1_000_000)
         self._v2_int_bytes = _validate_uint_range(v2_int_bytes, "v2_int_bytes", 1, 64)
+        self._v2_quantization_bits = _validate_uint_range(
+            v2_quantization_bits, "v2_quantization_bits", 1, 64
+        )
         self._auth_token = auth_token or os.getenv("AGGREGATOR_AUTH_TOKEN")
         self._lock = Lock()
         self._max_seen_epoch = -1
@@ -351,6 +360,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._public_keys_by_epoch: dict[int, dict[str, bytes]] = {}
         self._unmask_commitments_by_round: dict[tuple[int, int], dict[str, dict[str, bytes]]] = {}
         self._unmask_shares_by_round: dict[tuple[int, int], dict[str, dict[str, int]]] = {}
+        # V2 closed loop: delayed shared sketch seed per round, and the running
+        # global model state per task (accumulated mean delta over rounds).
+        self._round_seed_by_round: dict[tuple[int, int], bytes] = {}
+        self._v2_round_results: dict[tuple[int, int], dict[str, Any]] = {}
+        # One aggregator instance serves one model architecture (model_cid is
+        # fixed at construction), so the accumulated global state is a single
+        # record even when on-chain tasks rotate per round.
+        self._global_model: dict[str, Any] | None = None
 
     def Register(self, request, context):  # noqa: N802
         self._authorize(context)
@@ -622,7 +639,26 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     f"chunk shard_index mismatch: expected {expected_shard}",
                 )
 
+            total_chunks = int(request.total_chunks)
+            vector_length = int(request.vector_length)
+            if total_chunks:
+                _validate_uint_range(total_chunks, "total_chunks", 1, 2**20, context)
+                if int(request.chunk_index) >= total_chunks:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "chunk_index must be below total_chunks",
+                    )
+            if vector_length:
+                _validate_uint_range(vector_length, "vector_length", 1, MAX_VECTOR_LENGTH, context)
+
             worker_chunks = self._chunks_by_round.setdefault(key, {}).setdefault(request.worker_id, {})
+            if worker_chunks:
+                sample = next(iter(worker_chunks.values()))
+                if total_chunks != sample["total_chunks"] or vector_length != sample["vector_length"]:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "total_chunks/vector_length must be consistent across chunks",
+                    )
             existing = worker_chunks.get(int(request.chunk_index))
             chunk_record = {
                 "worker_id": request.worker_id,
@@ -633,6 +669,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "masked_chunk": bytes(request.masked_chunk),
                 "payload_hash": bytes(request.payload_hash),
                 "commitment_ref": bytes(request.commitment_ref),
+                "total_chunks": total_chunks,
+                "vector_length": vector_length,
             }
             if existing is not None:
                 if existing == chunk_record:
@@ -643,11 +681,68 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 context.abort(grpc.StatusCode.ALREADY_EXISTS, "chunk already submitted")
             worker_chunks[int(request.chunk_index)] = chunk_record
             chunks_received = len(worker_chunks)
+            self._maybe_fix_round_seed_locked(key)
 
         return worker_pb2.GradientChunkResponse(
             accepted=True,
             chunks_received=chunks_received,
         )
+
+    def _worker_chunks_complete(self, worker_chunks: dict[int, dict[str, Any]]) -> bool:
+        if not worker_chunks:
+            return False
+        total = next(iter(worker_chunks.values()))["total_chunks"]
+        if not total:
+            return False
+        return len(worker_chunks) == total and set(worker_chunks) == set(range(total))
+
+    def _maybe_fix_round_seed_locked(self, key: tuple[int, int]) -> None:
+        """Fix the delayed shared sketch seed once every registered worker's
+        masked vector is fully uploaded for this round.
+
+        Workers cannot learn the seed (and hence which coordinates will be
+        opened) before their masked submission is complete, which is what makes
+        the sketch audit non-adaptive."""
+        if key in self._round_seed_by_round:
+            return
+        _, epoch = key
+        workers = self._workers_by_epoch.get(epoch, {})
+        chunks = self._chunks_by_round.get(key, {})
+        if not workers:
+            return
+        for worker_id in workers:
+            if not self._worker_chunks_complete(chunks.get(worker_id, {})):
+                return
+        self._round_seed_by_round[key] = os.urandom(32)
+
+    def GetRoundSketchSeed(self, request, context):  # noqa: N802
+        self._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        key = (int(request.task_id), int(request.epoch))
+        with self._lock:
+            workers = self._workers_by_epoch.get(int(request.epoch), {})
+            if request.worker_id not in workers:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
+            seed = self._round_seed_by_round.get(key)
+        if seed is None:
+            return worker_pb2.SketchSeedResponse(ready=False)
+        return worker_pb2.SketchSeedResponse(ready=True, sketch_seed=seed)
+
+    def GetGlobalModel(self, request, context):  # noqa: N802
+        self._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
+        with self._lock:
+            state = self._global_model
+            if state is None:
+                return worker_pb2.GlobalModelResponse(rounds_aggregated=0, vector_length=0)
+            return worker_pb2.GlobalModelResponse(
+                rounds_aggregated=int(state["rounds"]),
+                vector_length=int(state["vector_length"]),
+                accumulated_delta=[float(x) for x in state["delta"]],
+            )
 
     def SubmitSketchOpening(self, request, context):  # noqa: N802
         self._authorize(context)
@@ -685,6 +780,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     f"opening shard_index mismatch: expected {expected_shard}",
                 )
 
+            # Delayed-seed rounds: once the shared seed is fixed, only openings
+            # derived from it are acceptable (anything else lets a worker pick
+            # its own audit coordinates).
+            round_seed = self._round_seed_by_round.get(key)
+            if round_seed is not None and bytes(opening.sketch_seed) != round_seed:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "opening sketch_seed does not match the round's shared seed",
+                )
+
             opening_bytes = _proto_bytes(opening)
             openings = self._sketch_openings_by_round.setdefault(key, {})
             existing = openings.get(request.worker_id)
@@ -701,7 +806,115 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "sketch_values": [int(value) for value in opening.sketch_values],
             }
 
+            # Drive the round to completion: when the shared seed is fixed and
+            # every registered worker's opening is in, unmask + verify + fold
+            # the mean delta into the global model.
+            if round_seed is not None and set(openings) >= set(workers):
+                self._finalize_v2_round_locked(key, round_seed, context)
+
         return worker_pb2.SketchOpeningResponse(accepted=True)
+
+    def _finalize_v2_round_locked(self, key: tuple[int, int], round_seed: bytes, context) -> None:
+        """Unmask the vector aggregate, audit it against the openings, and
+        fold the FedAvg mean delta into the global model.
+
+        Runs once per round, after all chunks are in (seed fixed) and all
+        registered workers' shared-seed openings verified individually against
+        their on-chain update roots."""
+        if key in self._v2_round_results:
+            return
+        task_id, epoch = key
+        workers = self._workers_by_epoch.get(epoch, {})
+        chunks_by_worker = self._chunks_by_round.get(key, {})
+        openings = self._sketch_openings_by_round.get(key, {})
+
+        # 1. Reassemble each worker's full masked vector from its chunks.
+        masked_vectors: dict[str, list[int]] = {}
+        vector_length = 0
+        for worker_id in workers:
+            worker_chunks = chunks_by_worker.get(worker_id, {})
+            if not self._worker_chunks_complete(worker_chunks):
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"worker {worker_id} chunks incomplete at finalize",
+                )
+            ordered = [worker_chunks[i]["masked_chunk"] for i in sorted(worker_chunks)]
+            values = decode_int_vector(b"".join(ordered), int_bytes=self._v2_int_bytes)
+            declared = worker_chunks[0]["vector_length"]
+            if declared and len(values) != declared:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"worker {worker_id} vector length mismatch",
+                )
+            if vector_length and len(values) != vector_length:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "workers submitted vectors of different lengths",
+                )
+            vector_length = len(values)
+            masked_vectors[worker_id] = values
+
+        # 2. Coordinate-wise sum over Z_{2^k}: pairwise masks cancel, leaving
+        # the true sum of the quantized model deltas.
+        aggregate = [0] * vector_length
+        for values in masked_vectors.values():
+            for i, v in enumerate(values):
+                aggregate[i] += v
+        aggregate = [reduce_centered(v) for v in aggregate]
+
+        # 3. Sketch audit: at the shared-seed coordinates, the sum of the
+        # workers' Merkle-verified opened values must equal the unmasked
+        # aggregate. A worker whose masked vector differs from its committed
+        # vector is caught here (its opening verified against the on-chain
+        # update_root, so it cannot lie in the opening instead).
+        coords = derive_signed_coordinates(round_seed, vector_length, self._v2_sketch_dim)
+        expected = [coord.sign * aggregate[coord.index] for coord in coords]
+        summed = aggregate_sketches(entry["sketch_values"] for entry in openings.values())
+        if summed != expected:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "aggregate sketch mismatch: masked submissions are inconsistent "
+                "with the committed vectors",
+            )
+
+        # 4. FedAvg: dequantized mean delta, folded into the global model.
+        n = len(masked_vectors)
+        scale = float(n * (1 << self._v2_quantization_bits))
+        mean_delta = [v / scale for v in aggregate]
+        if self._global_model is None:
+            self._global_model = {
+                "rounds": 0,
+                "vector_length": vector_length,
+                "delta": [0.0] * vector_length,
+            }
+        if self._global_model["vector_length"] != vector_length:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "vector length does not match the tracked global model",
+            )
+        self._global_model["delta"] = [
+            base + step for base, step in zip(self._global_model["delta"], mean_delta)
+        ]
+        self._global_model["rounds"] += 1
+
+        self._v2_round_results[key] = {
+            "task_id": task_id,
+            "epoch": epoch,
+            "num_workers": n,
+            "vector_length": vector_length,
+            "aggregate_quantized": aggregate,
+            "mean_delta": mean_delta,
+            "round_seed": round_seed,
+        }
+        # Round state is consumed; drop it so memory does not grow per round.
+        self._chunks_by_round.pop(key, None)
+        self._round_seed_by_round.pop(key, None)
+
+    def v2_round_result(self, task_id: int, epoch: int) -> dict[str, Any] | None:
+        """Test/inspection hook: the finalized V2 round record, if any."""
+        with self._lock:
+            record = self._v2_round_results.get((int(task_id), int(epoch)))
+            return dict(record) if record is not None else None
 
     def ShareKey(self, request, context):  # noqa: N802
         self._authorize(context)
@@ -1091,6 +1304,7 @@ class AggregatorGrpcServer:
         v2_vector_length: int | None = None,
         v2_sketch_dim: int = 128,
         v2_int_bytes: int = 16,
+        v2_quantization_bits: int = 24,
     ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to start the aggregator server")
@@ -1118,6 +1332,7 @@ class AggregatorGrpcServer:
             v2_vector_length=v2_vector_length,
             v2_sketch_dim=v2_sketch_dim,
             v2_int_bytes=v2_int_bytes,
+            v2_quantization_bits=v2_quantization_bits,
         )
         max_message_bytes = max(1024, int(max_message_bytes))
         self._server = grpc.server(

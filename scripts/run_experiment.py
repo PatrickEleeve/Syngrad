@@ -79,6 +79,12 @@ def main() -> int:
                         help="override the RDP budget cap (0 = auto-size to fit all planned "
                              "submissions at the chosen sigma; local demo only)")
     parser.add_argument("--round-interval", type=float, default=0.0, help="seconds between rounds")
+    parser.add_argument("--v2-loop", action="store_true",
+                        help="drive the full V2 closed loop: masked vector chunks to the "
+                             "aggregator, delayed-seed sketch audit, FedAvg global model "
+                             "update, and redistribution to every worker each round")
+    parser.add_argument("--aggregator", default="127.0.0.1:8080",
+                        help="aggregator gRPC target (v2 loop only)")
     parser.add_argument("--signer", default="//Alice")
     parser.add_argument("--allow-dev-keys", action="store_true",
                         help="set CHAIN_ALLOW_DEV_KEYS=1 (required for //Alice etc.)")
@@ -90,7 +96,7 @@ def main() -> int:
     from flchain_fl.chain_client import SubstrateRPCClient
     from flchain_fl.config import FLConfig
     from flchain_fl.vss_prover import PublicParams
-    from flchain_fl.worker import FLWorker, build_demo_trainer
+    from flchain_fl.worker import FLWorker
 
     config = FLConfig()
     config.privacy.dp_sigma = args.dp_sigma
@@ -99,6 +105,7 @@ def main() -> int:
     config.worker.local_steps = max(50, args.local_steps)
 
     num_shards_planned = len(config.privacy.crt_primes) if args.shards <= 0 else args.shards
+    num_shards_planned = min(num_shards_planned, len(config.privacy.crt_primes))
     if args.dp_target_epsilon > 0:
         config.privacy.dp_target_epsilon = args.dp_target_epsilon
     else:
@@ -161,6 +168,19 @@ def main() -> int:
     config.chain.task_id = prepare_task(epoch=1)
     worker = FLWorker(config=config, chain_client=client)
 
+    if args.v2_loop:
+        _run_v2_closed_loop(args, config, worker, prepare_task, num_shards)
+    else:
+        _run_chain_only_rounds(args, config, worker, prepare_task, num_shards)
+
+    print(json.dumps({"done": True, "rounds": args.rounds, "shards_per_round": num_shards}), flush=True)
+    return 0
+
+
+def _run_chain_only_rounds(args, config, worker, prepare_task, num_shards) -> None:
+    """Original mode: chain commitments only, no aggregator round driver."""
+    from flchain_fl.worker import build_demo_trainer
+
     # One persistent model across all rounds: the gradient norm on the
     # dashboard then shows real convergence, not independent cold starts.
     trainer = build_demo_trainer(
@@ -194,8 +214,139 @@ def main() -> int:
         if args.round_interval > 0 and round_index < args.rounds:
             time.sleep(args.round_interval)
 
-    print(json.dumps({"done": True, "rounds": args.rounds, "shards_per_round": num_shards}), flush=True)
-    return 0
+
+def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None:
+    """Full V2 closed loop against the live chain + aggregator.
+
+    N workers (one per shard) each round: train from the shared global model,
+    commit the update on-chain (V2Sketch), upload the masked vector in chunks,
+    open the delayed-seed sketch coordinates, and pull the FedAvg-updated
+    global model back before the next round. The aggregator unmasks the
+    coordinate-wise sum (pairwise masks cancel), audits it against the
+    Merkle-verified openings, and folds the mean delta into the global model.
+
+    The demo chain uses a single funded account, so all shard commitments are
+    signed by it; the aggregator side runs num_workers genuinely distinct
+    DH identities."""
+    import torch
+
+    from flchain_fl.model_vector import flatten_state, unflatten
+    from flchain_fl.worker import AggregatorClient, build_demo_trainer, build_sketch_opening
+
+    actors = []
+    for index in range(num_workers):
+        aggregator_client = AggregatorClient(args.aggregator, secure_agg_protocol="dh")
+        aggregator_client.wait_until_ready(timeout=30)
+        trainer = build_demo_trainer(
+            batch_size=config.worker.batch_size,
+            max_grad_norm=config.privacy.max_gradient_norm,
+        )
+        init_flat, manifest = flatten_state(trainer.model.state_dict())
+        actors.append(
+            {
+                "worker_id": f"v2-worker-{index}",
+                "client": aggregator_client,
+                "trainer": trainer,
+                "init_flat": init_flat,
+                "manifest": manifest,
+            }
+        )
+
+    def load_global_into(actor, accumulated_delta) -> None:
+        if not accumulated_delta:
+            return
+        base = actor["init_flat"]
+        updated = [base[i] + float(accumulated_delta[i]) for i in range(len(base))]
+        state = unflatten(updated, actor["manifest"])
+        actor["trainer"].model.load_state_dict(
+            {key: torch.tensor(value) for key, value in state.items()}
+        )
+
+    for round_index in range(1, args.rounds + 1):
+        epoch = round_index
+        task_id = config.chain.task_id if round_index == 1 else prepare_task(epoch)
+        worker.config.chain.task_id = task_id
+
+        # Phase 0: registration + pull the current global model.
+        for actor in actors:
+            actor["client"].register_worker(actor["worker_id"], epoch)
+            snapshot = actor["client"].get_global_model(
+                worker_id=actor["worker_id"], task_id=task_id
+            )
+            load_global_into(actor, list(snapshot.accumulated_delta))
+
+        # Phase 1: local training + on-chain V2Sketch commitment per worker.
+        results = []
+        for index, actor in enumerate(actors):
+            result = worker.process_v2_training_round(
+                trainer=actor["trainer"], shard_index=index, epoch=epoch
+            )
+            results.append(result)
+
+        # Phase 2: masked vector upload (chunked); the shared sketch seed is
+        # fixed by the aggregator only after the last worker's chunks land.
+        for index, actor in enumerate(actors):
+            update = results[index].v2_update
+            actor["client"].submit_v2_vector(
+                worker_id=actor["worker_id"],
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=index,
+                quantized_values=update["quantized_values"],
+                commitment_ref=update["update_root"],
+            )
+
+        # Phase 3: delayed-seed sketch openings (Merkle-bound to the on-chain
+        # update roots); the aggregator finalizes on the last one.
+        for index, actor in enumerate(actors):
+            update = results[index].v2_update
+            seed = actor["client"].wait_for_round_sketch_seed(
+                worker_id=actor["worker_id"], task_id=task_id, epoch=epoch, timeout=60
+            )
+            opening = build_sketch_opening(
+                worker_id=actor["worker_id"],
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=index,
+                quantized_values=update["quantized_values"],
+                salts=update["salts"],
+                update_root=update["update_root"],
+                sketch_seed=seed,
+                sketch_dim=config.verification.sketch_dim,
+            )
+            actor["client"].submit_sketch_opening(
+                worker_id=actor["worker_id"], task_id=task_id, epoch=epoch, opening=opening
+            )
+
+        # Phase 4: the round is aggregated — report the new global state.
+        snapshot = actors[0]["client"].get_global_model(
+            worker_id=actors[0]["worker_id"], task_id=task_id
+        )
+        print(
+            json.dumps(
+                {
+                    "round": round_index,
+                    "task_id": task_id,
+                    "epoch": epoch,
+                    "workers": len(actors),
+                    "rounds_aggregated": int(snapshot.rounds_aggregated),
+                    "mean_loss": round(
+                        sum(result.loss for result in results) / len(results), 6
+                    ),
+                    "global_delta_l2": round(
+                        sum(x * x for x in snapshot.accumulated_delta) ** 0.5, 6
+                    ),
+                }
+            ),
+            flush=True,
+        )
+        if int(snapshot.rounds_aggregated) != round_index:
+            raise RuntimeError(
+                f"aggregator did not finalize round {round_index} "
+                f"(rounds_aggregated={snapshot.rounds_aggregated})"
+            )
+        if args.round_interval > 0 and round_index < args.rounds:
+            time.sleep(args.round_interval)
 
 
 if __name__ == "__main__":

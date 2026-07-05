@@ -35,6 +35,12 @@ service WorkerService {
   // round deadline passes), so the opened coordinates cannot be chosen before
   // commitment. Workers then build sketch openings against this shared seed.
   rpc GetRoundSketchSeed(SketchSeedRequest) returns (SketchSeedResponse);
+
+  // V2 closed loop: fetch the accumulated global mean-delta vector so a worker
+  // can reconstruct the current global model (deterministic common init +
+  // accumulated delta). Demo-scale transport; large models move to
+  // checkpoint CIDs (global_model_cid) instead.
+  rpc GetGlobalModel(GlobalModelRequest) returns (GlobalModelResponse);
 }
 
 // --- Registration ---
@@ -116,6 +122,8 @@ message GradientChunkRequest {
   bytes masked_chunk = 6;
   bytes payload_hash = 7;
   bytes commitment_ref = 8;
+  uint32 total_chunks = 9;   // how many chunks make up this worker's vector
+  uint32 vector_length = 10; // coordinates in the full (unchunked) vector
 }
 
 message GradientChunkResponse {
@@ -158,4 +166,17 @@ message SketchSeedRequest {
 message SketchSeedResponse {
   bool ready = 1;         // false => not all chunks in yet / deadline not reached
   bytes sketch_seed = 2;  // 32-byte shared seed once ready
+}
+
+// --- V2 closed loop: global model state ---
+
+message GlobalModelRequest {
+  string worker_id = 1;
+  uint64 task_id = 2;
+}
+
+message GlobalModelResponse {
+  uint32 rounds_aggregated = 1;   // how many rounds folded into the delta
+  uint32 vector_length = 2;
+  repeated double accumulated_delta = 3;  // Σ over rounds of mean model delta
 }
