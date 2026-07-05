@@ -6,6 +6,19 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [v0.3.0] - 2026-07-05
+
+Runnability & tooling release: the live chain path actually works end-to-end
+now (block production, multi-validator networking, worker V2Sketch
+submission), with a local dashboard, a multi-epoch experiment driver,
+one-command setup on macOS / Linux / WSL2 / native Windows, multi-platform
+`flchain_privacy` wheels, and a redundancy-audit cleanup. Runtime
+`spec_version` is **5** (bumped from 4 earlier in this cycle).
+**Genesis-breaking** for dev/local chains (fl-pow genesis flag, worker bond) —
+wipe volumes before restarting an existing chain.
+
 ### Native Windows (PowerShell) support + multi-platform wheels
 
 - **New `.github/workflows/wheels.yml`**: builds `flchain_privacy` wheels for
