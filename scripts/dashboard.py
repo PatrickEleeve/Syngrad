@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -27,6 +29,24 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+
+def _reexec_into_venv_if_needed() -> None:
+    """Chain polling needs substrate-interface; hop into .venv if it has it."""
+    try:
+        import substrateinterface  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+    venv_python = Path(__file__).resolve().parent.parent / ".venv" / "bin" / "python"
+    if venv_python.exists() and Path(sys.executable).resolve() != venv_python.resolve():
+        os.execv(str(venv_python), [str(venv_python), *sys.argv])
+    # No venv either: keep serving — the page will show "chain unreachable"
+    # with the import error instead of dying.
+
+
+_reexec_into_venv_if_needed()
 
 from monitor import probe_aggregator  # noqa: E402  (sibling script)
 

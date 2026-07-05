@@ -28,7 +28,32 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "fl"))
+_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_ROOT / "fl"))
+
+
+def _reexec_into_venv_if_needed() -> None:
+    """If deps are missing but scripts/setup.sh created .venv, re-exec into it.
+
+    Lets `python3 scripts/run_experiment.py` work from any shell without
+    activating the virtualenv first.
+    """
+    try:
+        import substrateinterface  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+    venv_python = _ROOT / ".venv" / "bin" / "python"
+    if venv_python.exists() and Path(sys.executable).resolve() != venv_python.resolve():
+        os.execv(str(venv_python), [str(venv_python), *sys.argv])
+    raise SystemExit(
+        "missing Python dependencies (substrate-interface). "
+        "Run: bash scripts/setup.sh"
+    )
+
+
+_reexec_into_venv_if_needed()
 
 
 def main() -> int:

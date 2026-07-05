@@ -8,6 +8,13 @@ LOG_DIR="$RUN_DIR/logs"
 mkdir -p "$PID_DIR" "$LOG_DIR"
 export PYTHONPATH="$ROOT_DIR/fl${PYTHONPATH:+:$PYTHONPATH}"
 
+# Prefer the project virtualenv created by scripts/setup.sh; override with
+# FLCHAIN_PYTHON if you manage your own environment.
+if [[ -z "${FLCHAIN_PYTHON:-}" && -x "$ROOT_DIR/.venv/bin/python" ]]; then
+  FLCHAIN_PYTHON="$ROOT_DIR/.venv/bin/python"
+fi
+PYTHON_BIN="${FLCHAIN_PYTHON:-python3}"
+
 NODE_RPC_HTTP_URL="${NODE_RPC_HTTP_URL:-http://127.0.0.1:9944}"
 NODE_RPC_WS_URL="${NODE_RPC_WS_URL:-ws://127.0.0.1:9944}"
 AGGREGATOR_HOST="${AGGREGATOR_HOST:-127.0.0.1}"
@@ -23,6 +30,8 @@ Usage:
   scripts/local_testnet.sh worker [worker-id]
   scripts/local_testnet.sh workers [count]
   scripts/local_testnet.sh smoke
+  scripts/local_testnet.sh experiment [args…]   # multi-epoch run_experiment.py
+  scripts/local_testnet.sh dashboard [args…]    # dashboard.py → http://127.0.0.1:8090/
   scripts/local_testnet.sh status
   scripts/local_testnet.sh logs [node|aggregator|worker-<id>]
   scripts/local_testnet.sh down
@@ -52,7 +61,7 @@ is_running() {
 }
 
 wait_for_node() {
-  python3 - "$NODE_RPC_HTTP_URL" <<'PY'
+  "$PYTHON_BIN" - "$NODE_RPC_HTTP_URL" <<'PY'
 import json
 import sys
 import time
@@ -83,7 +92,7 @@ PY
 }
 
 wait_for_aggregator() {
-  python3 - "$AGGREGATOR_HOST" "$AGGREGATOR_PORT" <<'PY'
+  "$PYTHON_BIN" - "$AGGREGATOR_HOST" "$AGGREGATOR_PORT" <<'PY'
 import socket
 import sys
 import time
@@ -102,7 +111,7 @@ PY
 }
 
 check_python_modules() {
-  python3 - "$@" <<'PY'
+  "$PYTHON_BIN" - "$@" <<'PY'
 import importlib.util
 import sys
 
@@ -171,7 +180,7 @@ start_aggregator() {
   (
     cd "$ROOT_DIR"
     nohup env AGGREGATOR_HOST=127.0.0.1 AGGREGATOR_PORT="$AGGREGATOR_PORT" \
-      python3 -m flchain_fl.aggregator \
+      "$PYTHON_BIN" -m flchain_fl.aggregator \
       >"$(log_file aggregator)" 2>&1 &
     echo $! >"$(pid_file aggregator)"
   )
@@ -204,7 +213,7 @@ start_worker() {
       LOCAL_STEPS=50 \
       MAX_ROUNDS=0 \
       ROUND_INTERVAL_SECONDS=5 \
-      python3 -m flchain_fl.worker \
+      "$PYTHON_BIN" -m flchain_fl.worker \
       >"$(log_file "$name")" 2>&1 &
     echo $! >"$(pid_file "$name")"
   )
@@ -243,10 +252,10 @@ smoke_test() {
       LOCAL_STEPS=50 \
       MAX_ROUNDS=1 \
       ROUND_INTERVAL_SECONDS=0 \
-      python3 -m flchain_fl.worker
+      "$PYTHON_BIN" -m flchain_fl.worker
   )
 
-  python3 - "$NODE_RPC_WS_URL" <<'PY'
+  "$PYTHON_BIN" - "$NODE_RPC_WS_URL" <<'PY'
 import os
 import sys
 sys.path.insert(0, "fl")
@@ -326,6 +335,16 @@ case "$command" in
     start_node
     start_aggregator
     start_workers "${2:-${FLCHAIN_WORKER_COUNT:-4}}"
+    ;;
+  experiment)
+    shift
+    start_node
+    start_aggregator
+    exec "$PYTHON_BIN" "$ROOT_DIR/scripts/run_experiment.py" --allow-dev-keys "$@"
+    ;;
+  dashboard)
+    shift
+    exec "$PYTHON_BIN" "$ROOT_DIR/scripts/dashboard.py" "$@"
     ;;
   smoke)
     smoke_test

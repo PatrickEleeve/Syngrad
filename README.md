@@ -136,22 +136,43 @@ scripts/                       Helper scripts (smoke tests)
 
 ## Quick Start
 
+Supported platforms: **macOS** and **Linux**, including **Windows via WSL2**
+(native Windows cannot build the Substrate node — use WSL2 or Docker).
+
 ```bash
-# Run Python tests
-cd fl && uv run pytest
+# 0. One-command environment setup (idempotent; installs system deps, Rust,
+#    a .venv with all Python deps, and the flchain_privacy wheel)
+bash scripts/setup.sh          # or: bash scripts/setup.sh doctor  (check only)
 
-# Build the PyO3 bindings
-maturin build -m privacy/python/Cargo.toml --release
+# 1. Start the local stack (node + aggregator; first run cargo-builds the node)
+bash scripts/local_testnet.sh up
 
-# Check Rust crates compile
-cargo check --workspace
+# 2. One-round end-to-end smoke test
+bash scripts/local_testnet.sh smoke
 
-# Deployable local stack smoke test
-scripts/local_testnet.sh smoke
-scripts/local_testnet.sh down
+# 3. Multi-epoch experiment + live dashboard (second terminal for the dashboard)
+bash scripts/local_testnet.sh experiment --rounds 5
+bash scripts/local_testnet.sh dashboard        # → http://127.0.0.1:8090/
 
-# Re-run the same smoke flow with an existing node binary
-FLCHAIN_SKIP_NODE_BUILD=1 scripts/local_testnet.sh smoke
+# Tear down
+bash scripts/local_testnet.sh down
+```
+
+All helper scripts automatically use the `.venv` created by `setup.sh`
+(override with `FLCHAIN_PYTHON=/path/to/python`).
+
+> **Windows/WSL note**: clone the repo into the WSL filesystem (e.g. `~/FLChain`),
+> not a `/mnt/c/...` Windows mount — Rust builds on Windows mounts are ~10x
+> slower. `http://127.0.0.1:8090/` served inside WSL is directly reachable from
+> the Windows browser.
+
+Developer one-liners:
+
+```bash
+cd fl && uv run pytest                                    # Python tests
+maturin build -m privacy/python/Cargo.toml --release     # PyO3 bindings
+cargo check --workspace                                   # Rust crates
+FLCHAIN_SKIP_NODE_BUILD=1 scripts/local_testnet.sh smoke  # reuse built node
 ```
 
 ## Deployment

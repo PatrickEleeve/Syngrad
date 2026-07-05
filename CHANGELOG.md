@@ -6,6 +6,22 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Cross-platform developer setup (macOS / Linux / Windows-WSL2)
+
+- **New `scripts/setup.sh`**: one-command, idempotent environment setup —
+  installs system build deps (apt/brew), the Rust toolchain via rustup
+  (version pinned by `rust-toolchain.toml`), creates `.venv` with the FL
+  package + `substrate`/`torch` extras, and builds/installs the
+  `flchain_privacy` PyO3 wheel. `setup.sh doctor` checks without installing.
+  Warns when a WSL checkout lives on a slow `/mnt/*` Windows mount. Native
+  Windows (outside WSL) is documented as unsupported for node builds — WSL2
+  or Docker.
+- `local_testnet.sh` now auto-uses `.venv` (override: `FLCHAIN_PYTHON`) and
+  gains `experiment` and `dashboard` subcommands as one-command entry points.
+- `run_experiment.py` / `dashboard.py` re-exec into `.venv` when invoked with
+  a bare system Python that lacks the dependencies.
+- README Quick Start rewritten around the per-platform flow.
+
 ### Multi-epoch experiment driver
 
 - **New `scripts/run_experiment.py`**: drives an N-round local experiment under
