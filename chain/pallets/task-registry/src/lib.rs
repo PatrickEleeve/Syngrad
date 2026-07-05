@@ -174,6 +174,10 @@ pub mod pallet {
             task_id: TaskId,
             num_shards: u16,
         },
+        TaskEpochAdvanced {
+            task_id: TaskId,
+            epoch: u32,
+        },
         TaskAssigned {
             task_id: TaskId,
             num_assignments: u32,
@@ -207,6 +211,10 @@ pub mod pallet {
         InsufficientBond,
         /// Deregistration was attempted for an account with no active worker.
         WorkerNotRegistered,
+        /// Epoch advancement requires the task to be in the Assigned state.
+        TaskNotAssignable,
+        /// The task epoch counter would overflow.
+        EpochOverflow,
     }
 
     #[pallet::call]
@@ -504,6 +512,26 @@ pub mod pallet {
         /// The epoch observer calls this with a very small limit so block
         /// initialization never scans all tasks or all workers. Root callers can
         /// advance large epochs over multiple explicit batches.
+        /// Advance an assigned task to its next epoch (next training round).
+        ///
+        /// Gating (e.g. "the current epoch produced verified commitments") is
+        /// the caller's responsibility — the fl-pow pallet exposes the
+        /// permissionless `advance_task_epoch` extrinsic that checks its
+        /// verified-commitment records before calling this.
+        pub fn advance_task_epoch_unchecked(task_id: TaskId) -> Result<u32, DispatchError> {
+            let epoch = Tasks::<T>::try_mutate(task_id, |task| -> Result<u32, DispatchError> {
+                let task = task.as_mut().ok_or(Error::<T>::TaskNotFound)?;
+                ensure!(
+                    task.status == TaskStatus::Assigned,
+                    Error::<T>::TaskNotAssignable
+                );
+                task.epoch = task.epoch.checked_add(1).ok_or(Error::<T>::EpochOverflow)?;
+                Ok(task.epoch)
+            })?;
+            Self::deposit_event(Event::TaskEpochAdvanced { task_id, epoch });
+            Ok(epoch)
+        }
+
         pub fn auto_assign_pending_tasks(epoch: u32) {
             Self::auto_assign_pending_tasks_bounded(epoch, EPOCH_OBSERVER_TASK_LIMIT);
         }

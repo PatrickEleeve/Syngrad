@@ -28,6 +28,7 @@ class TaskRecord:
     task_id: int
     model_hash: str
     submissions: list[dict[str, Any]] = field(default_factory=list)
+    epoch: int = 1
 
 
 class InMemoryChainClient:
@@ -77,6 +78,17 @@ class InMemoryChainClient:
         if task_id not in self.tasks:
             return []
         return list(self.tasks[task_id].submissions)
+
+    def get_task_epoch(self, task_id: int) -> int:
+        if task_id not in self.tasks:
+            raise KeyError(f"task {task_id} is not registered")
+        return self.tasks[task_id].epoch
+
+    def advance_task_epoch(self, task_id: int) -> str:
+        if task_id not in self.tasks:
+            raise KeyError(f"task {task_id} is not registered")
+        self.tasks[task_id].epoch += 1
+        return "advanced"
 
     def get_task_verification_profile(self, task_id: int) -> str:
         del task_id
@@ -426,6 +438,25 @@ class SubstrateRPCClient:
     def list_commitments(self, task_id: int) -> list[dict[str, Any]]:
         result = self._query_value("FlPow", "VerifiedCommitments", [task_id])
         return list(result or [])
+
+    def get_task_epoch(self, task_id: int) -> int:
+        """Return the task's current on-chain training epoch."""
+        task = self._query_value("TaskRegistry", "Tasks", [task_id])
+        if task is None:
+            raise ConnectionError(f"task {task_id} not found on chain")
+        return int(task.get("epoch", 0)) if isinstance(task, dict) else 0
+
+    def advance_task_epoch(self, task_id: int) -> str:
+        """Crank the task to its next epoch.
+
+        Permissionless: the chain itself gates the call on the current epoch
+        having at least one verified commitment."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="advance_task_epoch",
+            call_params={"task_id": task_id},
+        )
+        return self._submit_call(call, keypair=self._signer)
 
     def get_task_verification_profile(self, task_id: int) -> str:
         """Return the on-chain task's verification profile ("V1Norm"/"V2Sketch")."""

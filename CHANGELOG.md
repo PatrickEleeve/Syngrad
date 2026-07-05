@@ -6,6 +6,30 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### On-chain task epoch progression (M1)
+
+Removes the "one task per training round" workaround: a task now advances
+through epochs on-chain, so a single task carries a whole training run.
+
+- **fl-pow `advance_task_epoch` extrinsic (permissionless)**: any signed
+  account may crank a task to its next epoch, but only once the *current*
+  epoch has at least one verified commitment — the gate is on-chain state, so
+  no trust in the caller is required. A premature call can at worst skip a
+  round, never forge one. Runtime `spec_version` 5 → 6.
+- task-registry `advance_task_epoch_unchecked` helper (+ `TaskEpochAdvanced`
+  event; `TaskNotAssignable`/`EpochOverflow` errors) performs the mutation;
+  the gating lives in fl-pow, which owns the verified-commitment records
+  (dependency direction: fl-pow → task-registry).
+- Python: `SubstrateRPCClient.get_task_epoch` / `advance_task_epoch` (with
+  in-memory equivalents); `run_experiment.py` (both modes) now runs all rounds
+  against a single task, reading the epoch from chain and cranking it after
+  each round. Verified live: `--v2-loop --rounds 3` on one task, epochs 1→3,
+  same convergence as before (loss 3.94 → 0.023); chain-only mode likewise.
+- Pallet tests: advance blocked before any current-epoch commitment, advances
+  after, per-epoch duplicate keys allow resubmission in the new epoch,
+  assigned-state requirement, unknown-task error.
+
+
 ### V2 vector-aggregation closed loop (round driver)
 
 The largest documented functional gap is now closed at single-machine demo

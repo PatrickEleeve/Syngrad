@@ -1160,3 +1160,135 @@ fn audit_resolution_moves_pending_request_to_results() {
         assert_eq!(results[0].audit_score_bps, 8_750);
     });
 }
+
+#[test]
+fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_900,
+            4,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                parameter_count: 7_000_000_000,
+                num_shards: 4,
+                model_hash: [3u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
+            },
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_ok!(FlPow::set_public_params(
+            RuntimeOrigin::root(),
+            0,
+            PublicParamsPayloadData {
+                rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
+                generator_g: bounded(encode_biguint(&params.generator_g)),
+                generator_h: bounded(encode_biguint(&params.generator_h)),
+                lift_prime: params.lift_prime,
+                threshold: params.threshold as u16,
+                randomness_bound_l: params.randomness_bound_l,
+                params_id: [0u8; 32],
+            },
+        ));
+        assert_ok!(FlPow::update_worker_record(
+            RuntimeOrigin::root(),
+            1u64,
+            12_300,
+            100,
+        ));
+        assert_ok!(FlPow::register_vrf_key(
+            RuntimeOrigin::signed(1),
+            vrf_pair.public().0,
+        ));
+
+        let submit_for_epoch = |epoch: u32, secret: u32, seed: u64| {
+            let task = TaskRegistry::tasks(0).expect("task stored");
+            assert_eq!(task.epoch, epoch, "on-chain task epoch");
+            let bundle = prove_for(&params, &task, &1u64, 0, epoch, secret, seed);
+            let submission_context_hash = current_submission_context_hash();
+            let vrf_data = make_vrf_output(&vrf_pair, task.id, epoch, 0, &submission_context_hash);
+            let commitment = GradientCommitmentData {
+                worker: 1u64,
+                task_id: task.id,
+                shard_index: 0,
+                epoch,
+                gradient_commitment: IntegerCommitmentPayloadData {
+                    value: bounded(encode_biguint(&bundle.commitment.value)),
+                },
+                range_proof: encode_range_proof_bounded(&bundle.range_proof),
+                public_mod_proof: ModProofPayloadData {
+                    claimed_value: secret as u128,
+                    shard_prime: bundle.public_mod_proof.shard_prime,
+                    shard_residue: bundle.public_mod_proof.shard_residue,
+                    commitment_t: bounded(encode_biguint(&bundle.public_mod_proof.commitment_t)),
+                    response_zk: bounded(encode_biguint(&bundle.public_mod_proof.response_zk)),
+                    response_zr: bounded(encode_biguint(&bundle.public_mod_proof.response_zr)),
+                },
+                mod_proof: ModProofPayloadData {
+                    claimed_value: secret as u128,
+                    shard_prime: bundle.mod_proofs[0].shard_prime,
+                    shard_residue: bundle.mod_proofs[0].shard_residue,
+                    commitment_t: bounded(encode_biguint(&bundle.mod_proofs[0].commitment_t)),
+                    response_zk: bounded(encode_biguint(&bundle.mod_proofs[0].response_zk)),
+                    response_zr: bounded(encode_biguint(&bundle.mod_proofs[0].response_zr)),
+                },
+                gradient_norm_quantized: secret as u128,
+                num_samples: 128,
+                num_steps: 60,
+                dp_sigma_quantized: 800_000,
+                dp_noise_commitment: core::array::from_fn(|i| (i as u8).wrapping_mul(31)),
+                vrf_output: vrf_data,
+                submitted_at: 99,
+                model_hash: task.model_hash,
+                verification_profile: task.verification_profile,
+                update_root: [0u8; 32],
+                masked_payload_hash: [0u8; 32],
+                params_id: [0u8; 32],
+            };
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment)
+        };
+
+        // No verified commitment in epoch 1 yet: the round is not complete.
+        assert_noop!(
+            FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 0),
+            crate::Error::<Test>::EpochNotComplete,
+        );
+
+        assert_ok!(submit_for_epoch(1, 12_345, 19));
+
+        // Permissionless: any signed account can crank once the gate is met.
+        assert_ok!(FlPow::advance_task_epoch(RuntimeOrigin::signed(42), 0));
+        assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 2);
+
+        // Immediately advancing again is blocked: epoch 2 has no commitments.
+        assert_noop!(
+            FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 0),
+            crate::Error::<Test>::EpochNotComplete,
+        );
+
+        // The same worker+shard can submit again in the NEW epoch (the
+        // duplicate key includes the epoch), and the round can advance again.
+        assert_ok!(submit_for_epoch(2, 12_400, 23));
+        assert_eq!(FlPow::verified_commitments(0).len(), 2);
+        assert_ok!(FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 0));
+        assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 3);
+
+        // Unknown task fails cleanly.
+        assert_noop!(
+            FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 99),
+            crate::Error::<Test>::TaskNotFound,
+        );
+    });
+}

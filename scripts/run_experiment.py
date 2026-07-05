@@ -1,12 +1,10 @@
 """Multi-epoch local experiment driver.
 
-The chain fixes a task's epoch at creation (there is no on-chain epoch
-advancement yet — that is part of the pending V2 round-driver work), so a
-single task can only ever hold one epoch of commitments. This driver produces
-a multi-epoch training curve the honest way under today's semantics: one task
-per round, created with ``epoch = round``, trained on a *persistent* demo
-model so the gradient norm genuinely evolves as the model converges, with a
-V2Sketch commitment submitted per shard.
+Runs N training rounds against a single on-chain task: each round submits
+V2Sketch commitments for the task's current epoch and then cranks the
+permissionless `advance_task_epoch` extrinsic (gated on-chain on the epoch
+having verified commitments). The model persists across rounds so the
+gradient norm genuinely evolves as it converges.
 
 Watch it live on the dashboard (``python3 scripts/dashboard.py``): the
 per-epoch commitment bars and the mean-gradient-norm curve fill in as rounds
@@ -188,10 +186,10 @@ def _run_chain_only_rounds(args, config, worker, prepare_task, num_shards) -> No
         max_grad_norm=config.privacy.max_gradient_norm,
     )
 
+    task_id = config.chain.task_id
+    client = worker.chain_client
     for round_index in range(1, args.rounds + 1):
-        epoch = round_index
-        task_id = config.chain.task_id if round_index == 1 else prepare_task(epoch)
-        worker.config.chain.task_id = task_id
+        epoch = client.get_task_epoch(task_id)
 
         for shard in range(num_shards):
             result = worker.process_v2_training_round(
@@ -211,6 +209,7 @@ def _run_chain_only_rounds(args, config, worker, prepare_task, num_shards) -> No
                 ),
                 flush=True,
             )
+        client.advance_task_epoch(task_id)
         if args.round_interval > 0 and round_index < args.rounds:
             time.sleep(args.round_interval)
 
@@ -262,10 +261,10 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
             {key: torch.tensor(value) for key, value in state.items()}
         )
 
+    task_id = config.chain.task_id
+    chain = worker.chain_client
     for round_index in range(1, args.rounds + 1):
-        epoch = round_index
-        task_id = config.chain.task_id if round_index == 1 else prepare_task(epoch)
-        worker.config.chain.task_id = task_id
+        epoch = chain.get_task_epoch(task_id)
 
         # Phase 0: registration + pull the current global model.
         for actor in actors:
@@ -345,6 +344,9 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
                 f"aggregator did not finalize round {round_index} "
                 f"(rounds_aggregated={snapshot.rounds_aggregated})"
             )
+        # Crank the on-chain round counter (gated on this epoch's verified
+        # commitments, which the phase-1 submissions produced).
+        chain.advance_task_epoch(task_id)
         if args.round_interval > 0 and round_index < args.rounds:
             time.sleep(args.round_interval)
 
