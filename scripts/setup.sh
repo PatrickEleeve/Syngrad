@@ -221,8 +221,17 @@ build_privacy_wheel() {
   fi
   say "building flchain_privacy PyO3 wheel (first build compiles Rust; takes a few minutes)"
   ( cd "$ROOT_DIR" && "$VENV_DIR/bin/maturin" build -m privacy/python/Cargo.toml --release -o dist/ -i "$vpy" )
-  "$vpy" -m pip install --quiet "$ROOT_DIR"/dist/flchain_privacy*.whl
-  ok "flchain_privacy installed"
+  # dist/ can hold wheels from other interpreters; install only the newest
+  # wheel matching this venv's CPython tag.
+  local py_tag wheel
+  py_tag="$("$vpy" -c 'import sysconfig; print("cp" + sysconfig.get_config_var("py_version_nodot"))')"
+  wheel="$(ls -t "$ROOT_DIR"/dist/flchain_privacy*-"$py_tag"-*.whl 2>/dev/null | head -1)"
+  if [[ -z "$wheel" ]]; then
+    bad "maturin did not produce a $py_tag wheel in dist/"
+    exit 1
+  fi
+  "$vpy" -m pip install --quiet "$wheel"
+  ok "flchain_privacy installed ($(basename "$wheel"))"
 }
 
 # ---------- main --------------------------------------------------------------
