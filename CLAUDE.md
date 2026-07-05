@@ -1199,6 +1199,10 @@ pub fn slash_amount(reason: SlashReason, stake: Balance) -> Balance {
 
 ### Prerequisites
 
+One-command setup on macOS / Linux / Windows-WSL2: `bash scripts/setup.sh`
+(idempotent; `bash scripts/setup.sh doctor` to check). The manual steps it
+automates:
+
 ```bash
 # Rust stable toolchain — rust-toolchain.toml pins the version automatically.
 # WASM targets and rust-src are declared in rust-toolchain.toml; rustup will
