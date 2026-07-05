@@ -345,6 +345,7 @@ class AggregatorClient:
         commitment_ref: bytes,
         total_chunks: int = 0,
         vector_length: int = 0,
+        unmask_stream_hashes: dict[str, bytes] | None = None,
     ):
         self._cleanup_session_state(epoch)
         request = worker_pb2.GradientChunkRequest(
@@ -358,6 +359,7 @@ class AggregatorClient:
             commitment_ref=commitment_ref,
             total_chunks=total_chunks,
             vector_length=vector_length,
+            unmask_stream_hashes=unmask_stream_hashes or {},
         )
         return self._call_with_retry(
             "submit_gradient_chunk",
@@ -388,15 +390,37 @@ class AggregatorClient:
             raise RuntimeError("vector secure aggregation requires the DH protocol")
         peer_keys = self.share_key(worker_id, epoch)
         private_key, public_key = self._ensure_dh_keypair(epoch)
+        private_bytes = DHMaskingProtocol.raw_private_bytes(private_key)
         round_id = _secure_agg_round_id(task_id, epoch)
         masked = DHMaskingProtocol.mask_vector(
             [int(v) for v in quantized_values],
             worker_id,
-            DHMaskingProtocol.raw_private_bytes(private_key),
+            private_bytes,
             public_key,
             peer_keys,
             round_id,
         )
+        # Precommit the signed mask stream applied vs every peer: if a peer
+        # later drops, this worker reveals the stream (RevealVectorUnmask) and
+        # the aggregator verifies it against these chunk-0 hashes.
+        stream_hashes: dict[str, bytes] = {}
+        for peer_id, peer_public_key in peer_keys.items():
+            stream_bytes = self._signed_unmask_stream_bytes(
+                worker_id=worker_id,
+                private_bytes=private_bytes,
+                own_public_key=public_key,
+                peer_id=peer_id,
+                peer_public_key=peer_public_key,
+                round_id=round_id,
+                vector_length=len(quantized_values),
+            )
+            stream_hashes[peer_id] = DHMaskingProtocol.unmask_stream_commitment(
+                task_id=task_id,
+                epoch=epoch,
+                revealer_id=worker_id,
+                dropped_peer_id=peer_id,
+                stream_bytes=stream_bytes,
+            )
         chunks = chunk_vector(masked, chunk_size=chunk_size)
         for index, chunk in enumerate(chunks):
             self.submit_gradient_chunk(
@@ -410,8 +434,88 @@ class AggregatorClient:
                 commitment_ref=commitment_ref,
                 total_chunks=len(chunks),
                 vector_length=len(quantized_values),
+                unmask_stream_hashes=stream_hashes if index == 0 else None,
             )
         return len(chunks)
+
+    @staticmethod
+    def _signed_unmask_stream_bytes(
+        *,
+        worker_id: str,
+        private_bytes: bytes,
+        own_public_key: bytes,
+        peer_id: str,
+        peer_public_key: bytes,
+        round_id: int,
+        vector_length: int,
+    ) -> bytes:
+        """Encode the SIGNED per-coordinate mask contribution vs one peer.
+
+        The Rust masking adds the pairwise stream when ``worker_id < peer_id``
+        and subtracts it otherwise; the reveal carries the same signed values
+        so the aggregator can subtract them from the aggregate directly."""
+        stream = DHMaskingProtocol.derive_mask_stream(
+            private_bytes,
+            worker_id,
+            own_public_key,
+            peer_id,
+            peer_public_key,
+            round_id,
+            0,
+            vector_length,
+        )
+        signed = stream if worker_id < peer_id else [-mask for mask in stream]
+        return encode_int_vector(signed)
+
+    def reveal_vector_unmask(
+        self,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        dropped_worker_ids: list[str],
+        vector_length: int,
+    ) -> dict[str, Any]:
+        """Reveal the signed mask streams applied vs each dropped peer.
+
+        Re-derives the exact streams that went into this worker's masked
+        vector (deterministic from the DH pair + round), so the aggregator's
+        chunk-0 hash check binds the reveal to what was actually applied."""
+        if self._secure_agg_protocol != "dh":
+            raise RuntimeError("vector dropout recovery requires the DH protocol")
+        peer_keys = self.share_key(worker_id, epoch)
+        private_key, public_key = self._ensure_dh_keypair(epoch)
+        private_bytes = DHMaskingProtocol.raw_private_bytes(private_key)
+        round_id = _secure_agg_round_id(task_id, epoch)
+        responses: dict[str, Any] = {}
+        for dropped_id in dropped_worker_ids:
+            peer_public_key = peer_keys.get(dropped_id)
+            if peer_public_key is None:
+                raise KeyError(f"no DH public key for dropped peer: {dropped_id}")
+            stream_bytes = self._signed_unmask_stream_bytes(
+                worker_id=worker_id,
+                private_bytes=private_bytes,
+                own_public_key=public_key,
+                peer_id=dropped_id,
+                peer_public_key=peer_public_key,
+                round_id=round_id,
+                vector_length=vector_length,
+            )
+            request = worker_pb2.VectorUnmaskRequest(
+                worker_id=worker_id,
+                task_id=task_id,
+                epoch=epoch,
+                dropped_worker_id=dropped_id,
+                stream=stream_bytes,
+            )
+            responses[dropped_id] = self._call_with_retry(
+                "reveal_vector_unmask",
+                lambda request=request: self._stub.RevealVectorUnmask(
+                    request,
+                    **self._rpc_call_kwargs(),
+                ),
+            )
+        return responses
 
     def wait_for_round_sketch_seed(
         self,
@@ -423,13 +527,38 @@ class AggregatorClient:
         interval: float = 0.2,
     ) -> bytes:
         """Poll until the round's delayed shared sketch seed is published."""
+        seed, _ = self.wait_for_round_sketch(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            timeout=timeout,
+            interval=interval,
+        )
+        return seed
+
+    def wait_for_round_sketch(
+        self,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        timeout: float = 30.0,
+        interval: float = 0.2,
+    ) -> tuple[bytes, list[str]]:
+        """Poll for the shared sketch seed plus the round's dropped workers.
+
+        Survivors must reveal their pairwise mask streams vs every returned
+        dropped worker (see :meth:`reveal_vector_unmask`) before the round can
+        finalize."""
         deadline = time.monotonic() + timeout
         while True:
             response = self.get_round_sketch_seed(
                 worker_id=worker_id, task_id=task_id, epoch=epoch
             )
             if response.ready:
-                return bytes(response.sketch_seed)
+                return bytes(response.sketch_seed), [
+                    str(worker) for worker in response.dropped_worker_ids
+                ]
             if time.monotonic() >= deadline:
                 raise TimeoutError("timed out waiting for the round sketch seed")
             time.sleep(interval)

@@ -328,6 +328,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         v2_sketch_dim: int = 128,
         v2_int_bytes: int = 16,
         v2_quantization_bits: int = 24,
+        v2_round_deadline_seconds: float | None = None,
     ) -> None:
         self.public_params = public_params or PublicParams.demo((59, 61, 67, 71))
         self.min_steps = _validate_uint_range(min_steps, "min_steps", 1, MAX_TRAIN_STEPS)
@@ -364,6 +365,22 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # global model state per task (accumulated mean delta over rounds).
         self._round_seed_by_round: dict[tuple[int, int], bytes] = {}
         self._v2_round_results: dict[tuple[int, int], dict[str, Any]] = {}
+        # V2 dropout recovery: rounds tolerate workers vanishing before their
+        # chunks complete (or before opening) when a deadline is configured.
+        # The survivor set freezes when the seed is fixed; survivors reveal the
+        # signed mask streams they applied vs dropped peers so the uncancelled
+        # masks can be subtracted from the aggregate.
+        self._v2_round_deadline_seconds = (
+            None if v2_round_deadline_seconds is None else max(0.0, float(v2_round_deadline_seconds))
+        )
+        self._v2_first_chunk_at: dict[tuple[int, int], float] = {}
+        self._v2_seed_fixed_at: dict[tuple[int, int], float] = {}
+        self._v2_survivors_by_round: dict[tuple[int, int], set[str]] = {}
+        self._v2_dropped_by_round: dict[tuple[int, int], set[str]] = {}
+        # owner -> peer -> H(signed stream contribution), precommitted on chunk 0
+        self._v2_stream_hashes_by_round: dict[tuple[int, int], dict[str, dict[str, bytes]]] = {}
+        # (survivor, dropped) -> decoded signed stream values
+        self._v2_unmask_streams_by_round: dict[tuple[int, int], dict[tuple[str, str], list[int]]] = {}
         # One aggregator instance serves one model architecture (model_cid is
         # fixed at construction), so the accumulated global state is a single
         # record even when on-chain tasks rotate per round.
@@ -651,6 +668,41 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             if vector_length:
                 _validate_uint_range(vector_length, "vector_length", 1, MAX_VECTOR_LENGTH, context)
 
+            survivors = self._v2_survivors_by_round.get(key)
+            if survivors is not None and request.worker_id not in survivors:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "round survivor set is frozen; worker was dropped from this round",
+                )
+
+            stream_hashes: dict[str, bytes] = {}
+            if request.unmask_stream_hashes:
+                if int(request.chunk_index) != 0:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "unmask_stream_hashes may only accompany chunk 0",
+                    )
+                if len(request.unmask_stream_hashes) > MAX_WORKERS_PER_EPOCH:
+                    context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "too many unmask stream hashes")
+                for peer_id, digest in request.unmask_stream_hashes.items():
+                    _validate_worker_id(peer_id, context)
+                    if peer_id == request.worker_id:
+                        context.abort(
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            "unmask stream hash cannot target the submitting worker",
+                        )
+                    if peer_id not in workers:
+                        context.abort(
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            f"unmask stream hash targets unknown peer: {peer_id}",
+                        )
+                    if len(digest) != 32:
+                        context.abort(
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            "unmask stream hashes must be 32 bytes",
+                        )
+                    stream_hashes[peer_id] = bytes(digest)
+
             worker_chunks = self._chunks_by_round.setdefault(key, {}).setdefault(request.worker_id, {})
             if worker_chunks:
                 sample = next(iter(worker_chunks.values()))
@@ -671,6 +723,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "commitment_ref": bytes(request.commitment_ref),
                 "total_chunks": total_chunks,
                 "vector_length": vector_length,
+                "unmask_stream_hashes": stream_hashes,
             }
             if existing is not None:
                 if existing == chunk_record:
@@ -680,6 +733,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     )
                 context.abort(grpc.StatusCode.ALREADY_EXISTS, "chunk already submitted")
             worker_chunks[int(request.chunk_index)] = chunk_record
+            if stream_hashes:
+                self._v2_stream_hashes_by_round.setdefault(key, {})[request.worker_id] = stream_hashes
+            self._v2_first_chunk_at.setdefault(key, time.monotonic())
             chunks_received = len(worker_chunks)
             self._maybe_fix_round_seed_locked(key)
 
@@ -697,12 +753,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         return len(worker_chunks) == total and set(worker_chunks) == set(range(total))
 
     def _maybe_fix_round_seed_locked(self, key: tuple[int, int]) -> None:
-        """Fix the delayed shared sketch seed once every registered worker's
-        masked vector is fully uploaded for this round.
+        """Fix the delayed shared sketch seed and freeze the survivor set.
 
-        Workers cannot learn the seed (and hence which coordinates will be
-        opened) before their masked submission is complete, which is what makes
-        the sketch audit non-adaptive."""
+        The seed fixes when every registered worker's masked vector is fully
+        uploaded, or — if a round deadline is configured — when the deadline
+        (measured from the round's first chunk) passes with at least a
+        two-thirds survivor quorum. Workers cannot learn the seed (and hence
+        which coordinates will be opened) before their masked submission is
+        complete, which is what makes the sketch audit non-adaptive."""
         if key in self._round_seed_by_round:
             return
         _, epoch = key
@@ -710,10 +768,106 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         chunks = self._chunks_by_round.get(key, {})
         if not workers:
             return
-        for worker_id in workers:
-            if not self._worker_chunks_complete(chunks.get(worker_id, {})):
+        complete = {
+            worker_id
+            for worker_id in workers
+            if self._worker_chunks_complete(chunks.get(worker_id, {}))
+        }
+        if complete != set(workers):
+            deadline = self._v2_round_deadline_seconds
+            started = self._v2_first_chunk_at.get(key)
+            if deadline is None or started is None:
                 return
+            if time.monotonic() - started < deadline:
+                return
+        survivors = self._demote_unrecoverable_survivors_locked(
+            key, complete, set(workers) - complete
+        )
+        if survivors != set(workers) and len(survivors) < _minimum_survivors(len(workers)):
+            # Below the dropout threshold nothing can be recovered; keep
+            # waiting for stragglers rather than fixing a doomed round.
+            return
+        self._v2_survivors_by_round[key] = survivors
+        self._v2_dropped_by_round[key] = set(workers) - survivors
         self._round_seed_by_round[key] = os.urandom(32)
+        self._v2_seed_fixed_at[key] = time.monotonic()
+
+    def _demote_unrecoverable_survivors_locked(
+        self,
+        key: tuple[int, int],
+        survivors: set[str],
+        dropped: set[str],
+    ) -> set[str]:
+        """Drop survivors whose masks vs a dropped peer can never be revealed.
+
+        A survivor that did not precommit an unmask stream hash for a dropped
+        peer cannot prove its later reveal, so its own vector is unusable too;
+        demoting it may in turn strand other survivors — iterate to fixpoint."""
+        hashes = self._v2_stream_hashes_by_round.get(key, {})
+        survivors = set(survivors)
+        dropped = set(dropped)
+        changed = True
+        while changed:
+            changed = False
+            for worker_id in sorted(survivors):
+                own = hashes.get(worker_id, {})
+                if any(peer_id not in own for peer_id in dropped):
+                    survivors.discard(worker_id)
+                    dropped.add(worker_id)
+                    changed = True
+        return survivors
+
+    def _maybe_drop_non_openers_locked(self, key: tuple[int, int]) -> None:
+        """Opening-phase dropout: past the deadline (measured from seed fix),
+        survivors that never submitted their sketch opening are dropped and the
+        remaining survivors must reveal their mask streams vs them too."""
+        if key in self._v2_round_results:
+            return
+        deadline = self._v2_round_deadline_seconds
+        fixed_at = self._v2_seed_fixed_at.get(key)
+        survivors = self._v2_survivors_by_round.get(key)
+        if deadline is None or fixed_at is None or not survivors:
+            return
+        openings = self._sketch_openings_by_round.get(key, {})
+        non_openers = {worker_id for worker_id in survivors if worker_id not in openings}
+        if not non_openers or time.monotonic() - fixed_at < deadline:
+            return
+        remaining = self._demote_unrecoverable_survivors_locked(
+            key, survivors - non_openers, self._v2_dropped_by_round.get(key, set()) | non_openers
+        )
+        _, epoch = key
+        workers = self._workers_by_epoch.get(epoch, {})
+        if len(remaining) < _minimum_survivors(len(workers)):
+            return
+        self._v2_survivors_by_round[key] = remaining
+        self._v2_dropped_by_round[key] = (
+            self._v2_dropped_by_round.get(key, set()) | (survivors - remaining)
+        )
+
+    def _maybe_finalize_v2_round_locked(self, key: tuple[int, int], context) -> None:
+        """Finalize once the seed is fixed, every survivor's opening is in, and
+        every survivor × dropped mask-stream reveal has been verified."""
+        if key in self._v2_round_results:
+            return
+        round_seed = self._round_seed_by_round.get(key)
+        if round_seed is None:
+            return
+        _, epoch = key
+        survivors = self._v2_survivors_by_round.get(key)
+        if survivors is None:
+            survivors = set(self._workers_by_epoch.get(epoch, {}))
+        if not survivors:
+            return
+        openings = self._sketch_openings_by_round.get(key, {})
+        if not survivors <= set(openings):
+            return
+        dropped = self._v2_dropped_by_round.get(key, set())
+        reveals = self._v2_unmask_streams_by_round.get(key, {})
+        for survivor in survivors:
+            for dropped_id in dropped:
+                if (survivor, dropped_id) not in reveals:
+                    return
+        self._finalize_v2_round_locked(key, round_seed, context)
 
     def GetRoundSketchSeed(self, request, context):  # noqa: N802
         self._authorize(context)
@@ -725,10 +879,94 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             workers = self._workers_by_epoch.get(int(request.epoch), {})
             if request.worker_id not in workers:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
+            # Deadlines are applied lazily: survivor polls are what move a
+            # round past a dropout (there is no background timer thread).
+            self._maybe_fix_round_seed_locked(key)
+            self._maybe_drop_non_openers_locked(key)
             seed = self._round_seed_by_round.get(key)
+            if seed is None:
+                result = self._v2_round_results.get(key)
+                if result is not None:
+                    seed = result.get("round_seed")
+            dropped = sorted(self._v2_dropped_by_round.get(key, set()))
         if seed is None:
             return worker_pb2.SketchSeedResponse(ready=False)
-        return worker_pb2.SketchSeedResponse(ready=True, sketch_seed=seed)
+        return worker_pb2.SketchSeedResponse(
+            ready=True, sketch_seed=seed, dropped_worker_ids=dropped
+        )
+
+    def RevealVectorUnmask(self, request, context):  # noqa: N802
+        self._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_worker_id(request.dropped_worker_id, context)
+        _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        if request.dropped_worker_id == request.worker_id:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "worker cannot unmask itself")
+        if not request.stream:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "stream is required")
+        if len(request.stream) > MAX_VECTOR_LENGTH * self._v2_int_bytes:
+            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "stream is too long")
+
+        key = (int(request.task_id), int(request.epoch))
+        with self._lock:
+            self._prepare_epoch_locked(request.epoch, context)
+            self._maybe_fix_round_seed_locked(key)
+            self._maybe_drop_non_openers_locked(key)
+            survivors = self._v2_survivors_by_round.get(key)
+            if survivors is None:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "round survivor set is not frozen yet",
+                )
+            if request.worker_id not in survivors:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "only survivors may reveal dropout mask streams",
+                )
+            dropped = self._v2_dropped_by_round.get(key, set())
+            if request.dropped_worker_id not in dropped:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"peer is not dropped from this round: {request.dropped_worker_id}",
+                )
+            expected_hash = (
+                self._v2_stream_hashes_by_round.get(key, {})
+                .get(request.worker_id, {})
+                .get(request.dropped_worker_id)
+            )
+            if expected_hash is None:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "missing precommitted unmask stream hash for this pair",
+                )
+            stream_bytes = bytes(request.stream)
+            actual_hash = DHMaskingProtocol.unmask_stream_commitment(
+                task_id=int(request.task_id),
+                epoch=int(request.epoch),
+                revealer_id=request.worker_id,
+                dropped_peer_id=request.dropped_worker_id,
+                stream_bytes=stream_bytes,
+            )
+            if not hmac.compare_digest(expected_hash, actual_hash):
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "unmask stream does not match the hash precommitted with chunk 0",
+                )
+            try:
+                values = decode_int_vector(stream_bytes, int_bytes=self._v2_int_bytes)
+            except ValueError as exc:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            reveals = self._v2_unmask_streams_by_round.setdefault(key, {})
+            reveal_key = (request.worker_id, request.dropped_worker_id)
+            existing = reveals.get(reveal_key)
+            if existing is not None:
+                if existing != values:
+                    context.abort(grpc.StatusCode.ALREADY_EXISTS, "unmask stream already revealed")
+                return worker_pb2.VectorUnmaskResponse(accepted=True)
+            reveals[reveal_key] = values
+            self._maybe_finalize_v2_round_locked(key, context)
+        return worker_pb2.VectorUnmaskResponse(accepted=True)
 
     def GetGlobalModel(self, request, context):  # noqa: N802
         self._authorize(context)
@@ -789,6 +1027,12 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.FAILED_PRECONDITION,
                     "opening sketch_seed does not match the round's shared seed",
                 )
+            survivors = self._v2_survivors_by_round.get(key)
+            if survivors is not None and request.worker_id not in survivors:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "round survivor set is frozen; worker was dropped from this round",
+                )
 
             opening_bytes = _proto_bytes(opening)
             openings = self._sketch_openings_by_round.setdefault(key, {})
@@ -806,11 +1050,11 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "sketch_values": [int(value) for value in opening.sketch_values],
             }
 
-            # Drive the round to completion: when the shared seed is fixed and
-            # every registered worker's opening is in, unmask + verify + fold
+            # Drive the round to completion: when the shared seed is fixed,
+            # every survivor's opening is in, and every survivor × dropped
+            # mask-stream reveal has been verified, unmask + verify + fold
             # the mean delta into the global model.
-            if round_seed is not None and set(openings) >= set(workers):
-                self._finalize_v2_round_locked(key, round_seed, context)
+            self._maybe_finalize_v2_round_locked(key, context)
 
         return worker_pb2.SketchOpeningResponse(accepted=True)
 
@@ -825,13 +1069,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             return
         task_id, epoch = key
         workers = self._workers_by_epoch.get(epoch, {})
+        survivors = self._v2_survivors_by_round.get(key)
+        if survivors is None:
+            survivors = set(workers)
+        dropped = self._v2_dropped_by_round.get(key, set())
+        reveals = self._v2_unmask_streams_by_round.get(key, {})
         chunks_by_worker = self._chunks_by_round.get(key, {})
         openings = self._sketch_openings_by_round.get(key, {})
 
-        # 1. Reassemble each worker's full masked vector from its chunks.
+        # 1. Reassemble each survivor's full masked vector from its chunks.
         masked_vectors: dict[str, list[int]] = {}
         vector_length = 0
-        for worker_id in workers:
+        for worker_id in sorted(survivors):
             worker_chunks = chunks_by_worker.get(worker_id, {})
             if not self._worker_chunks_complete(worker_chunks):
                 context.abort(
@@ -854,12 +1103,29 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             vector_length = len(values)
             masked_vectors[worker_id] = values
 
-        # 2. Coordinate-wise sum over Z_{2^k}: pairwise masks cancel, leaving
-        # the true sum of the quantized model deltas.
+        # 2. Coordinate-wise sum over Z_{2^k}: pairwise masks between survivors
+        # cancel. Masks a survivor applied vs a dropped peer do not — subtract
+        # each survivor's revealed signed stream vs each dropped peer (bound to
+        # the hash it precommitted with chunk 0) before reducing.
         aggregate = [0] * vector_length
         for values in masked_vectors.values():
             for i, v in enumerate(values):
                 aggregate[i] += v
+        for survivor in sorted(survivors):
+            for dropped_id in sorted(dropped):
+                stream = reveals.get((survivor, dropped_id))
+                if stream is None:
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"missing unmask stream reveal: {survivor} vs {dropped_id}",
+                    )
+                if len(stream) != vector_length:
+                    context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        f"unmask stream length mismatch: {survivor} vs {dropped_id}",
+                    )
+                for i, mask in enumerate(stream):
+                    aggregate[i] -= mask
         aggregate = [reduce_centered(v) for v in aggregate]
 
         # 3. Sketch audit: at the shared-seed coordinates, the sum of the
@@ -869,7 +1135,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # update_root, so it cannot lie in the opening instead).
         coords = derive_signed_coordinates(round_seed, vector_length, self._v2_sketch_dim)
         expected = [coord.sign * aggregate[coord.index] for coord in coords]
-        summed = aggregate_sketches(entry["sketch_values"] for entry in openings.values())
+        summed = aggregate_sketches(
+            openings[worker_id]["sketch_values"] for worker_id in sorted(survivors)
+        )
         if summed != expected:
             context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
@@ -905,10 +1173,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             "aggregate_quantized": aggregate,
             "mean_delta": mean_delta,
             "round_seed": round_seed,
+            "survivors": sorted(survivors),
+            "dropped": sorted(dropped),
         }
         # Round state is consumed; drop it so memory does not grow per round.
         self._chunks_by_round.pop(key, None)
         self._round_seed_by_round.pop(key, None)
+        self._v2_first_chunk_at.pop(key, None)
+        self._v2_seed_fixed_at.pop(key, None)
+        self._v2_survivors_by_round.pop(key, None)
+        self._v2_dropped_by_round.pop(key, None)
+        self._v2_stream_hashes_by_round.pop(key, None)
+        self._v2_unmask_streams_by_round.pop(key, None)
 
     def v2_round_result(self, task_id: int, epoch: int) -> dict[str, Any] | None:
         """Test/inspection hook: the finalized V2 round record, if any."""
@@ -1196,6 +1472,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._chunks_by_round.pop(round_key, None)
         for round_key in [key for key in self._sketch_openings_by_round if key[1] <= cutoff]:
             self._sketch_openings_by_round.pop(round_key, None)
+        for state in (
+            self._v2_first_chunk_at,
+            self._v2_seed_fixed_at,
+            self._v2_survivors_by_round,
+            self._v2_dropped_by_round,
+            self._v2_stream_hashes_by_round,
+            self._v2_unmask_streams_by_round,
+        ):
+            for round_key in [key for key in state if key[1] <= cutoff]:
+                state.pop(round_key, None)
 
     def _shard_for_assignment(self, assignment_index: int) -> ModelShard | None:
         return shard_for_index(
@@ -1305,6 +1591,7 @@ class AggregatorGrpcServer:
         v2_sketch_dim: int = 128,
         v2_int_bytes: int = 16,
         v2_quantization_bits: int = 24,
+        v2_round_deadline_seconds: float | None = None,
     ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to start the aggregator server")
@@ -1333,6 +1620,7 @@ class AggregatorGrpcServer:
             v2_sketch_dim=v2_sketch_dim,
             v2_int_bytes=v2_int_bytes,
             v2_quantization_bits=v2_quantization_bits,
+            v2_round_deadline_seconds=v2_round_deadline_seconds,
         )
         max_message_bytes = max(1024, int(max_message_bytes))
         self._server = grpc.server(
@@ -1920,6 +2208,8 @@ def main() -> int:
     secure_agg_protocol = os.getenv("SECURE_AGG_PROTOCOL", "dh")
     auth_token = os.getenv("AGGREGATOR_AUTH_TOKEN")
     max_message_bytes = int(os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(DEFAULT_MAX_GRPC_MESSAGE_BYTES)))
+    round_deadline_raw = os.getenv("AGGREGATOR_V2_ROUND_DEADLINE_SECONDS", "").strip()
+    v2_round_deadline_seconds = float(round_deadline_raw) if round_deadline_raw else None
 
     # Secure-by-default preflight: refuse to start a production aggregator with
     # insecure local-dev opt-ins or a plaintext public bind.
@@ -1960,6 +2250,7 @@ def main() -> int:
         auth_token=auth_token,
         max_message_bytes=max_message_bytes,
         public_params=public_params,
+        v2_round_deadline_seconds=v2_round_deadline_seconds,
     )
     bound_port = server.start()
     print(f"FLChain aggregator listening on {host}:{bound_port}", flush=True)

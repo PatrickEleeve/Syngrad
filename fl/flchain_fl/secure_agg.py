@@ -414,6 +414,33 @@ class DHMaskingProtocol:
             hasher.update(raw)
         return hasher.digest()
 
+    @staticmethod
+    def unmask_stream_commitment(
+        *,
+        task_id: int,
+        epoch: int,
+        revealer_id: str,
+        dropped_peer_id: str,
+        stream_bytes: bytes,
+    ) -> bytes:
+        """Commit to the V2 signed per-coordinate mask stream vs one peer.
+
+        Sent with chunk 0 of the masked vector — before the worker can know
+        which peers will drop — so a later :meth:`derive_mask_stream` reveal
+        is bound to what was actually applied and cannot poison the round."""
+        hasher = hashlib.sha256()
+        hasher.update(b"flchain-v2-unmask-stream-commitment-v1")
+        hasher.update(int(task_id).to_bytes(8, "big"))
+        hasher.update(int(epoch).to_bytes(4, "big"))
+        for text in (revealer_id, dropped_peer_id):
+            encoded = text.encode("utf-8")
+            hasher.update(len(encoded).to_bytes(4, "big"))
+            hasher.update(encoded)
+        raw = bytes(stream_bytes)
+        hasher.update(len(raw).to_bytes(8, "big"))
+        hasher.update(raw)
+        return hasher.digest()
+
     # ------------------------------------------------------------------
     # Masking a value
     # ------------------------------------------------------------------
