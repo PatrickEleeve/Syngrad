@@ -6,6 +6,22 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Aggregator decentralization design (M2)
+
+`docs/AGGREGATOR_DECENTRALIZATION.md` — the accepted design for removing
+the network's last unaccountable component. Threat analysis of today's
+single aggregator (silent censorship, withholding, unanchored participant
+sets — while masking already prevents it reading any individual update),
+then four cumulative, independently shippable phases: **A anchor** (bonded
+aggregator posts `RoundRecord` — transcript/participant/sketch hashes +
+checkpoint CID — on-chain; makes wrong aggregates and censorship provable),
+**B attest** (verifier set recomputes the O(sketch_dim) audit against
+on-chain commitments, t-of-c finalizes; settlement only pays finalized
+rounds), **C rotate** (VRF leader election, timeout rotation, slashing
+table incl. receipt-based censorship proofs), **D shard committees** (one
+committee per model shard — the M3 network-axis unlock). Worker
+cryptography is unchanged in every phase.
+
 ### Streaming masked-vector aggregation (M2)
 
 The V2 unmasking hot path no longer sums per-coordinate Python big-ints.
