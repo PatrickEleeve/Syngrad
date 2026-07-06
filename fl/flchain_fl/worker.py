@@ -1503,7 +1503,12 @@ def main() -> int:
         if chain_params is not None:
             chain_params.validate(allow_insecure_demo=(deployment_mode != "production"))
             worker.update_public_params(chain_params)
-    trainer = build_demo_trainer(
+    # WORKER_MODEL selects what this worker actually trains (model_zoo):
+    # "demo" keeps the tiny regressor; "mnist-cnn" is the first real model.
+    from .model_zoo import build_trainer as build_zoo_trainer
+
+    trainer = build_zoo_trainer(
+        os.getenv("WORKER_MODEL", "demo"),
         batch_size=config.worker.batch_size,
         max_grad_norm=config.privacy.max_gradient_norm,
     )
