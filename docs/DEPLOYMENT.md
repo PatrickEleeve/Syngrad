@@ -25,6 +25,37 @@ The reference 3-machine layout:
 Every machine runs the same compose file (`docker/docker-compose.host.yml`);
 roles are selected per host by `COMPOSE_PROFILES` in its generated `.env`.
 
+### Heterogeneous hardware (macOS + Windows)
+
+The stack is Docker-only per host, so mixed operating systems and CPU
+architectures work: the base images (`rust`, `debian`, `python` official
+images) are multi-arch and each host **builds its own image natively** —
+arm64 on Apple Silicon, amd64 on Windows/WSL2. A worked mapping for a
+Mac mini + Windows PC + MacBook Pro fleet:
+
+| Machine | Assign as | Why |
+|---|---|---|
+| Mac mini | machine-a (`--alice` + aggregator + worker) | most likely to be always-on; aggregator belongs on the most reliable host |
+| Windows PC | machine-b (`--bob` + worker) | Docker Desktop with the WSL2 backend; run the compose command from a WSL2 shell against a repo checkout **inside the WSL2 filesystem** (bind mounts from `/mnt/c` are slow and break file modes) |
+| MacBook Pro | machine-c (`--charlie` + worker) | fine as the third voter, but see the sleep warning below |
+
+Per-OS notes:
+
+- **macOS (both Macs)**: install Docker Desktop (or Colima). The machine
+  must not sleep for the entire soak: either System Settings → Energy →
+  "Prevent automatic sleeping", or run `caffeinate -dims` in a spare
+  terminal for the duration. On the MacBook specifically, closed-lid
+  operation requires connected power; simplest is lid open + `caffeinate`.
+- **Windows**: Docker Desktop with WSL2 backend. Add a Windows Defender
+  Firewall inbound rule for 30333/tcp restricted to the other two machines'
+  IPs, and disable sleep in Power settings. Copy the host bundle into the
+  WSL2 home directory (`\\wsl$\...` or `scp` into WSL2), not onto `C:`.
+- **All three voters must stay up**: GRANDPA finality needs >2/3 of the
+  3 genesis voters, so *any one machine sleeping stalls finality
+  chain-wide* (blocks keep being authored — only the soak gate's
+  `finality` criterion makes this visible). During churn testing, restart
+  **worker** containers, never the node containers.
+
 ## 1. Generate per-host bundles (one machine, once)
 
 ```bash
