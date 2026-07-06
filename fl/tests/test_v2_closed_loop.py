@@ -202,3 +202,39 @@ def test_opening_with_wrong_seed_is_rejected_after_round_seed_fixed():
         assert excinfo.value.code() == grpc_module.StatusCode.FAILED_PRECONDITION
     finally:
         server.stop()
+
+
+def test_global_model_pages_match_whole_vector_fetch():
+    import grpc as grpc_module
+
+    vectors = [
+        [11, -22, 33, -4, 5, 60],
+        [7, 8, -9, 10, -11, 12],
+    ]
+    server, clients = _start_stack(2, len(vectors[0]))
+    try:
+        _run_round(server, clients, vectors)
+
+        whole = clients[0].get_global_model(worker_id="worker-0", task_id=TASK_ID)
+        rounds, paged = clients[0].fetch_global_model(
+            worker_id="worker-0", task_id=TASK_ID, page_size=2
+        )
+        assert rounds == whole.rounds_aggregated == 1
+        assert paged == list(whole.accumulated_delta)
+        assert len(paged) == whole.vector_length
+
+        # A single bounded page returns the slice plus the full length.
+        page = clients[0].get_global_model(
+            worker_id="worker-0", task_id=TASK_ID, offset=4, limit=2
+        )
+        assert page.offset == 4
+        assert list(page.accumulated_delta) == paged[4:6]
+        assert page.vector_length == len(paged)
+
+        with pytest.raises(grpc_module.RpcError) as excinfo:
+            clients[0].get_global_model(
+                worker_id="worker-0", task_id=TASK_ID, offset=len(paged) + 1, limit=1
+            )
+        assert excinfo.value.code() == grpc_module.StatusCode.OUT_OF_RANGE
+    finally:
+        server.stop()

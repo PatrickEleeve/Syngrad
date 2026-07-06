@@ -598,13 +598,59 @@ class AggregatorClient:
             lambda: self._stub.GetRoundSketchSeed(request, **self._rpc_call_kwargs()),
         )
 
-    def get_global_model(self, *, worker_id: str, task_id: int):
-        """Fetch the accumulated global mean-delta vector."""
-        request = worker_pb2.GlobalModelRequest(worker_id=worker_id, task_id=task_id)
+    def get_global_model(self, *, worker_id: str, task_id: int, offset: int = 0, limit: int = 0):
+        """Fetch the accumulated global mean-delta vector (one page).
+
+        ``limit=0`` returns the whole vector — only safe for small models;
+        use :meth:`fetch_global_model` for anything that could exceed the
+        gRPC message limit."""
+        request = worker_pb2.GlobalModelRequest(
+            worker_id=worker_id,
+            task_id=task_id,
+            offset=offset,
+            limit=limit,
+        )
         return self._call_with_retry(
             "get_global_model",
             lambda: self._stub.GetGlobalModel(request, **self._rpc_call_kwargs()),
         )
+
+    def fetch_global_model(
+        self,
+        *,
+        worker_id: str,
+        task_id: int,
+        page_size: int = 65_536,
+    ) -> tuple[int, list[float]]:
+        """Page through the full global mean-delta vector.
+
+        Returns ``(rounds_aggregated, delta)``. Each page is bounded by
+        ``page_size`` coordinates (~8 bytes each on the wire), so arbitrarily
+        large vectors stay inside the gRPC message limit."""
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+        first = self.get_global_model(
+            worker_id=worker_id, task_id=task_id, offset=0, limit=page_size
+        )
+        rounds = int(first.rounds_aggregated)
+        total = int(first.vector_length)
+        delta: list[float] = list(first.accumulated_delta)
+        while len(delta) < total:
+            page = self.get_global_model(
+                worker_id=worker_id,
+                task_id=task_id,
+                offset=len(delta),
+                limit=page_size,
+            )
+            if int(page.rounds_aggregated) != rounds or int(page.vector_length) != total:
+                # A round finalized mid-fetch; restart for a consistent view.
+                return self.fetch_global_model(
+                    worker_id=worker_id, task_id=task_id, page_size=page_size
+                )
+            if not page.accumulated_delta:
+                raise RuntimeError("global model page fetch made no progress")
+            delta.extend(page.accumulated_delta)
+        return rounds, delta
 
     def get_round_anchor(self, *, worker_id: str, task_id: int, epoch: int):
         """Fetch the finalized round's on-chain anchor material (Phase A)."""

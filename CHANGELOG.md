@@ -6,6 +6,17 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Paged global-model distribution (M2)
+
+`GetGlobalModel` previously returned the entire accumulated delta in one
+gRPC message — a hard wall around ~500k parameters (4 MB default message
+limit). The request now takes `offset`/`limit` (limit=0 keeps the legacy
+whole-vector behavior), the response echoes the slice offset alongside the
+full `vector_length`, and the client gains `fetch_global_model`, which
+pages through arbitrarily large vectors and restarts automatically if a
+round finalizes mid-fetch (detected via `rounds_aggregated`/length drift).
+
+
 ### Phase A: on-chain aggregation round anchoring (M2)
 
 First implementation phase of docs/AGGREGATOR_DECENTRALIZATION.md — the
