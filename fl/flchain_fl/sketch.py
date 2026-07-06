@@ -4,6 +4,11 @@ from dataclasses import dataclass
 import hashlib
 from typing import Iterable, Sequence
 
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover - exercised where numpy is absent
+    _np = None
+
 
 DEFAULT_VECTOR_INT_BYTES = 16
 
@@ -77,20 +82,65 @@ def aggregate_sketches(sketches: Iterable[Sequence[int]]) -> list[int]:
 
 
 def encode_int_vector(values: Sequence[int], *, int_bytes: int = DEFAULT_VECTOR_INT_BYTES) -> bytes:
-    encoded = bytearray()
+    encoded = _encode_int_vector_np(values, int_bytes)
+    if encoded is not None:
+        return encoded
+    out = bytearray()
     for value in values:
-        encoded.extend(int(value).to_bytes(int_bytes, "big", signed=True))
-    return bytes(encoded)
+        out.extend(int(value).to_bytes(int_bytes, "big", signed=True))
+    return bytes(out)
+
+
+def _encode_int_vector_np(values: Sequence[int], int_bytes: int) -> bytes | None:
+    """Vectorized encode for the common case (values fit i64, int_bytes=16).
+
+    Returns None when the fast path does not apply (numpy missing, other
+    widths, or any value outside i64 — the exact Python path handles those).
+    Byte layout is identical: 16-byte big-endian two's complement.
+    """
+    if _np is None or int_bytes != 16 or len(values) == 0:
+        return None
+    try:
+        arr = _np.asarray(values, dtype=_np.int64)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    low = arr.astype(_np.uint64)
+    high = _np.where(arr < 0, _np.uint64(0xFFFFFFFFFFFFFFFF), _np.uint64(0))
+    return _np.column_stack((high, low)).astype(">u8").tobytes()
 
 
 def decode_int_vector(data: bytes, *, int_bytes: int = DEFAULT_VECTOR_INT_BYTES) -> list[int]:
     """Inverse of :func:`encode_int_vector` (fixed-width big-endian signed ints)."""
     if len(data) % int_bytes != 0:
         raise ValueError("encoded vector length is not a multiple of int_bytes")
+    decoded = _decode_int_vector_np(data, int_bytes)
+    if decoded is not None:
+        return decoded
     return [
         int.from_bytes(data[start : start + int_bytes], "big", signed=True)
         for start in range(0, len(data), int_bytes)
     ]
+
+
+def _decode_int_vector_np(data: bytes, int_bytes: int) -> list[int] | None:
+    """Vectorized decode when every value fits i64 (the masked-chunk case).
+
+    Values outside i64 (e.g. ±mask reveal streams) fall back to the exact
+    Python path — rare and dropout-only, so the hot path stays vectorized.
+    """
+    if _np is None or int_bytes != 16 or not data:
+        return None
+    words = _np.frombuffer(data, dtype=">u8").reshape(-1, 2).astype(_np.uint64)
+    high, low = words[:, 0], words[:, 1]
+    negative = low >= _np.uint64(1 << 63)
+    fits_i64 = _np.where(
+        negative,
+        high == _np.uint64(0xFFFFFFFFFFFFFFFF),
+        high == _np.uint64(0),
+    )
+    if not bool(fits_i64.all()):
+        return None
+    return low.view(_np.int64).tolist()
 
 
 def chunk_vector(

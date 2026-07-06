@@ -20,10 +20,10 @@ from .model_sharding import ModelShard, shard_for_index
 from .secure_agg import DHMaskingProtocol, reduce_centered
 from .sketch import (
     aggregate_sketches,
-    decode_int_vector,
     derive_signed_coordinates,
     verify_coordinate_opening,
 )
+from .vector_agg import aggregate_masked_vectors
 from .vss_prover import CommitmentBundle, ModProof, ProofContext, PublicParams, RangeProof
 
 try:
@@ -379,8 +379,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._v2_dropped_by_round: dict[tuple[int, int], set[str]] = {}
         # owner -> peer -> H(signed stream contribution), precommitted on chunk 0
         self._v2_stream_hashes_by_round: dict[tuple[int, int], dict[str, dict[str, bytes]]] = {}
-        # (survivor, dropped) -> decoded signed stream values
-        self._v2_unmask_streams_by_round: dict[tuple[int, int], dict[tuple[str, str], list[int]]] = {}
+        # (survivor, dropped) -> raw encoded signed stream (hash-verified)
+        self._v2_unmask_streams_by_round: dict[tuple[int, int], dict[tuple[str, str], bytes]] = {}
         # One aggregator instance serves one model architecture (model_cid is
         # fixed at construction), so the accumulated global state is a single
         # record even when on-chain tasks rotate per round.
@@ -953,18 +953,19 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.INVALID_ARGUMENT,
                     "unmask stream does not match the hash precommitted with chunk 0",
                 )
-            try:
-                values = decode_int_vector(stream_bytes, int_bytes=self._v2_int_bytes)
-            except ValueError as exc:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            if len(stream_bytes) % self._v2_int_bytes != 0:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "stream length is not a multiple of int_bytes",
+                )
             reveals = self._v2_unmask_streams_by_round.setdefault(key, {})
             reveal_key = (request.worker_id, request.dropped_worker_id)
             existing = reveals.get(reveal_key)
             if existing is not None:
-                if existing != values:
+                if existing != stream_bytes:
                     context.abort(grpc.StatusCode.ALREADY_EXISTS, "unmask stream already revealed")
                 return worker_pb2.VectorUnmaskResponse(accepted=True)
-            reveals[reveal_key] = values
+            reveals[reveal_key] = stream_bytes
             self._maybe_finalize_v2_round_locked(key, context)
         return worker_pb2.VectorUnmaskResponse(accepted=True)
 
@@ -1077,8 +1078,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         chunks_by_worker = self._chunks_by_round.get(key, {})
         openings = self._sketch_openings_by_round.get(key, {})
 
-        # 1. Reassemble each survivor's full masked vector from its chunks.
-        masked_vectors: dict[str, list[int]] = {}
+        # 1. Reassemble each survivor's full masked vector from its chunks
+        # (raw bytes — the aggregation helper works on encoded residues).
+        masked_vectors: dict[str, bytes] = {}
         vector_length = 0
         for worker_id in sorted(survivors):
             worker_chunks = chunks_by_worker.get(worker_id, {})
@@ -1087,30 +1089,34 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.FAILED_PRECONDITION,
                     f"worker {worker_id} chunks incomplete at finalize",
                 )
-            ordered = [worker_chunks[i]["masked_chunk"] for i in sorted(worker_chunks)]
-            values = decode_int_vector(b"".join(ordered), int_bytes=self._v2_int_bytes)
+            joined = b"".join(worker_chunks[i]["masked_chunk"] for i in sorted(worker_chunks))
+            if len(joined) % self._v2_int_bytes != 0:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"worker {worker_id} vector is not a whole number of coordinates",
+                )
+            length = len(joined) // self._v2_int_bytes
             declared = worker_chunks[0]["vector_length"]
-            if declared and len(values) != declared:
+            if declared and length != declared:
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"worker {worker_id} vector length mismatch",
                 )
-            if vector_length and len(values) != vector_length:
+            if vector_length and length != vector_length:
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
                     "workers submitted vectors of different lengths",
                 )
-            vector_length = len(values)
-            masked_vectors[worker_id] = values
+            vector_length = length
+            masked_vectors[worker_id] = joined
 
         # 2. Coordinate-wise sum over Z_{2^k}: pairwise masks between survivors
         # cancel. Masks a survivor applied vs a dropped peer do not — subtract
         # each survivor's revealed signed stream vs each dropped peer (bound to
-        # the hash it precommitted with chunk 0) before reducing.
-        aggregate = [0] * vector_length
-        for values in masked_vectors.values():
-            for i, v in enumerate(values):
-                aggregate[i] += v
+        # the hash it precommitted with chunk 0) before reducing. The whole
+        # step runs on uint64 residues (numpy when available) — this is the
+        # streaming path that keeps ~10M-coordinate rounds practical.
+        reveal_streams: list[bytes] = []
         for survivor in sorted(survivors):
             for dropped_id in sorted(dropped):
                 stream = reveals.get((survivor, dropped_id))
@@ -1119,14 +1125,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"missing unmask stream reveal: {survivor} vs {dropped_id}",
                     )
-                if len(stream) != vector_length:
+                if len(stream) != vector_length * self._v2_int_bytes:
                     context.abort(
                         grpc.StatusCode.INVALID_ARGUMENT,
                         f"unmask stream length mismatch: {survivor} vs {dropped_id}",
                     )
-                for i, mask in enumerate(stream):
-                    aggregate[i] -= mask
-        aggregate = [reduce_centered(v) for v in aggregate]
+                reveal_streams.append(stream)
+        aggregate = aggregate_masked_vectors(
+            list(masked_vectors.values()),
+            reveal_streams,
+            vector_length=vector_length,
+            int_bytes=self._v2_int_bytes,
+        )
 
         # 3. Sketch audit: at the shared-seed coordinates, the sum of the
         # workers' Merkle-verified opened values must equal the unmasked

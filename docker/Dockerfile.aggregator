@@ -26,7 +26,8 @@ RUN groupadd --system --gid "${FLCHAIN_GID}" flchain && \
 WORKDIR /app
 COPY --chown=flchain:flchain fl/ fl/
 
-RUN pip install --no-cache-dir -e ./fl
+RUN pip install --no-cache-dir -e ./fl && \
+    pip install --no-cache-dir 'numpy>=2.0'
 
 ENV HOME=/home/flchain \
     PYTHONPATH=/app/fl

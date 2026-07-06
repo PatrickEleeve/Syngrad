@@ -40,8 +40,9 @@ What breaks as n grows:
   worker. Fine at 10, tolerable at 100, absurd at 10,000.
 - **The single aggregator** is O(n·d) memory/compute in one process — and,
   more fundamentally, a single semi-honest trust anchor. This is the
-  biggest architectural gap between devnet and mainnet (tracked as the M2
-  design document).
+  biggest architectural gap between devnet and mainnet — the phased fix
+  (anchor → attest → rotate → shard) is specified in
+  docs/AGGREGATOR_DECENTRALIZATION.md.
 
 The fix is hierarchical: workers are grouped into **committees of ~32**;
 secure aggregation (masking, dropout recovery, sketch audit) runs *within*

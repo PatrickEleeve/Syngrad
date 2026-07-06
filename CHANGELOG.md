@@ -6,6 +6,37 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Aggregator decentralization design (M2)
+
+`docs/AGGREGATOR_DECENTRALIZATION.md` — the accepted design for removing
+the network's last unaccountable component. Threat analysis of today's
+single aggregator (silent censorship, withholding, unanchored participant
+sets — while masking already prevents it reading any individual update),
+then four cumulative, independently shippable phases: **A anchor** (bonded
+aggregator posts `RoundRecord` — transcript/participant/sketch hashes +
+checkpoint CID — on-chain; makes wrong aggregates and censorship provable),
+**B attest** (verifier set recomputes the O(sketch_dim) audit against
+on-chain commitments, t-of-c finalizes; settlement only pays finalized
+rounds), **C rotate** (VRF leader election, timeout rotation, slashing
+table incl. receipt-based censorship proofs), **D shard committees** (one
+committee per model shard — the M3 network-axis unlock). Worker
+cryptography is unchanged in every phase.
+
+### Streaming masked-vector aggregation (M2)
+
+The V2 unmasking hot path no longer sums per-coordinate Python big-ints.
+Since every unmasking step is arithmetic mod 2^64 followed by one
+center-lift, `flchain_fl/vector_agg.py` computes the exact aggregate on
+uint64 *residues* (the low 8 bytes of each encoded coordinate) with
+wrapping numpy adds — including dropout-reveal subtraction — and
+reinterprets the accumulator as two's-complement for the center-lift.
+`encode_int_vector`/`decode_int_vector` gain byte-identical numpy fast
+paths (decode falls back to the exact big-int path for beyond-i64 values
+such as reveal streams). A pure-Python fallback keeps numpy optional and
+is tested for equivalence against the original big-int semantics.
+~28× faster at 1M coordinates × 3 workers (0.9 s → 32 ms); this clears
+the first model-axis blocker in docs/SCALING.md (~10M-parameter rounds).
+
 ### First real model: WORKER_MODEL=mnist-cnn + scaling roadmap (M2)
 
 The worker daemon previously hardcoded a 9-parameter demo regressor; the
