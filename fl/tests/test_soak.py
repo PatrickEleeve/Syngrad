@@ -1,0 +1,171 @@
+"""72h soak gate evaluation over synthetic sample series (M1-D)."""
+
+from __future__ import annotations
+
+import json
+
+from flchain_fl.soak import SoakSample, collect_sample, evaluate_soak, load_samples
+
+
+def _series(
+    *,
+    hours: float = 73.0,
+    interval: float = 60.0,
+    blocks_per_sample: int = 20,
+    peers: int = 2,
+    epochs: int = 5,
+    rewards: int = 1200,
+    stall_from: float | None = None,
+    stall_seconds: float = 0.0,
+    gap_at: float | None = None,
+    gap_seconds: float = 0.0,
+) -> list[SoakSample]:
+    """A healthy 72h+ run, optionally with an injected stall or collector gap."""
+    samples = []
+    t = 0.0
+    block = 100
+    total = hours * 3600.0
+    while t <= total:
+        in_stall = stall_from is not None and stall_from <= t < stall_from + stall_seconds
+        if samples and not in_stall:
+            block += blocks_per_sample
+        progress = t / total
+        samples.append(
+            SoakSample(
+                timestamp=1_700_000_000.0 + t,
+                block_number=block,
+                peers=peers,
+                task_epoch=1 + int(progress * epochs),
+                verified_commitments=3,
+                reward_total=int(progress * rewards),
+                slash_total=int(progress * 2),
+            )
+        )
+        step = interval
+        if gap_at is not None and gap_at <= t < gap_at + step:
+            step += gap_seconds
+        t += step
+    return samples
+
+
+def test_healthy_72h_run_passes():
+    report = evaluate_soak(_series())
+    assert report.passed, report.to_dict()
+    assert report.duration_hours >= 72
+    by_criterion = {f.criterion: f.passed for f in report.findings}
+    assert by_criterion["economics"] is True
+    assert by_criterion["epoch-progress"] is True
+
+
+def test_short_run_fails_duration_only():
+    report = evaluate_soak(_series(hours=10.0))
+    assert not report.passed
+    failed = {f.criterion for f in report.findings if not f.passed}
+    assert failed == {"duration"}
+
+
+def test_block_stall_fails_gate():
+    report = evaluate_soak(_series(stall_from=36 * 3600.0, stall_seconds=900.0))
+    failed = {f.criterion for f in report.findings if not f.passed}
+    assert "block-production" in failed
+
+
+def test_collector_gap_fails_continuity():
+    report = evaluate_soak(_series(gap_at=48 * 3600.0, gap_seconds=1800.0))
+    failed = {f.criterion for f in report.findings if not f.passed}
+    assert "sampling-continuity" in failed
+
+
+def test_flat_rewards_and_epoch_fail_economics():
+    report = evaluate_soak(_series(rewards=0, epochs=0))
+    failed = {f.criterion for f in report.findings if not f.passed}
+    assert failed == {"economics", "epoch-progress"}
+    # ... and the checks can be waived for infra-only soaks.
+    waived = evaluate_soak(
+        _series(rewards=0, epochs=0), require_rewards=False, require_epoch_advance=False
+    )
+    assert waived.passed
+
+
+def test_dropped_peers_fail_connectivity():
+    samples = _series()
+    starved = samples[: len(samples) // 2] + [
+        SoakSample(
+            timestamp=s.timestamp,
+            block_number=s.block_number,
+            peers=0,
+            task_epoch=s.task_epoch,
+            verified_commitments=s.verified_commitments,
+            reward_total=s.reward_total,
+            slash_total=s.slash_total,
+        )
+        for s in samples[len(samples) // 2 :]
+    ]
+    report = evaluate_soak(starved)
+    failed = {f.criterion for f in report.findings if not f.passed}
+    assert "connectivity" in failed
+
+
+def test_too_few_samples_fail():
+    assert not evaluate_soak([]).passed
+    assert not evaluate_soak(_series()[:1]).passed
+
+
+def test_load_samples_roundtrip(tmp_path):
+    samples = _series(hours=1.0)
+    path = tmp_path / "soak.jsonl"
+    path.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "timestamp": s.timestamp,
+                    "block_number": s.block_number,
+                    "peers": s.peers,
+                    "task_epoch": s.task_epoch,
+                    "verified_commitments": s.verified_commitments,
+                    "reward_total": s.reward_total,
+                    "slash_total": s.slash_total,
+                }
+            )
+            for s in samples
+        )
+        + "\n"
+    )
+    assert load_samples(path) == samples
+
+
+class _FakeChain:
+    def get_block_number(self):
+        return 424
+
+    def get_peer_count(self):
+        return 2
+
+    def get_task_epoch(self, task_id):
+        return 7
+
+    def list_commitments(self, task_id):
+        return [{"worker": "a"}, {"worker": "b"}]
+
+    def get_reward_balance(self, worker):
+        return {"alice": 400, "bob": 800}[worker]
+
+    def get_slash_count(self, worker):
+        if worker == "bob":
+            raise ConnectionError("no record")  # tolerated: contributes zero
+        return 1
+
+
+def test_collect_sample_shapes_record():
+    sample = collect_sample(_FakeChain(), task_id=0, workers=["alice", "bob"], timestamp=123.0)
+    assert sample == {
+        "timestamp": 123.0,
+        "block_number": 424,
+        "peers": 2,
+        "task_epoch": 7,
+        "verified_commitments": 2,
+        # bob's slash lookup raised AFTER his reward was counted: totals keep
+        # whatever succeeded that poll.
+        "reward_total": 1200,
+        "slash_total": 1,
+    }

@@ -1,0 +1,153 @@
+# Multi-Machine Devnet Deployment (M1)
+
+This guide takes FLChain from a single-machine Docker Compose stack to a
+**private multi-machine devnet**: 3+ physical machines, each running a
+validator node, with one aggregator and workers spread across the hosts —
+and the 72-hour soak gate that closes the M1 milestone.
+
+Scope note: this is the *devnet* configuration. It uses the `local` chain
+spec's dev Aura authorities (Alice/Bob/Charlie) on a private, firewalled
+network segment, with unique libp2p node keys per machine. A public testnet
+additionally requires a custom chain spec with fresh authority keys,
+keystore provisioning (`key insert`), TLS on the aggregator, and non-dev
+worker accounts — tracked as M2 work.
+
+## Topology
+
+The reference 3-machine layout:
+
+| Machine | Roles | Runs |
+|---|---|---|
+| machine-a | validator + aggregator + worker | node (`--alice`), aggregator, worker |
+| machine-b | validator + worker | node (`--bob`), worker |
+| machine-c | validator + worker | node (`--charlie`), worker |
+
+Every machine runs the same compose file (`docker/docker-compose.host.yml`);
+roles are selected per host by `COMPOSE_PROFILES` in its generated `.env`.
+
+## 1. Generate per-host bundles (one machine, once)
+
+```bash
+python scripts/gen_deployment.py --out deploy \
+    --host machine-a=10.0.0.1:vaw \
+    --host machine-b=10.0.0.2:vw \
+    --host machine-c=10.0.0.3:vw
+```
+
+Roles: `v` validator, `a` aggregator (exactly one host), `w` worker.
+Addresses are whatever the *other* machines can reach — private IPs, VPN
+addresses, or DNS names.
+
+This writes, per host:
+
+- `deploy/<host>/node.key` — a unique ed25519 libp2p node key (mode 0600);
+- `deploy/<host>/.env` — chain spec, authority flag, `--node-key-file`,
+  `--bootnodes` multiaddrs of every **other** host (peer ids are derived
+  locally from the generated keys, so no start-once bootstrap step),
+  role profiles, the shared `AGGREGATOR_AUTH_TOKEN`, and per-worker dev
+  signer accounts;
+- `deploy/manifest.json` — names, addresses, peer ids (no secrets).
+
+Treat each host directory as secret material (the node key and the shared
+aggregator token): copy it only to its machine, e.g.
+`scp -r deploy/machine-b user@10.0.0.2:~/flchain-host/`.
+
+## 2. Firewall
+
+Before starting anything, on every machine:
+
+- **p2p port** (default 30333/tcp): allow **only** the other devnet machines.
+- **aggregator port** (default 8080/tcp, machine-a only): allow only the
+  worker machines. The devnet default runs gRPC without TLS
+  (`FLCHAIN_ALLOW_INSECURE_GRPC=1`), which is acceptable **only** behind
+  this firewall; set `TLS_CERT_PATH`/`TLS_KEY_PATH` to remove the exception.
+- **RPC** (9944) and node metrics (9615) stay loopback-bound; use SSH
+  tunnels (`ssh -L 9944:127.0.0.1:9944 machine-a`) for remote access.
+
+## 3. Start each host
+
+On each machine, from the directory holding that host's `.env` and
+`node.key` (clone the repo alongside or point `-f` at a checkout):
+
+```bash
+docker compose -f flchain/docker/docker-compose.host.yml --env-file .env up -d --build
+```
+
+Verify from any machine (tunnelled RPC):
+
+```bash
+curl -s -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' \
+  http://127.0.0.1:9944
+# expect "peers": 2 on a 3-machine devnet
+```
+
+Then deploy the training task once (any machine, against its local node):
+
+```bash
+python scripts/gen_params.py --out params.json          # shared VSS params
+python scripts/deploy_task.py --rpc ws://127.0.0.1:9944 --params-file params.json
+```
+
+The aggregator must serve the same params: set `FLCHAIN_PARAMS_FILE` for the
+aggregator container to a mounted copy of `params.json`.
+
+## 4. The 72-hour soak gate
+
+M1 closes when the devnet survives 72 hours of continuous operation —
+including worker churn — with blocks always progressing, epochs advancing,
+and rewards actually settling.
+
+**Collector** — run for the whole soak, on any machine (survives node
+restarts; a failed poll retries rather than exiting):
+
+```bash
+python scripts/soak_check.py collect \
+    --rpc ws://127.0.0.1:9944 --task-id 0 \
+    --workers //Alice //Bob //Charlie \
+    --interval 60 --out soak.jsonl
+```
+
+**Churn testing** — during the run, periodically stop and restart worker
+containers (`docker compose stop worker` / `start worker`) on different
+machines. The V2 round deadline (`AGGREGATOR_V2_ROUND_DEADLINE_SECONDS`,
+default 120 in the host compose) lets rounds finalize over the surviving
+2/3 quorum while a worker is down.
+
+**Gate** — after (or at any point during) the run:
+
+```bash
+python scripts/soak_check.py gate --file soak.jsonl --min-hours 72
+```
+
+Exit code 0 means the gate passes. Criteria, each reported explicitly:
+
+| Criterion | Pass condition |
+|---|---|
+| duration | ≥ 72h of samples |
+| sampling-continuity | no collector gap > 600s (the run was actually observed) |
+| block-production | best block never stalls > 300s |
+| connectivity | connected peers never below 1 |
+| epoch-progress | the task epoch advanced during the run |
+| economics | total worker reward balance grew (settlement ran) |
+| slashes | informational — churn legitimately produces slashes |
+
+## Troubleshooting
+
+- **Peers stay at 0**: check the firewall on 30333 and that
+  `--bootnodes` in `FLCHAIN_NODE_EXTRA_ARGS` carries the other machines'
+  *reachable* addresses; peer ids are printed by
+  `gen_deployment.py` and recorded in `deploy/manifest.json`.
+- **Node refuses to start with authority flags**: the entrypoint's
+  production preflight rejects dev authorities — the generated `.env` sets
+  `FLCHAIN_DEPLOYMENT_MODE=devnet` on purpose; do not set `production` with
+  this configuration.
+- **Workers can't reach the aggregator**: `AGGREGATOR_URL` in each worker
+  host's `.env` points at the aggregator machine's address — verify the
+  8080 firewall allowance and that both sides share the same
+  `AGGREGATOR_AUTH_TOKEN` (regenerate the whole deployment rather than
+  editing tokens by hand).
+- **Gate fails on economics**: confirm the settlement driver is running
+  (`scripts/run_experiment.py --settle` cadence, or your operator loop) —
+  rewards only move when epochs are settled, not merely when commitments
+  verify.
