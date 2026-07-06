@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 6,
+    spec_version: 7,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -209,6 +209,9 @@ impl pallet_task_registry::Config for Runtime {
     type Currency = Balances;
     // Worker registration bond (reserved under WORKER_RESERVE_ID, slashable).
     type MinWorkerBond = ConstU128<1_000>;
+    // Aggregator bond backing on-chain round records (AGGREGATOR_RESERVE_ID).
+    type MinAggregatorBond = ConstU128<5_000>;
+    type MaxCheckpointCidLen = ConstU32<96>;
 }
 
 impl pallet_fl_pow::Config for Runtime {

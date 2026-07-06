@@ -15,13 +15,19 @@ use sp_runtime::RuntimeDebug;
 pub use pallet::*;
 pub use scheduler::{assign_shards, worker_score};
 pub use types::{
-    ModelHash, ModelSpec, ModelSpecData, ShardAssignment, ShardAssignmentData, SketchConfig,
-    TaskId, TaskStatus, TrainingTask, TrainingTaskData, VerificationProfile, WorkerCapability,
-    WorkerCapabilityData,
+    ModelHash, ModelSpec, ModelSpecData, RoundRecordData, ShardAssignment, ShardAssignmentData,
+    SketchConfig, TaskId, TaskStatus, TrainingTask, TrainingTaskData, VerificationProfile,
+    WorkerCapability, WorkerCapabilityData,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
 pub type CrtPrimesOf<T> = BoundedVec<u64, <T as pallet::Config>::MaxCrtPrimes>;
+pub type CheckpointCidOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxCheckpointCidLen>;
+pub type RoundRecordOf<T> = RoundRecordData<
+    <T as frame_system::Config>::AccountId,
+    frame_system::pallet_prelude::BlockNumberFor<T>,
+    CheckpointCidOf<T>,
+>;
 pub type TrainingTaskOf<T> = TrainingTaskData<ModelNameOf<T>, CrtPrimesOf<T>>;
 pub type WorkerCapabilityOf<T> = WorkerCapabilityData<<T as frame_system::Config>::AccountId>;
 pub type ShardAssignmentOf<T> = ShardAssignmentData<<T as frame_system::Config>::AccountId>;
@@ -29,6 +35,12 @@ pub type ShardAssignmentOf<T> = ShardAssignmentData<<T as frame_system::Config>:
 /// Named-reserve identifier for the worker registration bond. The rewards pallet
 /// slashes this same named reserve, so a caught worker actually loses stake.
 pub const WORKER_RESERVE_ID: [u8; 8] = *b"flworker";
+
+/// Named-reserve identifier for the aggregator bond (Phase A of
+/// docs/AGGREGATOR_DECENTRALIZATION.md). Round records may only be posted by
+/// accounts holding this bond, which future phases slash on proven
+/// misbehaviour (wrong aggregate, censorship, withholding).
+pub const AGGREGATOR_RESERVE_ID: [u8; 8] = *b"flaggreg";
 
 /// Balance type of the pallet's staking currency.
 pub type BalanceOf<T> = <<T as pallet::Config>::Currency as frame_support::traits::Currency<
@@ -55,8 +67,9 @@ pub mod pallet {
     use sp_std::vec::Vec;
 
     use super::{
-        CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData, ShardAssignmentOf, SketchConfig,
-        TaskId, TaskStatus, TrainingTaskOf, VerificationProfile, WORKER_RESERVE_ID,
+        AGGREGATOR_RESERVE_ID, CheckpointCidOf, CreateTaskParams, CrtPrimesOf, ModelHash,
+        ModelNameOf, ModelSpecData, RoundRecordData, RoundRecordOf, ShardAssignmentOf,
+        SketchConfig, TaskId, TaskStatus, TrainingTaskOf, VerificationProfile, WORKER_RESERVE_ID,
         WorkerCapabilityOf, assign_shards,
     };
 
@@ -99,6 +112,17 @@ pub mod pallet {
         /// so cheating is negative-EV even for a worker with no reward balance.
         #[pallet::constant]
         type MinWorkerBond: Get<super::BalanceOf<Self>>;
+
+        /// Bond an aggregator must reserve before it may post round records.
+        /// Reserved under [`AGGREGATOR_RESERVE_ID`]; future phases slash it on
+        /// proven wrong aggregates / censorship (Phase C of
+        /// docs/AGGREGATOR_DECENTRALIZATION.md).
+        #[pallet::constant]
+        type MinAggregatorBond: Get<super::BalanceOf<Self>>;
+
+        /// Maximum length of a round record's checkpoint content id.
+        #[pallet::constant]
+        type MaxCheckpointCidLen: Get<u32>;
     }
 
     #[pallet::pallet]
@@ -156,6 +180,21 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// Aggregators that have reserved the [`AGGREGATOR_RESERVE_ID`] bond and
+    /// may therefore post round records. Value is the reserved amount.
+    #[pallet::storage]
+    #[pallet::getter(fn aggregator_bonds)]
+    pub type AggregatorBonds<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, super::BalanceOf<T>>;
+
+    /// One anchored aggregation round per (task, epoch): the bonded
+    /// aggregator's accountable claim of participants, transcript, aggregate
+    /// sketch and checkpoint (Phase A of docs/AGGREGATOR_DECENTRALIZATION.md).
+    #[pallet::storage]
+    #[pallet::getter(fn round_records)]
+    pub type RoundRecords<T: Config> =
+        StorageDoubleMap<_, Blake2_128Concat, TaskId, Blake2_128Concat, u32, RoundRecordOf<T>>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -189,6 +228,15 @@ pub mod pallet {
             epoch: u32,
             tasks_assigned: u32,
         },
+        AggregatorBonded {
+            account: T::AccountId,
+            bond: super::BalanceOf<T>,
+        },
+        RoundRecorded {
+            task_id: TaskId,
+            epoch: u32,
+            aggregator: T::AccountId,
+        },
     }
 
     #[pallet::error]
@@ -215,6 +263,16 @@ pub mod pallet {
         TaskNotAssignable,
         /// The task epoch counter would overflow.
         EpochOverflow,
+        /// Round records may only be posted by bonded aggregators.
+        AggregatorNotBonded,
+        /// The account is already bonded as an aggregator.
+        AggregatorAlreadyBonded,
+        /// A round record already exists for this (task, epoch).
+        RoundAlreadyRecorded,
+        /// The checkpoint content id exceeds MaxCheckpointCidLen.
+        CheckpointCidTooLong,
+        /// Round records may only target the task's current or past epochs.
+        RoundEpochInFuture,
     }
 
     #[pallet::call]
@@ -454,6 +512,77 @@ pub mod pallet {
             >>::unreserve_named(&WORKER_RESERVE_ID, &who, reserved);
 
             Self::deposit_event(Event::WorkerDeregistered { account: who });
+            Ok(())
+        }
+
+        /// Reserve the aggregator bond, enabling this account to post round
+        /// records (Phase A of docs/AGGREGATOR_DECENTRALIZATION.md).
+        #[pallet::call_index(7)]
+        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        pub fn bond_aggregator(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(
+                !AggregatorBonds::<T>::contains_key(&who),
+                Error::<T>::AggregatorAlreadyBonded
+            );
+            let bond = T::MinAggregatorBond::get();
+            <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
+                &AGGREGATOR_RESERVE_ID,
+                &who,
+                bond,
+            )
+            .map_err(|_| Error::<T>::InsufficientBond)?;
+            AggregatorBonds::<T>::insert(&who, bond);
+            Self::deposit_event(Event::AggregatorBonded { account: who, bond });
+            Ok(())
+        }
+
+        /// Anchor one aggregation round on-chain: the bonded aggregator's
+        /// accountable claim of the participant set, transcript, aggregate
+        /// sketch and global-model checkpoint. Exactly one record per
+        /// (task, epoch); the bond backs the claim in future phases.
+        #[pallet::call_index(8)]
+        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        pub fn record_round(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            epoch: u32,
+            participant_set_hash: ModelHash,
+            transcript_hash: ModelHash,
+            aggregate_sketch_hash: ModelHash,
+            checkpoint_cid: Vec<u8>,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(
+                AggregatorBonds::<T>::contains_key(&who),
+                Error::<T>::AggregatorNotBonded
+            );
+            let task = Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(epoch <= task.epoch, Error::<T>::RoundEpochInFuture);
+            ensure!(
+                !RoundRecords::<T>::contains_key(task_id, epoch),
+                Error::<T>::RoundAlreadyRecorded
+            );
+            let cid: CheckpointCidOf<T> = checkpoint_cid
+                .try_into()
+                .map_err(|_| Error::<T>::CheckpointCidTooLong)?;
+            RoundRecords::<T>::insert(
+                task_id,
+                epoch,
+                RoundRecordData {
+                    aggregator: who.clone(),
+                    participant_set_hash,
+                    transcript_hash,
+                    aggregate_sketch_hash,
+                    checkpoint_cid: cid,
+                    submitted_at: <frame_system::Pallet<T>>::block_number(),
+                },
+            );
+            Self::deposit_event(Event::RoundRecorded {
+                task_id,
+                epoch,
+                aggregator: who,
+            });
             Ok(())
         }
     }

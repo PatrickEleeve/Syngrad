@@ -67,6 +67,8 @@ impl flchain_task_registry::Config for Test {
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
     type MinWorkerBond = frame_support::traits::ConstU128<1_000>;
+    type MinAggregatorBond = frame_support::traits::ConstU128<5_000>;
+    type MaxCheckpointCidLen = frame_support::traits::ConstU32<96>;
 }
 
 parameter_types! {

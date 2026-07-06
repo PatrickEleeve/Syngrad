@@ -1175,6 +1175,25 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         ]
         self._global_model["rounds"] += 1
 
+        # Anchor material for the on-chain RoundRecord (Phase A of
+        # docs/AGGREGATOR_DECENTRALIZATION.md) — computed before the round
+        # state is consumed, so the record can be posted at any later time.
+        participant_ids = sorted(survivors)
+        participant_hash = _participant_set_hash(participant_ids)
+        sketch_hasher = hashlib.sha256()
+        sketch_hasher.update(b"flchain-v2-aggregate-sketch-v1")
+        for value in expected:
+            sketch_hasher.update(int(value).to_bytes(16, "big", signed=True))
+        transcript_hash = _aggregation_transcript_hash(
+            task_id=task_id,
+            epoch=epoch,
+            participant_ids=participant_ids,
+            chunks={worker_id: dict(chunks_by_worker.get(worker_id, {})) for worker_id in participant_ids},
+            openings=openings,
+            aggregate_sketch=expected,
+            checkpoint_cid=None,
+        )
+
         self._v2_round_results[key] = {
             "task_id": task_id,
             "epoch": epoch,
@@ -1183,8 +1202,11 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             "aggregate_quantized": aggregate,
             "mean_delta": mean_delta,
             "round_seed": round_seed,
-            "survivors": sorted(survivors),
+            "survivors": participant_ids,
             "dropped": sorted(dropped),
+            "participant_set_hash": participant_hash,
+            "transcript_hash": transcript_hash,
+            "aggregate_sketch_hash": sketch_hasher.digest(),
         }
         # Round state is consumed; drop it so memory does not grow per round.
         self._chunks_by_round.pop(key, None)
@@ -1201,6 +1223,23 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         with self._lock:
             record = self._v2_round_results.get((int(task_id), int(epoch)))
             return dict(record) if record is not None else None
+
+    def GetRoundAnchor(self, request, context):  # noqa: N802
+        self._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        with self._lock:
+            record = self._v2_round_results.get((int(request.task_id), int(request.epoch)))
+        if record is None or "participant_set_hash" not in record:
+            return worker_pb2.RoundAnchorResponse(ready=False)
+        return worker_pb2.RoundAnchorResponse(
+            ready=True,
+            participant_set_hash=record["participant_set_hash"],
+            transcript_hash=record["transcript_hash"],
+            aggregate_sketch_hash=record["aggregate_sketch_hash"],
+            num_workers=int(record["num_workers"]),
+        )
 
     def ShareKey(self, request, context):  # noqa: N802
         self._authorize(context)

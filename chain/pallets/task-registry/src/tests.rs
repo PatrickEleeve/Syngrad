@@ -45,6 +45,8 @@ impl crate::Config for Test {
     type AllowV1Tasks = frame_support::traits::ConstBool<true>;
     type Currency = Balances;
     type MinWorkerBond = ConstU128<1_000>;
+    type MinAggregatorBond = ConstU128<5_000>;
+    type MaxCheckpointCidLen = ConstU32<96>;
 }
 
 fn v2_sketch_config() -> SketchConfig {
@@ -612,6 +614,129 @@ fn advance_task_epoch_unchecked_requires_assigned_state() {
         assert_noop!(
             TaskRegistry::advance_task_epoch_unchecked(99),
             crate::Error::<Test>::TaskNotFound,
+        );
+    });
+}
+
+#[test]
+fn round_records_require_bond_and_are_unique_per_epoch() {
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(1);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            48,
+            2_500,
+            9_900,
+            4,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::root(),
+            CreateTaskParams {
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                parameter_count: 7_000_000_000,
+                num_shards: 4,
+                model_hash: [3u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
+            },
+        ));
+
+        // Unbonded accounts cannot anchor rounds.
+        assert_noop!(
+            TaskRegistry::record_round(
+                RuntimeOrigin::signed(9),
+                0,
+                1,
+                [1u8; 32],
+                [2u8; 32],
+                [3u8; 32],
+                b"bafy-checkpoint".to_vec(),
+            ),
+            crate::Error::<Test>::AggregatorNotBonded,
+        );
+
+        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9)));
+        assert_noop!(
+            TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9)),
+            crate::Error::<Test>::AggregatorAlreadyBonded,
+        );
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::reserved_balance(9),
+            5_000
+        );
+
+        // Future epochs cannot be anchored; the task is at epoch 1.
+        assert_noop!(
+            TaskRegistry::record_round(
+                RuntimeOrigin::signed(9),
+                0,
+                2,
+                [1u8; 32],
+                [2u8; 32],
+                [3u8; 32],
+                b"bafy-checkpoint".to_vec(),
+            ),
+            crate::Error::<Test>::RoundEpochInFuture,
+        );
+
+        assert_ok!(TaskRegistry::record_round(
+            RuntimeOrigin::signed(9),
+            0,
+            1,
+            [1u8; 32],
+            [2u8; 32],
+            [3u8; 32],
+            b"bafy-checkpoint".to_vec(),
+        ));
+        let record = TaskRegistry::round_records(0, 1).expect("record stored");
+        assert_eq!(record.aggregator, 9);
+        assert_eq!(record.participant_set_hash, [1u8; 32]);
+        assert_eq!(record.transcript_hash, [2u8; 32]);
+        assert_eq!(record.aggregate_sketch_hash, [3u8; 32]);
+        assert_eq!(record.checkpoint_cid.to_vec(), b"bafy-checkpoint".to_vec());
+
+        // Exactly one record per (task, epoch): conflicting resubmission is
+        // rejected (and becomes slashable evidence in Phase C).
+        assert_noop!(
+            TaskRegistry::record_round(
+                RuntimeOrigin::signed(9),
+                0,
+                1,
+                [9u8; 32],
+                [9u8; 32],
+                [9u8; 32],
+                b"other".to_vec(),
+            ),
+            crate::Error::<Test>::RoundAlreadyRecorded,
+        );
+
+        // Unknown tasks and oversized CIDs are rejected.
+        assert_noop!(
+            TaskRegistry::record_round(
+                RuntimeOrigin::signed(9),
+                77,
+                1,
+                [1u8; 32],
+                [2u8; 32],
+                [3u8; 32],
+                b"cid".to_vec(),
+            ),
+            crate::Error::<Test>::TaskNotFound,
+        );
+        assert_noop!(
+            TaskRegistry::record_round(
+                RuntimeOrigin::signed(9),
+                0,
+                0,
+                [1u8; 32],
+                [2u8; 32],
+                [3u8; 32],
+                vec![7u8; 97],
+            ),
+            crate::Error::<Test>::CheckpointCidTooLong,
         );
     });
 }

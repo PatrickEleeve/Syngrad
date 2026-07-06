@@ -351,6 +351,31 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
                 f"aggregator did not finalize round {round_index} "
                 f"(rounds_aggregated={snapshot.rounds_aggregated})"
             )
+        # Phase A anchoring: post the finalized round's accountable claim
+        # (participants, transcript, aggregate sketch) on-chain as the bonded
+        # aggregator operator, then verify the chain stored it.
+        anchor = actors[0]["client"].get_round_anchor(
+            worker_id=actors[0]["worker_id"], task_id=task_id, epoch=epoch
+        )
+        if anchor.ready:
+            if round_index == 1:
+                try:
+                    chain.bond_aggregator()
+                except Exception as exc:  # already bonded on reruns
+                    print(f"bond_aggregator: {exc}", flush=True)
+            chain.record_round(
+                task_id,
+                epoch,
+                participant_set_hash=bytes(anchor.participant_set_hash),
+                transcript_hash=bytes(anchor.transcript_hash),
+                aggregate_sketch_hash=bytes(anchor.aggregate_sketch_hash),
+                checkpoint_cid=f"local-round-{round_index}",
+            )
+            record = chain.get_round_record(task_id, epoch)
+            if record is None:
+                raise RuntimeError(f"round record missing on-chain for epoch {epoch}")
+            print(json.dumps({"round_anchored": epoch}), flush=True)
+
         # Crank the on-chain round counter (gated on this epoch's verified
         # commitments, which the phase-1 submissions produced).
         chain.advance_task_epoch(task_id)

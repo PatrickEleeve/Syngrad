@@ -46,6 +46,11 @@ service WorkerService {
   // stream it applied vs a dropped peer, so the aggregator can subtract the
   // uncancelled masks. Verified against the hash pre-committed with chunk 0.
   rpc RevealVectorUnmask(VectorUnmaskRequest) returns (VectorUnmaskResponse);
+
+  // Phase A anchoring (docs/AGGREGATOR_DECENTRALIZATION.md): the finalized
+  // round's anchor material, for the bonded aggregator operator to post
+  // on-chain via TaskRegistry.record_round.
+  rpc GetRoundAnchor(RoundAnchorRequest) returns (RoundAnchorResponse);
 }
 
 // --- Registration ---
@@ -208,4 +213,20 @@ message GlobalModelResponse {
   uint32 rounds_aggregated = 1;   // how many rounds folded into the delta
   uint32 vector_length = 2;
   repeated double accumulated_delta = 3;  // Σ over rounds of mean model delta
+}
+
+// --- Phase A: on-chain round anchoring ---
+
+message RoundAnchorRequest {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+}
+
+message RoundAnchorResponse {
+  bool ready = 1;                     // false until the round finalized
+  bytes participant_set_hash = 2;     // 32 bytes
+  bytes transcript_hash = 3;          // 32 bytes
+  bytes aggregate_sketch_hash = 4;    // 32 bytes
+  uint32 num_workers = 5;             // survivors folded into the aggregate
 }

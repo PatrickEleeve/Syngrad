@@ -88,6 +88,11 @@ class WorkerServiceStub:
                 request_serializer=worker__pb2.VectorUnmaskRequest.SerializeToString,
                 response_deserializer=worker__pb2.VectorUnmaskResponse.FromString,
                 _registered_method=True)
+        self.GetRoundAnchor = channel.unary_unary(
+                '/flchain.v1.WorkerService/GetRoundAnchor',
+                request_serializer=worker__pb2.RoundAnchorRequest.SerializeToString,
+                response_deserializer=worker__pb2.RoundAnchorResponse.FromString,
+                _registered_method=True)
 
 
 class WorkerServiceServicer:
@@ -175,6 +180,15 @@ class WorkerServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetRoundAnchor(self, request, context):
+        """Phase A anchoring (docs/AGGREGATOR_DECENTRALIZATION.md): the finalized
+        round's anchor material, for the bonded aggregator operator to post
+        on-chain via TaskRegistry.record_round.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_WorkerServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -227,6 +241,11 @@ def add_WorkerServiceServicer_to_server(servicer, server):
                     servicer.RevealVectorUnmask,
                     request_deserializer=worker__pb2.VectorUnmaskRequest.FromString,
                     response_serializer=worker__pb2.VectorUnmaskResponse.SerializeToString,
+            ),
+            'GetRoundAnchor': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetRoundAnchor,
+                    request_deserializer=worker__pb2.RoundAnchorRequest.FromString,
+                    response_serializer=worker__pb2.RoundAnchorResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -503,6 +522,33 @@ class WorkerService:
             '/flchain.v1.WorkerService/RevealVectorUnmask',
             worker__pb2.VectorUnmaskRequest.SerializeToString,
             worker__pb2.VectorUnmaskResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetRoundAnchor(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/flchain.v1.WorkerService/GetRoundAnchor',
+            worker__pb2.RoundAnchorRequest.SerializeToString,
+            worker__pb2.RoundAnchorResponse.FromString,
             options,
             channel_credentials,
             insecure,

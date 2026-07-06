@@ -117,6 +117,22 @@ def test_two_worker_closed_loop_unmasks_and_updates_global_model():
             assert list(response.accumulated_delta) == pytest.approx(
                 [v / scale for v in expected_sum]
             )
+
+        # Phase A anchor material: available in the result and over gRPC.
+        for field in ("participant_set_hash", "transcript_hash", "aggregate_sketch_hash"):
+            assert len(result[field]) == 32
+        anchor = clients[0].get_round_anchor(
+            worker_id="worker-0", task_id=TASK_ID, epoch=EPOCH
+        )
+        assert anchor.ready is True
+        assert bytes(anchor.participant_set_hash) == result["participant_set_hash"]
+        assert bytes(anchor.transcript_hash) == result["transcript_hash"]
+        assert bytes(anchor.aggregate_sketch_hash) == result["aggregate_sketch_hash"]
+        assert anchor.num_workers == 2
+        not_ready = clients[0].get_round_anchor(
+            worker_id="worker-0", task_id=TASK_ID, epoch=EPOCH + 1
+        )
+        assert not_ready.ready is False
     finally:
         server.stop()
 

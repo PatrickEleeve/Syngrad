@@ -606,6 +606,16 @@ class AggregatorClient:
             lambda: self._stub.GetGlobalModel(request, **self._rpc_call_kwargs()),
         )
 
+    def get_round_anchor(self, *, worker_id: str, task_id: int, epoch: int):
+        """Fetch the finalized round's on-chain anchor material (Phase A)."""
+        request = worker_pb2.RoundAnchorRequest(
+            worker_id=worker_id, task_id=task_id, epoch=epoch
+        )
+        return self._call_with_retry(
+            "get_round_anchor",
+            lambda: self._stub.GetRoundAnchor(request, **self._rpc_call_kwargs()),
+        )
+
     def reveal_unmask_shares(
         self,
         worker_id: str,
