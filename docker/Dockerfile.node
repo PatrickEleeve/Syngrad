@@ -37,6 +37,10 @@ ARG FLCHAIN_GID=10001
 COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
 COPY docker/entrypoint-node.sh /usr/local/bin/entrypoint-node
 
+# debian:bookworm-slim ships no CA bundle; the HTTPS apt mirror needs one
+# before ca-certificates can be installed. Seed it from the builder image.
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
 RUN sed -i 's/\r$//' /usr/local/bin/configure-apt-mirror /usr/local/bin/entrypoint-node && \
     chmod +x /usr/local/bin/configure-apt-mirror && \
     configure-apt-mirror "${DEBIAN_MIRROR}" "${DEBIAN_SECURITY_MIRROR}" && \
