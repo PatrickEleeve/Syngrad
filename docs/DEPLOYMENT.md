@@ -56,6 +56,45 @@ Per-OS notes:
   `finality` criterion makes this visible). During churn testing, restart
   **worker** containers, never the node containers.
 
+### One raw chain spec for mixed architectures (required)
+
+WASM runtime builds are **not reproducible across CPU architectures**: the
+same commit compiled natively on arm64 (Apple Silicon) and on x86 produces
+byte-different runtime WASM, hence **different genesis hashes**, and nodes
+built on different architectures refuse to peer ("genesis mismatch" /
+zero peers even with correct bootnodes). This bit the real macOS + Windows
+deployment above.
+
+The fix is to freeze genesis once: **one host** exports the raw chain spec
+and **every host** (including the exporter) starts from that file instead
+of regenerating `--chain local` locally.
+
+On one machine, after its image is built:
+
+```bash
+docker compose -f flchain/docker/docker-compose.host.yml --env-file .env \
+  run --rm --no-deps --entrypoint flchain-node node \
+  build-spec --chain local --raw > local-raw.json
+```
+
+Copy `local-raw.json` next to each host's `.env` (same directory as
+`node.key`), then start every host with the
+`docker/docker-compose.spec.yml` overlay, which mounts the file at
+`/spec/local-raw.json`, and point `FLCHAIN_CHAIN_SPEC` at it (in the
+`.env` or inline):
+
+```bash
+FLCHAIN_CHAIN_SPEC=/spec/local-raw.json \
+docker compose -f flchain/docker/docker-compose.host.yml \
+  -f flchain/docker/docker-compose.spec.yml --env-file .env up -d --build
+```
+
+A raw spec embeds the runtime WASM, so all hosts also run the *exporter's*
+runtime build regardless of local architecture. If a node already synced
+with a mismatched genesis, wipe its chain data first
+(`docker compose ... down -v` on that host) before restarting with the
+shared spec.
+
 ## 1. Generate per-host bundles (one machine, once)
 
 ```bash
