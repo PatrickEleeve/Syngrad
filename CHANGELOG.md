@@ -6,6 +6,33 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Multi-machine devnet deployment + 72h soak gate (M1)
+
+Tooling to take the devnet from one machine to 3+ real machines, and the
+acceptance checker for the M1 soak gate:
+
+- **`scripts/gen_deployment.py`** (`flchain_fl.deployment`): generates a
+  per-host bundle — unique ed25519 libp2p node key, `.env` with the
+  authority flag (`local` genesis Aura set), `--bootnodes` multiaddrs of
+  every other host, role profiles, shared aggregator auth token, and
+  per-worker dev signer accounts. Peer ids are derived locally from the
+  generated keys (verified against Substrate's well-known dev node key), so
+  there is no start-once-to-learn-the-peer-id bootstrap step.
+- **`docker/docker-compose.host.yml`**: one compose file every machine runs;
+  roles selected by `COMPOSE_PROFILES` in the generated `.env`. Mounts the
+  per-host node key, binds p2p to the network (RPC stays loopback), and
+  enables the V2 round-dropout deadline by default.
+- **`scripts/soak_check.py`** (`flchain_fl.soak`): `collect` appends chain
+  samples (best block, peers, task epoch, verified commitments, reward and
+  slash totals) to JSONL for the whole run; `gate` replays the file against
+  the M1 criteria — ≥72h continuous samples, no collector gap, no block
+  stall, peers always connected, epochs advanced, rewards grew — and exits
+  non-zero on failure. `SubstrateRPCClient` gains `get_block_number` /
+  `get_peer_count` for the collector.
+- **`docs/DEPLOYMENT.md`**: the 3-machine procedure — bundle generation,
+  firewall expectations, startup, churn testing, and the soak gate — plus
+  the explicit list of what a public testnet adds on top (M2).
+
 ### V2 vector-path dropout recovery (M1)
 
 The V2 masked-vector round previously deadlocked if any registered worker

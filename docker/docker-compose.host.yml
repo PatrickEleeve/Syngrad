@@ -1,0 +1,187 @@
+# FLChain multi-machine devnet: ONE host's stack.
+#
+# Every machine runs this same file with the per-host .env produced by
+# scripts/gen_deployment.py (which also writes ./node.key next to it).
+# Roles are selected by COMPOSE_PROFILES in the .env: the validator node
+# always runs; "aggregator" and "worker" are opt-in profiles.
+#
+# Usage on each machine (from the directory holding .env + node.key):
+#   docker compose -f <repo>/docker/docker-compose.host.yml --env-file .env up -d
+#
+# Firewall expectations (see docs/DEPLOYMENT.md):
+#   - p2p port (default 30333) open to the other devnet machines only
+#   - aggregator port (default 8080) open to the worker machines only
+#   - RPC stays loopback-bound; tunnel over SSH when needed
+
+x-common-build-args: &common-build-args
+  DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://mirrors.aliyun.com/debian}
+  DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://mirrors.aliyun.com/debian-security}
+  FLCHAIN_UID: ${FLCHAIN_UID:-10001}
+  FLCHAIN_GID: ${FLCHAIN_GID:-10001}
+
+x-common-logging: &common-logging
+  driver: json-file
+  options:
+    max-size: ${FLCHAIN_LOG_MAX_SIZE:-10m}
+    max-file: ${FLCHAIN_LOG_MAX_FILES:-3}
+
+services:
+  node:
+    init: true
+    restart: unless-stopped
+    stop_grace_period: ${FLCHAIN_NODE_STOP_GRACE_PERIOD:-60s}
+    mem_limit: ${FLCHAIN_NODE_MEM_LIMIT:-2g}
+    cpus: ${FLCHAIN_NODE_CPUS:-1.0}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.node
+      args: *common-build-args
+    read_only: true
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_NODE_TMPFS_SIZE:-64m},noexec,nosuid,nodev"
+    pids_limit: ${FLCHAIN_NODE_PIDS_LIMIT:-512}
+    security_opt:
+      - no-new-privileges:true
+    logging: *common-logging
+    command:
+      - "--chain"
+      - "${FLCHAIN_CHAIN_SPEC:-local}"
+      - "--name"
+      - "${FLCHAIN_NODE_NAME:-flchain-host}"
+      - "--rpc-external"
+      - "--rpc-cors=${FLCHAIN_RPC_CORS:-all}"
+      - "--rpc-methods"
+      - "${FLCHAIN_RPC_METHODS:-Safe}"
+      - "--rpc-port"
+      - "${FLCHAIN_RPC_PORT:-9944}"
+      - "--prometheus-external"
+      - "--prometheus-port"
+      - "${FLCHAIN_NODE_PROMETHEUS_PORT:-9615}"
+      - "--port"
+      - "${FLCHAIN_P2P_PORT:-30333}"
+      - "--base-path"
+      - "/data"
+    environment:
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-devnet}
+      FLCHAIN_RPC_BIND_HOST: ${FLCHAIN_RPC_BIND_HOST:-127.0.0.1}
+      FLCHAIN_P2P_BIND_HOST: ${FLCHAIN_P2P_BIND_HOST:-0.0.0.0}
+      FLCHAIN_NODE_PROMETHEUS_BIND_HOST: ${FLCHAIN_NODE_PROMETHEUS_BIND_HOST:-127.0.0.1}
+      FLCHAIN_ALLOW_PUBLIC_BIND: ${FLCHAIN_ALLOW_PUBLIC_BIND:-1}
+      # Set by gen_deployment.py: authority flag + --node-key-file /keys/node.key
+      # + --bootnodes multiaddrs of every other host.
+      FLCHAIN_NODE_EXTRA_ARGS: ${FLCHAIN_NODE_EXTRA_ARGS:?run scripts/gen_deployment.py to produce this host's .env}
+    ports:
+      - "${FLCHAIN_RPC_BIND_HOST:-127.0.0.1}:${FLCHAIN_RPC_PORT:-9944}:${FLCHAIN_RPC_PORT:-9944}"
+      - "${FLCHAIN_P2P_BIND_HOST:-0.0.0.0}:${FLCHAIN_P2P_PORT:-30333}:${FLCHAIN_P2P_PORT:-30333}"
+      - "${FLCHAIN_NODE_PROMETHEUS_BIND_HOST:-127.0.0.1}:${FLCHAIN_NODE_PROMETHEUS_PORT:-9615}:${FLCHAIN_NODE_PROMETHEUS_PORT:-9615}"
+    volumes:
+      - node-data:/data
+      - ./node.key:/keys/node.key:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -sf -H 'Content-Type: application/json' --data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"state_getRuntimeVersion\",\"params\":[]}' http://127.0.0.1:${FLCHAIN_RPC_PORT:-9944} | grep -q 'result'"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  aggregator:
+    profiles: ["aggregator"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
+    mem_limit: ${FLCHAIN_AGGREGATOR_MEM_LIMIT:-768m}
+    cpus: ${FLCHAIN_AGGREGATOR_CPUS:-0.75}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.aggregator
+      args: *common-build-args
+    read_only: true
+    environment:
+      AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
+      AGGREGATOR_PORT: ${FLCHAIN_AGGREGATOR_PORT:-8080}
+      AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:?generated .env required}
+      AGGREGATOR_V2_ROUND_DEADLINE_SECONDS: ${AGGREGATOR_V2_ROUND_DEADLINE_SECONDS:-120}
+      # Cross-machine gRPC without TLS: acceptable ONLY on a private,
+      # firewalled devnet segment. Configure TLS_CERT_PATH/TLS_KEY_PATH and
+      # drop this before any non-private deployment.
+      FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-1}
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-devnet}
+      HOME: /tmp/flchain
+      XDG_CACHE_HOME: /tmp/.cache
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
+    ports:
+      - "${FLCHAIN_AGGREGATOR_BIND_HOST:-0.0.0.0}:${FLCHAIN_AGGREGATOR_PORT:-8080}:8080"
+    depends_on:
+      node:
+        condition: service_healthy
+    pids_limit: ${FLCHAIN_PYTHON_PIDS_LIMIT:-256}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *common-logging
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket; s=socket.create_connection(('127.0.0.1', 8080), 2); s.close()"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  worker:
+    profiles: ["worker"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
+    mem_limit: ${FLCHAIN_WORKER_MEM_LIMIT:-1g}
+    cpus: ${FLCHAIN_WORKER_CPUS:-1.0}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+      args:
+        <<: *common-build-args
+        PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+    read_only: true
+    environment:
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-devnet}
+      CHAIN_BACKEND: ${CHAIN_BACKEND:-substrate}
+      # Workers talk to their own host's node over the compose network.
+      CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
+      CHAIN_SIGNER_URI: ${CHAIN_SIGNER_URI:-//Alice}
+      CHAIN_SUDO_URI: ${CHAIN_SUDO_URI:-//Alice}
+      CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-1}
+      FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-1}
+      AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:?generated .env required}
+      # The aggregator host's address, from gen_deployment.py.
+      AGGREGATOR_URL: ${AGGREGATOR_URL:?generated .env required}
+      TASK_ID: ${TASK_ID:-0}
+      USE_RUST_VSS: ${USE_RUST_VSS:-1}
+      WORKER_ID: ${WORKER_ID:-worker-host}
+      LOCAL_STEPS: ${LOCAL_STEPS:-50}
+      MAX_ROUNDS: ${MAX_ROUNDS:-0}
+      ROUND_INTERVAL_SECONDS: ${ROUND_INTERVAL_SECONDS:-5}
+      HOME: /tmp/flchain
+      TORCH_HOME: /tmp/torch
+      XDG_CACHE_HOME: /tmp/.cache
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
+    depends_on:
+      node:
+        condition: service_healthy
+    pids_limit: ${FLCHAIN_PYTHON_PIDS_LIMIT:-256}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *common-logging
+
+volumes:
+  node-data:

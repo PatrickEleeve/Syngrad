@@ -546,6 +546,23 @@ class SubstrateRPCClient:
         )
         return int(result or 0)
 
+    def get_block_number(self) -> int:
+        """Best block number (soak-test collector)."""
+        head = self._substrate.get_chain_head()
+        block = self._substrate.get_block_number(head)
+        return int(block or 0)
+
+    def get_peer_count(self) -> int:
+        """Connected peer count from system_health (soak-test collector)."""
+        response = self._retry_rpc(
+            "system_health",
+            lambda: self._substrate.rpc_request("system_health", []),
+        )
+        result = response.get("result") if isinstance(response, dict) else None
+        if not isinstance(result, dict):
+            return 0
+        return int(result.get("peers", 0))
+
     def get_reserved_balance(self, worker_id: str) -> int:
         """Total reserved (bonded) balance — decreases when a slash burns bond."""
         account = self._query_value(

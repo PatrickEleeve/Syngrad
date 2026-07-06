@@ -1,0 +1,313 @@
+"""Multi-machine devnet deployment bundles (M1).
+
+Generates everything each physical host needs to join a private multi-machine
+devnet with `docker/docker-compose.host.yml`:
+
+- a unique libp2p node key per host (ed25519), with the peer id derived
+  locally so every host's ``.env`` can list the *other* hosts as bootnode
+  multiaddrs — no chicken-and-egg "start once to learn the peer id" step;
+- the authority flag mapping onto the ``local`` chain spec's genesis Aura set
+  (Alice / Bob / Charlie) for validator hosts;
+- role wiring: which host runs the aggregator, where workers point, and a
+  shared aggregator auth token.
+
+This targets the *devnet* milestone: dev Aura authorities on a private
+network with unique node keys and real addresses. A public testnet replaces
+the dev authorities with a custom chain spec + keystore provisioning
+(documented in docs/DEPLOYMENT.md as the M2 follow-up).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import re
+import secrets
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+# The `local` chain spec's genesis Aura authority set, in slot order. A
+# private devnet host claims one of these; more validators than genesis
+# authorities cannot author blocks and is a configuration error.
+LOCAL_SPEC_AUTHORITY_FLAGS = ("--alice", "--bob", "--charlie")
+
+# Funded dev accounts assigned to worker hosts in order (devnet only): each
+# worker needs its own chain identity to bond stake and sign commitments.
+DEV_WORKER_SIGNER_URIS = ("//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie")
+
+DEFAULT_P2P_PORT = 30333
+DEFAULT_RPC_PORT = 9944
+DEFAULT_AGGREGATOR_PORT = 8080
+
+_HOST_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+_BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def _base58_encode(data: bytes) -> str:
+    value = int.from_bytes(data, "big")
+    encoded = ""
+    while value:
+        value, remainder = divmod(value, 58)
+        encoded = _BASE58_ALPHABET[remainder] + encoded
+    # Leading zero bytes map to leading '1's.
+    for byte in data:
+        if byte != 0:
+            break
+        encoded = "1" + encoded
+    return encoded or "1"
+
+
+def generate_node_key() -> str:
+    """A fresh 32-byte ed25519 libp2p node key, hex-encoded (no 0x prefix)."""
+    return secrets.token_bytes(32).hex()
+
+
+def derive_peer_id(node_key_hex: str) -> str:
+    """Derive the libp2p peer id for a hex-encoded ed25519 node key.
+
+    Matches Substrate's node identity: the peer id is the identity multihash
+    of the protobuf-encoded ed25519 public key, base58btc-encoded
+    (the familiar ``12D3KooW...`` form).
+    """
+    raw = bytes.fromhex(node_key_hex.removeprefix("0x"))
+    if len(raw) != 32:
+        raise ValueError("node key must be exactly 32 bytes of hex")
+    public = (
+        Ed25519PrivateKey.from_private_bytes(raw)
+        .public_key()
+        .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    )
+    # libp2p protobuf PublicKey{ Type: Ed25519 (field 1), Data (field 2) }
+    protobuf = b"\x08\x01\x12\x20" + public
+    # identity multihash: code 0x00, length, digest = the protobuf itself
+    multihash = bytes([0x00, len(protobuf)]) + protobuf
+    return _base58_encode(multihash)
+
+
+@dataclass(frozen=True)
+class HostSpec:
+    """One physical machine in the devnet."""
+
+    name: str
+    address: str  # public IP or DNS name reachable by the other hosts
+    validator: bool = True
+    aggregator: bool = False
+    worker: bool = False
+    p2p_port: int = DEFAULT_P2P_PORT
+    rpc_port: int = DEFAULT_RPC_PORT
+
+    def __post_init__(self) -> None:
+        if not _HOST_NAME_RE.match(self.name):
+            raise ValueError(
+                f"host name {self.name!r} must be lowercase alphanumeric/hyphen (DNS-safe)"
+            )
+        if not self.address:
+            raise ValueError(f"host {self.name}: address is required")
+        if not (0 < self.p2p_port < 65536 and 0 < self.rpc_port < 65536):
+            raise ValueError(f"host {self.name}: port out of range")
+        if not (self.validator or self.aggregator or self.worker):
+            raise ValueError(f"host {self.name}: at least one role is required")
+
+
+@dataclass
+class HostBundle:
+    """Everything one host needs: its secrets and its ``.env``."""
+
+    spec: HostSpec
+    node_key: str
+    peer_id: str
+    authority_flag: str | None
+    env: dict[str, str] = field(default_factory=dict)
+
+
+def _bootnode_multiaddr(spec: HostSpec, peer_id: str) -> str:
+    try:
+        ip = ipaddress.ip_address(spec.address)
+        protocol = "ip6" if ip.version == 6 else "ip4"
+    except ValueError:
+        protocol = "dns"
+    return f"/{protocol}/{spec.address}/tcp/{spec.p2p_port}/p2p/{peer_id}"
+
+
+def build_deployment(
+    hosts: list[HostSpec],
+    *,
+    chain_spec: str = "local",
+    aggregator_port: int = DEFAULT_AGGREGATOR_PORT,
+    aggregator_auth_token: str | None = None,
+    task_id: int = 0,
+) -> list[HostBundle]:
+    """Generate per-host bundles for a private multi-machine devnet."""
+    if not hosts:
+        raise ValueError("at least one host is required")
+    names = [host.name for host in hosts]
+    if len(set(names)) != len(names):
+        raise ValueError("host names must be unique")
+    validators = [host for host in hosts if host.validator]
+    if chain_spec == "local" and len(validators) > len(LOCAL_SPEC_AUTHORITY_FLAGS):
+        raise ValueError(
+            f"the `local` chain spec has {len(LOCAL_SPEC_AUTHORITY_FLAGS)} genesis "
+            f"authorities but {len(validators)} validator hosts were requested; "
+            "extra hosts must join as non-validators (validator=False)"
+        )
+    aggregators = [host for host in hosts if host.aggregator]
+    if len(aggregators) != 1:
+        raise ValueError("exactly one host must run the aggregator")
+    aggregator_host = aggregators[0]
+    workers = [host for host in hosts if host.worker]
+    if len(workers) > len(DEV_WORKER_SIGNER_URIS):
+        raise ValueError(
+            f"at most {len(DEV_WORKER_SIGNER_URIS)} worker hosts are supported on the "
+            "devnet (one funded dev account each)"
+        )
+    worker_signer_by_host = {
+        host.name: DEV_WORKER_SIGNER_URIS[index] for index, host in enumerate(workers)
+    }
+
+    auth_token = aggregator_auth_token or secrets.token_urlsafe(32)
+
+    bundles: list[HostBundle] = []
+    authority_index = 0
+    for host in hosts:
+        node_key = generate_node_key()
+        authority_flag = None
+        if host.validator:
+            authority_flag = LOCAL_SPEC_AUTHORITY_FLAGS[authority_index]
+            authority_index += 1
+        bundles.append(
+            HostBundle(
+                spec=host,
+                node_key=node_key,
+                peer_id=derive_peer_id(node_key),
+                authority_flag=authority_flag,
+            )
+        )
+
+    for bundle in bundles:
+        spec = bundle.spec
+        bootnodes = " ".join(
+            f"--bootnodes {_bootnode_multiaddr(other.spec, other.peer_id)}"
+            for other in bundles
+            if other.spec.name != spec.name
+        )
+        extra_args = "--node-key-file /keys/node.key"
+        if bundle.authority_flag:
+            extra_args = f"{bundle.authority_flag} {extra_args}"
+        if bootnodes:
+            extra_args = f"{extra_args} {bootnodes}"
+
+        profiles = []
+        if spec.aggregator:
+            profiles.append("aggregator")
+        if spec.worker:
+            profiles.append("worker")
+
+        env: dict[str, str] = {
+            "FLCHAIN_HOST_NAME": spec.name,
+            "FLCHAIN_CHAIN_SPEC": chain_spec,
+            "FLCHAIN_NODE_NAME": f"flchain-{spec.name}",
+            # Dev Aura authorities on a private network: this is the devnet
+            # milestone, not production; the node entrypoint's production
+            # preflight intentionally rejects this configuration.
+            "FLCHAIN_DEPLOYMENT_MODE": "devnet",
+            "FLCHAIN_NODE_EXTRA_ARGS": extra_args,
+            "FLCHAIN_P2P_PORT": str(spec.p2p_port),
+            "FLCHAIN_RPC_PORT": str(spec.rpc_port),
+            # Multi-machine hosts must accept peers from the network; the
+            # deployment guide requires a firewall in front of these binds.
+            "FLCHAIN_P2P_BIND_HOST": "0.0.0.0",
+            "FLCHAIN_RPC_BIND_HOST": "127.0.0.1",
+            "FLCHAIN_ALLOW_PUBLIC_BIND": "1",
+            "COMPOSE_PROFILES": ",".join(profiles) if profiles else "",
+            "AGGREGATOR_AUTH_TOKEN": auth_token,
+            "AGGREGATOR_URL": f"{aggregator_host.address}:{aggregator_port}",
+            "CHAIN_RPC_URL": "ws://node:9944",
+            "TASK_ID": str(task_id),
+            "WORKER_ID": f"worker-{spec.name}",
+        }
+        if spec.worker:
+            env["CHAIN_SIGNER_URI"] = worker_signer_by_host[spec.name]
+            env["CHAIN_SUDO_URI"] = "//Alice"
+        if spec.aggregator:
+            env["FLCHAIN_AGGREGATOR_PORT"] = str(aggregator_port)
+            env["FLCHAIN_AGGREGATOR_BIND_HOST"] = "0.0.0.0"
+        bundle.env = env
+    return bundles
+
+
+def _render_env(env: dict[str, str]) -> str:
+    lines = [
+        "# Generated by scripts/gen_deployment.py — per-host devnet config.",
+        "# Contains the shared aggregator auth token: keep private (mode 0600).",
+    ]
+    lines += [f"{key}={value}" for key, value in env.items()]
+    return "\n".join(lines) + "\n"
+
+
+def write_deployment(bundles: list[HostBundle], out_dir: str | Path) -> Path:
+    """Write one directory per host plus a deployment manifest.
+
+    Layout::
+
+        <out>/<host>/node.key   # ed25519 node key (0600)
+        <out>/<host>/.env       # compose env for docker-compose.host.yml (0600)
+        <out>/manifest.json     # names, addresses, peer ids, roles (no secrets)
+    """
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    manifest = []
+    for bundle in bundles:
+        host_dir = out / bundle.spec.name
+        host_dir.mkdir(parents=True, exist_ok=True)
+        key_path = host_dir / "node.key"
+        # No trailing newline: substrate reads --node-key-file as hex text.
+        key_path.write_text(bundle.node_key)
+        key_path.chmod(0o600)
+        env_path = host_dir / ".env"
+        env_path.write_text(_render_env(bundle.env))
+        env_path.chmod(0o600)
+        manifest.append(
+            {
+                "name": bundle.spec.name,
+                "address": bundle.spec.address,
+                "peer_id": bundle.peer_id,
+                "validator": bundle.spec.validator,
+                "authority_flag": bundle.authority_flag,
+                "aggregator": bundle.spec.aggregator,
+                "worker": bundle.spec.worker,
+                "p2p_port": bundle.spec.p2p_port,
+                "node_key_sha256": hashlib.sha256(bundle.node_key.encode()).hexdigest(),
+            }
+        )
+    manifest_path = out / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    return out
+
+
+def parse_host_arg(raw: str) -> HostSpec:
+    """Parse ``name=address[:roles]`` where roles ⊆ {v,a,w} (default v).
+
+    Examples: ``machine-a=10.0.0.1:vaw`` (validator+aggregator+worker),
+    ``machine-c=devnet-c.example.com:vw``.
+    """
+    if "=" not in raw:
+        raise ValueError(f"host spec {raw!r} must look like name=address[:roles]")
+    name, rest = raw.split("=", 1)
+    roles = "v"
+    address = rest
+    if ":" in rest and not rest.replace(":", "").isdigit():
+        candidate_address, candidate_roles = rest.rsplit(":", 1)
+        if candidate_roles and set(candidate_roles) <= {"v", "a", "w"}:
+            address, roles = candidate_address, candidate_roles
+    return HostSpec(
+        name=name.strip(),
+        address=address.strip(),
+        validator="v" in roles,
+        aggregator="a" in roles,
+        worker="w" in roles,
+    )
