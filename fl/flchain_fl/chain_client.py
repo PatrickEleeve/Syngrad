@@ -486,6 +486,42 @@ class SubstrateRPCClient:
             raise ConnectionError(f"task {task_id} not found on chain")
         return int(task.get("epoch", 0)) if isinstance(task, dict) else 0
 
+    def get_current_difficulty_k(self) -> int:
+        """FL-PoW adaptive difficulty: the current minimum training steps k."""
+        return int(self._query_value("FlPow", "CurrentDifficultyK", []) or 0)
+
+    def get_assigned_shards(self, task_id: int, worker_id: str) -> list[int]:
+        """Shard indices assigned on-chain to this worker's signer account.
+
+        Compares by public key so ss58 prefix differences between the runtime
+        and the client never cause a false mismatch.
+        """
+        from substrateinterface.utils.ss58 import ss58_decode
+
+        own_pubkey = self._resolve_account_id(worker_id)
+        if isinstance(own_pubkey, str):
+            own_hex = own_pubkey.removeprefix("0x").lower()
+            if len(own_hex) != 64:  # ss58 address, not raw hex pubkey
+                own_hex = ss58_decode(own_pubkey).lower()
+        else:
+            own_hex = bytes(own_pubkey).hex()
+        assignments = self._query_value("TaskRegistry", "TaskAssignments", [task_id]) or []
+        shards: list[int] = []
+        for entry in assignments:
+            record = dict(entry)
+            assignee = str(record.get("worker_id", ""))
+            try:
+                assignee_hex = (
+                    assignee.removeprefix("0x").lower()
+                    if assignee.startswith("0x")
+                    else ss58_decode(assignee).lower()
+                )
+            except Exception:  # noqa: BLE001 - malformed entry: skip
+                continue
+            if assignee_hex == own_hex:
+                shards.append(int(record.get("shard_index", 0)))
+        return sorted(shards)
+
     def advance_task_epoch(self, task_id: int) -> str:
         """Crank the task to its next epoch.
 
