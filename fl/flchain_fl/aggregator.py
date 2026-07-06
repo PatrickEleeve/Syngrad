@@ -973,14 +973,26 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._authorize(context)
         _validate_worker_id(request.worker_id, context)
         _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
+        offset = _validate_uint_range(request.offset, "offset", 0, MAX_VECTOR_LENGTH, context)
+        limit = _validate_uint_range(request.limit, "limit", 0, MAX_VECTOR_LENGTH, context)
         with self._lock:
             state = self._global_model
             if state is None:
                 return worker_pb2.GlobalModelResponse(rounds_aggregated=0, vector_length=0)
+            vector_length = int(state["vector_length"])
+            if offset > vector_length:
+                context.abort(
+                    grpc.StatusCode.OUT_OF_RANGE,
+                    f"offset {offset} is beyond vector length {vector_length}",
+                )
+            # limit=0 keeps the legacy whole-vector response; large models
+            # should page (fetch_global_model on the client does this).
+            end = vector_length if limit == 0 else min(vector_length, offset + limit)
             return worker_pb2.GlobalModelResponse(
                 rounds_aggregated=int(state["rounds"]),
-                vector_length=int(state["vector_length"]),
-                accumulated_delta=[float(x) for x in state["delta"]],
+                vector_length=vector_length,
+                accumulated_delta=[float(x) for x in state["delta"][offset:end]],
+                offset=offset,
             )
 
     def SubmitSketchOpening(self, request, context):  # noqa: N802
