@@ -109,7 +109,7 @@ distributed MoE whose capacity is the network**.
 | Every-round sync | model | DiLoCo-style outer loop (epoch-aligned) | M3 |
 | Pairwise masking O(n²) | network | committee-scoped masking (unchanged inside committees) | M3 |
 | `GetGlobalModel` single gRPC message | model | chunked/IPFS checkpoint distribution (CIDs already on-chain) | M2 |
-| Probabilistic finality (longest chain) | trust | GRANDPA | M2 |
+| Probabilistic finality (longest chain) | trust | GRANDPA | ✅ M2 (fixed devnet set; DPoS-rotated set = M3) |
 | Shard index is cosmetic (all workers train the full model) | model | shard = real layer range; per-shard aggregation committees | M3 |
 | RSA trusted setup for VSS | trust | distributed keygen short-term; class groups long-term | M4 |
 

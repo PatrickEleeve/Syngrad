@@ -636,6 +636,18 @@ class SubstrateRPCClient:
         block = self._substrate.get_block_number(head)
         return int(block or 0)
 
+    def get_finalized_block_number(self) -> int:
+        """Latest GRANDPA-finalized block number (soak-test collector)."""
+        response = self._retry_rpc(
+            "chain_getFinalizedHead",
+            lambda: self._substrate.rpc_request("chain_getFinalizedHead", []),
+        )
+        finalized_hash = response.get("result") if isinstance(response, dict) else None
+        if not finalized_hash:
+            return 0
+        block = self._substrate.get_block_number(finalized_hash)
+        return int(block or 0)
+
     def get_peer_count(self) -> int:
         """Connected peer count from system_health (soak-test collector)."""
         response = self._retry_rpc(

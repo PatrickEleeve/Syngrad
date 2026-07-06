@@ -20,13 +20,16 @@ sc-cli = { version = "0.57.0", default-features = false }
 sc-client-api = "44.0.0"
 sc-consensus = "0.54.0"
 sc-consensus-aura = "0.55.0"
+sc-consensus-grandpa = "0.40.0"
 sc-executor = "0.47.0"
 sc-network = "0.55.0"
 sc-service = { version = "0.56.0", default-features = false }
 sc-transaction-pool = "44.0.0"
+sc-transaction-pool-api = "43.0.0"
 serde_json.workspace = true
 sp-api.workspace = true
 sp-consensus-aura = { version = "0.46.0" }
+sp-consensus-grandpa = { version = "27.0.0" }
 sp-keystore = "0.45.0"
 sp-timestamp = "40.0.0"
 sp-blockchain = "43.0.0"

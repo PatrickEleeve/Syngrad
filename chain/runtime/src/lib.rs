@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 7,
+    spec_version: 8,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -134,6 +134,53 @@ fn aura_id_from_account(account: &AccountId) -> Option<AuraId> {
     let raw: &[u8] = account.as_ref();
     let bytes: [u8; 32] = raw.try_into().ok()?;
     Some(aura_id(bytes))
+}
+
+// ---------------------------------------------------------------------------
+// GRANDPA finality (fixed devnet authority set — see docs/SCALING.md M2)
+//
+// Mirrors the hand-rolled Aura integration above: a raw StorageValue at the
+// key pallet-grandpa would use ("Grandpa"/"Authorities"), plus a hardcoded
+// dev fallback so keyring devnets finalize out of the box. The set is STATIC
+// (set_id stays 0, no authority-change digests): rotating the GRANDPA set
+// with DPoS elections is M3 work alongside verifier attestation.
+// ---------------------------------------------------------------------------
+
+/// Key type for GRANDPA voter keys (`*b"gran"`, ed25519).
+const GRANDPA_KEY_TYPE: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"gran");
+
+struct GrandpaStoragePrefix;
+impl frame_support::traits::StorageInstance for GrandpaStoragePrefix {
+    const STORAGE_PREFIX: &'static str = "Authorities";
+    fn pallet_prefix() -> &'static str {
+        "Grandpa"
+    }
+}
+
+type GrandpaAuthoritiesStorage = frame_support::storage::types::StorageValue<
+    GrandpaStoragePrefix,
+    frame_support::BoundedVec<(sp_consensus_grandpa::AuthorityId, u64), ConstU32<32>>,
+    frame_support::storage::types::ValueQuery,
+>;
+
+// Well-known dev ED25519 public keys (from sp_keyring::Ed25519Keyring). These
+// are what `--alice`, `--bob`, `--charlie` load into the keystore under key
+// type `gran`, so keyring devnets finalize without provisioning.
+const ALICE_ED25519: [u8; 32] = [
+    0x88, 0xdc, 0x34, 0x17, 0xd5, 0x05, 0x8e, 0xc4, 0xb4, 0x50, 0x3e, 0x0c, 0x12, 0xea, 0x1a, 0x0a,
+    0x89, 0xbe, 0x20, 0x0f, 0xe9, 0x89, 0x22, 0x42, 0x3d, 0x43, 0x34, 0x01, 0x4f, 0xa6, 0xb0, 0xee,
+];
+const BOB_ED25519: [u8; 32] = [
+    0xd1, 0x7c, 0x2d, 0x78, 0x23, 0xeb, 0xf2, 0x60, 0xfd, 0x13, 0x8f, 0x2d, 0x7e, 0x27, 0xd1, 0x14,
+    0xc0, 0x14, 0x5d, 0x96, 0x8b, 0x5f, 0xf5, 0x00, 0x61, 0x25, 0xf2, 0x41, 0x4f, 0xad, 0xae, 0x69,
+];
+const CHARLIE_ED25519: [u8; 32] = [
+    0x43, 0x96, 0x60, 0xb3, 0x6c, 0x6c, 0x03, 0xaf, 0xaf, 0xca, 0x02, 0x7b, 0x91, 0x0b, 0x4f, 0xec,
+    0xf9, 0x98, 0x01, 0x83, 0x4c, 0x62, 0xa5, 0xe6, 0x00, 0x6f, 0x27, 0xd9, 0x78, 0xde, 0x23, 0x4f,
+];
+
+fn grandpa_id(bytes: [u8; 32]) -> sp_consensus_grandpa::AuthorityId {
+    sp_core::ed25519::Public::from_raw(bytes).into()
 }
 
 construct_runtime!(
@@ -321,15 +368,69 @@ impl_runtime_apis! {
             // directly in the keystore (key type `aura`) and return its
             // SCALE-encoded public key, which is what `author_rotateKeys` and
             // `key insert` round-trip through `decode_session_keys`.
-            let public = sp_io::crypto::sr25519_generate(AURA_KEY_TYPE, seed);
-            public.encode()
+            let aura_public = sp_io::crypto::sr25519_generate(AURA_KEY_TYPE, seed.clone());
+            let grandpa_public = sp_io::crypto::ed25519_generate(GRANDPA_KEY_TYPE, seed);
+            let mut encoded = aura_public.encode();
+            encoded.extend(grandpa_public.encode());
+            encoded
         }
 
         fn decode_session_keys(
             encoded: Vec<u8>,
         ) -> Option<Vec<(Vec<u8>, sp_core::crypto::KeyTypeId)>> {
-            let public = sp_core::sr25519::Public::decode(&mut &encoded[..]).ok()?;
-            Some(vec![(public.encode(), AURA_KEY_TYPE)])
+            let mut input = &encoded[..];
+            let aura_public = sp_core::sr25519::Public::decode(&mut input).ok()?;
+            let mut keys = vec![(aura_public.encode(), AURA_KEY_TYPE)];
+            // Post-GRANDPA runtimes append the ed25519 voter key; accept the
+            // legacy single-key encoding for backwards compatibility.
+            if !input.is_empty() {
+                let grandpa_public = sp_core::ed25519::Public::decode(&mut input).ok()?;
+                keys.push((grandpa_public.encode(), GRANDPA_KEY_TYPE));
+            }
+            Some(keys)
+        }
+    }
+
+    impl sp_consensus_grandpa::GrandpaApi<Block> for Runtime {
+        fn grandpa_authorities() -> sp_consensus_grandpa::AuthorityList {
+            // Chain-spec / governance supplied set first.
+            let stored = GrandpaAuthoritiesStorage::get();
+            if !stored.is_empty() {
+                return stored.into_inner();
+            }
+            // Dev fallback: the keyring authorities, equal weight. Matches the
+            // `gran` keys `--alice`/`--bob`/`--charlie` load, so keyring
+            // devnets finalize without provisioning.
+            [ALICE_ED25519, BOB_ED25519, CHARLIE_ED25519]
+                .into_iter()
+                .map(|raw| (grandpa_id(raw), 1u64))
+                .collect()
+        }
+
+        fn current_set_id() -> sp_consensus_grandpa::SetId {
+            // The devnet GRANDPA set is static: no authority-change digests
+            // are ever emitted, so the set id never advances. Rotating the
+            // set with DPoS elections is M3 (see docs/SCALING.md).
+            0
+        }
+
+        fn submit_report_equivocation_unsigned_extrinsic(
+            _equivocation_proof: sp_consensus_grandpa::EquivocationProof<
+                <Block as BlockT>::Hash,
+                sp_runtime::traits::NumberFor<Block>,
+            >,
+            _key_owner_proof: sp_consensus_grandpa::OpaqueKeyOwnershipProof,
+        ) -> Option<()> {
+            // Equivocation slashing for finality voters lands with the
+            // dynamic set (M3); a static dev set has nothing to slash.
+            None
+        }
+
+        fn generate_key_ownership_proof(
+            _set_id: sp_consensus_grandpa::SetId,
+            _authority_id: sp_consensus_grandpa::AuthorityId,
+        ) -> Option<sp_consensus_grandpa::OpaqueKeyOwnershipProof> {
+            None
         }
     }
 

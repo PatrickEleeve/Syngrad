@@ -82,6 +82,12 @@ curl -s -H 'Content-Type: application/json' \
 # expect "peers": 2 on a 3-machine devnet
 ```
 
+GRANDPA finality needs **more than 2/3** of the three genesis voters
+(Alice/Bob/Charlie) online: with all 3 machines up, `chain_getFinalizedHead`
+tracks the best block within a few blocks; with only 2 of 3, blocks keep
+being authored but finality stalls — the soak gate's `finality` criterion
+catches exactly this.
+
 Then deploy the training task once (any machine, against its local node):
 
 ```bash
@@ -128,6 +134,7 @@ Exit code 0 means the gate passes. Criteria, each reported explicitly:
 | sampling-continuity | no collector gap > 600s (the run was actually observed) |
 | block-production | best block never stalls > 300s |
 | connectivity | connected peers never below 1 |
+| finality | GRANDPA finalized head advanced; best-to-finalized lag ≤ 120 blocks |
 | epoch-progress | the task epoch advanced during the run |
 | economics | total worker reward balance grew (settlement ran) |
 | slashes | informational — churn legitimately produces slashes |

@@ -19,6 +19,7 @@ def _series(
     stall_seconds: float = 0.0,
     gap_at: float | None = None,
     gap_seconds: float = 0.0,
+    finality_lag: int = 2,
 ) -> list[SoakSample]:
     """A healthy 72h+ run, optionally with an injected stall or collector gap."""
     samples = []
@@ -34,6 +35,7 @@ def _series(
             SoakSample(
                 timestamp=1_700_000_000.0 + t,
                 block_number=block,
+                finalized_number=max(0, block - finality_lag),
                 peers=peers,
                 task_epoch=1 + int(progress * epochs),
                 verified_commitments=3,
@@ -93,6 +95,7 @@ def test_dropped_peers_fail_connectivity():
         SoakSample(
             timestamp=s.timestamp,
             block_number=s.block_number,
+            finalized_number=s.finalized_number,
             peers=0,
             task_epoch=s.task_epoch,
             verified_commitments=s.verified_commitments,
@@ -120,6 +123,7 @@ def test_load_samples_roundtrip(tmp_path):
                 {
                     "timestamp": s.timestamp,
                     "block_number": s.block_number,
+                    "finalized_number": s.finalized_number,
                     "peers": s.peers,
                     "task_epoch": s.task_epoch,
                     "verified_commitments": s.verified_commitments,
@@ -161,6 +165,7 @@ def test_collect_sample_shapes_record():
     assert sample == {
         "timestamp": 123.0,
         "block_number": 424,
+        "finalized_number": 0,
         "peers": 2,
         "task_epoch": 7,
         "verified_commitments": 2,
@@ -169,3 +174,26 @@ def test_collect_sample_shapes_record():
         "reward_total": 1200,
         "slash_total": 1,
     }
+
+
+def test_stalled_finality_fails_gate():
+    # Blocks keep being authored but GRANDPA never advances: the lag grows
+    # past the limit and the finality criterion fails.
+    frozen = [
+        SoakSample(
+            timestamp=s.timestamp,
+            block_number=s.block_number,
+            finalized_number=100,
+            peers=s.peers,
+            task_epoch=s.task_epoch,
+            verified_commitments=s.verified_commitments,
+            reward_total=s.reward_total,
+            slash_total=s.slash_total,
+        )
+        for s in _series()
+    ]
+    report = evaluate_soak(frozen)
+    failed = {f.criterion for f in report.findings if not f.passed}
+    assert failed == {"finality"}
+    # ... and can be waived for pre-GRANDPA sample files.
+    assert evaluate_soak(frozen, require_finality=False).passed

@@ -70,8 +70,10 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         max_sample_gap_seconds=args.max_gap,
         max_block_stall_seconds=args.max_stall,
         min_peers=args.min_peers,
+        max_finality_lag_blocks=args.max_finality_lag,
         require_epoch_advance=not args.no_epoch_check,
         require_rewards=not args.no_rewards_check,
+        require_finality=not args.no_finality_check,
     )
     print(json.dumps(report.to_dict(), indent=2))
     return 0 if report.passed else 1
@@ -96,6 +98,8 @@ def main() -> int:
     gate.add_argument("--max-gap", type=float, default=600.0, help="max sampling gap seconds")
     gate.add_argument("--max-stall", type=float, default=300.0, help="max block stall seconds")
     gate.add_argument("--min-peers", type=int, default=1)
+    gate.add_argument("--max-finality-lag", type=int, default=120, help="max best-to-finalized lag in blocks")
+    gate.add_argument("--no-finality-check", action="store_true")
     gate.add_argument("--no-epoch-check", action="store_true")
     gate.add_argument("--no-rewards-check", action="store_true")
     gate.set_defaults(func=_cmd_gate)

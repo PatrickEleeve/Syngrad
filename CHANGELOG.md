@@ -6,6 +6,35 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### GRANDPA finality (M2)
+
+The chain now has provable finality instead of longest-chain probabilistic
+finality — the last M2 item:
+
+- **Runtime** (spec_version 8): hand-rolled `GrandpaApi` mirroring the
+  existing Aura integration — a raw `Grandpa/Authorities` storage value with
+  a hardcoded dev fallback (Alice/Bob/Charlie ed25519, derived and verified
+  against the substrate dev HDKD, not copied from memory). The set is static
+  (set id stays 0); rotating the voter set with DPoS elections is M3.
+  `generate_session_keys` now also creates the ed25519 `gran` key and
+  `decode_session_keys` accepts both the new two-key and legacy one-key
+  encodings.
+- **Node**: GRANDPA block/justification import wrapped around the client,
+  the GRANDPA notification protocol registered before network build, the
+  voter task spawned on every node (voting only with a `gran` key in the
+  keystore), and dev-seed insertion of the voter key so `--alice` etc.
+  finalize out of the box.
+- **Verified live**: a 3-node local net finalizes within seconds of the
+  third voter joining (GRANDPA needs strictly more than 2/3 of 3 voters —
+  2 nodes author but do not finalize) and finality then tracks the best
+  block within ~2 blocks on all nodes.
+- **Soak gate**: the collector records `finalized_number`
+  (`get_finalized_block_number` on the chain client) and the gate gains a
+  `finality` criterion — finalized head must advance and best-to-finalized
+  lag stay ≤ 120 blocks (`--max-finality-lag`, waivable with
+  `--no-finality-check` for pre-GRANDPA sample files).
+
+
 ### Paged global-model distribution (M2)
 
 `GetGlobalModel` previously returned the entire accumulated delta in one

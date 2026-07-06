@@ -19,6 +19,7 @@ pallet-balances.workspace = true
 pallet-sudo.workspace = true
 pallet-transaction-payment.workspace = true
 sp-consensus-aura = { workspace = true, features = ["serde"] }
+sp-consensus-grandpa = { workspace = true, features = ["serde"] }
 scale-info.workspace = true
 serde_json.workspace = true
 sp-api.workspace = true
@@ -57,6 +58,7 @@ std = [
     "pallet-sudo/std",
     "pallet-transaction-payment/std",
     "sp-consensus-aura/std",
+    "sp-consensus-grandpa/std",
     "scale-info/std",
     "serde_json/std",
     "sp-api/std",

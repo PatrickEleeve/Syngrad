@@ -25,6 +25,7 @@ DEFAULT_MIN_HOURS = 72.0
 DEFAULT_MAX_SAMPLE_GAP_SECONDS = 600.0
 DEFAULT_MAX_BLOCK_STALL_SECONDS = 300.0
 DEFAULT_MIN_PEERS = 1
+DEFAULT_MAX_FINALITY_LAG_BLOCKS = 120  # ~6 min of 3s blocks
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class SoakSample:
 
     timestamp: float
     block_number: int
+    finalized_number: int
     peers: int
     task_epoch: int
     verified_commitments: int
@@ -44,6 +46,7 @@ class SoakSample:
         return cls(
             timestamp=float(raw["timestamp"]),
             block_number=int(raw["block_number"]),
+            finalized_number=int(raw.get("finalized_number", 0)),
             peers=int(raw.get("peers", 0)),
             task_epoch=int(raw.get("task_epoch", 0)),
             verified_commitments=int(raw.get("verified_commitments", 0)),
@@ -71,9 +74,11 @@ def collect_sample(
             # A worker with no on-chain record yet contributes zero; the gate
             # cares about the totals ever increasing, not per-poll perfection.
             continue
+    finalized_fn = getattr(chain_client, "get_finalized_block_number", None)
     return {
         "timestamp": time.time() if timestamp is None else float(timestamp),
         "block_number": int(chain_client.get_block_number()),
+        "finalized_number": int(finalized_fn()) if callable(finalized_fn) else 0,
         "peers": int(chain_client.get_peer_count()),
         "task_epoch": int(chain_client.get_task_epoch(task_id)),
         "verified_commitments": len(chain_client.list_commitments(task_id)),
@@ -122,8 +127,10 @@ def evaluate_soak(
     max_sample_gap_seconds: float = DEFAULT_MAX_SAMPLE_GAP_SECONDS,
     max_block_stall_seconds: float = DEFAULT_MAX_BLOCK_STALL_SECONDS,
     min_peers: int = DEFAULT_MIN_PEERS,
+    max_finality_lag_blocks: int = DEFAULT_MAX_FINALITY_LAG_BLOCKS,
     require_epoch_advance: bool = True,
     require_rewards: bool = True,
+    require_finality: bool = True,
 ) -> SoakReport:
     """Evaluate the M1 soak criteria over a collected sample series."""
     findings: list[SoakFinding] = []
@@ -197,6 +204,19 @@ def evaluate_soak(
             f"minimum connected peers {min_observed_peers} (required {min_peers})",
         )
     )
+
+    if require_finality:
+        finalized_advanced = ordered[-1].finalized_number - ordered[0].finalized_number
+        worst_lag = max(sample.block_number - sample.finalized_number for sample in ordered)
+        findings.append(
+            SoakFinding(
+                "finality",
+                finalized_advanced > 0 and worst_lag <= max_finality_lag_blocks,
+                f"finalized advanced {finalized_advanced} blocks; worst best-to-finalized "
+                f"lag {worst_lag} (limit {max_finality_lag_blocks}) — a stalled GRANDPA "
+                "voter set shows up here even while blocks keep being authored",
+            )
+        )
 
     epochs_advanced = ordered[-1].task_epoch - ordered[0].task_epoch
     if require_epoch_advance:
