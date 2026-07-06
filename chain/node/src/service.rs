@@ -8,12 +8,17 @@ use sc_network::{
     Litep2pNetworkBackend, config::FullNetworkConfiguration, service::NotificationMetrics,
 };
 use sc_service::{Configuration, PartialComponents, TFullBackend, TFullClient, TaskManager};
+use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use sp_consensus_aura::sr25519::AuthorityPair as AuraPair;
 use sp_keystore::Keystore;
 use sp_runtime::traits::Block as BlockT;
 
 /// Aura keystore key type (`b"aura"`).
 const AURA_KEY_TYPE: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"aura");
+/// GRANDPA keystore key type (`b"gran"`, ed25519 voter key).
+const GRANDPA_KEY_TYPE: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"gran");
+/// Blocks between persisted GRANDPA justifications (standard default).
+const GRANDPA_JUSTIFICATION_PERIOD: u32 = 512;
 
 pub type Block = flchain_runtime::Block;
 pub type FullBackend = TFullBackend<Block>;
@@ -21,6 +26,9 @@ pub type FullExecutor = WasmExecutor<sp_io::SubstrateHostFunctions>;
 pub type FullClient = TFullClient<Block, flchain_runtime::RuntimeApi, FullExecutor>;
 pub type FullSelectChain = LongestChain<FullBackend, Block>;
 pub type FullPool = sc_transaction_pool::TransactionPoolHandle<Block, FullClient>;
+pub type GrandpaBlockImport =
+    sc_consensus_grandpa::GrandpaBlockImport<FullBackend, Block, FullClient, FullSelectChain>;
+pub type GrandpaLinkHalf = sc_consensus_grandpa::LinkHalf<Block, FullClient, FullSelectChain>;
 
 #[allow(clippy::result_large_err, clippy::type_complexity)]
 pub fn new_partial(
@@ -32,7 +40,7 @@ pub fn new_partial(
         FullSelectChain,
         sc_consensus::import_queue::BasicQueue<Block>,
         FullPool,
-        (),
+        (GrandpaBlockImport, GrandpaLinkHalf),
     >,
     sc_service::Error,
 > {
@@ -55,12 +63,23 @@ pub fn new_partial(
         .build(),
     );
 
+    // GRANDPA wraps the client's block import so imported blocks carry
+    // finality metadata, and acts as the justification import for blocks
+    // finalized by the voter set.
+    let (grandpa_block_import, grandpa_link) = sc_consensus_grandpa::block_import(
+        client.clone(),
+        GRANDPA_JUSTIFICATION_PERIOD,
+        &client,
+        select_chain.clone(),
+        None,
+    )?;
+
     let slot_duration = sc_consensus_aura::slot_duration(&*client)?;
 
     let import_queue = sc_consensus_aura::import_queue::<AuraPair, _, _, _, _, _>(
         ImportQueueParams {
-            block_import: client.clone(),
-            justification_import: None,
+            block_import: grandpa_block_import.clone(),
+            justification_import: Some(Box::new(grandpa_block_import.clone())),
             client: client.clone(),
             create_inherent_data_providers: move |_, ()| async move {
                 let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
@@ -87,7 +106,7 @@ pub fn new_partial(
         select_chain,
         import_queue,
         transaction_pool,
-        other: (),
+        other: (grandpa_block_import, grandpa_link),
     })
 }
 
@@ -102,7 +121,7 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
         select_chain,
         import_queue,
         transaction_pool,
-        ..
+        other: (grandpa_block_import, grandpa_link),
     } = new_partial(&config)?;
 
     // Insert the Aura authoring key derived from the dev seed so keyring
@@ -125,9 +144,19 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
                     "failed to insert dev Aura key from seed {seed:?}: {err}"
                 ))
             })?;
+        // Same rationale for the GRANDPA voter key (ed25519): the keyring
+        // authorities must be able to vote finality out of the box.
+        keystore_container
+            .keystore()
+            .ed25519_generate_new(GRANDPA_KEY_TYPE, Some(seed.as_str()))
+            .map_err(|err| {
+                sc_service::Error::Other(format!(
+                    "failed to insert dev GRANDPA key from seed {seed:?}: {err}"
+                ))
+            })?;
     }
 
-    let net_config =
+    let mut net_config =
         FullNetworkConfiguration::<Block, <Block as BlockT>::Hash, Litep2pNetworkBackend>::new(
             &config.network,
             config
@@ -137,6 +166,23 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
         );
     let metrics =
         NotificationMetrics::new(config.prometheus_config.as_ref().map(|cfg| &cfg.registry));
+    let peer_store_handle = net_config.peer_store_handle();
+
+    // Register the GRANDPA gossip protocol before the network is built —
+    // finality votes travel over their own notification protocol.
+    let grandpa_protocol_name = sc_consensus_grandpa::protocol_standard_name(
+        &client
+            .chain_info()
+            .genesis_hash,
+        &config.chain_spec,
+    );
+    let (grandpa_protocol_config, grandpa_notification_service) =
+        sc_consensus_grandpa::grandpa_peers_set_config::<Block, Litep2pNetworkBackend>(
+            grandpa_protocol_name.clone(),
+            metrics.clone(),
+            peer_store_handle,
+        );
+    net_config.add_notification_protocol(grandpa_protocol_config);
 
     let (network, system_rpc_tx, tx_handler_controller, sync_service) =
         sc_service::build_network(sc_service::BuildNetworkParams {
@@ -160,7 +206,7 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
         keystore: keystore_container.keystore(),
         transaction_pool: transaction_pool.clone(),
         rpc_builder: Box::new(move |_| crate::rpc::create_full().map_err(Into::into)),
-        network,
+        network: network.clone(),
         system_rpc_tx,
         tx_handler_controller,
         sync_service: sync_service.clone(),
@@ -184,7 +230,7 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
                 slot_duration,
                 client: client.clone(),
                 select_chain,
-                block_import: client.clone(),
+                block_import: grandpa_block_import,
                 proposer_factory,
                 create_inherent_data_providers: move |_, ()| async move {
                     let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
@@ -211,6 +257,42 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
             .spawn_essential_handle()
             .spawn_blocking("aura", Some("block-authoring"), aura);
     }
+
+    // The GRANDPA voter runs on every node that holds a voter key; other
+    // nodes still run the observer side implicitly via justification import.
+    // Voting requires the keystore (a node without a `gran` key participates
+    // as a full node and simply follows finality).
+    let grandpa_config = sc_consensus_grandpa::Config {
+        gossip_duration: std::time::Duration::from_millis(333),
+        justification_generation_period: GRANDPA_JUSTIFICATION_PERIOD,
+        name: None,
+        observer_enabled: false,
+        keystore: if role.is_authority() {
+            Some(keystore_container.keystore())
+        } else {
+            None
+        },
+        local_role: role,
+        telemetry: None,
+        protocol_name: grandpa_protocol_name,
+    };
+
+    let grandpa_voter = sc_consensus_grandpa::run_grandpa_voter(sc_consensus_grandpa::GrandpaParams {
+        config: grandpa_config,
+        link: grandpa_link,
+        network: network.clone(),
+        sync: Arc::new(sync_service.clone()),
+        notification_service: grandpa_notification_service,
+        voting_rule: sc_consensus_grandpa::VotingRulesBuilder::default().build(),
+        prometheus_registry: None,
+        shared_voter_state: sc_consensus_grandpa::SharedVoterState::empty(),
+        telemetry: None,
+        offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(transaction_pool.clone()),
+    })?;
+
+    task_manager
+        .spawn_essential_handle()
+        .spawn_blocking("grandpa-voter", None, grandpa_voter);
 
     Ok(task_manager)
 }

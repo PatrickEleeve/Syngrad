@@ -211,7 +211,7 @@ Two consensus tracks run asynchronously, synchronized at **epoch** boundaries:
 | Purpose | Block production, tx ordering | Compute contribution proof |
 | Cycle time | ~3 seconds (block) | ~30 seconds (training round) |
 | Participants | 21 elected delegates | All registered workers |
-| Finality | Probabilistic (longest chain; GRANDPA planned) | Per-epoch aggregation |
+| Finality | GRANDPA (fixed devnet voter set; DPoS-rotated set planned) | Per-epoch aggregation |
 | Output | Authored block | Verified gradient commitment |
 
 ### Epoch Lifecycle
@@ -1119,7 +1119,7 @@ pub fn slash_amount(reason: SlashReason, stake: Balance) -> Balance {
 |---|---|---|
 | Blockchain framework | Substrate (Polkadot SDK) | Rust |
 | Smart contracts | ink! (native) + EVM pallet (Solidity) | Rust / Solidity |
-| Consensus | Aura slots over DPoS-elected authorities + longest-chain fork choice (probabilistic finality; GRANDPA planned) | Rust |
+| Consensus | Aura slots over DPoS-elected authorities + GRANDPA finality (fixed devnet voter set; DPoS-rotated set planned) | Rust |
 | VSS / commitments | Integer Commitments over QR_N (RSA group) + num-bigint | Rust |
 | NIZK proofs | Σ-protocols (Fiat-Shamir): Boudot range proof + shifted-base mod proof | Rust |
 | Gradient quantization | Fixed-point integer encoding (32-bit) | Python + Rust |
