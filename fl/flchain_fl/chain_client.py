@@ -34,6 +34,8 @@ class TaskRecord:
 class InMemoryChainClient:
     def __init__(self) -> None:
         self.tasks: dict[int, TaskRecord] = {}
+        self.aggregator_bonded = False
+        self.round_records: dict[tuple[int, int], dict[str, Any]] = {}
 
     def create_task(self, task_id: int, model_hash: str, **_: Any) -> None:
         self.tasks.setdefault(task_id, TaskRecord(task_id=task_id, model_hash=model_hash))
@@ -93,6 +95,44 @@ class InMemoryChainClient:
     def get_task_verification_profile(self, task_id: int) -> str:
         del task_id
         return "V1Norm"
+
+    def bond_aggregator(self) -> str:
+        if self.aggregator_bonded:
+            raise ValueError("aggregator is already bonded")
+        self.aggregator_bonded = True
+        return "bonded"
+
+    def record_round(
+        self,
+        task_id: int,
+        epoch: int,
+        *,
+        participant_set_hash: bytes,
+        transcript_hash: bytes,
+        aggregate_sketch_hash: bytes,
+        checkpoint_cid: bytes | str = b"",
+    ) -> str:
+        if not self.aggregator_bonded:
+            raise PermissionError("aggregator is not bonded")
+        if task_id not in self.tasks:
+            raise KeyError(f"task {task_id} is not registered")
+        if epoch > self.tasks[task_id].epoch:
+            raise ValueError("round epoch is in the future")
+        key = (int(task_id), int(epoch))
+        if key in self.round_records:
+            raise ValueError(f"round already recorded for task {task_id} epoch {epoch}")
+        self.round_records[key] = {
+            "aggregator": "in-memory",
+            "participant_set_hash": bytes(participant_set_hash),
+            "transcript_hash": bytes(transcript_hash),
+            "aggregate_sketch_hash": bytes(aggregate_sketch_hash),
+            "checkpoint_cid": checkpoint_cid.encode() if isinstance(checkpoint_cid, str) else bytes(checkpoint_cid),
+        }
+        return "recorded"
+
+    def get_round_record(self, task_id: int, epoch: int) -> dict[str, Any] | None:
+        record = self.round_records.get((int(task_id), int(epoch)))
+        return dict(record) if record is not None else None
 
     def wait_until_ready(self, timeout: float = 0.0, interval: float = 0.0) -> bool:
         del timeout, interval
@@ -457,6 +497,50 @@ class SubstrateRPCClient:
             call_params={"task_id": task_id},
         )
         return self._submit_call(call, keypair=self._signer)
+
+    def bond_aggregator(self) -> str:
+        """Reserve the aggregator bond, enabling record_round (signed)."""
+        call = self._substrate.compose_call(
+            call_module="TaskRegistry",
+            call_function="bond_aggregator",
+            call_params={},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def record_round(
+        self,
+        task_id: int,
+        epoch: int,
+        *,
+        participant_set_hash: bytes,
+        transcript_hash: bytes,
+        aggregate_sketch_hash: bytes,
+        checkpoint_cid: bytes | str = b"",
+    ) -> str:
+        """Anchor one aggregation round on-chain (signed, bonded aggregator).
+
+        Phase A of docs/AGGREGATOR_DECENTRALIZATION.md: the transcript /
+        participant-set / aggregate-sketch hashes come from the aggregator's
+        finalized V2 round result."""
+        cid = checkpoint_cid.encode() if isinstance(checkpoint_cid, str) else bytes(checkpoint_cid)
+        call = self._substrate.compose_call(
+            call_module="TaskRegistry",
+            call_function="record_round",
+            call_params={
+                "task_id": task_id,
+                "epoch": epoch,
+                "participant_set_hash": list(_normalize_hash32(participant_set_hash)),
+                "transcript_hash": list(_normalize_hash32(transcript_hash)),
+                "aggregate_sketch_hash": list(_normalize_hash32(aggregate_sketch_hash)),
+                "checkpoint_cid": list(cid),
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def get_round_record(self, task_id: int, epoch: int) -> dict[str, Any] | None:
+        """The anchored round record for (task, epoch), if any."""
+        result = self._query_value("TaskRegistry", "RoundRecords", [task_id, epoch])
+        return dict(result) if result is not None else None
 
     def list_pending_audits(self, task_id: int) -> list[dict[str, Any]]:
         """Pending probabilistic-audit requests for a task."""

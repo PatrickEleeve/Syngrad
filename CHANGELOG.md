@@ -6,6 +6,29 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Phase A: on-chain aggregation round anchoring (M2)
+
+First implementation phase of docs/AGGREGATOR_DECENTRALIZATION.md — the
+aggregate becomes a chain-visible claim by a bonded identity:
+
+- **task-registry pallet**: `bond_aggregator` reserves `MinAggregatorBond`
+  under the new `AGGREGATOR_RESERVE_ID` named reserve (future phases slash
+  it on proven misbehaviour); `record_round` lets a bonded aggregator anchor
+  exactly one `RoundRecord` per (task, epoch) — participant-set hash,
+  transcript hash, aggregate-sketch hash, checkpoint CID — with future
+  epochs, duplicates, unknown tasks and oversized CIDs rejected.
+  spec_version 6 → 7.
+- **Aggregator**: `_finalize_v2_round_locked` computes the anchor material
+  (participant hash over survivors, full aggregation-transcript hash,
+  aggregate-sketch hash) before round state is consumed; new
+  `GetRoundAnchor` RPC exposes it so the bonded operator can post the
+  record without the aggregator process holding a chain key.
+- **Chain client**: `bond_aggregator` / `record_round` / `get_round_record`
+  on both the substrate and in-memory backends; the in-memory backend
+  mirrors the pallet's gate semantics.
+- **`run_experiment.py --v2-loop`** posts and verifies the round record
+  every round before advancing the epoch.
+
 ### Aggregator decentralization design (M2)
 
 `docs/AGGREGATOR_DECENTRALIZATION.md` — the accepted design for removing
