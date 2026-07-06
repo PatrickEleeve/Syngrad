@@ -6,6 +6,27 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### First real model: WORKER_MODEL=mnist-cnn + scaling roadmap (M2)
+
+The worker daemon previously hardcoded a 9-parameter demo regressor; the
+model is now a deployment choice:
+
+- **`flchain_fl/model_zoo.py`**: `WORKER_MODEL` env selects the trainer —
+  `demo` (unchanged default) or `mnist-cnn`, a ~103k-parameter CNN. MNIST
+  loads from IDX files (plain or gzipped) under `MNIST_DATA_DIR`
+  (`scripts/fetch_mnist.py` downloads them); without data it falls back to
+  a deterministic, learnable synthetic MNIST-shaped task so containers and
+  CI never need network access. The V2 pipeline is unchanged — it flattens
+  whatever module the trainer holds (~1.6 MB masked upload per round at
+  this scale).
+- **`docs/SCALING.md`**: the anchor document for the end goal ("model
+  capacity grows with the network"): the three scaling axes (verification
+  already O(sketch_dim) and model-size independent; network → committee
+  aggregation; model → compressed updates + DiLoCo outer loop + real
+  sharding), the dense-delta bandwidth physics, the distributed-MoE thesis
+  for capacity ∝ network size, the structural-blocker checklist, and the
+  M2→M4 milestone ladder with today's practical limits.
+
 ### Multi-machine devnet deployment + 72h soak gate (M1)
 
 Tooling to take the devnet from one machine to 3+ real machines, and the
