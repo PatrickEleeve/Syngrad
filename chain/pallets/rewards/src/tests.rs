@@ -50,6 +50,8 @@ impl pallet_task_registry::Config for Test {
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
     type MinWorkerBond = ConstU128<1_000>;
+    type MinAggregatorBond = ConstU128<5_000>;
+    type MaxCheckpointCidLen = ConstU32<96>;
 }
 
 parameter_types! {
