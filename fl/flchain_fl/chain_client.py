@@ -624,6 +624,15 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
 
+    def prune_audit_results(self, task_id: int, *, before_epoch: int) -> str:
+        """Reclaim audit-result buffer slots for settled epochs (root)."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="prune_audit_results",
+            call_params={"task_id": task_id, "before_epoch": before_epoch},
+        )
+        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+
     def get_slash_count(self, worker_id: str) -> int:
         result = self._query_value(
             "Rewards", "SlashCount", [self._resolve_account_id(worker_id)]

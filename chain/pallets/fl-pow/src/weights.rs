@@ -33,6 +33,7 @@ pub trait WeightInfo {
     fn register_vrf_key() -> Weight;
     fn resolve_audit() -> Weight;
     fn prune_verified_commitments(entries: u32) -> Weight;
+    fn prune_audit_results(entries: u32) -> Weight;
     /// Weight of the `on_initialize` audit-resolution hook for up to `selections`
     /// pending audit selections at this block.
     fn on_initialize(selections: u32) -> Weight;
@@ -80,6 +81,14 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
             .saturating_add(Weight::from_parts(n.saturating_mul(10_000), 0))
     }
 
+    fn prune_audit_results(entries: u32) -> Weight {
+        let n = entries as u64;
+        // Retain scans the per-task buffer (up to `entries`) and rewrites it.
+        T::DbWeight::get()
+            .reads_writes(1, 1)
+            .saturating_add(Weight::from_parts(n.saturating_mul(10_000), 0))
+    }
+
     fn on_initialize(selections: u32) -> Weight {
         let n = selections as u64;
         // Takes the per-block selection list and, per selection, derives audit
@@ -108,6 +117,9 @@ impl WeightInfo for () {
         Weight::from_parts(20_000_000, 0)
     }
     fn prune_verified_commitments(_entries: u32) -> Weight {
+        Weight::from_parts(50_000_000, 0)
+    }
+    fn prune_audit_results(_entries: u32) -> Weight {
         Weight::from_parts(50_000_000, 0)
     }
     fn on_initialize(_selections: u32) -> Weight {

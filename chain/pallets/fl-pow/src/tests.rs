@@ -1294,3 +1294,54 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
         );
     });
 }
+
+#[test]
+fn prune_audit_results_reclaims_slots_for_settled_epochs() {
+    new_test_ext().execute_with(|| {
+        // AuditResults only ever appends in resolve_audit; without a drain
+        // path the bounded buffer fills and audit resolution bricks the task
+        // (observed live on the devnet at task epoch 74). Seed results across
+        // epochs directly and exercise the root-only prune extrinsic.
+        let result = |epoch: u32| crate::AuditResultData::<u64> {
+            worker: 1u64,
+            task_id: 0,
+            epoch,
+            shard_index: 0,
+            passed: true,
+            audit_score_bps: 10_000,
+            resolved_at: 5,
+        };
+        crate::AuditResults::<Test>::mutate(0, |entries| {
+            for epoch in [1u32, 1, 2, 3] {
+                entries.try_push(result(epoch)).expect("capacity");
+            }
+        });
+        assert_eq!(FlPow::audit_results(0).len(), 4);
+
+        // Root-only.
+        assert_noop!(
+            FlPow::prune_audit_results(RuntimeOrigin::signed(1), 0, 2),
+            sp_runtime::DispatchError::BadOrigin,
+        );
+
+        // Pruning before epoch 1 is a no-op.
+        assert_ok!(FlPow::prune_audit_results(RuntimeOrigin::root(), 0, 1));
+        assert_eq!(FlPow::audit_results(0).len(), 4);
+
+        // Pruning before epoch 2 removes both epoch-1 results.
+        assert_ok!(FlPow::prune_audit_results(RuntimeOrigin::root(), 0, 2));
+        let remaining: Vec<u32> = FlPow::audit_results(0)
+            .iter()
+            .map(|entry| entry.epoch)
+            .collect();
+        assert_eq!(remaining, vec![2, 3]);
+
+        // Pruning everything empties the buffer so resolve_audit can append.
+        assert_ok!(FlPow::prune_audit_results(RuntimeOrigin::root(), 0, 4));
+        assert_eq!(FlPow::audit_results(0).len(), 0);
+
+        // Untouched tasks are unaffected.
+        assert_ok!(FlPow::prune_audit_results(RuntimeOrigin::root(), 7, 100));
+        assert_eq!(FlPow::audit_results(7).len(), 0);
+    });
+}
