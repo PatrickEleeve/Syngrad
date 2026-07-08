@@ -229,3 +229,141 @@ def test_submit_call_retries_same_extrinsic_after_transport_failure():
     assert result == "0xdeadbeef"
     assert len(substrate.submitted_extrinsics) == 2
     assert substrate.submitted_extrinsics[0] is substrate.submitted_extrinsics[1]
+
+
+# === Socket-layer resilience: wedged websocket detection + reconnect ===
+
+
+class _WedgedSocketError(OSError):
+    """A recv timeout / broken pipe on a half-open socket — what a wedged
+    websocket raises once SubstrateRPCClient gives it a finite read timeout."""
+
+
+class _AlwaysWedgedSubstrate:
+    """Every query raises a stale-connection error (a permanently dead socket)."""
+
+    def query(self, *, module, storage_function, params):
+        raise _WedgedSocketError("timed out")
+
+
+class _HealthySubstrate:
+    """A fresh connection whose query succeeds — what a reconnect yields."""
+
+    def query(self, *, module, storage_function, params):
+        return _FakeValue({"avg_norm_quantized": 1})
+
+
+def test_is_stale_connection_error_detects_websocket_and_socket_errors():
+    from flchain_fl.chain_client import _is_stale_connection_error
+
+    # websocket-client's exception is NOT an OSError; it is matched by name so
+    # this module need not import websocket-client.
+    class WebSocketTimeoutException(Exception):
+        pass
+
+    assert _is_stale_connection_error(WebSocketTimeoutException("timed out"))
+    assert _is_stale_connection_error(BrokenPipeError())
+    assert _is_stale_connection_error(TimeoutError())
+    assert _is_stale_connection_error(ConnectionResetError())
+
+    # A stale error wrapped as the cause of another exception is still detected.
+    wrapped = RuntimeError("rpc failed")
+    wrapped.__cause__ = ConnectionResetError()
+    assert _is_stale_connection_error(wrapped)
+
+    # A plain logic error is not a transport failure.
+    assert not _is_stale_connection_error(ValueError("bad value"))
+
+
+def test_retry_rpc_reconnects_and_recovers_from_a_stale_socket():
+    healthy = _HealthySubstrate()
+    client = _make_test_client(_AlwaysWedgedSubstrate())
+    client._max_retries = 2
+
+    reconnects: list[bool] = []
+
+    def factory():
+        reconnects.append(True)
+        return healthy
+
+    client._connect_substrate = factory
+
+    # The first attempt hits the wedged socket and raises; the client rebuilds
+    # the connection and the retry succeeds — recovery WITHOUT a process restart.
+    result = client._query_value("FlPow", "WorkerRecords", ["5Alice"])
+
+    assert result == {"avg_norm_quantized": 1}
+    assert len(reconnects) == 1
+    assert client._substrate is healthy
+
+
+def test_retry_rpc_is_bounded_when_the_socket_stays_wedged():
+    client = _make_test_client(_AlwaysWedgedSubstrate())
+    client._max_retries = 3
+
+    reconnects: list[bool] = []
+
+    def factory():
+        reconnects.append(True)
+        return _AlwaysWedgedSubstrate()  # every reconnect is also wedged
+
+    client._connect_substrate = factory
+
+    # A permanently wedged connection must terminate (bounded by max_retries),
+    # never loop forever — the freeze this whole change exists to prevent.
+    with pytest.raises(ConnectionError):
+        client._query_value("FlPow", "WorkerRecords", ["5Alice"])
+
+    assert len(reconnects) == 3
+
+
+def test_retry_rpc_does_not_reconnect_on_a_non_connection_error():
+    substrate = _FlakySubstrate()  # raises RuntimeError once, then succeeds
+    client = _make_test_client(substrate)
+
+    reconnects: list[bool] = []
+    client._connect_substrate = lambda: (reconnects.append(True), substrate)[1]
+
+    result = client._query_value("FlPow", "WorkerRecords", ["5Alice"])
+
+    assert result == {"avg_norm_quantized": 1}
+    assert reconnects == []  # transient logic error: retried in place, no rebuild
+
+
+def test_build_ws_options_sets_finite_recv_timeout_and_keepalive(monkeypatch):
+    import socket
+
+    monkeypatch.delenv("CHAIN_WS_TIMEOUT_SECONDS", raising=False)
+    client = _make_test_client(_FlakySubstrate())
+
+    opts = client._build_ws_options()
+
+    assert opts["timeout"] > 0  # a recv can no longer block forever
+    assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in opts["sockopt"]
+
+
+def test_ws_recv_timeout_is_env_overridable(monkeypatch):
+    monkeypatch.setenv("CHAIN_WS_TIMEOUT_SECONDS", "12.5")
+    client = _make_test_client(_FlakySubstrate())
+
+    assert client._build_ws_options()["timeout"] == 12.5
+
+
+def test_connect_substrate_falls_back_when_ws_options_unsupported():
+    client = _make_test_client(_FlakySubstrate())
+    client._rpc_url = "ws://node:9944"
+    client._ws_options = {"timeout": 5}
+
+    calls: list[dict] = []
+
+    class _OldSubstrateInterface:
+        def __init__(self, url, **kwargs):
+            calls.append(kwargs)
+            if "ws_options" in kwargs:
+                raise TypeError("unexpected keyword argument 'ws_options'")
+
+    client._substrate_interface_cls = _OldSubstrateInterface
+    client._connect_substrate()
+
+    # Tried ws_options first, then fell back to a bare connection.
+    assert calls == [{"ws_options": {"timeout": 5}}, {}]

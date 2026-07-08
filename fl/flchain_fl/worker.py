@@ -33,6 +33,7 @@ from .data_loader import TorchDataLoader
 from .dp import DifferentialPrivacy, RDPAccountant
 from .gradient_quantizer import quantize_vector
 from .model_vector import flatten_state
+from .round_watchdog import RoundWatchdog
 from .secure_agg import (
     DHMaskingProtocol,
     PairwiseMaskingProtocol,
@@ -1541,6 +1542,19 @@ def main() -> int:
     round_interval_seconds = float(os.getenv("ROUND_INTERVAL_SECONDS", "0"))
     chain_ready_timeout = float(os.getenv("CHAIN_READY_TIMEOUT", "60"))
     aggregator_ready_timeout = float(os.getenv("AGGREGATOR_READY_TIMEOUT", "30"))
+    # Hard wall-clock bound on a single epoch round. The socket-layer timeout in
+    # SubstrateRPCClient is the primary defence (a wedged RPC now raises and the
+    # client reconnects); this watchdog is the backstop for any residual hang
+    # that no inner deadline can interrupt — it force-exits so the container
+    # restarts with a fresh connection. Defaults to 180s on the substrate
+    # backend and disabled (0) for the in-memory backend used by local tests.
+    round_watchdog_seconds = float(
+        os.getenv(
+            "FL_WORKER_ROUND_WATCHDOG_SECONDS",
+            "180" if chain_backend == "substrate" else "0",
+        )
+    )
+    round_watchdog = RoundWatchdog(round_watchdog_seconds)
 
     chain_client = _build_chain_client(config, chain_backend)
     if hasattr(chain_client, "wait_until_ready"):
@@ -1603,6 +1617,11 @@ def main() -> int:
     try:
         while max_rounds <= 0 or round_index < max_rounds:
             epoch = initial_epoch + round_index
+            # Arm the hard per-round deadline for the ENTIRE iteration body,
+            # including every chain RPC and aggregator call below. Disarmed
+            # before the idle inter-round sleep (and in the finally) so only
+            # in-round time is charged against it.
+            round_watchdog.arm(epoch=epoch)
 
             if aggregator_client is not None and registered_epoch != epoch:
                 registration = aggregator_client.register_worker(
@@ -1680,9 +1699,13 @@ def main() -> int:
             )
 
             round_index += 1
+            # Round finished: disarm before the idle interval so the sleep is
+            # not charged against the next round's deadline.
+            round_watchdog.disarm()
             if max_rounds <= 0 or round_index < max_rounds:
                 time.sleep(round_interval_seconds)
     finally:
+        round_watchdog.disarm()
         if aggregator_client is not None:
             aggregator_client.close()
 
