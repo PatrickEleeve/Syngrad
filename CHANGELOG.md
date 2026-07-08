@@ -6,6 +6,17 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Devnet peer self-healing — reserved nodes (fix)
+
+`gen_deployment.py` now emits `--reserved-nodes` (persistent, continuously
+redialed peers, exempt from peer-slot limits) for every other host alongside
+`--bootnodes` (startup discovery only). A validator link dropped after a
+transient ban — e.g. the clock-skew bans seen on the heterogeneous
+macOS+Windows fleet — previously never re-formed, stranding the node at a
+reduced peer count (the "machine-b stuck at peers=1" symptom). Reserved is
+additive; `--reserved-only` is intentionally not set. Applying it requires
+regenerating each host `.env` and restarting the nodes.
+
 ### Worker RPC resilience — bound wedged websockets (fix)
 
 The FL worker could freeze silently for tens of minutes when its node's

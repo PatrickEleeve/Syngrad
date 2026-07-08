@@ -73,10 +73,20 @@ This writes, per host:
 
 - `deploy/<host>/node.key` — a unique ed25519 libp2p node key (mode 0600);
 - `deploy/<host>/.env` — chain spec, authority flag, `--node-key-file`,
-  `--bootnodes` multiaddrs of every **other** host (peer ids are derived
-  locally from the generated keys, so no start-once bootstrap step),
-  role profiles, the shared `AGGREGATOR_AUTH_TOKEN`, and per-worker dev
-  signer accounts;
+  `--bootnodes` **and** `--reserved-nodes` multiaddrs of every **other** host
+  (peer ids are derived locally from the generated keys, so no start-once
+  bootstrap step), role profiles, the shared `AGGREGATOR_AUTH_TOKEN`, and
+  per-worker dev signer accounts;
+
+> **Peer resilience.** `--bootnodes` only seeds discovery at startup; a link
+> that drops later (e.g. after a transient ban) is not redialed and the node
+> can sit at a reduced peer count (the "machine-b stuck at peers=1" symptom).
+> Every other host is therefore also declared a `--reserved-node` — a
+> persistent peer Substrate continuously redials and exempts from peer-slot
+> limits — so the fixed devnet mesh self-heals. Changing the reserved set
+> requires regenerating each `.env` and restarting the nodes. Because the
+> clock-skew bans that trigger this are worsened by drift on a heterogeneous
+> fleet, also run NTP/`w32time` on every machine.
 - `deploy/manifest.json` — names, addresses, peer ids (no secrets).
 
 Treat each host directory as secret material (the node key and the shared
