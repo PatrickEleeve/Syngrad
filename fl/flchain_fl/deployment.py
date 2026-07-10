@@ -5,7 +5,9 @@ devnet with `docker/docker-compose.host.yml`:
 
 - a unique libp2p node key per host (ed25519), with the peer id derived
   locally so every host's ``.env`` can list the *other* hosts as bootnode
-  multiaddrs — no chicken-and-egg "start once to learn the peer id" step;
+  *and* reserved-node multiaddrs — no chicken-and-egg "start once to learn
+  the peer id" step, and the fixed set is redialed persistently so a dropped
+  link self-heals;
 - the authority flag mapping onto the ``local`` chain spec's genesis Aura set
   (Alice / Bob / Charlie) for validator hosts;
 - role wiring: which host runs the aggregator, where workers point, and a
@@ -190,16 +192,30 @@ def build_deployment(
 
     for bundle in bundles:
         spec = bundle.spec
-        bootnodes = " ".join(
-            f"--bootnodes {_bootnode_multiaddr(other.spec, other.peer_id)}"
+        peer_multiaddrs = [
+            _bootnode_multiaddr(other.spec, other.peer_id)
             for other in bundles
             if other.spec.name != spec.name
-        )
+        ]
+        # ``--bootnodes`` only seeds initial peer discovery; Substrate does not
+        # keep redialing a bootnode whose link later drops. On a small fixed
+        # devnet a link lost to a transient ban (e.g. the clock-skew bans seen
+        # on the heterogeneous macOS+Windows fleet) or a partition then never
+        # re-forms, leaving the node stuck at a reduced peer count. Declaring
+        # every other host ``--reserved-nodes`` as well marks them PERSISTENT
+        # peers that Substrate continuously redials and exempts from peer-slot
+        # limits, so the fixed mesh self-heals. Reserved is ADDITIVE to
+        # bootnodes and we intentionally do NOT set ``--reserved-only`` (that
+        # would disable generic discovery and break if an address changes).
+        bootnodes = " ".join(f"--bootnodes {addr}" for addr in peer_multiaddrs)
+        reserved = " ".join(f"--reserved-nodes {addr}" for addr in peer_multiaddrs)
         extra_args = "--node-key-file /keys/node.key"
         if bundle.authority_flag:
             extra_args = f"{bundle.authority_flag} {extra_args}"
         if bootnodes:
             extra_args = f"{extra_args} {bootnodes}"
+        if reserved:
+            extra_args = f"{extra_args} {reserved}"
 
         profiles = []
         if spec.aggregator:
