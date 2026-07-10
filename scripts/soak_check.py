@@ -32,13 +32,17 @@ from flchain_fl.soak import collect_sample, evaluate_soak, load_samples  # noqa:
 def _cmd_collect(args: argparse.Namespace) -> int:
     from flchain_fl.chain_client import SubstrateRPCClient
 
-    client = SubstrateRPCClient(
-        args.rpc,
-        signer_uri=args.signer,
-        sudo_uri=args.signer,
-        auto_seal=False,
-    )
-    client.wait_until_ready(timeout=60)
+    def build_client():
+        client = SubstrateRPCClient(
+            args.rpc,
+            signer_uri=args.signer,
+            sudo_uri=args.signer,
+            auto_seal=False,
+        )
+        client.wait_until_ready(timeout=60)
+        return client
+
+    client = build_client()
     out = Path(args.out)
     print(f"collecting every {args.interval}s -> {out} (Ctrl-C to stop)", flush=True)
     while True:
@@ -56,6 +60,18 @@ def _cmd_collect(args: argparse.Namespace) -> int:
             return 0
         except Exception as exc:  # noqa: BLE001 — a flaky poll must not end a 72h run
             print(f"sample failed (will retry): {exc}", file=sys.stderr, flush=True)
+            # A dead websocket never heals by retrying the same client (a
+            # node/aggregator restart leaves it broken-piped forever); rebuild
+            # the connection so the next sample has a chance.
+            try:
+                client = build_client()
+                print("rpc client reconnected", flush=True)
+            except Exception as reconnect_exc:  # noqa: BLE001
+                print(
+                    f"reconnect failed (will retry next tick): {reconnect_exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         try:
             time.sleep(max(0.0, args.interval - (time.monotonic() - started)))
         except KeyboardInterrupt:

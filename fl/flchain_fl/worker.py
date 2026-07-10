@@ -1758,37 +1758,61 @@ def main() -> int:
                         raise
                 registered_epoch = epoch
 
-            if task_profile == "V2Sketch":
-                result = worker.process_v2_training_round(
-                    trainer=trainer,
-                    shard_index=shard_index,
-                    epoch=epoch,
-                )
-            else:
-                result = worker.process_training_round(
-                    trainer=trainer,
-                    shard_index=shard_index,
-                    epoch=epoch,
-                )
+            try:
+                if task_profile == "V2Sketch":
+                    result = worker.process_v2_training_round(
+                        trainer=trainer,
+                        shard_index=shard_index,
+                        epoch=epoch,
+                    )
+                else:
+                    result = worker.process_training_round(
+                        trainer=trainer,
+                        shard_index=shard_index,
+                        epoch=epoch,
+                    )
 
-            if aggregator_client is not None:
-                aggregator_client.heartbeat(
-                    config.worker.worker_id,
-                    epoch,
-                    result.num_steps,
+                if aggregator_client is not None:
+                    aggregator_client.heartbeat(
+                        config.worker.worker_id,
+                        epoch,
+                        result.num_steps,
+                    )
+                    aggregator_client.submit_masked_gradient(
+                        worker_id=config.worker.worker_id,
+                        task_id=config.chain.task_id,
+                        epoch=epoch,
+                        peer_worker_ids=peer_worker_ids,
+                        shard_index=shard_index,
+                        bundle=result.bundle,
+                        num_samples=result.num_samples,
+                        num_steps=result.num_steps,
+                        model_hash=config.chain.model_hash,
+                        v2_update=result.v2_update,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                # A single round's failure must not crash the process: exiting
+                # drops the worker until docker restarts it, and the restarted
+                # process — not knowing what it already submitted — re-submits
+                # and hits DuplicateCommitment, cascading into a restart burst
+                # (observed live on the devnet). Two cases:
+                #   * DuplicateCommitment (fl-pow error 0x1e): this worker
+                #     already submitted for ``epoch`` (e.g. just before a
+                #     restart); mark the epoch done and wait for it to advance.
+                #   * anything else (submit timeout, aggregator hiccup): log
+                #     and retry the next iteration at the live chain epoch.
+                msg = str(exc)
+                if "0x1e" in msg or "duplicatecommitment" in msg.lower():
+                    last_processed_epoch = epoch
+                print(
+                    json.dumps(
+                        {"event": "round_error", "epoch": epoch, "error": msg[:200]}
+                    ),
+                    flush=True,
                 )
-                aggregator_client.submit_masked_gradient(
-                    worker_id=config.worker.worker_id,
-                    task_id=config.chain.task_id,
-                    epoch=epoch,
-                    peer_worker_ids=peer_worker_ids,
-                    shard_index=shard_index,
-                    bundle=result.bundle,
-                    num_samples=result.num_samples,
-                    num_steps=result.num_steps,
-                    model_hash=config.chain.model_hash,
-                    v2_update=result.v2_update,
-                )
+                round_watchdog.disarm()
+                time.sleep(max(round_interval_seconds, 3.0))
+                continue
 
             print(
                 json.dumps(
