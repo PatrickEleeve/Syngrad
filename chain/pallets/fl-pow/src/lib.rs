@@ -292,6 +292,11 @@ pub mod pallet {
             task_id: flchain_task_registry::TaskId,
             epoch: u32,
         },
+        AuditResultsPruned {
+            task_id: flchain_task_registry::TaskId,
+            before_epoch: u32,
+            removed: u32,
+        },
     }
 
     #[pallet::error]
@@ -652,6 +657,39 @@ pub mod pallet {
             ensure!(has_current_epoch_commitment, Error::<T>::EpochNotComplete);
             let epoch = flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id)?;
             Self::deposit_event(Event::TaskEpochAdvanced { task_id, epoch });
+            Ok(())
+        }
+
+        /// Prune audit results for `task_id` from epochs strictly before
+        /// `before_epoch`, reclaiming slots in the per-task `AuditResults`
+        /// buffer.
+        ///
+        /// `resolve_audit` only ever appends to the bounded per-task buffer;
+        /// once it fills, every audit resolution fails with
+        /// `TooManyAuditResults`, pending audits accumulate until
+        /// `TooManyPendingAudits`, and the task permanently rejects new
+        /// commitments — the FL pipeline deadlocks. Root-only: the off-chain
+        /// settlement driver must have already settled the epochs being pruned.
+        #[pallet::call_index(7)]
+        #[pallet::weight(T::WeightInfo::prune_audit_results(
+            T::MaxVerifiedCommitmentsPerTask::get()
+        ))]
+        pub fn prune_audit_results(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            before_epoch: u32,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            let removed = AuditResults::<T>::mutate(task_id, |entries| {
+                let before = entries.len();
+                entries.retain(|result| result.epoch >= before_epoch);
+                (before - entries.len()) as u32
+            });
+            Self::deposit_event(Event::AuditResultsPruned {
+                task_id,
+                before_epoch,
+                removed,
+            });
             Ok(())
         }
     }

@@ -184,6 +184,9 @@ class SettlementDriver:
         if task_id is not None:
             # The settled epoch's slots can be reclaimed; keep the current one.
             self._chain.prune_verified_commitments(task_id, before_epoch=epoch + 1)
+            # AuditResults is append-only on-chain; without this prune the
+            # buffer eventually fills and audit resolution deadlocks the task.
+            self._chain.prune_audit_results(task_id, before_epoch=epoch + 1)
         snapshot = SettlementSnapshot(epoch=epoch, contributions_recorded=0)
         for worker in workers or []:
             snapshot.reward_balances[worker] = self._chain.get_reward_balance(worker)
