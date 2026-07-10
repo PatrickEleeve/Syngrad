@@ -1042,6 +1042,16 @@ class SubstrateRPCClient:
         # A 0x-prefixed account id or a full-length SS58 address is used as-is.
         if worker_id.startswith("0x") or len(worker_id) >= 32:
             return worker_id
+        # A Substrate dev derivation path (``//Alice``) resolves to its
+        # well-known SS58 address — a pure public-key derivation, no secret is
+        # exposed. This lets read-only tooling (the soak collector sums rewards
+        # over ``--workers //Alice //Bob //Charlie``) target dev accounts by
+        # URI; without it those queries raised and the collector silently
+        # reported reward_total=0 for the whole run.
+        if worker_id.startswith("//"):
+            from substrateinterface import Keypair  # type: ignore[import-untyped]
+
+            return Keypair.create_from_uri(worker_id).ss58_address
         # Anything else (e.g. a human-readable label like "worker-0") cannot be
         # resolved to an on-chain account. Silently substituting ``self.account_id``
         # here would query/operate on the caller's OWN account instead of the
