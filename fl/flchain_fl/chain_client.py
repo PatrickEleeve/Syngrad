@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import os
+import socket
 import threading
 import time
 from typing import Any
@@ -139,6 +140,66 @@ class InMemoryChainClient:
         return True
 
 
+# === Socket-layer resilience for the Substrate websocket ===
+# Without an explicit read timeout, a half-open TCP connection (exactly what a
+# degraded single-peer node produces) leaves any chain RPC blocked forever
+# inside a C-level socket ``recv()``. The call never returns AND never raises,
+# so ``_retry_rpc``'s ``while True`` never advances and every outer polling
+# deadline is unreachable — the observed silent worker freeze. A finite recv
+# timeout converts that hang into a raised ``WebSocketTimeoutException`` that
+# ``_retry_rpc`` can catch, reconnect, and retry (recovering in-process, no
+# container restart). Override the recv timeout with ``CHAIN_WS_TIMEOUT_SECONDS``.
+_DEFAULT_WS_TIMEOUT_SECONDS = 30.0
+# TCP keepalive so a dead peer is also detected at the transport layer between
+# application reads. Best-effort: only the options the platform exposes are
+# applied (Linux has all three; the worker image is Linux).
+_WS_KEEPALIVE_IDLE_SECONDS = 30
+_WS_KEEPALIVE_INTERVAL_SECONDS = 10
+_WS_KEEPALIVE_PROBES = 3
+
+# Exception class names (matched anywhere in the MRO) that mean "the websocket
+# is stale and must be rebuilt before retrying". Matching by name avoids
+# importing websocket-client here — it is only a dependency of the optional
+# substrate backend — while still catching ``WebSocketTimeoutException`` /
+# ``WebSocketConnectionClosedException`` raised from deep inside
+# substrate-interface.
+_STALE_CONNECTION_EXC_NAMES = frozenset(
+    {
+        "WebSocketTimeoutException",
+        "WebSocketConnectionClosedException",
+        "WebSocketException",
+        "WebSocketBadStatusException",
+        "WebSocketPayloadException",
+        "ConnectionClosed",
+    }
+)
+
+
+def _is_stale_connection_error(exc: BaseException) -> bool:
+    """Whether ``exc`` (or a cause/context in its chain) means the websocket is
+    dead and the client must reconnect before retrying.
+
+    Covers both the OS/socket layer (``ConnectionError``, ``BrokenPipeError``,
+    ``TimeoutError``/``socket.timeout``, and generic ``OSError`` from a
+    half-open socket) and websocket-client's own exception hierarchy (matched
+    by class name so this module need not import websocket-client).
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        # ``OSError`` subsumes ConnectionError/BrokenPipeError/TimeoutError and
+        # ``socket.timeout``; on the RPC path any OS-level socket error is a
+        # transport failure worth reconnecting for.
+        if isinstance(current, (OSError, EOFError)):
+            return True
+        for klass in type(current).__mro__:
+            if klass.__name__ in _STALE_CONNECTION_EXC_NAMES:
+                return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 class SubstrateRPCClient:
     """Client for interacting with a Substrate-based FLChain node via JSON-RPC."""
 
@@ -184,8 +245,14 @@ class SubstrateRPCClient:
         self._nonce_lock = threading.Lock()
         self._cached_nonces: dict[str, int] = {}
 
+        # Keep the interface class + ws options so a wedged connection can be
+        # rebuilt in-process by ``_reconnect`` (see ``_retry_rpc``) without
+        # waiting for a container restart.
+        self._substrate_interface_cls = SubstrateInterface
+        self._ws_options = self._build_ws_options()
+
         try:
-            self._substrate = SubstrateInterface(url=rpc_url)
+            self._substrate = self._connect_substrate()
             self._signer = Keypair.create_from_uri(signer_uri)
             self._sudo_signer = Keypair.create_from_uri(effective_sudo_uri)
         except Exception as exc:
@@ -660,6 +727,15 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
 
+    def prune_audit_results(self, task_id: int, *, before_epoch: int) -> str:
+        """Reclaim audit-result buffer slots for settled epochs (root)."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="prune_audit_results",
+            call_params={"task_id": task_id, "before_epoch": before_epoch},
+        )
+        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+
     def get_slash_count(self, worker_id: str) -> int:
         result = self._query_value(
             "Rewards", "SlashCount", [self._resolve_account_id(worker_id)]
@@ -976,16 +1052,90 @@ class SubstrateRPCClient:
             "(use worker_id=None to target your own account)"
         )
 
+    def _build_ws_options(self) -> dict[str, Any]:
+        """Websocket options that bound a wedged connection at the socket layer.
+
+        substrate-interface forwards these into ``websocket.create_connection``
+        (websocket-client). ``timeout`` becomes the socket's read timeout, so a
+        ``recv()`` that would otherwise block forever on a half-open link raises
+        ``WebSocketTimeoutException`` after this many seconds — the raise that
+        lets ``_retry_rpc`` reconnect. ``sockopt`` enables TCP keepalive so a
+        dead peer is also detected between reads.
+        """
+        timeout = float(
+            os.getenv("CHAIN_WS_TIMEOUT_SECONDS", str(_DEFAULT_WS_TIMEOUT_SECONDS))
+        )
+        sockopt: list[tuple[int, int, int]] = []
+        so_keepalive = getattr(socket, "SO_KEEPALIVE", None)
+        if so_keepalive is not None:
+            sockopt.append((socket.SOL_SOCKET, so_keepalive, 1))
+        ipproto_tcp = getattr(socket, "IPPROTO_TCP", 6)
+        for opt_name, opt_value in (
+            ("TCP_KEEPIDLE", _WS_KEEPALIVE_IDLE_SECONDS),
+            ("TCP_KEEPINTVL", _WS_KEEPALIVE_INTERVAL_SECONDS),
+            ("TCP_KEEPCNT", _WS_KEEPALIVE_PROBES),
+        ):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                sockopt.append((ipproto_tcp, opt, opt_value))
+        options: dict[str, Any] = {}
+        if timeout > 0:
+            options["timeout"] = timeout
+        if sockopt:
+            options["sockopt"] = sockopt
+        return options
+
+    def _connect_substrate(self):
+        """Build a fresh ``SubstrateInterface`` with the resilience ws options.
+
+        Falls back to a bare connection if the installed substrate-interface
+        predates the ``ws_options`` keyword (pyproject pins only ``>=1.0``); the
+        worker's RoundWatchdog remains the backstop in that unlikely case.
+        """
+        try:
+            return self._substrate_interface_cls(
+                url=self._rpc_url, ws_options=self._ws_options
+            )
+        except TypeError:
+            return self._substrate_interface_cls(url=self._rpc_url)
+
+    def _reconnect(self) -> None:
+        """Tear down the wedged websocket and rebuild the connection.
+
+        Retrying on the SAME half-open socket would just time out (or re-raise)
+        again; a fresh ``SubstrateInterface`` re-runs the handshake so the next
+        ``_retry_rpc`` attempt has a live connection.
+        """
+        old = getattr(self, "_substrate", None)
+        if old is not None:
+            close = getattr(old, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - a dead socket may fail to close
+                    pass
+        self._substrate = self._connect_substrate()
+
     def _retry_rpc(self, operation: str, invoke):
         attempt = 0
         delay = self._initial_backoff_seconds
         while True:
             try:
                 return invoke()
-            except Exception:
+            except Exception as exc:
                 if attempt >= self._max_retries:
                     raise
                 attempt += 1
+                # A stale/half-open websocket never heals on its own: rebuild the
+                # connection before retrying so the next attempt runs against a
+                # fresh socket instead of re-blocking on (or re-raising from) the
+                # dead one. Non-connection failures retry on the same client, as
+                # before.
+                if _is_stale_connection_error(exc):
+                    try:
+                        self._reconnect()
+                    except Exception:  # noqa: BLE001 - retried on the next loop
+                        pass
                 if delay > 0:
                     self._sleep(delay)
                 delay = min(

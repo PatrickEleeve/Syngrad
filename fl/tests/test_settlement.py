@@ -15,6 +15,7 @@ class _FakeChain:
         self.contributions = []
         self.settled = []
         self.pruned = []
+        self.pruned_audit_results = []
 
     def list_pending_audits(self, task_id):
         return [e for e in self.pending if e["task_id"] == task_id]
@@ -36,6 +37,9 @@ class _FakeChain:
 
     def prune_verified_commitments(self, task_id, *, before_epoch):
         self.pruned.append((task_id, before_epoch))
+
+    def prune_audit_results(self, task_id, *, before_epoch):
+        self.pruned_audit_results.append((task_id, before_epoch))
 
     def get_reward_balance(self, worker):
         return 400
@@ -108,5 +112,8 @@ def test_settlement_records_only_target_epoch_and_prunes_settled():
     assert chain.settled == [{"epoch": 2, "max_recipients": 32}]
     # Prune keeps the epoch being settled? No: keeps only epochs > settled one.
     assert chain.pruned == [(7, 3)]
+    # Settled audit results are pruned too, so the append-only AuditResults
+    # buffer never fills and deadlocks resolve_audit.
+    assert chain.pruned_audit_results == [(7, 3)]
     assert snapshot.reward_balances["alice"] == 400
     assert snapshot.reputations["alice"] == 8000

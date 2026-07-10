@@ -77,6 +77,23 @@ def test_build_deployment_wires_bootnodes_authorities_and_roles():
     assert len(set(signers)) == 3
 
 
+def test_build_deployment_declares_the_fixed_set_as_reserved_peers():
+    # Every other host must appear as BOTH a bootnode (startup discovery) and a
+    # reserved node (persistent redial) so a link dropped after a transient ban
+    # self-heals instead of stranding the node at a reduced peer count.
+    bundles = build_deployment(_three_hosts())
+    for bundle in bundles:
+        args = bundle.env["FLCHAIN_NODE_EXTRA_ARGS"]
+        others = [b for b in bundles if b.spec.name != bundle.spec.name]
+        assert args.count("--bootnodes ") == len(others)
+        assert args.count("--reserved-nodes ") == len(others)
+        reserved_addrs = [seg.split()[0] for seg in args.split("--reserved-nodes ")[1:]]
+        for other in others:
+            assert any(other.peer_id in addr for addr in reserved_addrs)
+        # Generic discovery stays enabled: reserved is additive, not exclusive.
+        assert "--reserved-only" not in args
+
+
 def test_build_deployment_rejects_bad_topologies():
     with pytest.raises(ValueError, match="exactly one host"):
         build_deployment([HostSpec(name="solo", address="10.0.0.1")])

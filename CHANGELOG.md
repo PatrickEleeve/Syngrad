@@ -6,6 +6,40 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Devnet peer self-healing — reserved nodes (fix)
+
+`gen_deployment.py` now emits `--reserved-nodes` (persistent, continuously
+redialed peers, exempt from peer-slot limits) for every other host alongside
+`--bootnodes` (startup discovery only). A validator link dropped after a
+transient ban — e.g. the clock-skew bans seen on the heterogeneous
+macOS+Windows fleet — previously never re-formed, stranding the node at a
+reduced peer count (the "machine-b stuck at peers=1" symptom). Reserved is
+additive; `--reserved-only` is intentionally not set. Applying it requires
+regenerating each host `.env` and restarting the nodes.
+
+### Worker RPC resilience — bound wedged websockets (fix)
+
+The FL worker could freeze silently for tens of minutes when its node's
+websocket went TCP half-open (correlated with a degraded single-peer libp2p
+node): `SubstrateInterface` was created with no read timeout, so a chain RPC
+blocked forever inside a socket `recv()` that never raised, and `_retry_rpc`'s
+retry loop only advances on a *raised* exception. The container stayed
+"running" with `RestartCount=0`. Pure Python client change — no runtime
+upgrade.
+
+- **Socket layer** (`chain_client.py`): the websocket now gets a finite recv
+  timeout (`CHAIN_WS_TIMEOUT_SECONDS`, default 30s) plus TCP keepalive via
+  `ws_options`, so a wedged `recv()` raises `WebSocketTimeoutException`
+  instead of hanging forever. `_retry_rpc` detects stale-connection errors and
+  rebuilds `SubstrateInterface` before retrying, recovering in-process without
+  a container restart; non-connection errors retry in place as before.
+- **Backstop** (`round_watchdog.py` + `worker.py`): a `RoundWatchdog` bounds
+  each epoch round with a hard wall-clock deadline
+  (`FL_WORKER_ROUND_WATCHDOG_SECONDS`, default 180s on substrate; 0 disables
+  it for the in-memory backend). On expiry it force-exits (`EX_TEMPFAIL`) so
+  `restart: unless-stopped` yields a fresh process that resumes at the
+  chain-derived epoch with no double-submission.
+
 ### GRANDPA finality (M2)
 
 The chain now has provable finality instead of longest-chain probabilistic
