@@ -7,7 +7,10 @@ from flchain_fl.worker import (
     _allow_insecure_grpc_target,
     _env_flag,
     _int_to_bytes,
+    _is_dh_rekey_rejection,
     _public_params_from_proto,
+    _resolve_min_local_steps,
+    _resolve_round_epoch,
     _sign_vrf,
 )
 from flchain_fl.vss_prover import PublicParams
@@ -21,7 +24,8 @@ def _fake_params_proto(params: PublicParams) -> SimpleNamespace:
         lift_prime=params.lift_prime,
         crt_primes=list(params.crt_primes),
         threshold=params.threshold,
-        p_min=params.p_min,
+        # p_min travels as big-endian bytes on the wire (overflows uint64).
+        p_min=_int_to_bytes(params.p_min),
         randomness_bound_l=params.randomness_bound_l,
     )
 
@@ -40,6 +44,100 @@ def test_public_params_from_proto_validates_aggregator_params(monkeypatch):
     monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
     with pytest.raises(ValueError):
         _public_params_from_proto(proto)
+
+
+def test_public_params_from_proto_decodes_bytes_p_min_beyond_uint64():
+    demo = PublicParams.demo((59, 61, 67, 71), threshold=2)
+    proto = _fake_params_proto(demo)
+    big_p_min = 2**80 + 12345  # would overflow the old uint64 wire field
+    proto.p_min = _int_to_bytes(big_p_min)
+
+    adopted = _public_params_from_proto(proto)
+
+    assert adopted.p_min == big_p_min
+
+
+def test_public_params_from_proto_tolerates_legacy_int_p_min():
+    demo = PublicParams.demo((59, 61, 67, 71), threshold=2)
+    proto = _fake_params_proto(demo)
+    proto.p_min = demo.p_min  # older peers/tests pass a plain int
+
+    adopted = _public_params_from_proto(proto)
+
+    assert adopted.p_min == demo.p_min
+
+
+class _EpochChain:
+    """Chain-client stub exposing the task-epoch surface of the real backends."""
+
+    def __init__(self, epoch=3, error=None):
+        self._epoch = epoch
+        self._error = error
+
+    def get_task_epoch(self, task_id: int) -> int:
+        if self._error is not None:
+            raise self._error
+        return self._epoch
+
+
+def test_resolve_round_epoch_follows_chain_epoch():
+    # Heterogeneous hardware paces local counters differently; the on-chain
+    # task epoch is the shared source of truth for all workers.
+    assert _resolve_round_epoch(_EpochChain(epoch=7), task_id=1, fallback_epoch=42) == 7
+
+
+def test_resolve_round_epoch_falls_back_without_chain_epoch_support():
+    class NoEpochChain:
+        pass
+
+    assert _resolve_round_epoch(NoEpochChain(), task_id=1, fallback_epoch=5) == 5
+
+
+def test_resolve_round_epoch_falls_back_on_rpc_failure():
+    chain = _EpochChain(error=ConnectionError("node restarting"))
+    assert _resolve_round_epoch(chain, task_id=1, fallback_epoch=5) == 5
+
+
+def test_resolve_round_epoch_ignores_unstarted_chain_epoch():
+    assert _resolve_round_epoch(_EpochChain(epoch=0), task_id=1, fallback_epoch=5) == 5
+
+
+def test_resolve_round_epoch_uses_in_memory_backend_and_tracks_advance():
+    client = InMemoryChainClient()
+    client.create_task(1, model_hash="ab" * 32)
+    start = _resolve_round_epoch(client, task_id=1, fallback_epoch=99)
+
+    client.advance_task_epoch(1)
+
+    assert _resolve_round_epoch(client, task_id=1, fallback_epoch=99) == start + 1
+
+
+def test_resolve_min_local_steps_enforces_chain_difficulty():
+    class DifficultyChain:
+        def get_current_difficulty_k(self):
+            return 120
+
+    assert _resolve_min_local_steps(DifficultyChain(), configured_steps=50) == 120
+    # Configured steps above k are kept; the chain value is a floor, not a cap.
+    assert _resolve_min_local_steps(DifficultyChain(), configured_steps=200) == 200
+
+
+def test_resolve_min_local_steps_keeps_configured_steps_without_chain_support():
+    class NoDifficultyChain:
+        pass
+
+    class FailingDifficultyChain:
+        def get_current_difficulty_k(self):
+            raise ConnectionError("transient")
+
+    assert _resolve_min_local_steps(NoDifficultyChain(), configured_steps=50) == 50
+    assert _resolve_min_local_steps(FailingDifficultyChain(), configured_steps=50) == 50
+
+
+def test_is_dh_rekey_rejection_matches_aggregator_error():
+    assert _is_dh_rekey_rejection(RuntimeError("worker DH key share already registered"))
+    assert _is_dh_rekey_rejection(RuntimeError("ALREADY REGISTERED for epoch"))
+    assert not _is_dh_rekey_rejection(RuntimeError("epoch is outside retained session window"))
 
 
 def test_env_flag_only_accepts_explicit_truthy_values(monkeypatch):

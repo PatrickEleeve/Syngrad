@@ -1,0 +1,17 @@
+# Overlay: pin every host to ONE exported raw chain spec.
+#
+# WASM runtime builds are not reproducible across CPU architectures, so on a
+# mixed arm64/x86 fleet each host's natively built `--chain local` genesis has
+# a different hash and the nodes refuse to peer. Export the raw spec once on
+# one host, copy `local-raw.json` next to each host's .env, and start with:
+#
+#   FLCHAIN_CHAIN_SPEC=/spec/local-raw.json \
+#   docker compose -f flchain/docker/docker-compose.host.yml \
+#     -f flchain/docker/docker-compose.spec.yml --env-file .env up -d --build
+#
+# (or set FLCHAIN_CHAIN_SPEC in the .env). See docs/DEPLOYMENT.md.
+
+services:
+  node:
+    volumes:
+      - ./local-raw.json:/spec/local-raw.json:ro

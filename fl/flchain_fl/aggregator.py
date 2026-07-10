@@ -4,6 +4,7 @@ from concurrent import futures
 import hashlib
 import hmac
 from dataclasses import dataclass
+import json
 import os
 from threading import Lock
 import time
@@ -453,7 +454,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 generator_h=_int_to_bytes(self.public_params.generator_h),
                 crt_primes=list(self.public_params.crt_primes),
                 threshold=self.public_params.threshold,
-                p_min=self.public_params.p_min,
+                p_min=_int_to_bytes(self.public_params.p_min),
                 randomness_bound_l=self.public_params.randomness_bound_l,
                 lift_prime=self.public_params.lift_prime,
             ),
@@ -529,7 +530,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         "proof_worker does not match the registered worker identity",
                     )
             expected_shard = self._expected_shard_index(worker_record.assignment_index)
-            if request.commitment.shard_index != expected_shard:
+            if not self._shard_index_acceptable(request.commitment.shard_index, worker_record):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"commitment shard_index mismatch: expected {expected_shard}",
@@ -650,7 +651,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             if worker_record is None:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
             expected_shard = self._expected_shard_index(worker_record.assignment_index)
-            if int(request.shard_index) != expected_shard:
+            if not self._shard_index_acceptable(request.shard_index, worker_record):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"chunk shard_index mismatch: expected {expected_shard}",
@@ -1025,7 +1026,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             if worker_record is None:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
             expected_shard = self._expected_shard_index(worker_record.assignment_index)
-            if int(opening.shard_index) != expected_shard:
+            if not self._shard_index_acceptable(opening.shard_index, worker_record):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"opening shard_index mismatch: expected {expected_shard}",
@@ -1269,7 +1270,25 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
             keys = self._public_keys_by_epoch.setdefault(request.epoch, {})
             if request.worker_id in keys and keys[request.worker_id] != request.dh_public_key:
-                context.abort(grpc.StatusCode.ALREADY_EXISTS, "worker DH key share already registered")
+                # A differing key means the worker restarted and lost its DH
+                # private key. Re-keying is safe only while no masked payload
+                # exists for this epoch: workers fetch peer keys at submission
+                # time (share_key is re-called inside submit_masked_gradient),
+                # so before the first submission no mask can reference the old
+                # key. After that, replacing the key would silently break mask
+                # cancellation for peers that already submitted.
+                if self._epoch_has_masked_payloads_locked(request.epoch):
+                    context.abort(grpc.StatusCode.ALREADY_EXISTS, "worker DH key share already registered")
+                print(
+                    json.dumps(
+                        {
+                            "event": "share_key_rekeyed",
+                            "worker_id": request.worker_id,
+                            "epoch": int(request.epoch),
+                        }
+                    ),
+                    flush=True,
+                )
             keys[request.worker_id] = request.dh_public_key
             peer_keys = {
                 worker_id: public_key
@@ -1557,6 +1576,29 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if shard is not None:
             return int(shard.shard_index)
         return assignment_index % max(1, len(self.public_params.crt_primes))
+
+    def _shard_index_acceptable(self, claimed: int, worker_record) -> bool:
+        """Whether a worker-declared shard index passes coordination checks.
+
+        The aggregator's own assignment is registration-order based, while the
+        on-chain scheduler assigns by capability/reputation — on a multi-machine
+        devnet the two orderings disagree. With FLCHAIN_TRUST_WORKER_SHARD=1
+        the aggregator accepts any valid shard the worker declares; the chain's
+        verify_commitment remains the binding check for shard membership.
+        """
+        num_shards = max(1, len(self.public_params.crt_primes))
+        if os.getenv("FLCHAIN_TRUST_WORKER_SHARD", "0") == "1":
+            return 0 <= int(claimed) < num_shards
+        return int(claimed) == self._expected_shard_index(worker_record.assignment_index)
+
+    def _epoch_has_masked_payloads_locked(self, epoch: int) -> bool:
+        """Whether any masked submission or chunk exists for this epoch (any task)."""
+        epoch = int(epoch)
+        return any(
+            key[1] == epoch and payloads
+            for state in (self._submissions_by_round, self._chunks_by_round)
+            for key, payloads in state.items()
+        )
 
     def _verify_sketch_opening_or_abort(self, opening, context) -> None:
         vector_length = int(opening.vector_length or self._v2_vector_length or 0)

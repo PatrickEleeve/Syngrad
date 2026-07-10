@@ -150,7 +150,7 @@ message PublicParams {
   bytes generator_h = 3;                     // h ∈ QR_N, log_g(h) unknown
   repeated uint64 crt_primes = 4;           // {p_0, p_1, ..., p_n}
   uint32 threshold = 5;                     // T: reconstruction threshold
-  uint64 p_min = 6;                         // Reconstruction uniqueness bound
+  bytes p_min = 6;                          // Reconstruction uniqueness bound, big-endian (product of T primes overflows uint64)
   uint64 randomness_bound_l = 7;            // L: randomness bound
   uint64 lift_prime = 8;                    // p_0: secret-space modulus
 }
