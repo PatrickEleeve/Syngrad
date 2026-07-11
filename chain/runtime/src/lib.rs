@@ -3,8 +3,8 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::vec;
-use codec::{Decode, Encode};
+use codec::Encode;
+use flchain_aggregation as pallet_aggregation;
 use flchain_dpos as pallet_dpos;
 use flchain_fl_pow as pallet_fl_pow;
 use flchain_rewards as pallet_rewards;
@@ -12,7 +12,7 @@ use flchain_task_registry as pallet_task_registry;
 use frame_support::genesis_builder_helper;
 use frame_support::{
     construct_runtime, derive_impl, parameter_types,
-    traits::{ConstBool, ConstU8, ConstU16, ConstU32, ConstU64, ConstU128},
+    traits::{ConstBool, ConstU8, ConstU16, ConstU32, ConstU64, ConstU128, KeyOwnerProofSystem},
     weights::{ConstantMultiplier, IdentityFee},
 };
 use pallet_transaction_payment::{self, FungibleAdapter};
@@ -20,8 +20,8 @@ use sp_api::impl_runtime_apis;
 use sp_consensus_aura::sr25519::AuthorityId as AuraId;
 use sp_core::OpaqueMetadata;
 use sp_runtime::{
-    ApplyExtrinsicResult, MultiSignature, Perbill, generic,
-    traits::{BlakeTwo256, Block as BlockT, IdentifyAccount, Verify},
+    ApplyExtrinsicResult, MultiSignature, Perbill, generic, impl_opaque_keys,
+    traits::{BlakeTwo256, Block as BlockT, ConvertInto, IdentifyAccount, OpaqueKeys, Verify},
     transaction_validity::TransactionSource,
 };
 use sp_std::borrow::Cow;
@@ -56,12 +56,19 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 8,
+    spec_version: 11,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
     system_version: 1,
 };
+
+/// FL application-protocol version, independent of the Substrate
+/// `spec_version`. Carried in protobuf envelopes and (from M2 on) in every
+/// new signature / proof domain separator. Bump on any wire- or
+/// domain-incompatible FL-layer change; receivers must reject versions they
+/// do not support instead of guessing semantics from field shapes.
+pub const FL_PROTOCOL_VERSION: u32 = 1;
 
 #[cfg(feature = "std")]
 pub fn native_version() -> sp_version::NativeVersion {
@@ -76,111 +83,23 @@ parameter_types! {
     pub const AuditProbability: Perbill = Perbill::from_percent(5);
     pub const MaxNormDeviationMultiplier: u128 = 3;
     pub const MinCandidateStake: u128 = 1_000;
-    /// Aura slot duration: 3 000 ms per block.
-    pub const AuraSlotDurationMs: u64 = 3_000;
-    pub const BlocksPerEpoch: u32 = 200;
+    /// One session (= one chain epoch) is 200 blocks: ~10 min at 3 s blocks.
+    /// pallet-session drives the DPoS election at every boundary.
+    pub const SessionPeriod: u64 = 200;
+    pub const SessionOffset: u64 = 0;
+    /// GRANDPA equivocation reports stay actionable for 7 sessions
+    /// (1400 blocks). The DPoS unbonding delay must be >= this so an
+    /// equivocator cannot withdraw stake before the report lands.
+    pub const ReportLongevity: u64 = 1400;
 }
 
-// ---------------------------------------------------------------------------
-// Aura authority storage (without pallet-aura, to avoid frame-support 46 dep)
-//
-// We define a raw StorageValue that lives at the same key as pallet-aura would
-// use: twox_128("Aura") ++ twox_128("Authorities").  The chain-spec genesis
-// config patch can set this via `"aura": { "authorities": [...] }` once a
-// proper pallet-aura is integrated.  For now, dev and local-testnet presets
-// return the hardcoded well-known SR25519 keys via `aura_authorities_for_preset`.
-// ---------------------------------------------------------------------------
-
-/// Key type for Aura authoring keys (`*b"aura"`). Used by
-/// `SessionKeys::generate_session_keys` to place a fresh sr25519 key in the
-/// keystore so `author_rotateKeys` / `key insert --key-type aura` work.
-const AURA_KEY_TYPE: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"aura");
-
-struct AuraStoragePrefix;
-impl frame_support::traits::StorageInstance for AuraStoragePrefix {
-    const STORAGE_PREFIX: &'static str = "Authorities";
-    fn pallet_prefix() -> &'static str {
-        "Aura"
+// Session keys: one sr25519 Aura authoring key and one ed25519 GRANDPA
+// voter key per validator, rotated atomically at session boundaries.
+impl_opaque_keys! {
+    pub struct SessionKeys {
+        pub aura: Aura,
+        pub grandpa: Grandpa,
     }
-}
-
-type AuraAuthoritiesStorage = frame_support::storage::types::StorageValue<
-    AuraStoragePrefix,
-    frame_support::BoundedVec<AuraId, ConstU32<32>>,
-    frame_support::storage::types::ValueQuery,
->;
-
-// Well-known dev SR25519 public keys (from sp_keyring::Sr25519Keyring).
-// These are the keys that Substrate's `--alice`, `--bob` etc. flags load into
-// the node keystore, so Aura block authoring works out-of-the-box.
-const ALICE_SR25519: [u8; 32] = [
-    0xd4, 0x35, 0x93, 0xc7, 0x15, 0xfd, 0xd3, 0x1c, 0x61, 0x14, 0x1a, 0xbd, 0x04, 0xa9, 0x9f, 0xd6,
-    0x82, 0x2c, 0x85, 0x58, 0x85, 0x4c, 0xcd, 0xe3, 0x9a, 0x56, 0x84, 0xe7, 0xa5, 0x6d, 0xa2, 0x7d,
-];
-const BOB_SR25519: [u8; 32] = [
-    0x8e, 0xaf, 0x04, 0x15, 0x16, 0x87, 0x73, 0x63, 0x26, 0xc9, 0xfe, 0xa1, 0x7e, 0x25, 0xfc, 0x52,
-    0x87, 0x61, 0x37, 0x57, 0x42, 0x2a, 0x2a, 0xb9, 0x22, 0x00, 0x44, 0x51, 0x59, 0x53, 0x92, 0x17,
-];
-const CHARLIE_SR25519: [u8; 32] = [
-    0x90, 0xb5, 0xab, 0x20, 0x5c, 0x69, 0x74, 0xc9, 0xea, 0x84, 0x1b, 0xe6, 0x88, 0x86, 0x46, 0x33,
-    0xdc, 0x9c, 0xa8, 0xa3, 0x57, 0x84, 0x3e, 0xea, 0xcf, 0x23, 0x14, 0x64, 0x99, 0x65, 0xfe, 0x22,
-];
-
-fn aura_id(bytes: [u8; 32]) -> AuraId {
-    sp_core::sr25519::Public::from_raw(bytes).into()
-}
-
-fn aura_id_from_account(account: &AccountId) -> Option<AuraId> {
-    let raw: &[u8] = account.as_ref();
-    let bytes: [u8; 32] = raw.try_into().ok()?;
-    Some(aura_id(bytes))
-}
-
-// ---------------------------------------------------------------------------
-// GRANDPA finality (fixed devnet authority set — see docs/SCALING.md M2)
-//
-// Mirrors the hand-rolled Aura integration above: a raw StorageValue at the
-// key pallet-grandpa would use ("Grandpa"/"Authorities"), plus a hardcoded
-// dev fallback so keyring devnets finalize out of the box. The set is STATIC
-// (set_id stays 0, no authority-change digests): rotating the GRANDPA set
-// with DPoS elections is M3 work alongside verifier attestation.
-// ---------------------------------------------------------------------------
-
-/// Key type for GRANDPA voter keys (`*b"gran"`, ed25519).
-const GRANDPA_KEY_TYPE: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"gran");
-
-struct GrandpaStoragePrefix;
-impl frame_support::traits::StorageInstance for GrandpaStoragePrefix {
-    const STORAGE_PREFIX: &'static str = "Authorities";
-    fn pallet_prefix() -> &'static str {
-        "Grandpa"
-    }
-}
-
-type GrandpaAuthoritiesStorage = frame_support::storage::types::StorageValue<
-    GrandpaStoragePrefix,
-    frame_support::BoundedVec<(sp_consensus_grandpa::AuthorityId, u64), ConstU32<32>>,
-    frame_support::storage::types::ValueQuery,
->;
-
-// Well-known dev ED25519 public keys (from sp_keyring::Ed25519Keyring). These
-// are what `--alice`, `--bob`, `--charlie` load into the keystore under key
-// type `gran`, so keyring devnets finalize without provisioning.
-const ALICE_ED25519: [u8; 32] = [
-    0x88, 0xdc, 0x34, 0x17, 0xd5, 0x05, 0x8e, 0xc4, 0xb4, 0x50, 0x3e, 0x0c, 0x12, 0xea, 0x1a, 0x0a,
-    0x89, 0xbe, 0x20, 0x0f, 0xe9, 0x89, 0x22, 0x42, 0x3d, 0x43, 0x34, 0x01, 0x4f, 0xa6, 0xb0, 0xee,
-];
-const BOB_ED25519: [u8; 32] = [
-    0xd1, 0x7c, 0x2d, 0x78, 0x23, 0xeb, 0xf2, 0x60, 0xfd, 0x13, 0x8f, 0x2d, 0x7e, 0x27, 0xd1, 0x14,
-    0xc0, 0x14, 0x5d, 0x96, 0x8b, 0x5f, 0xf5, 0x00, 0x61, 0x25, 0xf2, 0x41, 0x4f, 0xad, 0xae, 0x69,
-];
-const CHARLIE_ED25519: [u8; 32] = [
-    0x43, 0x96, 0x60, 0xb3, 0x6c, 0x6c, 0x03, 0xaf, 0xaf, 0xca, 0x02, 0x7b, 0x91, 0x0b, 0x4f, 0xec,
-    0xf9, 0x98, 0x01, 0x83, 0x4c, 0x62, 0xa5, 0xe6, 0x00, 0x6f, 0x27, 0xd9, 0x78, 0xde, 0x23, 0x4f,
-];
-
-fn grandpa_id(bytes: [u8; 32]) -> sp_consensus_grandpa::AuthorityId {
-    sp_core::ed25519::Public::from_raw(bytes).into()
 }
 
 construct_runtime!(
@@ -193,6 +112,19 @@ construct_runtime!(
         TaskRegistry: pallet_task_registry,
         FlPow: pallet_fl_pow,
         Rewards: pallet_rewards,
+        // Consensus stack (M1). NOTE: Session genesis must build after
+        // Balances (candidate bonds) and Dpos (candidate set) — appending
+        // the consensus pallets here also keeps the existing call indices.
+        Timestamp: pallet_timestamp,
+        Authorship: pallet_authorship,
+        Session: pallet_session,
+        Historical: pallet_session::historical,
+        Aura: pallet_aura,
+        Grandpa: pallet_grandpa,
+        Offences: pallet_offences,
+        // M2: on-chain aggregation-round state machine (appended to keep
+        // existing pallet/call indices stable).
+        Aggregation: pallet_aggregation,
     }
 );
 
@@ -215,6 +147,10 @@ impl pallet_balances::Config for Runtime {
     // named reserves.
     type ReserveIdentifier = [u8; 8];
     type MaxReserves = ConstU32<8>;
+    // pallet-session 45 places a (zero) hold when session keys are set, so
+    // the runtime-level composite hold/freeze reasons must be wired up.
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type RuntimeFreezeReason = RuntimeFreezeReason;
 }
 
 parameter_types! {
@@ -237,11 +173,126 @@ impl pallet_sudo::Config for Runtime {
     type WeightInfo = ();
 }
 
+// ---------------------------------------------------------------------------
+// Consensus pallets (Timestamp / Authorship / Session / Aura / GRANDPA /
+// Offences). Aura + GRANDPA authorities rotate atomically with the DPoS
+// election through pallet-session; flchain-dpos is the SessionManager.
+// ---------------------------------------------------------------------------
+
+impl pallet_timestamp::Config for Runtime {
+    type Moment = u64;
+    type OnTimestampSet = Aura;
+    // Aura slot duration = 2 x MinimumPeriod = 3 000 ms (3 s blocks).
+    type MinimumPeriod = ConstU64<1_500>;
+    type WeightInfo = ();
+}
+
+impl pallet_aura::Config for Runtime {
+    type AuthorityId = AuraId;
+    type DisabledValidators = Session;
+    type MaxAuthorities = ConstU32<32>;
+    type AllowMultipleBlocksPerSlot = ConstBool<false>;
+    type SlotDuration = pallet_aura::MinimumPeriodTimesTwo<Runtime>;
+}
+
+impl pallet_authorship::Config for Runtime {
+    type FindAuthor = pallet_session::FindAccountFromAuthorIndex<Self, Aura>;
+    type EventHandler = ();
+}
+
+impl pallet_session::Config for Runtime {
+    type RuntimeEvent = RuntimeEvent;
+    type ValidatorId = AccountId;
+    type ValidatorIdOf = ConvertInto;
+    type ShouldEndSession = pallet_session::PeriodicSessions<SessionPeriod, SessionOffset>;
+    type NextSessionRotation = pallet_session::PeriodicSessions<SessionPeriod, SessionOffset>;
+    // The DPoS election is the validator-set source; the historical wrapper
+    // notes a merkle root of every session's validator set so GRANDPA
+    // key-ownership proofs can reach back `ReportLongevity` blocks.
+    type SessionManager = pallet_session::historical::NoteHistoricalRoot<Runtime, Dpos>;
+    type SessionHandler = <SessionKeys as OpaqueKeys>::KeyTypeIdProviders;
+    type Keys = SessionKeys;
+    type DisablingStrategy = ();
+    type WeightInfo = ();
+    // No deposit is charged for registering session keys: candidates already
+    // bond MinCandidateStake through the DPoS pallet.
+    type Currency = Balances;
+    type KeyDeposit = ConstU128<0>;
+}
+
+/// Unit full-identification: key-ownership proofs only need set membership;
+/// the slashable amount is looked up from the DPoS candidate bond at offence
+/// time (see `flchain_dpos::slash_offender`).
+pub struct UnitIdentificationOf;
+impl sp_runtime::traits::Convert<AccountId, Option<()>> for UnitIdentificationOf {
+    fn convert(_: AccountId) -> Option<()> {
+        Some(())
+    }
+}
+
+impl pallet_session::historical::Config for Runtime {
+    type RuntimeEvent = RuntimeEvent;
+    type FullIdentification = ();
+    type FullIdentificationOf = UnitIdentificationOf;
+}
+
+impl pallet_grandpa::Config for Runtime {
+    type RuntimeEvent = RuntimeEvent;
+    type WeightInfo = ();
+    type MaxAuthorities = ConstU32<32>;
+    type MaxNominators = ConstU32<0>;
+    // Set-id -> session mappings kept for equivocation report validation;
+    // must cover at least ReportLongevity / SessionPeriod sessions.
+    type MaxSetIdSessionEntries = ConstU64<168>;
+    type KeyOwnerProof = sp_session::MembershipProof;
+    type EquivocationReportSystem =
+        pallet_grandpa::EquivocationReportSystem<Self, Offences, Historical, ReportLongevity>;
+}
+
+impl pallet_offences::Config for Runtime {
+    type RuntimeEvent = RuntimeEvent;
+    type IdentificationTuple = pallet_session::historical::IdentificationTuple<Self>;
+    type OnOffenceHandler = Dpos;
+}
+
+// GRANDPA equivocation reports are submitted as unsigned (bare) extrinsics
+// from the node's offchain context.
+impl<LocalCall> frame_system::offchain::CreateTransactionBase<LocalCall> for Runtime
+where
+    RuntimeCall: From<LocalCall>,
+{
+    type Extrinsic = UncheckedExtrinsic;
+    type RuntimeCall = RuntimeCall;
+}
+
+impl<LocalCall> frame_system::offchain::CreateBare<LocalCall> for Runtime
+where
+    RuntimeCall: From<LocalCall>,
+{
+    fn create_bare(call: Self::RuntimeCall) -> Self::Extrinsic {
+        UncheckedExtrinsic::new_bare(call)
+    }
+}
+
+/// Candidates qualify for election only once their session keys are on
+/// record; otherwise pallet-session would silently drop them from the
+/// authority set it hands to Aura/GRANDPA.
+pub struct SessionKeyFilter;
+impl frame_support::traits::Contains<AccountId> for SessionKeyFilter {
+    fn contains(who: &AccountId) -> bool {
+        pallet_session::NextKeys::<Runtime>::contains_key(who)
+    }
+}
+
 impl pallet_dpos::Config for Runtime {
     type MaxCandidates = ConstU32<128>;
     type MaxActiveDelegates = ConstU32<21>;
     type MinCandidateStake = MinCandidateStake;
-    type BlocksPerEpoch = BlocksPerEpoch;
+    type SessionKeyRegistered = SessionKeyFilter;
+    // 7 sessions (1400 blocks) >= ReportLongevity: released bonds stay
+    // reserved (slashable) until every possible equivocation report expires.
+    type UnbondingDelayBlocks = ConstU32<1_400>;
+    type MaxUnbondingChunks = ConstU32<8>;
     type EpochObservers = (TaskRegistry, Rewards, FlPow);
     type StakeCurrency = Balances;
     type WeightInfo = pallet_dpos::weights::SubstrateWeight<Runtime>;
@@ -259,6 +310,49 @@ impl pallet_task_registry::Config for Runtime {
     // Aggregator bond backing on-chain round records (AGGREGATOR_RESERVE_ID).
     type MinAggregatorBond = ConstU128<5_000>;
     type MaxCheckpointCidLen = ConstU32<96>;
+    // Task creators must escrow at least this reward budget (TASK_RESERVE_ID);
+    // worker rewards are drawn from it, so tasks fund the rewards they emit.
+    type MinTaskRewardBudget = ConstU128<10_000>;
+    type MaxAggregators = ConstU32<16>;
+    // DEPRECATED (M2): rotation moved to the aggregation pallet's
+    // PhaseTimeoutBlocks; kept only for Config source-compatibility.
+    type RoundLeaderTimeoutBlocks = ConstU32<40>;
+}
+
+impl pallet_aggregation::Config for Runtime {
+    // The FL application-protocol version is part of every RoundContext
+    // domain separator.
+    type FlProtocolVersion = ConstU32<FL_PROTOCOL_VERSION>;
+    // A round is retried at most 4 times (4 leader rotations) before it
+    // closes and the cadence opens the next round.
+    type MaxAttemptsPerRound = ConstU32<4>;
+    // ~2 minutes at 3 s blocks per live phase before the permissionless
+    // crank may time an attempt out (matches the old rotation timeout).
+    type PhaseTimeoutBlocks = ConstU32<40>;
+    // Default target_round_interval_blocks between rounds (~30 s at 3 s
+    // blocks, the FL-PoW target round time); per-task override via
+    // `set_round_interval`.
+    type DefaultRoundIntervalBlocks = ConstU32<10>;
+    // Keep 2 rounds of history before permissionless pruning may reclaim
+    // outcomes/attempt history (aligned with fl-pow PruneRetentionEpochs).
+    type RetentionRounds = ConstU32<2>;
+    // TEMPORARY Phase-2 bridge until Phase 4 attestation: this runtime
+    // serves the devnet, so the genesis default allows unattested
+    // finalization. Production chain specs MUST set the aggregation
+    // genesis flag `allow_unattested_finalize: false`.
+    type AllowUnattestedFinalize = ConstBool<true>;
+}
+
+/// The audit committee is the active DPoS delegate set: validators double as
+/// the verification committee during early testnets (M4/M5 of the plan).
+pub struct DposAuditCommittee;
+impl pallet_fl_pow::AuditCommitteeProvider<AccountId> for DposAuditCommittee {
+    fn is_member(who: &AccountId) -> bool {
+        Dpos::active_delegates().contains(who)
+    }
+    fn member_count() -> u32 {
+        Dpos::active_delegates().len() as u32
+    }
 }
 
 impl pallet_fl_pow::Config for Runtime {
@@ -279,12 +373,34 @@ impl pallet_fl_pow::Config for Runtime {
     type WeightInfo = pallet_fl_pow::weights::SubstrateWeight<Runtime>;
     // Resolve audits 5 blocks after submission, folding several block hashes.
     type AuditEntropyDelayBlocks = ConstU32<5>;
+    // Verified commitments and audit verdicts feed the rewards pallet
+    // directly; Root contribution injection no longer exists.
+    type CommitmentObserver = Rewards;
+    type AuditCommittee = DposAuditCommittee;
+    type MaxAuditVotes = ConstU32<32>;
+    // Epochs settle quickly (operator loop); keep 2 rounds of history before
+    // permissionless pruning may reclaim the bounded buffers.
+    type PruneRetentionEpochs = ConstU32<2>;
+}
+
+/// Settlement gate wiring: V2 contributions for epoch E only settle once the
+/// aggregation round that aggregated epoch E is `Finalized`. The trait lives
+/// in flchain-rewards and the storage in flchain-aggregation; this runtime
+/// adapter keeps the two crates dependency-free of each other.
+pub struct AggregationRoundFinalized;
+impl pallet_rewards::RoundFinalizedProvider for AggregationRoundFinalized {
+    fn is_finalized(task_id: pallet_task_registry::TaskId, epoch: u32) -> bool {
+        Aggregation::is_epoch_round_finalized(task_id, epoch)
+    }
 }
 
 impl pallet_rewards::Config for Runtime {
     type MaxRewardRecipients = ConstU32<32>;
     type MaxSlashHistory = ConstU32<16>;
     type Currency = Balances;
+    // Reward units drawn from a task's escrow per verified commitment.
+    type BaseRewardPerCommitment = ConstU128<100>;
+    type RoundFinalized = AggregationRoundFinalized;
 }
 
 pub type Executive = frame_executive::Executive<
@@ -363,99 +479,53 @@ impl_runtime_apis! {
 
     impl sp_session::SessionKeys<Block> for Runtime {
         fn generate_session_keys(seed: Option<Vec<u8>>) -> Vec<u8> {
-            // This runtime does not integrate pallet-aura/pallet-session, so we
-            // cannot use `impl_opaque_keys!`. Generate the single Aura key
-            // directly in the keystore (key type `aura`) and return its
-            // SCALE-encoded public key, which is what `author_rotateKeys` and
-            // `key insert` round-trip through `decode_session_keys`.
-            let aura_public = sp_io::crypto::sr25519_generate(AURA_KEY_TYPE, seed.clone());
-            let grandpa_public = sp_io::crypto::ed25519_generate(GRANDPA_KEY_TYPE, seed);
-            let mut encoded = aura_public.encode();
-            encoded.extend(grandpa_public.encode());
-            encoded
+            SessionKeys::generate(seed)
         }
 
         fn decode_session_keys(
             encoded: Vec<u8>,
         ) -> Option<Vec<(Vec<u8>, sp_core::crypto::KeyTypeId)>> {
-            let mut input = &encoded[..];
-            let aura_public = sp_core::sr25519::Public::decode(&mut input).ok()?;
-            let mut keys = vec![(aura_public.encode(), AURA_KEY_TYPE)];
-            // Post-GRANDPA runtimes append the ed25519 voter key; accept the
-            // legacy single-key encoding for backwards compatibility.
-            if !input.is_empty() {
-                let grandpa_public = sp_core::ed25519::Public::decode(&mut input).ok()?;
-                keys.push((grandpa_public.encode(), GRANDPA_KEY_TYPE));
-            }
-            Some(keys)
+            SessionKeys::decode_into_raw_public_keys(&encoded)
         }
     }
 
     impl sp_consensus_grandpa::GrandpaApi<Block> for Runtime {
         fn grandpa_authorities() -> sp_consensus_grandpa::AuthorityList {
-            // Chain-spec / governance supplied set first.
-            let stored = GrandpaAuthoritiesStorage::get();
-            if !stored.is_empty() {
-                return stored.into_inner();
-            }
-            // Dev fallback: the keyring authorities, equal weight. Matches the
-            // `gran` keys `--alice`/`--bob`/`--charlie` load, so keyring
-            // devnets finalize without provisioning.
-            [ALICE_ED25519, BOB_ED25519, CHARLIE_ED25519]
-                .into_iter()
-                .map(|raw| (grandpa_id(raw), 1u64))
-                .collect()
+            Grandpa::grandpa_authorities()
         }
 
         fn current_set_id() -> sp_consensus_grandpa::SetId {
-            // The devnet GRANDPA set is static: no authority-change digests
-            // are ever emitted, so the set id never advances. Rotating the
-            // set with DPoS elections is M3 (see docs/SCALING.md).
-            0
+            Grandpa::current_set_id()
         }
 
         fn submit_report_equivocation_unsigned_extrinsic(
-            _equivocation_proof: sp_consensus_grandpa::EquivocationProof<
+            equivocation_proof: sp_consensus_grandpa::EquivocationProof<
                 <Block as BlockT>::Hash,
                 sp_runtime::traits::NumberFor<Block>,
             >,
-            _key_owner_proof: sp_consensus_grandpa::OpaqueKeyOwnershipProof,
+            key_owner_proof: sp_consensus_grandpa::OpaqueKeyOwnershipProof,
         ) -> Option<()> {
-            // Equivocation slashing for finality voters lands with the
-            // dynamic set (M3); a static dev set has nothing to slash.
-            None
+            let key_owner_proof = key_owner_proof.decode()?;
+            Grandpa::submit_unsigned_equivocation_report(equivocation_proof, key_owner_proof)
         }
 
         fn generate_key_ownership_proof(
             _set_id: sp_consensus_grandpa::SetId,
-            _authority_id: sp_consensus_grandpa::AuthorityId,
+            authority_id: sp_consensus_grandpa::AuthorityId,
         ) -> Option<sp_consensus_grandpa::OpaqueKeyOwnershipProof> {
-            None
+            Historical::prove((sp_consensus_grandpa::KEY_TYPE, authority_id))
+                .map(|p| p.encode())
+                .map(sp_consensus_grandpa::OpaqueKeyOwnershipProof::new)
         }
     }
 
     impl sp_consensus_aura::AuraApi<Block, AuraId> for Runtime {
         fn slot_duration() -> sp_consensus_aura::SlotDuration {
-            // 3-second blocks (3 000 ms per Aura slot).
-            sp_consensus_aura::SlotDuration::from_millis(AuraSlotDurationMs::get())
+            sp_consensus_aura::SlotDuration::from_millis(Aura::slot_duration())
         }
 
         fn authorities() -> Vec<AuraId> {
-            let elected = Dpos::active_delegates()
-                .iter()
-                .filter_map(aura_id_from_account)
-                .collect::<Vec<_>>();
-            if !elected.is_empty() {
-                return elected;
-            }
-
-            // Read from on-chain storage (set at genesis or updated via governance).
-            let stored = AuraAuthoritiesStorage::get();
-            if !stored.is_empty() {
-                return stored.into_inner();
-            }
-            // Last-resort dev fallback so a fresh single-node chain can author.
-            vec![aura_id(ALICE_SR25519)]
+            pallet_aura::Authorities::<Runtime>::get().into_inner()
         }
     }
 
@@ -471,7 +541,7 @@ impl_runtime_apis! {
         }
 
         fn preset_names() -> Vec<sp_genesis_builder::PresetId> {
-            vec![
+            alloc::vec![
                 String::from(sp_genesis_builder::DEV_RUNTIME_PRESET),
                 String::from(sp_genesis_builder::LOCAL_TESTNET_RUNTIME_PRESET),
             ]
@@ -491,34 +561,18 @@ fn preset_for_name(name: &sp_genesis_builder::PresetId) -> Option<Vec<u8>> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Genesis helpers: seed Aura authorities at chain start.
-// Called from chain_spec.rs via `with_genesis_config_patch`.
-// ---------------------------------------------------------------------------
-
-/// Initialise the on-chain Aura authority set for dev mode (single Alice node).
-#[cfg(feature = "std")]
-pub fn dev_aura_authorities() -> Vec<AuraId> {
-    vec![aura_id(ALICE_SR25519)]
-}
-
-/// Initialise the on-chain Aura authority set for local testnet (Alice + Bob + Charlie).
-#[cfg(feature = "std")]
-pub fn local_testnet_aura_authorities() -> Vec<AuraId> {
-    vec![
-        aura_id(ALICE_SR25519),
-        aura_id(BOB_SR25519),
-        aura_id(CHARLIE_SR25519),
-    ]
-}
-
 #[cfg(any(test, feature = "std"))]
 pub fn new_test_ext() -> sp_io::TestExternalities {
     use sp_runtime::BuildStorage;
-    frame_system::GenesisConfig::<Runtime>::default()
+    // Build the full runtime genesis (session/timestamp/aura/grandpa
+    // included) so pallets observe post-genesis-session state; start at
+    // block 1 like a live chain.
+    let mut ext: sp_io::TestExternalities = RuntimeGenesisConfig::default()
         .build_storage()
         .expect("runtime storage")
-        .into()
+        .into();
+    ext.execute_with(|| System::set_block_number(1));
+    ext
 }
 
 #[cfg(all(test, feature = "std"))]
@@ -526,11 +580,12 @@ mod tests {
     use frame_support::{assert_noop, assert_ok, traits::Currency};
 
     use super::{
-        AccountId, Balances, Dpos, FlPow, Rewards, RuntimeOrigin, TaskRegistry, new_test_ext,
+        AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, RuntimeOrigin, TaskRegistry,
+        new_test_ext,
     };
     use flchain_fl_pow::PublicParamsPayloadData;
     use flchain_privacy::PublicParams;
-    use flchain_rewards::{RewardRecipient, SlashReason};
+    use flchain_rewards::SlashReason;
     use flchain_task_registry::{CreateTaskParams, SketchConfig, VerificationProfile};
     use frame_support::BoundedVec;
 
@@ -563,15 +618,6 @@ mod tests {
                 alice.clone(),
                 1_000
             ));
-            assert_ok!(Rewards::distribute_rewards(
-                RuntimeOrigin::root(),
-                BoundedVec::try_from(vec![RewardRecipient {
-                    account: alice.clone(),
-                    amount: 250,
-                    contribution_score: 9_000,
-                }])
-                .expect("bounded reward vec"),
-            ));
             assert_ok!(Rewards::slash_account(
                 RuntimeOrigin::root(),
                 alice.clone(),
@@ -579,7 +625,7 @@ mod tests {
                 1,
             ));
 
-            assert!(Rewards::reward_balances(alice) < 1_250);
+            assert!(Rewards::reward_balances(alice) < 1_000);
         });
     }
 
@@ -628,14 +674,14 @@ mod tests {
             fund(&alice, 1_000_000);
 
             assert_ok!(TaskRegistry::register_worker(
-                RuntimeOrigin::signed(alice),
+                RuntimeOrigin::signed(alice.clone()),
                 48,
                 2_500,
                 9_500,
                 3,
             ));
             assert_ok!(TaskRegistry::create_task(
-                RuntimeOrigin::root(),
+                RuntimeOrigin::signed(alice),
                 CreateTaskParams {
                     epoch: 2,
                     model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
@@ -647,10 +693,87 @@ mod tests {
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(v2_sketch_config()),
                 },
+                10_000,
             ));
             assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
 
             assert_eq!(TaskRegistry::task_assignments(0).len(), 1);
+        });
+    }
+
+    #[test]
+    fn runtime_wires_aggregation_pallet() {
+        new_test_ext().execute_with(|| {
+            let alice = account(1);
+            let aggregator = account(4);
+            fund(&alice, 1_000_000);
+            fund(&aggregator, 1_000_000);
+
+            assert_ok!(TaskRegistry::register_worker(
+                RuntimeOrigin::signed(alice.clone()),
+                48,
+                2_500,
+                9_500,
+                3,
+            ));
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(alice.clone()),
+                CreateTaskParams {
+                    epoch: 1,
+                    model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                    parameter_count: 7_000_000_000,
+                    num_shards: 1,
+                    model_hash: [1u8; 32],
+                    min_train_steps: 50,
+                    crt_primes: BoundedVec::try_from(vec![59u64]).expect("crt primes"),
+                    verification_profile: VerificationProfile::V2Sketch,
+                    sketch_config: Some(v2_sketch_config()),
+                },
+                10_000,
+            ));
+            assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+            assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(
+                aggregator.clone()
+            )));
+
+            // Permissionless crank opens round 1; the single bonded
+            // aggregator leads it through to unattested finalization
+            // (dev-chain genesis default allows the Phase-2 bridge).
+            assert_ok!(Aggregation::crank_round(
+                RuntimeOrigin::signed(alice.clone()),
+                0
+            ));
+            assert_ok!(Aggregation::close_commits(
+                RuntimeOrigin::signed(aggregator.clone()),
+                0
+            ));
+            assert_ok!(Aggregation::finalize_seed(
+                RuntimeOrigin::signed(aggregator.clone()),
+                0
+            ));
+            assert_ok!(Aggregation::propose_aggregate(
+                RuntimeOrigin::signed(aggregator),
+                0,
+                [1u8; 32],
+                [2u8; 32],
+                [3u8; 32],
+                b"bafy-checkpoint".to_vec(),
+                [4u8; 32],
+            ));
+            assert_ok!(Aggregation::finalize_unattested(
+                RuntimeOrigin::signed(alice),
+                0
+            ));
+
+            let (round_id, cid) = Aggregation::canonical_checkpoint(0).expect("checkpoint");
+            assert_eq!(round_id, 1);
+            assert_eq!(cid.to_vec(), b"bafy-checkpoint".to_vec());
+            // The finalized round drove the training epoch forward.
+            assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 2);
+            // ... and recorded the epoch->round mapping the rewards
+            // settlement gate (RoundFinalizedProvider) reads.
+            assert!(Aggregation::is_epoch_round_finalized(0, 1));
+            assert!(!Aggregation::is_epoch_round_finalized(0, 2));
         });
     }
 
@@ -670,7 +793,7 @@ mod tests {
                 3,
             ));
             assert_ok!(TaskRegistry::create_task(
-                RuntimeOrigin::root(),
+                RuntimeOrigin::signed(alice.clone()),
                 CreateTaskParams {
                     epoch: 2,
                     model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
@@ -682,6 +805,7 @@ mod tests {
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(v2_sketch_config()),
                 },
+                10_000,
             ));
             assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
             assert_noop!(

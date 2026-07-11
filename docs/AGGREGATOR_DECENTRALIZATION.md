@@ -1,7 +1,17 @@
 # Aggregator Decentralization — Design Document (M2 → M3)
 
-Status: **design accepted for implementation**; phases A–B are M2/M3
-engineering items, phases C–D land with committee aggregation (M3).
+Status: **Phase A implemented** (round anchoring, bonded aggregators);
+**Phase C partially implemented** (spec_version 9): deterministic per-round
+leader election over the ordered bonded-aggregator registry
+(`TaskRegistry::selected_aggregator`), `record_round` gated to the selected
+leader, and permissionless timeout rotation (`rotate_aggregator`,
+`RoundLeaderTimeoutBlocks`). Still open from Phase C: stake×reputation
+weighting, on-chain endpoint discovery (workers still use a configured
+`AGGREGATOR_URL`; the sole bonded aggregator on a devnet is always the
+leader), and the slashing table below. Phase B (attestation) and Phase D
+(shard committees) are unimplemented. Related: sketch statuses
+(`record_epoch_sketch_status`) now require a bonded aggregator signature
+instead of Root, making them accountable claims.
 
 ## 1. Problem
 

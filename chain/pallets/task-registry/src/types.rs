@@ -142,35 +142,8 @@ pub struct ShardAssignmentData<AccountId> {
     pub priority: u32,
 }
 
-/// One aggregation round's on-chain anchor (Phase A of
-/// docs/AGGREGATOR_DECENTRALIZATION.md): a bonded aggregator's claim of who
-/// participated and what was aggregated, making wrong aggregates and
-/// censorship provable after the fact.
-#[derive(
-    Clone,
-    Eq,
-    PartialEq,
-    Encode,
-    Decode,
-    DecodeWithMemTracking,
-    MaxEncodedLen,
-    TypeInfo,
-    RuntimeDebug,
-)]
-pub struct RoundRecordData<AccountId, BlockNumber, Cid> {
-    /// Bonded aggregator identity that posted (and is accountable for) this round.
-    pub aggregator: AccountId,
-    /// Hash of the ordered participant (survivor) set.
-    pub participant_set_hash: ModelHash,
-    /// Hash of the full aggregation transcript (chunk payload hashes,
-    /// commitment refs, opening bytes, aggregate sketch).
-    pub transcript_hash: ModelHash,
-    /// Hash of the aggregate sketch values at the round's shared seed.
-    pub aggregate_sketch_hash: ModelHash,
-    /// Content id of the post-round global model checkpoint (e.g. IPFS CID).
-    pub checkpoint_cid: Cid,
-    pub submitted_at: BlockNumber,
-}
+// NOTE(M2): `RoundRecordData` migrated to the flchain-aggregation pallet
+// (superseded by `AggregateProposalData` inside the round state machine).
 
 pub type ModelSpec = ModelSpecData<Vec<u8>>;
 pub type TrainingTask = TrainingTaskData<Vec<u8>, Vec<u64>>;

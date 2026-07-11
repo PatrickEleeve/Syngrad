@@ -1,5 +1,8 @@
 [toolchain]
-channel = "1.93.0"
+# 1.93.0/1.94.0 ICE deterministically (check_mod_deathness) while compiling
+# the runtime for wasm32v1-none; 1.96+ fixed the ICE but its lld requires the
+# explicit --allow-undefined link-arg set in chain/runtime/build.rs.
+channel = "1.96.1"
 targets = ["wasm32-unknown-unknown", "wasm32v1-none"]
 components = ["rust-src", "rustfmt", "clippy"]
 profile = "minimal"

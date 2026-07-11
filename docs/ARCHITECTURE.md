@@ -61,8 +61,8 @@ chain/
 | Pallet | Responsibility | Key extrinsics |
 |---|---|---|
 | `fl-pow` | Accept and verify gradient commitments (VSS NIZKs) | `submit_commitment`, `set_public_params`, `update_worker_record` |
-| `task-registry` | Task lifecycle management, shard assignment | `create_task`, `assign_task`, `register_worker`, `complete_task` |
-| `rewards` | Compute rewards, slash misbehaving workers | `fund_account`, `distribute_rewards`, `slash_account` |
+| `task-registry` | Task lifecycle, shard assignment, aggregator registry & leader election | `create_task` (signed + reward escrow), `assign_task`, `register_worker`, `complete_task`, `bond_aggregator`, `record_round`, `rotate_aggregator` |
+| `rewards` | Escrow-funded rewards, slashing, reputation | `settle_epoch_rewards_batch` (permissionless crank), `record_epoch_sketch_status` (bonded aggregator), `fund_account` / `slash_account` (Root testnet tooling) |
 | `dpos` | Elect block-producing delegates | `register_candidate`, `run_election`, `rotate_slot` |
 
 ### Privacy Library (`privacy/`)
@@ -159,7 +159,7 @@ SecureAggregator                       (off-chain Python gRPC server)
 Rewards pallet                         (on-chain)
     │  Shapley value approximation (permutation sampling)
     │  R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
-    │  distribute_rewards / slash_account
+    │  settle_epoch_rewards_batch (pays from the task-escrow-funded pool)
     ▼
 Next epoch begins
 ```

@@ -1,0 +1,261 @@
+use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+use flchain_task_registry::{ModelHash, TaskId, VerificationProfile};
+use scale_info::TypeInfo;
+use sp_runtime::RuntimeDebug;
+
+/// Per-task, monotonically increasing aggregation-round counter. Independent
+/// of the chain (session) epoch and of the task-registry `task.epoch` training
+/// counter: a round may be retried (new `attempt`) or abandoned without ever
+/// producing a training epoch advance.
+pub type RoundId = u32;
+
+/// The on-chain round state machine (M2).
+///
+/// Happy path (Phase 2 scope):
+///   Open → CommitClosed → SeedFinalized → Attesting → Finalized → Settled
+///
+/// `OpeningsVerified` and `AggregateProposed` are reserved intermediate
+/// states: Phase 3 (vector binding) inserts opening verification between
+/// `SeedFinalized` and the proposal, and Phase 4 (attestation) splits the
+/// proposal from the attestation quorum. Until then `propose_aggregate`
+/// moves `SeedFinalized` directly to `Attesting`.
+///
+/// Failure branches:
+///   * `TimedOut`  — an attempt missed its phase deadline (recorded in the
+///     attempt history; the live state either retries or closes).
+///   * `Retrying`  — logical transition marker: a new attempt was opened
+///     after a timeout. The live state of the new attempt is `Open`; the
+///     failed attempt is archived as `TimedOut`.
+///   * `Challenged` / `Rejected` — reserved for Phase 4 challenge handling.
+///   * `Closed`    — the round exhausted `MaxAttemptsPerRound` and produced
+///     no finalized aggregate. Terminal.
+///
+/// States only move forward within an attempt; a retry opens a NEW attempt
+/// (fresh `Open` state, incremented `attempt`) and never resumes or rewrites
+/// the failed attempt's history.
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub enum RoundPhase {
+    Open,
+    CommitClosed,
+    SeedFinalized,
+    OpeningsVerified,
+    AggregateProposed,
+    Attesting,
+    Finalized,
+    Settled,
+    TimedOut,
+    Challenged,
+    Rejected,
+    Retrying,
+    Closed,
+}
+
+impl RoundPhase {
+    /// Phases in which the round is still being driven by the leader and is
+    /// therefore subject to the per-phase deadline / timeout crank.
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self,
+            RoundPhase::Open
+                | RoundPhase::CommitClosed
+                | RoundPhase::SeedFinalized
+                | RoundPhase::OpeningsVerified
+                | RoundPhase::AggregateProposed
+                | RoundPhase::Attesting
+        )
+    }
+
+    /// Terminal outcomes of a round (no further phase transitions except
+    /// Finalized → Settled bookkeeping).
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            RoundPhase::Finalized | RoundPhase::Settled | RoundPhase::Closed
+        )
+    }
+}
+
+/// The leader's aggregate proposal for one round attempt. Stored inside the
+/// round state on `propose_aggregate` and copied into the round outcome on
+/// finalization. `checkpoint_cid` becomes the task's canonical checkpoint
+/// pointer ONLY when the round reaches `Finalized`.
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct AggregateProposalData<Cid> {
+    /// Root of the ordered participant (survivor) set.
+    pub participant_root: ModelHash,
+    /// Root of the full aggregation transcript (chunk payload hashes,
+    /// commitment refs, opening bytes, aggregate sketch).
+    pub transcript_root: ModelHash,
+    /// Hash of the aggregate sketch values at the round's finalized seed.
+    pub aggregate_sketch_hash: ModelHash,
+    /// Content id of the post-round global model checkpoint (e.g. IPFS CID).
+    pub checkpoint_cid: Cid,
+    /// Hash of the data-availability manifest (S3/IPFS object list; Phase 6
+    /// fills in the manifest format, the binding commitment exists now).
+    pub da_manifest_hash: ModelHash,
+}
+
+/// Live state of a task's current round attempt.
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct RoundStateData<AccountId, BlockNumber, Cid> {
+    pub round_id: RoundId,
+    /// Attempt counter, starting at 1. Bumped by the timeout crank; each
+    /// attempt deterministically rotates the leader.
+    pub attempt: u32,
+    pub phase: RoundPhase,
+    /// Leader snapshot taken when the attempt was opened. Stable for the
+    /// attempt's lifetime even if the bonded-aggregator list changes.
+    pub leader: AccountId,
+    /// Block at which this attempt was opened.
+    pub opened_at: BlockNumber,
+    /// Deadline of the CURRENT phase; every successful transition resets it
+    /// to `now + PhaseTimeoutBlocks`. Once exceeded, `crank_round` may time
+    /// the attempt out.
+    pub phase_deadline: BlockNumber,
+    /// Block at which the round reached a terminal phase (used as the
+    /// baseline for the next round's `target_round_interval_blocks` cadence).
+    pub ended_at: Option<BlockNumber>,
+    /// Round randomness, set on `finalize_seed`.
+    pub seed: Option<[u8; 32]>,
+    /// The leader's proposal, set on `propose_aggregate`.
+    pub proposal: Option<AggregateProposalData<Cid>>,
+}
+
+/// Archived record of one failed attempt (bounded history per round).
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct AttemptRecordData<AccountId, BlockNumber> {
+    pub attempt: u32,
+    pub leader: AccountId,
+    /// The live phase the attempt had reached when it failed.
+    pub reached_phase: RoundPhase,
+    /// The failure classification (`TimedOut` today; `Challenged`/`Rejected`
+    /// from Phase 4).
+    pub final_phase: RoundPhase,
+    pub opened_at: BlockNumber,
+    pub closed_at: BlockNumber,
+}
+
+/// Terminal record of a round: `Finalized` (with the winning proposal, later
+/// marked `Settled`) or `Closed` (all attempts exhausted).
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct RoundOutcomeData<AccountId, BlockNumber, Cid> {
+    pub round_id: RoundId,
+    /// Attempt that produced this outcome.
+    pub attempt: u32,
+    pub leader: AccountId,
+    /// `Finalized`, `Settled` or `Closed`.
+    pub phase: RoundPhase,
+    pub proposal: Option<AggregateProposalData<Cid>>,
+    pub finalized_at: Option<BlockNumber>,
+    pub settled_at: Option<BlockNumber>,
+    pub ended_at: BlockNumber,
+    /// The task training epoch this round aggregated: `task.epoch` as
+    /// observed at finalize time (the finalize advanced the task into
+    /// `task_epoch + 1`). `None` for `Closed` rounds — they never advanced
+    /// an epoch. Mirrors the `FinalizedEpochRounds` index entry so pruning
+    /// can clean it up.
+    pub task_epoch: Option<u32>,
+}
+
+/// Domain-separation prefix for [`RoundContext::hash`]. Version-bump the
+/// suffix on any layout change of `RoundContext`.
+pub const ROUND_CONTEXT_DOMAIN: &[u8; 20] = b"FLCHAIN-ROUND-CTX-V1";
+
+/// Canonical signature / proof / seed domain for everything bound to one
+/// aggregation-round attempt (plan Phase 2 item 3).
+///
+/// Canonical encoding: plain SCALE encoding of the struct with the exact
+/// field order below (no lengths are implicit: all fields are fixed-size
+/// except none). The canonical binding hash is
+///
+///   blake2_256( "FLCHAIN-ROUND-CTX-V1" ‖ SCALE(RoundContext) )
+///
+/// where the 20 domain bytes are prepended raw (fixed-size array, no length
+/// prefix). Python reimplementations must reproduce this byte-for-byte;
+/// `verification_profile` encodes as the SCALE variant index of
+/// `flchain_task_registry::VerificationProfile` (V1Norm = 0x00,
+/// V2Sketch = 0x01).
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct RoundContext {
+    /// `FL_PROTOCOL_VERSION` of the runtime (NOT the Substrate spec_version).
+    pub protocol_version: u32,
+    /// Genesis block hash of the chain (cross-chain replay separation).
+    pub genesis_hash: [u8; 32],
+    pub task_id: TaskId,
+    pub round_id: RoundId,
+    pub attempt: u32,
+    pub shard_id: u16,
+    pub model_hash: ModelHash,
+    /// `SketchConfig::params_id` for V2 tasks; all-zero for V1.
+    pub params_id: [u8; 32],
+    pub verification_profile: VerificationProfile,
+}
+
+impl RoundContext {
+    /// Canonical blake2-256 binding hash (see the type-level docs for the
+    /// exact byte layout Python must reproduce).
+    pub fn hash(&self) -> [u8; 32] {
+        (ROUND_CONTEXT_DOMAIN, self).using_encoded(sp_io::hashing::blake2_256)
+    }
+}

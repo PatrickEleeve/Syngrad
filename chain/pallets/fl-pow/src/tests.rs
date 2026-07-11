@@ -69,6 +69,20 @@ impl flchain_task_registry::Config for Test {
     type MinWorkerBond = frame_support::traits::ConstU128<1_000>;
     type MinAggregatorBond = frame_support::traits::ConstU128<5_000>;
     type MaxCheckpointCidLen = frame_support::traits::ConstU32<96>;
+    type MinTaskRewardBudget = frame_support::traits::ConstU128<10_000>;
+    type MaxAggregators = ConstU32<8>;
+    type RoundLeaderTimeoutBlocks = ConstU32<10>;
+}
+
+/// Mock audit committee: accounts 90, 91 and 92.
+pub struct TestCommittee;
+impl crate::AuditCommitteeProvider<u64> for TestCommittee {
+    fn is_member(who: &u64) -> bool {
+        matches!(who, 90 | 91 | 92)
+    }
+    fn member_count() -> u32 {
+        3
+    }
 }
 
 parameter_types! {
@@ -91,6 +105,10 @@ impl crate::Config for Test {
     type AllowInsecureDemoParams = ConstBool<true>;
     type WeightInfo = ();
     type AuditEntropyDelayBlocks = ConstU32<1>;
+    type CommitmentObserver = ();
+    type AuditCommittee = TestCommittee;
+    type MaxAuditVotes = ConstU32<8>;
+    type PruneRetentionEpochs = ConstU32<2>;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
@@ -541,7 +559,7 @@ fn pallet_verifies_and_stores_commitments() {
             4,
         ));
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(1),
             CreateTaskParams {
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
@@ -553,6 +571,7 @@ fn pallet_verifies_and_stores_commitments() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
         assert_ok!(FlPow::set_public_params(
@@ -631,11 +650,12 @@ fn pallet_verifies_and_stores_commitments() {
         assert_eq!(FlPow::verified_commitments(0).len(), 1);
         assert_eq!(FlPow::verified_commitments(0)[0].submitted_at, 0);
 
-        // Finding A1: VerifiedCommitments has a root-only drain path so a
-        // long-running task can reclaim slots instead of bricking.
+        // Permissionless pruning is gated on the retention window: the task
+        // is at epoch 1 and the window is 2 epochs, so a signed prune of
+        // epochs < 2 is premature. Root may still prune in emergencies.
         assert_noop!(
             FlPow::prune_verified_commitments(RuntimeOrigin::signed(1), 0, 2),
-            sp_runtime::DispatchError::BadOrigin,
+            crate::Error::<Test>::RetentionNotElapsed,
         );
         // Pruning epochs strictly before the commitment's epoch (1) keeps it.
         assert_ok!(FlPow::prune_verified_commitments(
@@ -668,7 +688,7 @@ fn parent_hash_only_vrf_submission_is_rejected() {
             4,
         ));
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(1),
             CreateTaskParams {
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
@@ -680,6 +700,7 @@ fn parent_hash_only_vrf_submission_is_rejected() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
         assert_ok!(FlPow::set_public_params(
@@ -737,7 +758,7 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
             4,
         ));
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(1),
             CreateTaskParams {
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
@@ -749,6 +770,7 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
                 verification_profile: VerificationProfile::V2Sketch,
                 sketch_config: Some(sketch_config),
             },
+            10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
         assert_ok!(FlPow::set_public_params(
@@ -802,7 +824,7 @@ fn set_public_params_rejects_malformed_setup() {
         params.generator_h = params.generator_g.clone();
 
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(1),
             CreateTaskParams {
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
@@ -814,6 +836,7 @@ fn set_public_params_rejects_malformed_setup() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            10_000,
         ));
 
         assert_noop!(
@@ -892,7 +915,7 @@ fn epoch_transition_updates_current_difficulty() {
             4,
         ));
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(1),
             CreateTaskParams {
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
@@ -904,6 +927,7 @@ fn epoch_transition_updates_current_difficulty() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
         assert_ok!(FlPow::set_public_params(
@@ -1034,7 +1058,7 @@ fn duplicate_submission_is_rejected() {
             4,
         ));
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(1),
             CreateTaskParams {
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
@@ -1046,6 +1070,7 @@ fn duplicate_submission_is_rejected() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
         assert_ok!(FlPow::set_public_params(
@@ -1131,7 +1156,7 @@ fn duplicate_submission_is_rejected() {
 }
 
 #[test]
-fn audit_resolution_moves_pending_request_to_results() {
+fn audit_committee_threshold_vote_resolves_pending_audit() {
     new_test_ext().execute_with(|| {
         let pending = BoundedVec::try_from(vec![AuditRequestData {
             worker: 1u64,
@@ -1144,14 +1169,58 @@ fn audit_resolution_moves_pending_request_to_results() {
         .expect("bounded pending audit");
         PendingAudits::<Test>::insert(7, pending);
 
-        assert_ok!(FlPow::resolve_audit(
-            RuntimeOrigin::root(),
+        // Non-committee accounts (including would-be Root operators using a
+        // regular key) cannot vote.
+        assert_noop!(
+            FlPow::vote_audit(RuntimeOrigin::signed(1), 7, 1u64, 3, 2, false, 8_750),
+            crate::Error::<Test>::NotCommitteeMember,
+        );
+        // Votes on non-existent audits are rejected.
+        assert_noop!(
+            FlPow::vote_audit(RuntimeOrigin::signed(90), 7, 1u64, 9, 2, false, 8_750),
+            crate::Error::<Test>::AuditNotFound,
+        );
+
+        // First vote (fail): below the ceil(2*3/3)=2 threshold, still pending.
+        assert_ok!(FlPow::vote_audit(
+            RuntimeOrigin::signed(90),
             7,
             1u64,
             3,
             2,
             false,
-            8_750,
+            8_700,
+        ));
+        assert_eq!(FlPow::pending_audits(7).len(), 1);
+
+        // The same member cannot vote twice.
+        assert_noop!(
+            FlPow::vote_audit(RuntimeOrigin::signed(90), 7, 1u64, 3, 2, false, 8_700),
+            crate::Error::<Test>::DuplicateAuditVote,
+        );
+
+        // A disagreeing vote does not resolve either.
+        assert_ok!(FlPow::vote_audit(
+            RuntimeOrigin::signed(91),
+            7,
+            1u64,
+            3,
+            2,
+            true,
+            9_900,
+        ));
+        assert_eq!(FlPow::pending_audits(7).len(), 1);
+
+        // Second fail vote reaches the threshold: the audit resolves as
+        // failed with the winning side's average score.
+        assert_ok!(FlPow::vote_audit(
+            RuntimeOrigin::signed(92),
+            7,
+            1u64,
+            3,
+            2,
+            false,
+            8_800,
         ));
 
         assert!(FlPow::pending_audits(7).is_empty());
@@ -1160,6 +1229,8 @@ fn audit_resolution_moves_pending_request_to_results() {
         assert_eq!(results[0].worker, 1u64);
         assert!(!results[0].passed);
         assert_eq!(results[0].audit_score_bps, 8_750);
+        // Vote storage is cleaned up on resolution.
+        assert!(FlPow::audit_votes((7, 1u64, 3, 2)).is_empty());
     });
 }
 
@@ -1177,7 +1248,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
             4,
         ));
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(1),
             CreateTaskParams {
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
@@ -1189,6 +1260,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            10_000,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
         assert_ok!(FlPow::set_public_params(
@@ -1292,6 +1364,19 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
             FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 99),
             crate::Error::<Test>::TaskNotFound,
         );
+
+        // The task is now at epoch 3, so epochs < 1 have passed the 2-epoch
+        // retention window and any signed account may prune them.
+        assert_ok!(FlPow::prune_verified_commitments(
+            RuntimeOrigin::signed(42),
+            0,
+            1
+        ));
+        // Epoch-1 data is still inside the retention window.
+        assert_noop!(
+            FlPow::prune_verified_commitments(RuntimeOrigin::signed(42), 0, 2),
+            crate::Error::<Test>::RetentionNotElapsed,
+        );
     });
 }
 
@@ -1318,10 +1403,11 @@ fn prune_audit_results_reclaims_slots_for_settled_epochs() {
         });
         assert_eq!(FlPow::audit_results(0).len(), 4);
 
-        // Root-only.
+        // Signed pruning requires an existing task (the retention gate reads
+        // the task's current epoch); no task 0 exists in this test.
         assert_noop!(
             FlPow::prune_audit_results(RuntimeOrigin::signed(1), 0, 2),
-            sp_runtime::DispatchError::BadOrigin,
+            crate::Error::<Test>::TaskNotFound,
         );
 
         // Pruning before epoch 1 is a no-op.

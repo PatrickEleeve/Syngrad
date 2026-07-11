@@ -32,6 +32,61 @@ pub use vrf::{
     construct_vrf_input, derive_vrf_output, encode_vrf_proof, evaluate, verify_vrf_proof,
 };
 
+/// Callback for downstream pallets (rewards) whenever FL-PoW produces an
+/// on-chain verified fact. This replaces the old flow where an off-chain
+/// operator mirrored these facts into the rewards pallet via Root extrinsics:
+/// contributions are now derived exclusively from verified chain state.
+pub trait FlPowObserver<AccountId> {
+    /// A commitment for (task, epoch, worker, shard) passed full on-chain
+    /// verification. Guaranteed unique per (worker, task, epoch, shard).
+    fn on_verified_commitment(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+        worker: &AccountId,
+        shard_index: u16,
+        num_samples: u32,
+        num_steps: u32,
+        requires_sketch: bool,
+    );
+
+    /// An audit for (task, epoch, worker, shard) reached a committee verdict.
+    fn on_audit_resolved(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+        worker: &AccountId,
+        passed: bool,
+    );
+}
+
+impl<AccountId> FlPowObserver<AccountId> for () {
+    fn on_verified_commitment(
+        _task_id: flchain_task_registry::TaskId,
+        _epoch: u32,
+        _worker: &AccountId,
+        _shard_index: u16,
+        _num_samples: u32,
+        _num_steps: u32,
+        _requires_sketch: bool,
+    ) {
+    }
+
+    fn on_audit_resolved(
+        _task_id: flchain_task_registry::TaskId,
+        _epoch: u32,
+        _worker: &AccountId,
+        _passed: bool,
+    ) {
+    }
+}
+
+/// Source of the audit committee that resolves probabilistic audits by
+/// threshold vote. The runtime wires this to the active DPoS delegate set
+/// (validators double as the verification committee during early testnets).
+pub trait AuditCommitteeProvider<AccountId> {
+    fn is_member(who: &AccountId) -> bool;
+    fn member_count() -> u32;
+}
+
 pub type BlobOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxProofBytes>;
 pub type GradientCommitmentOf<T> =
     GradientCommitmentData<<T as frame_system::Config>::AccountId, BlobOf<T>>;
@@ -83,9 +138,10 @@ pub mod pallet {
     use sp_std::vec::Vec;
 
     use super::{
-        AuditRequestOf, AuditResultOf, AuditSelectionOf, GradientCommitmentOf, PublicParamsOf,
-        VerificationContext, VerificationError, WorkerRecord, audit_submission_context_hash,
-        derive_delayed_audit_output, evaluate, validate_public_params_payload, verify_commitment,
+        AuditCommitteeProvider, AuditRequestOf, AuditResultOf, AuditSelectionOf, FlPowObserver,
+        GradientCommitmentOf, PublicParamsOf, VerificationContext, VerificationError, WorkerRecord,
+        audit_submission_context_hash, derive_delayed_audit_output, evaluate,
+        validate_public_params_payload, verify_commitment,
     };
     use crate::weights::WeightInfo;
 
@@ -146,6 +202,24 @@ pub mod pallet {
         /// `BlockHashCount` so the historical hashes are still available.
         #[pallet::constant]
         type AuditEntropyDelayBlocks: Get<u32>;
+
+        /// Downstream observer of verified commitments and audit verdicts
+        /// (wired to the rewards pallet in the runtime). Contributions are
+        /// derived from these on-chain facts; no Root injection path exists.
+        type CommitmentObserver: FlPowObserver<Self::AccountId>;
+
+        /// The committee whose threshold vote resolves probabilistic audits
+        /// (wired to the active DPoS delegate set in the runtime).
+        type AuditCommittee: AuditCommitteeProvider<Self::AccountId>;
+
+        /// Maximum recorded votes per pending audit.
+        #[pallet::constant]
+        type MaxAuditVotes: Get<u32>;
+
+        /// Epochs that must elapse past a task's current epoch before
+        /// permissionless pruning may reclaim that epoch's bounded storage.
+        #[pallet::constant]
+        type PruneRetentionEpochs: Get<u32>;
     }
 
     #[pallet::pallet]
@@ -188,6 +262,22 @@ pub mod pallet {
         Blake2_128Concat,
         u64,
         BoundedVec<AuditSelectionOf<T>, T::MaxVerifiedCommitmentsPerTask>,
+        ValueQuery,
+    >;
+
+    /// Committee votes on a pending audit, keyed by
+    /// (task, worker, epoch, shard). Each entry is (voter, passed, score_bps).
+    #[pallet::storage]
+    #[pallet::getter(fn audit_votes)]
+    pub type AuditVotes<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, flchain_task_registry::TaskId>,
+            NMapKey<Blake2_128Concat, T::AccountId>,
+            NMapKey<Blake2_128Concat, u32>, // epoch
+            NMapKey<Blake2_128Concat, u16>, // shard_index
+        ),
+        BoundedVec<(T::AccountId, bool, u16), T::MaxAuditVotes>,
         ValueQuery,
     >;
 
@@ -277,6 +367,14 @@ pub mod pallet {
             passed: bool,
             audit_score_bps: u16,
         },
+        AuditVoteCast {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            voter: T::AccountId,
+            passed: bool,
+        },
         DifficultyAdjusted {
             epoch: u32,
             previous_k: u32,
@@ -335,6 +433,15 @@ pub mod pallet {
         /// Epoch advancement requires at least one verified commitment in the
         /// task's current epoch.
         EpochNotComplete,
+        /// Audit votes may only be cast by current audit-committee members.
+        NotCommitteeMember,
+        /// The committee member already voted on this audit.
+        DuplicateAuditVote,
+        /// The per-audit vote buffer is full.
+        TooManyAuditVotes,
+        /// Permissionless pruning must wait for the retention window; only
+        /// epochs older than `task.epoch - PruneRetentionEpochs` may be pruned.
+        RetentionNotElapsed,
     }
 
     #[pallet::genesis_config]
@@ -523,6 +630,22 @@ pub mod pallet {
                 *range = Some((min_b.min(submission_block), max_b.max(submission_block)));
             });
 
+            // Derive the reward-side contribution directly from this verified
+            // on-chain fact. Uniqueness per (worker, task, epoch, shard) is
+            // guaranteed by the SubmittedCommitments dedup above.
+            T::CommitmentObserver::on_verified_commitment(
+                commitment.task_id,
+                commitment.epoch,
+                &who,
+                commitment.shard_index,
+                commitment.num_samples,
+                commitment.num_steps,
+                matches!(
+                    task.verification_profile,
+                    flchain_task_registry::VerificationProfile::V2Sketch
+                ),
+            );
+
             Self::deposit_event(Event::CommitmentVerified {
                 task_id: commitment.task_id,
                 worker: who,
@@ -552,9 +675,17 @@ pub mod pallet {
             Ok(())
         }
 
+        /// Cast a committee vote on a pending audit.
+        ///
+        /// Replaces the former Root-only `resolve_audit`: the audit verdict is
+        /// now a threshold decision of the audit committee (the active DPoS
+        /// delegate set). Each member re-executes the audited round off-chain
+        /// and votes; once `ceil(2c/3)` members agree on a verdict the audit
+        /// resolves, the result is recorded, and the rewards pallet is
+        /// notified. Root cannot forge an audit outcome.
         #[pallet::call_index(4)]
         #[pallet::weight(T::WeightInfo::resolve_audit())]
-        pub fn resolve_audit(
+        pub fn vote_audit(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
             worker: T::AccountId,
@@ -563,42 +694,75 @@ pub mod pallet {
             passed: bool,
             audit_score_bps: u16,
         ) -> DispatchResult {
-            ensure_root(origin)?;
-            let resolved_at = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
-            PendingAudits::<T>::try_mutate(task_id, |entries| -> DispatchResult {
-                let index = entries
-                    .iter()
-                    .position(|entry| {
-                        entry.worker == worker
-                            && entry.epoch == epoch
-                            && entry.shard_index == shard_index
-                    })
-                    .ok_or(Error::<T>::AuditNotFound)?;
-                let _ = entries.remove(index);
-                Ok(())
-            })?;
-            AuditResults::<T>::try_mutate(task_id, |entries| {
-                entries
-                    .try_push(AuditResultOf::<T> {
-                        worker: worker.clone(),
-                        task_id,
-                        epoch,
-                        shard_index,
-                        passed,
-                        audit_score_bps,
-                        resolved_at,
-                    })
-                    .map_err(|_| Error::<T>::TooManyAuditResults)
-            })?;
-            Self::deposit_event(Event::AuditResolved {
+            let voter = ensure_signed(origin)?;
+            ensure!(
+                T::AuditCommittee::is_member(&voter),
+                Error::<T>::NotCommitteeMember
+            );
+            // The audit must actually be pending.
+            ensure!(
+                PendingAudits::<T>::get(task_id).iter().any(|entry| {
+                    entry.worker == worker
+                        && entry.epoch == epoch
+                        && entry.shard_index == shard_index
+                }),
+                Error::<T>::AuditNotFound
+            );
+
+            let key = (task_id, worker.clone(), epoch, shard_index);
+            let votes = AuditVotes::<T>::try_mutate(
+                &key,
+                |votes| -> Result<
+                    BoundedVec<(T::AccountId, bool, u16), T::MaxAuditVotes>,
+                    DispatchError,
+                > {
+                    ensure!(
+                        !votes.iter().any(|(existing, _, _)| existing == &voter),
+                        Error::<T>::DuplicateAuditVote
+                    );
+                    votes
+                        .try_push((voter.clone(), passed, audit_score_bps))
+                        .map_err(|_| Error::<T>::TooManyAuditVotes)?;
+                    Ok(votes.clone())
+                },
+            )?;
+            Self::deposit_event(Event::AuditVoteCast {
                 task_id,
-                worker,
+                worker: worker.clone(),
                 epoch,
                 shard_index,
+                voter,
                 passed,
-                audit_score_bps,
             });
-            Ok(())
+
+            // Threshold: ceil(2c/3) of the current committee.
+            let members = T::AuditCommittee::member_count().max(1);
+            let threshold = (2 * members).div_ceil(3).max(1);
+            let pass_votes = votes.iter().filter(|(_, p, _)| *p).count() as u32;
+            let fail_votes = votes.len() as u32 - pass_votes;
+
+            let verdict = if pass_votes >= threshold {
+                Some(true)
+            } else if fail_votes >= threshold {
+                Some(false)
+            } else {
+                None
+            };
+            let Some(final_passed) = verdict else {
+                return Ok(());
+            };
+
+            // Final score: average of the winning side's reported scores.
+            let (score_sum, score_count) = votes
+                .iter()
+                .filter(|(_, p, _)| *p == final_passed)
+                .fold((0u64, 0u64), |(sum, count), (_, _, score)| {
+                    (sum + *score as u64, count + 1)
+                });
+            let audit_score_bps = (score_sum / score_count.max(1)) as u16;
+
+            AuditVotes::<T>::remove(&key);
+            Self::finalize_audit(task_id, worker, epoch, shard_index, final_passed, audit_score_bps)
         }
 
         /// Prune verified commitments for `task_id` from epochs strictly before
@@ -607,8 +771,9 @@ pub mod pallet {
         ///
         /// Without a drain path the bounded per-task buffer fills across epochs
         /// and the task permanently rejects new commitments with
-        /// `TooManyVerifiedCommitments`. Root-only: the off-chain aggregator
-        /// must have already consumed the older epochs being pruned.
+        /// `TooManyVerifiedCommitments`. Permissionless once the retention
+        /// window has elapsed (`before_epoch + PruneRetentionEpochs <=
+        /// task.epoch`); Root may prune earlier in emergencies.
         #[pallet::call_index(5)]
         #[pallet::weight(T::WeightInfo::prune_verified_commitments(
             T::MaxVerifiedCommitmentsPerTask::get()
@@ -618,7 +783,7 @@ pub mod pallet {
             task_id: flchain_task_registry::TaskId,
             before_epoch: u32,
         ) -> DispatchResult {
-            ensure_root(origin)?;
+            Self::ensure_root_or_retention_elapsed(origin, task_id, before_epoch)?;
             let removed = VerifiedCommitments::<T>::mutate(task_id, |entries| {
                 let before = entries.len();
                 entries.retain(|commitment| commitment.epoch >= before_epoch);
@@ -668,8 +833,8 @@ pub mod pallet {
         /// once it fills, every audit resolution fails with
         /// `TooManyAuditResults`, pending audits accumulate until
         /// `TooManyPendingAudits`, and the task permanently rejects new
-        /// commitments — the FL pipeline deadlocks. Root-only: the off-chain
-        /// settlement driver must have already settled the epochs being pruned.
+        /// commitments — the FL pipeline deadlocks. Permissionless once the
+        /// retention window has elapsed; Root may prune earlier in emergencies.
         #[pallet::call_index(7)]
         #[pallet::weight(T::WeightInfo::prune_audit_results(
             T::MaxVerifiedCommitmentsPerTask::get()
@@ -679,7 +844,7 @@ pub mod pallet {
             task_id: flchain_task_registry::TaskId,
             before_epoch: u32,
         ) -> DispatchResult {
-            ensure_root(origin)?;
+            Self::ensure_root_or_retention_elapsed(origin, task_id, before_epoch)?;
             let removed = AuditResults::<T>::mutate(task_id, |entries| {
                 let before = entries.len();
                 entries.retain(|result| result.epoch >= before_epoch);
@@ -695,6 +860,74 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
+        /// Origin gate for pruning: Root always may; any signed account may
+        /// once the retention window has elapsed for `before_epoch`.
+        fn ensure_root_or_retention_elapsed(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            before_epoch: u32,
+        ) -> DispatchResult {
+            if ensure_root(origin.clone()).is_ok() {
+                return Ok(());
+            }
+            ensure_signed(origin)?;
+            let task =
+                flchain_task_registry::Pallet::<T>::tasks(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(
+                before_epoch.saturating_add(T::PruneRetentionEpochs::get()) <= task.epoch,
+                Error::<T>::RetentionNotElapsed
+            );
+            Ok(())
+        }
+
+        /// Record a committee-decided audit verdict: drop the pending audit,
+        /// append the result, and notify the rewards observer.
+        fn finalize_audit(
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            passed: bool,
+            audit_score_bps: u16,
+        ) -> DispatchResult {
+            let resolved_at = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
+            PendingAudits::<T>::try_mutate(task_id, |entries| -> DispatchResult {
+                let index = entries
+                    .iter()
+                    .position(|entry| {
+                        entry.worker == worker
+                            && entry.epoch == epoch
+                            && entry.shard_index == shard_index
+                    })
+                    .ok_or(Error::<T>::AuditNotFound)?;
+                let _ = entries.remove(index);
+                Ok(())
+            })?;
+            AuditResults::<T>::try_mutate(task_id, |entries| {
+                entries
+                    .try_push(AuditResultOf::<T> {
+                        worker: worker.clone(),
+                        task_id,
+                        epoch,
+                        shard_index,
+                        passed,
+                        audit_score_bps,
+                        resolved_at,
+                    })
+                    .map_err(|_| Error::<T>::TooManyAuditResults)
+            })?;
+            T::CommitmentObserver::on_audit_resolved(task_id, epoch, &worker, passed);
+            Self::deposit_event(Event::AuditResolved {
+                task_id,
+                worker,
+                epoch,
+                shard_index,
+                passed,
+                audit_score_bps,
+            });
+            Ok(())
+        }
+
         fn map_verification_error(error: VerificationError) -> Error<T> {
             match error {
                 VerificationError::InvalidPublicParams => Error::<T>::InvalidPublicParams,

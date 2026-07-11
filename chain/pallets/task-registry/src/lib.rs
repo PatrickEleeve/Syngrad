@@ -15,19 +15,13 @@ use sp_runtime::RuntimeDebug;
 pub use pallet::*;
 pub use scheduler::{assign_shards, worker_score};
 pub use types::{
-    ModelHash, ModelSpec, ModelSpecData, RoundRecordData, ShardAssignment, ShardAssignmentData,
-    SketchConfig, TaskId, TaskStatus, TrainingTask, TrainingTaskData, VerificationProfile,
-    WorkerCapability, WorkerCapabilityData,
+    ModelHash, ModelSpec, ModelSpecData, ShardAssignment, ShardAssignmentData, SketchConfig,
+    TaskId, TaskStatus, TrainingTask, TrainingTaskData, VerificationProfile, WorkerCapability,
+    WorkerCapabilityData,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
 pub type CrtPrimesOf<T> = BoundedVec<u64, <T as pallet::Config>::MaxCrtPrimes>;
-pub type CheckpointCidOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxCheckpointCidLen>;
-pub type RoundRecordOf<T> = RoundRecordData<
-    <T as frame_system::Config>::AccountId,
-    frame_system::pallet_prelude::BlockNumberFor<T>,
-    CheckpointCidOf<T>,
->;
 pub type TrainingTaskOf<T> = TrainingTaskData<ModelNameOf<T>, CrtPrimesOf<T>>;
 pub type WorkerCapabilityOf<T> = WorkerCapabilityData<<T as frame_system::Config>::AccountId>;
 pub type ShardAssignmentOf<T> = ShardAssignmentData<<T as frame_system::Config>::AccountId>;
@@ -37,10 +31,19 @@ pub type ShardAssignmentOf<T> = ShardAssignmentData<<T as frame_system::Config>:
 pub const WORKER_RESERVE_ID: [u8; 8] = *b"flworker";
 
 /// Named-reserve identifier for the aggregator bond (Phase A of
-/// docs/AGGREGATOR_DECENTRALIZATION.md). Round records may only be posted by
-/// accounts holding this bond, which future phases slash on proven
-/// misbehaviour (wrong aggregate, censorship, withholding).
+/// docs/AGGREGATOR_DECENTRALIZATION.md). Aggregation-round proposals (now in
+/// the flchain-aggregation pallet) may only be driven by accounts holding
+/// this bond, which future phases slash on proven misbehaviour (wrong
+/// aggregate, censorship, withholding). Bond custody stays here because the
+/// rewards pallet also gates on [`AggregatorBonds`].
 pub const AGGREGATOR_RESERVE_ID: [u8; 8] = *b"flaggreg";
+
+/// Named-reserve identifier for the task creator's reward escrow. The rewards
+/// pallet draws the per-commitment reward from this reserve (burning the
+/// creator's reserved funds as internal reward ledger entries are minted), so
+/// protocol rewards are always backed by task funding instead of being minted
+/// from nothing by a Root call.
+pub const TASK_RESERVE_ID: [u8; 8] = *b"fltaskrw";
 
 /// Balance type of the pallet's staking currency.
 pub type BalanceOf<T> = <<T as pallet::Config>::Currency as frame_support::traits::Currency<
@@ -67,11 +70,12 @@ pub mod pallet {
     use sp_std::vec::Vec;
 
     use super::{
-        AGGREGATOR_RESERVE_ID, CheckpointCidOf, CreateTaskParams, CrtPrimesOf, ModelHash,
-        ModelNameOf, ModelSpecData, RoundRecordData, RoundRecordOf, ShardAssignmentOf,
-        SketchConfig, TaskId, TaskStatus, TrainingTaskOf, VerificationProfile, WORKER_RESERVE_ID,
-        WorkerCapabilityOf, assign_shards,
+        AGGREGATOR_RESERVE_ID, CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData,
+        ShardAssignmentOf, SketchConfig, TASK_RESERVE_ID, TaskId, TaskStatus, TrainingTaskOf,
+        VerificationProfile, WORKER_RESERVE_ID, WorkerCapabilityOf, assign_shards,
     };
+    use super::BalanceOf;
+    use sp_runtime::traits::{SaturatedConversion, Saturating, Zero};
 
     const EPOCH_OBSERVER_TASK_LIMIT: u32 = 1;
 
@@ -113,16 +117,38 @@ pub mod pallet {
         #[pallet::constant]
         type MinWorkerBond: Get<super::BalanceOf<Self>>;
 
-        /// Bond an aggregator must reserve before it may post round records.
-        /// Reserved under [`AGGREGATOR_RESERVE_ID`]; future phases slash it on
-        /// proven wrong aggregates / censorship (Phase C of
-        /// docs/AGGREGATOR_DECENTRALIZATION.md).
+        /// Bond an aggregator must reserve before it may lead aggregation
+        /// rounds (flchain-aggregation pallet) or report sketch statuses
+        /// (rewards pallet). Reserved under [`AGGREGATOR_RESERVE_ID`];
+        /// future phases slash it on proven wrong aggregates / censorship
+        /// (Phase C of docs/AGGREGATOR_DECENTRALIZATION.md).
         #[pallet::constant]
         type MinAggregatorBond: Get<super::BalanceOf<Self>>;
 
-        /// Maximum length of a round record's checkpoint content id.
+        /// Maximum length of a checkpoint content id. Consumed by the
+        /// flchain-aggregation pallet (its `Config` supertraits this one)
+        /// for the aggregate-proposal / canonical-checkpoint CID bound.
         #[pallet::constant]
         type MaxCheckpointCidLen: Get<u32>;
+
+        /// Minimum reward budget a task creator must escrow at task creation.
+        /// Reserved under [`TASK_RESERVE_ID`]; the rewards pallet draws worker
+        /// rewards from this escrow, so tasks fund the rewards they emit.
+        #[pallet::constant]
+        type MinTaskRewardBudget: Get<super::BalanceOf<Self>>;
+
+        /// Maximum number of bonded aggregators in the ordered leader-election
+        /// registry.
+        #[pallet::constant]
+        type MaxAggregators: Get<u32>;
+
+        /// DEPRECATED (M2): leader-timeout rotation moved to the
+        /// flchain-aggregation pallet (`crank_round` bumps the round attempt,
+        /// which rotates the leader). Kept only so downstream `Config`
+        /// implementations (rewards mock, runtime) stay source-compatible;
+        /// remove at the next task-registry Config break.
+        #[pallet::constant]
+        type RoundLeaderTimeoutBlocks: Get<u32>;
     }
 
     #[pallet::pallet]
@@ -187,13 +213,31 @@ pub mod pallet {
     pub type AggregatorBonds<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, super::BalanceOf<T>>;
 
-    /// One anchored aggregation round per (task, epoch): the bonded
-    /// aggregator's accountable claim of participants, transcript, aggregate
-    /// sketch and checkpoint (Phase A of docs/AGGREGATOR_DECENTRALIZATION.md).
+    /// Ordered registry of bonded aggregators used for deterministic per-round
+    /// leader selection (M4: aggregator election & rotation).
     #[pallet::storage]
-    #[pallet::getter(fn round_records)]
-    pub type RoundRecords<T: Config> =
-        StorageDoubleMap<_, Blake2_128Concat, TaskId, Blake2_128Concat, u32, RoundRecordOf<T>>;
+    #[pallet::getter(fn aggregator_list)]
+    pub type AggregatorList<T: Config> =
+        StorageValue<_, BoundedVec<T::AccountId, T::MaxAggregators>, ValueQuery>;
+
+    /// Account that created (and funded) each task. Task-lifecycle calls
+    /// (`assign_task`, `complete_task`) accept this account or Root.
+    #[pallet::storage]
+    #[pallet::getter(fn task_creators)]
+    pub type TaskCreators<T: Config> = StorageMap<_, Blake2_128Concat, TaskId, T::AccountId>;
+
+    /// Remaining reward escrow per task, backed 1:1 by the creator's
+    /// [`TASK_RESERVE_ID`] named reserve. Drawn down by the rewards pallet as
+    /// verified commitments accrue.
+    #[pallet::storage]
+    #[pallet::getter(fn task_reward_escrow)]
+    pub type TaskRewardEscrow<T: Config> =
+        StorageMap<_, Blake2_128Concat, TaskId, super::BalanceOf<T>, ValueQuery>;
+
+    // NOTE(M2): `RoundLeaderRotation`, `TaskEpochStartedAt` and
+    // `RoundRecords` migrated to the flchain-aggregation pallet (testnet
+    // reset; no storage migration). Round anchoring is now the aggregation
+    // round state machine (`Rounds` / `RoundOutcomes` / `CanonicalCheckpoint`).
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -212,6 +256,8 @@ pub mod pallet {
         TaskCreated {
             task_id: TaskId,
             num_shards: u16,
+            creator: T::AccountId,
+            reward_budget: super::BalanceOf<T>,
         },
         TaskEpochAdvanced {
             task_id: TaskId,
@@ -232,10 +278,9 @@ pub mod pallet {
             account: T::AccountId,
             bond: super::BalanceOf<T>,
         },
-        RoundRecorded {
+        TaskRewardDrawn {
             task_id: TaskId,
-            epoch: u32,
-            aggregator: T::AccountId,
+            amount: super::BalanceOf<T>,
         },
     }
 
@@ -263,16 +308,14 @@ pub mod pallet {
         TaskNotAssignable,
         /// The task epoch counter would overflow.
         EpochOverflow,
-        /// Round records may only be posted by bonded aggregators.
-        AggregatorNotBonded,
         /// The account is already bonded as an aggregator.
         AggregatorAlreadyBonded,
-        /// A round record already exists for this (task, epoch).
-        RoundAlreadyRecorded,
-        /// The checkpoint content id exceeds MaxCheckpointCidLen.
-        CheckpointCidTooLong,
-        /// Round records may only target the task's current or past epochs.
-        RoundEpochInFuture,
+        /// The task creator could not reserve the required reward escrow.
+        InsufficientRewardBudget,
+        /// Only the task creator (or Root) may manage the task lifecycle.
+        NotTaskOwner,
+        /// The bonded-aggregator registry is full.
+        TooManyAggregators,
     }
 
     #[pallet::call]
@@ -364,13 +407,25 @@ pub mod pallet {
             Ok(())
         }
 
+        /// Create (and fund) a training task.
+        ///
+        /// Permissionless: any signed account may create a task, but it must
+        /// escrow `reward_budget` (>= `MinTaskRewardBudget`) under
+        /// [`TASK_RESERVE_ID`]. Worker rewards for this task are drawn from
+        /// that escrow by the rewards pallet, so the protocol never mints
+        /// rewards that nobody paid for.
         #[pallet::call_index(2)]
         #[pallet::weight(Weight::from_parts(20_000, 0))]
         pub fn create_task(
             origin: OriginFor<T>,
             params: CreateTaskParams<ModelNameOf<T>, CrtPrimesOf<T>>,
+            reward_budget: BalanceOf<T>,
         ) -> DispatchResult {
-            ensure_root(origin)?;
+            let creator = ensure_signed(origin)?;
+            ensure!(
+                reward_budget >= T::MinTaskRewardBudget::get(),
+                Error::<T>::InsufficientRewardBudget
+            );
             ensure!(params.num_shards > 0, Error::<T>::InvalidShardCount);
             ensure!(
                 params.num_shards as u32 <= T::MaxAssignmentsPerTask::get(),
@@ -392,6 +447,14 @@ pub mod pallet {
                     .map_err(|_| Error::<T>::TooManyPendingTasks)?;
                 Ok(())
             })?;
+            <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
+                &TASK_RESERVE_ID,
+                &creator,
+                reward_budget,
+            )
+            .map_err(|_| Error::<T>::InsufficientRewardBudget)?;
+            TaskCreators::<T>::insert(task_id, &creator);
+            TaskRewardEscrow::<T>::insert(task_id, reward_budget);
             NextTaskId::<T>::put(task_id.saturating_add(1));
 
             let task = super::TrainingTaskData {
@@ -415,6 +478,8 @@ pub mod pallet {
             Self::deposit_event(Event::TaskCreated {
                 task_id,
                 num_shards: params.num_shards,
+                creator,
+                reward_budget,
             });
             Ok(())
         }
@@ -422,7 +487,7 @@ pub mod pallet {
         #[pallet::call_index(3)]
         #[pallet::weight(Weight::from_parts(30_000, 0))]
         pub fn assign_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
-            ensure_root(origin)?;
+            Self::ensure_root_or_task_creator(origin, task_id)?;
 
             let mut task = Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
             ensure!(
@@ -454,7 +519,7 @@ pub mod pallet {
         #[pallet::call_index(4)]
         #[pallet::weight(Weight::from_parts(10_000, 0))]
         pub fn complete_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
-            ensure_root(origin)?;
+            Self::ensure_root_or_task_creator(origin, task_id)?;
 
             Tasks::<T>::try_mutate(task_id, |task| -> DispatchResult {
                 let task = task.as_mut().ok_or(Error::<T>::TaskNotFound)?;
@@ -472,12 +537,16 @@ pub mod pallet {
             Weight::from_parts(30_000, 0)
                 .saturating_mul(u64::from((*max_tasks).min(T::MaxAssignmentsPerTask::get()).max(1)))
         )]
+        /// Permissionless bounded assignment crank: anybody may push pending
+        /// tasks of `epoch` through the deterministic scheduler.
         pub fn auto_assign_epoch_tasks(
             origin: OriginFor<T>,
             epoch: u32,
             max_tasks: u32,
         ) -> DispatchResult {
-            ensure_root(origin)?;
+            if ensure_root(origin.clone()).is_err() {
+                ensure_signed(origin)?;
+            }
             Self::auto_assign_pending_tasks_bounded(epoch, max_tasks);
             Ok(())
         }
@@ -532,59 +601,21 @@ pub mod pallet {
                 bond,
             )
             .map_err(|_| Error::<T>::InsufficientBond)?;
+            AggregatorList::<T>::try_mutate(|list| -> DispatchResult {
+                list.try_push(who.clone())
+                    .map_err(|_| Error::<T>::TooManyAggregators)?;
+                Ok(())
+            })?;
             AggregatorBonds::<T>::insert(&who, bond);
             Self::deposit_event(Event::AggregatorBonded { account: who, bond });
             Ok(())
         }
 
-        /// Anchor one aggregation round on-chain: the bonded aggregator's
-        /// accountable claim of the participant set, transcript, aggregate
-        /// sketch and global-model checkpoint. Exactly one record per
-        /// (task, epoch); the bond backs the claim in future phases.
-        #[pallet::call_index(8)]
-        #[pallet::weight(Weight::from_parts(30_000, 0))]
-        pub fn record_round(
-            origin: OriginFor<T>,
-            task_id: TaskId,
-            epoch: u32,
-            participant_set_hash: ModelHash,
-            transcript_hash: ModelHash,
-            aggregate_sketch_hash: ModelHash,
-            checkpoint_cid: Vec<u8>,
-        ) -> DispatchResult {
-            let who = ensure_signed(origin)?;
-            ensure!(
-                AggregatorBonds::<T>::contains_key(&who),
-                Error::<T>::AggregatorNotBonded
-            );
-            let task = Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
-            ensure!(epoch <= task.epoch, Error::<T>::RoundEpochInFuture);
-            ensure!(
-                !RoundRecords::<T>::contains_key(task_id, epoch),
-                Error::<T>::RoundAlreadyRecorded
-            );
-            let cid: CheckpointCidOf<T> = checkpoint_cid
-                .try_into()
-                .map_err(|_| Error::<T>::CheckpointCidTooLong)?;
-            RoundRecords::<T>::insert(
-                task_id,
-                epoch,
-                RoundRecordData {
-                    aggregator: who.clone(),
-                    participant_set_hash,
-                    transcript_hash,
-                    aggregate_sketch_hash,
-                    checkpoint_cid: cid,
-                    submitted_at: <frame_system::Pallet<T>>::block_number(),
-                },
-            );
-            Self::deposit_event(Event::RoundRecorded {
-                task_id,
-                epoch,
-                aggregator: who,
-            });
-            Ok(())
-        }
+        // NOTE(M2): call_index 8 (`record_round`) and call_index 9
+        // (`rotate_aggregator`) were removed; the aggregation pallet's
+        // `propose_aggregate`/`finalize_unattested` and `crank_round`
+        // (attempt bump = leader rotation) supersede them. Indices 8/9 are
+        // retired, not reused (testnet reset; spec_version bump).
     }
 
     impl<T: Config> Pallet<T> {
@@ -592,6 +623,46 @@ pub mod pallet {
             task_id: TaskId,
         ) -> BoundedVec<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask> {
             TaskAssignments::<T>::get(task_id)
+        }
+
+        fn ensure_root_or_task_creator(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
+            if ensure_root(origin.clone()).is_ok() {
+                return Ok(());
+            }
+            let who = ensure_signed(origin)?;
+            let creator = TaskCreators::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(who == creator, Error::<T>::NotTaskOwner);
+            Ok(())
+        }
+
+        /// Draw up to `amount` from the task's reward escrow, burning the
+        /// creator's reserved funds. Returns the amount actually drawn.
+        ///
+        /// Called by the rewards pallet when a verified commitment accrues, so
+        /// every internally-minted reward unit is backed by burned escrow
+        /// (reward conservation).
+        pub fn draw_task_reward(task_id: TaskId, amount: u128) -> u128 {
+            let Some(creator) = TaskCreators::<T>::get(task_id) else {
+                return 0;
+            };
+            let escrow = TaskRewardEscrow::<T>::get(task_id);
+            let requested: super::BalanceOf<T> = amount.saturated_into();
+            let draw = requested.min(escrow);
+            if draw.is_zero() {
+                return 0;
+            }
+            let (_imbalance, remainder) = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::slash_reserved_named(&TASK_RESERVE_ID, &creator, draw);
+            let actual = draw.saturating_sub(remainder);
+            TaskRewardEscrow::<T>::insert(task_id, escrow.saturating_sub(actual));
+            if !actual.is_zero() {
+                Self::deposit_event(Event::TaskRewardDrawn {
+                    task_id,
+                    amount: actual,
+                });
+            }
+            actual.saturated_into::<u128>()
         }
 
         fn active_worker_capabilities() -> Vec<WorkerCapabilityOf<T>> {

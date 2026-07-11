@@ -1,5 +1,6 @@
-"""Phase A round anchoring: in-memory chain client semantics mirror the
-task-registry pallet (bond gate, one record per epoch, future-epoch reject)."""
+"""M2 round anchoring: the in-memory chain client mirrors the Aggregation
+pallet's round state machine (bond/leader gate, forward-only phases,
+checkpoint written only on Finalized, finalize drives the training epoch)."""
 
 from __future__ import annotations
 
@@ -7,58 +8,149 @@ import pytest
 
 from flchain_fl.chain_client import InMemoryChainClient
 
+TASK = 7
 
-def _client() -> InMemoryChainClient:
+
+def _client(*, bonded: bool = True) -> InMemoryChainClient:
     client = InMemoryChainClient()
-    client.create_task(7, "ab" * 32)
+    client.create_task(TASK, "ab" * 32)
+    if bonded:
+        client.bond_aggregator()
     return client
 
 
-def _anchor(client, epoch=1, **overrides):
+def _propose(client, **overrides):
     kwargs = {
-        "participant_set_hash": b"\x01" * 32,
-        "transcript_hash": b"\x02" * 32,
+        "participant_root": b"\x01" * 32,
+        "transcript_root": b"\x02" * 32,
         "aggregate_sketch_hash": b"\x03" * 32,
         "checkpoint_cid": "bafy-demo",
+        "da_manifest_hash": b"\x04" * 32,
     }
     kwargs.update(overrides)
-    return client.record_round(7, epoch, **kwargs)
+    return client.propose_aggregate(TASK, **kwargs)
 
 
-def test_record_round_requires_bond():
+def test_crank_requires_bonded_aggregator():
+    client = _client(bonded=False)
+    with pytest.raises(PermissionError, match="bonded"):
+        client.crank_round(TASK)
+
+
+def test_bond_is_once():
     client = _client()
-    with pytest.raises(PermissionError, match="not bonded"):
-        _anchor(client)
-
-
-def test_bond_is_once_and_record_roundtrips():
-    client = _client()
-    assert client.bond_aggregator() == "bonded"
     with pytest.raises(ValueError, match="already bonded"):
         client.bond_aggregator()
 
-    assert _anchor(client) == "recorded"
-    record = client.get_round_record(7, 1)
-    assert record["participant_set_hash"] == b"\x01" * 32
-    assert record["transcript_hash"] == b"\x02" * 32
-    assert record["aggregate_sketch_hash"] == b"\x03" * 32
-    assert record["checkpoint_cid"] == b"bafy-demo"
-    assert client.get_round_record(7, 2) is None
+
+def test_leader_transitions_require_bond():
+    client = _client(bonded=False)
+    with pytest.raises(PermissionError, match="not bonded"):
+        client.close_commits(TASK)
 
 
-def test_one_record_per_epoch_and_no_future_epochs():
+def test_unknown_task_is_rejected():
     client = _client()
-    client.bond_aggregator()
-    _anchor(client)
-    with pytest.raises(ValueError, match="already recorded"):
-        _anchor(client, participant_set_hash=b"\x09" * 32)
-    with pytest.raises(ValueError, match="future"):
-        _anchor(client, epoch=5)
     with pytest.raises(KeyError):
-        client.record_round(
-            99,
-            1,
-            participant_set_hash=b"\x01" * 32,
-            transcript_hash=b"\x02" * 32,
-            aggregate_sketch_hash=b"\x03" * 32,
-        )
+        client.crank_round(99)
+    with pytest.raises(KeyError):
+        client.settle_round(99, 1)
+
+
+def test_happy_path_finalizes_checkpoint_and_advances_epoch():
+    client = _client()
+    epoch_before = client.get_task_epoch(TASK)
+
+    assert client.crank_round(TASK) == "opened"
+    state = client.get_round(TASK)
+    assert state["round_id"] == 1
+    assert state["attempt"] == 1
+    assert state["phase"] == "Open"
+
+    assert client.close_commits(TASK) == "commits_closed"
+    assert client.finalize_seed(TASK) == "seed_finalized"
+    state = client.get_round(TASK)
+    assert state["phase"] == "SeedFinalized"
+    assert state["seed"] is not None
+
+    assert _propose(client) == "proposed"
+    state = client.get_round(TASK)
+    assert state["phase"] == "Attesting"
+    # No canonical checkpoint before Finalized.
+    assert client.get_canonical_checkpoint(TASK) is None
+
+    assert client.finalize_unattested(TASK) == "finalized"
+    assert client.get_round(TASK)["phase"] == "Finalized"
+
+    checkpoint = client.get_canonical_checkpoint(TASK)
+    assert checkpoint == {"round_id": 1, "checkpoint_cid": b"bafy-demo"}
+    # A Finalized round drives the training epoch forward (V2 path).
+    assert client.get_task_epoch(TASK) == epoch_before + 1
+
+    # The archived outcome records which epoch the round aggregated.
+    outcome = client.round_outcomes[(TASK, 1)]
+    assert outcome["task_epoch"] == epoch_before
+    assert outcome["proposal"]["participant_root"] == b"\x01" * 32
+    assert outcome["proposal"]["transcript_root"] == b"\x02" * 32
+    assert outcome["proposal"]["aggregate_sketch_hash"] == b"\x03" * 32
+
+    assert client.settle_round(TASK, 1) == "settled"
+    assert client.get_round(TASK)["phase"] == "Settled"
+
+    # Cadence continues: the next crank opens round 2 from Open.
+    assert client.crank_round(TASK) == "opened"
+    state = client.get_round(TASK)
+    assert state["round_id"] == 2
+    assert state["phase"] == "Open"
+
+
+def test_phases_only_move_forward():
+    client = _client()
+    client.crank_round(TASK)
+
+    # Skipping forward is rejected.
+    with pytest.raises(ValueError, match="phase mismatch"):
+        client.finalize_seed(TASK)
+    with pytest.raises(ValueError, match="phase mismatch"):
+        _propose(client)
+    with pytest.raises(ValueError, match="phase mismatch"):
+        client.finalize_unattested(TASK)
+
+    # Duplicate (replayed) transitions are rejected.
+    client.close_commits(TASK)
+    with pytest.raises(ValueError, match="phase mismatch"):
+        client.close_commits(TASK)
+    client.finalize_seed(TASK)
+    with pytest.raises(ValueError, match="phase mismatch"):
+        client.finalize_seed(TASK)
+    _propose(client)
+    with pytest.raises(ValueError, match="phase mismatch"):
+        _propose(client, participant_root=b"\x09" * 32)
+    client.finalize_unattested(TASK)
+    with pytest.raises(ValueError, match="phase mismatch"):
+        client.finalize_unattested(TASK)
+    # Backward transitions are impossible after Finalized too.
+    with pytest.raises(ValueError, match="phase mismatch"):
+        client.close_commits(TASK)
+
+
+def test_crank_does_not_preempt_a_live_round():
+    client = _client()
+    client.crank_round(TASK)
+    with pytest.raises(ValueError, match="still live"):
+        client.crank_round(TASK)
+
+
+def test_settle_requires_finalized_outcome_and_is_not_repeatable():
+    client = _client()
+    client.crank_round(TASK)
+    with pytest.raises(KeyError):
+        client.settle_round(TASK, 1)
+
+    client.close_commits(TASK)
+    client.finalize_seed(TASK)
+    _propose(client)
+    client.finalize_unattested(TASK)
+    client.settle_round(TASK, 1)
+    with pytest.raises(ValueError, match="not Finalized"):
+        client.settle_round(TASK, 1)

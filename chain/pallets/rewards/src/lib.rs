@@ -16,6 +16,23 @@ pub use reputation::{DEFAULT_REPUTATION, MAX_REPUTATION, update_reputation};
 pub use shapley::{ContributionScore, approximate_shapley_weights};
 pub use slashing::{SlashOutcome, SlashReason, apply_slash};
 
+/// Whether the aggregation round that aggregated training epoch `epoch` of
+/// `task_id` reached `Finalized` (or `Settled`).
+///
+/// Defined here (not in `flchain-aggregation`) so the rewards crate does not
+/// grow a dependency on the aggregation pallet; the runtime wires this to
+/// `flchain_aggregation::Pallet::is_epoch_round_finalized`.
+///
+/// Epoch ↔ round mapping: for V2 tasks the aggregation pallet is the sole
+/// epoch driver — a `Finalized` round advances `task.epoch` from E to E+1.
+/// "The round for epoch E" is therefore the round whose finalization observed
+/// `task.epoch == E` (i.e. the finalize that advanced the task INTO E+1); the
+/// aggregation pallet records that mapping at finalize time in
+/// `FinalizedEpochRounds(task_id, E) -> round_id`.
+pub trait RoundFinalizedProvider {
+    fn is_finalized(task_id: flchain_task_registry::TaskId, epoch: u32) -> bool;
+}
+
 #[derive(
     Clone,
     Eq,
@@ -99,7 +116,7 @@ pub mod pallet {
     use flchain_task_registry::WORKER_RESERVE_ID;
 
     use super::{
-        ContributionScore, DEFAULT_REPUTATION, MAX_REPUTATION, ReputationUpdate, RewardRecipient,
+        ContributionScore, DEFAULT_REPUTATION, MAX_REPUTATION, RoundFinalizedProvider,
         SketchVerificationStatus, SlashReason, SlashRecord, apply_slash,
         approximate_shapley_weights, update_reputation,
     };
@@ -121,6 +138,19 @@ pub mod pallet {
                 Self::AccountId,
                 ReserveIdentifier = [u8; 8],
             >;
+
+        /// Reward units drawn from the task's escrow per verified commitment.
+        /// The epoch reward pool only ever contains what was actually drawn
+        /// (burned) from task escrows, so total rewards distributed can never
+        /// exceed total task funding (reward conservation).
+        #[pallet::constant]
+        type BaseRewardPerCommitment: Get<u128>;
+
+        /// Settlement gate for V2 (sketch-profile) contributions: an epoch's
+        /// contribution to a task only settles once that task's aggregation
+        /// round for the epoch reached `Finalized`/`Settled` (wired to the
+        /// aggregation pallet in the runtime). V1 tasks are unaffected.
+        type RoundFinalized: RoundFinalizedProvider;
     }
 
     #[pallet::pallet]
@@ -154,6 +184,15 @@ pub mod pallet {
     #[pallet::storage]
     #[pallet::getter(fn last_settled_epoch)]
     pub type LastSettledEpoch<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+    /// Funded reward pool per epoch. Credited exclusively by
+    /// [`Pallet::on_verified_commitment`] drawing from task escrows; debited
+    /// by settlement. Any residue (e.g. from slashed workers) is dropped when
+    /// the epoch finishes settling — the escrow was already burned.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_reward_pool)]
+    pub type EpochRewardPool<T: Config> =
+        StorageMap<_, Blake2_128Concat, u32, u128, ValueQuery>;
 
     /// Tracks the number of verified commitments per worker for a given epoch.
     /// Maps (epoch, worker) to commitment count.
@@ -191,16 +230,26 @@ pub mod pallet {
         ValueQuery,
     >;
 
-    /// Marks epoch contributions that came from V2 sketch-verified tasks.
+    /// Maximum distinct V2 tasks tracked per (epoch, worker). Assignment is
+    /// bounded per task and epochs are short, so this is generous; if a
+    /// worker somehow exceeds it, further tasks are not tracked (and thus
+    /// not round-gated) but the sketch-status gate still applies.
+    pub type MaxSketchTasksPerEpochWorker = frame_support::traits::ConstU32<16>;
+
+    /// V2 (sketch-profile) tasks a worker contributed verified commitments to
+    /// in an epoch (replaces the former `EpochRequiresSketch` boolean flag,
+    /// spec 11 follow-up). Non-empty ⇔ the contribution "requires sketch";
+    /// each listed task's aggregation round for the epoch must additionally
+    /// be `Finalized` before settlement pays out.
     #[pallet::storage]
-    #[pallet::getter(fn epoch_requires_sketch)]
-    pub type EpochRequiresSketch<T: Config> = StorageDoubleMap<
+    #[pallet::getter(fn epoch_sketch_tasks)]
+    pub type EpochSketchTasks<T: Config> = StorageDoubleMap<
         _,
         Blake2_128Concat,
         u32,
         Blake2_128Concat,
         T::AccountId,
-        bool,
+        BoundedVec<flchain_task_registry::TaskId, MaxSketchTasksPerEpochWorker>,
         ValueQuery,
     >;
 
@@ -260,6 +309,8 @@ pub mod pallet {
     #[pallet::error]
     pub enum Error<T> {
         TooManyRecipients,
+        /// Sketch statuses may only be reported by bonded aggregators.
+        NotBondedAggregator,
     }
 
     #[pallet::call]
@@ -284,50 +335,10 @@ pub mod pallet {
             Ok(())
         }
 
-        #[pallet::call_index(1)]
-        #[pallet::weight(Weight::from_parts(500_000_000, 0))]
-        pub fn distribute_rewards(
-            origin: OriginFor<T>,
-            recipients: BoundedVec<RewardRecipient<T::AccountId>, T::MaxRewardRecipients>,
-        ) -> DispatchResult {
-            ensure_root(origin)?;
-
-            for recipient in recipients.into_iter() {
-                RewardBalances::<T>::mutate(&recipient.account, |balance| {
-                    *balance = balance.saturating_add(recipient.amount)
-                });
-                let current = Self::reputation_scores(&recipient.account).max(DEFAULT_REPUTATION);
-                let updated = update_reputation(current, recipient.contribution_score, false);
-                ReputationScores::<T>::insert(&recipient.account, updated.min(MAX_REPUTATION));
-                Self::deposit_event(Event::RewardDistributed {
-                    account: recipient.account,
-                    amount: recipient.amount,
-                    reputation: updated,
-                });
-            }
-            Ok(())
-        }
-
-        #[pallet::call_index(2)]
-        #[pallet::weight(Weight::from_parts(500_000_000, 0))]
-        pub fn apply_epoch_reputation(
-            origin: OriginFor<T>,
-            updates: BoundedVec<ReputationUpdate<T::AccountId>, T::MaxRewardRecipients>,
-        ) -> DispatchResult {
-            ensure_root(origin)?;
-
-            for update in updates.into_iter() {
-                let current = Self::reputation_scores(&update.account).max(DEFAULT_REPUTATION);
-                let next = update_reputation(current, update.contribution_score, update.slashed)
-                    .min(MAX_REPUTATION);
-                ReputationScores::<T>::insert(&update.account, next);
-                Self::deposit_event(Event::ReputationUpdated {
-                    account: update.account,
-                    reputation: next,
-                });
-            }
-            Ok(())
-        }
+        // Call indices 1 and 2 (`distribute_rewards`, `apply_epoch_reputation`)
+        // were removed: Root must not allocate protocol rewards or reputation
+        // directly. Rewards flow exclusively through settlement of on-chain
+        // verified contributions.
 
         #[pallet::call_index(3)]
         #[pallet::weight(Weight::from_parts(200_000_000, 0))]
@@ -342,117 +353,17 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Record that a worker submitted a verified commitment for a given epoch.
-        /// Called by off-chain or other pallets to track per-epoch contributions.
-        #[pallet::call_index(4)]
-        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
-        pub fn record_epoch_commitment(
-            origin: OriginFor<T>,
-            epoch: u32,
-            worker: T::AccountId,
-        ) -> DispatchResult {
-            ensure_root(origin)?;
-            EpochWorkerCommitments::<T>::mutate(epoch, &worker, |count| {
-                *count = count.saturating_add(1);
-            });
-            EpochContributions::<T>::mutate(epoch, &worker, |maybe_score| {
-                let mut score = maybe_score.take().unwrap_or_else(|| ContributionScore {
-                    account: worker.clone(),
-                    total_samples: 0,
-                    total_steps: 0,
-                    commitment_count: 0,
-                    shard_coverage: 0,
-                    quality_score: 10_000,
-                });
-                score.total_samples = score.total_samples.saturating_add(128);
-                score.total_steps = score.total_steps.saturating_add(50);
-                score.commitment_count = score.commitment_count.saturating_add(1);
-                score.shard_coverage = score.shard_coverage.saturating_add(1);
-                *maybe_score = Some(score);
-            });
-            Ok(())
-        }
+        // Call indices 4, 5, 6 and 8 (`record_epoch_commitment`,
+        // `record_epoch_contribution`, `record_epoch_audit_failure`,
+        // `record_epoch_v2_contribution`) were removed: contributions and
+        // audit outcomes are derived exclusively from fl-pow's verified
+        // on-chain facts via the `FlPowObserver` implementation below. Root
+        // cannot inject contributions or forge audit results.
 
-        #[pallet::call_index(5)]
-        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
-        pub fn record_epoch_contribution(
-            origin: OriginFor<T>,
-            epoch: u32,
-            worker: T::AccountId,
-            total_samples: u32,
-            total_steps: u32,
-            shard_coverage: u32,
-            quality_score: u32,
-        ) -> DispatchResult {
-            ensure_root(origin)?;
-            EpochWorkerCommitments::<T>::mutate(epoch, &worker, |count| {
-                *count = count.saturating_add(1);
-            });
-            EpochContributions::<T>::mutate(epoch, &worker, |maybe_score| {
-                let mut score = maybe_score.take().unwrap_or_else(|| ContributionScore {
-                    account: worker.clone(),
-                    total_samples: 0,
-                    total_steps: 0,
-                    commitment_count: 0,
-                    shard_coverage: 0,
-                    quality_score: 10_000,
-                });
-                let prior_commitments = score.commitment_count;
-                score.total_samples = score.total_samples.saturating_add(total_samples);
-                score.total_steps = score.total_steps.saturating_add(total_steps);
-                score.commitment_count = score.commitment_count.saturating_add(1);
-                score.shard_coverage = score.shard_coverage.saturating_add(shard_coverage);
-                score.quality_score = if prior_commitments == 0 {
-                    quality_score.min(10_000)
-                } else {
-                    let total_quality = (score.quality_score as u64)
-                        .saturating_mul(prior_commitments as u64)
-                        .saturating_add(quality_score.min(10_000) as u64);
-                    total_quality
-                        .saturating_div(score.commitment_count as u64)
-                        .min(10_000) as u32
-                };
-                *maybe_score = Some(score);
-            });
-            Ok(())
-        }
-
-        #[pallet::call_index(8)]
-        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
-        pub fn record_epoch_v2_contribution(
-            origin: OriginFor<T>,
-            epoch: u32,
-            worker: T::AccountId,
-            total_samples: u32,
-            total_steps: u32,
-            shard_coverage: u32,
-            quality_score: u32,
-        ) -> DispatchResult {
-            ensure_root(origin)?;
-            Self::record_contribution_internal(
-                epoch,
-                worker.clone(),
-                total_samples,
-                total_steps,
-                shard_coverage,
-                quality_score,
-            );
-            EpochRequiresSketch::<T>::insert(epoch, worker, true);
-            Ok(())
-        }
-
-        #[pallet::call_index(6)]
-        #[pallet::weight(Weight::from_parts(30_000_000, 0))]
-        pub fn record_epoch_audit_failure(
-            origin: OriginFor<T>,
-            epoch: u32,
-            worker: T::AccountId,
-        ) -> DispatchResult {
-            ensure_root(origin)?;
-            EpochAuditFailures::<T>::insert(epoch, worker, true);
-            Ok(())
-        }
-
+        /// Report the off-chain sketch verification outcome for a V2 worker
+        /// epoch. Only bonded aggregators may report — the bond makes a false
+        /// report an accountable, slashable claim (Phase B/C of
+        /// docs/AGGREGATOR_DECENTRALIZATION.md).
         #[pallet::call_index(9)]
         #[pallet::weight(Weight::from_parts(30_000_000, 0))]
         pub fn record_epoch_sketch_status(
@@ -461,7 +372,11 @@ pub mod pallet {
             worker: T::AccountId,
             status: SketchVerificationStatus,
         ) -> DispatchResult {
-            ensure_root(origin)?;
+            let who = ensure_signed(origin)?;
+            ensure!(
+                flchain_task_registry::AggregatorBonds::<T>::contains_key(&who),
+                Error::<T>::NotBondedAggregator
+            );
             EpochSketchStatus::<T>::insert(epoch, &worker, status);
             Self::deposit_event(Event::EpochSketchStatusRecorded {
                 epoch,
@@ -471,6 +386,13 @@ pub mod pallet {
             Ok(())
         }
 
+        /// Settle one epoch's rewards in bounded batches.
+        ///
+        /// Permissionless crank: any signed account (or Root) may drive
+        /// settlement forward. The computation is fully determined by
+        /// on-chain contribution state, so no trust in the caller is needed;
+        /// double settlement is prevented by `LastSettledEpoch` and the
+        /// removal of processed contribution entries.
         #[pallet::call_index(7)]
         #[pallet::weight(
             Weight::from_parts(100_000_000, 0)
@@ -481,7 +403,9 @@ pub mod pallet {
             epoch: u32,
             max_recipients: u32,
         ) -> DispatchResult {
-            ensure_root(origin)?;
+            if ensure_root(origin.clone()).is_err() {
+                ensure_signed(origin)?;
+            }
             Self::settle_epoch_rewards_batch_internal(epoch, max_recipients);
             Ok(())
         }
@@ -552,7 +476,7 @@ pub mod pallet {
             });
         }
 
-        fn record_contribution_internal(
+        pub(crate) fn record_contribution_internal(
             epoch: u32,
             worker: T::AccountId,
             total_samples: u32,
@@ -594,7 +518,7 @@ pub mod pallet {
         fn remove_epoch_worker_state(epoch: u32, account: &T::AccountId) {
             EpochAuditFailures::<T>::remove(epoch, account);
             EpochSketchStatus::<T>::remove(epoch, account);
-            EpochRequiresSketch::<T>::remove(epoch, account);
+            EpochSketchTasks::<T>::remove(epoch, account);
             EpochContributions::<T>::remove(epoch, account);
             EpochWorkerCommitments::<T>::remove(epoch, account);
         }
@@ -625,6 +549,7 @@ pub mod pallet {
                     .is_none()
                 {
                     LastSettledEpoch::<T>::put(prev_epoch);
+                    EpochRewardPool::<T>::remove(prev_epoch);
                     Self::deposit_event(Event::EpochRewardsSettled {
                         epoch: prev_epoch,
                         num_recipients: 0,
@@ -657,6 +582,7 @@ pub mod pallet {
                     .is_none()
                 {
                     LastSettledEpoch::<T>::put(prev_epoch);
+                    EpochRewardPool::<T>::remove(prev_epoch);
                 }
                 Self::deposit_event(Event::EpochRewardsSettled {
                     epoch: prev_epoch,
@@ -665,12 +591,20 @@ pub mod pallet {
                 return 0;
             }
 
-            let base_reward_per_commitment: u128 = 100;
-            let total_reward_pool = base_reward_per_commitment.saturating_mul(
+            // Pay this batch from the epoch's funded pool: at most
+            // base-per-commitment for the batch's commitments, and never more
+            // than what task escrows actually funded (reward conservation).
+            let pool_request = T::BaseRewardPerCommitment::get().saturating_mul(
                 eligible_contributions
                     .iter()
                     .map(|entry| entry.commitment_count as u128)
                     .sum::<u128>(),
+            );
+            let pool_remaining = EpochRewardPool::<T>::get(prev_epoch);
+            let total_reward_pool = pool_request.min(pool_remaining);
+            EpochRewardPool::<T>::insert(
+                prev_epoch,
+                pool_remaining.saturating_sub(total_reward_pool),
             );
             let weights = approximate_shapley_weights(&eligible_contributions);
 
@@ -704,7 +638,7 @@ pub mod pallet {
                 });
                 EpochContributions::<T>::remove(prev_epoch, &account);
                 EpochWorkerCommitments::<T>::remove(prev_epoch, &account);
-                EpochRequiresSketch::<T>::remove(prev_epoch, &account);
+                EpochSketchTasks::<T>::remove(prev_epoch, &account);
                 EpochSketchStatus::<T>::remove(prev_epoch, &account);
                 num_recipients = num_recipients.saturating_add(1);
             }
@@ -714,6 +648,9 @@ pub mod pallet {
                 .is_none()
             {
                 LastSettledEpoch::<T>::put(prev_epoch);
+                // Drop any pool residue (e.g. funding drawn for workers that
+                // were later slashed) — the escrow behind it is already burned.
+                EpochRewardPool::<T>::remove(prev_epoch);
             }
             Self::deposit_event(Event::EpochRewardsSettled {
                 epoch: prev_epoch,
@@ -724,8 +661,21 @@ pub mod pallet {
         }
 
         fn v2_sketch_slash_reason(epoch: u32, account: &T::AccountId) -> Option<SlashReason> {
-            if !EpochRequiresSketch::<T>::get(epoch, account) {
+            let sketch_tasks = EpochSketchTasks::<T>::get(epoch, account);
+            if sketch_tasks.is_empty() {
                 return None;
+            }
+
+            // Round-finalized gate (plan Phase 2 exit criterion): a V2
+            // contribution must not settle for an epoch whose aggregation
+            // round never reached `Finalized`. An unfinalized round means
+            // there is no accountable on-chain aggregate for the epoch, so
+            // treat it exactly like a missing sketch verification.
+            if !sketch_tasks
+                .iter()
+                .all(|task_id| T::RoundFinalized::is_finalized(*task_id, epoch))
+            {
+                return Some(SlashReason::MissingSketchOpening);
             }
 
             match EpochSketchStatus::<T>::get(epoch, account) {
@@ -746,7 +696,70 @@ pub mod pallet {
 /// On new epoch N, settle rewards for epoch N-1.
 impl<T: pallet::Config> flchain_dpos::EpochObserver for pallet::Pallet<T> {
     fn on_new_epoch(_epoch: u32) {
-        // Settlement is an explicit root batch operation. The epoch hook must
-        // not scan reward, commitment, or audit-result storage.
+        // Settlement is an explicit permissionless batch crank. The epoch
+        // hook must not scan reward, commitment, or audit-result storage.
+    }
+}
+
+/// Derive reward-side state directly from fl-pow's verified on-chain facts.
+///
+/// This is the sole write path into `EpochContributions` /
+/// `EpochAuditFailures`: the runtime wires fl-pow's `CommitmentObserver` to
+/// this pallet, replacing the former Root mirror extrinsics.
+impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::Pallet<T> {
+    fn on_verified_commitment(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+        worker: &T::AccountId,
+        _shard_index: u16,
+        num_samples: u32,
+        num_steps: u32,
+        requires_sketch: bool,
+    ) {
+        // fl-pow guarantees uniqueness per (worker, task, epoch, shard), so
+        // each call may count one unit of shard coverage; duplicates cannot
+        // inflate contributions.
+        pallet::Pallet::<T>::record_contribution_internal(
+            epoch,
+            worker.clone(),
+            num_samples,
+            num_steps,
+            1,
+            10_000,
+        );
+        if requires_sketch {
+            pallet::EpochSketchTasks::<T>::mutate(epoch, worker, |tasks| {
+                if !tasks.contains(&task_id) {
+                    // On overflow (>16 distinct V2 tasks per worker-epoch) the
+                    // extra task is not round-gated; the sketch-status gate
+                    // still applies to the whole contribution.
+                    let _ = tasks.try_push(task_id);
+                }
+            });
+        }
+
+        // Fund the epoch pool from the task's escrow: the drawn amount is
+        // burned from the creator's reserve, so every distributable reward
+        // unit is backed by real task funding.
+        let drawn = flchain_task_registry::Pallet::<T>::draw_task_reward(
+            task_id,
+            <<T as pallet::Config>::BaseRewardPerCommitment as frame_support::traits::Get<u128>>::get(),
+        );
+        if drawn > 0 {
+            pallet::EpochRewardPool::<T>::mutate(epoch, |pool| {
+                *pool = pool.saturating_add(drawn)
+            });
+        }
+    }
+
+    fn on_audit_resolved(
+        _task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+        worker: &T::AccountId,
+        passed: bool,
+    ) {
+        if !passed {
+            pallet::EpochAuditFailures::<T>::insert(epoch, worker, true);
+        }
     }
 }

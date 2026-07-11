@@ -1,0 +1,31 @@
+[package]
+name = "flchain-aggregation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codec.workspace = true
+flchain-task-registry = { path = "../task-registry", default-features = false }
+frame-support.workspace = true
+frame-system.workspace = true
+scale-info.workspace = true
+sp-io.workspace = true
+sp-runtime.workspace = true
+sp-std.workspace = true
+
+[dev-dependencies]
+pallet-balances = { workspace = true, features = ["std"] }
+
+[features]
+default = ["std"]
+std = [
+    "codec/std",
+    "flchain-task-registry/std",
+    "frame-support/std",
+    "frame-system/std",
+    "scale-info/std",
+    "sp-io/std",
+    "sp-runtime/std",
+    "sp-std/std",
+]

@@ -31,8 +31,21 @@ safer RPC defaults.
 > model-update closed loop (per `docs/V2_DESIGN.md`) is **in progress**;
 > distributed pre-training of a 7B+ LLM remains the target scenario, not the
 > current demo scale. Block authoring is Aura over the DPoS-elected authority set
-> with longest-chain fork choice and **no finality gadget** (probabilistic
-> finality; GRANDPA is future work).
+> with GRANDPA finality over a **fixed devnet voter set** (set id 0; the
+> DPoS-rotated voter set lands with the pallet-session standardization, M1 of
+> the production-testnet plan).
+>
+> **Security semantics, honestly stated** (see `docs/THREAT_MODEL.md`): the
+> V1Norm profile is a research prototype — its NIZKs prove range/consistency of
+> the committed scalar *norm* only, not the gradient vector and not training
+> correctness (that is probabilistic audit + economics). The DP layer is a
+> policy *attestation* over the norm path, not enforced per-sample DP-SGD. A
+> V2 round record is an accountable claim by a bonded, leader-elected
+> aggregator — chain-side vector binding is M3. Since runtime spec 9 the
+> normal protocol path (task creation → verification → audit → settlement →
+> pruning) requires **no Root**: tasks are creator-funded (reward escrow),
+> rewards are conservation-bound to that escrow, and audit verdicts are a
+> ceil(2c/3) committee vote of the DPoS delegates.
 
 | Component | Status | Tests |
 |---|---|---|

@@ -90,9 +90,7 @@ pub struct Delegation<AccountId> {
 pub mod pallet {
     use alloc::vec::Vec;
 
-    use frame_support::{
-        BoundedVec, pallet_prelude::*, traits::ReservableCurrency, weights::Weight,
-    };
+    use frame_support::{BoundedVec, pallet_prelude::*, traits::ReservableCurrency};
     use frame_system::pallet_prelude::*;
 
     use super::{DelegateCandidate, Delegation, EpochObserver, elect_delegates};
@@ -110,9 +108,22 @@ pub mod pallet {
         #[pallet::constant]
         type MinCandidateStake: Get<u128>;
 
-        /// Number of blocks per epoch. Default 200 (~10 min at 3s blocks).
+        /// Filter for candidates that have registered session keys. Wired to
+        /// `pallet_session::NextKeys` in the runtime: candidates without keys
+        /// are skipped by the election, otherwise pallet-session would
+        /// silently drop them and shrink the authority set.
+        type SessionKeyRegistered: frame_support::traits::Contains<Self::AccountId>;
+
+        /// Blocks a released bond/delegation stays reserved before
+        /// `withdraw_unbonded` can claim it. Must cover at least two full
+        /// sessions (planning lag) and the GRANDPA equivocation
+        /// `ReportLongevity`, or an offender can exit before being slashed.
         #[pallet::constant]
-        type BlocksPerEpoch: Get<u32>;
+        type UnbondingDelayBlocks: Get<u32>;
+
+        /// Maximum concurrently unbonding chunks per account.
+        #[pallet::constant]
+        type MaxUnbondingChunks: Get<u32>;
 
         /// Tuple of pallets that observe epoch transitions.
         type EpochObservers: EpochObserver;
@@ -165,6 +176,26 @@ pub mod pallet {
     #[pallet::getter(fn epoch_start_block)]
     pub type EpochStartBlock<T: Config> = StorageValue<_, BlockNumberFor<T>, ValueQuery>;
 
+    /// Validator set planned by `new_session`, promoted to `ActiveDelegates`
+    /// when the session actually starts (pallet-session plans one session
+    /// ahead; `active_delegates()` must reflect who is authoring *now*).
+    #[pallet::storage]
+    #[pallet::getter(fn planned_delegates)]
+    pub type PlannedDelegates<T: Config> =
+        StorageValue<_, BoundedVec<T::AccountId, T::MaxActiveDelegates>, OptionQuery>;
+
+    /// Released bonds/delegations waiting out the unbonding delay:
+    /// (amount, withdrawable_at_block). Funds stay reserved (slashable).
+    #[pallet::storage]
+    #[pallet::getter(fn unbonding_queue)]
+    pub type UnbondingQueue<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        BoundedVec<(u128, BlockNumberFor<T>), T::MaxUnbondingChunks>,
+        ValueQuery,
+    >;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -193,6 +224,27 @@ pub mod pallet {
         EpochChanged {
             epoch: u32,
         },
+        /// No keyed candidate was available; the previous validator set was
+        /// retained (pallet-session got `None`).
+        ElectionSkippedEmptySet {
+            session: u32,
+        },
+        /// A bond/delegation entered the unbonding queue.
+        UnbondQueued {
+            account: T::AccountId,
+            amount: u128,
+            withdrawable_at: BlockNumberFor<T>,
+        },
+        /// Matured unbonding chunks were released.
+        UnbondWithdrawn {
+            account: T::AccountId,
+            amount: u128,
+        },
+        /// An offence slashed a candidate's reserved stake.
+        CandidateSlashed {
+            account: T::AccountId,
+            amount: u128,
+        },
     }
 
     #[pallet::error]
@@ -209,6 +261,10 @@ pub mod pallet {
         ZeroDelegation,
         InsufficientStake,
         StakeReleaseFailed,
+        /// The account has too many concurrently unbonding chunks.
+        TooManyUnbondingChunks,
+        /// No matured unbonding chunks to withdraw.
+        NothingToWithdraw,
     }
 
     #[pallet::genesis_config]
@@ -264,57 +320,9 @@ pub mod pallet {
         }
     }
 
-    #[pallet::hooks]
-    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
-        fn on_initialize(n: BlockNumberFor<T>) -> Weight {
-            let epoch_start = EpochStartBlock::<T>::get();
-            let blocks_per_epoch: BlockNumberFor<T> = T::BlocksPerEpoch::get().into();
-
-            // Check if the current block crosses the epoch boundary.
-            if blocks_per_epoch > 0u32.into() && n >= epoch_start + blocks_per_epoch {
-                let new_epoch = CurrentEpoch::<T>::get().saturating_add(1);
-                CurrentEpoch::<T>::put(new_epoch);
-                EpochStartBlock::<T>::put(n);
-
-                // Run election if there are candidates.
-                let candidates = Self::effective_candidates();
-                if !candidates.is_empty() {
-                    let delegate_ids =
-                        elect_delegates(&candidates, T::MaxActiveDelegates::get() as usize)
-                            .into_iter()
-                            .map(|c| c.delegate_id)
-                            .collect::<Vec<_>>();
-
-                    let delegate_count = delegate_ids.len() as u32;
-                    let active = BoundedVec::<T::AccountId, T::MaxActiveDelegates>::truncate_from(
-                        delegate_ids,
-                    );
-                    ActiveDelegates::<T>::put(active);
-
-                    let round = ElectionRound::<T>::get().saturating_add(1);
-                    ElectionRound::<T>::put(round);
-                    Self::deposit_event(Event::ElectionExecuted {
-                        round,
-                        delegate_count,
-                    });
-                }
-
-                // Notify all registered epoch observers.
-                T::EpochObservers::on_new_epoch(new_epoch);
-
-                Self::deposit_event(Event::EpochChanged { epoch: new_epoch });
-
-                // Weight scales with the epoch-boundary work (election over the
-                // candidate set + epoch observers); see `weights::WeightInfo`.
-                // NOTE: the observer callbacks are not separately benchmarked, so
-                // this remains a conservative upper bound.
-                T::WeightInfo::on_new_epoch(T::MaxCandidates::get())
-            } else {
-                // No epoch transition this block: one storage read (EpochStartBlock).
-                T::WeightInfo::on_initialize_noop()
-            }
-        }
-    }
+    // Epoch transitions are driven by pallet-session (this pallet is the
+    // SessionManager, see the impls at the bottom of the module); the former
+    // block-counter election in on_initialize was removed with it.
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
@@ -352,7 +360,7 @@ pub mod pallet {
             if stake > old_stake {
                 Self::lock_stake(&who, stake - old_stake)?;
             } else if stake < old_stake {
-                Self::release_stake(&who, old_stake - stake)?;
+                Self::queue_unbond(&who, old_stake - stake)?;
             }
 
             Candidates::<T>::insert(
@@ -385,10 +393,42 @@ pub mod pallet {
 
             let who = delegate_id;
             let candidate = Candidates::<T>::take(&who).ok_or(Error::<T>::CandidateNotFound)?;
-            Self::release_stake(&who, candidate.stake)?;
+            // Funds stay reserved through the unbonding delay so a pending
+            // offence report can still slash them.
+            Self::queue_unbond(&who, candidate.stake)?;
             CandidateCount::<T>::mutate(|count| *count = count.saturating_sub(1));
 
             Self::deposit_event(Event::CandidateRemoved { account: who });
+            Ok(())
+        }
+
+        /// Release every matured unbonding chunk of the caller.
+        #[pallet::call_index(5)]
+        #[pallet::weight(T::WeightInfo::unregister_candidate())]
+        pub fn withdraw_unbonded(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let now = <frame_system::Pallet<T>>::block_number();
+            let mut matured: u128 = 0;
+            UnbondingQueue::<T>::mutate(&who, |chunks| {
+                chunks.retain(|(amount, at)| {
+                    if *at <= now {
+                        matured = matured.saturating_add(*amount);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            });
+            ensure!(matured > 0, Error::<T>::NothingToWithdraw);
+            let unreleased = T::StakeCurrency::unreserve(&who, matured);
+            ensure!(unreleased == 0, Error::<T>::StakeReleaseFailed);
+            if UnbondingQueue::<T>::get(&who).is_empty() {
+                UnbondingQueue::<T>::remove(&who);
+            }
+            Self::deposit_event(Event::UnbondWithdrawn {
+                account: who,
+                amount: matured,
+            });
             Ok(())
         }
 
@@ -440,7 +480,7 @@ pub mod pallet {
             if amount > existing_amount {
                 Self::lock_stake(&delegator, amount - existing_amount)?;
             } else if amount < existing_amount {
-                Self::release_stake(&delegator, existing_amount - amount)?;
+                Self::queue_unbond(&delegator, existing_amount - amount)?;
             }
 
             if let Some(existing) = existing {
@@ -475,7 +515,7 @@ pub mod pallet {
             let delegation =
                 Delegations::<T>::get(&delegator).ok_or(Error::<T>::DelegationNotFound)?;
 
-            Self::release_stake(&delegator, delegation.amount)?;
+            Self::queue_unbond(&delegator, delegation.amount)?;
             Delegations::<T>::remove(&delegator);
 
             DelegatedStake::<T>::mutate(&delegation.delegate_id, |total| {
@@ -512,10 +552,170 @@ pub mod pallet {
                 .map_err(|_| Error::<T>::InsufficientStake.into())
         }
 
-        fn release_stake(account: &T::AccountId, amount: u128) -> DispatchResult {
-            let unreleased = T::StakeCurrency::unreserve(account, amount);
-            ensure!(unreleased == 0, Error::<T>::StakeReleaseFailed);
+        /// Move `amount` of the account's reserved stake into the unbonding
+        /// queue. Funds remain reserved (and therefore slashable) until the
+        /// delay elapses and `withdraw_unbonded` releases them.
+        fn queue_unbond(account: &T::AccountId, amount: u128) -> DispatchResult {
+            if amount == 0 {
+                return Ok(());
+            }
+            let withdrawable_at = <frame_system::Pallet<T>>::block_number()
+                + T::UnbondingDelayBlocks::get().into();
+            UnbondingQueue::<T>::try_mutate(account, |chunks| {
+                chunks
+                    .try_push((amount, withdrawable_at))
+                    .map_err(|_| Error::<T>::TooManyUnbondingChunks)
+            })?;
+            Self::deposit_event(Event::UnbondQueued {
+                account: account.clone(),
+                amount,
+                withdrawable_at,
+            });
             Ok(())
         }
+
+        /// Plan the validator set for `session`: elect over keyed candidates.
+        /// Returns `None` (keep the previous set) when no keyed candidate
+        /// exists — pallet-session must never receive an empty set.
+        pub fn plan_new_session(session: u32) -> Option<Vec<T::AccountId>> {
+            use frame_support::traits::Contains;
+            let candidates: Vec<_> = Self::effective_candidates()
+                .into_iter()
+                .filter(|candidate| T::SessionKeyRegistered::contains(&candidate.delegate_id))
+                .collect();
+            if candidates.is_empty() {
+                Self::deposit_event(Event::ElectionSkippedEmptySet { session });
+                return None;
+            }
+            let delegate_ids = elect_delegates(&candidates, T::MaxActiveDelegates::get() as usize)
+                .into_iter()
+                .map(|candidate| candidate.delegate_id)
+                .collect::<Vec<_>>();
+            let planned =
+                BoundedVec::<T::AccountId, T::MaxActiveDelegates>::truncate_from(delegate_ids);
+            let ids = planned.to_vec();
+            PlannedDelegates::<T>::put(planned);
+            Some(ids)
+        }
+
+        /// Activate a session: promote the planned set, advance the epoch
+        /// counter (epoch == session index) and notify observers.
+        pub fn do_start_session(session: u32) {
+            if let Some(planned) = PlannedDelegates::<T>::take() {
+                let delegate_count = planned.len() as u32;
+                ActiveDelegates::<T>::put(planned);
+                let round = ElectionRound::<T>::get().saturating_add(1);
+                ElectionRound::<T>::put(round);
+                Self::deposit_event(Event::ElectionExecuted {
+                    round,
+                    delegate_count,
+                });
+            }
+            CurrentEpoch::<T>::put(session);
+            EpochStartBlock::<T>::put(<frame_system::Pallet<T>>::block_number());
+            T::EpochObservers::on_new_epoch(session);
+            Self::deposit_event(Event::EpochChanged { epoch: session });
+        }
+
+        /// Slash `fraction` of the offender's reserved stake (bond, delegated
+        /// self-stake and unbonding chunks) and evict them from candidacy.
+        pub fn slash_offender(offender: &T::AccountId, fraction: sp_runtime::Perbill) {
+            let mut slashable: u128 = 0;
+            if let Some(candidate) = Candidates::<T>::get(offender) {
+                slashable = slashable.saturating_add(candidate.stake);
+            }
+            for (amount, _) in UnbondingQueue::<T>::get(offender).iter() {
+                slashable = slashable.saturating_add(*amount);
+            }
+            let slash_amount = fraction * slashable;
+            if slash_amount > 0 {
+                let (_imbalance, _remainder) =
+                    T::StakeCurrency::slash_reserved(offender, slash_amount);
+                // Burn proportionally out of the unbonding chunks so a
+                // withdrawn queue cannot release already-slashed funds.
+                UnbondingQueue::<T>::mutate(offender, |chunks| {
+                    for chunk in chunks.iter_mut() {
+                        chunk.0 = chunk.0.saturating_sub(fraction * chunk.0);
+                    }
+                });
+                if let Some(mut candidate) = Candidates::<T>::get(offender) {
+                    candidate.stake = candidate.stake.saturating_sub(fraction * candidate.stake);
+                    Candidates::<T>::insert(offender, candidate);
+                }
+                Self::deposit_event(Event::CandidateSlashed {
+                    account: offender.clone(),
+                    amount: slash_amount,
+                });
+            }
+            // Evict from candidacy: the offender leaves the set at the next
+            // planning boundary. Remaining stake enters the unbonding queue.
+            if let Some(candidate) = Candidates::<T>::take(offender) {
+                CandidateCount::<T>::mutate(|count| *count = count.saturating_sub(1));
+                let _ = Self::queue_unbond(offender, candidate.stake);
+                Self::deposit_event(Event::CandidateRemoved {
+                    account: offender.clone(),
+                });
+            }
+        }
+    }
+}
+
+/// The DPoS election is pallet-session's validator-set source: session N+1's
+/// set is planned while session N ends, and Aura + GRANDPA rotate atomically
+/// at the session boundary.
+impl<T: pallet::Config> pallet_session::SessionManager<T::AccountId> for pallet::Pallet<T> {
+    fn new_session(new_index: u32) -> Option<alloc::vec::Vec<T::AccountId>> {
+        pallet::Pallet::<T>::plan_new_session(new_index)
+    }
+    fn start_session(start_index: u32) {
+        pallet::Pallet::<T>::do_start_session(start_index)
+    }
+    fn end_session(_end_index: u32) {}
+}
+
+/// Historical variant with unit identification: key-ownership proofs only
+/// need membership, and the slashable amount is looked up from `Candidates`
+/// at offence time.
+impl<T: pallet::Config> pallet_session::historical::SessionManager<T::AccountId, ()>
+    for pallet::Pallet<T>
+{
+    fn new_session(new_index: u32) -> Option<alloc::vec::Vec<(T::AccountId, ())>> {
+        pallet::Pallet::<T>::plan_new_session(new_index)
+            .map(|validators| validators.into_iter().map(|v| (v, ())).collect())
+    }
+    fn start_session(start_index: u32) {
+        pallet::Pallet::<T>::do_start_session(start_index)
+    }
+    fn end_session(_end_index: u32) {}
+}
+
+/// Offence sink for GRANDPA equivocations (reported through pallet-grandpa's
+/// standard path): slash the candidate bond and evict the offender.
+impl<T: pallet::Config>
+    sp_staking::offence::OnOffenceHandler<
+        T::AccountId,
+        pallet_session::historical::IdentificationTuple<T>,
+        frame_support::weights::Weight,
+    > for pallet::Pallet<T>
+where
+    T: pallet_session::historical::Config<FullIdentification = ()>,
+    T: pallet_session::Config<ValidatorId = <T as frame_system::Config>::AccountId>,
+{
+    fn on_offence(
+        offenders: &[sp_staking::offence::OffenceDetails<
+            T::AccountId,
+            pallet_session::historical::IdentificationTuple<T>,
+        >],
+        slash_fraction: &[sp_runtime::Perbill],
+        _slash_session: u32,
+    ) -> frame_support::weights::Weight {
+        for (details, fraction) in offenders.iter().zip(slash_fraction.iter()) {
+            let (offender, ()) = &details.offender;
+            pallet::Pallet::<T>::slash_offender(offender, *fraction);
+        }
+        frame_support::weights::Weight::from_parts(
+            10_000_u64.saturating_mul(offenders.len() as u64),
+            0,
+        )
     }
 }

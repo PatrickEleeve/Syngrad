@@ -1,5 +1,5 @@
 use sc_service::{ChainType, GenericChainSpec, Properties};
-use sp_core::{Pair, sr25519};
+use sp_core::{Pair, ed25519, sr25519};
 use sp_runtime::{
     MultiSigner,
     traits::{IdentifyAccount, Verify},
@@ -40,6 +40,32 @@ fn endowed_account(seed: &str, balance: u128) -> serde_json::Value {
     serde_json::json!([account_id_from_seed(seed), balance])
 }
 
+/// Session-keys genesis triple for one validator seed:
+/// `(account, validator_id, { aura: sr25519, grandpa: ed25519 })`, both
+/// session keys derived from the same dev seed (matching what `--alice`
+/// etc. load into the node keystore).
+///
+/// NOTE: aura/grandpa genesis authorities must stay EMPTY — pallet-session's
+/// `on_genesis_session` seeds them, and double initialization panics with
+/// "Authorities are already initialized!".
+fn session_keys(seed: &str) -> serde_json::Value {
+    let account = account_id_from_seed(seed);
+    let aura = sr25519::Pair::from_string(&format!("//{seed}"), None)
+        .expect("static dev seed is valid")
+        .public();
+    let grandpa = ed25519::Pair::from_string(&format!("//{seed}"), None)
+        .expect("static dev seed is valid")
+        .public();
+    serde_json::json!([
+        account,
+        account_id_from_seed(seed),
+        {
+            "aura": aura,
+            "grandpa": grandpa,
+        }
+    ])
+}
+
 pub fn development_config() -> Result<ChainSpec, String> {
     Ok(ChainSpec::builder(wasm_binary()?, Default::default())
         .with_name("FLChain Development")
@@ -61,6 +87,11 @@ pub fn development_config() -> Result<ChainSpec, String> {
             "dpos": {
                 "candidates": [
                     dpos_candidate("Alice", 1_000_000, 9_500),
+                ],
+            },
+            "session": {
+                "keys": [
+                    session_keys("Alice"),
                 ],
             },
             // Dev chain accepts the fast insecure demo RSA group so the local
@@ -98,6 +129,13 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
                     dpos_candidate("Alice", 1_000_000, 9_500),
                     dpos_candidate("Bob", 800_000, 9_000),
                     dpos_candidate("Charlie", 600_000, 8_500),
+                ],
+            },
+            "session": {
+                "keys": [
+                    session_keys("Alice"),
+                    session_keys("Bob"),
+                    session_keys("Charlie"),
                 ],
             },
             // Local testnet accepts the fast insecure demo RSA group. Production

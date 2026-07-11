@@ -47,7 +47,15 @@ impl crate::Config for Test {
     type MinWorkerBond = ConstU128<1_000>;
     type MinAggregatorBond = ConstU128<5_000>;
     type MaxCheckpointCidLen = ConstU32<96>;
+    type MinTaskRewardBudget = ConstU128<10_000>;
+    type MaxAggregators = ConstU32<8>;
+    type RoundLeaderTimeoutBlocks = ConstU32<10>;
 }
+
+/// Default funded task creator used by the tests.
+const CREATOR: u64 = 50;
+/// Default reward escrow used by the tests.
+const BUDGET: u128 = 10_000;
 
 fn v2_sketch_config() -> SketchConfig {
     SketchConfig {
@@ -139,7 +147,7 @@ fn pallet_registers_workers_and_assigns_tasks() {
         ));
 
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
                 epoch: 5,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
@@ -151,6 +159,7 @@ fn pallet_registers_workers_and_assigns_tasks() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            BUDGET,
         ));
 
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
@@ -167,7 +176,7 @@ fn pallet_registers_workers_and_assigns_tasks() {
 fn pallet_accepts_v2_sketch_tasks_with_complete_config() {
     new_test_ext().execute_with(|| {
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
                 epoch: 5,
                 model_name: BoundedVec::try_from(b"v2-gpt".to_vec()).expect("model name"),
@@ -179,6 +188,7 @@ fn pallet_accepts_v2_sketch_tasks_with_complete_config() {
                 verification_profile: VerificationProfile::V2Sketch,
                 sketch_config: Some(v2_sketch_config()),
             },
+            BUDGET,
         ));
 
         let task = TaskRegistry::tasks(0).expect("task stored");
@@ -197,7 +207,7 @@ fn pallet_rejects_v2_sketch_tasks_without_config() {
     new_test_ext().execute_with(|| {
         assert_noop!(
             TaskRegistry::create_task(
-                RuntimeOrigin::root(),
+                RuntimeOrigin::signed(CREATOR),
                 CreateTaskParams {
                     epoch: 5,
                     model_name: BoundedVec::try_from(b"v2-gpt".to_vec()).expect("model name"),
@@ -209,6 +219,7 @@ fn pallet_rejects_v2_sketch_tasks_without_config() {
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: None,
                 },
+                BUDGET,
             ),
             crate::Error::<Test>::SketchConfigMissing
         );
@@ -294,7 +305,7 @@ fn self_reported_reliability_does_not_boost_scheduler_score() {
 fn pallet_completes_task() {
     new_test_ext().execute_with(|| {
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"tiny".to_vec()).expect("model name"),
@@ -306,6 +317,7 @@ fn pallet_completes_task() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            BUDGET,
         ));
 
         assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::root(), 0));
@@ -332,7 +344,7 @@ fn auto_assign_pending_tasks_assigns_and_records_epoch() {
 
         // Create a pending task.
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
                 epoch: 5,
                 model_name: BoundedVec::try_from(b"test".to_vec()).expect("model name"),
@@ -344,6 +356,7 @@ fn auto_assign_pending_tasks_assigns_and_records_epoch() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            BUDGET,
         ));
 
         // Verify task is pending.
@@ -384,7 +397,7 @@ fn auto_assign_skips_already_assigned_tasks() {
 
         // Create and manually assign a task.
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"assigned".to_vec()).expect("model name"),
@@ -396,12 +409,13 @@ fn auto_assign_skips_already_assigned_tasks() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            BUDGET,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
 
         // Create a pending task.
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
                 epoch: 2,
                 model_name: BoundedVec::try_from(b"pending".to_vec()).expect("model name"),
@@ -413,6 +427,7 @@ fn auto_assign_skips_already_assigned_tasks() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            BUDGET,
         ));
 
         // Epoch observer should only assign the pending task.
@@ -429,7 +444,7 @@ fn auto_assign_skips_already_assigned_tasks() {
 fn auto_assign_does_nothing_with_no_workers() {
     new_test_ext().execute_with(|| {
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"orphan".to_vec()).expect("model name"),
@@ -441,6 +456,7 @@ fn auto_assign_does_nothing_with_no_workers() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            BUDGET,
         ));
 
         <TaskRegistry as flchain_dpos::EpochObserver>::on_new_epoch(1);
@@ -471,7 +487,7 @@ fn epoch_observer_processes_only_one_indexed_task() {
             b"third".as_slice(),
         ] {
             assert_ok!(TaskRegistry::create_task(
-                RuntimeOrigin::root(),
+                RuntimeOrigin::signed(CREATOR),
                 CreateTaskParams {
                     epoch: 7,
                     model_name: BoundedVec::try_from(name.to_vec()).expect("model name"),
@@ -483,6 +499,7 @@ fn epoch_observer_processes_only_one_indexed_task() {
                     verification_profile: VerificationProfile::V1Norm,
                     sketch_config: None,
                 },
+                BUDGET,
             ));
         }
 
@@ -527,7 +544,7 @@ fn epoch_observer_uses_epoch_index_only() {
         ));
 
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
                 epoch: 9,
                 model_name: BoundedVec::try_from(b"later".to_vec()).expect("model name"),
@@ -539,9 +556,10 @@ fn epoch_observer_uses_epoch_index_only() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            BUDGET,
         ));
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
                 epoch: 8,
                 model_name: BoundedVec::try_from(b"now".to_vec()).expect("model name"),
@@ -553,6 +571,7 @@ fn epoch_observer_uses_epoch_index_only() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            BUDGET,
         ));
 
         <TaskRegistry as flchain_dpos::EpochObserver>::on_new_epoch(8);
@@ -581,7 +600,7 @@ fn advance_task_epoch_unchecked_requires_assigned_state() {
             4,
         ));
         assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
+            RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
@@ -593,6 +612,7 @@ fn advance_task_epoch_unchecked_requires_assigned_state() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
             },
+            BUDGET,
         ));
 
         // Pending (not yet assigned) tasks cannot advance.
@@ -618,125 +638,147 @@ fn advance_task_epoch_unchecked_requires_assigned_state() {
     });
 }
 
+// NOTE(M2): the round-anchoring tests (record_round / rotate_aggregator /
+// selected_aggregator) moved to chain/pallets/aggregation/src/tests.rs with
+// the round state machine. Aggregator bonding stays here.
 #[test]
-fn round_records_require_bond_and_are_unique_per_epoch() {
+fn bond_aggregator_reserves_named_bond_once() {
     new_test_ext().execute_with(|| {
-        frame_system::Pallet::<Test>::set_block_number(1);
-        assert_ok!(TaskRegistry::register_worker(
-            RuntimeOrigin::signed(1),
-            48,
-            2_500,
-            9_900,
-            4,
-        ));
-        assert_ok!(TaskRegistry::create_task(
-            RuntimeOrigin::root(),
-            CreateTaskParams {
-                epoch: 1,
-                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
-                parameter_count: 7_000_000_000,
-                num_shards: 4,
-                model_hash: [3u8; 32],
-                min_train_steps: 50,
-                crt_primes: BoundedVec::try_from(vec![59, 61, 67, 71]).expect("crt primes"),
-                verification_profile: VerificationProfile::V1Norm,
-                sketch_config: None,
-            },
-        ));
-
-        // Unbonded accounts cannot anchor rounds.
-        assert_noop!(
-            TaskRegistry::record_round(
-                RuntimeOrigin::signed(9),
-                0,
-                1,
-                [1u8; 32],
-                [2u8; 32],
-                [3u8; 32],
-                b"bafy-checkpoint".to_vec(),
-            ),
-            crate::Error::<Test>::AggregatorNotBonded,
-        );
-
         assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9)));
         assert_noop!(
             TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9)),
             crate::Error::<Test>::AggregatorAlreadyBonded,
         );
-        assert_eq!(
-            pallet_balances::Pallet::<Test>::reserved_balance(9),
-            5_000
-        );
+        assert_eq!(pallet_balances::Pallet::<Test>::reserved_balance(9), 5_000);
+        assert_eq!(TaskRegistry::aggregator_bonds(9), Some(5_000));
+        assert_eq!(TaskRegistry::aggregator_list().to_vec(), vec![9]);
 
-        // Future epochs cannot be anchored; the task is at epoch 1.
+        // An unfunded account cannot bond. Account 200 is outside the funded
+        // genesis range.
         assert_noop!(
-            TaskRegistry::record_round(
-                RuntimeOrigin::signed(9),
-                0,
-                2,
-                [1u8; 32],
-                [2u8; 32],
-                [3u8; 32],
-                b"bafy-checkpoint".to_vec(),
-            ),
-            crate::Error::<Test>::RoundEpochInFuture,
-        );
-
-        assert_ok!(TaskRegistry::record_round(
-            RuntimeOrigin::signed(9),
-            0,
-            1,
-            [1u8; 32],
-            [2u8; 32],
-            [3u8; 32],
-            b"bafy-checkpoint".to_vec(),
-        ));
-        let record = TaskRegistry::round_records(0, 1).expect("record stored");
-        assert_eq!(record.aggregator, 9);
-        assert_eq!(record.participant_set_hash, [1u8; 32]);
-        assert_eq!(record.transcript_hash, [2u8; 32]);
-        assert_eq!(record.aggregate_sketch_hash, [3u8; 32]);
-        assert_eq!(record.checkpoint_cid.to_vec(), b"bafy-checkpoint".to_vec());
-
-        // Exactly one record per (task, epoch): conflicting resubmission is
-        // rejected (and becomes slashable evidence in Phase C).
-        assert_noop!(
-            TaskRegistry::record_round(
-                RuntimeOrigin::signed(9),
-                0,
-                1,
-                [9u8; 32],
-                [9u8; 32],
-                [9u8; 32],
-                b"other".to_vec(),
-            ),
-            crate::Error::<Test>::RoundAlreadyRecorded,
-        );
-
-        // Unknown tasks and oversized CIDs are rejected.
-        assert_noop!(
-            TaskRegistry::record_round(
-                RuntimeOrigin::signed(9),
-                77,
-                1,
-                [1u8; 32],
-                [2u8; 32],
-                [3u8; 32],
-                b"cid".to_vec(),
-            ),
-            crate::Error::<Test>::TaskNotFound,
-        );
-        assert_noop!(
-            TaskRegistry::record_round(
-                RuntimeOrigin::signed(9),
-                0,
-                0,
-                [1u8; 32],
-                [2u8; 32],
-                [3u8; 32],
-                vec![7u8; 97],
-            ),
-            crate::Error::<Test>::CheckpointCidTooLong,
+            TaskRegistry::bond_aggregator(RuntimeOrigin::signed(200)),
+            crate::Error::<Test>::InsufficientBond,
         );
     });
 }
+
+fn default_task_params(epoch: u32) -> CreateTaskParams<BoundedVec<u8, ConstU32<32>>, BoundedVec<u64, ConstU32<8>>> {
+    CreateTaskParams {
+        epoch,
+        model_name: BoundedVec::try_from(b"escrow".to_vec()).expect("model name"),
+        parameter_count: 1_000,
+        num_shards: 1,
+        model_hash: [5u8; 32],
+        min_train_steps: 10,
+        crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
+        verification_profile: VerificationProfile::V1Norm,
+        sketch_config: None,
+    }
+}
+
+#[test]
+fn create_task_escrows_reward_budget_from_creator() {
+    new_test_ext().execute_with(|| {
+        let free_before = pallet_balances::Pallet::<Test>::free_balance(CREATOR);
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+
+        // Budget is reserved (not spent) at creation and tracked per task.
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::reserved_balance(CREATOR),
+            BUDGET
+        );
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::free_balance(CREATOR),
+            free_before - BUDGET
+        );
+        assert_eq!(TaskRegistry::task_reward_escrow(0), BUDGET);
+        assert_eq!(TaskRegistry::task_creators(0), Some(CREATOR));
+
+        // Root can no longer create tasks: task creation is a funded,
+        // permissionless operation.
+        assert!(
+            TaskRegistry::create_task(RuntimeOrigin::root(), default_task_params(1), BUDGET)
+                .is_err()
+        );
+
+        // A budget below the protocol minimum is rejected.
+        assert_noop!(
+            TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(1),
+                BUDGET - 1,
+            ),
+            crate::Error::<Test>::InsufficientRewardBudget,
+        );
+
+        // A creator who cannot fund the escrow is rejected. Account 200 is
+        // outside the funded genesis range.
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(200), default_task_params(1), BUDGET),
+            crate::Error::<Test>::InsufficientRewardBudget,
+        );
+    });
+}
+
+#[test]
+fn draw_task_reward_burns_escrowed_reserve() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+
+        // Draw part of the escrow: reserve shrinks by the same amount (burn).
+        assert_eq!(TaskRegistry::draw_task_reward(0, 400), 400);
+        assert_eq!(TaskRegistry::task_reward_escrow(0), BUDGET - 400);
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::reserved_balance(CREATOR),
+            BUDGET - 400
+        );
+
+        // Draw more than remains: clamped to the remaining escrow.
+        assert_eq!(TaskRegistry::draw_task_reward(0, BUDGET), BUDGET - 400);
+        assert_eq!(TaskRegistry::task_reward_escrow(0), 0);
+        assert_eq!(pallet_balances::Pallet::<Test>::reserved_balance(CREATOR), 0);
+
+        // Exhausted escrow / unknown tasks draw nothing.
+        assert_eq!(TaskRegistry::draw_task_reward(0, 1), 0);
+        assert_eq!(TaskRegistry::draw_task_reward(99, 1), 0);
+    });
+}
+
+#[test]
+fn task_lifecycle_calls_accept_creator_or_root_only() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            48,
+            2_000,
+            9_500,
+            2,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+
+        // A third party can neither assign nor complete the task.
+        assert_noop!(
+            TaskRegistry::assign_task(RuntimeOrigin::signed(7), 0),
+            crate::Error::<Test>::NotTaskOwner,
+        );
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::signed(CREATOR), 0));
+        assert_noop!(
+            TaskRegistry::complete_task(RuntimeOrigin::signed(7), 0),
+            crate::Error::<Test>::NotTaskOwner,
+        );
+        assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::root(), 0));
+    });
+}
+

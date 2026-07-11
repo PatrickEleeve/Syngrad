@@ -351,39 +351,86 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
                 f"aggregator did not finalize round {round_index} "
                 f"(rounds_aggregated={snapshot.rounds_aggregated})"
             )
-        # Phase A anchoring: post the finalized round's accountable claim
-        # (participants, transcript, aggregate sketch) on-chain as the bonded
-        # aggregator operator, then verify the chain stored it.
+        # M2 round anchoring: drive the on-chain Aggregation round state
+        # machine for the finalized aggregator round. The bonded signer is
+        # the only aggregator on the local testnet, so it is always the
+        # elected round leader; finalize_unattested (dev bridge) updates the
+        # canonical checkpoint and advances the task training epoch.
         anchor = actors[0]["client"].get_round_anchor(
             worker_id=actors[0]["worker_id"], task_id=task_id, epoch=epoch
         )
+        epoch_advanced_by_round = False
         if anchor.ready:
             if round_index == 1:
                 try:
                     chain.bond_aggregator()
                 except Exception as exc:  # already bonded on reruns
                     print(f"bond_aggregator: {exc}", flush=True)
-            chain.record_round(
+                try:
+                    # Local demo cadence: allow back-to-back rounds instead of
+                    # the default ~10-block interval.
+                    chain.set_round_interval(task_id, 1)
+                except Exception as exc:
+                    print(f"set_round_interval: {exc}", flush=True)
+            round_state = _wait_for_open_round(chain, task_id)
+            chain.close_commits(task_id)
+            chain.finalize_seed(task_id)
+            chain.propose_aggregate(
                 task_id,
-                epoch,
-                participant_set_hash=bytes(anchor.participant_set_hash),
-                transcript_hash=bytes(anchor.transcript_hash),
+                participant_root=bytes(anchor.participant_set_hash),
+                transcript_root=bytes(anchor.transcript_hash),
                 aggregate_sketch_hash=bytes(anchor.aggregate_sketch_hash),
                 checkpoint_cid=f"local-round-{round_index}",
+                da_manifest_hash=b"\x00" * 32,
             )
-            record = chain.get_round_record(task_id, epoch)
-            if record is None:
-                raise RuntimeError(f"round record missing on-chain for epoch {epoch}")
-            print(json.dumps({"round_anchored": epoch}), flush=True)
+            chain.finalize_unattested(task_id)
+            checkpoint = chain.get_canonical_checkpoint(task_id)
+            if checkpoint is None or int(checkpoint["round_id"]) != int(round_state["round_id"]):
+                raise RuntimeError(
+                    f"canonical checkpoint missing/stale after finalizing round "
+                    f"{round_state['round_id']} (epoch {epoch}): {checkpoint}"
+                )
+            epoch_advanced_by_round = True
+            try:  # permissionless bookkeeping; non-fatal if it races
+                chain.settle_round(task_id, int(round_state["round_id"]))
+            except Exception as exc:
+                print(f"settle_round: {exc}", flush=True)
+            print(
+                json.dumps(
+                    {"round_anchored": epoch, "chain_round": int(round_state["round_id"])}
+                ),
+                flush=True,
+            )
 
-        # Crank the on-chain round counter (gated on this epoch's verified
+        # A Finalized round already advanced the training epoch; otherwise
+        # fall back to the fl-pow crank (gated on this epoch's verified
         # commitments, which the phase-1 submissions produced).
-        chain.advance_task_epoch(task_id)
+        if not epoch_advanced_by_round:
+            chain.advance_task_epoch(task_id)
 
         if args.settle:
             _settle_round(args, worker, chain, task_id, epoch)
         if args.round_interval > 0 and round_index < args.rounds:
             time.sleep(args.round_interval)
+
+
+def _wait_for_open_round(chain, task_id: int, timeout: float = 120.0):
+    """Crank until the task's current chain round is in ``Open``.
+
+    ``crank_round`` is permissionless and fails deterministically with
+    ``IntervalNotElapsed``/``DeadlineNotReached`` when there is nothing to do,
+    so failures are simply retried until the cadence lets the round open."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = chain.get_round(task_id)
+        if state is not None and state["phase"] == "Open":
+            return state
+        try:
+            chain.crank_round(task_id)
+        except Exception:
+            pass  # interval/deadline not reached yet — retry
+        time.sleep(2.0)
+    raise TimeoutError(f"no Open aggregation round for task {task_id} within {timeout}s")
 
 
 def _settle_round(args, worker, chain, task_id: int, epoch: int) -> None:
