@@ -20,7 +20,10 @@ jobs:
   rust:
     name: Rust tests
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Cold builds after a toolchain bump invalidate the build cache and the
+    # full workspace (node client + consensus pallets) exceeds 40 minutes;
+    # observed cancelled at 45m on the spec 9-11 merge.
+    timeout-minutes: 75
 
     steps:
       - uses: actions/checkout@v4
@@ -47,17 +50,27 @@ jobs:
             cargo-build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-build-${{ runner.os }}-
 
+      # SKIP_WASM_BUILD avoids compiling the runtime WASM blob in every
+      # step (check/clippy/test would each trigger wbuild); a dedicated step
+      # below still builds the real WASM runtime once for coverage.
       - name: cargo check
         run: cargo check --workspace
+        env: { SKIP_WASM_BUILD: "1" }
 
       - name: cargo clippy
         run: cargo clippy --workspace -- -D warnings
+        env: { SKIP_WASM_BUILD: "1" }
 
       - name: cargo test
         run: cargo test --workspace
+        env: { SKIP_WASM_BUILD: "1" }
 
       - name: cargo test (runtime-benchmarks — exercises pallet benchmarks)
         run: cargo test -p flchain-dpos --features runtime-benchmarks
+        env: { SKIP_WASM_BUILD: "1" }
+
+      - name: runtime WASM build (real wbuild, no skip)
+        run: cargo build -p flchain-runtime
 
   # ─── Python: lint, unit tests, operations tests ──────────────────────────────
   python:
