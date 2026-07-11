@@ -68,7 +68,8 @@ Epoch N
 │     New model weights uploaded to IPFS; CID recorded on-chain.
 │
 └─ [Rewards] Distribution
-      Rewards::distribute_rewards() splits epoch reward pool by Shapley weights.
+      Rewards::settle_epoch_rewards_batch() (permissionless crank) splits the
+      task-escrow-funded epoch reward pool by Shapley weights.
       R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
       Slashing applied for any verified violations.
       Epoch N+1 begins.
@@ -194,9 +195,11 @@ if VRF.evaluate(delayed_output) <= AuditProbability (0.05):
 ```
 
 Scheduled audits require the worker to re-run training on a 64-sample deterministic
-dataset and submit the resulting gradient to an auditor. The auditor resolves the
-pending audit on-chain with `resolve_audit(...)`. A failed audit is then slashable
-through the rewards pallet's `slash_account(..., AuditFailure, epoch)` workflow.
+dataset and submit the resulting gradient to the audit committee (the active
+DPoS delegate set). Committee members resolve the pending audit on-chain by
+voting with `vote_audit(...)`; the verdict lands once ceil(2c/3) members agree.
+A failed verdict automatically marks the worker slashable in the rewards
+pallet (settled at epoch settlement) — Root cannot resolve or forge audits.
 
 **Residual trust in audit selection (as implemented).** The resolution entropy
 is derived several blocks after submission and folds together the hashes of

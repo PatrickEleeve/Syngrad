@@ -116,7 +116,8 @@ Implemented in `chain/pallets/fl-pow/src/vrf.rs` + `verification.rs`.
 - 5% of submissions are selected for expensive re-execution (off-chain)
 - Selected submissions are written to the pallet's pending-audit queue
 - Selected workers must re-submit a gradient over a 64-sample audit dataset
-- Auditors resolve the queue on-chain with `resolve_audit(...)`
+- The audit committee (active DPoS delegates) resolves the queue on-chain by
+  threshold vote (`vote_audit(...)`, ceil(2c/3) agreeing members)
 - Cosine similarity ≥ 0.95 required; failure triggers slashing
 
 **Threat**: a worker who submits a valid NIZK proof but did not actually perform the

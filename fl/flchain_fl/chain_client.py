@@ -32,11 +32,24 @@ class TaskRecord:
     epoch: int = 1
 
 
+#: Phases of the on-chain aggregation-round state machine mirrored by the
+#: in-memory client (chain/pallets/aggregation, spec 11).
+_LIVE_ROUND_PHASES = ("Open", "CommitClosed", "SeedFinalized", "Attesting")
+_TERMINAL_ROUND_PHASES = ("Finalized", "Settled", "Closed")
+
+
 class InMemoryChainClient:
+    #: Leader identity used for the single in-memory bonded aggregator.
+    IN_MEMORY_LEADER = "in-memory"
+
     def __init__(self) -> None:
         self.tasks: dict[int, TaskRecord] = {}
         self.aggregator_bonded = False
-        self.round_records: dict[tuple[int, int], dict[str, Any]] = {}
+        # Aggregation pallet mirror: live round state per task, terminal
+        # outcomes per (task, round), canonical checkpoint per task.
+        self.rounds: dict[int, dict[str, Any]] = {}
+        self.round_outcomes: dict[tuple[int, int], dict[str, Any]] = {}
+        self.canonical_checkpoints: dict[int, dict[str, Any]] = {}
 
     def create_task(self, task_id: int, model_hash: str, **_: Any) -> None:
         self.tasks.setdefault(task_id, TaskRecord(task_id=task_id, model_hash=model_hash))
@@ -103,37 +116,142 @@ class InMemoryChainClient:
         self.aggregator_bonded = True
         return "bonded"
 
-    def record_round(
-        self,
-        task_id: int,
-        epoch: int,
-        *,
-        participant_set_hash: bytes,
-        transcript_hash: bytes,
-        aggregate_sketch_hash: bytes,
-        checkpoint_cid: bytes | str = b"",
-    ) -> str:
-        if not self.aggregator_bonded:
-            raise PermissionError("aggregator is not bonded")
+    # === Aggregation-round state machine (mirrors the on-chain pallet) ===
+
+    def _require_task(self, task_id: int) -> TaskRecord:
         if task_id not in self.tasks:
             raise KeyError(f"task {task_id} is not registered")
-        if epoch > self.tasks[task_id].epoch:
-            raise ValueError("round epoch is in the future")
-        key = (int(task_id), int(epoch))
-        if key in self.round_records:
-            raise ValueError(f"round already recorded for task {task_id} epoch {epoch}")
-        self.round_records[key] = {
-            "aggregator": "in-memory",
-            "participant_set_hash": bytes(participant_set_hash),
-            "transcript_hash": bytes(transcript_hash),
-            "aggregate_sketch_hash": bytes(aggregate_sketch_hash),
-            "checkpoint_cid": checkpoint_cid.encode() if isinstance(checkpoint_cid, str) else bytes(checkpoint_cid),
-        }
-        return "recorded"
+        return self.tasks[task_id]
 
-    def get_round_record(self, task_id: int, epoch: int) -> dict[str, Any] | None:
-        record = self.round_records.get((int(task_id), int(epoch)))
-        return dict(record) if record is not None else None
+    def _round_in_phase(self, task_id: int, expected: str) -> dict[str, Any]:
+        """Leader-transition gate: bonded aggregator + exact current phase."""
+        if not self.aggregator_bonded:
+            raise PermissionError("aggregator is not bonded")
+        self._require_task(task_id)
+        state = self.rounds.get(int(task_id))
+        if state is None:
+            raise ValueError(f"no round exists for task {task_id}")
+        if state["phase"] != expected:
+            raise ValueError(
+                f"phase mismatch for task {task_id}: expected {expected}, "
+                f"round is {state['phase']}"
+            )
+        return state
+
+    def crank_round(self, task_id: int) -> str:
+        """Permissionless crank: open round 1 or the next round.
+
+        The in-memory client has no block clock, so the timeout branch does
+        not exist here; cranking a live round is a deterministic no-op error
+        (mirroring the chain's ``DeadlineNotReached``)."""
+        self._require_task(task_id)
+        if not self.aggregator_bonded:
+            raise PermissionError("no bonded aggregators")
+        state = self.rounds.get(int(task_id))
+        if state is None:
+            round_id = 1
+        elif state["phase"] in _LIVE_ROUND_PHASES:
+            raise ValueError("deadline not reached: round is still live")
+        else:
+            round_id = int(state["round_id"]) + 1
+        self.rounds[int(task_id)] = {
+            "round_id": round_id,
+            "attempt": 1,
+            "phase": "Open",
+            "leader": self.IN_MEMORY_LEADER,
+            "seed": None,
+            "proposal": None,
+        }
+        return "opened"
+
+    def close_commits(self, task_id: int) -> str:
+        state = self._round_in_phase(task_id, "Open")
+        state["phase"] = "CommitClosed"
+        return "commits_closed"
+
+    def finalize_seed(self, task_id: int) -> str:
+        state = self._round_in_phase(task_id, "CommitClosed")
+        state["seed"] = hashlib.sha256(
+            f"in-memory-seed:{task_id}:{state['round_id']}:{state['attempt']}".encode()
+        ).digest()
+        state["phase"] = "SeedFinalized"
+        return "seed_finalized"
+
+    def propose_aggregate(
+        self,
+        task_id: int,
+        *,
+        participant_root: bytes,
+        transcript_root: bytes,
+        aggregate_sketch_hash: bytes,
+        checkpoint_cid: bytes | str = b"",
+        da_manifest_hash: bytes = b"\x00" * 32,
+    ) -> str:
+        state = self._round_in_phase(task_id, "SeedFinalized")
+        cid = checkpoint_cid.encode() if isinstance(checkpoint_cid, str) else bytes(checkpoint_cid)
+        state["proposal"] = {
+            "participant_root": bytes(participant_root),
+            "transcript_root": bytes(transcript_root),
+            "aggregate_sketch_hash": bytes(aggregate_sketch_hash),
+            "checkpoint_cid": cid,
+            "da_manifest_hash": bytes(da_manifest_hash),
+        }
+        state["phase"] = "Attesting"
+        return "proposed"
+
+    def finalize_unattested(self, task_id: int) -> str:
+        """Dev bridge: Attesting -> Finalized (permissionless on dev chains).
+
+        Sets the canonical checkpoint pointer (its ONLY writer), archives the
+        round outcome, and advances the task training epoch (V2 path)."""
+        task = self._require_task(task_id)
+        state = self.rounds.get(int(task_id))
+        if state is None:
+            raise ValueError(f"no round exists for task {task_id}")
+        if state["phase"] != "Attesting" or state["proposal"] is None:
+            raise ValueError(
+                f"phase mismatch for task {task_id}: expected Attesting, "
+                f"round is {state['phase']}"
+            )
+        # The epoch this round aggregated (pre-advance) — the mapping the
+        # rewards round-finalized settlement gate reads on-chain.
+        task_epoch = task.epoch
+        state["phase"] = "Finalized"
+        self.canonical_checkpoints[int(task_id)] = {
+            "round_id": int(state["round_id"]),
+            "checkpoint_cid": state["proposal"]["checkpoint_cid"],
+        }
+        self.round_outcomes[(int(task_id), int(state["round_id"]))] = {
+            "round_id": int(state["round_id"]),
+            "attempt": int(state["attempt"]),
+            "leader": state["leader"],
+            "phase": "Finalized",
+            "proposal": dict(state["proposal"]),
+            "task_epoch": task_epoch,
+        }
+        task.epoch += 1
+        return "finalized"
+
+    def settle_round(self, task_id: int, round_id: int) -> str:
+        self._require_task(task_id)
+        outcome = self.round_outcomes.get((int(task_id), int(round_id)))
+        if outcome is None:
+            raise KeyError(f"no round outcome for task {task_id} round {round_id}")
+        if outcome["phase"] != "Finalized":
+            raise ValueError(f"round {round_id} is not Finalized (got {outcome['phase']})")
+        outcome["phase"] = "Settled"
+        state = self.rounds.get(int(task_id))
+        if state is not None and int(state["round_id"]) == int(round_id):
+            state["phase"] = "Settled"
+        return "settled"
+
+    def get_round(self, task_id: int) -> dict[str, Any] | None:
+        state = self.rounds.get(int(task_id))
+        return dict(state) if state is not None else None
+
+    def get_canonical_checkpoint(self, task_id: int) -> dict[str, Any] | None:
+        checkpoint = self.canonical_checkpoints.get(int(task_id))
+        return dict(checkpoint) if checkpoint is not None else None
 
     def wait_until_ready(self, timeout: float = 0.0, interval: float = 0.0) -> bool:
         del timeout, interval
@@ -260,6 +378,36 @@ class SubstrateRPCClient:
                 f"Failed to connect to Substrate node at {rpc_url}: {exc}"
             ) from exc
 
+        # Capability check: refuse to run against runtimes older than this
+        # client understands instead of failing later with opaque call/codec
+        # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
+        self._check_runtime_capability()
+
+    #: Oldest runtime spec_version this client supports (spec 11 replaced the
+    #: TaskRegistry round-anchoring calls with the Aggregation pallet's round
+    #: state machine — this client only speaks the Aggregation flow).
+    MIN_SUPPORTED_SPEC_VERSION = 11
+
+    def _check_runtime_capability(self) -> None:
+        min_spec = int(os.getenv("CHAIN_MIN_SPEC_VERSION", str(self.MIN_SUPPORTED_SPEC_VERSION)))
+        if min_spec <= 0:
+            return
+        try:
+            response = self._retry_rpc(
+                "state_getRuntimeVersion",
+                lambda: self._substrate.rpc_request("state_getRuntimeVersion", []),
+            )
+            result = response.get("result") if isinstance(response, dict) else None
+            spec_version = int((result or {}).get("specVersion", 0))
+        except Exception as exc:
+            raise ConnectionError(f"Could not read runtime version: {exc}") from exc
+        if spec_version < min_spec:
+            raise ConnectionError(
+                f"Runtime spec_version {spec_version} is older than the minimum "
+                f"supported {min_spec}; upgrade the node or pin an older client "
+                "(set CHAIN_MIN_SPEC_VERSION=0 to bypass in dev)."
+            )
+
     @property
     def account_id(self) -> str:
         return self._signer.ss58_address
@@ -317,6 +465,7 @@ class SubstrateRPCClient:
         sketch_dim: int = 128,
         opened_coords_per_round: int = 32,
         min_worker_stake: int = 1_000,
+        reward_budget: int = 10_000,
     ) -> str:
         existing = self._query_value("TaskRegistry", "Tasks", [task_id])
         if existing is not None:
@@ -356,22 +505,34 @@ class SubstrateRPCClient:
                     "crt_primes": _bounded_vec(list(crt_primes)),
                     "verification_profile": profile,
                     "sketch_config": sketch_config,
-                }
+                },
+                # Escrowed from the creator (signed origin); worker rewards
+                # for this task are drawn from it on-chain.
+                "reward_budget": int(reward_budget),
             },
         )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+        # Task creation is a funded, permissionless signed call (no Root).
+        return self._submit_call(call, keypair=self._signer)
 
     def assign_task(self, task_id: int) -> str:
         existing = self._query_value("TaskRegistry", "TaskAssignments", [task_id]) or []
         if existing:
             return "exists"
 
+        # Use the permissionless bounded assignment crank instead of the
+        # creator-only `assign_task` extrinsic, so any worker/operator can
+        # push a pending task through the deterministic scheduler without
+        # being the task's creator (no NotTaskOwner races at startup).
+        task = self._query_value("TaskRegistry", "Tasks", [task_id])
+        if task is None:
+            raise ConnectionError(f"task {task_id} does not exist on-chain")
+        epoch = int(_mapping_get(task, "epoch"))
         call = self._substrate.compose_call(
             call_module="TaskRegistry",
-            call_function="assign_task",
-            call_params={"task_id": task_id},
+            call_function="auto_assign_epoch_tasks",
+            call_params={"epoch": epoch, "max_tasks": 8},
         )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+        return self._submit_call(call, keypair=self._signer)
 
     def set_public_params(
         self,
@@ -602,7 +763,8 @@ class SubstrateRPCClient:
         return self._submit_call(call, keypair=self._signer)
 
     def bond_aggregator(self) -> str:
-        """Reserve the aggregator bond, enabling record_round (signed)."""
+        """Reserve the aggregator bond, joining the ordered `AggregatorList`
+        the Aggregation pallet elects round leaders from (signed)."""
         call = self._substrate.compose_call(
             call_module="TaskRegistry",
             call_function="bond_aggregator",
@@ -610,40 +772,124 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
-    def record_round(
+    # === Aggregation pallet: on-chain round state machine (spec 11) ===
+    # Replaces the removed TaskRegistry `record_round` / `rotate_aggregator` /
+    # `RoundRecords` surface. Round anchoring is now:
+    #   crank_round (permissionless open/timeout/next-round driver)
+    #     -> close_commits -> finalize_seed -> propose_aggregate (leader-only)
+    #     -> finalize_unattested (dev bridge) -> settle_round (bookkeeping).
+
+    def crank_round(self, task_id: int) -> str:
+        """Permissionless round crank: opens Round 1 for an Assigned V2 task,
+        times out a stalled attempt (rotating the leader via a new attempt),
+        or opens the next round after the per-task cadence interval.
+
+        Fails deterministically (`DeadlineNotReached` / `IntervalNotElapsed`)
+        when there is nothing to do — callers should treat those as no-ops."""
+        call = self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function="crank_round",
+            call_params={"task_id": task_id},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def close_commits(self, task_id: int) -> str:
+        """Round-leader transition `Open -> CommitClosed` (signed leader)."""
+        call = self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function="close_commits",
+            call_params={"task_id": task_id},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def finalize_seed(self, task_id: int) -> str:
+        """Round-leader transition `CommitClosed -> SeedFinalized` (the round
+        randomness is derived on-chain; read it back via ``get_round``)."""
+        call = self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function="finalize_seed",
+            call_params={"task_id": task_id},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def propose_aggregate(
         self,
         task_id: int,
-        epoch: int,
         *,
-        participant_set_hash: bytes,
-        transcript_hash: bytes,
+        participant_root: bytes,
+        transcript_root: bytes,
         aggregate_sketch_hash: bytes,
         checkpoint_cid: bytes | str = b"",
+        da_manifest_hash: bytes = b"\x00" * 32,
     ) -> str:
-        """Anchor one aggregation round on-chain (signed, bonded aggregator).
-
-        Phase A of docs/AGGREGATOR_DECENTRALIZATION.md: the transcript /
-        participant-set / aggregate-sketch hashes come from the aggregator's
-        finalized V2 round result."""
+        """Round-leader transition `SeedFinalized -> Attesting`: anchor the
+        aggregate proposal (supersedes the removed ``record_round``)."""
         cid = checkpoint_cid.encode() if isinstance(checkpoint_cid, str) else bytes(checkpoint_cid)
         call = self._substrate.compose_call(
-            call_module="TaskRegistry",
-            call_function="record_round",
+            call_module="Aggregation",
+            call_function="propose_aggregate",
             call_params={
                 "task_id": task_id,
-                "epoch": epoch,
-                "participant_set_hash": list(_normalize_hash32(participant_set_hash)),
-                "transcript_hash": list(_normalize_hash32(transcript_hash)),
+                "participant_root": list(_normalize_hash32(participant_root)),
+                "transcript_root": list(_normalize_hash32(transcript_root)),
                 "aggregate_sketch_hash": list(_normalize_hash32(aggregate_sketch_hash)),
                 "checkpoint_cid": list(cid),
+                "da_manifest_hash": list(_normalize_hash32(da_manifest_hash)),
             },
         )
         return self._submit_call(call, keypair=self._signer)
 
-    def get_round_record(self, task_id: int, epoch: int) -> dict[str, Any] | None:
-        """The anchored round record for (task, epoch), if any."""
-        result = self._query_value("TaskRegistry", "RoundRecords", [task_id, epoch])
-        return dict(result) if result is not None else None
+    def finalize_unattested(self, task_id: int) -> str:
+        """TEMPORARY dev bridge `Attesting -> Finalized` (any signed account;
+        only on chains whose genesis sets ``allow_unattested_finalize``).
+        Finalization updates the canonical checkpoint pointer and advances
+        the task training epoch (V2 path)."""
+        call = self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function="finalize_unattested",
+            call_params={"task_id": task_id},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def settle_round(self, task_id: int, round_id: int) -> str:
+        """Permissionless bookkeeping `Finalized -> Settled` for one round."""
+        call = self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function="settle_round",
+            call_params={"task_id": task_id, "round_id": round_id},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def set_round_interval(self, task_id: int, interval_blocks: int) -> str:
+        """Set the task's round cadence (task creator or Root only)."""
+        call = self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function="set_round_interval",
+            call_params={"task_id": task_id, "interval_blocks": int(interval_blocks)},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def get_round(self, task_id: int) -> dict[str, Any] | None:
+        """Live round state for a task (``Aggregation.Rounds``): dict with
+        ``round_id``/``attempt``/``phase`` (string)/``leader``/``opened_at``/
+        ``phase_deadline``/``ended_at``/``seed``/``proposal``. ``None`` when
+        no round has been opened yet."""
+        state = self._query_value("Aggregation", "Rounds", [task_id])
+        if state is None:
+            return None
+        record = dict(state)
+        record["phase"] = _round_phase_value(record.get("phase"))
+        return record
+
+    def get_canonical_checkpoint(self, task_id: int) -> dict[str, Any] | None:
+        """Canonical checkpoint pointer (updated ONLY on round Finalized):
+        ``{"round_id": int, "checkpoint_cid": ...}`` or ``None``."""
+        result = self._query_value("Aggregation", "CanonicalCheckpoint", [task_id])
+        if result is None:
+            return None
+        if isinstance(result, (list, tuple)) and len(result) == 2:
+            return {"round_id": int(result[0]), "checkpoint_cid": result[1]}
+        return dict(result) if isinstance(result, dict) else {"value": result}
 
     def list_pending_audits(self, task_id: int) -> list[dict[str, Any]]:
         """Pending probabilistic-audit requests for a task."""
@@ -659,82 +905,95 @@ class SubstrateRPCClient:
         shard_index: int,
         passed: bool,
         audit_score_bps: int,
+        committee_uris: list[str] | None = None,
     ) -> str:
-        """Submit an audit verdict (root)."""
-        call = self._substrate.compose_call(
-            call_module="FlPow",
-            call_function="resolve_audit",
-            call_params={
-                "task_id": task_id,
-                "worker": self._resolve_account_id(worker),
-                "epoch": epoch,
-                "shard_index": shard_index,
-                "passed": passed,
-                "audit_score_bps": audit_score_bps,
-            },
-        )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+        """Cast committee vote(s) on a pending audit (signed ``vote_audit``).
 
-    def record_epoch_contribution(
-        self,
-        *,
-        epoch: int,
-        worker: str,
-        total_samples: int,
-        total_steps: int,
-        shard_coverage: int,
-        quality_score: int,
-    ) -> str:
-        """Record a verified commitment as a reward contribution (root)."""
-        call = self._substrate.compose_call(
-            call_module="Rewards",
-            call_function="record_epoch_contribution",
-            call_params={
-                "epoch": epoch,
-                "worker": self._resolve_account_id(worker),
-                "total_samples": total_samples,
-                "total_steps": total_steps,
-                "shard_coverage": shard_coverage,
-                "quality_score": quality_score,
-            },
-        )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+        Audit verdicts are a threshold decision of the DPoS delegate
+        committee (ceil(2c/3) agreeing votes) — Root can no longer resolve
+        audits. Pass ``committee_uris`` to vote with several committee keys
+        (the devnet operator holds the dev delegate keys); defaults to this
+        client's signer. Keys that already voted are skipped silently so the
+        operator loop can retry safely.
+        """
+        if committee_uris:
+            from substrateinterface import Keypair  # type: ignore[import-untyped]
 
-    def record_epoch_audit_failure(self, *, epoch: int, worker: str) -> str:
-        """Mark a worker slashable for this epoch's settlement (root)."""
-        call = self._substrate.compose_call(
-            call_module="Rewards",
-            call_function="record_epoch_audit_failure",
-            call_params={"epoch": epoch, "worker": self._resolve_account_id(worker)},
-        )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+            keypairs = [Keypair.create_from_uri(uri) for uri in committee_uris]
+        else:
+            keypairs = [self._signer]
+        result = ""
+        last_error: Exception | None = None
+        for keypair in keypairs:
+            call = self._substrate.compose_call(
+                call_module="FlPow",
+                call_function="vote_audit",
+                call_params={
+                    "task_id": task_id,
+                    "worker": self._resolve_account_id(worker),
+                    "epoch": epoch,
+                    "shard_index": shard_index,
+                    "passed": passed,
+                    "audit_score_bps": audit_score_bps,
+                },
+            )
+            try:
+                result = self._submit_call(call, keypair=keypair)
+            except Exception as exc:  # noqa: BLE001 - duplicate votes / resolved audits
+                message = str(exc)
+                if "DuplicateAuditVote" in message or "AuditNotFound" in message:
+                    last_error = exc
+                    continue
+                raise
+        if not result and last_error is not None and len(keypairs) == 1:
+            raise last_error
+        return result
+
+    # ``record_epoch_contribution`` / ``record_epoch_audit_failure`` were
+    # removed: contributions and audit failures are derived on-chain from
+    # fl-pow's verified facts (FlPowObserver wiring); no Root injection path
+    # exists any more.
 
     def settle_epoch_rewards_batch(self, *, epoch: int, max_recipients: int = 32) -> str:
-        """Settle an epoch: rewards, reputation, and slashes (root)."""
+        """Settle an epoch: rewards, reputation, and slashes.
+
+        Permissionless crank — any signed account may drive settlement."""
         call = self._substrate.compose_call(
             call_module="Rewards",
             call_function="settle_epoch_rewards_batch",
             call_params={"epoch": epoch, "max_recipients": max_recipients},
         )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+        return self._submit_call(call, keypair=self._signer)
 
     def prune_verified_commitments(self, task_id: int, *, before_epoch: int) -> str:
-        """Reclaim verified-commitment buffer slots for settled epochs (root)."""
+        """Reclaim verified-commitment buffer slots (signed, retention-gated).
+
+        Permissionless once ``before_epoch`` is older than the on-chain
+        retention window; fails with ``RetentionNotElapsed`` otherwise."""
         call = self._substrate.compose_call(
             call_module="FlPow",
             call_function="prune_verified_commitments",
             call_params={"task_id": task_id, "before_epoch": before_epoch},
         )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+        return self._submit_call(call, keypair=self._signer)
 
     def prune_audit_results(self, task_id: int, *, before_epoch: int) -> str:
-        """Reclaim audit-result buffer slots for settled epochs (root)."""
+        """Reclaim audit-result buffer slots (signed, retention-gated)."""
         call = self._substrate.compose_call(
             call_module="FlPow",
             call_function="prune_audit_results",
             call_params={"task_id": task_id, "before_epoch": before_epoch},
         )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+        return self._submit_call(call, keypair=self._signer)
+
+    def get_aggregator_list(self) -> list[str]:
+        """Ordered bonded-aggregator registry used for leader election."""
+        result = self._query_value("TaskRegistry", "AggregatorList") or []
+        return [str(entry) for entry in result]
+
+    # ``rotate_aggregator`` was removed in spec 11: leader rotation is now the
+    # Aggregation pallet's timeout crank (``crank_round`` bumps the attempt,
+    # which deterministically rotates the leader).
 
     def get_slash_count(self, worker_id: str) -> int:
         result = self._query_value(
@@ -1231,6 +1490,16 @@ def _params_id_bytes(
     if public_params is None:
         raise ValueError("V2 task creation requires params_id or public_params")
     return _params_id_from_public_params(public_params)
+
+
+def _round_phase_value(value: Any) -> str:
+    """Normalize a SCALE-decoded ``RoundPhase`` enum to its variant name.
+
+    substrate-interface may decode a fieldless enum variant as the plain
+    string ``"Open"`` or as ``{"Open": None}``."""
+    if isinstance(value, dict):
+        return str(next(iter(value.keys()), ""))
+    return str(value)
 
 
 def _verification_profile_value(value: Any) -> str:

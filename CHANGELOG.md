@@ -6,6 +6,193 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Phase 2 follow-up: Python round-flow migration + rewards round-finalized gate
+
+Completes the two M2 leftovers (spec_version stays 11; no extrinsic surface
+change).
+
+- **Python migration to the Aggregation round flow** (BREAKING for the
+  client API): `SubstrateRPCClient` gained `crank_round` / `close_commits` /
+  `finalize_seed` / `propose_aggregate(participant_root, transcript_root,
+  aggregate_sketch_hash, checkpoint_cid, da_manifest_hash)` /
+  `finalize_unattested` / `settle_round` / `set_round_interval` plus read
+  helpers `get_round` (Rounds storage → dict with normalized phase string)
+  and `get_canonical_checkpoint`; `record_round` / `rotate_aggregator` /
+  `get_round_record` were deleted (callers updated, no wrappers).
+  `MIN_SUPPORTED_SPEC_VERSION` bumped 9 → 11. `InMemoryChainClient` now
+  mirrors the round state machine (bond/leader gate, forward-only phases,
+  checkpoint written only on Finalized, finalize advances the task epoch);
+  `fl/tests/test_round_anchor.py` rewritten against it.
+  `scripts/run_experiment.py --v2-loop` anchors each aggregator round through
+  crank → close → seed → propose → finalize (epoch advance now comes from the
+  finalized round; fl-pow `advance_task_epoch` is only the fallback), and
+  `scripts/auditor_settle_loop.py` is the permissionless round driver for V2
+  tasks (crank each pass + dev-bridge finalize + settle_round bookkeeping),
+  keeping the legacy epoch advance for V1 tasks only.
+- **Rewards round-finalized settlement gate** (plan Phase 2 exit criterion):
+  V2 sketch contributions for epoch E only settle once every contributing
+  task's aggregation round for E is `Finalized`/`Settled`; otherwise the
+  contribution is treated exactly like a missing sketch verification
+  (existing `MissingSketchOpening` slash path — no new slashing). New trait
+  `flchain_rewards::RoundFinalizedProvider` (rewards `Config::RoundFinalized`),
+  implemented by the runtime adapter `AggregationRoundFinalized` over the new
+  `flchain-aggregation` storage `FinalizedEpochRounds` (`(task, task_epoch) →
+  round_id`, written only on `Finalized`, cleaned up by `prune_round`;
+  `RoundOutcomeData` gained `task_epoch: Option<u32>`). Epoch↔round mapping:
+  the round for epoch E is the one whose finalize observed `task.epoch == E`
+  (advancing the task into E+1). Rewards storage `EpochRequiresSketch: bool`
+  replaced by `EpochSketchTasks: BoundedVec<TaskId, 16>` so settlement knows
+  WHICH tasks to gate. V1 tasks unaffected; devnet reset (no migration).
+
+### Phase 2 (M2): on-chain aggregation-round state machine (spec_version 11)
+
+New pallet **`flchain-aggregation`** (`chain/pallets/aggregation`, runtime
+pallet `Aggregation`) moves the aggregation-round lifecycle from the
+aggregator's Python memory onto the chain. Requires a devnet reset (no
+storage migration).
+
+- **Round state machine**: `RoundPhase { Open, CommitClosed, SeedFinalized,
+  OpeningsVerified, AggregateProposed, Attesting, Finalized, Settled }` +
+  failure branches (`TimedOut/Challenged/Rejected/Retrying/Closed`). Per-task
+  `round_id` + `attempt`, per-phase deadlines, states only move forward;
+  retries open a NEW attempt (bounded `MaxAttemptsPerRound = 4`) and archive
+  the failed one (`AttemptHistory`), never overwriting history.
+- **Permissionless crank** (`crank_round`): auto-opens Round 1 for Assigned
+  V2 tasks, times out stalled attempts (leader rotation = attempt bump over
+  the bonded `AggregatorList`), closes rounds after attempt exhaustion, and
+  opens the next round per the per-task cadence (`set_round_interval`,
+  default `DefaultRoundIntervalBlocks = 10`; stored per task instead of
+  extending `SketchConfig` so existing task-creation encodings are
+  unchanged).
+- **Leader transitions**: `close_commits` → `finalize_seed` (randomness from
+  recent block hashes; TODO: finality-gated source) → `propose_aggregate
+  (participant_root, transcript_root, aggregate_sketch_hash, checkpoint_cid,
+  da_manifest_hash)` lands the round in `Attesting`. Temporary permissionless
+  `finalize_unattested` (genesis flag `allow_unattested_finalize`, dev chains
+  only) bridges until Phase 4 attestation; a `Finalized` round updates the
+  canonical checkpoint pointer (the only writer) and drives
+  `advance_task_epoch_unchecked` for V2 tasks. `settle_round` +
+  `prune_round` (retention-gated, `RetentionRounds = 2`) bound storage.
+- **`RoundContext`** domain type `(FL_PROTOCOL_VERSION, genesis_hash,
+  task_id, round_id, attempt, shard_id, model_hash, params_id,
+  verification_profile)` with canonical SCALE encoding and
+  `blake2_256("FLCHAIN-ROUND-CTX-V1" ‖ SCALE(ctx))` hash helper, exported for
+  fl-pow/Python reuse (M3 binds submissions to it).
+- **task-registry migration removals** (BREAKING): storage `RoundRecords`,
+  `RoundLeaderRotation`, `TaskEpochStartedAt`; extrinsics `record_round`
+  (call 8) and `rotate_aggregator` (call 9, indices retired); helper
+  `selected_aggregator`; type `RoundRecordData`. Aggregator bonding
+  (`bond_aggregator`, `AggregatorBonds`, `AggregatorList`,
+  `AGGREGATOR_RESERVE_ID`) stays in task-registry because the rewards pallet
+  gates on it; the aggregation pallet consumes it via the
+  `flchain_task_registry::Config` supertrait. `Config::RoundLeaderTimeoutBlocks`
+  is deprecated (kept for source compatibility only). Python callers of
+  `record_round`/`rotate_aggregator`/round-record queries must migrate to the
+  aggregation pallet (follow-up task; see docs/COMPAT.md).
+
+### Phase 0 (M0): toolchain fix + protocol versioning scaffolding
+
+- **Toolchain**: rustc 1.93.0/1.94.0 ICE deterministically compiling the
+  runtime for wasm32v1-none (check_mod_deathness); pin bumped to **1.96.1**
+  and `chain/runtime/build.rs` now appends `-C link-arg=--allow-undefined`
+  (1.96's lld no longer implicitly allows the Substrate host-function wasm
+  imports). Runtime WASM builds end-to-end again.
+- **Protocol versioning**: `FL_PROTOCOL_VERSION = 1` in the runtime;
+  `protocol_version` fields on the protobuf envelopes (GradientCommitment,
+  TrainingTask, AggregatedResult; stubs regenerated with grpcio-tools 1.78 /
+  protobuf 6.31.1); the Python client refuses runtimes older than
+  `MIN_SUPPORTED_SPEC_VERSION = 9` (`CHAIN_MIN_SPEC_VERSION` overrides).
+- **Docs**: new `docs/COMPAT.md` (interface inventory, updated per PR) and
+  `docs/THREAT_MODEL.md` (honest per-layer guarantees + ranked open risks);
+  README security-semantics section rewritten.
+
+### Phase 1 (M1): standard Session/Aura/GRANDPA consensus (spec_version 10)
+
+Runtime now runs the standard consensus stack: pallet-timestamp/-authorship/
+-session(+historical)/-aura/-grandpa/-offences wired with
+`impl_opaque_keys!(SessionKeys { aura, grandpa })`; the DPoS election is the
+`SessionManager` (validator set rotates atomically with GRANDPA authority
+changes at 200-block sessions; chain epoch == session index, observer API
+unchanged). The entire hand-rolled layer (raw Aura/Grandpa authority
+storages, hardcoded dev keys, account==key mapping, hand-written
+SessionKeys/AuraApi/GrandpaApi) was deleted; GRANDPA equivocation reporting
+is live end-to-end (Historical key-ownership proofs → Offences → DPoS bond
+slash). Chain specs seed `session.keys` from dev seeds; requires a devnet
+reset (new genesis). Node release build verified on rustc 1.96.1.
+
+#### dpos as SessionManager (details)
+
+flchain-dpos now implements `pallet_session::SessionManager` (+ historical,
+unit identification): sessions plan the elected, session-key-filtered
+validator set one session ahead (`None` on an empty set — the previous set
+is retained), `start_session` drives the epoch counter (epoch == session
+index) and the EpochObserver fanout; the on_initialize block-counter
+election was removed. Unregistering/undelegating now queues funds through an
+unbonding delay (`withdraw_unbonded` releases matured chunks; stake stays
+slashable meanwhile), and `sp_staking::OnOffenceHandler` slashes candidate
+bonds (including unbonding chunks) on GRANDPA equivocation offences.
+Runtime wiring (pallet-session/aura/grandpa/timestamp, spec_version 10) is
+the next step — see the implementation plan.
+
+### Permission convergence + funded rewards + aggregator election (M4/M5)
+
+Runtime `spec_version` 9 — a breaking-runtime milestone toward the
+production testnet plan: the normal protocol path (task creation → training
+→ verification → audit → settlement → pruning) no longer uses Root anywhere.
+Requires a devnet reset (new genesis); no storage migration is provided.
+
+- **Funded, permissionless task creation** (`task-registry`): `create_task`
+  is now a signed call taking a `reward_budget`, escrowed from the creator
+  under the new `TASK_RESERVE_ID` named reserve (minimum
+  `MinTaskRewardBudget`). `assign_task`/`complete_task` accept the task
+  creator or Root; `auto_assign_epoch_tasks` is a permissionless bounded
+  crank. New storage: `TaskCreators`, `TaskRewardEscrow`,
+  `TaskEpochStartedAt`.
+- **Reward conservation** (`rewards`): the per-epoch reward pool
+  (`EpochRewardPool`) is credited exclusively by drawing
+  `BaseRewardPerCommitment` from the submitting task's escrow (burning the
+  creator's reserved funds); settlement pays out at most the funded pool.
+  Root can no longer mint or allocate rewards: `distribute_rewards`,
+  `apply_epoch_reputation`, `record_epoch_commitment`,
+  `record_epoch_contribution`, `record_epoch_v2_contribution` and
+  `record_epoch_audit_failure` were **removed**.
+- **Contributions derived from chain facts** (`fl-pow` → `rewards`): a new
+  `FlPowObserver` trait is wired in the runtime so every verified
+  commitment records its contribution (samples/steps/shard coverage, deduped
+  per worker/task/epoch/shard by the existing `SubmittedCommitments` gate)
+  and every audit verdict marks failures — no off-chain mirror, no Root.
+- **Audit committee** (`fl-pow`): Root-only `resolve_audit` was **replaced**
+  by `vote_audit` — a threshold vote (`ceil(2c/3)`) of the audit committee,
+  wired to the active DPoS delegate set (validators double as the
+  verification committee). Votes are recorded on-chain (`AuditVotes`),
+  duplicate votes rejected, and the winning side's average score is
+  recorded.
+- **Aggregator leader election + rotation** (`task-registry`, M4-lite): the
+  bonded-aggregator registry (`AggregatorList`) now drives deterministic
+  per-round leader selection (`selected_aggregator`,
+  `blake2_256(domain‖task‖epoch)` over the ordered list); `record_round`
+  only accepts the selected leader, and the permissionless
+  `rotate_aggregator` moves leadership to the next candidate after
+  `RoundLeaderTimeoutBlocks` without a round record. Workers retransmit
+  idempotently after a rotation. Endpoint metadata on-chain and slashing
+  remain future work (Phase B/C).
+- **Sketch statuses are accountable claims** (`rewards`):
+  `record_epoch_sketch_status` now requires a bonded aggregator signature
+  instead of Root.
+- **Permissionless settlement & pruning**: `settle_epoch_rewards_batch` is
+  callable by any signed account; `prune_verified_commitments` /
+  `prune_audit_results` are permissionless once the epoch is older than
+  `PruneRetentionEpochs` (Root may still prune early in emergencies).
+- **Python**: `chain_client.create_task` is signed and takes
+  `reward_budget`; `assign_task` uses the permissionless crank (no
+  `NotTaskOwner` startup races); `resolve_audit` casts committee
+  `vote_audit` votes (`committee_uris`, devnet operator defaults to
+  `//Alice,//Bob,//Charlie` via `OPERATOR_COMMITTEE_URIS`); settlement and
+  prune calls are signed; new `get_aggregator_list` / `rotate_aggregator`
+  helpers; `SettlementDriver.record_contributions` is now a logging counter
+  (contributions auto-derive on-chain) and pruning tolerates
+  `RetentionNotElapsed`.
+
 ### Devnet peer self-healing — reserved nodes (fix)
 
 `gen_deployment.py` now emits `--reserved-nodes` (persistent, continuously

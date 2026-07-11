@@ -4,6 +4,12 @@ package flchain.v1;
 
 // ============================================================================
 // Core message types for the FLChain network
+//
+// Protocol versioning: envelope messages carry an explicit protocol_version
+// (see FL_PROTOCOL_VERSION in chain/runtime/src/lib.rs). Version 0 (absent)
+// means the pre-versioning wire format; receivers MUST NOT guess semantics
+// from empty fields — new behaviours require a new version value or a new
+// message/enum variant.
 // ============================================================================
 
 // --- Integer Commitment (VSS) ---
@@ -140,6 +146,9 @@ message GradientCommitment {
   bytes update_root = 17;                     // Merkle root of salted quantized coordinate leaves
   bytes masked_payload_hash = 18;             // Hash of the masked vector payload sent off-chain
   bytes params_id = 19;                       // 32-byte RSA ceremony / public-parameter identifier
+
+  // FL protocol version this commitment was produced under (0 = legacy).
+  uint32 protocol_version = 20;
 }
 
 // --- VSS Public Parameters ---
@@ -167,6 +176,9 @@ message TrainingTask {
   uint32 epoch = 7;
   VerificationProfile verification_profile = 8;
   SketchConfig sketch_config = 9;
+
+  // FL protocol version the task was created under (0 = legacy).
+  uint32 protocol_version = 10;
 }
 
 message ModelSpec {
@@ -253,4 +265,7 @@ message AggregatedResult {
   bytes participant_set_hash = 8;
   bytes aggregation_transcript_hash = 9;
   repeated sint64 aggregate_sketch = 10;
+
+  // FL protocol version of the round this aggregate belongs to (0 = legacy).
+  uint32 protocol_version = 11;
 }

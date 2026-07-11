@@ -10,11 +10,11 @@ flchain-dpos = { path = "../dpos", default-features = false }
 frame-support.workspace = true
 frame-system.workspace = true
 scale-info.workspace = true
+sp-io.workspace = true
 sp-runtime.workspace = true
 sp-std.workspace = true
 
 [dev-dependencies]
-sp-io.workspace = true
 pallet-balances = { workspace = true, features = ["std"] }
 
 [features]
@@ -25,6 +25,7 @@ std = [
     "frame-support/std",
     "frame-system/std",
     "scale-info/std",
+    "sp-io/std",
     "sp-runtime/std",
     "sp-std/std",
 ]

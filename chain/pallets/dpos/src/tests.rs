@@ -50,7 +50,11 @@ impl crate::Config for Test {
     type MaxCandidates = ConstU32<8>;
     type MaxActiveDelegates = ConstU32<3>;
     type MinCandidateStake = ConstU128<1>;
-    type BlocksPerEpoch = ConstU32<10>;
+    // Every account counts as "has session keys" in the mock; the
+    // key-filtered election path is covered by the runtime integration.
+    type SessionKeyRegistered = frame_support::traits::Everything;
+    type UnbondingDelayBlocks = ConstU32<20>;
+    type MaxUnbondingChunks = ConstU32<4>;
     type EpochObservers = MockEpochObserver;
     type StakeCurrency = Balances;
     type WeightInfo = ();
@@ -110,12 +114,19 @@ fn locked_stake(account: u64) -> u128 {
     <Balances as ReservableCurrency<u64>>::reserved_balance(&account)
 }
 
-/// Advance the chain to block `n`, calling `on_initialize` for each block.
+/// Advance the chain to block `n`, simulating the runtime's periodic
+/// session rotation (period 10, like the former BlocksPerEpoch): at each
+/// boundary pallet-session would call `new_session` (plan) then
+/// `start_session` (activate) — the mock drives both directly.
 fn run_to_block(n: u64) {
     while frame_system::Pallet::<Test>::block_number() < n {
         let next = frame_system::Pallet::<Test>::block_number() + 1;
         frame_system::Pallet::<Test>::set_block_number(next);
-        <Dpos as frame_support::traits::Hooks<u64>>::on_initialize(next);
+        if next % 10 == 0 {
+            let session = (next / 10) as u32;
+            let _ = Dpos::plan_new_session(session);
+            Dpos::do_start_session(session);
+        }
     }
 }
 
@@ -252,6 +263,16 @@ fn redelegation_moves_effective_stake_between_candidates() {
         assert_ok!(Dpos::delegate(RuntimeOrigin::signed(9), 2, 50));
         assert_eq!(Dpos::delegated_stake(1), 0);
         assert_eq!(Dpos::delegated_stake(2), 50);
+        // The reduced 25 units stay reserved in the unbonding queue and only
+        // release via withdraw_unbonded after the delay (20 blocks).
+        assert_eq!(free_stake(9), 1);
+        assert_eq!(locked_stake(9), 75);
+        assert_noop!(
+            Dpos::withdraw_unbonded(RuntimeOrigin::signed(9)),
+            crate::Error::<Test>::NothingToWithdraw
+        );
+        run_to_block(25);
+        assert_ok!(Dpos::withdraw_unbonded(RuntimeOrigin::signed(9)));
         assert_eq!(free_stake(9), 26);
         assert_eq!(locked_stake(9), 50);
         assert_eq!(
@@ -282,6 +303,12 @@ fn undelegate_removes_support() {
         assert_ok!(Dpos::undelegate(RuntimeOrigin::signed(5)));
         assert_eq!(Dpos::delegated_stake(1), 0);
         assert_eq!(Dpos::delegation_of(5), None);
+        // Undelegated funds unbond over the delay instead of releasing
+        // immediately (they stay slashable meanwhile).
+        assert_eq!(free_stake(5), 1);
+        assert_eq!(locked_stake(5), 40);
+        run_to_block(25);
+        assert_ok!(Dpos::withdraw_unbonded(RuntimeOrigin::signed(5)));
         assert_eq!(free_stake(5), 41);
         assert_eq!(locked_stake(5), 0);
     });
@@ -324,6 +351,11 @@ fn duplicate_delegate_releases_old_reserved_stake() {
 
         assert_ok!(Dpos::delegate(RuntimeOrigin::signed(9), 1, 30));
         assert_eq!(Dpos::delegated_stake(1), 30);
+        // The 50-unit reduction unbonds over the delay.
+        assert_eq!(free_stake(9), 21);
+        assert_eq!(locked_stake(9), 80);
+        run_to_block(25);
+        assert_ok!(Dpos::withdraw_unbonded(RuntimeOrigin::signed(9)));
         assert_eq!(free_stake(9), 71);
         assert_eq!(locked_stake(9), 30);
     });

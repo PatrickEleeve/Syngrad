@@ -9,12 +9,15 @@ codec.workspace = true
 frame-benchmarking = { workspace = true, optional = true }
 frame-support.workspace = true
 frame-system.workspace = true
+pallet-session.workspace = true
 scale-info.workspace = true
 serde.workspace = true
 sp-runtime.workspace = true
+sp-staking.workspace = true
 
 [dev-dependencies]
 pallet-balances = { workspace = true, features = ["std"] }
+pallet-timestamp = { workspace = true, features = ["std"] }
 sp-io.workspace = true
 
 [features]
@@ -24,9 +27,11 @@ std = [
     "frame-benchmarking?/std",
     "frame-support/std",
     "frame-system/std",
+    "pallet-session/std",
     "scale-info/std",
     "serde/std",
     "sp-runtime/std",
+    "sp-staking/std",
 ]
 runtime-benchmarks = [
     "dep:frame-benchmarking",

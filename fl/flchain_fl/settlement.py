@@ -5,18 +5,19 @@ drove:
 
 - :class:`AuditorDaemon` resolves ``PendingAudits``: for each selected
   commitment it re-executes the DP attestation from the worker's *revealed*
-  ``(seed, sigma)`` (see :mod:`flchain_fl.dp_audit`) and submits
-  ``resolve_audit``; failures (or refusal to reveal) are recorded as
-  slashable ``EpochAuditFailures``.
-- :class:`SettlementDriver` records each epoch's verified commitments as
-  reward contributions and settles the epoch
-  (``settle_epoch_rewards_batch``), which pays rewards, updates reputation,
-  and slashes audit failures; it then prunes the settled epoch's verified
-  commitments so the bounded on-chain buffer never fills.
+  ``(seed, sigma)`` (see :mod:`flchain_fl.dp_audit`) and casts committee
+  votes (``vote_audit``). Failed verdicts automatically mark the worker
+  slashable on-chain (fl-pow -> rewards observer); no separate Root call.
+- :class:`SettlementDriver` settles each fully-elapsed epoch
+  (``settle_epoch_rewards_batch``, a permissionless signed crank), which
+  pays rewards from the task-escrow-funded pool, updates reputation, and
+  slashes audit failures; it then prunes the settled epoch's bounded
+  buffers once the on-chain retention window elapses.
 
-Both use root (sudo) calls — acceptable for the devnet milestone; a real
-network moves these into pallet-to-pallet hooks or a permissioned auditor
-set (documented follow-up).
+Contributions are derived on-chain from verified commitments (fl-pow ->
+rewards observer); the drivers no longer mirror them with Root extrinsics.
+Audit verdicts require a ceil(2c/3) threshold of the DPoS delegate
+committee — configure the operator with the committee keys it controls.
 """
 
 from __future__ import annotations
@@ -57,9 +58,18 @@ PASS_SCORE_BPS = 10_000
 class AuditorDaemon:
     """Resolves pending on-chain audits from worker-revealed DP material."""
 
-    def __init__(self, chain_client: Any, *, min_dp_sigma_quantized: int = 0) -> None:
+    def __init__(
+        self,
+        chain_client: Any,
+        *,
+        min_dp_sigma_quantized: int = 0,
+        committee_uris: list[str] | None = None,
+    ) -> None:
         self._chain = chain_client
         self._min_dp_sigma_quantized = int(min_dp_sigma_quantized)
+        # Committee keys this operator votes with (audit verdicts need a
+        # ceil(2c/3) threshold of the DPoS delegate set).
+        self._committee_uris = list(committee_uris or [])
 
     def resolve_pending(
         self,
@@ -100,9 +110,10 @@ class AuditorDaemon:
                 shard_index=shard_index,
                 passed=passed,
                 audit_score_bps=PASS_SCORE_BPS if passed else 0,
+                committee_uris=self._committee_uris or None,
             )
-            if not passed:
-                self._chain.record_epoch_audit_failure(epoch=epoch, worker=worker)
+            # A failed committee verdict marks the worker slashable on-chain
+            # automatically (fl-pow -> rewards observer).
             outcomes.append(
                 AuditOutcome(
                     worker=worker,
@@ -155,21 +166,17 @@ class SettlementDriver:
         self._quality_score = int(quality_score)
 
     def record_contributions(self, task_id: int, epoch: int) -> int:
-        """Record every verified commitment of ``epoch`` as a contribution."""
-        recorded = 0
-        for commitment in self._chain.list_commitments(task_id):
-            if int(commitment.get("epoch", -1)) != int(epoch):
-                continue
-            self._chain.record_epoch_contribution(
-                epoch=epoch,
-                worker=str(commitment["worker"]),
-                total_samples=int(commitment.get("num_samples", 0)),
-                total_steps=int(commitment.get("num_steps", 0)),
-                shard_coverage=1,
-                quality_score=self._quality_score,
-            )
-            recorded += 1
-        return recorded
+        """Count the epoch's verified commitments (for logging).
+
+        Contributions are recorded on-chain automatically when fl-pow
+        verifies a commitment (FlPowObserver wiring into the rewards
+        pallet); there is no Root mirror call any more. This helper only
+        counts them so operator logs stay informative."""
+        return sum(
+            1
+            for commitment in self._chain.list_commitments(task_id)
+            if int(commitment.get("epoch", -1)) == int(epoch)
+        )
 
     def settle(
         self,
@@ -183,10 +190,20 @@ class SettlementDriver:
         self._chain.settle_epoch_rewards_batch(epoch=epoch, max_recipients=max_recipients)
         if task_id is not None:
             # The settled epoch's slots can be reclaimed; keep the current one.
-            self._chain.prune_verified_commitments(task_id, before_epoch=epoch + 1)
-            # AuditResults is append-only on-chain; without this prune the
-            # buffer eventually fills and audit resolution deadlocks the task.
-            self._chain.prune_audit_results(task_id, before_epoch=epoch + 1)
+            # Pruning is retention-gated on-chain (RetentionNotElapsed while
+            # the epoch is still inside the window) — tolerate that and let a
+            # later pass reclaim it.
+            for prune in (
+                self._chain.prune_verified_commitments,
+                # AuditResults is append-only on-chain; without this prune the
+                # buffer eventually fills and audit resolution deadlocks.
+                self._chain.prune_audit_results,
+            ):
+                try:
+                    prune(task_id, before_epoch=epoch + 1)
+                except Exception as exc:  # noqa: BLE001 - retention window
+                    if "RetentionNotElapsed" not in str(exc):
+                        raise
         snapshot = SettlementSnapshot(epoch=epoch, contributions_recorded=0)
         for worker in workers or []:
             snapshot.reward_balances[worker] = self._chain.get_reward_balance(worker)
