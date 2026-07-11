@@ -59,6 +59,55 @@ impl crate::Config for Test {
     type DefaultRoundIntervalBlocks = ConstU32<5>;
     type RetentionRounds = ConstU32<2>;
     type AllowUnattestedFinalize = ConstBool<true>;
+    type MaxOpenedCoords = ConstU32<256>;
+    type MaxOpeningProofDepth = ConstU32<40>;
+    type MaxOpeningSaltBytes = ConstU32<64>;
+    type MaxRoundParticipants = ConstU32<8>;
+    type CommitmentSource = MockCommitments;
+    type SketchStatus = MockSketchStatus;
+}
+
+// --- M3 mocks: fl-pow commitment source + rewards sketch-status sink -------
+
+std::thread_local! {
+    static V2_COMMITMENTS: std::cell::RefCell<
+        Vec<(u64, u32, crate::V2CommitmentInfo<u64>)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+    static SKETCH_VERIFIED: std::cell::RefCell<Vec<(u32, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub struct MockCommitments;
+impl crate::V2CommitmentProvider<u64> for MockCommitments {
+    fn verified_v2_commitments(task_id: u64, epoch: u32) -> Vec<crate::V2CommitmentInfo<u64>> {
+        V2_COMMITMENTS.with(|cell| {
+            cell.borrow()
+                .iter()
+                .filter(|(task, ep, _)| *task == task_id && *ep == epoch)
+                .map(|(_, _, info)| info.clone())
+                .collect()
+        })
+    }
+}
+
+pub struct MockSketchStatus;
+impl crate::SketchStatusNotifier<u64> for MockSketchStatus {
+    fn note_sketch_verified(epoch: u32, worker: &u64) {
+        SKETCH_VERIFIED.with(|cell| cell.borrow_mut().push((epoch, *worker)));
+    }
+}
+
+fn register_v2_commitment(task_id: u64, epoch: u32, info: crate::V2CommitmentInfo<u64>) {
+    V2_COMMITMENTS.with(|cell| cell.borrow_mut().push((task_id, epoch, info)));
+}
+
+fn clear_mock_commitments() {
+    V2_COMMITMENTS.with(|cell| cell.borrow_mut().clear());
+    SKETCH_VERIFIED.with(|cell| cell.borrow_mut().clear());
+}
+
+fn sketch_verified_log() -> Vec<(u32, u64)> {
+    SKETCH_VERIFIED.with(|cell| cell.borrow().clone())
 }
 
 const CREATOR: u64 = 50;
@@ -74,7 +123,7 @@ fn v2_sketch_config() -> SketchConfig {
         quantization_bits: 24,
         max_l2_norm_quantized: 10 * (1u128 << 24),
         sketch_dim: 128,
-        opened_coords_per_round: 32,
+        opened_coords_per_round: 128,
         params_id: [7u8; 32],
         min_worker_stake: 1_000,
     }
@@ -100,6 +149,7 @@ fn task_params(
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
+    clear_mock_commitments();
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .expect("mock storage");
@@ -897,5 +947,728 @@ fn settled_closed_rounds_prune_only_after_retention() {
         assert_ok!(Aggregation::settle_round(RuntimeOrigin::signed(ANYONE), task, 3));
         assert_ok!(Aggregation::prune_round(RuntimeOrigin::root(), task, 3));
         assert!(Aggregation::round_outcomes(task, 3).is_none());
+    });
+}
+
+// ---------------------------------------------------------------------------
+// M3 (spec 12): V2.1 vector-commitment binding
+// ---------------------------------------------------------------------------
+
+use crate::{CoordinateOpeningOf, V2CommitmentInfo, binding};
+
+/// Test-side salted coordinate Merkle tree, mirroring
+/// `fl/flchain_fl/sketch.py` (the pallet only ships the verifier).
+fn coordinate_leaves(values: &[i128], salts: &[Vec<u8>]) -> Vec<[u8; 32]> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            binding::hash_leaf(&binding::coordinate_leaf_payload(
+                index as u64,
+                *value,
+                &salts[index],
+            ))
+        })
+        .collect()
+}
+
+fn merkle_root_from_leaves(mut level: Vec<[u8; 32]>) -> [u8; 32] {
+    assert!(!level.is_empty());
+    while level.len() > 1 {
+        let mut next = Vec::new();
+        for pair in level.chunks(2) {
+            let left = pair[0];
+            let right = if pair.len() == 2 { pair[1] } else { pair[0] };
+            next.push(binding::hash_node(&left, &right));
+        }
+        level = next;
+    }
+    level[0]
+}
+
+fn merkle_proof_for(values: &[i128], salts: &[Vec<u8>], index: usize) -> Vec<[u8; 32]> {
+    let mut level = coordinate_leaves(values, salts);
+    let mut proof = Vec::new();
+    let mut position = index;
+    while level.len() > 1 {
+        let sibling = position ^ 1;
+        let sibling = if sibling >= level.len() { position } else { sibling };
+        proof.push(level[sibling]);
+        let mut next = Vec::new();
+        for pair in level.chunks(2) {
+            let left = pair[0];
+            let right = if pair.len() == 2 { pair[1] } else { pair[0] };
+            next.push(binding::hash_node(&left, &right));
+        }
+        position /= 2;
+        level = next;
+    }
+    proof
+}
+
+struct WorkerVector {
+    values: Vec<i128>,
+    salts: Vec<Vec<u8>>,
+    root: [u8; 32],
+}
+
+fn worker_vector(values: Vec<i128>, salt_seed: u8) -> WorkerVector {
+    let salts: Vec<Vec<u8>> = (0..values.len())
+        .map(|index| vec![salt_seed, index as u8, 0xA5, 0x5A])
+        .collect();
+    let root = merkle_root_from_leaves(coordinate_leaves(&values, &salts));
+    WorkerVector { values, salts, root }
+}
+
+fn info_for(worker: u64, wv: &WorkerVector) -> V2CommitmentInfo<u64> {
+    V2CommitmentInfo {
+        worker,
+        shard_index: 0,
+        update_root: wv.root,
+        vector_len: Some(wv.values.len() as u32),
+    }
+}
+
+/// Derive the round's opening coordinates the same way the pallet does.
+fn round_coords(task_id: u64, vector_len: u64) -> Vec<binding::SignedCoordinate> {
+    let state = Aggregation::rounds(task_id).expect("round");
+    let seed = state.seed.expect("seed finalized");
+    let ctx = Aggregation::round_context(task_id, 0).expect("ctx");
+    let opening_seed = binding::derive_opening_seed(&seed, &ctx.hash());
+    // sketch_dim = 128 in the fixture config; count = min(128, vector_len).
+    binding::derive_signed_coordinates(&opening_seed, vector_len, 128).expect("coords")
+}
+
+fn openings_for(task_id: u64, wv: &WorkerVector) -> Vec<CoordinateOpeningOf<Test>> {
+    round_coords(task_id, wv.values.len() as u64)
+        .iter()
+        .map(|coord| crate::CoordinateOpeningData {
+            value: wv.values[coord.index as usize],
+            salt: BoundedVec::try_from(wv.salts[coord.index as usize].clone()).unwrap(),
+            siblings: BoundedVec::try_from(merkle_proof_for(
+                &wv.values,
+                &wv.salts,
+                coord.index as usize,
+            ))
+            .unwrap(),
+        })
+        .collect()
+}
+
+fn bounded_openings(
+    openings: Vec<CoordinateOpeningOf<Test>>,
+) -> BoundedVec<CoordinateOpeningOf<Test>, ConstU32<256>> {
+    BoundedVec::try_from(openings).unwrap()
+}
+
+fn expected_aggregate_hash(task_id: u64, vectors: &[&WorkerVector]) -> [u8; 32] {
+    let coords = round_coords(task_id, vectors[0].values.len() as u64);
+    let mut total: Vec<i128> = Vec::new();
+    for wv in vectors {
+        let contribution: Vec<i128> = coords
+            .iter()
+            .map(|coord| {
+                let value = wv.values[coord.index as usize];
+                if coord.positive { value } else { value.wrapping_neg() }
+            })
+            .collect();
+        binding::sum_sketches(&mut total, &contribution).unwrap();
+    }
+    binding::aggregate_sketch_hash(&total)
+}
+
+/// Drive the fixture round to `SeedFinalized` and return the leader.
+fn run_to_seed_finalized(task_id: u64) -> u64 {
+    assert_ok!(Aggregation::crank_round(
+        RuntimeOrigin::signed(ANYONE),
+        task_id
+    ));
+    let leader = current_leader(task_id);
+    assert_ok!(Aggregation::close_commits(
+        RuntimeOrigin::signed(leader),
+        task_id
+    ));
+    assert_ok!(Aggregation::finalize_seed(
+        RuntimeOrigin::signed(leader),
+        task_id
+    ));
+    leader
+}
+
+fn hex32(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    out
+}
+
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+        .collect()
+}
+
+/// Cross-language golden vectors: fixed inputs checked into
+/// `fl/tests/vectors/v21_golden.json` (generated by
+/// `fl/tests/vectors/gen_v21_golden.py`). Byte-for-byte equality of the
+/// RoundContext hash, opening seed, derived coordinates, salted Merkle
+/// update roots, sketch contributions and the aggregate sketch hash.
+#[test]
+fn v21_golden_vectors_match_python() {
+    let ctx = RoundContext {
+        protocol_version: 1,
+        genesis_hash: [0x11; 32],
+        task_id: 7,
+        round_id: 3,
+        attempt: 2,
+        shard_id: 0,
+        model_hash: [0x22; 32],
+        params_id: [0x33; 32],
+        verification_profile: VerificationProfile::V2Sketch,
+    };
+    assert_eq!(
+        ctx.hash(),
+        hex32("0ca6b575f4faef2dc96267daa4d94850d0cdebbc139b36f1ff2a5e095ef0bc43"),
+    );
+
+    let round_seed = [0x44; 32];
+    let opening_seed = binding::derive_opening_seed(&round_seed, &ctx.hash());
+    assert_eq!(
+        opening_seed,
+        hex32("c30d3a15d6b55c07ecf8ce90d61d8ee4fe82bfb7e8eaf24dab94eb8bd40b7228"),
+    );
+
+    let coords = binding::derive_signed_coordinates(&opening_seed, 8, 6).unwrap();
+    let expected_coords: Vec<(u64, bool)> = vec![
+        (6, true),
+        (1, true),
+        (3, true),
+        (4, true),
+        (0, false),
+        (7, true),
+    ];
+    assert_eq!(
+        coords
+            .iter()
+            .map(|c| (c.index, c.positive))
+            .collect::<Vec<_>>(),
+        expected_coords,
+    );
+
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../fl/tests/vectors/v21_golden.json"))
+            .unwrap();
+
+    let mut sketches: Vec<Vec<i128>> = Vec::new();
+    for worker in ["worker_a", "worker_b"] {
+        let entry = &golden["workers"][worker];
+        let values: Vec<i128> = entry["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap() as i128)
+            .collect();
+        let salts: Vec<Vec<u8>> = entry["salts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| hex_bytes(s.as_str().unwrap()))
+            .collect();
+        let root = merkle_root_from_leaves(coordinate_leaves(&values, &salts));
+        assert_eq!(root, hex32(entry["update_root"].as_str().unwrap()));
+
+        // Every golden opening's Merkle path verifies on-chain-style, and
+        // every single-field tamper (value / salt / path / index) fails.
+        for opening in entry["openings"].as_array().unwrap() {
+            let index = opening["index"].as_u64().unwrap();
+            let value = opening["value"].as_i64().unwrap() as i128;
+            let salt = hex_bytes(opening["salt"].as_str().unwrap());
+            let siblings: Vec<[u8; 32]> = opening["proof"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|node| hex32(node.as_str().unwrap()))
+                .collect();
+            assert!(binding::verify_coordinate_opening(
+                &root, index, value, &salt, &siblings
+            ));
+            assert!(!binding::verify_coordinate_opening(
+                &root,
+                index,
+                value.wrapping_add(1),
+                &salt,
+                &siblings
+            ));
+            let mut bad_salt = salt.clone();
+            bad_salt[0] ^= 1;
+            assert!(!binding::verify_coordinate_opening(
+                &root, index, value, &bad_salt, &siblings
+            ));
+            let mut bad_path = siblings.clone();
+            bad_path[0][0] ^= 1;
+            assert!(!binding::verify_coordinate_opening(
+                &root, index, value, &salt, &bad_path
+            ));
+            assert!(!binding::verify_coordinate_opening(
+                &root,
+                index ^ 1,
+                value,
+                &salt,
+                &siblings
+            ));
+        }
+
+        let sketch: Vec<i128> = coords
+            .iter()
+            .map(|c| {
+                let value = values[c.index as usize];
+                if c.positive { value } else { value.wrapping_neg() }
+            })
+            .collect();
+        let expected_sketch: Vec<i128> = entry["sketch_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap() as i128)
+            .collect();
+        assert_eq!(sketch, expected_sketch);
+        sketches.push(sketch);
+    }
+
+    let mut total: Vec<i128> = Vec::new();
+    for sketch in &sketches {
+        binding::sum_sketches(&mut total, sketch).unwrap();
+    }
+    assert_eq!(total, vec![6, -14, 6, -6, -18, -6]);
+    assert_eq!(
+        binding::aggregate_sketch_hash(&total),
+        hex32("7fb6b34aa77f546831825b878c48905ec7d28952560b3a309667b6dca589ea59"),
+    );
+}
+
+#[test]
+fn v21_openings_flow_verifies_and_reports_status() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let wv1 = worker_vector(vec![11, -22, 33, -4, 5, 60, -7, 8], 1);
+        let wv2 = worker_vector(vec![7, 8, -9, 10, -11, 12, 13, -14], 2);
+        register_v2_commitment(task, epoch, info_for(1, &wv1));
+        register_v2_commitment(task, epoch, info_for(2, &wv2));
+
+        let leader = run_to_seed_finalized(task);
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(1),
+            task,
+            bounded_openings(openings_for(task, &wv1)),
+        ));
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(2),
+            task,
+            bounded_openings(openings_for(task, &wv2)),
+        ));
+        assert_ok!(Aggregation::close_openings(
+            RuntimeOrigin::signed(leader),
+            task,
+            vec![],
+        ));
+        let state = Aggregation::rounds(task).unwrap();
+        assert_eq!(state.phase, RoundPhase::OpeningsVerified);
+        assert_eq!(
+            Aggregation::round_participants(task).unwrap().to_vec(),
+            vec![1, 2],
+        );
+
+        let sketch_hash = expected_aggregate_hash(task, &[&wv1, &wv2]);
+        assert_ok!(Aggregation::propose_aggregate(
+            RuntimeOrigin::signed(leader),
+            task,
+            [1u8; 32],
+            [2u8; 32],
+            sketch_hash,
+            b"bafy-checkpoint".to_vec(),
+            [4u8; 32],
+        ));
+        assert_eq!(
+            Aggregation::rounds(task).unwrap().phase,
+            RoundPhase::Attesting
+        );
+        // On-chain sketch verification reported Verified for both workers.
+        assert_eq!(sketch_verified_log(), vec![(epoch, 1), (epoch, 2)]);
+        assert_ok!(Aggregation::finalize_unattested(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+    });
+}
+
+#[test]
+fn v21_submit_openings_rejects_tampering() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let wv = worker_vector(vec![11, -22, 33, -4, 5, 60, -7, 8], 1);
+        register_v2_commitment(task, epoch, info_for(1, &wv));
+        run_to_seed_finalized(task);
+        let valid = openings_for(task, &wv);
+
+        // Wrong value.
+        let mut tampered = valid.clone();
+        tampered[0].value = tampered[0].value.wrapping_add(1);
+        assert_noop!(
+            Aggregation::submit_openings(
+                RuntimeOrigin::signed(1),
+                task,
+                bounded_openings(tampered)
+            ),
+            crate::Error::<Test>::OpeningProofInvalid,
+        );
+
+        // Wrong salt.
+        let mut tampered = valid.clone();
+        let mut salt = tampered[0].salt.to_vec();
+        salt[0] ^= 0xFF;
+        tampered[0].salt = BoundedVec::try_from(salt).unwrap();
+        assert_noop!(
+            Aggregation::submit_openings(
+                RuntimeOrigin::signed(1),
+                task,
+                bounded_openings(tampered)
+            ),
+            crate::Error::<Test>::OpeningProofInvalid,
+        );
+
+        // Wrong Merkle path.
+        let mut tampered = valid.clone();
+        let mut siblings = tampered[0].siblings.to_vec();
+        siblings[0][0] ^= 1;
+        tampered[0].siblings = BoundedVec::try_from(siblings).unwrap();
+        assert_noop!(
+            Aggregation::submit_openings(
+                RuntimeOrigin::signed(1),
+                task,
+                bounded_openings(tampered)
+            ),
+            crate::Error::<Test>::OpeningProofInvalid,
+        );
+
+        // Openings for the wrong coordinates (order swapped: each entry now
+        // opens another derived index; leaves embed the index, so the paths
+        // cannot verify).
+        let mut swapped = valid.clone();
+        swapped.swap(0, 1);
+        assert_noop!(
+            Aggregation::submit_openings(
+                RuntimeOrigin::signed(1),
+                task,
+                bounded_openings(swapped)
+            ),
+            crate::Error::<Test>::OpeningProofInvalid,
+        );
+
+        // Wrong opening count.
+        let mut short = valid.clone();
+        short.pop();
+        assert_noop!(
+            Aggregation::submit_openings(RuntimeOrigin::signed(1), task, bounded_openings(short)),
+            crate::Error::<Test>::OpeningCountMismatch,
+        );
+
+        // Wrong root: a second worker whose registered commitment root does
+        // not match the vector it opens.
+        let other = worker_vector(vec![1, 2, 3, 4, 5, 6, 7, 9], 3);
+        register_v2_commitment(
+            task,
+            epoch,
+            V2CommitmentInfo {
+                worker: 2,
+                shard_index: 0,
+                update_root: [0xAB; 32], // not `other.root`
+                vector_len: Some(other.values.len() as u32),
+            },
+        );
+        assert_noop!(
+            Aggregation::submit_openings(
+                RuntimeOrigin::signed(2),
+                task,
+                bounded_openings(openings_for(task, &other))
+            ),
+            crate::Error::<Test>::OpeningProofInvalid,
+        );
+
+        // The valid set still verifies after all the rejections.
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(1),
+            task,
+            bounded_openings(valid),
+        ));
+    });
+}
+
+#[test]
+fn v21_opening_value_out_of_range_rejected() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        // max_l2_norm_quantized = 10 * 2^24; commit values beyond it. The
+        // Merkle proofs verify (the worker really committed these values)
+        // but the quantization-range gate rejects the opening.
+        let huge = 20i128 * (1i128 << 24);
+        let wv = worker_vector(vec![huge; 8], 1);
+        register_v2_commitment(task, epoch, info_for(1, &wv));
+        run_to_seed_finalized(task);
+        assert_noop!(
+            Aggregation::submit_openings(
+                RuntimeOrigin::signed(1),
+                task,
+                bounded_openings(openings_for(task, &wv))
+            ),
+            crate::Error::<Test>::OpeningValueOutOfRange,
+        );
+    });
+}
+
+#[test]
+fn v21_duplicate_and_non_participant_openings_rejected() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let wv = worker_vector(vec![11, -22, 33, -4, 5, 60, -7, 8], 1);
+        register_v2_commitment(task, epoch, info_for(1, &wv));
+        run_to_seed_finalized(task);
+
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(1),
+            task,
+            bounded_openings(openings_for(task, &wv)),
+        ));
+        assert_noop!(
+            Aggregation::submit_openings(
+                RuntimeOrigin::signed(1),
+                task,
+                bounded_openings(openings_for(task, &wv))
+            ),
+            crate::Error::<Test>::DuplicateOpening,
+        );
+        // No verified commitment for account 3 in this epoch.
+        assert_noop!(
+            Aggregation::submit_openings(
+                RuntimeOrigin::signed(3),
+                task,
+                bounded_openings(openings_for(task, &wv))
+            ),
+            crate::Error::<Test>::NotRoundParticipant,
+        );
+    });
+}
+
+#[test]
+fn v21_close_openings_enforces_participant_coverage() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let wv1 = worker_vector(vec![11, -22, 33, -4, 5, 60, -7, 8], 1);
+        let wv2 = worker_vector(vec![7, 8, -9, 10, -11, 12, 13, -14], 2);
+        register_v2_commitment(task, epoch, info_for(1, &wv1));
+        register_v2_commitment(task, epoch, info_for(2, &wv2));
+        let leader = run_to_seed_finalized(task);
+
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(1),
+            task,
+            bounded_openings(openings_for(task, &wv1)),
+        ));
+
+        // Worker 2 never opened: it must be dropped explicitly.
+        assert_noop!(
+            Aggregation::close_openings(RuntimeOrigin::signed(leader), task, vec![]),
+            crate::Error::<Test>::MissingOpening,
+        );
+        // A worker WITH a verified opening cannot be censored out.
+        assert_noop!(
+            Aggregation::close_openings(RuntimeOrigin::signed(leader), task, vec![1]),
+            crate::Error::<Test>::CannotDropOpened,
+        );
+        // Dropped accounts must be participants.
+        assert_noop!(
+            Aggregation::close_openings(RuntimeOrigin::signed(leader), task, vec![9]),
+            crate::Error::<Test>::UnknownDroppedWorker,
+        );
+        assert_ok!(Aggregation::close_openings(
+            RuntimeOrigin::signed(leader),
+            task,
+            vec![2],
+        ));
+        assert_eq!(
+            Aggregation::round_participants(task).unwrap().to_vec(),
+            vec![1],
+        );
+
+        // The sketch sum covers only the surviving participant.
+        let sketch_hash = expected_aggregate_hash(task, &[&wv1]);
+        assert_ok!(Aggregation::propose_aggregate(
+            RuntimeOrigin::signed(leader),
+            task,
+            [1u8; 32],
+            [2u8; 32],
+            sketch_hash,
+            b"bafy-checkpoint".to_vec(),
+            [4u8; 32],
+        ));
+        assert_eq!(sketch_verified_log(), vec![(epoch, 1)]);
+    });
+}
+
+#[test]
+fn v21_propose_requires_openings_when_all_participants_are_v21() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let wv = worker_vector(vec![11, -22, 33, -4, 5, 60, -7, 8], 1);
+        register_v2_commitment(task, epoch, info_for(1, &wv));
+        let leader = run_to_seed_finalized(task);
+
+        // All commitments carry V2.1 metadata: the legacy SeedFinalized
+        // skip is rejected — the openings pipeline is mandatory.
+        assert_noop!(
+            Aggregation::propose_aggregate(
+                RuntimeOrigin::signed(leader),
+                task,
+                [1u8; 32],
+                [2u8; 32],
+                [3u8; 32],
+                b"bafy-checkpoint".to_vec(),
+                [4u8; 32],
+            ),
+            crate::Error::<Test>::OpeningsRequired,
+        );
+    });
+}
+
+#[test]
+fn v21_legacy_v20_round_skips_openings() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        // Legacy V2.0 commitment: no vector metadata.
+        register_v2_commitment(
+            task,
+            epoch,
+            V2CommitmentInfo {
+                worker: 1,
+                shard_index: 0,
+                update_root: [0xCD; 32],
+                vector_len: None,
+            },
+        );
+        let leader = run_to_seed_finalized(task);
+
+        // On-chain openings are impossible for V2.0 commitments.
+        assert_noop!(
+            Aggregation::submit_openings(RuntimeOrigin::signed(1), task, bounded_openings(vec![])),
+            crate::Error::<Test>::LegacyCommitment,
+        );
+        assert_noop!(
+            Aggregation::close_openings(RuntimeOrigin::signed(leader), task, vec![]),
+            crate::Error::<Test>::LegacyCommitment,
+        );
+        // The legacy path proposes straight from SeedFinalized; sketch
+        // status stays with the bonded-aggregator extrinsic (deprecated).
+        assert_ok!(Aggregation::propose_aggregate(
+            RuntimeOrigin::signed(leader),
+            task,
+            [1u8; 32],
+            [2u8; 32],
+            [3u8; 32],
+            b"bafy-checkpoint".to_vec(),
+            [4u8; 32],
+        ));
+        assert!(sketch_verified_log().is_empty());
+    });
+}
+
+#[test]
+fn v21_sketch_mismatch_challenges_attempt_and_recovers() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let wv = worker_vector(vec![11, -22, 33, -4, 5, 60, -7, 8], 1);
+        register_v2_commitment(task, epoch, info_for(1, &wv));
+        let leader = run_to_seed_finalized(task);
+
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(1),
+            task,
+            bounded_openings(openings_for(task, &wv)),
+        ));
+        assert_ok!(Aggregation::close_openings(
+            RuntimeOrigin::signed(leader),
+            task,
+            vec![],
+        ));
+
+        // A wrong aggregate sketch hash is objective on-chain evidence: the
+        // extrinsic succeeds but the attempt is archived as Challenged and
+        // the round retries with a rotated leader.
+        assert_ok!(Aggregation::propose_aggregate(
+            RuntimeOrigin::signed(leader),
+            task,
+            [1u8; 32],
+            [2u8; 32],
+            [9u8; 32], // wrong
+            b"bafy-checkpoint".to_vec(),
+            [4u8; 32],
+        ));
+        let state = Aggregation::rounds(task).unwrap();
+        assert_eq!(state.round_id, 1);
+        assert_eq!(state.attempt, 2);
+        assert_eq!(state.phase, RoundPhase::Open);
+        let history = Aggregation::attempt_history(task, 1);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].final_phase, RoundPhase::Challenged);
+        assert_eq!(history[0].reached_phase, RoundPhase::OpeningsVerified);
+        // No sketch status was reported for the challenged attempt.
+        assert!(sketch_verified_log().is_empty());
+        // The challenged attempt's openings were cleared with the retry.
+        assert!(Aggregation::round_participants(task).is_none());
+        assert!(Aggregation::round_openings(task, 1).is_none());
+
+        // Recovery: the new attempt reruns the full pipeline with a fresh
+        // seed and fresh openings.
+        let leader2 = current_leader(task);
+        assert_ok!(Aggregation::close_commits(
+            RuntimeOrigin::signed(leader2),
+            task
+        ));
+        assert_ok!(Aggregation::finalize_seed(
+            RuntimeOrigin::signed(leader2),
+            task
+        ));
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(1),
+            task,
+            bounded_openings(openings_for(task, &wv)),
+        ));
+        assert_ok!(Aggregation::close_openings(
+            RuntimeOrigin::signed(leader2),
+            task,
+            vec![],
+        ));
+        let sketch_hash = expected_aggregate_hash(task, &[&wv]);
+        assert_ok!(Aggregation::propose_aggregate(
+            RuntimeOrigin::signed(leader2),
+            task,
+            [1u8; 32],
+            [2u8; 32],
+            sketch_hash,
+            b"bafy-checkpoint".to_vec(),
+            [4u8; 32],
+        ));
+        assert_eq!(
+            Aggregation::rounds(task).unwrap().phase,
+            RoundPhase::Attesting
+        );
+        assert_eq!(sketch_verified_log(), vec![(epoch, 1)]);
     });
 }

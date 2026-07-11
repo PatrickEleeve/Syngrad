@@ -155,6 +155,48 @@ pub struct PublicParamsPayloadData<Bytes> {
     pub params_id: [u8; 32],
 }
 
+/// V2.1 quantization-scheme version implemented by this runtime: signed
+/// fixed-point coordinates in the two's-complement i128 domain, encoded as
+/// 16-byte big-endian integers inside the salted coordinate Merkle leaves
+/// (`fl/flchain_fl/sketch.py` layout; see docs/V2_DESIGN.md "V2.1 on-chain
+/// vector binding" for the byte-level spec).
+pub const V21_QUANTIZATION_VERSION: u16 = 1;
+
+/// V2.1 vector-commitment metadata (M3). New OPTIONAL surface appended to
+/// `GradientCommitmentData` — `None` preserves the legacy V2.0 semantics
+/// (no on-chain openings; bonded-aggregator sketch status path). V1Norm and
+/// the existing V2 fields are unchanged.
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct VectorCommitmentMetaData {
+    /// Number of coordinates in the committed update vector — the leaf
+    /// count of `update_root` and the modulus of the opening-coordinate
+    /// derivation.
+    pub vector_len: u32,
+    /// Number of ordered transport chunks the masked payload was split
+    /// into (chunk size is an off-chain transport parameter).
+    pub chunk_count: u32,
+    /// Quantization-scheme version; must equal
+    /// [`V21_QUANTIZATION_VERSION`].
+    pub quantization_version: u16,
+    /// Merkle root over the ordered masked-payload chunk hashes.
+    /// TODO(M3 follow-up): the off-chain aggregator currently only anchors
+    /// `masked_payload_hash` (whole-payload hash) — `payload_root` stays
+    /// optional until the chunked payload root lands off-chain; when
+    /// present it must be non-zero.
+    pub payload_root: Option<[u8; 32]>,
+}
+
 #[derive(
     Clone,
     Eq,
@@ -188,9 +230,18 @@ pub struct GradientCommitmentData<AccountId, Bytes> {
     pub submitted_at: u64,
     pub model_hash: ModelHash,
     pub verification_profile: VerificationProfile,
+    /// V2: salted coordinate Merkle root over the FULL quantized update
+    /// vector. Leaf `i` = `H(0x00 ‖ len ‖ (i(8B BE) ‖ value_i(i128 16B BE) ‖
+    /// salt_len(4B BE) ‖ salt_i))`, inner nodes `H(0x01 ‖ l ‖ r)` (SHA-256,
+    /// odd node paired with itself). With V2.1 metadata present this root is
+    /// what `flchain-aggregation::submit_openings` verifies Merkle openings
+    /// against; without it (legacy V2.0) it is only checked non-zero.
     pub update_root: [u8; 32],
     pub masked_payload_hash: [u8; 32],
     pub params_id: [u8; 32],
+    /// V2.1 vector metadata (M3): `Some` opts this commitment into on-chain
+    /// opening verification; `None` = legacy V2.0 commitment.
+    pub vector_meta: Option<VectorCommitmentMetaData>,
 }
 
 #[derive(

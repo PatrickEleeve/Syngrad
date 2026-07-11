@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 11,
+    spec_version: 12,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -319,6 +319,41 @@ impl pallet_task_registry::Config for Runtime {
     type RoundLeaderTimeoutBlocks = ConstU32<40>;
 }
 
+/// M3 adapter: the aggregation pallet's view of fl-pow's verified V2
+/// commitments (worker, shard, committed update root, V2.1 vector length).
+/// Keeps the two pallet crates dependency-free of each other.
+pub struct FlPowV2Commitments;
+impl pallet_aggregation::V2CommitmentProvider<AccountId> for FlPowV2Commitments {
+    fn verified_v2_commitments(
+        task_id: pallet_task_registry::TaskId,
+        epoch: u32,
+    ) -> Vec<pallet_aggregation::V2CommitmentInfo<AccountId>> {
+        FlPow::v2_commitment_bindings(task_id, epoch)
+            .into_iter()
+            .map(
+                |(worker, shard_index, update_root, vector_len)| {
+                    pallet_aggregation::V2CommitmentInfo {
+                        worker,
+                        shard_index,
+                        update_root,
+                        vector_len,
+                    }
+                },
+            )
+            .collect()
+    }
+}
+
+/// M3 adapter: on-chain-verified V2.1 sketch outcomes feed the rewards
+/// pallet's `EpochSketchStatus` directly (replacing the bonded-aggregator
+/// `record_epoch_sketch_status` write-path for V2.1 rounds).
+pub struct RewardsSketchStatus;
+impl pallet_aggregation::SketchStatusNotifier<AccountId> for RewardsSketchStatus {
+    fn note_sketch_verified(epoch: u32, worker: &AccountId) {
+        Rewards::note_epoch_sketch_verified(epoch, worker);
+    }
+}
+
 impl pallet_aggregation::Config for Runtime {
     // The FL application-protocol version is part of every RoundContext
     // domain separator.
@@ -341,6 +376,16 @@ impl pallet_aggregation::Config for Runtime {
     // finalization. Production chain specs MUST set the aggregation
     // genesis flag `allow_unattested_finalize: false`.
     type AllowUnattestedFinalize = ConstBool<true>;
+    // === M3: V2.1 vector-commitment binding ===
+    // Covers task-registry's MAX_V2_SKETCH_DIM (256) opened coordinates.
+    type MaxOpenedCoords = ConstU32<256>;
+    // Merkle depth 40 supports committed vectors of up to 2^40 coordinates.
+    type MaxOpeningProofDepth = ConstU32<40>;
+    type MaxOpeningSaltBytes = ConstU32<64>;
+    // Aligned with fl-pow's MaxVerifiedCommitmentsPerTask.
+    type MaxRoundParticipants = ConstU32<64>;
+    type CommitmentSource = FlPowV2Commitments;
+    type SketchStatus = RewardsSketchStatus;
 }
 
 /// The audit committee is the active DPoS delegate set: validators double as
@@ -602,7 +647,7 @@ mod tests {
             quantization_bits: 24,
             max_l2_norm_quantized: 10 * (1u128 << 24),
             sketch_dim: 128,
-            opened_coords_per_round: 32,
+            opened_coords_per_round: 128,
             params_id: [7u8; 32],
             min_worker_stake: 1_000,
         }

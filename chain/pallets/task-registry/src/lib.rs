@@ -15,9 +15,9 @@ use sp_runtime::RuntimeDebug;
 pub use pallet::*;
 pub use scheduler::{assign_shards, worker_score};
 pub use types::{
-    ModelHash, ModelSpec, ModelSpecData, ShardAssignment, ShardAssignmentData, SketchConfig,
-    TaskId, TaskStatus, TrainingTask, TrainingTaskData, VerificationProfile, WorkerCapability,
-    WorkerCapabilityData,
+    MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash, ModelSpec,
+    ModelSpecData, ShardAssignment, ShardAssignmentData, SketchConfig, TaskId, TaskStatus,
+    TrainingTask, TrainingTaskData, VerificationProfile, WorkerCapability, WorkerCapabilityData,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
@@ -700,6 +700,20 @@ pub mod pallet {
                             && config.opened_coords_per_round > 0
                             && config.min_worker_stake > 0
                             && config.params_id.iter().any(|byte| *byte != 0),
+                        Error::<T>::InvalidSketchConfig
+                    );
+                    // M3 admission bounds: reject weak sketch parameters per
+                    // the documented miss-probability formula
+                    // P_miss(f) <= (1 - f)^min(sketch_dim, vector_len)
+                    // (docs/V2_DESIGN.md "Sketch parameter admission"). The
+                    // opening budget must cover the sketch audit, and the
+                    // dim must fit the on-chain per-opening bound.
+                    ensure!(
+                        config.sketch_dim >= crate::types::MIN_V2_SKETCH_DIM
+                            && config.sketch_dim <= crate::types::MAX_V2_SKETCH_DIM
+                            && config.opened_coords_per_round >= config.sketch_dim
+                            && config.opened_coords_per_round
+                                <= crate::types::MAX_V2_OPENED_COORDS,
                         Error::<T>::InvalidSketchConfig
                     );
                 }

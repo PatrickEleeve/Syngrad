@@ -16,6 +16,8 @@ sp-std.workspace = true
 
 [dev-dependencies]
 pallet-balances = { workspace = true, features = ["std"] }
+# Cross-language golden-vector tests parse fl/tests/vectors/v21_golden.json.
+serde_json = { workspace = true }
 
 [features]
 default = ["std"]

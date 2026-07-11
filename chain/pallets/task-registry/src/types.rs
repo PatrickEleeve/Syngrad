@@ -60,6 +60,21 @@ pub enum VerificationProfile {
     V2Sketch,
 }
 
+/// M3 parameter-admission floor/caps for V2 sketch configs (see
+/// docs/V2_DESIGN.md, "Sketch parameter admission"): with `d =
+/// min(sketch_dim, vector_len)` uniformly derived opened coordinates, an
+/// adversary corrupting a fraction `f` of coordinates escapes the opening
+/// audit with probability at most `(1 - f)^d`. `d >= 64` keeps the miss
+/// probability under ~0.2% for `f >= 10%` (and the on-chain aggregate-sum
+/// equality catches any net deviation at the opened coordinates
+/// deterministically).
+pub const MIN_V2_SKETCH_DIM: u32 = 64;
+/// Cap keeping per-round opening extrinsics bounded. Must stay `<=` the
+/// aggregation pallet's `MaxOpenedCoords` runtime constant.
+pub const MAX_V2_SKETCH_DIM: u32 = 256;
+/// Upper bound on the declared opening budget per round.
+pub const MAX_V2_OPENED_COORDS: u32 = 4096;
+
 #[derive(
     Clone,
     Copy,

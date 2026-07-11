@@ -6,6 +6,73 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Phase 3 (M3): V2.1 on-chain vector-commitment binding — spec_version 12
+
+Binds the scalar norm proof to the actual aggregated vector: salted
+coordinate Merkle openings and the aggregate-sketch consistency check now
+verify ON-CHAIN. Full byte-level spec in docs/V2_DESIGN.md ("V2.1 On-Chain
+Vector Binding"); interface deltas in docs/COMPAT.md.
+
+- **fl-pow V2.1 commitment surface**: `GradientCommitment` gained a trailing
+  OPTIONAL `vector_meta: Option<VectorCommitmentMetaData { vector_len,
+  chunk_count, quantization_version (=1), payload_root: Option<[u8;32]> }>`
+  (new fields — V1Norm and existing V2 fields untouched; `None` = legacy
+  V2.0). `update_root` is now documented/enforced as the salted coordinate
+  Merkle root (leaf = `H(0x00 ‖ len ‖ (index ‖ i128 value ‖ salt_len ‖
+  salt))`, SHA-256, node `H(0x01 ‖ l ‖ r)`); `payload_root` stays optional
+  until the off-chain chunk-root lands (TODO). New error
+  `VectorMetaInvalid`; new helper `v2_commitment_bindings(task, epoch)` for
+  the runtime adapter.
+- **Aggregation pallet openings pipeline** (new extrinsics 8/9): the round
+  seed lives here, so the openings do too. `submit_openings` — the CHAIN
+  derives the opened indices from `sha256("flchain-v2.1-opening-seed" ‖
+  round_seed ‖ RoundContext::hash(shard 0))` (worker cannot choose),
+  verifies each Merkle path against the worker's committed `update_root`
+  and the `max_l2_norm_quantized` value bound, and stores the sketch
+  contribution (`sign·value`, i128). `close_openings` freezes the
+  participant set (openers cannot be dropped) and enters the previously
+  reserved `OpeningsVerified` phase. `propose_aggregate` (V2.1 path) then
+  recomputes the aggregate sketch as the wrapping-i128 sum and hashes it —
+  a mismatch archives the attempt as **`Challenged`** (new failure branch,
+  objective on-chain evidence; leader rotates via the retry machinery);
+  a match reports per-participant `Verified` sketch status to Rewards.
+  Legacy V2.0 rounds keep the `SeedFinalized → Attesting` skip; when every
+  commitment is V2.1 the skip fails `OpeningsRequired`. New storage
+  `RoundOpenings` / `RoundParticipants` (cleared on every new attempt);
+  new Config `MaxOpenedCoords(256)` / `MaxOpeningProofDepth(40)` /
+  `MaxOpeningSaltBytes(64)` / `MaxRoundParticipants(64)` /
+  `CommitmentSource` / `SketchStatus`; new runtime-wired traits
+  `V2CommitmentProvider` (→ fl-pow) and `SketchStatusNotifier` (→ rewards).
+- **Rewards**: `record_epoch_sketch_status` DEPRECATED for V2.1 rounds
+  (kept for legacy V2.0 tasks); the chain writes `Verified` itself via the
+  new `Pallet::note_epoch_sketch_verified`. The spec-11 round-finalized
+  settlement gate is unchanged.
+- **Task-creation parameter admission**: weak sketch configs are rejected
+  per the documented miss-probability bound `P_miss(f) ≤ (1-f)^min(dim,
+  len)` — `64 ≤ sketch_dim ≤ 256`, `sketch_dim ≤ opened_coords_per_round ≤
+  4096` (new task-registry consts `MIN_V2_SKETCH_DIM` / `MAX_V2_SKETCH_DIM`
+  / `MAX_V2_OPENED_COORDS`).
+- **Cross-language golden vectors**: `fl/tests/vectors/v21_golden.json`
+  (+ `gen_v21_golden.py`) lock the RoundContext hash, opening seed, derived
+  signed coordinates, salted Merkle roots/paths, sketch contributions and
+  aggregate hash byte-for-byte; asserted by both
+  `fl/tests/test_cross_lang_vectors.py` and the aggregation pallet test
+  `v21_golden_vectors_match_python`. Tampering (wrong value / salt / path /
+  index / root / count / sketch hash) is covered on both sides.
+- **Python**: new `flchain_fl/round_context.py` (byte-exact RoundContext);
+  `sketch.py` gained `derive_opening_seed` / `wrap_i128` /
+  `aggregate_sketches_wrapped` / `aggregate_sketch_hash` (fixed Z_2^128
+  domain, explicit wrap); `chain_client` gained `submit_openings` /
+  `close_openings` / `get_round_context_hash`, encodes `vector_meta`, and
+  bumped `MIN_SUPPORTED_SPEC_VERSION` 11 → 12 (default
+  `opened_coords_per_round` 32 → 128); `worker.py` V2 commitments carry
+  `vector_meta`; `run_experiment.py --v2-loop` submits the chain openings
+  between `finalize_seed` and `propose_aggregate` and proposes the
+  chain-recomputable sketch hash.
+- Known M3 limits: one opening set per ACCOUNT per round (multi-shard
+  accounts bind their first commitment until M6 per-shard rounds);
+  `payload_root` optional pending the off-chain chunk root.
+
 ### Phase 2 follow-up: Python round-flow migration + rewards round-finalized gate
 
 Completes the two M2 leftovers (spec_version stays 11; no extrinsic surface
