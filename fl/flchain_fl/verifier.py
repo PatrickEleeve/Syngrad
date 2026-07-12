@@ -180,9 +180,24 @@ class RoundVerifier:
             dimensions=dimensions,
         )
 
+    def evaluate_loss_delta(self) -> tuple[int, bytes] | None:
+        """Spec 14 stub: evaluate the proposed checkpoint's validation-loss
+        delta (milli-units, positive = loss went down) against the canonical
+        checkpoint and a pinned validation set, returning
+        ``(loss_delta_milli, validation_set_hash)``.
+
+        TODO(Phase 6): real evaluation needs the data plane — fetch the
+        proposed checkpoint from the DA layer (S3/IPFS manifest), load the
+        pinned validation set, and run the model forward pass. Until then
+        this returns ``None`` and no ``report_round_loss`` is submitted; the
+        chain surface and the scoring math are what land in spec 14."""
+        return None
+
     def run_once(self) -> VerifierVerdict | None:
         """One idempotent pass: check the round and submit the vote (at most
-        once per round attempt; abstentions submit nothing)."""
+        once per round attempt; abstentions submit nothing). When the
+        loss-delta evaluation hook yields a value (Phase 6), an approving
+        verifier also submits a ``report_round_loss`` alongside its vote."""
         verdict = self.check_round()
         if verdict is None or verdict.approve is None:
             return verdict
@@ -190,6 +205,21 @@ class RoundVerifier:
         if key in self._voted:
             return verdict
         self._chain.attest_round(self._task_id, verdict.proposal_hash, verdict.approve)
+        if verdict.approve:
+            evaluation = self.evaluate_loss_delta()
+            if evaluation is not None and hasattr(self._chain, "report_round_loss"):
+                loss_delta_milli, validation_set_hash = evaluation
+                try:
+                    self._chain.report_round_loss(
+                        self._task_id,
+                        verdict.round_id,
+                        int(loss_delta_milli),
+                        validation_set_hash,
+                    )
+                except Exception:
+                    # Deterministic rejections (duplicate report, window
+                    # closed after a race) are expected and non-fatal.
+                    pass
         self._voted.add(key)
         # Bounded memory across long runs.
         if len(self._voted) > 1024:

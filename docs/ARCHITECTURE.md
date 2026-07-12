@@ -52,7 +52,7 @@ chain/
 └── pallets/
     ├── fl-pow/             # FL-PoW consensus: commitment storage + NIZK verification
     ├── task-registry/      # Training task lifecycle: create → assign → complete
-    ├── rewards/            # Token economics: Shapley rewards + slashing + reputation
+    ├── rewards/            # Token economics: ContributionWeight rewards + slashing + reputation
     └── dpos/               # DPoS: delegate election + round-robin slot rotation
 ```
 
@@ -100,7 +100,7 @@ fl/flchain_fl/
 ├── gradient_quantizer.py  # float32 gradient norm → fixed-point integer S
 ├── secure_agg.py       # Bonawitz full-width modular masking (Z_2^k) + threshold unmask
 ├── dp.py               # scalar-norm DP + RDP accountant + optional Opacus DP-SGD (attach_dp_to_model)
-├── strategy.py         # FedAvgChain: Shapley-weighted aggregation + IPFS upload
+├── strategy.py         # FedAvgChain: contribution-weighted (Shapley-style) aggregation + IPFS upload
 ├── model_sharding.py   # PipelineParallelism: layer partitioning + shard management
 ├── ipfs_client.py      # IPFS upload/download (falls back to LocalFileStorage)
 ├── data_loader.py      # Privacy-preserving batched data loading
@@ -157,7 +157,8 @@ SecureAggregator                       (off-chain Python gRPC server)
     │  Upload new checkpoint to IPFS → new_cid
     ▼
 Rewards pallet                         (on-chain)
-    │  Shapley value approximation (permutation sampling)
+    │  ContributionWeight (Shapley-style approximation, permutation sampling)
+    │  × audit pass rate × reliability × clipped loss delta (spec 14)
     │  R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
     │  settle_epoch_rewards_batch (pays from the task-escrow-funded pool)
     ▼
@@ -268,7 +269,7 @@ up to 4 validators.
 | Blockchain | Substrate (Polkadot SDK) | Pallet modularity; WASM forkless upgrades; future parachain path |
 | Consensus | DPoS (Aura slots) + FL-PoW | Fast tx ordering decoupled from training cycle; longest-chain fork choice, probabilistic finality (no finality gadget yet) |
 | VSS / NIZKs | Integer commitments over QR_N + Σ-protocols | No trusted setup per circuit; ~25x faster than EZKL/Groth16 |
-| FL framework | Custom gRPC strategy | Shapley weighting; chain-aware filtering; avoids Flower's round-trip latency |
+| FL framework | Custom gRPC strategy | ContributionWeight (Shapley-style) weighting; chain-aware filtering; avoids Flower's round-trip latency |
 | Training | PyTorch + DeepSpeed (optional) | Industry standard; GPU + CPU fallback |
 | DP | Custom scalar-norm DP + RDP accountant (Opacus DP-SGD available) | Worker commits a DP-noised gradient norm; the full Mironov RDP accountant tracks epsilon. Opacus per-sample DP-SGD is available via `dp.attach_dp_to_model` but is not the default worker path. |
 | Secure aggregation | Bonawitz protocol (semi-honest) | VSS pre-validation removes need for malicious-secure variant |

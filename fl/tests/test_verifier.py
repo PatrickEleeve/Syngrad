@@ -131,6 +131,36 @@ def test_verifier_votes_once_per_round_attempt():
     assert client.get_round(0)["phase"] == "Attesting"  # below quorum
 
 
+def test_verifier_loss_delta_stub_returns_none_and_reports_when_overridden():
+    # Spec 14: the default evaluation hook is a stub (Phase 6 data plane
+    # pending) — no report_round_loss is submitted.
+    client = InMemoryChainClient()
+    client.committee_size = 5  # keep the round Attesting after one vote
+    sketch_hash = _drive_to_openings_verified(client)
+    _propose(client, 0, sketch_hash)
+
+    verifier = RoundVerifier(client, 0)
+    assert verifier.evaluate_loss_delta() is None
+    assert verifier.run_once().approve is True
+    assert client.round_loss_reports == {}
+
+    # A Phase-6 verifier overriding the hook reports alongside its vote.
+    client2 = InMemoryChainClient()
+    client2.committee_size = 5
+    sketch_hash = _drive_to_openings_verified(client2)
+    _propose(client2, 0, sketch_hash)
+
+    class EvaluatingVerifier(RoundVerifier):
+        def evaluate_loss_delta(self):
+            return (750, b"\x77" * 32)
+
+    verifier2 = EvaluatingVerifier(client2, 0)
+    assert verifier2.run_once().approve is True
+    round_id = client2.get_round(0)["round_id"]
+    assert client2.round_loss_reports[(0, round_id)] == {"in-memory-verifier": 750}
+    assert client2.round_loss_validation[(0, round_id)] == b"\x77" * 32
+
+
 def test_verifier_vote_binds_to_proposal_hash():
     client = InMemoryChainClient()
     sketch_hash = _drive_to_openings_verified(client)

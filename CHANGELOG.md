@@ -6,6 +6,60 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Phase 5 (M5): contribution-scoring finale — spec_version 14
+
+The reward weighting is completed and honestly named: `Shapley` becomes
+`ContributionWeight` (Shapley-style approximation), the missing scoring
+inputs land, and the incentive properties are locked by property tests.
+Interface deltas in docs/COMPAT.md.
+
+- **Rename**: `chain/pallets/rewards/src/shapley.rs` →
+  `contribution.rs`; `approximate_shapley_weights` →
+  `contribution_weights(contributions, max_loss_delta_milli)`. A
+  `#[deprecated]` alias with the old name/signature remains for exactly one
+  release. ARCHITECTURE/CONSENSUS wording aligned to "ContributionWeight
+  (Shapley-style approximation)".
+- **Scoring inputs completed** (`ContributionScore` gained `audit_passes`,
+  `audit_failures`, `reliability_bps`, `loss_delta_milli`):
+  - capped accepted samples: `Config::MaxSamplesPerCommitment` (4 096 in
+    the runtime) clamps self-reported `num_samples` per commitment at
+    observer time;
+  - audit pass rate: `on_audit_resolved` now tallies passes AND failures
+    (new storage `EpochAuditStats`); settlement folds an
+    `(1+p)/(1+p+f)` multiplier into the weight (failures still
+    hard-exclude via the existing slash gate);
+  - sketch consistency: unchanged semantics — verified V2.1 openings
+    (`note_epoch_sketch_verified`) keep full quality, missing/failed stays
+    the existing slash path;
+  - reliability: task-registry `WorkerCapabilities.reliability_bps`
+    (chain-maintained) read directly through the Config supertrait and
+    mapped to a `[0.5, 1.0]` factor;
+  - clipped loss delta: new aggregation extrinsic 12
+    `report_round_loss(task, round, loss_delta_milli, validation_set_hash)`
+    (attestation-committee members, while `Attesting`/`Finalized`;
+    first report pins the validation set; bounded, deduped; committee
+    MEDIAN stored in `RoundOutcomes.loss_report` and cleared per attempt) —
+    exposed to rewards via new trait `RoundLossProvider` (runtime adapter
+    `AggregationRoundLoss` → `epoch_round_loss_delta`), clipped to
+    `±Config::MaxLossDeltaMilli` (1 000) and folded as the α-dominant
+    performance factor (`[0.4, 1.6]`, α = 0.6 per the reward formula).
+    The verifier sidecar gained the `evaluate_loss_delta()` hook — a stub
+    returning `None` until the Phase 6 data plane provides checkpoint +
+    pinned-validation-set access.
+- **Weighting function**: the base coalition utility is UNCHANGED — it was
+  already sqrt-concave in samples/steps/commitments (and additive in shard
+  coverage), so a Sybil split cannot increase total payout; the new
+  per-identity multipliers are split-neutral. Locked by
+  `sybil_split_does_not_increase_total_reward`.
+- **Property tests** (new `proptest` dev-dependency on flchain-rewards):
+  reward conservation (payouts never exceed the funded pool), weight
+  normalization (Perbill weights sum ≤ 1.0), slash accounting
+  (`remaining + slashed == original`; `applied_bps` monotone in repeat
+  offences, capped at 80%).
+- **Python**: `chain_client.report_round_loss` (+ `InMemoryChainClient`
+  mirror with median/window/dedup semantics), `MIN_SUPPORTED_SPEC_VERSION`
+  13 → 14.
+
 ### Phase 4 (M4): attestation quorum, receipts, challenges, slashing, endpoint discovery — spec_version 13
 
 The round-finalization trust moves from the permissionless dev bridge to a

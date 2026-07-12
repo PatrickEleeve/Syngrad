@@ -69,7 +69,9 @@ Epoch N
 │
 └─ [Rewards] Distribution
       Rewards::settle_epoch_rewards_batch() (permissionless crank) splits the
-      task-escrow-funded epoch reward pool by Shapley weights.
+      task-escrow-funded epoch reward pool by ContributionWeights
+      (Shapley-style approximation × audit pass rate × reliability ×
+      clipped committee-median loss delta — spec 14).
       R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
       Slashing applied for any verified violations.
       Epoch N+1 begins.
@@ -290,12 +292,15 @@ End-of-epoch reward pool split by:
 ```
 R_i = α · ΔL_i + β · Rep_i + γ · Stake_i
 
-α = 0.6  (performance: marginal loss reduction via Shapley approximation)
+α = 0.6  (performance: marginal loss reduction via ContributionWeight —
+          Shapley-style approximation; since spec 14 the committee-median
+          `report_round_loss` delta (clipped to ±MaxLossDeltaMilli) is the
+          on-chain performance signal)
 β = 0.2  (reliability: EMA reputation score)
 γ = 0.2  (skin-in-the-game: normalised stake)
 ```
 
-**Shapley approximation**: 20 random permutation samples, each measuring the marginal
+**ContributionWeight (Shapley-style approximation)**: random permutation samples, each measuring the marginal
 decrease in validation loss when worker `i` is added.  Computationally tractable at
 O(20 · n) forward passes.
 

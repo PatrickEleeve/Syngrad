@@ -2244,3 +2244,160 @@ fn m4_digest_layouts_match_python_golden_vectors() {
 fn hex_string(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+// ---------------------------------------------------------------------------
+// Spec 14 (M5): committee round-loss reports
+// ---------------------------------------------------------------------------
+
+const VSET: [u8; 32] = [0x77u8; 32];
+
+#[test]
+fn round_loss_median_flows_into_outcome_and_epoch_delta() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (_leader, hash) = run_round_to_attesting(task);
+
+        // Two reports while Attesting; median (lower for even) = 300.
+        assert_ok!(Aggregation::report_round_loss(
+            RuntimeOrigin::signed(101),
+            task,
+            1,
+            500,
+            VSET
+        ));
+        assert_ok!(Aggregation::report_round_loss(
+            RuntimeOrigin::signed(102),
+            task,
+            1,
+            300,
+            VSET
+        ));
+
+        // Finalize via attestation quorum: the median is folded into the
+        // round outcome.
+        assert_ok!(Aggregation::attest_round(RuntimeOrigin::signed(101), task, hash, true));
+        assert_ok!(Aggregation::attest_round(RuntimeOrigin::signed(102), task, hash, true));
+        let outcome = Aggregation::round_outcomes(task, 1).expect("outcome");
+        assert_eq!(outcome.loss_report, Some((300, VSET)));
+        assert_eq!(Aggregation::epoch_round_loss_delta(task, 1), Some(300));
+
+        // A post-finalize report re-computes the median in place:
+        // sorted [300, 500, 900] -> 500.
+        assert_ok!(Aggregation::report_round_loss(
+            RuntimeOrigin::signed(103),
+            task,
+            1,
+            900,
+            VSET
+        ));
+        assert_eq!(
+            Aggregation::round_outcomes(task, 1).unwrap().loss_report,
+            Some((500, VSET))
+        );
+        assert_eq!(Aggregation::epoch_round_loss_delta(task, 1), Some(500));
+        // Unmapped epochs stay None.
+        assert_eq!(Aggregation::epoch_round_loss_delta(task, 2), None);
+    });
+}
+
+#[test]
+fn round_loss_rejects_non_committee_duplicate_and_vset_mismatch() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (_leader, _hash) = run_round_to_attesting(task);
+
+        assert_noop!(
+            Aggregation::report_round_loss(RuntimeOrigin::signed(ANYONE), task, 1, 100, VSET),
+            crate::Error::<Test>::NotCommitteeMember
+        );
+        assert_ok!(Aggregation::report_round_loss(
+            RuntimeOrigin::signed(101),
+            task,
+            1,
+            100,
+            VSET
+        ));
+        assert_noop!(
+            Aggregation::report_round_loss(RuntimeOrigin::signed(101), task, 1, 200, VSET),
+            crate::Error::<Test>::DuplicateLossReport
+        );
+        // The first report pinned the validation set for the round.
+        assert_noop!(
+            Aggregation::report_round_loss(RuntimeOrigin::signed(102), task, 1, 200, [0x11u8; 32]),
+            crate::Error::<Test>::ValidationSetMismatch
+        );
+    });
+}
+
+#[test]
+fn round_loss_window_is_attesting_or_finalized_only() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+
+        // Open phase: no proposal to evaluate yet.
+        assert_noop!(
+            Aggregation::report_round_loss(RuntimeOrigin::signed(101), task, 1, 100, VSET),
+            crate::Error::<Test>::LossReportWindowClosed
+        );
+
+        run_round_to_finalized(task);
+        // Finalized (pre-settle) accepts reports.
+        assert_ok!(Aggregation::report_round_loss(
+            RuntimeOrigin::signed(101),
+            task,
+            1,
+            250,
+            VSET
+        ));
+        assert_eq!(
+            Aggregation::round_outcomes(task, 1).unwrap().loss_report,
+            Some((250, VSET))
+        );
+
+        // Settled: the value was consumed by settlement — window closed.
+        assert_ok!(Aggregation::settle_round(RuntimeOrigin::signed(ANYONE), task, 1));
+        assert_noop!(
+            Aggregation::report_round_loss(RuntimeOrigin::signed(102), task, 1, 400, VSET),
+            crate::Error::<Test>::LossReportWindowClosed
+        );
+    });
+}
+
+#[test]
+fn round_loss_reports_cleared_on_new_attempt() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (_leader, _hash) = run_round_to_attesting(task);
+        assert_ok!(Aggregation::report_round_loss(
+            RuntimeOrigin::signed(101),
+            task,
+            1,
+            100,
+            VSET
+        ));
+        assert_eq!(Aggregation::round_loss_reports(task, 1).len(), 1);
+
+        // Time the attempt out: the retry opens attempt 2 and drops the
+        // stale reports (they bound attempt 1's proposed checkpoint).
+        let deadline = Aggregation::rounds(task).unwrap().phase_deadline;
+        System::set_block_number(deadline + 1);
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        assert_eq!(Aggregation::rounds(task).unwrap().attempt, 2);
+        assert!(Aggregation::round_loss_reports(task, 1).is_empty());
+
+        // The reporter may report again for the new attempt's proposal —
+        // with a fresh validation-set pin.
+        let (_leader, _hash) = run_round_to_attesting(task);
+        assert_ok!(Aggregation::report_round_loss(
+            RuntimeOrigin::signed(101),
+            task,
+            1,
+            -50,
+            [0x11u8; 32]
+        ));
+    });
+}

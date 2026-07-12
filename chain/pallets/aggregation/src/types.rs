@@ -206,6 +206,15 @@ pub struct RoundOutcomeData<AccountId, BlockNumber, Cid> {
     /// an epoch. Mirrors the `FinalizedEpochRounds` index entry so pruning
     /// can clean it up.
     pub task_epoch: Option<u32>,
+    /// Committee-median loss-delta report for this round (spec 14):
+    /// `(loss_delta_milli, validation_set_hash)` where positive delta =
+    /// validation loss went DOWN against the canonical checkpoint and the
+    /// pinned validation set identified by the hash. Written from
+    /// `report_round_loss` medians (reports during `Attesting` are folded
+    /// at finalize; reports on a `Finalized` outcome update it in place).
+    /// Consumed by the rewards pallet's `RoundLossProvider` performance
+    /// term. `None` until the first report.
+    pub loss_report: Option<(i32, [u8; 32])>,
 }
 
 /// One opened coordinate of a V2.1 vector commitment (M3).

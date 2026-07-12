@@ -1,7 +1,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
+mod contribution;
 mod reputation;
-mod shapley;
 mod slashing;
 
 #[cfg(test)]
@@ -11,10 +11,23 @@ use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use scale_info::TypeInfo;
 use sp_runtime::RuntimeDebug;
 
+pub use contribution::{ContributionScore, DEFAULT_MAX_LOSS_DELTA_MILLI, contribution_weights};
 pub use pallet::*;
 pub use reputation::{DEFAULT_REPUTATION, MAX_REPUTATION, update_reputation};
-pub use shapley::{ContributionScore, approximate_shapley_weights};
 pub use slashing::{SlashOutcome, SlashReason, apply_slash};
+
+/// DEPRECATED spec-14 alias for [`contribution_weights`] (`shapley.rs` was
+/// renamed to `contribution.rs`; "Shapley" survives only as the algorithm
+/// description — ContributionWeight (Shapley-style approximation)). Uses the
+/// default loss-delta clip bound; kept for exactly one release.
+#[deprecated(
+    note = "renamed to `contribution_weights` in spec 14; this alias will be removed next release"
+)]
+pub fn approximate_shapley_weights<AccountId: Clone + codec::Encode>(
+    contributions: &[ContributionScore<AccountId>],
+) -> sp_std::vec::Vec<(AccountId, sp_runtime::Perbill)> {
+    contribution_weights(contributions, DEFAULT_MAX_LOSS_DELTA_MILLI)
+}
 
 /// Whether the aggregation round that aggregated training epoch `epoch` of
 /// `task_id` reached `Finalized` (or `Settled`).
@@ -31,6 +44,27 @@ pub use slashing::{SlashOutcome, SlashReason, apply_slash};
 /// `FinalizedEpochRounds(task_id, E) -> round_id`.
 pub trait RoundFinalizedProvider {
     fn is_finalized(task_id: flchain_task_registry::TaskId, epoch: u32) -> bool;
+}
+
+/// The attestation committee's MEDIAN loss-delta report (milli-units,
+/// positive = validation loss went down) for the aggregation round that
+/// aggregated training epoch `epoch` of `task_id`; `None` while no committee
+/// member has reported one (spec 14).
+///
+/// Defined here (not in `flchain-aggregation`) for the same reason as
+/// [`RoundFinalizedProvider`]: the runtime wires this to
+/// `flchain_aggregation::Pallet::epoch_round_loss_delta`, keeping the two
+/// crates dependency-free of each other. The rewards pallet clips the value
+/// to `±Config::MaxLossDeltaMilli` before folding it into the
+/// ContributionWeight performance term.
+pub trait RoundLossProvider {
+    fn loss_delta_milli(task_id: flchain_task_registry::TaskId, epoch: u32) -> Option<i32>;
+}
+
+impl RoundLossProvider for () {
+    fn loss_delta_milli(_task_id: flchain_task_registry::TaskId, _epoch: u32) -> Option<i32> {
+        None
+    }
 }
 
 #[derive(
@@ -117,8 +151,8 @@ pub mod pallet {
 
     use super::{
         ContributionScore, DEFAULT_REPUTATION, MAX_REPUTATION, RoundFinalizedProvider,
-        SketchVerificationStatus, SlashReason, SlashRecord, apply_slash,
-        approximate_shapley_weights, update_reputation,
+        RoundLossProvider, SketchVerificationStatus, SlashReason, SlashRecord, apply_slash,
+        contribution_weights, update_reputation,
     };
 
     #[pallet::config]
@@ -151,6 +185,23 @@ pub mod pallet {
         /// round for the epoch reached `Finalized`/`Settled` (wired to the
         /// aggregation pallet in the runtime). V1 tasks are unaffected.
         type RoundFinalized: RoundFinalizedProvider;
+
+        /// Per-commitment cap on self-reported `num_samples`, applied at
+        /// observer time (spec 14): samples beyond the cap earn nothing, so
+        /// inflating the field stops paying.
+        #[pallet::constant]
+        type MaxSamplesPerCommitment: Get<u32>;
+
+        /// Clip bound (milli-units) for the committee-reported round loss
+        /// delta folded into the ContributionWeight performance term
+        /// (spec 14).
+        #[pallet::constant]
+        type MaxLossDeltaMilli: Get<u32>;
+
+        /// Committee-median round loss delta per (task, epoch) — wired to
+        /// the aggregation pallet's `report_round_loss` median in the
+        /// runtime (spec 14).
+        type RoundLoss: RoundLossProvider;
     }
 
     #[pallet::pallet]
@@ -227,6 +278,22 @@ pub mod pallet {
         Blake2_128Concat,
         T::AccountId,
         bool,
+        ValueQuery,
+    >;
+
+    /// Resolved audit tallies `(passed, failed)` per (epoch, worker),
+    /// fed by fl-pow's `on_audit_resolved` observer notifications (spec 14).
+    /// Folded into the ContributionWeight audit pass-rate multiplier at
+    /// settlement; `EpochAuditFailures` above stays the hard exclusion gate.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_audit_stats)]
+    pub type EpochAuditStats<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        Blake2_128Concat,
+        T::AccountId,
+        (u32, u32),
         ValueQuery,
     >;
 
@@ -502,6 +569,12 @@ pub mod pallet {
                     commitment_count: 0,
                     shard_coverage: 0,
                     quality_score: 10_000,
+                    // Spec 14 inputs: filled in at settlement time (audit
+                    // stats, reliability snapshot, clipped loss delta).
+                    audit_passes: 0,
+                    audit_failures: 0,
+                    reliability_bps: 0,
+                    loss_delta_milli: 0,
                 });
                 let prior_commitments = score.commitment_count;
                 score.total_samples = score.total_samples.saturating_add(total_samples);
@@ -524,6 +597,7 @@ pub mod pallet {
 
         fn remove_epoch_worker_state(epoch: u32, account: &T::AccountId) {
             EpochAuditFailures::<T>::remove(epoch, account);
+            EpochAuditStats::<T>::remove(epoch, account);
             EpochSketchStatus::<T>::remove(epoch, account);
             EpochSketchTasks::<T>::remove(epoch, account);
             EpochContributions::<T>::remove(epoch, account);
@@ -613,7 +687,45 @@ pub mod pallet {
                 prev_epoch,
                 pool_remaining.saturating_sub(total_reward_pool),
             );
-            let weights = approximate_shapley_weights(&eligible_contributions);
+
+            // Spec 14: complete the scoring inputs before weighting —
+            //  * audit pass/fail tallies from fl-pow's observer notifications,
+            //  * the chain-maintained task-registry reliability score,
+            //  * the committee-median round loss delta (clipped) averaged
+            //    over the worker's V2 sketch tasks this epoch.
+            let max_delta_milli = T::MaxLossDeltaMilli::get();
+            for contribution in eligible_contributions.iter_mut() {
+                let (passes, failures) =
+                    EpochAuditStats::<T>::get(prev_epoch, &contribution.account);
+                contribution.audit_passes = passes;
+                contribution.audit_failures = failures;
+                contribution.reliability_bps =
+                    flchain_task_registry::WorkerCapabilities::<T>::get(&contribution.account)
+                        .map(|worker| worker.reliability_bps)
+                        .unwrap_or_else(|| {
+                            <T as flchain_task_registry::Config>::InitialWorkerReliabilityBps::get()
+                        })
+                        .min(10_000);
+
+                let max_delta = max_delta_milli.max(1) as i64;
+                let mut delta_sum: i64 = 0;
+                let mut delta_count: i64 = 0;
+                for task_id in EpochSketchTasks::<T>::get(prev_epoch, &contribution.account).iter()
+                {
+                    if let Some(delta) = T::RoundLoss::loss_delta_milli(*task_id, prev_epoch) {
+                        delta_sum =
+                            delta_sum.saturating_add((delta as i64).clamp(-max_delta, max_delta));
+                        delta_count += 1;
+                    }
+                }
+                contribution.loss_delta_milli = if delta_count > 0 {
+                    (delta_sum / delta_count) as i32
+                } else {
+                    0
+                };
+            }
+
+            let weights = contribution_weights(&eligible_contributions, max_delta_milli);
 
             let mut num_recipients = 0u32;
             for (account, weight) in weights.into_iter() {
@@ -647,6 +759,7 @@ pub mod pallet {
                 EpochWorkerCommitments::<T>::remove(prev_epoch, &account);
                 EpochSketchTasks::<T>::remove(prev_epoch, &account);
                 EpochSketchStatus::<T>::remove(prev_epoch, &account);
+                EpochAuditStats::<T>::remove(prev_epoch, &account);
                 num_recipients = num_recipients.saturating_add(1);
             }
 
@@ -747,10 +860,17 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         // fl-pow guarantees uniqueness per (worker, task, epoch, shard), so
         // each call may count one unit of shard coverage; duplicates cannot
         // inflate contributions.
+        //
+        // Spec 14: `num_samples` is self-reported by the worker, so it is
+        // capped per commitment — inflating the field beyond the cap earns
+        // nothing.
+        let capped_samples = num_samples.min(
+            <<T as pallet::Config>::MaxSamplesPerCommitment as frame_support::traits::Get<u32>>::get(),
+        );
         pallet::Pallet::<T>::record_contribution_internal(
             epoch,
             worker.clone(),
-            num_samples,
+            capped_samples,
             num_steps,
             1,
             10_000,
@@ -786,6 +906,15 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         worker: &T::AccountId,
         passed: bool,
     ) {
+        // Spec 14: tally passes AND failures so settlement can fold an
+        // audit pass-rate multiplier into the ContributionWeight.
+        pallet::EpochAuditStats::<T>::mutate(epoch, worker, |(passes, failures)| {
+            if passed {
+                *passes = passes.saturating_add(1);
+            } else {
+                *failures = failures.saturating_add(1);
+            }
+        });
         if !passed {
             pallet::EpochAuditFailures::<T>::insert(epoch, worker, true);
         }
