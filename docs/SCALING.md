@@ -105,12 +105,12 @@ distributed MoE whose capacity is the network**.
 |---|---|---|---|
 | Single semi-honest aggregator | network | committee aggregation + rotation (design doc first) | M2 design, M3 impl |
 | Python int-list aggregation, O(n·d) in one process | model | numpy/Rust streaming aggregation | M2 |
-| Dense full-state delta per round | model | top-k / low-rank compressed update commitments | M3 |
+| Dense full-state delta per round | model | top-k / low-rank compressed update commitments | ✅ M6 groundwork (spec 15): `WORKER_MODEL=lora` commits ONLY adapter weights; `FLCHAIN_COMPRESSION=topk_ef` adds versioned top-k + error feedback (sparse wire encoding = follow-up) |
 | Every-round sync | model | DiLoCo-style outer loop (epoch-aligned) | M3 |
 | Pairwise masking O(n²) | network | committee-scoped masking (unchanged inside committees) | M3 |
-| `GetGlobalModel` single gRPC message | model | chunked/IPFS checkpoint distribution (CIDs already on-chain) | M2 |
+| `GetGlobalModel` single gRPC message | model | chunked/IPFS checkpoint distribution (CIDs already on-chain) | M2 (paged today; M6 added the streaming UPLOAD plane `WorkerDataPlaneV2` with resume for the worker→aggregator direction) |
 | Probabilistic finality (longest chain) | trust | GRANDPA | ✅ M2 (fixed devnet set; DPoS-rotated set = M3) |
-| Shard index is cosmetic (all workers train the full model) | model | shard = real layer range; per-shard aggregation committees | M3 |
+| Shard index is cosmetic (all workers train the full model) | model | shard = real layer range; per-shard aggregation committees | ✅ M6 groundwork (spec 15): `FLCHAIN_SHARD_RANGES=1` — shard i owns the fixed coordinate window `[i·w, (i+1)·w)`, committed/uploaded as the V2.1 vector; per-shard rounds (`ShardRoundRecord`) + per-shard masking committees = follow-up |
 | RSA trusted setup for VSS | trust | distributed keygen short-term; class groups long-term | M4 |
 
 ## The milestone ladder
@@ -137,3 +137,8 @@ bigger model changes what is committed, never whether it is verified.
 - Beyond ~10M params: blocked on the M2 streaming-aggregation item; beyond
   ~100M: blocked on M3 compression/sharding. Don't fight these limits with
   configuration — they are the roadmap.
+- `WORKER_MODEL=lora` (M6, spec 15): the committed/uploaded object is the
+  LoRA adapter flatten only — a 7B base model with r=8 adapters is a
+  ~10–40M-coordinate update (tens of MB quantized), inside the streaming
+  data plane's envelope. The 10/50/100-worker 7B LoRA ACCEPTANCE runs
+  remain open — they need a real GPU fleet (plan Phase 6 item 6).

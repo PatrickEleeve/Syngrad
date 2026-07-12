@@ -1,8 +1,27 @@
 # FLChain Threat Model (Testnet Program Baseline)
 
 Honest statement of what each mechanism does and does not defend against, as
-implemented at runtime spec_version 13. Updated per milestone; claims here must
+implemented at runtime spec_version 15. Updated per milestone; claims here must
 never be stronger than the code.
+
+## Task profiles and privacy claims (spec 15)
+
+Every task carries a `TaskProfile` (spec 15) that scopes ALL privacy claims
+in docs/PRIVACY.md:
+
+* **`HorizontalAdapterFL`** (default) — the only production-claimed
+  profile. Workers hold the base model and their data locally; ONLY
+  adapter/update vectors (LoRA weights, compressed deltas) cross node
+  boundaries, protected by the masking + commitment layers below.
+* **`ModelParallelExperimental`** — pipeline/tensor-parallel training where
+  **ACTIVATIONS CROSS NODE BOUNDARIES**. This is a SEPARATE, materially
+  weaker privacy claim: activations are rich functions of the raw inputs,
+  and peer shard holders (or anyone on the activation path) can mount
+  reconstruction/inversion attacks that the update-masking layers do NOT
+  defend against. Tasks with this profile are flagged on-chain with the
+  `ExperimentalTaskProfile` event and must not be sold as
+  privacy-preserving. Devnet/experiments only until a dedicated activation
+  privacy layer is designed and reviewed.
 
 ## Actors and assets
 
@@ -43,7 +62,11 @@ chain safety/liveness.
 4. ~~Single-verdict aggregation / unprovable censorship~~ — closed at M4
    (attestation quorum, receipts, challenges, slashing). Residuals: the
    committee is the DPoS delegate set (collusion inherits DPoS trust);
-   transcript availability is unverifiable until the DA layer (Phase 6).
+   transcript-availability verification landed at M6/spec 15 (DA manifest
+   behind `da_manifest_hash` + verifier-side independent-store checks —
+   the verifier ABSTAINS when a committed manifest is unfetchable), but it
+   verifies transcript/checkpoint HASHES, not full chunk-level payload
+   replay (chunk spot-checking is follow-up work).
 5. **Worker unbond-before-slash** → M1 pattern extended to workers.
 6. **Demo RSA params on dev chains** must never reach production specs → M7
    ceremony binding (flag exists, `AllowInsecureDemoParams=false` in prod).

@@ -128,6 +128,7 @@ fn new_test_ext() -> sp_io::TestExternalities {
 
 fn task(params: &PublicParams) -> TrainingTask {
     TrainingTask {
+        task_profile: Default::default(),
         id: 1,
         epoch: 4,
         model_hash: [3u8; 32],
@@ -564,6 +565,7 @@ fn pallet_verifies_and_stores_commitments() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                 parameter_count: 7_000_000_000,
@@ -694,6 +696,7 @@ fn parent_hash_only_vrf_submission_is_rejected() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                 parameter_count: 7_000_000_000,
@@ -764,6 +767,7 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                 parameter_count: 7_000_000_000,
@@ -830,6 +834,7 @@ fn set_public_params_rejects_malformed_setup() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                 parameter_count: 7_000_000_000,
@@ -921,6 +926,7 @@ fn epoch_transition_updates_current_difficulty() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                 parameter_count: 7_000_000_000,
@@ -1065,6 +1071,7 @@ fn duplicate_submission_is_rejected() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                 parameter_count: 7_000_000_000,
@@ -1256,6 +1263,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(1),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                 parameter_count: 7_000_000_000,

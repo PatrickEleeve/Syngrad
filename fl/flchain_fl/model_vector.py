@@ -72,6 +72,36 @@ def flatten_state(state: dict[str, Any]) -> tuple[list[float], VectorManifest]:
     return vector, VectorManifest(slots=tuple(slots), total=offset)
 
 
+def flatten_trainable_state(model: Any) -> tuple[list[float], VectorManifest]:
+    """Flatten ONLY the trainable parameters of a model (M6 adapter path).
+
+    Deterministic LoRA/adapter flatten ordering — the byte-level contract
+    replayed by workers and auditors alike:
+
+    1. take ``model.named_parameters()`` and keep exactly the entries with
+       ``requires_grad=True`` (for a PEFT-wrapped model these are the LoRA
+       adapter tensors; the frozen base model is excluded);
+    2. sort the kept entries by parameter NAME (Python string ordering,
+       ascending) — never by traversal order;
+    3. flatten each tensor row-major (C order, ``tensor.flatten()``) and
+       concatenate in that name order.
+
+    Only these coordinates enter the committed update vector, so a 7B base
+    model contributes nothing to the data plane — the update is the adapter
+    delta only. Falls back to plain dicts (``{name: tensor}``) for tests."""
+    if hasattr(model, "named_parameters"):
+        named = {
+            name: param
+            for name, param in model.named_parameters()
+            if getattr(param, "requires_grad", True)
+        }
+    elif isinstance(model, dict):
+        named = dict(model)
+    else:
+        raise TypeError("flatten_trainable_state expects a module or a state dict")
+    return flatten_state(named)
+
+
 def _reshape(flat: list[float], shape: tuple[int, ...]) -> Any:
     if not shape:
         return flat[0]

@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 14,
+    spec_version: 15,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -780,6 +780,7 @@ mod tests {
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(alice),
                 CreateTaskParams {
+                task_profile: Default::default(),
                     epoch: 2,
                     model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                     parameter_count: 7_000_000_000,
@@ -816,6 +817,7 @@ mod tests {
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(alice.clone()),
                 CreateTaskParams {
+                task_profile: Default::default(),
                     epoch: 1,
                     model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                     parameter_count: 7_000_000_000,
@@ -893,6 +895,7 @@ mod tests {
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(alice.clone()),
                 CreateTaskParams {
+                task_profile: Default::default(),
                     epoch: 2,
                     model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                     parameter_count: 7_000_000_000,

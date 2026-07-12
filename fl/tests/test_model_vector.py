@@ -61,3 +61,22 @@ def test_clip_vector_bounds_norm():
 def test_clip_vector_noop_when_under_bound():
     values = [0.1, 0.2]
     assert clip_vector(values, max_norm=10.0) == [0.1, 0.2]
+
+
+def test_flatten_trainable_state_on_plain_dict_sorts_by_name():
+    from flchain_fl.model_vector import flatten_trainable_state
+
+    vector, manifest = flatten_trainable_state(
+        {"b.lora_B": [3.0, 4.0], "a.lora_A": [1.0, 2.0]}
+    )
+    assert vector == [1.0, 2.0, 3.0, 4.0]
+    assert [slot.name for slot in manifest.slots] == ["a.lora_A", "b.lora_B"]
+
+
+def test_flatten_trainable_state_rejects_unknown_types():
+    import pytest
+
+    from flchain_fl.model_vector import flatten_trainable_state
+
+    with pytest.raises(TypeError):
+        flatten_trainable_state(42)

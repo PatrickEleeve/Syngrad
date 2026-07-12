@@ -61,6 +61,64 @@ def assign_layers(num_layers: int, num_shards: int) -> list[tuple[int, range]]:
 
 
 # ---------------------------------------------------------------------------
+# M6 real-sharding groundwork: fixed coordinate ranges of the update vector
+# ---------------------------------------------------------------------------
+
+def shard_coordinate_range(
+    vector_len: int, num_shards: int, shard_index: int
+) -> tuple[int, int]:
+    """Fixed coordinate range owned by ``shard_index`` (M6).
+
+    Every shard owns a UNIFORM-width window ``[i * w, min((i + 1) * w, len))``
+    with ``w = ceil(vector_len / num_shards)``. Uniform width matters: the
+    aggregation pallet requires all openings of one round attempt to agree
+    on ``vector_len``, so the LAST shard's committed slice is zero-padded to
+    ``w`` (see :func:`shard_slice`)."""
+    if vector_len <= 0:
+        raise ValueError("vector_len must be positive")
+    if num_shards <= 0:
+        raise ValueError("num_shards must be positive")
+    if not 0 <= shard_index < num_shards:
+        raise ValueError(f"shard_index {shard_index} out of range [0, {num_shards})")
+    width = -(-vector_len // num_shards)  # ceil
+    start = shard_index * width
+    return min(start, vector_len), min(start + width, vector_len)
+
+
+def shard_slice(
+    values: list, num_shards: int, shard_index: int, *, pad_value=0
+) -> list:
+    """The shard's committed slice of the full update vector, zero-padded to
+    the uniform shard width ``ceil(len / num_shards)``.
+
+    Workers train the full adapter but COMMIT (and upload) only their
+    assigned shard range's coordinates; ``vector_meta.vector_len`` becomes
+    this slice's length. Padding coordinates are exact zeros, so they are
+    inert in aggregation and open trivially in the sketch audit."""
+    width = -(-len(values) // max(1, num_shards))
+    start, end = shard_coordinate_range(len(values), num_shards, shard_index)
+    sliced = list(values[start:end])
+    if len(sliced) < width:
+        sliced.extend([pad_value] * (width - len(sliced)))
+    return sliced
+
+
+def scatter_shard_delta(
+    global_delta: list[float], shard_delta: list[float], shard_start: int
+) -> list[float]:
+    """Fold a shard-range mean delta back into the full-length global delta
+    (aggregator side). Padding coordinates beyond the vector end are
+    dropped."""
+    out = list(global_delta)
+    for offset, value in enumerate(shard_delta):
+        index = shard_start + offset
+        if index >= len(out):
+            break
+        out[index] += float(value)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Data classes
 # ---------------------------------------------------------------------------
 

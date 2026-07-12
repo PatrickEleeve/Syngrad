@@ -3,12 +3,13 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **14** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **15** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
   contribution-scoring finale: committee `report_round_loss` + completed
-  ContributionWeight inputs)
+  ContributionWeight inputs, 15 = M6 task data-plane profile: trailing
+  `TaskProfile` field appended to `TrainingTaskData`/`CreateTaskParams`)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
@@ -16,11 +17,13 @@ changes an interface listed here must update this file in the same commit.**
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).
 - Python client minimum supported runtime:
-  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 14`
+  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 15`
   (`fl/flchain_fl/chain_client.py`; override `CHAIN_MIN_SPEC_VERSION`). The
-  client speaks the spec-14 surface: the V2.1 openings extrinsics, the
-  changed `bond_aggregator(endpoint: Option<Vec<u8>>)` SCALE layout, the M4
-  attestation/challenge/endpoint calls, and the spec-14
+  client speaks the spec-15 surface: it ALWAYS encodes the trailing
+  `task_profile` field of `CreateTaskParams` (spec-14 runtimes cannot
+  decode it), plus the V2.1 openings extrinsics, the
+  `bond_aggregator(endpoint: Option<Vec<u8>>)` SCALE layout, the M4
+  attestation/challenge/endpoint calls and the spec-14
   `report_round_loss` committee call.
 
 ## Pallet extrinsics (call indices are consensus-relevant)
@@ -30,7 +33,7 @@ changes an interface listed here must update this file in the same commit.**
 |---|---|---|
 | 0 | `register_worker(gpu, bw, reliability, shards)` | signed (reserves `MinWorkerBond` under `WORKER_RESERVE_ID = b"flworker"`) |
 | 1 | `set_worker_active(active)` | signed |
-| 2 | `create_task(params, reward_budget)` | signed (reserves budget under `TASK_RESERVE_ID = b"fltaskrw"`, min `MinTaskRewardBudget`) |
+| 2 | `create_task(params, reward_budget)` | signed (reserves budget under `TASK_RESERVE_ID = b"fltaskrw"`, min `MinTaskRewardBudget`). **Spec 15**: `CreateTaskParams` (and the stored `TrainingTaskData`) gained a trailing `task_profile: TaskProfile { HorizontalAdapterFL (default), ModelParallelExperimental }` field (SCALE layout change — pre-spec-15 encoders must append `0x00`). `ModelParallelExperimental` tasks are flagged with the new `ExperimentalTaskProfile` event: activations cross node boundaries, a SEPARATE (weaker) privacy claim — see docs/THREAT_MODEL.md |
 | 3 | `assign_task(task_id)` | task creator or Root |
 | 4 | `complete_task(task_id)` | task creator or Root |
 | 5 | `auto_assign_epoch_tasks(epoch, max_tasks)` | any signed / Root (bounded crank) |
@@ -265,6 +268,74 @@ validation set / median into `round_outcomes[...]["loss_report"]`);
 evaluation needs the Phase 6 data plane; when overridden, an approving
 `run_once` submits `report_round_loss` alongside its vote).
 `MIN_SUPPORTED_SPEC_VERSION` 13 → 14.
+
+Spec 15 (M6) additions — 7B LoRA data plane + dual-layer DA:
+- **Chain client**: `create_task(..., task_profile="HorizontalAdapterFL")`
+  (always encoded; SCALE trailing append) and `get_task_profile(task_id)`
+  on `SubstrateRPCClient` + `InMemoryChainClient`;
+  `MIN_SUPPORTED_SPEC_VERSION` 14 → 15.
+- **Proto (`proto/worker.proto`)**: NEW service `WorkerDataPlaneV2`
+  (`StreamGradientChunks(stream ChunkFrame) returns UploadAck`,
+  `QueryUpload(UploadQuery) returns UploadStatus`) — the unary
+  `WorkerService` is unchanged and remains the default. Frames carry a
+  strictly-increasing `sequence` and a client-chosen `idempotency_token`;
+  resume = re-send from `QueryUpload().last_sequence + 1`; backpressure =
+  serial consumption + `AGGREGATOR_MAX_STREAM_FRAMES` per-stream budget
+  (out-of-budget/out-of-order → `RESOURCE_EXHAUSTED`/`OUT_OF_RANGE`).
+  Every frame's inner `GradientChunkRequest` goes through the SAME unary
+  validation/receipt path. Workers opt in with `FLCHAIN_STREAMING=1`
+  (`AggregatorClient.submit_v2_vector`). Streaming acks carry no per-chunk
+  receipts (unary path keeps them); streaming receipts are follow-up work.
+- **LoRA/adapter path**: `model_zoo` family `lora`
+  (`pip install flchain-fl[lora]`; base model `FLCHAIN_LORA_BASE`, default
+  `sshleifer/tiny-gpt2`; `FLCHAIN_LORA_R`/`FLCHAIN_LORA_ALPHA`). Only LoRA
+  adapter weights enter the committed update vector via
+  `model_vector.flatten_trainable_state` — deterministic ordering:
+  `requires_grad` parameters only, sorted by parameter NAME, each flattened
+  row-major. `FLCHAIN_LORA_DENSE=1` keeps the dense full-state delta
+  (benchmarks only).
+- **Compression**: `flchain_fl/compression.py` — versioned update
+  compression (`COMPRESSION_NONE = 0`, `COMPRESSION_TOPK_EF_V1 = 1`:
+  top-k magnitude selection, LOWER-index tie-break, error-feedback
+  residual carry). Worker opt-in `FLCHAIN_COMPRESSION=topk_ef` +
+  `FLCHAIN_TOPK`. The on-chain `vector_meta.quantization_version` stays
+  `1` (the committed object is still a full-length quantized integer
+  vector); the compression version rides in the off-chain update metadata
+  (`v2_update["compression"]`) and the DA transcript.
+- **Real-sharding groundwork**: `model_sharding.shard_coordinate_range` /
+  `shard_slice` / `scatter_shard_delta` — shard `i` owns the fixed uniform
+  window `[i*w, (i+1)*w)`, `w = ceil(len/num_shards)` (last shard
+  zero-padded so all commitments share one `vector_meta.vector_len`, which
+  the aggregation pallet requires). Worker opt-in `FLCHAIN_SHARD_RANGES=1`
+  (multi-shard tasks commit/upload only their window); the aggregator
+  scatters single-shard rounds into the full-length global vector
+  (`AGGREGATOR_FULL_VECTOR_LENGTH`). Rounds mixing shard windows cannot be
+  separated under one masking group — per-shard rounds/`ShardRoundRecord`
+  and per-shard masking committees are the M6 follow-up.
+- **Dual-layer DA**: `flchain_fl/object_store.py`
+  (`S3ObjectStore` — boto3 optional `s3` extra, credentials ONLY from the
+  boto3 env chain, presigned GET `FLCHAIN_S3_PRESIGN_SECONDS`; and
+  `LocalDirObjectStore`; factory env `FLCHAIN_OBJECT_STORE=s3|local`,
+  `FLCHAIN_S3_BUCKET/ENDPOINT/REGION/PREFIX/LABEL`, `FLCHAIN_DA_DIR`).
+  Deletes are refused inside `FLCHAIN_DA_RETENTION_SECONDS` (default 7 d);
+  canonical checkpoints keep the newest `FLCHAIN_CHECKPOINT_KEEP_LAST`
+  (default 5). `flchain_fl/da_manifest.py` defines the REAL object behind
+  the proposal's `da_manifest_hash`: canonical-JSON manifest
+  (`{"version":1, task_id, round_id, attempt, epoch, entries:[{kind:
+  transcript|checkpoint|chunks, cid, size, sha256, replicas}]}`, entries
+  sorted by (kind, cid), compact separators, sort_keys) hashed with
+  blake2b-256; storage key layout
+  `da/task-{t}/round-{r}/attempt-{a}/{manifest.json,transcript.json,checkpoint.json}`.
+  `run_experiment.py --v2-loop` publishes transcript+checkpoint+manifest
+  and binds the real hash in `propose_aggregate` when a store is
+  configured (zeros otherwise, pre-M6 semantics); the aggregator mirrors
+  every persisted checkpoint into the store. The verifier sidecar gained
+  the `da` verdict dimension: it fetches the manifest from an INDEPENDENT
+  store (`VERIFIER_DA_URL` / `VERIFIER_DA_DIR`), recomputes the blake2b
+  hash and every listed sha256 — mismatch → reject; unfetchable (while
+  the proposal commits to a manifest) → ABSTAIN + log. `monitor.py`
+  exposes `flchain_da_manifest_readable` / `flchain_da_manifest_hash_match`
+  gauges (probe task `FLCHAIN_DA_PROBE_TASK`).
 
 ## Known toolchain constraints
 - `rust-toolchain.toml` pin: see file (updated by Phase 0 after ICE fix

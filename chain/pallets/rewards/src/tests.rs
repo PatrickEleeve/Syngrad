@@ -174,6 +174,7 @@ fn create_funded_task(reward_budget: u128) -> u64 {
     assert_ok!(TaskRegistry::create_task(
         RuntimeOrigin::signed(CREATOR),
         CreateTaskParams {
+                task_profile: Default::default(),
             epoch: 1,
             model_name: BoundedVec::try_from(b"reward-test".to_vec()).expect("model name"),
             parameter_count: 1_000,

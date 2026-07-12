@@ -16,8 +16,9 @@ pub use pallet::*;
 pub use scheduler::{assign_shards, worker_score};
 pub use types::{
     MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash, ModelSpec,
-    ModelSpecData, ShardAssignment, ShardAssignmentData, SketchConfig, TaskId, TaskStatus,
-    TrainingTask, TrainingTaskData, VerificationProfile, WorkerCapability, WorkerCapabilityData,
+    ModelSpecData, ShardAssignment, ShardAssignmentData, SketchConfig, TaskId, TaskProfile,
+    TaskStatus, TrainingTask, TrainingTaskData, VerificationProfile, WorkerCapability,
+    WorkerCapabilityData,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
@@ -66,6 +67,9 @@ pub struct CreateTaskParams<Name, Primes> {
     pub crt_primes: Primes,
     pub verification_profile: VerificationProfile,
     pub sketch_config: Option<SketchConfig>,
+    /// M6 (spec 15): data-plane profile — trailing SCALE append; pre-spec-15
+    /// encoders append `0x00` (`HorizontalAdapterFL`).
+    pub task_profile: types::TaskProfile,
 }
 
 #[frame_support::pallet]
@@ -317,6 +321,12 @@ pub mod pallet {
             task_id: TaskId,
             amount: super::BalanceOf<T>,
         },
+        /// A task was created with `TaskProfile::ModelParallelExperimental`
+        /// (spec 15): activations cross node boundaries — separate privacy
+        /// claim, see docs/THREAT_MODEL.md.
+        ExperimentalTaskProfile {
+            task_id: TaskId,
+        },
     }
 
     #[pallet::error]
@@ -511,9 +521,16 @@ pub mod pallet {
                 status: TaskStatus::Pending,
                 verification_profile: params.verification_profile,
                 sketch_config: params.sketch_config,
+                task_profile: params.task_profile,
             };
 
             Tasks::<T>::insert(task_id, task);
+            if params.task_profile == super::TaskProfile::ModelParallelExperimental {
+                // Flagged loudly: this profile carries a SEPARATE privacy
+                // claim (activations cross node boundaries) — see
+                // docs/THREAT_MODEL.md.
+                Self::deposit_event(Event::ExperimentalTaskProfile { task_id });
+            }
             Self::deposit_event(Event::TaskCreated {
                 task_id,
                 num_shards: params.num_shards,

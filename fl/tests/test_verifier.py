@@ -177,3 +177,119 @@ def test_verifier_vote_binds_to_proposal_hash():
         assert "hash mismatch" in str(exc)
     else:  # pragma: no cover
         raise AssertionError("stale proposal hash must be rejected")
+
+
+# --- M6: DA dimension (dual-layer data availability) -----------------------
+
+
+def _publish_da(tmp_path, task_id: int, round_id: int, attempt: int):
+    from flchain_fl.da_manifest import build_round_manifest
+
+    manifest, objects = build_round_manifest(
+        task_id=task_id,
+        round_id=round_id,
+        attempt=attempt,
+        epoch=1,
+        transcript_bytes=b'{"transcript":1}',
+        checkpoint_bytes=b'{"checkpoint":2}',
+        checkpoint_cid="bafy-checkpoint",
+        replicas=["s3://replica-b", "ipfs"],
+    )
+    for key, payload in objects.items():
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+    return manifest
+
+
+def test_verifier_da_ok_approves(tmp_path):
+    from flchain_fl.verifier import DAFetcher
+
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    manifest = _publish_da(tmp_path, 0, int(state["round_id"]), int(state["attempt"]))
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=manifest.manifest_hash(),
+    )
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    verdict = verifier.check_round()
+    assert verdict.dimensions["da"] == "ok"
+    assert verdict.approve is True
+
+
+def test_verifier_da_hash_mismatch_rejects(tmp_path):
+    from flchain_fl.verifier import DAFetcher
+
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    _publish_da(tmp_path, 0, int(state["round_id"]), int(state["attempt"]))
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=b"\x09" * 32,  # commits to a DIFFERENT manifest
+    )
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    verdict = verifier.check_round()
+    assert verdict.dimensions["da"] == "mismatch"
+    assert verdict.approve is False
+
+
+def test_verifier_da_payload_corruption_rejects(tmp_path):
+    from flchain_fl.da_manifest import entry_key
+    from flchain_fl.verifier import DAFetcher
+
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    round_id, attempt = int(state["round_id"]), int(state["attempt"])
+    manifest = _publish_da(tmp_path, 0, round_id, attempt)
+    # Corrupt the stored transcript AFTER the manifest was built.
+    transcript_path = tmp_path / entry_key(0, round_id, attempt, "transcript", "transcript.json")
+    transcript_path.write_bytes(b'{"transcript":"tampered"}')
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=manifest.manifest_hash(),
+    )
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    verdict = verifier.check_round()
+    assert verdict.dimensions["da"] == "mismatch"
+    assert verdict.approve is False
+
+
+def test_verifier_unfetchable_da_abstains(tmp_path):
+    from flchain_fl.verifier import DAFetcher
+
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    # Proposal commits to a manifest, but the independent store has nothing.
+    _propose(client, 0, sketch_hash)  # da_manifest_hash = \x04 * 32 (nonzero)
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    verdict = verifier.run_once()
+    assert verdict.dimensions["da"] == "unverified"
+    assert verdict.approve is None  # abstain: cannot attest to unfetchable DA
+    assert client.attestation_votes.get(0, {}) == {}
+
+
+def test_verifier_without_da_store_keeps_legacy_behaviour():
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    _propose(client, 0, sketch_hash)
+    verifier = RoundVerifier(client, 0, da_fetcher=None)
+    # Explicit None still auto-probes the env; ensure no env leaks in tests.
+    verdict = verifier.check_round()
+    assert verdict.dimensions["da"] == "unverified"
+    assert verdict.approve is True

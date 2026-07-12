@@ -6,6 +6,61 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Phase 6 (M6): 7B LoRA data plane + dual-layer DA — spec_version 15
+
+Code deliverables for the M6 data plane (plan items 1–5; the
+10/50/100-worker 7B scale ACCEPTANCE runs need a GPU fleet and are
+explicitly out of scope). Interface deltas in docs/COMPAT.md.
+
+- **Task profile separation (chain, spec 15)**: new enum
+  `TaskProfile { HorizontalAdapterFL (default), ModelParallelExperimental }`
+  appended as the TRAILING field of `TrainingTaskData` and
+  `CreateTaskParams` (SCALE append; pre-spec-15 encoders append `0x00`).
+  `ModelParallelExperimental` tasks emit the new `ExperimentalTaskProfile`
+  event and carry a SEPARATE privacy claim (activations cross node
+  boundaries — docs/THREAT_MODEL.md). Python `create_task` passes
+  `task_profile`; `get_task_profile` reads it back.
+- **LoRA/adapter training path (Python)**: `WORKER_MODEL=lora` — HF
+  transformers + PEFT wrapper (optional `lora` extra), base model
+  `FLCHAIN_LORA_BASE` (CI default `sshleifer/tiny-gpt2`). ONLY the LoRA
+  adapter weights enter the committed update vector
+  (`model_vector.flatten_trainable_state`: requires_grad params sorted by
+  name, row-major flatten); dense mode stays behind `FLCHAIN_LORA_DENSE=1`
+  for benchmarks. New `flchain_fl/compression.py`: versioned top-k +
+  error-feedback compression (`COMPRESSION_TOPK_EF_V1`, residual carry,
+  deterministic lower-index tie-break), worker opt-in
+  `FLCHAIN_COMPRESSION=topk_ef`; the version rides in the update metadata
+  and DA transcript (on-chain `quantization_version` unchanged at 1).
+- **Real-sharding groundwork**: each shard owns a fixed uniform coordinate
+  window of the update vector (`shard_coordinate_range`/`shard_slice`,
+  last shard zero-padded so all round openings share one `vector_len`);
+  with `FLCHAIN_SHARD_RANGES=1` workers train the full adapter but commit
+  and upload only their window, and the aggregator scatters single-shard
+  rounds into the full-length global model. Aggregation stays
+  single-round: per-shard rounds / `ShardRoundRecord` / per-shard masking
+  committees are the noted M6 follow-up.
+- **gRPC streaming data plane**: NEW versioned service `WorkerDataPlaneV2`
+  (client-streaming `StreamGradientChunks` with strictly-increasing
+  sequence numbers + idempotency token, `QueryUpload` resume,
+  `AGGREGATOR_MAX_STREAM_FRAMES` backpressure budget); the unary
+  `WorkerService` is unchanged. Server frames reuse the exact unary
+  `SubmitGradientChunk` validation/receipt path; workers opt in with
+  `FLCHAIN_STREAMING=1`.
+- **S3 + IPFS dual-layer DA**: new `flchain_fl/object_store.py`
+  (S3-compatible via optional boto3 `s3` extra — credentials ONLY from the
+  env chain, short-lived presigned GETs; `LocalDirObjectStore` fallback;
+  retention-window-gated deletes, keep-last-N canonical checkpoints) and
+  `flchain_fl/da_manifest.py` (canonical-JSON `DataAvailabilityManifest`,
+  blake2b-256 `manifest_hash` — the proposal's `da_manifest_hash` is now
+  the hash of a REAL manifest). `run_experiment --v2-loop` publishes
+  transcript/checkpoint/manifest at propose time; the aggregator mirrors
+  checkpoints into the store; the verifier sidecar verifies the manifest +
+  payload sha256s from an INDEPENDENT store (`VERIFIER_DA_URL`/`_DIR`) and
+  ABSTAINS on unverifiable DA; `monitor.py` gained
+  `flchain_da_manifest_readable`/`flchain_da_manifest_hash_match` gauges.
+  Compose carries commented MinIO/S3 env examples (no MinIO service in the
+  default profile).
+
 ### Phase 5 (M5): contribution-scoring finale — spec_version 14
 
 The reward weighting is completed and honestly named: `Shapley` becomes

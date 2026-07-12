@@ -391,13 +391,27 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
                     results[0].v2_update,
                     sketch_dim=config.verification.sketch_dim,
                 )
+            # M6 dual-layer DA: publish transcript + checkpoint + manifest to
+            # the configured object store (FLCHAIN_OBJECT_STORE=s3|local) and
+            # bind the REAL manifest hash on-chain; zeros when no store is
+            # configured (legacy dev behaviour).
+            checkpoint_cid = f"local-round-{round_index}"
+            da_manifest_hash = _publish_round_da(
+                chain,
+                task_id,
+                round_state,
+                epoch=epoch,
+                anchor=anchor,
+                checkpoint_cid=checkpoint_cid,
+                snapshot=snapshot,
+            )
             chain.propose_aggregate(
                 task_id,
                 participant_root=bytes(anchor.participant_set_hash),
                 transcript_root=bytes(anchor.transcript_hash),
                 aggregate_sketch_hash=chain_sketch_hash,
-                checkpoint_cid=f"local-round-{round_index}",
-                da_manifest_hash=b"\x00" * 32,
+                checkpoint_cid=checkpoint_cid,
+                da_manifest_hash=da_manifest_hash,
             )
             chain.finalize_unattested(task_id)
             checkpoint = chain.get_canonical_checkpoint(task_id)
@@ -428,6 +442,77 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
             _settle_round(args, worker, chain, task_id, epoch)
         if args.round_interval > 0 and round_index < args.rounds:
             time.sleep(args.round_interval)
+
+
+def _publish_round_da(
+    chain,
+    task_id: int,
+    round_state,
+    *,
+    epoch: int,
+    anchor,
+    checkpoint_cid: str,
+    snapshot,
+) -> bytes:
+    """M6: publish the round's DA objects and return the manifest hash.
+
+    Returns 32 zero bytes when no object store is configured (the proposal
+    then commits to no manifest, pre-M6 semantics)."""
+    import json as _json
+
+    from flchain_fl.da_manifest import build_round_manifest
+    from flchain_fl.object_store import build_object_store
+
+    try:
+        store = build_object_store()
+    except Exception as exc:  # noqa: BLE001 - misconfigured DA is loud but non-fatal here
+        print(f"da: object store disabled: {exc}", flush=True)
+        return b"\x00" * 32
+    if store is None:
+        return b"\x00" * 32
+
+    round_id = int(round_state["round_id"])
+    attempt = int(round_state.get("attempt", 1))
+    transcript = {
+        "task_id": int(task_id),
+        "epoch": int(epoch),
+        "round_id": round_id,
+        "attempt": attempt,
+        "participant_set_hash": bytes(anchor.participant_set_hash).hex(),
+        "transcript_root": bytes(anchor.transcript_hash).hex(),
+        "aggregate_sketch_hash": bytes(anchor.aggregate_sketch_hash).hex(),
+        "num_workers": int(anchor.num_workers),
+    }
+    checkpoint = {
+        "task_id": int(task_id),
+        "epoch": int(epoch),
+        "checkpoint_cid": checkpoint_cid,
+        "rounds_aggregated": int(snapshot.rounds_aggregated),
+        "vector_length": int(snapshot.vector_length),
+    }
+    encode = lambda obj: _json.dumps(  # noqa: E731 - canonical JSON bytes
+        obj, sort_keys=True, separators=(",", ":")
+    ).encode()
+    manifest, objects = build_round_manifest(
+        task_id=int(task_id),
+        round_id=round_id,
+        attempt=attempt,
+        epoch=int(epoch),
+        transcript_bytes=encode(transcript),
+        checkpoint_bytes=encode(checkpoint),
+        checkpoint_cid=checkpoint_cid,
+        replicas=[getattr(store, "label", "localdir")],
+    )
+    for key, payload in objects.items():
+        store.put(key, payload)
+    digest = manifest.manifest_hash()
+    print(
+        _json.dumps(
+            {"da_published": round_id, "manifest_hash": digest.hex()}
+        ),
+        flush=True,
+    )
+    return digest
 
 
 def _submit_chain_openings(chain, task_id: int, v2_update, *, sketch_dim: int) -> bytes:
