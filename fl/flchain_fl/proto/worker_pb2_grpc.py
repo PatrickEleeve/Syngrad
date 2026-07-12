@@ -558,3 +558,155 @@ class WorkerService(object):
             timeout,
             metadata,
             _registered_method=True)
+
+
+class WorkerDataPlaneV2Stub(object):
+    """============================================================================
+    M6 streaming data plane (versioned NEW service — the unary WorkerService
+    above is unchanged and remains the default transport).
+    ============================================================================
+
+    V2 streaming upload plane for large (7B-LoRA-scale) update vectors.
+    Workers opt in with FLCHAIN_STREAMING=1; every frame carries the same
+    GradientChunkRequest the unary path validates, so server-side chunk
+    validation, receipt bookkeeping and round state are shared.
+    """
+
+    def __init__(self, channel):
+        """Constructor.
+
+        Args:
+            channel: A grpc.Channel.
+        """
+        self.StreamGradientChunks = channel.stream_unary(
+                '/flchain.v1.WorkerDataPlaneV2/StreamGradientChunks',
+                request_serializer=worker__pb2.ChunkFrame.SerializeToString,
+                response_deserializer=worker__pb2.UploadAck.FromString,
+                _registered_method=True)
+        self.QueryUpload = channel.unary_unary(
+                '/flchain.v1.WorkerDataPlaneV2/QueryUpload',
+                request_serializer=worker__pb2.UploadQuery.SerializeToString,
+                response_deserializer=worker__pb2.UploadStatus.FromString,
+                _registered_method=True)
+
+
+class WorkerDataPlaneV2Servicer(object):
+    """============================================================================
+    M6 streaming data plane (versioned NEW service — the unary WorkerService
+    above is unchanged and remains the default transport).
+    ============================================================================
+
+    V2 streaming upload plane for large (7B-LoRA-scale) update vectors.
+    Workers opt in with FLCHAIN_STREAMING=1; every frame carries the same
+    GradientChunkRequest the unary path validates, so server-side chunk
+    validation, receipt bookkeeping and round state are shared.
+    """
+
+    def StreamGradientChunks(self, request_iterator, context):
+        """Client-streaming upload of one worker's masked vector chunks for one
+        round attempt. Frames must arrive with strictly increasing `sequence`
+        (resume by re-sending from the sequence after QueryUpload's
+        last_sequence; identical duplicate chunks are idempotently accepted).
+        Backpressure: the server processes frames serially off a bounded queue
+        and aborts the stream with RESOURCE_EXHAUSTED past the per-stream frame
+        budget (AGGREGATOR_MAX_STREAM_FRAMES).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def QueryUpload(self, request, context):
+        """Resume support: the last contiguously received sequence for a
+        (task, epoch, worker, idempotency_token) upload session, so a restarted
+        worker continues instead of re-uploading everything.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+
+def add_WorkerDataPlaneV2Servicer_to_server(servicer, server):
+    rpc_method_handlers = {
+            'StreamGradientChunks': grpc.stream_unary_rpc_method_handler(
+                    servicer.StreamGradientChunks,
+                    request_deserializer=worker__pb2.ChunkFrame.FromString,
+                    response_serializer=worker__pb2.UploadAck.SerializeToString,
+            ),
+            'QueryUpload': grpc.unary_unary_rpc_method_handler(
+                    servicer.QueryUpload,
+                    request_deserializer=worker__pb2.UploadQuery.FromString,
+                    response_serializer=worker__pb2.UploadStatus.SerializeToString,
+            ),
+    }
+    generic_handler = grpc.method_handlers_generic_handler(
+            'flchain.v1.WorkerDataPlaneV2', rpc_method_handlers)
+    server.add_generic_rpc_handlers((generic_handler,))
+    server.add_registered_method_handlers('flchain.v1.WorkerDataPlaneV2', rpc_method_handlers)
+
+
+ # This class is part of an EXPERIMENTAL API.
+class WorkerDataPlaneV2(object):
+    """============================================================================
+    M6 streaming data plane (versioned NEW service — the unary WorkerService
+    above is unchanged and remains the default transport).
+    ============================================================================
+
+    V2 streaming upload plane for large (7B-LoRA-scale) update vectors.
+    Workers opt in with FLCHAIN_STREAMING=1; every frame carries the same
+    GradientChunkRequest the unary path validates, so server-side chunk
+    validation, receipt bookkeeping and round state are shared.
+    """
+
+    @staticmethod
+    def StreamGradientChunks(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_unary(
+            request_iterator,
+            target,
+            '/flchain.v1.WorkerDataPlaneV2/StreamGradientChunks',
+            worker__pb2.ChunkFrame.SerializeToString,
+            worker__pb2.UploadAck.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def QueryUpload(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/flchain.v1.WorkerDataPlaneV2/QueryUpload',
+            worker__pb2.UploadQuery.SerializeToString,
+            worker__pb2.UploadStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)

@@ -141,3 +141,27 @@ def test_render_prometheus_metrics_exports_phase4_reports(tmp_path):
     assert "flchain_phase4_chaos_dropout_rate 0.25" in rendered
     assert "flchain_phase4_convergence_final_loss 0.75" in rendered
     assert "flchain_phase4_convergence_loss_reduction 0.94" in rendered
+
+
+def test_render_includes_da_probe_gauges_only_when_probed():
+    from scripts.monitor import NetworkStatus
+
+    base = dict(
+        timestamp="2026-07-12T00:00:00+00:00",
+        chain_connected=True,
+        block_height=10,
+        active_tasks=1,
+        registered_workers=1,
+        verified_commitments=0,
+        total_rewards_distributed=0,
+        active_delegates=1,
+        current_epoch=1,
+    )
+    unprobed = NetworkStatus(**base)
+    text = render_prometheus_metrics(unprobed)
+    assert "flchain_da_manifest_readable" not in text
+
+    probed = NetworkStatus(**base, da_manifest_readable=1, da_manifest_hash_match=0)
+    text = render_prometheus_metrics(probed)
+    assert "flchain_da_manifest_readable 1" in text
+    assert "flchain_da_manifest_hash_match 0" in text

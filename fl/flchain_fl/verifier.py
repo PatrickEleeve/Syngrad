@@ -40,7 +40,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .sketch import aggregate_sketch_hash, wrap_i128
@@ -48,8 +50,42 @@ from .sketch import aggregate_sketch_hash, wrap_i128
 __all__ = [
     "VerifierVerdict",
     "RoundVerifier",
+    "DAFetcher",
     "participant_root_from_accounts",
 ]
+
+
+class DAFetcher:
+    """Fetch DA objects from an INDEPENDENTLY configured store (M6).
+
+    The verifier must never trust the aggregator's own copy: configure a
+    separate replica via ``VERIFIER_DA_URL`` (http(s) base URL, e.g. an S3
+    website/presigned gateway) or ``VERIFIER_DA_DIR`` (a directory the
+    verifier host syncs/mounts itself). Import-light: stdlib only."""
+
+    def __init__(self, base_url: str | None = None, base_dir: str | None = None) -> None:
+        if not base_url and not base_dir:
+            raise ValueError("DAFetcher needs a base_url or base_dir")
+        self._base_url = base_url.rstrip("/") if base_url else None
+        self._base_dir = Path(base_dir).expanduser() if base_dir else None
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None) -> "DAFetcher | None":
+        environ = env if env is not None else dict(os.environ)
+        base_url = environ.get("VERIFIER_DA_URL", "").strip() or None
+        base_dir = environ.get("VERIFIER_DA_DIR", "").strip() or None
+        if not base_url and not base_dir:
+            return None
+        return cls(base_url=base_url, base_dir=base_dir)
+
+    def fetch(self, key: str) -> bytes:
+        """Fetch one object by its DA storage key; raises on failure."""
+        if self._base_dir is not None:
+            return (self._base_dir / key).read_bytes()
+        import urllib.request
+
+        with urllib.request.urlopen(f"{self._base_url}/{key}", timeout=10) as response:
+            return response.read()
 
 #: Domain prefix of the canonical chain-side participant root (sha256 over
 #: the frozen participant ACCOUNTS). Deliberately the same prefix the
@@ -104,11 +140,55 @@ class RoundVerifier:
     ``attest_round`` (both ``SubstrateRPCClient`` and
     ``InMemoryChainClient`` do)."""
 
-    def __init__(self, chain: Any, task_id: int) -> None:
+    def __init__(self, chain: Any, task_id: int, da_fetcher: Any | None = None) -> None:
         self._chain = chain
         self._task_id = int(task_id)
+        # M6: independent DA store (VERIFIER_DA_URL / VERIFIER_DA_DIR).
+        # When configured, an unverifiable DA layer forces an abstention.
+        self._da_fetcher = da_fetcher if da_fetcher is not None else DAFetcher.from_env()
         # (round_id, attempt) already voted on — idempotent across passes.
         self._voted: set[tuple[int, int]] = set()
+
+    def _check_da(
+        self, round_id: int, attempt: int, proposal: dict[str, Any]
+    ) -> str:
+        """M6 DA dimension: fetch the manifest from the INDEPENDENT store,
+        recompute its blake2b-256 against the proposal's
+        ``da_manifest_hash``, then verify the sha256 of every transcript/
+        checkpoint payload it lists. Returns "ok"/"mismatch"/"unverified"."""
+        from .da_manifest import DataAvailabilityManifest, entry_key, manifest_key
+
+        declared = _as_bytes32(proposal.get("da_manifest_hash"))
+        if declared == b"\x00" * 32:
+            # Pre-M6 proposals commit to no manifest; nothing to verify.
+            return "unverified"
+        try:
+            raw = self._da_fetcher.fetch(manifest_key(self._task_id, round_id, attempt))
+        except Exception:
+            return "unverified"
+        actual = hashlib.blake2b(raw, digest_size=32).digest()
+        if actual != declared:
+            return "mismatch"
+        try:
+            manifest = DataAvailabilityManifest.from_json(raw)
+        except Exception:
+            return "mismatch"
+        name_by_kind = {"transcript": "transcript.json", "checkpoint": "checkpoint.json"}
+        for entry in manifest.entries:
+            name = name_by_kind.get(entry.kind)
+            if name is None:
+                continue  # chunk payloads are spot-checked off-line, not here
+            try:
+                payload = self._da_fetcher.fetch(
+                    entry_key(self._task_id, round_id, attempt, entry.kind, name)
+                )
+            except Exception:
+                return "unverified"
+            if hashlib.sha256(payload).hexdigest() != entry.sha256:
+                return "mismatch"
+            if len(payload) != int(entry.size):
+                return "mismatch"
+        return "ok"
 
     def check_round(self) -> VerifierVerdict | None:
         """Recompute the checkable dimensions for the current round. Returns
@@ -166,11 +246,37 @@ class RoundVerifier:
         else:
             dimensions["participant_root"] = "unverified"
 
+        # --- DA dimension (M6: dual-layer data availability) ----------------
+        if self._da_fetcher is not None:
+            dimensions["da"] = self._check_da(round_id, attempt, proposal)
+        else:
+            dimensions["da"] = "unverified"
+
         verified = [value for value in dimensions.values() if value != "unverified"]
         if not verified:
             approve: bool | None = None  # abstain
         else:
             approve = all(value == "ok" for value in verified)
+        # Unverifiable DA with a configured independent store: the verifier
+        # must not attest to what it cannot fetch — abstain and log.
+        if (
+            self._da_fetcher is not None
+            and dimensions["da"] == "unverified"
+            and _as_bytes32(proposal.get("da_manifest_hash")) != b"\x00" * 32
+            and approve is True
+        ):
+            approve = None
+            print(
+                json.dumps(
+                    {
+                        "event": "verifier_da_unverifiable_abstain",
+                        "task_id": self._task_id,
+                        "round_id": round_id,
+                        "attempt": attempt,
+                    }
+                ),
+                flush=True,
+            )
         return VerifierVerdict(
             task_id=self._task_id,
             round_id=round_id,

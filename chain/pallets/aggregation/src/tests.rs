@@ -182,6 +182,7 @@ fn task_params(
     profile: VerificationProfile,
 ) -> CreateTaskParams<BoundedVec<u8, ConstU32<32>>, BoundedVec<u64, ConstU32<8>>> {
     CreateTaskParams {
+                task_profile: Default::default(),
         epoch: 1,
         model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
         parameter_count: 1_000_000,

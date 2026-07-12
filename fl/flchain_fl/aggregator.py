@@ -61,6 +61,13 @@ DEFAULT_MAX_GRPC_MESSAGE_BYTES = int(
 # docs/THREAT_MODEL.md); these are the bounded-scope input guards.
 DEFAULT_MAX_CHUNKS_PER_WORKER = int(os.getenv("AGGREGATOR_MAX_CHUNKS_PER_WORKER", "4096"))
 DEFAULT_MAX_CHUNK_BYTES = int(os.getenv("AGGREGATOR_MAX_CHUNK_BYTES", str(2 * 1024 * 1024)))
+# M6 streaming data plane: per-stream frame budget (backpressure — the sync
+# server consumes frames serially off a bounded queue; past this budget the
+# stream aborts with RESOURCE_EXHAUSTED and the client resumes via
+# QueryUpload).
+DEFAULT_MAX_STREAM_FRAMES = int(os.getenv("AGGREGATOR_MAX_STREAM_FRAMES", "65536"))
+# Bounded upload-session table backing streaming resume support.
+DEFAULT_MAX_UPLOAD_SESSIONS = int(os.getenv("AGGREGATOR_MAX_UPLOAD_SESSIONS", "4096"))
 
 
 @dataclass(slots=True)
@@ -97,6 +104,8 @@ class SecureAggregator:
         pin_checkpoints: bool = True,
         secure_agg_protocol: str = "dh",
         max_submissions_per_round: int = MAX_SUBMISSIONS_PER_ROUND,
+        object_store: Any | None = None,
+        object_store_keep_last: int | None = None,
     ) -> None:
         self._checkpoint_store = checkpoint_store
         self._checkpoint_retention = checkpoint_retention
@@ -105,6 +114,16 @@ class SecureAggregator:
         self._max_submissions_per_round = max(1, int(max_submissions_per_round))
         self._checkpoint_history: dict[int, dict[int, str]] = {}
         self._checkpoint_lock = Lock()
+        # M6 dual-layer DA: optional S3-compatible/local mirror of every
+        # persisted checkpoint (second replica beside IPFS/local CID store).
+        # Canonical checkpoints keep the newest N mirror objects
+        # (FLCHAIN_CHECKPOINT_KEEP_LAST), retention-window permitting.
+        self._object_store = object_store
+        self._object_store_keep_last = int(
+            object_store_keep_last
+            if object_store_keep_last is not None
+            else os.getenv("FLCHAIN_CHECKPOINT_KEEP_LAST", "5")
+        )
 
     def aggregate(
         self,
@@ -263,6 +282,7 @@ class SecureAggregator:
         cid = self._checkpoint_store.upload_checkpoint(checkpoint)
         if self._pin_checkpoints and hasattr(self._checkpoint_store, "pin"):
             self._checkpoint_store.pin(cid)
+        self._mirror_checkpoint_to_object_store(task_id, epoch, checkpoint, cid)
 
         with self._checkpoint_lock:
             per_task = self._checkpoint_history.setdefault(task_id, {})
@@ -272,6 +292,34 @@ class SecureAggregator:
                 self._checkpoint_store.unpin(previous)
             self._enforce_checkpoint_retention_locked(task_id)
         return cid
+
+    def _mirror_checkpoint_to_object_store(
+        self, task_id: int, epoch: int, checkpoint: dict[str, Any], cid: str
+    ) -> None:
+        """Second DA replica: mirror the canonical-JSON checkpoint into the
+        configured object store and prune to the newest N (retention-window
+        permitting). Never fails the round."""
+        if self._object_store is None:
+            return
+        try:
+            from .ipfs_client import _encode_checkpoint  # canonical JSON bytes
+
+            payload = _encode_checkpoint({**checkpoint, "cid": cid})
+            prefix = f"checkpoints/task-{int(task_id)}/"
+            self._object_store.put(f"{prefix}epoch-{int(epoch):010d}.json", payload)
+            if self._object_store_keep_last > 0 and hasattr(
+                self._object_store, "prune_prefix_keep_last"
+            ):
+                self._object_store.prune_prefix_keep_last(
+                    prefix, self._object_store_keep_last
+                )
+        except Exception as exc:  # noqa: BLE001 - DA mirror must not fail rounds
+            print(
+                json.dumps(
+                    {"event": "checkpoint_mirror_failed", "error": str(exc)[:200]}
+                ),
+                flush=True,
+            )
 
     def load_checkpoint(self, cid: str) -> dict[str, Any]:
         if self._checkpoint_store is None:
@@ -1281,20 +1329,53 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         n = len(masked_vectors)
         scale = float(n * (1 << self._v2_quantization_bits))
         mean_delta = [v / scale for v in aggregate]
+
+        # M6 shard coordinate ranges (FLCHAIN_SHARD_RANGES=1): when every
+        # survivor of this round committed the SAME shard's fixed coordinate
+        # window, the mean delta is scattered into that window of the
+        # full-length global vector (window start = shard_index * slice
+        # width; slice width = ceil(full_len / num_shards)). Rounds mixing
+        # different shard windows under one masking group cannot be
+        # separated (pairwise masks only cancel over the full survivor sum)
+        # — per-shard masking groups / per-shard rounds are the M6
+        # follow-up; such rounds keep the legacy whole-vector fold.
+        shard_indices = {
+            chunks_by_worker[worker_id][0]["shard_index"]
+            for worker_id in sorted(survivors)
+            if chunks_by_worker.get(worker_id)
+        }
+        num_shards = max(1, len(self.public_params.crt_primes))
+        scatter_shard: int | None = None
+        tracked_length = vector_length
+        fold_delta = mean_delta
+        fold_offset = 0
+        if (
+            os.getenv("FLCHAIN_SHARD_RANGES", "0") == "1"
+            and num_shards > 1
+            and len(shard_indices) == 1
+        ):
+            scatter_shard = int(next(iter(shard_indices)))
+            declared_full = int(os.getenv("AGGREGATOR_FULL_VECTOR_LENGTH", "0"))
+            tracked_length = declared_full or vector_length * num_shards
+            fold_offset = scatter_shard * vector_length
+
         if self._global_model is None:
             self._global_model = {
                 "rounds": 0,
-                "vector_length": vector_length,
-                "delta": [0.0] * vector_length,
+                "vector_length": tracked_length,
+                "delta": [0.0] * tracked_length,
             }
-        if self._global_model["vector_length"] != vector_length:
+        if self._global_model["vector_length"] != tracked_length:
             context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
                 "vector length does not match the tracked global model",
             )
-        self._global_model["delta"] = [
-            base + step for base, step in zip(self._global_model["delta"], mean_delta)
-        ]
+        delta = self._global_model["delta"]
+        for offset, step in enumerate(fold_delta):
+            index = fold_offset + offset
+            if index >= tracked_length:
+                break  # zero-padding of the last shard's window
+            delta[index] += step
         self._global_model["rounds"] += 1
 
         # Anchor material for the on-chain RoundRecord (Phase A of
@@ -1780,6 +1861,128 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 )
 
 
+class WorkerDataPlaneV2Service(
+    worker_pb2_grpc.WorkerDataPlaneV2Servicer if worker_pb2_grpc else object
+):
+    """M6 streaming data plane (versioned NEW service).
+
+    Wraps :class:`AggregatorWorkerService`: every ``ChunkFrame`` is fed to
+    the SAME ``SubmitGradientChunk`` validation/receipt/round-state path as
+    the unary transport, so streaming changes only the wire shape.
+
+    * Sequencing: frame ``sequence`` must be exactly ``last_sequence + 1``
+      of the (task, epoch, worker, idempotency_token) session (chunk 0
+      starts at sequence 0). Out-of-order frames abort with OUT_OF_RANGE —
+      the client resumes via ``QueryUpload``.
+    * Idempotency: identical duplicate chunks are accepted (inner-path
+      semantics); a changed payload for a stored chunk aborts
+      ALREADY_EXISTS.
+    * Backpressure: at most ``max_stream_frames`` frames per stream; the
+      sync gRPC server pulls frames one at a time (bounded queue).
+    """
+
+    def __init__(
+        self,
+        worker_service: "AggregatorWorkerService",
+        *,
+        max_stream_frames: int = DEFAULT_MAX_STREAM_FRAMES,
+        max_sessions: int = DEFAULT_MAX_UPLOAD_SESSIONS,
+    ) -> None:
+        self._worker_service = worker_service
+        self._max_stream_frames = max(1, int(max_stream_frames))
+        self._max_sessions = max(1, int(max_sessions))
+        self._lock = Lock()
+        # (task_id, epoch, worker_id, token) -> {"last_seq", "chunks"}
+        self._sessions: dict[tuple[int, int, str, str], dict[str, int]] = {}
+
+    def _session(self, key: tuple[int, int, str, str]) -> dict[str, int]:
+        session = self._sessions.get(key)
+        if session is None:
+            while len(self._sessions) >= self._max_sessions:
+                self._sessions.pop(next(iter(self._sessions)))
+            session = {"last_seq": -1, "chunks": 0}
+            self._sessions[key] = session
+        return session
+
+    @staticmethod
+    def _validate_token(token: str, context) -> str:
+        if not token or len(token) > 128:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "idempotency_token is required (<= 128 chars)",
+            )
+        return token
+
+    def StreamGradientChunks(self, request_iterator, context):  # noqa: N802
+        self._worker_service._authorize(context)
+        frames = 0
+        key: tuple[int, int, str, str] | None = None
+        last_seq = -1
+        chunks_received = 0
+        for frame in request_iterator:
+            frames += 1
+            if frames > self._max_stream_frames:
+                context.abort(
+                    grpc.StatusCode.RESOURCE_EXHAUSTED,
+                    f"stream exceeded the {self._max_stream_frames}-frame budget; "
+                    "resume with QueryUpload",
+                )
+            token = self._validate_token(frame.idempotency_token, context)
+            chunk = frame.chunk
+            frame_key = (int(chunk.task_id), int(chunk.epoch), str(chunk.worker_id), token)
+            if key is None:
+                key = frame_key
+            elif frame_key != key:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "all frames of one stream must share task/epoch/worker/token",
+                )
+            with self._lock:
+                session = self._session(frame_key)
+                expected = session["last_seq"] + 1
+            if int(frame.sequence) != expected:
+                context.abort(
+                    grpc.StatusCode.OUT_OF_RANGE,
+                    f"expected sequence {expected}, got {int(frame.sequence)}; "
+                    "resume from QueryUpload().last_sequence + 1",
+                )
+            # Full unary validation path (registration, shard, bounds,
+            # duplicate handling, receipts bookkeeping, seed fixing).
+            response = self._worker_service.SubmitGradientChunk(chunk, context)
+            with self._lock:
+                session["last_seq"] = int(frame.sequence)
+                session["chunks"] = int(response.chunks_received)
+                last_seq = session["last_seq"]
+                chunks_received = session["chunks"]
+        if key is None:
+            return worker_pb2.UploadAck(
+                accepted=False, last_sequence=0, chunks_received=0, message="empty stream"
+            )
+        return worker_pb2.UploadAck(
+            accepted=True,
+            last_sequence=max(0, last_seq),
+            chunks_received=chunks_received,
+            message="",
+        )
+
+    def QueryUpload(self, request, context):  # noqa: N802
+        self._worker_service._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        token = self._validate_token(request.idempotency_token, context)
+        key = (int(request.task_id), int(request.epoch), str(request.worker_id), token)
+        with self._lock:
+            session = self._sessions.get(key)
+        if session is None or session["last_seq"] < 0:
+            return worker_pb2.UploadStatus(known=False, last_sequence=0, chunks_received=0)
+        return worker_pb2.UploadStatus(
+            known=True,
+            last_sequence=session["last_seq"],
+            chunks_received=session["chunks"],
+        )
+
+
 class AggregatorGrpcServer:
     def __init__(
         self,
@@ -1807,6 +2010,7 @@ class AggregatorGrpcServer:
         receipt_signer: Any | None = None,
         max_chunks_per_worker: int = DEFAULT_MAX_CHUNKS_PER_WORKER,
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+        object_store: Any | None = None,
     ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to start the aggregator server")
@@ -1831,6 +2035,7 @@ class AggregatorGrpcServer:
                 checkpoint_store=checkpoint_store,
                 checkpoint_retention=checkpoint_retention,
                 secure_agg_protocol=secure_agg_protocol,
+                object_store=object_store,
             ),
             session_retention_epochs=session_retention_epochs,
             model_layers=model_layers,
@@ -1855,6 +2060,11 @@ class AggregatorGrpcServer:
             ],
         )
         worker_pb2_grpc.add_WorkerServiceServicer_to_server(self._service, self._server)
+        # M6 streaming data plane: versioned service alongside the unary one.
+        self._dataplane_service = WorkerDataPlaneV2Service(self._service)
+        worker_pb2_grpc.add_WorkerDataPlaneV2Servicer_to_server(
+            self._dataplane_service, self._server
+        )
 
         if tls_cert_path and tls_key_path:
             with open(tls_cert_path, "rb") as f:
@@ -2476,6 +2686,19 @@ def main() -> int:
 
     checkpoint_store = _build_checkpoint_store()
 
+    # M6 dual-layer DA: optional S3-compatible / local-dir mirror of every
+    # persisted checkpoint (FLCHAIN_OBJECT_STORE=s3|local; credentials come
+    # only from the environment — see flchain_fl.object_store).
+    object_store = None
+    try:
+        from .object_store import build_object_store
+
+        object_store = build_object_store()
+    except Exception as exc:  # noqa: BLE001 - misconfigured DA must be loud but non-fatal in dev
+        if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+            raise
+        print(f"object store disabled: {exc}", flush=True)
+
     server = AggregatorGrpcServer(
         host=host,
         port=port,
@@ -2492,6 +2715,7 @@ def main() -> int:
         max_message_bytes=max_message_bytes,
         public_params=public_params,
         v2_round_deadline_seconds=v2_round_deadline_seconds,
+        object_store=object_store,
     )
     bound_port = server.start()
     print(f"FLChain aggregator listening on {host}:{bound_port}", flush=True)

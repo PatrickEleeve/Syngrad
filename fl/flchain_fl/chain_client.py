@@ -66,8 +66,24 @@ class InMemoryChainClient:
         # (task_id, round_id) -> pinned validation_set_hash (spec 14).
         self.round_loss_validation: dict[tuple[int, int], bytes] = {}
 
-    def create_task(self, task_id: int, model_hash: str, **_: Any) -> None:
+    def create_task(
+        self,
+        task_id: int,
+        model_hash: str,
+        *,
+        task_profile: str = "HorizontalAdapterFL",
+        **_: Any,
+    ) -> None:
         self.tasks.setdefault(task_id, TaskRecord(task_id=task_id, model_hash=model_hash))
+        # Spec 15 mirror: record the data-plane profile per task.
+        self.task_profiles = getattr(self, "task_profiles", {})
+        self.task_profiles[int(task_id)] = _task_profile_value(task_profile)
+
+    def get_task_profile(self, task_id: int) -> str:
+        """Spec 15 data-plane profile ("HorizontalAdapterFL" default)."""
+        return getattr(self, "task_profiles", {}).get(
+            int(task_id), "HorizontalAdapterFL"
+        )
 
     def bootstrap_demo_state(
         self,
@@ -590,12 +606,13 @@ class SubstrateRPCClient:
         # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
         self._check_runtime_capability()
 
-    #: Oldest runtime spec_version this client supports (spec 14 added the
-    #: `Aggregation.report_round_loss` committee surface and the
-    #: contribution-scoring finale; spec 13 changed the SCALE layout of
-    #: `TaskRegistry.bond_aggregator` and added the M4 attestation/challenge
-    #: surface this client speaks).
-    MIN_SUPPORTED_SPEC_VERSION = 14
+    #: Oldest runtime spec_version this client supports (spec 15 appended
+    #: the `task_profile` field to `CreateTaskParams`/`TrainingTaskData`
+    #: (M6 data-plane profile) — this client always encodes it; spec 14
+    #: added the `Aggregation.report_round_loss` committee surface; spec 13
+    #: changed the SCALE layout of `TaskRegistry.bond_aggregator` and added
+    #: the M4 attestation/challenge surface).
+    MIN_SUPPORTED_SPEC_VERSION = 15
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(os.getenv("CHAIN_MIN_SPEC_VERSION", str(self.MIN_SUPPORTED_SPEC_VERSION)))
@@ -675,6 +692,7 @@ class SubstrateRPCClient:
         opened_coords_per_round: int = 128,
         min_worker_stake: int = 1_000,
         reward_budget: int = 10_000,
+        task_profile: str = "HorizontalAdapterFL",
     ) -> str:
         existing = self._query_value("TaskRegistry", "Tasks", [task_id])
         if existing is not None:
@@ -714,6 +732,10 @@ class SubstrateRPCClient:
                     "crt_primes": _bounded_vec(list(crt_primes)),
                     "verification_profile": profile,
                     "sketch_config": sketch_config,
+                    # Spec 15 (M6): data-plane profile. ModelParallelExperimental
+                    # carries a SEPARATE privacy claim (activations cross
+                    # nodes) — see docs/THREAT_MODEL.md.
+                    "task_profile": _task_profile_value(task_profile),
                 },
                 # Escrowed from the creator (signed origin); worker rewards
                 # for this task are drawn from it on-chain.
@@ -1548,6 +1570,17 @@ class SubstrateRPCClient:
             profile = next(iter(profile.keys()), None)
         return _verification_profile_value(profile)
 
+    def get_task_profile(self, task_id: int) -> str:
+        """Spec 15 data-plane profile of the on-chain task
+        ("HorizontalAdapterFL" / "ModelParallelExperimental")."""
+        task = self._query_value("TaskRegistry", "Tasks", [task_id])
+        if task is None:
+            raise ConnectionError(f"task {task_id} does not exist on-chain")
+        profile = task.get("task_profile") if isinstance(task, dict) else None
+        if profile is None:
+            return "HorizontalAdapterFL"
+        return _task_profile_value(profile)
+
     def get_worker_record(self, worker_id: str) -> dict[str, Any] | None:
         result = self._query_value(
             "FlPow",
@@ -1999,6 +2032,18 @@ def _round_phase_value(value: Any) -> str:
     if isinstance(value, dict):
         return str(next(iter(value.keys()), ""))
     return str(value)
+
+
+def _task_profile_value(value: Any) -> str:
+    """Normalize a spec-15 TaskProfile spelling to the canonical variant name."""
+    if isinstance(value, dict):  # SCALE enum decoded as {"Variant": None}
+        value = next(iter(value.keys()), "")
+    normalized = str(value).replace("_", "").replace("-", "").upper()
+    if normalized in {"", "HORIZONTALADAPTERFL", "HORIZONTAL", "ADAPTER"}:
+        return "HorizontalAdapterFL"
+    if normalized in {"MODELPARALLELEXPERIMENTAL", "MODELPARALLEL", "EXPERIMENTAL"}:
+        return "ModelParallelExperimental"
+    raise ValueError(f"unknown task profile: {value}")
 
 
 def _verification_profile_value(value: Any) -> str:

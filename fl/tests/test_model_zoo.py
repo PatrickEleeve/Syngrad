@@ -90,3 +90,50 @@ def test_synthetic_mnist_is_deterministic():
     a_images, a_labels = synthetic_mnist(64, seed=7)
     b_images, b_labels = synthetic_mnist(64, seed=7)
     assert torch.equal(a_images, b_images) and torch.equal(a_labels, b_labels)
+
+
+# --- M6: LoRA/adapter family (transformers + peft; CI-only when missing) ----
+
+
+def test_lora_trainer_adapter_only_update_vector(monkeypatch):
+    pytest.importorskip("transformers")
+    pytest.importorskip("peft")
+    from flchain_fl.model_vector import flatten_trainable_state
+    from flchain_fl.model_zoo import build_lora_trainer
+
+    monkeypatch.delenv("FLCHAIN_LORA_DENSE", raising=False)
+    try:
+        trainer = build_lora_trainer(batch_size=4, max_grad_norm=1.0, seed=0)
+    except OSError as exc:  # no network / no cached base model
+        pytest.skip(f"LoRA base model unavailable: {exc}")
+
+    assert trainer.adapter_only is True
+    adapter_vec, manifest = flatten_trainable_state(trainer.model)
+    total_params = sum(p.numel() for p in trainer.model.parameters())
+    # The committed update space is the adapter only — a small fraction of
+    # the base model.
+    assert 0 < len(adapter_vec) < total_params
+    # Ordering contract: slots sorted by parameter name.
+    names = [slot.name for slot in manifest.slots]
+    assert names == sorted(names)
+    assert all("lora" in name.lower() for name in names)
+
+    # Training moves ONLY the adapter coordinates.
+    before, _ = flatten_trainable_state(trainer.model)
+    result = trainer.train_steps(2)
+    after, _ = flatten_trainable_state(trainer.model)
+    assert result.num_steps == 2
+    assert any(a != b for a, b in zip(after, before))
+
+
+def test_lora_dense_flag_disables_adapter_only(monkeypatch):
+    pytest.importorskip("transformers")
+    pytest.importorskip("peft")
+    from flchain_fl.model_zoo import build_lora_trainer
+
+    monkeypatch.setenv("FLCHAIN_LORA_DENSE", "1")
+    try:
+        trainer = build_lora_trainer(batch_size=4, max_grad_norm=1.0, seed=0)
+    except OSError as exc:
+        pytest.skip(f"LoRA base model unavailable: {exc}")
+    assert trainer.adapter_only is False

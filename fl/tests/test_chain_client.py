@@ -367,3 +367,25 @@ def test_connect_substrate_falls_back_when_ws_options_unsupported():
 
     # Tried ws_options first, then fell back to a bare connection.
     assert calls == [{"ws_options": {"timeout": 5}}, {}]
+
+
+# --- M6 (spec 15): task data-plane profile ----------------------------------
+
+
+def test_in_memory_task_profile_defaults_and_normalization():
+    from flchain_fl.chain_client import InMemoryChainClient, _task_profile_value
+
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32)
+    assert client.get_task_profile(0) == "HorizontalAdapterFL"
+
+    client.create_task(1, "bb" * 32, task_profile="ModelParallelExperimental")
+    assert client.get_task_profile(1) == "ModelParallelExperimental"
+
+    # SCALE decode shape and loose spellings normalize.
+    assert _task_profile_value({"HorizontalAdapterFL": None}) == "HorizontalAdapterFL"
+    assert _task_profile_value("model_parallel_experimental") == "ModelParallelExperimental"
+    import pytest
+
+    with pytest.raises(ValueError):
+        _task_profile_value("bogus")

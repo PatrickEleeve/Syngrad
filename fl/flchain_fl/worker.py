@@ -153,6 +153,9 @@ class AggregatorClient:
                 )
             self._channel = grpc.insecure_channel(self.target, options=channel_options)
         self._stub = worker_pb2_grpc.WorkerServiceStub(self._channel)
+        # M6 streaming data plane (FLCHAIN_STREAMING=1): versioned service,
+        # unary SubmitGradientChunk stays the default transport.
+        self._dataplane_stub = worker_pb2_grpc.WorkerDataPlaneV2Stub(self._channel)
 
     def register_worker(
         self,
@@ -483,6 +486,17 @@ class AggregatorClient:
                 stream_bytes=stream_bytes,
             )
         chunks = chunk_vector(masked, chunk_size=chunk_size)
+        if _env_flag("FLCHAIN_STREAMING"):
+            return self._stream_v2_chunks(
+                worker_id=worker_id,
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=shard_index,
+                chunks=chunks,
+                commitment_ref=commitment_ref,
+                vector_length=len(quantized_values),
+                stream_hashes=stream_hashes,
+            )
         for index, chunk in enumerate(chunks):
             self.submit_gradient_chunk(
                 worker_id=worker_id,
@@ -497,6 +511,86 @@ class AggregatorClient:
                 vector_length=len(quantized_values),
                 unmask_stream_hashes=stream_hashes if index == 0 else None,
             )
+        return len(chunks)
+
+    def _stream_v2_chunks(
+        self,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        chunks: list[bytes],
+        commitment_ref: bytes,
+        vector_length: int,
+        stream_hashes: dict[str, bytes],
+        round_id: int = 0,
+        attempt: int = 0,
+    ) -> int:
+        """M6 streaming upload (WorkerDataPlaneV2) with resume support.
+
+        One frame per chunk; ``sequence == chunk_index``. Before streaming,
+        QueryUpload returns the session's last contiguous sequence so a
+        restarted worker resumes instead of re-uploading. The idempotency
+        token is derived from the commitment_ref, so retries of the same
+        committed vector share a session while a new commitment starts a
+        fresh one."""
+        token = hashlib.sha256(
+            b"flchain-upload-session-v1"
+            + worker_id.encode()
+            + int(task_id).to_bytes(8, "big")
+            + int(epoch).to_bytes(4, "big")
+            + bytes(commitment_ref)
+        ).hexdigest()
+        status = self._call_with_retry(
+            "query_upload",
+            lambda: self._dataplane_stub.QueryUpload(
+                worker_pb2.UploadQuery(
+                    worker_id=worker_id,
+                    task_id=task_id,
+                    epoch=epoch,
+                    round_id=round_id,
+                    attempt=attempt,
+                    idempotency_token=token,
+                ),
+                **self._rpc_call_kwargs(),
+            ),
+        )
+        start = int(status.last_sequence) + 1 if status.known else 0
+
+        def frames():
+            for index in range(start, len(chunks)):
+                chunk = chunks[index]
+                yield worker_pb2.ChunkFrame(
+                    chunk=worker_pb2.GradientChunkRequest(
+                        worker_id=worker_id,
+                        task_id=task_id,
+                        epoch=epoch,
+                        shard_index=shard_index,
+                        chunk_index=index,
+                        masked_chunk=chunk,
+                        payload_hash=hashlib.sha256(chunk).digest(),
+                        commitment_ref=commitment_ref,
+                        total_chunks=len(chunks),
+                        vector_length=vector_length,
+                        unmask_stream_hashes=stream_hashes if index == 0 else {},
+                    ),
+                    sequence=index,
+                    idempotency_token=token,
+                    round_id=round_id,
+                    attempt=attempt,
+                )
+
+        if start < len(chunks):
+            ack = self._call_with_retry(
+                "stream_gradient_chunks",
+                lambda: self._dataplane_stub.StreamGradientChunks(
+                    frames(),
+                    **self._rpc_call_kwargs(),
+                ),
+            )
+            if not ack.accepted:
+                raise RuntimeError(f"streaming upload rejected: {ack.message}")
         return len(chunks)
 
     @staticmethod
@@ -1037,6 +1131,38 @@ class FLWorker:
             loss=train_result.loss,
         )
 
+    def _compress_delta(self, delta: list[float]) -> tuple[list[float], dict[str, int]]:
+        """M6 versioned compression with error-feedback residual carry.
+
+        ``FLCHAIN_COMPRESSION=topk_ef`` enables top-k + error feedback
+        (``FLCHAIN_TOPK`` sets k; default 1% of coordinates, min 32). The
+        residual persists on this worker across rounds. Returns
+        ``(delta', metadata)`` where metadata carries the compression
+        version recorded in the update metadata / DA transcript."""
+        from .compression import (
+            COMPRESSION_NONE,
+            COMPRESSION_TOPK_EF_V1,
+            CompressionConfig,
+            ErrorFeedbackCompressor,
+        )
+
+        mode = os.getenv("FLCHAIN_COMPRESSION", "none").strip().lower()
+        if mode not in ("topk_ef", "topk-ef", "topk"):
+            return list(delta), {
+                "compression_version": COMPRESSION_NONE,
+                "compression_top_k": 0,
+            }
+        compressor = getattr(self, "_compressor", None)
+        if compressor is None:
+            top_k = int(os.getenv("FLCHAIN_TOPK", "0")) or max(32, len(delta) // 100)
+            compressor = ErrorFeedbackCompressor(
+                CompressionConfig(
+                    version=COMPRESSION_TOPK_EF_V1, top_k=min(top_k, len(delta))
+                )
+            )
+            self._compressor = compressor
+        return compressor.compress(delta), compressor.metadata()
+
     def process_v2_training_round(
         self,
         trainer: LocalTrainer,
@@ -1050,17 +1176,44 @@ class FLWorker:
         (same pipeline an auditor re-runs). This is what V2Sketch tasks require
         on-chain: a nonzero coordinate Merkle root (`update_root`), the masked
         payload hash, and the task's `params_id`.
+
+        M6 extensions (all opt-in, replayed identically by auditors):
+        * adapter-only updates — a trainer flagged ``adapter_only`` (the
+          ``lora`` model family) commits ONLY the trainable-parameter
+          flatten (deterministic ordering contract:
+          ``model_vector.flatten_trainable_state``);
+        * versioned compression — ``FLCHAIN_COMPRESSION=topk_ef`` applies
+          top-k + error feedback before quantization (version recorded in
+          the update metadata);
+        * shard coordinate ranges — with ``FLCHAIN_SHARD_RANGES=1`` and a
+          multi-shard task the worker commits/uploads ONLY its shard's
+          fixed coordinate window (``vector_meta.vector_len`` = uniform
+          window size ``ceil(len/num_shards)``, zero-padded last shard).
         """
-        before, _ = flatten_state(trainer.model.state_dict())
-        train_result = trainer.train_steps(self.config.worker.local_steps)
-        after, _ = flatten_state(trainer.model.state_dict())
+        adapter_only = bool(getattr(trainer, "adapter_only", False))
+        if adapter_only:
+            from .model_vector import flatten_trainable_state
+
+            before, _ = flatten_trainable_state(trainer.model)
+            train_result = trainer.train_steps(self.config.worker.local_steps)
+            after, _ = flatten_trainable_state(trainer.model)
+        else:
+            before, _ = flatten_state(trainer.model.state_dict())
+            train_result = trainer.train_steps(self.config.worker.local_steps)
+            after, _ = flatten_state(trainer.model.state_dict())
         delta = [a - b for a, b in zip(after, before, strict=True)]
+        delta, compression_meta = self._compress_delta(delta)
         quantized = quantize_vector(
             delta,
             scale=1 << self.config.verification.v2_quantization_bits,
             clip_norm=self.config.verification.max_l2_norm,
         )
-        return self.process_v2_vector_round(
+        num_shards = len(self.params.crt_primes)
+        if _env_flag("FLCHAIN_SHARD_RANGES") and num_shards > 1:
+            from .model_sharding import shard_slice
+
+            quantized = shard_slice(quantized, num_shards, int(shard_index))
+        result = self.process_v2_vector_round(
             gradient_norm=train_result.gradient_norm,
             quantized_values=quantized,
             shard_index=shard_index,
@@ -1069,6 +1222,10 @@ class FLWorker:
             num_steps=train_result.num_steps,
             loss=train_result.loss,
         )
+        if result.v2_update is not None:
+            result.v2_update["compression"] = dict(compression_meta)
+            result.v2_update["adapter_only"] = adapter_only
+        return result
 
 
 def _generate_vrf_keypair() -> tuple[bytes, bytes]:

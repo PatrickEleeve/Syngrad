@@ -278,6 +278,23 @@ services:
       CHAIN_SIGNER_URI: ${AGGREGATOR_SIGNER_URI:-}
       HOME: /tmp/flchain
       XDG_CACHE_HOME: /tmp/.cache
+      # --- M6 dual-layer DA (S3-compatible object store; OPTIONAL) --------
+      # The default profile deliberately has NO MinIO service dependency —
+      # point these at an external MinIO/S3/R2 endpoint. AWS credentials
+      # come ONLY from the environment (never compose-file literals in a
+      # committed file): export AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+      # in the shell or an untracked .env.
+      # FLCHAIN_OBJECT_STORE: s3
+      # FLCHAIN_S3_BUCKET: flchain-da
+      # FLCHAIN_S3_ENDPOINT: http://minio.internal:9000   # MinIO example
+      # FLCHAIN_S3_REGION: us-east-1
+      # FLCHAIN_S3_LABEL: s3://operator-a                 # manifest replica label
+      # FLCHAIN_DA_RETENTION_SECONDS: "604800"            # 7d delete lock
+      # FLCHAIN_CHECKPOINT_KEEP_LAST: "5"                 # canonical keep-N
+      # --- M6 data-plane opt-ins ------------------------------------------
+      # FLCHAIN_SHARD_RANGES: "1"        # shard = fixed coordinate range
+      # AGGREGATOR_FULL_VECTOR_LENGTH: "0"  # full vector len for shard scatter
+      # AGGREGATOR_MAX_STREAM_FRAMES: "65536"  # streaming backpressure budget
     tmpfs:
       - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
     ports:
@@ -362,6 +379,11 @@ services:
       TASK_ID: ${TASK_ID:-0}
       VERIFIER_TASK_IDS: ${VERIFIER_TASK_IDS:-}
       VERIFIER_INTERVAL_SECONDS: ${VERIFIER_INTERVAL_SECONDS:-15}
+      # --- M6 DA verification (INDEPENDENT store — never the aggregator's
+      # own copy). When set, an unverifiable DA layer makes the verifier
+      # abstain instead of approving.
+      # VERIFIER_DA_URL: http://minio-replica.internal:9000/flchain-da
+      # VERIFIER_DA_DIR: /da-mirror     # or a host-synced mount
       PYTHONPATH: /app/fl
       HOME: /tmp/flchain
       XDG_CACHE_HOME: /tmp/.cache

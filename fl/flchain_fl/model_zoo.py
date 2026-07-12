@@ -182,6 +182,114 @@ def build_mnist_trainer(
     )
 
 
+# ---------------------------------------------------------------------------
+# M6: LoRA/adapter family (transformers + peft, optional dependencies)
+# ---------------------------------------------------------------------------
+
+#: Default base model for CI / local smoke tests (a ~few-MB GPT-2 clone).
+DEFAULT_LORA_BASE = "sshleifer/tiny-gpt2"
+
+
+def _require_lora_deps() -> tuple[Any, Any]:
+    """Import transformers + peft, raising ImportError with install hints."""
+    _require_torch()
+    try:
+        import transformers  # type: ignore[import-untyped]
+    except ImportError as exc:  # pragma: no cover - exercised without the extra
+        raise ImportError(
+            "transformers is required for the lora model family; "
+            "install with `pip install flchain-fl[lora]`"
+        ) from exc
+    try:
+        import peft  # type: ignore[import-untyped]
+    except ImportError as exc:  # pragma: no cover - exercised without the extra
+        raise ImportError(
+            "peft is required for the lora model family; "
+            "install with `pip install flchain-fl[lora]`"
+        ) from exc
+    return transformers, peft
+
+
+def synthetic_lm_batches(
+    vocab_size: int,
+    *,
+    num_samples: int = 64,
+    seq_len: int = 16,
+    seed: int = 0,
+) -> list[dict[str, Any]]:
+    """Learnable synthetic causal-LM data (no dataset/network dependency):
+    each sample is a noisy copy of a per-class token pattern, so the LoRA
+    adapter genuinely reduces loss."""
+    _require_torch()
+    generator = torch.Generator().manual_seed(seed)
+    prototypes = torch.randint(0, vocab_size, (8, seq_len), generator=generator)
+    labels = torch.randint(0, 8, (num_samples,), generator=generator)
+    batches = []
+    for i in range(num_samples):
+        ids = prototypes[labels[i]].clone()
+        flip = torch.rand(seq_len, generator=generator) < 0.1
+        noise = torch.randint(0, vocab_size, (seq_len,), generator=generator)
+        ids[flip] = noise[flip]
+        batches.append({"input_ids": ids, "labels": ids.clone()})
+    return batches
+
+
+def build_lora_trainer(
+    *,
+    batch_size: int,
+    max_grad_norm: float,
+    base_model: str | None = None,
+    lora_r: int | None = None,
+    lora_alpha: int | None = None,
+    learning_rate: float = 5e-4,
+    seed: int = 0,
+) -> LocalTrainer:
+    """A LocalTrainer over a PEFT LoRA-wrapped causal LM (M6 adapter path).
+
+    * Base model: ``FLCHAIN_LORA_BASE`` (default :data:`DEFAULT_LORA_BASE`,
+      a tiny GPT-2 for CI). 7B-scale bases are a deployment choice — the
+      pipeline is identical, only the download/VRAM budget changes.
+    * ONLY the LoRA adapter weights are trainable; the base model is
+      frozen by PEFT. The worker's committed update vector is the flatten
+      of the TRAINABLE (adapter) parameters — deterministic ordering
+      contract in ``flchain_fl.model_vector.flatten_trainable_state`` —
+      a few MB instead of GBs.
+    * The returned trainer carries ``adapter_only=True``; set
+      ``FLCHAIN_LORA_DENSE=1`` to keep the dense full-state delta
+      (benchmarks only).
+    """
+    transformers, peft = _require_lora_deps()
+    torch.manual_seed(seed)
+    name = base_model or os.getenv("FLCHAIN_LORA_BASE", DEFAULT_LORA_BASE)
+    model = transformers.AutoModelForCausalLM.from_pretrained(name)
+    lora_config = peft.LoraConfig(
+        task_type=peft.TaskType.CAUSAL_LM,
+        r=int(lora_r if lora_r is not None else os.getenv("FLCHAIN_LORA_R", "4")),
+        lora_alpha=int(
+            lora_alpha if lora_alpha is not None else os.getenv("FLCHAIN_LORA_ALPHA", "8")
+        ),
+        lora_dropout=0.0,
+    )
+    model = peft.get_peft_model(model, lora_config)
+
+    vocab_size = int(model.config.vocab_size)
+    samples = synthetic_lm_batches(vocab_size, seed=seed)
+    loader = TorchDataLoader(samples, batch_size=batch_size, shuffle=True)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=learning_rate)
+
+    trainer = LocalTrainer(
+        model=model,
+        optimizer=optimizer,
+        data_loader=loader,
+        config=TrainerConfig(max_grad_norm=max_grad_norm),
+    )
+    # Signal to the worker's V2 pipeline that the committed update vector is
+    # the trainable-adapter flatten, not the full state delta.
+    trainer.adapter_only = os.getenv("FLCHAIN_LORA_DENSE", "0") != "1"
+    return trainer
+
+
 def build_trainer(
     model_name: str,
     *,
@@ -200,4 +308,8 @@ def build_trainer(
             max_grad_norm=max_grad_norm,
             data_dir=os.getenv("MNIST_DATA_DIR"),
         )
-    raise ValueError(f"unknown WORKER_MODEL: {model_name!r} (choices: demo, mnist-cnn)")
+    if name == "lora":
+        return build_lora_trainer(batch_size=batch_size, max_grad_norm=max_grad_norm)
+    raise ValueError(
+        f"unknown WORKER_MODEL: {model_name!r} (choices: demo, mnist-cnn, lora)"
+    )

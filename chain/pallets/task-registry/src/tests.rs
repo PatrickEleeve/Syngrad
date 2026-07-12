@@ -86,6 +86,7 @@ fn new_test_ext() -> sp_io::TestExternalities {
 #[test]
 fn scheduler_assigns_every_shard() {
     let task = TrainingTask {
+        task_profile: Default::default(),
         id: 1,
         epoch: 3,
         model_hash: [7u8; 32],
@@ -149,6 +150,7 @@ fn pallet_registers_workers_and_assigns_tasks() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 5,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                 parameter_count: 7_000_000_000,
@@ -178,6 +180,7 @@ fn pallet_accepts_v2_sketch_tasks_with_complete_config() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 5,
                 model_name: BoundedVec::try_from(b"v2-gpt".to_vec()).expect("model name"),
                 parameter_count: 1_000_000,
@@ -209,6 +212,7 @@ fn pallet_rejects_v2_sketch_tasks_without_config() {
             TaskRegistry::create_task(
                 RuntimeOrigin::signed(CREATOR),
                 CreateTaskParams {
+                task_profile: Default::default(),
                     epoch: 5,
                     model_name: BoundedVec::try_from(b"v2-gpt".to_vec()).expect("model name"),
                     parameter_count: 1_000_000,
@@ -307,6 +311,7 @@ fn pallet_completes_task() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"tiny".to_vec()).expect("model name"),
                 parameter_count: 123,
@@ -346,6 +351,7 @@ fn auto_assign_pending_tasks_assigns_and_records_epoch() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 5,
                 model_name: BoundedVec::try_from(b"test".to_vec()).expect("model name"),
                 parameter_count: 1_000,
@@ -399,6 +405,7 @@ fn auto_assign_skips_already_assigned_tasks() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"assigned".to_vec()).expect("model name"),
                 parameter_count: 500,
@@ -417,6 +424,7 @@ fn auto_assign_skips_already_assigned_tasks() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 2,
                 model_name: BoundedVec::try_from(b"pending".to_vec()).expect("model name"),
                 parameter_count: 500,
@@ -446,6 +454,7 @@ fn auto_assign_does_nothing_with_no_workers() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"orphan".to_vec()).expect("model name"),
                 parameter_count: 100,
@@ -489,6 +498,7 @@ fn epoch_observer_processes_only_one_indexed_task() {
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(CREATOR),
                 CreateTaskParams {
+                task_profile: Default::default(),
                     epoch: 7,
                     model_name: BoundedVec::try_from(name.to_vec()).expect("model name"),
                     parameter_count: 100,
@@ -546,6 +556,7 @@ fn epoch_observer_uses_epoch_index_only() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 9,
                 model_name: BoundedVec::try_from(b"later".to_vec()).expect("model name"),
                 parameter_count: 100,
@@ -561,6 +572,7 @@ fn epoch_observer_uses_epoch_index_only() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 8,
                 model_name: BoundedVec::try_from(b"now".to_vec()).expect("model name"),
                 parameter_count: 100,
@@ -602,6 +614,7 @@ fn advance_task_epoch_unchecked_requires_assigned_state() {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
+                task_profile: Default::default(),
                 epoch: 1,
                 model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                 parameter_count: 7_000_000_000,
@@ -742,6 +755,7 @@ fn slash_aggregator_bond_and_evict() {
 
 fn default_task_params(epoch: u32) -> CreateTaskParams<BoundedVec<u8, ConstU32<32>>, BoundedVec<u64, ConstU32<8>>> {
     CreateTaskParams {
+                task_profile: Default::default(),
         epoch,
         model_name: BoundedVec::try_from(b"escrow".to_vec()).expect("model name"),
         parameter_count: 1_000,
@@ -896,6 +910,7 @@ fn pallet_rejects_weak_v2_sketch_parameters() {
                 TaskRegistry::create_task(
                     RuntimeOrigin::signed(CREATOR),
                     CreateTaskParams {
+                task_profile: Default::default(),
                         epoch: 5,
                         model_name: BoundedVec::try_from(b"v2-gpt".to_vec()).expect("model name"),
                         parameter_count: 1_000_000,
@@ -911,5 +926,41 @@ fn pallet_rejects_weak_v2_sketch_parameters() {
                 crate::Error::<Test>::InvalidSketchConfig
             );
         }
+    });
+}
+
+#[test]
+fn task_profile_defaults_and_experimental_profile_is_stored_and_flagged() {
+    use crate::TaskProfile;
+
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(1);
+        // Default profile: HorizontalAdapterFL, no experimental event.
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(5),
+            BUDGET,
+        ));
+        let task = TaskRegistry::tasks(0).expect("task stored");
+        assert_eq!(task.task_profile, TaskProfile::HorizontalAdapterFL);
+        assert!(!frame_system::Pallet::<Test>::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile { .. })
+        )));
+
+        // Experimental profile: stored and loudly flagged by event.
+        let mut params = default_task_params(6);
+        params.task_profile = TaskProfile::ModelParallelExperimental;
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            params,
+            BUDGET,
+        ));
+        let task = TaskRegistry::tasks(1).expect("task stored");
+        assert_eq!(task.task_profile, TaskProfile::ModelParallelExperimental);
+        assert!(frame_system::Pallet::<Test>::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile { task_id: 1 })
+        )));
     });
 }

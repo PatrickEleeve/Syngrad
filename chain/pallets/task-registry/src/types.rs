@@ -60,6 +60,41 @@ pub enum VerificationProfile {
     V2Sketch,
 }
 
+/// M6 (spec 15) task data-plane profile.
+///
+/// * `HorizontalAdapterFL` — the default and the only production-claimed
+///   profile: workers hold the full (base) model locally and exchange ONLY
+///   adapter/update vectors (LoRA weights, sparse deltas). Activations and
+///   raw data never leave a worker; the existing privacy claims
+///   (docs/PRIVACY.md) apply unchanged.
+/// * `ModelParallelExperimental` — pipeline/tensor-parallel training where
+///   ACTIVATIONS CROSS NODE BOUNDARIES. This carries a SEPARATE, weaker
+///   privacy claim (activations can leak training data to peer shard
+///   holders) and is flagged experimental: see docs/THREAT_MODEL.md and
+///   docs/COMPAT.md before creating such a task.
+///
+/// SCALE: appended as the trailing field of [`TrainingTaskData`] /
+/// `CreateTaskParams` — pre-spec-15 encoders append `0x00`
+/// (`HorizontalAdapterFL`).
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+    Default,
+)]
+pub enum TaskProfile {
+    #[default]
+    HorizontalAdapterFL,
+    ModelParallelExperimental,
+}
+
 /// M3 parameter-admission floor/caps for V2 sketch configs (see
 /// docs/V2_DESIGN.md, "Sketch parameter admission"): with `d =
 /// min(sketch_dim, vector_len)` uniformly derived opened coordinates, an
@@ -117,6 +152,9 @@ pub struct TrainingTaskData<Name, Primes> {
     pub status: TaskStatus,
     pub verification_profile: VerificationProfile,
     pub sketch_config: Option<SketchConfig>,
+    /// M6 (spec 15): data-plane profile — trailing SCALE append, defaults
+    /// to [`TaskProfile::HorizontalAdapterFL`].
+    pub task_profile: TaskProfile,
 }
 
 #[derive(

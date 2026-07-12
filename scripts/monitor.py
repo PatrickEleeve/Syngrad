@@ -45,6 +45,11 @@ class NetworkStatus:
     current_epoch: int
     aggregator_target: str | None = None
     aggregator_reachable: bool = False
+    # M6 DA probe (-1 = unconfigured/no round to probe, 0/1 = probe result):
+    # can the round's DA manifest be fetched from the independent store, and
+    # does its blake2b-256 match the on-chain da_manifest_hash?
+    da_manifest_readable: int = -1
+    da_manifest_hash_match: int = -1
 
 
 DEFAULT_EPOCH_DURATION_BLOCKS = 200
@@ -147,6 +152,8 @@ def query_chain_status(
         verified_commitments = sum(len(_as_list(value)) for value in verified_commitment_sets)
         total_rewards_distributed = sum(_coerce_int(balance) for balance in reward_balances)
 
+        da_readable, da_match = _probe_da(substrate)
+
         return NetworkStatus(
             timestamp=now,
             chain_connected=True,
@@ -159,6 +166,8 @@ def query_chain_status(
             current_epoch=current_epoch,
             aggregator_target=aggregator_target,
             aggregator_reachable=aggregator_reachable,
+            da_manifest_readable=da_readable,
+            da_manifest_hash_match=da_match,
         )
     except Exception:
         return NetworkStatus(
@@ -174,6 +183,44 @@ def query_chain_status(
             aggregator_target=aggregator_target,
             aggregator_reachable=aggregator_reachable,
         )
+
+
+def _probe_da(substrate: Any) -> tuple[int, int]:
+    """M6 DA probe: fetch the current round's manifest from the independent
+    DA store (VERIFIER_DA_URL / VERIFIER_DA_DIR / FLCHAIN_DA_DIR) and check
+    its hash against the on-chain proposal. Returns
+    (readable, hash_match) with -1 = not probeable."""
+    task_id = int(os.getenv("FLCHAIN_DA_PROBE_TASK", "0"))
+    try:
+        from flchain_fl.da_manifest import manifest_key
+        from flchain_fl.verifier import DAFetcher, _as_bytes32
+
+        fetcher = DAFetcher.from_env()
+        if fetcher is None and os.getenv("FLCHAIN_DA_DIR"):
+            fetcher = DAFetcher(base_dir=os.getenv("FLCHAIN_DA_DIR"))
+        if fetcher is None:
+            return -1, -1
+        round_state = _query_value(substrate, "Aggregation", "Rounds", [task_id])
+        if not isinstance(round_state, dict):
+            return -1, -1
+        proposal = _value_of(round_state.get("proposal"))
+        declared = None
+        if isinstance(proposal, dict):
+            declared = _as_bytes32(proposal.get("da_manifest_hash"))
+        if declared is None or declared == b"\x00" * 32:
+            return -1, -1
+        round_id = _coerce_int(round_state.get("round_id"))
+        attempt = _coerce_int(round_state.get("attempt"))
+        try:
+            raw = fetcher.fetch(manifest_key(task_id, round_id, attempt))
+        except Exception:
+            return 0, 0
+        import hashlib as _hashlib
+
+        actual = _hashlib.blake2b(raw, digest_size=32).digest()
+        return 1, int(actual == declared)
+    except Exception:
+        return -1, -1
 
 
 def format_status(status: NetworkStatus) -> str:
@@ -236,6 +283,15 @@ def render_prometheus_metrics(
         ("flchain_epoch_blocks_remaining", "gauge", blocks_remaining, None),
         ("flchain_monitor_last_scrape_unixtime", "gauge", timestamp, None),
     ]
+    # M6 DA probe gauges — only exposed when a probe actually ran.
+    if status.da_manifest_readable >= 0:
+        metrics.append(
+            ("flchain_da_manifest_readable", "gauge", status.da_manifest_readable, None)
+        )
+    if status.da_manifest_hash_match >= 0:
+        metrics.append(
+            ("flchain_da_manifest_hash_match", "gauge", status.da_manifest_hash_match, None)
+        )
 
     rendered: list[str] = []
     seen: set[str] = set()
