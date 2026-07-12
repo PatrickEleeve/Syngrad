@@ -24,9 +24,24 @@ jobs:
     # full workspace (node client + consensus pallets) exceeds 40 minutes;
     # observed cancelled at 45m on the spec 9-11 merge.
     timeout-minutes: 75
+    env:
+      # Debug symbols are the dominant disk consumer for a full Substrate
+      # workspace test build (wasmtime/cranelift); dropping them and
+      # incremental keeps the hosted runner from exhausting disk (observed
+      # "No space left on device" building cranelift-codegen on spec 16).
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
 
     steps:
       - uses: actions/checkout@v4
+
+      # Reclaim ~25 GB of preinstalled toolchains the Rust job never uses, so
+      # the wasmtime/cranelift build tree fits on the hosted runner.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
 
       - name: Install system dependencies
         run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
