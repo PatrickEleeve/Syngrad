@@ -369,6 +369,18 @@ def load_public_params_with_ceremony(
         raise ValueError(
             "ceremony params_id does not bind these parameters to the recorded transcript"
         )
+    transcript_path = ceremony.get("transcript_path")
+    if transcript_path:
+        from pathlib import Path
+
+        from .ceremony import load_ceremony_transcript
+
+        resolved = Path(path).resolve().parent / str(transcript_path)
+        _transcript, verified_hash, verified_id = load_ceremony_transcript(str(resolved))
+        if verified_hash != transcript_hash or verified_id != expected_id:
+            raise ValueError(
+                "embedded ceremony binding does not match the referenced transcript"
+            )
     return params, dict(ceremony)
 
 

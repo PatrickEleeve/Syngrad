@@ -86,6 +86,13 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.generation_method != "single-party-rust-osrng":
+        raise SystemExit(
+            "gen_params.py performs single-party generation and may not label its "
+            "output as a distributed ceremony; import externally generated "
+            "parameters/transcript instead"
+        )
+
     if args.insecure_demo:
         primes = demo_crt_primes(args.num_shards)
         params = PublicParams.demo(primes, threshold=args.threshold)

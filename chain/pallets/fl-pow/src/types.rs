@@ -228,7 +228,7 @@ pub struct DpPolicyData {
     /// Per-sample clipping bound `C` at the worker's 1e6 fixed-point scale
     /// (`fl/flchain_fl/vss_prover.py::DP_CLIP_QUANT_SCALE`). Must be > 0.
     pub clip_norm_quantized: u64,
-    /// Accountant type id (see [`DP_ACCOUNTANT_ID_RDP`]). Must be non-zero.
+    /// Accountant type id. Spec 16 accepts [`DP_ACCOUNTANT_ID_RDP`].
     pub accountant_id: u8,
 }
 

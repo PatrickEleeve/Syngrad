@@ -22,8 +22,8 @@ RSA modulus `N`.
   validation and rejects RSA moduli below 2048 bits.
 - The FL-PoW pallet validates task public parameters before storing them.
 - The runtime constant `AllowInsecureDemoParams` must be `false` for production.
-  It is currently `true` only because the checked-in runtime also serves local
-  development flows.
+  The checked-in runtime default is `false`; dev/local genesis patches opt the
+  storage policy into demo parameters explicitly.
 - VSS Fiat-Shamir challenges are domain-separated and bound to
   `(task_id, epoch, shard_index, worker identity bytes, model_hash)`, so a proof
   cannot be replayed across workers, tasks, model versions, shards, or epochs.
@@ -85,7 +85,14 @@ transcript_hash = blake2b-256(canonical_bytes)
 params_id = blake2b-256(
     "FLCHAIN-PARAMS-V1"            # 17 raw domain bytes, no length prefix
     ‖ transcript_hash              # 32 bytes
-    ‖ modulus_bits        (u32, 4B big-endian)   # bit length of N
+    ‖ len(N)              (u32, 4B big-endian)
+    ‖ N                   (canonical minimal big-endian bytes)
+    ‖ len(g)              (u32, 4B big-endian)
+    ‖ g                   (canonical minimal big-endian bytes)
+    ‖ len(h)              (u32, 4B big-endian)
+    ‖ h                   (canonical minimal big-endian bytes)
+    ‖ crt_prime_count     (u32, 4B big-endian)
+    ‖ each crt_prime      (u64, 8B big-endian, declared order)
     ‖ lift_prime          (u64, 8B big-endian)
     ‖ threshold           (u16, 2B big-endian)
     ‖ randomness_bound_l  (u64, 8B big-endian)
@@ -94,16 +101,19 @@ params_id = blake2b-256(
 
 On-chain rule (`validate_public_params_payload`, `AllowDemoParams = false`):
 `transcript_hash != [0u8; 32]` AND `payload.params_id ==
-ceremony_params_id(transcript_hash, N.bits(), payload.lift_prime,
-payload.threshold, payload.randomness_bound_l)`, else
+ceremony_params_id(transcript_hash, N, g, h, task.crt_primes,
+payload.lift_prime, payload.threshold, payload.randomness_bound_l)`, else
 `CeremonyBindingInvalid`. For V2 tasks, `sketch_config.params_id` must carry
 the same ceremony-bound id (existing `ParamsIdMismatch` check).
 
 What this binds: the on-chain group parameters become publicly attributable
 to exactly one published transcript. What it does NOT prove: that the
 ceremony itself was honest or multi-party — that remains an off-chain
-governance fact (publish the transcript; validate it with
-`scripts/verify_rsa_ceremony.py`). Cross-language golden vectors:
+governance fact. Production deployment therefore reads the referenced
+transcript file, requires a supported multi-party method with at least two
+participant attestations, validates its parameter structure, and read-backs
+the stored chain payload; an embedded hash alone is not trusted. Validate with
+`scripts/verify_rsa_ceremony.py`. Cross-language golden vectors:
 `fl/tests/test_ceremony.py` / `chain/pallets/fl-pow/src/tests.rs`.
 
 ### Distributed generation (documented future work)
@@ -132,3 +142,7 @@ The repository still does not implement distributed RSA generation itself. It
 now fails production deployment validation unless an external distributed-RSA
 ceremony record is supplied and validated. Class groups remain a future
 replacement for eliminating the RSA setup assumption entirely.
+
+The independent review hand-off, required questions and evidence checklist are
+maintained in `docs/CRYPTO_AUDIT_SCOPE.md`. No repository test result should be
+represented as completion of that external audit.

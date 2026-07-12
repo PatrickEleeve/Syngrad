@@ -468,11 +468,14 @@ impl pallet_fl_pow::Config for Runtime {
     // Epochs settle quickly (operator loop); keep 2 rounds of history before
     // permissionless pruning may reclaim the bounded buffers.
     type PruneRetentionEpochs = ConstU32<2>;
-    // M7: conservative on-chain DP ceiling of epsilon 8.0 (milli-units) per
+    // M7: conservative on-chain DP ceiling of epsilon 100.0 (milli-units) per
     // (worker, task) at the fixed delta 1e-5. Dev/local chain specs disable
     // it via the genesis flag `dpBudgetLimitMilli: 0`; the Python
     // RDPAccountant remains the tight tracker (docs/PRIVACY.md).
-    type MaxDpBudgetMilli = ConstU64<8_000>;
+    // The default worker policy (sigma 0.8, 50 steps) costs ~81.5 epsilon
+    // under this intentionally coarse no-subsampling bound, so 100 permits
+    // one default round while still enforcing exhaustion thereafter.
+    type MaxDpBudgetMilli = ConstU64<100_000>;
 }
 
 /// Settlement gate wiring: V2 contributions for epoch E only settle once the
@@ -957,7 +960,7 @@ mod tests {
         // strict; spelled out so this test keeps failing loudly if the
         // defaults are ever loosened for dev convenience).
         genesis.fl_pow.allow_insecure_demo_params = false;
-        genesis.fl_pow.dp_budget_limit_milli = 8_000;
+        genesis.fl_pow.dp_budget_limit_milli = 100_000;
         genesis.aggregation.allow_unattested_finalize = false;
         let mut ext: sp_io::TestExternalities =
             genesis.build_storage().expect("runtime storage").into();
@@ -966,7 +969,10 @@ mod tests {
             System::set_block_number(1);
             assert!(!FlPow::allow_insecure_demo_params());
             assert!(!Aggregation::allow_unattested_finalize());
-            assert_eq!(FlPow::dp_budget_limit_milli(), 8_000);
+            assert_eq!(FlPow::dp_budget_limit_milli(), 100_000);
+            let default_round = flchain_fl_pow::round_epsilon_milli(800_000, 50);
+            assert!(default_round <= FlPow::dp_budget_limit_milli());
+            assert!(default_round > 80_000);
 
             let alice = account(1);
             fund(&alice, 1_000_000);
@@ -984,7 +990,10 @@ mod tests {
             let transcript_hash = [0x5Au8; 32];
             let bound_params_id = flchain_fl_pow::ceremony_params_id(
                 &transcript_hash,
-                wide.rsa_modulus.bits() as u32,
+                &wide.rsa_modulus.to_bytes_be(),
+                &wide.generator_g.to_bytes_be(),
+                &wide.generator_h.to_bytes_be(),
+                &wide.crt_primes,
                 wide.lift_prime,
                 wide.threshold as u16,
                 wide.randomness_bound_l,

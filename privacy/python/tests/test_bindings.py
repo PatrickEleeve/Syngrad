@@ -92,3 +92,49 @@ def test_rust_rdp_matches_python_accountant():
             assert r_eps == pytest.approx(p_eps, rel=1e-6, abs=1e-9), (
                 f"sigma={sigma} q={q}: rust {r_eps} != python {p_eps}"
             )
+
+
+def test_sr25519_vrf_verifier_binds_key_context_and_proof():
+    seed = bytes(range(32))
+    public_key, restored_seed = fp.generate_sr25519_vrf_keypair(seed)
+    assert bytes(restored_seed) == seed
+    beacon = b"b" * 32
+    signed = fp.sign_sr25519_vrf(seed, 7, 3, 2, beacon)
+
+    output = fp.verify_sr25519_vrf(
+        public_key,
+        7,
+        3,
+        2,
+        beacon,
+        signed["pre_output"],
+        signed["proof"],
+    )
+    assert bytes(output) == bytes(signed["output"])
+
+    assert (
+        fp.verify_sr25519_vrf(
+            public_key,
+            7,
+            4,  # replayed in a different epoch
+            2,
+            beacon,
+            signed["pre_output"],
+            signed["proof"],
+        )
+        is None
+    )
+    tampered = bytearray(signed["proof"])
+    tampered[-1] ^= 1
+    assert (
+        fp.verify_sr25519_vrf(
+            public_key,
+            7,
+            3,
+            2,
+            beacon,
+            signed["pre_output"],
+            bytes(tampered),
+        )
+        is None
+    )

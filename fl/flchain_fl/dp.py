@@ -16,7 +16,7 @@ DP_SEED_DOMAIN = b"flchain-dp-seed-v1"
 
 def derive_dp_noise_seed(
     local_entropy: bytes,
-    round_seed: bytes,
+    chain_beacon: bytes,
     *,
     task_id: int,
     epoch: int,
@@ -27,26 +27,24 @@ def derive_dp_noise_seed(
     ::
 
         seed = SHA-256( b"flchain-dp-seed-v1"
-                        ‖ local_entropy          # >= 32 fresh random bytes
-                        ‖ round_seed             # 32B on-chain round seed
+                        ‖ local_entropy          # 32B registered-key VRF output
+                        ‖ chain_beacon           # 32B delayed finalized hash
                         ‖ task_id  (8B BE)
                         ‖ epoch    (4B BE)
                         ‖ shard    (2B BE) )
 
-    Rationale: the worker cannot pre-grind a favorable noise sample before
-    the chain fixes the round seed (`finalize_seed` derives it from a
-    finality-lagged block hash), and the chain cannot know the seed because
-    of the worker-local entropy. The audit reveal path is unchanged — the
-    DERIVED seed is what the attestation commits to and what the worker
-    reveals when audited, so reproducibility is preserved while the seed
-    stays unpredictable in advance.
+    The immutable key is registered before the future beacon block exists;
+    auditors verify the VRF proof and exact canonical beacon. Only a selected
+    audit reveals the derived seed.
     """
-    if len(local_entropy) < 16:
-        raise ValueError("local_entropy must supply at least 16 bytes")
+    if len(local_entropy) != 32:
+        raise ValueError("local_entropy must be exactly 32 bytes")
+    if len(chain_beacon) != 32 or not any(chain_beacon):
+        raise ValueError("chain_beacon must be a non-zero 32-byte hash")
     hasher = hashlib.sha256()
     hasher.update(DP_SEED_DOMAIN)
     hasher.update(bytes(local_entropy))
-    hasher.update(bytes(round_seed or b"\x00" * 32))
+    hasher.update(bytes(chain_beacon))
     hasher.update(int(task_id).to_bytes(8, "big"))
     hasher.update(int(epoch).to_bytes(4, "big"))
     hasher.update(int(shard_index).to_bytes(2, "big"))
@@ -95,8 +93,8 @@ class DifferentialPrivacy:
         ``H(nonce:clipped:sigma:noise)`` seed derived *from* the noise).
 
         ``seed=None`` draws a fresh random seed (legacy behavior); M7 workers
-        pass a chain-mixed seed from :func:`derive_dp_noise_seed` so the noise
-        cannot be pre-ground before the round seed is finalized on-chain.
+        pass a chain-mixed seed from :func:`derive_dp_noise_seed`, using an
+        immutable registered-key VRF over a delayed finalized chain beacon.
         """
         clipped = max(0.0, min(gradient_norm, self.max_gradient_norm))
         if seed is None:
@@ -322,14 +320,29 @@ class RDPAccountant:
             Poisson subsampling rate q = batch_size / dataset_size.
             When 1.0 (the default), no subsampling amplification is applied.
         """
+        self.record_steps(1, sigma=sigma, sampling_rate=sampling_rate)
+
+    def record_steps(
+        self,
+        steps: int,
+        *,
+        sigma: float,
+        sampling_rate: float = 1.0,
+    ) -> None:
+        """Record ``steps`` identical DP-SGD mechanisms in one update."""
+        steps = int(steps)
+        if steps < 0:
+            raise ValueError("steps must be non-negative")
+        if steps == 0:
+            return
         sampling_rate = max(0.0, min(sampling_rate, 1.0))
         for i, alpha in enumerate(self.alphas):
             if sampling_rate >= 1.0:
                 step_eps = self._gaussian_rdp(alpha, sigma)
             else:
                 step_eps = self._subsampled_gaussian_rdp(alpha, sigma, sampling_rate)
-            self._rdp_epsilons[i] += step_eps
-        self._steps += 1
+            self._rdp_epsilons[i] += steps * step_eps
+        self._steps += steps
 
     def projected_epsilon(
         self,
@@ -403,7 +416,7 @@ class RDPAccountant:
         return best_epsilon
 
     # ------------------------------------------------------------------
-    # Persistence (M7): monotone state across restart / retry / replay
+    # Persistence (M7): conservative merge and atomic local restart state
     # ------------------------------------------------------------------
 
     STATE_SCHEMA = "flchain-rdp-accountant-state-v1"
@@ -420,12 +433,10 @@ class RDPAccountant:
     def load_state_dict(self, state: dict) -> None:
         """Restore accountant state, enforcing monotonicity.
 
-        Privacy spend can only grow: loading a state whose cumulative RDP
-        epsilons (or step count) are LOWER than the current in-memory values
-        at any order is a replay/rollback and is folded conservatively by
-        taking the elementwise maximum. This makes restart, retry and replay
-        of the same persisted state monotone — reported epsilon never
-        decreases (see fl/tests/test_dp_accountant_persistence.py).
+        Within a running process, loading a state whose cumulative RDP values
+        are lower is folded conservatively by elementwise maximum. A fresh
+        process cannot detect host-level rollback of the file; production uses
+        the on-chain DP budget as the rollback-resistant authority.
         """
         if state.get("schema") not in (None, self.STATE_SCHEMA):
             raise ValueError(f"unsupported accountant state schema: {state.get('schema')!r}")

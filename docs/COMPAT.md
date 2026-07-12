@@ -124,10 +124,10 @@ reimplementations must match byte-for-byte.
 ### FlPow (index 6)
 | idx | call | origin |
 |---|---|---|
-| 0 | `set_public_params(task, params, transcript_hash)` | Root. **Spec 16 (M7)**: gained `transcript_hash: [u8;32]`; production chains (`AllowDemoParams=false`) require `params.params_id == blake2b-256("FLCHAIN-PARAMS-V1" ‖ transcript_hash ‖ modulus_bits(4B BE) ‖ lift_prime(8B BE) ‖ threshold(2B BE) ‖ randomness_bound_l(8B BE))` (`CeremonyBindingInvalid` otherwise); demo chains accept the all-zero hash (byte spec: docs/CRYPTO_SETUP.md) |
+| 0 | `set_public_params(task, params, transcript_hash)` | Root. **Spec 16 (M7)**: gained `transcript_hash: [u8;32]`; production chains (`AllowDemoParams=false`) require `params.params_id == blake2b-256("FLCHAIN-PARAMS-V1" ‖ transcript_hash ‖ length-prefixed canonical N/g/h ‖ ordered CRT prime set ‖ lift_prime ‖ threshold ‖ randomness_bound_l)` (`CeremonyBindingInvalid` otherwise); demo chains accept the all-zero hash (exact byte spec: docs/CRYPTO_SETUP.md) |
 | 1 | `update_worker_record(worker, avg, std)` | Root (statistical baseline bootstrap) |
-| 2 | `submit_commitment(commitment)` | signed worker (feeds Rewards via `FlPowObserver`). **Spec 12**: `GradientCommitment` gained a trailing OPTIONAL `vector_meta: Option<{vector_len: u32, chunk_count: u32, quantization_version: u16 (=1), payload_root: Option<[u8;32]>}>` (SCALE layout change — old encoders must append `0x00`). `Some` opts the commitment into on-chain opening verification (V2.1); `None` keeps legacy V2.0 semantics. V1Norm commitments must not carry it (`VectorMetaInvalid`). **Spec 16 (M7)**: a second trailing OPTIONAL `dp_policy: Option<{sample_rate_milli: u32, clip_norm_quantized: u64, accountant_id: u8}>` (pre-spec-16 encoders append another `0x00`); `Some` binds the full DP policy into the `dp_noise_commitment` preimage and is checked non-degenerate (`DpPolicyInvalid`). Submissions also charge the conservative on-chain DP budget per (worker, task): storage `DpBudgetSpentMilli`, limit `DpBudgetLimit` (genesis `dpBudgetLimitMilli`, 0 = disabled — dev/local set 0), rejection error `DpBudgetExhausted`, event `DpBudgetCharged` (formula: docs/PRIVACY.md) |
-| 3 | `register_vrf_key(key)` | signed |
+| 2 | `submit_commitment(commitment)` | signed worker (feeds Rewards via `FlPowObserver`). **Spec 12**: `GradientCommitment` gained a trailing OPTIONAL `vector_meta: Option<{vector_len: u32, chunk_count: u32, quantization_version: u16 (=1), payload_root: Option<[u8;32]>}>` (SCALE layout change — old encoders must append `0x00`). `Some` opts the commitment into on-chain opening verification (V2.1); `None` keeps legacy V2.0 semantics. V1Norm commitments must not carry it (`VectorMetaInvalid`). **Spec 16 (M7)**: a second trailing OPTIONAL `dp_policy: Option<{sample_rate_milli: u32, clip_norm_quantized: u64, accountant_id: u8}>` (pre-spec-16 encoders append another `0x00`); `Some` binds the full DP policy into the `dp_noise_commitment` preimage and is checked non-degenerate (`DpPolicyInvalid`; accountant id 1 = RDP). Production-style chains with `DpBudgetLimit > 0` require `Some`; the legacy `None` form remains available only when the budget is disabled. Submissions also charge the conservative on-chain DP budget per (worker, task): storage `DpBudgetSpentMilli`, limit `DpBudgetLimit` (genesis `dpBudgetLimitMilli`, 0 = disabled — dev/local set 0), rejection error `DpBudgetExhausted`, event `DpBudgetCharged` (formula: docs/PRIVACY.md) |
+| 3 | `register_vrf_key(key)` | signed. Spec 16 hardening: first registration records `VrfKeyRegisteredAt`; retrying the same key is idempotent, changing it is rejected (`VrfKeyAlreadyRegistered`) so a future delayed DP beacon cannot be key-ground |
 | 4 | `vote_audit(task, worker, epoch, shard, passed, score_bps)` | audit-committee member (active DPoS delegates); resolves at ceil(2c/3) |
 | 5 | `prune_verified_commitments(task, before_epoch)` | Root, or any signed after `PruneRetentionEpochs` |
 | 6 | `advance_task_epoch(task)` | any signed (gated on current-epoch verified commitment) |
@@ -286,10 +286,11 @@ Spec 16 (M7) additions — crypto-parameter ceremony binding + DP hardening:
   byte spec in docs/CRYPTO_SETUP.md, cross-language golden vectors vs the
   Rust `flchain_fl_pow::ceremony_params_id`).
   `scripts/gen_params.py --ceremony-transcript <path>` writes the
-  transcript and embeds `{"ceremony": {transcript_hash, params_id}}` into
-  the params JSON; `vss_prover.load_public_params_with_ceremony` loads and
-  re-verifies it; `scripts/deploy_task.py` passes the ceremony params_id
-  into `create_task`/`set_public_params`.
+  single-party transcript and embeds its path + binding into the params JSON;
+  it refuses to label locally generated keys as distributed. Production
+  `vss_prover.load_public_params_with_ceremony` / `deploy_task.py` load and
+  validate the referenced external multi-party transcript, compare the full
+  public parameters, and read back chain state.
 - **Chain client**: `set_public_params(..., transcript_hash=None)` (all-zero
   default for demo chains); `submit_commitment` payloads accept
   `dp_policy={sample_rate_milli, clip_norm_quantized, accountant_id}`
@@ -299,14 +300,18 @@ Spec 16 (M7) additions — crypto-parameter ceremony binding + DP hardening:
   `quantize_dp_clip_norm`, `DP_ACCOUNTANT_ID_RDP`), policy-bound
   `_dp_noise_commitment`/`verify_dp_noise_commitment(dp_policy=...)`,
   `dp_audit.audit_dp_attestation(dp_policy=...)`;
-  `dp.derive_dp_noise_seed(local_entropy, round_seed, task_id, epoch,
-  shard)` chain-mixed seed (worker fetches the round seed via
-  `get_round`); `RDPAccountant.state_dict/load_state_dict/save_state/
-  load_state` monotone persistence (worker env `FLCHAIN_DP_STATE_FILE`).
-- **Ops**: NEW `scripts/check_prod_spec.py` — asserts a chain spec (raw or
-  patch style) sets `FlPow.AllowDemoParams=false` and
-  `Aggregation.AllowUnattested=false` (used by the M8 release gate); dev
-  and local chain specs now set `flPow.dpBudgetLimitMilli: 0`.
+  `dp.derive_dp_noise_seed(vrf_output, chain_beacon, task_id, epoch, shard)`;
+  the beacon is the finalized hash at the immutable VRF key's registration
+  block plus the configured delay, and the selected audit verifies the VRF
+  proof. `AuditRevealStore` publishes only chain-selected reveals to a private
+  consume-on-read mailbox; the operator never auto-passes missing material and
+  fails it after a grace period. `RDPAccountant` charges actual `num_steps` and
+  persists via required production `FLCHAIN_DP_STATE_FILE`; the immutable VRF
+  seed persists via `FLCHAIN_VRF_SEED_FILE`.
+- **Ops**: `scripts/check_prod_spec.py` asserts the checked-in production
+  genesis patch disables demo params/unattested finalization and explicitly
+  enables a non-zero DP budget; CI and release workflows run the gate. Dev and
+  local chain specs intentionally set `flPow.dpBudgetLimitMilli: 0`.
 
 Spec 15 (M6) additions — 7B LoRA data plane + dual-layer DA:
 - **Chain client**: `create_task(..., task_profile="HorizontalAdapterFL")`

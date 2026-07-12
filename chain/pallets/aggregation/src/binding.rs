@@ -144,7 +144,7 @@ pub fn verify_coordinate_opening(
     let mut current = hash_leaf(&coordinate_leaf_payload(index, value, salt));
     let mut position = index;
     for sibling in siblings {
-        current = if position % 2 == 0 {
+        current = if position.is_multiple_of(2) {
             hash_node(&current, sibling)
         } else {
             hash_node(sibling, &current)

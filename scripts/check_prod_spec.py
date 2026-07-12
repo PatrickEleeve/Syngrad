@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Assert that a chain spec JSON carries the production security flags (M7).
 
-Checks two genesis policies that MUST hold on any production FLChain network:
+Checks three genesis policies that MUST hold on any production FLChain network:
 
 1. ``FlPow.AllowDemoParams  == false`` — the insecure demo RSA group is
    rejected and ``set_public_params`` requires a ceremony-transcript binding.
 2. ``Aggregation.AllowUnattested == false`` — the Phase-2
    ``finalize_unattested`` bridge is disabled (attestation quorum required).
+3. ``FlPow.DpBudgetLimit > 0`` — policy-bound DP commitments and cumulative
+   on-chain budget enforcement are active.
 
 Supports both spec styles:
 
@@ -15,12 +17,13 @@ Supports both spec styles:
   ``aggregation.allowUnattestedFinalize``. An absent fl-pow flag is fine
   (runtime default: strict/false); an absent aggregation flag FAILS because
   the checked-in runtime default is the permissive dev bridge (true).
-* **Raw** specs (``genesis.raw.top``): decodes the two storage values at
+* **Raw** specs (``genesis.raw.top``): decodes the storage values at
   ``twox128(pallet) ++ twox128(item)`` (SCALE bool). Both keys are always
   written by genesis build, so absence FAILS.
 
-Additionally warns (does not fail) when the fl-pow DP budget is explicitly
-disabled (``dpBudgetLimitMilli: 0`` / ``DpBudgetLimit == 0``).
+Production specs must explicitly enable the fl-pow DP budget. A missing or
+zero ``dpBudgetLimitMilli`` / ``DpBudgetLimit`` is a violation because it
+would also re-enable legacy policy-less DP commitments.
 
 Exit code 0 = production-safe, 1 = violation, 2 = unreadable spec.
 Used by the M8 release pipeline; unit tests: fl/tests/test_check_prod_spec.py.
@@ -190,8 +193,19 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
             )
 
         budget = raw_top.get("0x" + storage_key(*DP_BUDGET_KEY))
-        if budget in ("0x0000000000000000",):
-            warnings.append("FlPow.DpBudgetLimit is 0 (on-chain DP budget disabled)")
+        if budget is None:
+            violations.append(
+                "raw spec is missing FlPow.DpBudgetLimit (production budget must be explicit)"
+            )
+        else:
+            try:
+                budget_bytes = bytes.fromhex(budget.removeprefix("0x"))
+            except ValueError:
+                budget_bytes = b""
+            if len(budget_bytes) != 8:
+                violations.append("FlPow.DpBudgetLimit is not a SCALE u64")
+            elif int.from_bytes(budget_bytes, "little") == 0:
+                violations.append("FlPow.DpBudgetLimit is 0 (on-chain DP budget disabled)")
         return violations, warnings
 
     patch = _find_patch(spec)
@@ -211,8 +225,12 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
         )
     elif bool(aggregation.get("allowUnattestedFinalize")):
         violations.append("aggregation.allowUnattestedFinalize is true (must be false)")
-    if fl_pow.get("dpBudgetLimitMilli") == 0:
-        warnings.append("flPow.dpBudgetLimitMilli is 0 (on-chain DP budget disabled)")
+    if "dpBudgetLimitMilli" not in fl_pow:
+        violations.append(
+            "flPow.dpBudgetLimitMilli is absent (production budget must be explicit)"
+        )
+    elif int(fl_pow["dpBudgetLimitMilli"]) <= 0:
+        violations.append("flPow.dpBudgetLimitMilli is 0 (on-chain DP budget disabled)")
     return violations, warnings
 
 

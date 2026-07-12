@@ -100,10 +100,9 @@ pub fn development_config() -> Result<ChainSpec, String> {
             "flPow": {
                 "allowInsecureDemoParams": true,
                 // M7: dev/local chains disable the conservative on-chain DP
-                // budget ceiling (the demo sigma/step defaults would exhaust
-                // an epsilon-8 budget in one round). Production chain specs
-                // omit this so the strict runtime default (8000 milli)
-                // applies.
+                // budget ceiling. Production uses the checked-in explicit
+                // 100000 milli-epsilon policy, which admits one default
+                // sigma=0.8 / 50-step round under the conservative bound.
                 "dpBudgetLimitMilli": 0,
             },
         }))
@@ -149,10 +148,9 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
             "flPow": {
                 "allowInsecureDemoParams": true,
                 // M7: dev/local chains disable the conservative on-chain DP
-                // budget ceiling (the demo sigma/step defaults would exhaust
-                // an epsilon-8 budget in one round). Production chain specs
-                // omit this so the strict runtime default (8000 milli)
-                // applies.
+                // budget ceiling. Production uses the checked-in explicit
+                // 100000 milli-epsilon policy, which admits one default
+                // sigma=0.8 / 50-step round under the conservative bound.
                 "dpBudgetLimitMilli": 0,
             },
         }))

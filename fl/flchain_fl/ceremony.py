@@ -22,7 +22,11 @@ Ceremony-bound params_id (byte-level, must match Rust exactly)
         params_id = blake2b-256(
             b"FLCHAIN-PARAMS-V1"          # 17 raw bytes, no length prefix
             + transcript_hash             # 32 bytes
-            + modulus_bits.to_bytes(4, "big")        # u32 BE
+            + len(N).to_bytes(4, "big") + N         # canonical big-endian
+            + len(g).to_bytes(4, "big") + g
+            + len(h).to_bytes(4, "big") + h
+            + len(crt_primes).to_bytes(4, "big")
+            + b"".join(p.to_bytes(8, "big") for p in crt_primes)
             + lift_prime.to_bytes(8, "big")          # u64 BE
             + threshold.to_bytes(2, "big")           # u16 BE
             + randomness_bound_l.to_bytes(8, "big")  # u64 BE
@@ -64,7 +68,10 @@ def transcript_hash(transcript: dict[str, Any]) -> bytes:
 def ceremony_params_id(
     transcript_hash_bytes: bytes,
     *,
-    modulus_bits: int,
+    rsa_modulus: int,
+    generator_g: int,
+    generator_h: int,
+    crt_primes: list[int] | tuple[int, ...],
     lift_prime: int,
     threshold: int,
     randomness_bound_l: int,
@@ -75,10 +82,29 @@ def ceremony_params_id(
     """
     if len(transcript_hash_bytes) != 32:
         raise ValueError("transcript_hash must be exactly 32 bytes")
+    def canonical_uint(value: int, field: str) -> bytes:
+        value = int(value)
+        if value <= 0:
+            raise ValueError(f"{field} must be positive")
+        return value.to_bytes((value.bit_length() + 7) // 8, "big")
+
+    modulus = canonical_uint(rsa_modulus, "rsa_modulus")
+    g = canonical_uint(generator_g, "generator_g")
+    h = canonical_uint(generator_h, "generator_h")
+    primes = tuple(int(prime) for prime in crt_primes)
+    if not primes:
+        raise ValueError("crt_primes must not be empty")
     preimage = (
         PARAMS_BINDING_DOMAIN
         + bytes(transcript_hash_bytes)
-        + int(modulus_bits).to_bytes(4, "big")
+        + len(modulus).to_bytes(4, "big")
+        + modulus
+        + len(g).to_bytes(4, "big")
+        + g
+        + len(h).to_bytes(4, "big")
+        + h
+        + len(primes).to_bytes(4, "big")
+        + b"".join(prime.to_bytes(8, "big") for prime in primes)
         + int(lift_prime).to_bytes(8, "big")
         + int(threshold).to_bytes(2, "big")
         + int(randomness_bound_l).to_bytes(8, "big")
@@ -90,7 +116,10 @@ def params_ceremony_id(params: Any, transcript_hash_bytes: bytes) -> bytes:
     """Ceremony-bound params_id for a ``PublicParams`` instance."""
     return ceremony_params_id(
         transcript_hash_bytes,
-        modulus_bits=int(params.rsa_modulus).bit_length(),
+        rsa_modulus=int(params.rsa_modulus),
+        generator_g=int(params.generator_g),
+        generator_h=int(params.generator_h),
+        crt_primes=tuple(int(prime) for prime in params.crt_primes),
         lift_prime=int(params.lift_prime),
         threshold=int(params.threshold),
         randomness_bound_l=int(params.randomness_bound_l),
@@ -168,7 +197,10 @@ def verify_ceremony_transcript(transcript: dict[str, Any]) -> tuple[bytes, bytes
         raise ValueError("modulus_bits does not match public_params.rsa_modulus")
     params_id = ceremony_params_id(
         digest,
-        modulus_bits=modulus_bits,
+        rsa_modulus=int(str(public_params["rsa_modulus"]), 16),
+        generator_g=int(str(public_params["generator_g"]), 16),
+        generator_h=int(str(public_params["generator_h"]), 16),
+        crt_primes=tuple(int(prime) for prime in public_params["crt_primes"]),
         lift_prime=int(public_params["lift_prime"]),
         threshold=int(public_params["threshold"]),
         randomness_bound_l=int(public_params["randomness_bound_l"]),

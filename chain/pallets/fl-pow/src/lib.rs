@@ -1,5 +1,8 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(clippy::large_enum_variant)]
+// FRAME generics make some storage/closure return types inherently verbose;
+// factoring them into aliases hurts readability more than it helps here.
+#![allow(clippy::type_complexity)]
 
 mod difficulty;
 mod dp_budget;
@@ -253,6 +256,32 @@ pub mod pallet {
     pub type WorkerRecords<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, WorkerRecord, OptionQuery>;
 
+    /// On-chain record of the block at which a worker first registered its
+    /// (immutable) VRF key. Written once at registration and exposed for
+    /// observability / audit tooling.
+    ///
+    /// NOTE: the anti-grind guarantee is provided by (a) the key being
+    /// immutable once registered and (b) the audit path re-deriving and
+    /// validating the DP beacon against that key (`dp_audit`) — NOT by any
+    /// read of this map. It is a record, not the enforcement mechanism.
+    #[pallet::storage]
+    #[pallet::getter(fn vrf_key_registered_at)]
+    pub type VrfKeyRegisteredAt<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u64, OptionQuery>;
+
+    /// On-chain record of the worker's DP beacon block, computed at
+    /// registration as `registered_at + AuditEntropyDelayBlocks`.
+    ///
+    /// Recorded for auditability. It is NOT currently read by the
+    /// verification/audit path, which recomputes the beacon at audit time;
+    /// wiring this stored value into that path (so a later
+    /// `AuditEntropyDelayBlocks` change cannot retroactively move an
+    /// already-registered key's beacon) is a tracked follow-up.
+    #[pallet::storage]
+    #[pallet::getter(fn vrf_key_beacon_block)]
+    pub type VrfKeyBeaconBlock<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u64, OptionQuery>;
+
     #[pallet::storage]
     #[pallet::getter(fn verified_commitments)]
     pub type VerifiedCommitments<T: Config> = StorageMap<
@@ -474,7 +503,8 @@ pub mod pallet {
         /// binding is missing or does not match.
         CeremonyBindingInvalid,
         /// The committed DP policy is degenerate (zero sample rate, sample
-        /// rate above 1000 milli, zero clip norm, or zero accountant id).
+        /// rate above 1000 milli, zero clip norm, or an unsupported
+        /// accountant id).
         DpPolicyInvalid,
         /// The conservative on-chain DP spend estimate for this submission
         /// would exceed the worker's remaining budget for the task.
@@ -515,6 +545,9 @@ pub mod pallet {
         /// Permissionless pruning must wait for the retention window; only
         /// epochs older than `task.epoch - PruneRetentionEpochs` may be pruned.
         RetentionNotElapsed,
+        /// A registered VRF key is immutable. Rotating it after observing the
+        /// delayed DP beacon would enable key/beacon grinding.
+        VrfKeyAlreadyRegistered,
     }
 
     #[pallet::genesis_config]
@@ -639,6 +672,16 @@ pub mod pallet {
             ensure!(assigned, Error::<T>::WorkerNotAssigned);
             let params = TaskPublicParams::<T>::get(commitment.task_id)
                 .ok_or(Error::<T>::PublicParamsMissing)?;
+            // A production-style chain enables the on-chain DP budget.  Such
+            // submissions must use the spec-16 policy-bound attestation; if
+            // `None` remained accepted, a worker could omit sample rate, clip
+            // norm and accountant identity while still consuming budget under
+            // a claimed sigma. Dev/local chains keep the zero-budget legacy
+            // compatibility path.
+            let dp_budget_limit = DpBudgetLimit::<T>::get();
+            if dp_budget_limit > 0 {
+                ensure!(commitment.dp_policy.is_some(), Error::<T>::DpPolicyInvalid);
+            }
             let worker_record = WorkerRecords::<T>::get(&who);
             let submission_block =
                 frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
@@ -664,7 +707,6 @@ pub mod pallet {
             // estimate ignores subsampling amplification, so it upper-bounds
             // the true spend for any declared sample rate; the Python
             // RDPAccountant remains the tight tracker (docs/PRIVACY.md).
-            let dp_budget_limit = DpBudgetLimit::<T>::get();
             let mut dp_charge: Option<(u64, u64)> = None;
             if dp_budget_limit > 0 {
                 let round_epsilon_milli = crate::dp_budget::round_epsilon_milli(
@@ -779,13 +821,34 @@ pub mod pallet {
         #[pallet::weight(T::WeightInfo::register_vrf_key())]
         pub fn register_vrf_key(origin: OriginFor<T>, vrf_public_key: [u8; 32]) -> DispatchResult {
             let who = ensure_signed(origin)?;
-            WorkerRecords::<T>::try_mutate(&who, |maybe_record| -> DispatchResult {
+            let newly_registered = WorkerRecords::<T>::try_mutate(
+                &who,
+                |maybe_record| -> Result<bool, DispatchError> {
                 let record = maybe_record
                     .as_mut()
                     .ok_or(Error::<T>::WorkerRecordMissing)?;
-                record.vrf_public_key = Some(vrf_public_key);
-                Ok(())
-            })?;
+                    match record.vrf_public_key {
+                        Some(existing) => {
+                            ensure!(
+                                existing == vrf_public_key,
+                                Error::<T>::VrfKeyAlreadyRegistered
+                            );
+                            Ok(false)
+                        }
+                        None => {
+                            record.vrf_public_key = Some(vrf_public_key);
+                            Ok(true)
+                        }
+                    }
+                },
+            )?;
+            if newly_registered || !VrfKeyRegisteredAt::<T>::contains_key(&who) {
+                let registered_at = frame_system::Pallet::<T>::block_number()
+                    .saturated_into::<u64>();
+                VrfKeyRegisteredAt::<T>::insert(&who, registered_at);
+                let delay = T::AuditEntropyDelayBlocks::get().max(1) as u64;
+                VrfKeyBeaconBlock::<T>::insert(&who, registered_at.saturating_add(delay));
+            }
             Self::deposit_event(Event::WorkerRecordUpdated { worker: who });
             Ok(())
         }

@@ -1601,10 +1601,19 @@ fn v2_commitment_bindings_expose_v21_metadata() {
 fn ceremony_params_id_matches_python_golden_vector() {
     // Cross-language golden vector (Python twin:
     // fl/tests/test_ceremony.py::test_ceremony_params_id_golden_vector).
-    let id = crate::ceremony_params_id(&[0x11u8; 32], 2048, 127, 2, 999);
+    let id = crate::ceremony_params_id(
+        &[0x11u8; 32],
+        &[0x01, 0x02],
+        &[0x03],
+        &[0x04],
+        &[59, 61],
+        127,
+        2,
+        999,
+    );
     assert_eq!(
         hex_of(&id),
-        "833080386aea6524a13928dd37e1d5e07e79c10ec2867ca57fceb6e88652027c",
+        "d980dc35345fcc2ae403104766419b0dcd67c346605016bbef3c4c3f5e4a5d30",
     );
 }
 
@@ -1636,7 +1645,10 @@ fn production_params_require_ceremony_binding() {
     // Correct binding: accepted under the production policy.
     payload.params_id = crate::ceremony_params_id(
         &transcript_hash,
-        wide.rsa_modulus.bits() as u32,
+        payload.rsa_modulus.as_ref(),
+        payload.generator_g.as_ref(),
+        payload.generator_h.as_ref(),
+        wide_task.crt_primes.as_ref(),
         wide.lift_prime,
         wide.threshold as u16,
         wide.randomness_bound_l,
@@ -1651,6 +1663,36 @@ fn production_params_require_ceremony_binding() {
         crate::validate_public_params_payload(&payload, &wide_task, false, &[0x5Bu8; 32])
             .unwrap_err(),
         VerificationError::CeremonyBindingInvalid,
+    );
+
+    // The transcript hash and scalar metadata are unchanged, but replacing
+    // any actual group field or CRT prime produces a different id.
+    let changed_g = (&wide.generator_g + 1u8).to_bytes_be();
+    let replaced_id = crate::ceremony_params_id(
+        &transcript_hash,
+        payload.rsa_modulus.as_ref(),
+        &changed_g,
+        payload.generator_h.as_ref(),
+        wide_task.crt_primes.as_ref(),
+        wide.lift_prime,
+        wide.threshold as u16,
+        wide.randomness_bound_l,
+    );
+    assert_ne!(payload.params_id, replaced_id);
+    let mut changed_primes = wide.crt_primes.clone();
+    changed_primes[0] += 2;
+    assert_ne!(
+        payload.params_id,
+        crate::ceremony_params_id(
+            &transcript_hash,
+            payload.rsa_modulus.as_ref(),
+            payload.generator_g.as_ref(),
+            payload.generator_h.as_ref(),
+            &changed_primes,
+            wide.lift_prime,
+            wide.threshold as u16,
+            wide.randomness_bound_l,
+        )
     );
 }
 
@@ -1735,6 +1777,10 @@ fn dp_policy_bound_commitment_accepted_and_degenerate_rejected() {
             accountant_id: 0,
             ..valid
         },
+        crate::DpPolicyData {
+            accountant_id: 2,
+            ..valid
+        },
     ];
     for policy in degenerate {
         let mut tampered = commitment.clone();
@@ -1812,7 +1858,31 @@ fn worker1_shard0_commitment(
     let bundle = prove_for(params, &task, &1u64, 0, task.epoch, 12_345, 19);
     let submission_context_hash = current_submission_context_hash();
     let vrf_data = make_vrf_output(vrf_pair, task.id, task.epoch, 0, &submission_context_hash);
-    encode_bounded_commitment(&task, &bundle, 1u64, 0, 60, vrf_data, 99)
+    let mut commitment = encode_bounded_commitment(&task, &bundle, 1u64, 0, 60, vrf_data, 99);
+    commitment.dp_policy = Some(crate::DpPolicyData {
+        sample_rate_milli: 1_000,
+        clip_norm_quantized: 1_000_000,
+        accountant_id: crate::DP_ACCOUNTANT_ID_RDP,
+    });
+    commitment
+}
+
+#[test]
+fn enabled_dp_budget_requires_policy_bound_attestation() {
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&params, &vrf_pair);
+        crate::DpBudgetLimit::<Test>::put(u64::MAX);
+
+        let mut commitment = worker1_shard0_commitment(&params, &vrf_pair);
+        commitment.dp_policy = None;
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
+            crate::Error::<Test>::DpPolicyInvalid,
+        );
+        assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), 0);
+    });
 }
 
 #[test]
@@ -1862,5 +1932,37 @@ fn dp_budget_disabled_charges_nothing() {
             worker1_shard0_commitment(&params, &vrf_pair),
         ));
         assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), 0);
+    });
+}
+
+#[test]
+fn vrf_key_is_immutable_and_registration_block_is_stable() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(7);
+        assert_ok!(FlPow::update_worker_record(
+            RuntimeOrigin::root(),
+            1u64,
+            12_300,
+            100,
+        ));
+        let key = test_vrf_keypair().public().0;
+        assert_ok!(FlPow::register_vrf_key(RuntimeOrigin::signed(1), key));
+        assert_eq!(FlPow::vrf_key_registered_at(1u64), Some(7));
+        // beacon = registered_at(7) + AuditEntropyDelayBlocks (this mock: 1).
+        assert_eq!(FlPow::vrf_key_beacon_block(1u64), Some(8));
+
+        // Retrying the same registration is idempotent and does not move the
+        // future-beacon anchor.
+        System::set_block_number(9);
+        assert_ok!(FlPow::register_vrf_key(RuntimeOrigin::signed(1), key));
+        assert_eq!(FlPow::vrf_key_registered_at(1u64), Some(7));
+        // beacon = registered_at(7) + AuditEntropyDelayBlocks (this mock: 1).
+        assert_eq!(FlPow::vrf_key_beacon_block(1u64), Some(8));
+
+        assert_noop!(
+            FlPow::register_vrf_key(RuntimeOrigin::signed(1), [0x55; 32]),
+            crate::Error::<Test>::VrfKeyAlreadyRegistered,
+        );
+        assert_eq!(FlPow::worker_records(1u64).unwrap().vrf_public_key, Some(key));
     });
 }

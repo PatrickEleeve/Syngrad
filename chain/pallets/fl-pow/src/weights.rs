@@ -55,16 +55,19 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     }
 
     fn submit_commitment() -> Weight {
-        // Reads: task, assignments, params, worker record, dedup key, difficulty.
+        // Reads: task, assignments, params, worker record, dedup key,
+        // difficulty, DP budget limit and worker/task DP spend.
         // Writes: pending audits, audit selections, verified commitments, dedup
-        // key, epoch range. Plus the NIZK verification ref_time and proof size.
+        // key, epoch range and DP spend. Plus the NIZK verification ref_time
+        // and proof size.
         T::DbWeight::get()
-            .reads_writes(6, 5)
+            .reads_writes(8, 6)
             .saturating_add(Weight::from_parts(NIZK_VERIFY_REF_TIME, SUBMIT_PROOF_SIZE))
     }
 
     fn register_vrf_key() -> Weight {
-        T::DbWeight::get().reads_writes(1, 1)
+        // WorkerRecord + immutable registration/beacon blocks.
+        T::DbWeight::get().reads_writes(3, 3)
     }
 
     fn resolve_audit() -> Weight {

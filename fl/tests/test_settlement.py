@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from flchain_fl.dp import derive_dp_noise_seed
 from flchain_fl.settlement import AuditorDaemon, AuditReveal, SettlementDriver
-from flchain_fl.vss_prover import _dp_noise_commitment, quantize_dp_sigma
+from flchain_fl.vss_prover import DpPolicy, _dp_noise_commitment, quantize_dp_sigma
+
+
+POLICY = DpPolicy(sample_rate_milli=1_000, clip_norm_quantized=1_000_000, accountant_id=1)
+LOCAL_ENTROPY = b"l" * 32
+CHAIN_BEACON = b"b" * 32
 
 
 class _FakeChain:
@@ -26,6 +32,22 @@ class _FakeChain:
     def list_commitments(self, task_id):
         return self.commitments
 
+    def validate_dp_noise_beacon(self, worker, block_number, block_hash, submitted_at):
+        return (
+            worker == "alice"
+            and block_number == 10
+            and block_hash == CHAIN_BEACON
+            and submitted_at >= 10
+        )
+
+    def verify_dp_vrf(self, worker, **kwargs):
+        return (
+            worker == "alice"
+            and kwargs["pre_output"] == b"p" * 32
+            and kwargs["proof"] == b"q" * 64
+            and kwargs["expected_output"] == LOCAL_ENTROPY
+        )
+
     def settle_epoch_rewards_batch(self, **kwargs):
         self.settled.append(kwargs)
 
@@ -45,16 +67,39 @@ class _FakeChain:
         return 0
 
 
-def _reveal(sigma: float = 0.3, *, commitment_sigma: float | None = None) -> AuditReveal:
-    """A reveal whose on-chain commitment was made with ``commitment_sigma``."""
-    seed = b"s" * 32
-    committed = commitment_sigma if commitment_sigma is not None else sigma
-    return AuditReveal(
-        dp_noise_seed=seed,
-        dp_sigma=sigma,
-        dp_sigma_quantized=quantize_dp_sigma(committed),
-        dp_noise_commitment=_dp_noise_commitment(seed, committed),
+def _seed(epoch=1, shard=0):
+    return derive_dp_noise_seed(
+        LOCAL_ENTROPY,
+        CHAIN_BEACON,
+        task_id=7,
+        epoch=epoch,
+        shard_index=shard,
     )
+
+
+def _reveal(sigma: float = 0.3, *, epoch=1, shard=0) -> AuditReveal:
+    return AuditReveal(
+        dp_noise_seed=_seed(epoch, shard),
+        dp_sigma=sigma,
+        local_entropy=LOCAL_ENTROPY,
+        chain_beacon=CHAIN_BEACON,
+        beacon_block=10,
+        dp_vrf_pre_output=b"p" * 32,
+        dp_vrf_proof=b"q" * 64,
+    )
+
+
+def _commitment(worker="alice", epoch=1, shard=0, sigma=0.3):
+    seed = _seed(epoch, shard)
+    return {
+        "worker": worker,
+        "epoch": epoch,
+        "shard_index": shard,
+        "submitted_at": 12,
+        "dp_sigma_quantized": quantize_dp_sigma(sigma),
+        "dp_noise_commitment": _dp_noise_commitment(seed, sigma, POLICY),
+        "dp_policy": POLICY.as_dict(),
+    }
 
 
 def _pending(worker="alice", epoch=1, shard=0, task=7):
@@ -62,8 +107,10 @@ def _pending(worker="alice", epoch=1, shard=0, task=7):
 
 
 def test_auditor_passes_consistent_reveal():
-    chain = _FakeChain(pending=[_pending()])
-    outcomes = AuditorDaemon(chain).resolve_pending(7, {(7, 1, 0): _reveal()})
+    chain = _FakeChain(pending=[_pending()], commitments=[_commitment()])
+    outcomes = AuditorDaemon(chain).resolve_pending(
+        7, {("alice", 7, 1, 0): _reveal()}
+    )
     assert [o.passed for o in outcomes] == [True]
     assert chain.resolved[0]["passed"] is True
     assert chain.resolved[0]["audit_score_bps"] == 10_000
@@ -73,9 +120,9 @@ def test_auditor_fails_sigma_mismatch():
     # Worker committed with sigma 0.3 but reveals 0.9: replay must fail. The
     # failed committee verdict marks the worker slashable on-chain (observer
     # wiring), so no separate failure call is expected.
-    chain = _FakeChain(pending=[_pending()])
+    chain = _FakeChain(pending=[_pending()], commitments=[_commitment(sigma=0.3)])
     outcomes = AuditorDaemon(chain).resolve_pending(
-        7, {(7, 1, 0): _reveal(sigma=0.9, commitment_sigma=0.3)}
+        7, {("alice", 7, 1, 0): _reveal(sigma=0.9)}
     )
     assert [o.passed for o in outcomes] == [False]
     assert chain.resolved[0]["passed"] is False
@@ -91,10 +138,19 @@ def test_auditor_treats_missing_reveal_as_failure():
 
 
 def test_auditor_forwards_committee_uris():
-    chain = _FakeChain(pending=[_pending()])
+    chain = _FakeChain(pending=[_pending()], commitments=[_commitment()])
     daemon = AuditorDaemon(chain, committee_uris=["//Alice", "//Bob"])
-    daemon.resolve_pending(7, {(7, 1, 0): _reveal()})
+    daemon.resolve_pending(7, {("alice", 7, 1, 0): _reveal()})
     assert chain.resolved[0]["committee_uris"] == ["//Alice", "//Bob"]
+
+
+def test_auditor_fails_when_verified_chain_commitment_is_missing():
+    chain = _FakeChain(pending=[_pending()], commitments=[])
+    outcomes = AuditorDaemon(chain).resolve_pending(
+        7, {("alice", 7, 1, 0): _reveal()}
+    )
+    assert outcomes[0].passed is False
+    assert "on-chain commitment" in outcomes[0].reason
 
 
 def test_settlement_counts_only_target_epoch_and_prunes_settled():

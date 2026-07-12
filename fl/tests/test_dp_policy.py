@@ -69,22 +69,37 @@ def test_preimage_byte_spec_is_stable():
 
 
 def test_dp_audit_verifies_policy_bound_attestation():
-    commitment = _dp_noise_commitment(SEED, 0.8, POLICY)
+    local_entropy = b"l" * 32
+    chain_beacon = b"b" * 32
+    seed = derive_dp_noise_seed(
+        local_entropy, chain_beacon, task_id=7, epoch=3, shard_index=1
+    )
+    commitment = _dp_noise_commitment(seed, 0.8, POLICY)
     result = audit_dp_attestation(
-        dp_noise_seed=SEED,
+        dp_noise_seed=seed,
         dp_sigma=0.8,
         dp_noise_commitment=commitment,
         dp_sigma_quantized=800_000,
         dp_policy=POLICY,
+        local_entropy=local_entropy,
+        chain_beacon=chain_beacon,
+        task_id=7,
+        epoch=3,
+        shard_index=1,
     )
     assert result.passed, result.reason
 
     wrong = audit_dp_attestation(
-        dp_noise_seed=SEED,
+        dp_noise_seed=seed,
         dp_sigma=0.8,
         dp_noise_commitment=commitment,
         dp_sigma_quantized=800_000,
         dp_policy=DpPolicy(sample_rate_milli=999, clip_norm_quantized=1, accountant_id=1),
+        local_entropy=local_entropy,
+        chain_beacon=chain_beacon,
+        task_id=7,
+        epoch=3,
+        shard_index=1,
     )
     assert not wrong.passed
 

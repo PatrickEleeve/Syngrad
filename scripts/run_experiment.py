@@ -583,17 +583,25 @@ def _settle_round(args, worker, chain, task_id: int, epoch: int) -> None:
     settlement = SettlementDriver(chain)
     recorded = settlement.record_contributions(task_id, epoch)
 
-    reveals = {}
-    for key, material in worker.audit_reveals.items():
-        material = dict(material)
-        if args.byzantine_shard >= 0 and key == (task_id, epoch, args.byzantine_shard):
-            # Byzantine injection: claim a different sigma than committed. The
-            # DP audit replay must catch this and settlement must slash.
-            material["dp_sigma"] = material["dp_sigma"] * 3.0
-        reveals[key] = AuditReveal(**material)
-
     auditor = AuditorDaemon(chain)
-    outcomes = auditor.wait_and_resolve(task_id, reveals, timeout=30.0)
+
+    def selected_reveal(worker_id: str, selected_task: int, selected_epoch: int, shard: int):
+        material = worker.consume_audit_reveal(
+            worker_id, selected_task, selected_epoch, shard
+        )
+        if material is None:
+            return None
+        material = dict(material)
+        if args.byzantine_shard >= 0 and shard == args.byzantine_shard:
+            # Byzantine injection: reveal a different sigma than committed.
+            material["dp_sigma"] = material["dp_sigma"] * 3.0
+        return AuditReveal(**material)
+
+    outcomes = auditor.wait_and_resolve(
+        task_id,
+        reveal_provider=selected_reveal,
+        timeout=30.0,
+    )
 
     account = chain.account_id
     snapshot = settlement.settle(epoch, task_id=task_id, workers=[account])

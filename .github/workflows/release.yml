@@ -62,6 +62,8 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install -e ".[dev]"
+      - name: Validate checked-in production genesis policy
+        run: python ../scripts/check_prod_spec.py ../chain/specs/production-genesis-patch.json
       - run: |
           python -m pytest tests/ -v \
             --ignore=tests/test_e2e.py \

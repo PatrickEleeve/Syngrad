@@ -28,13 +28,16 @@ def test_ceremony_params_id_golden_vector():
     # chain/pallets/fl-pow/src/tests.rs::ceremony_params_id_matches_python_golden_vector).
     params_id = ceremony_params_id(
         bytes([0x11]) * 32,
-        modulus_bits=2048,
+        rsa_modulus=0x0102,
+        generator_g=0x03,
+        generator_h=0x04,
+        crt_primes=(59, 61),
         lift_prime=127,
         threshold=2,
         randomness_bound_l=999,
     )
     assert params_id.hex() == (
-        "833080386aea6524a13928dd37e1d5e07e79c10ec2867ca57fceb6e88652027c"
+        "d980dc35345fcc2ae403104766419b0dcd67c346605016bbef3c4c3f5e4a5d30"
     )
 
 
@@ -158,3 +161,38 @@ def test_load_public_params_with_ceremony(tmp_path):
     path.write_text(json.dumps(doc), encoding="utf-8")
     _, ceremony = load_public_params_with_ceremony(str(path))
     assert ceremony is None
+
+
+def test_load_public_params_verifies_referenced_transcript(tmp_path):
+    from flchain_fl.vss_prover import (
+        load_public_params_with_ceremony,
+        save_public_params,
+    )
+
+    params = _demo_params()
+    transcript = build_ceremony_transcript(
+        params,
+        participants=["operator-a", "operator-b"],
+        generation_method="boneh-franklin-mpc",
+        attestations=["aa" * 32, "bb" * 32],
+    )
+    transcript_path = tmp_path / "ceremony.json"
+    transcript_path.write_text(json.dumps(transcript), encoding="utf-8")
+    params_path = tmp_path / "params.json"
+    save_public_params(params, str(params_path))
+    doc = json.loads(params_path.read_text(encoding="utf-8"))
+    doc["ceremony"] = {
+        "transcript_hash": transcript["transcript_hash"],
+        "params_id": transcript["params_id"],
+        "transcript_path": transcript_path.name,
+    }
+    params_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    loaded, ceremony = load_public_params_with_ceremony(str(params_path))
+    assert loaded == params
+    assert ceremony["params_id"] == transcript["params_id"]
+
+    transcript["participants"] = ["operator-a", "operator-evil"]
+    transcript_path.write_text(json.dumps(transcript), encoding="utf-8")
+    with pytest.raises(ValueError, match="transcript_hash"):
+        load_public_params_with_ceremony(str(params_path))

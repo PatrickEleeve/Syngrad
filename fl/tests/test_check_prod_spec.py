@@ -48,7 +48,10 @@ def _patch_spec(fl_pow: dict, aggregation: dict) -> dict:
 
 
 def test_patch_spec_production_ok():
-    spec = _patch_spec({}, {"allowUnattestedFinalize": False})
+    spec = _patch_spec(
+        {"dpBudgetLimitMilli": 100_000},
+        {"allowUnattestedFinalize": False},
+    )
     violations, warnings = check_spec(spec)
     assert violations == []
     assert warnings == []
@@ -60,16 +63,17 @@ def test_patch_spec_dev_flags_flagged():
         {"allowUnattestedFinalize": True},
     )
     violations, warnings = check_spec(spec)
-    assert len(violations) == 2
+    assert len(violations) == 3
     assert any("allowInsecureDemoParams" in v for v in violations)
     assert any("allowUnattestedFinalize" in v for v in violations)
-    assert any("dpBudgetLimitMilli" in w for w in warnings)
+    assert any("dpBudgetLimitMilli" in v for v in violations)
+    assert warnings == []
 
 
 def test_patch_spec_missing_aggregation_flag_fails():
     # Runtime default for the bridge is the permissive dev value, so an
     # absent flag is a violation.
-    violations, _ = check_spec(_patch_spec({}, {}))
+    violations, _ = check_spec(_patch_spec({"dpBudgetLimitMilli": 100_000}, {}))
     assert any("absent" in v for v in violations)
 
 
@@ -88,7 +92,10 @@ def _raw_spec(demo: str | None, unattested: str | None, budget: str | None = Non
 
 
 def test_raw_spec_production_ok():
-    violations, warnings = check_spec(_raw_spec("0x00", "0x00"))
+    # SCALE u64 little-endian: 100_000.
+    violations, warnings = check_spec(
+        _raw_spec("0x00", "0x00", budget="0xa086010000000000")
+    )
     assert violations == []
     assert warnings == []
 
@@ -97,15 +104,16 @@ def test_raw_spec_dev_flags_flagged():
     violations, warnings = check_spec(
         _raw_spec("0x01", "0x01", budget="0x0000000000000000")
     )
-    assert len(violations) == 2
+    assert len(violations) == 3
     assert any("AllowDemoParams" in v for v in violations)
     assert any("AllowUnattested" in v for v in violations)
-    assert any("DpBudgetLimit" in w for w in warnings)
+    assert any("DpBudgetLimit" in v for v in violations)
+    assert warnings == []
 
 
 def test_raw_spec_missing_keys_fail():
     violations, _ = check_spec(_raw_spec(None, None))
-    assert len(violations) == 2
+    assert len(violations) == 3
 
 
 def test_unrecognized_spec_raises():
@@ -120,10 +128,22 @@ def test_cli_fixture_roundtrip(tmp_path):
     import subprocess
 
     good = tmp_path / "prod.json"
-    good.write_text(json.dumps(_patch_spec({}, {"allowUnattestedFinalize": False})))
+    good.write_text(
+        json.dumps(
+            _patch_spec(
+                {"dpBudgetLimitMilli": 100_000},
+                {"allowUnattestedFinalize": False},
+            )
+        )
+    )
     bad = tmp_path / "dev.json"
     bad.write_text(
-        json.dumps(_patch_spec({"allowInsecureDemoParams": True}, {}))
+        json.dumps(
+            _patch_spec(
+                {"allowInsecureDemoParams": True, "dpBudgetLimitMilli": 0},
+                {},
+            )
+        )
     )
     script = ROOT / "scripts" / "check_prod_spec.py"
     ok = subprocess.run(

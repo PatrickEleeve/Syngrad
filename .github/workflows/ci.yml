@@ -92,6 +92,9 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev]"
 
+      - name: Validate checked-in production genesis policy
+        run: python ../scripts/check_prod_spec.py ../chain/specs/production-genesis-patch.json
+
       - name: pytest (unit + integration, no live services)
         run: |
           python -m pytest tests/ -v \

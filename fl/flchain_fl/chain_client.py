@@ -50,6 +50,10 @@ class InMemoryChainClient:
 
     def __init__(self) -> None:
         self.tasks: dict[int, TaskRecord] = {}
+        # Authoritative task-facing params id.  In spec 16 this may be the
+        # ceremony-bound id rather than ``PublicParams.params_id()`` (the
+        # legacy hash of the group fields alone).
+        self.task_params_ids: dict[int, bytes] = {}
         self.aggregator_bonded = False
         # Aggregation pallet mirror: live round state per task, terminal
         # outcomes per (task, round), canonical checkpoint per task.
@@ -65,6 +69,9 @@ class InMemoryChainClient:
         self.round_loss_reports: dict[tuple[int, int], dict[str, int]] = {}
         # (task_id, round_id) -> pinned validation_set_hash (spec 14).
         self.round_loss_validation: dict[tuple[int, int], bytes] = {}
+        # Local mirror of the immutable VRF registry used by the DP audit
+        # beacon/proof path. Production stores these in FlPow.
+        self.vrf_public_keys: dict[str, bytes] = {}
 
     def create_task(
         self,
@@ -72,9 +79,13 @@ class InMemoryChainClient:
         model_hash: str,
         *,
         task_profile: str = "HorizontalAdapterFL",
+        public_params: PublicParams | None = None,
+        params_id: bytes | str | None = None,
         **_: Any,
     ) -> None:
         self.tasks.setdefault(task_id, TaskRecord(task_id=task_id, model_hash=model_hash))
+        if params_id is not None or public_params is not None:
+            self.task_params_ids[int(task_id)] = _params_id_bytes(params_id, public_params)
         # Spec 15 mirror: record the data-plane profile per task.
         self.task_profiles = getattr(self, "task_profiles", {})
         self.task_profiles[int(task_id)] = _task_profile_value(task_profile)
@@ -85,6 +96,10 @@ class InMemoryChainClient:
             int(task_id), "HorizontalAdapterFL"
         )
 
+    def get_task_params_id(self, task_id: int) -> bytes | None:
+        """Return the params id commitments must carry for ``task_id``."""
+        return self.task_params_ids.get(int(task_id))
+
     def bootstrap_demo_state(
         self,
         *,
@@ -94,12 +109,22 @@ class InMemoryChainClient:
         **_: Any,
     ) -> None:
         self.create_task(task_id, model_hash)
+        if vrf_public_key is not None:
+            worker = str(_.get("worker_id") or "")
+            existing = self.vrf_public_keys.get(worker)
+            if existing is not None and existing != bytes(vrf_public_key):
+                raise ValueError("VRF key is immutable once registered")
+            self.vrf_public_keys[worker] = bytes(vrf_public_key)
 
     def register_worker(self, worker_id: str, **_: Any) -> None:
         return None
 
     def proof_worker_bytes(self, worker_id: str | None = None) -> bytes:
         return (worker_id or "").encode()
+
+    def audit_worker_identity(self, worker_id: str | None = None) -> str:
+        """Identity used by in-memory ``PendingAudits`` entries."""
+        return str(worker_id or "")
 
     def submit_commitment(self, task_id: int, payload: dict[str, Any]) -> int:
         if task_id not in self.tasks:
@@ -472,6 +497,63 @@ class InMemoryChainClient:
         state = self.rounds.get(int(task_id))
         return dict(state) if state is not None else None
 
+    def get_dp_noise_beacon(self, task_id: int) -> tuple[int, bytes]:
+        """Synthetic non-zero chain beacon for in-memory worker tests."""
+        state = self.rounds.get(int(task_id)) or {}
+        task = self._require_task(task_id)
+        material = (
+            f"in-memory-dp-beacon:{task_id}:{task.epoch}:"
+            f"{state.get('round_id', 0)}:{state.get('attempt', 0)}"
+        ).encode()
+        return task.epoch, hashlib.sha256(material).digest()
+
+    def validate_dp_noise_beacon(
+        self,
+        worker: str,
+        block_number: int,
+        block_hash: bytes,
+        submitted_at: int,
+    ) -> bool:
+        del worker, block_number, submitted_at
+        return isinstance(block_hash, bytes) and len(block_hash) == 32
+
+    def verify_dp_vrf(
+        self,
+        worker: str,
+        *,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        chain_beacon: bytes,
+        pre_output: bytes,
+        proof: bytes,
+        expected_output: bytes,
+    ) -> bool:
+        """Verify the deterministic local-only VRF fallback.
+
+        The production Substrate client below requires the Rust sr25519 VRF
+        verifier. This HMAC construction exists solely so the wheel-free unit
+        test job can exercise the complete audit protocol.
+        """
+        key = self.vrf_public_keys.get(str(worker))
+        if key is None:
+            return False
+        message = (
+            b"FLCHAIN-DP-VRF-FALLBACK-V1"
+            + int(task_id).to_bytes(8, "little")
+            + int(epoch).to_bytes(4, "little")
+            + int(shard_index).to_bytes(2, "little")
+            + bytes(chain_beacon)
+        )
+        signature = hashlib.pbkdf2_hmac("sha256", message, key, 1, dklen=32)
+        output = hashlib.sha256(b"FLCHAIN-DP-VRF-OUTPUT-V1" + signature).digest()
+        expected_proof = signature + hashlib.sha256(signature).digest()
+        return (
+            bytes(pre_output) == output
+            and bytes(proof) == expected_proof
+            and bytes(expected_output) == output
+        )
+
     def get_canonical_checkpoint(self, task_id: int) -> dict[str, Any] | None:
         checkpoint = self.canonical_checkpoints.get(int(task_id))
         return dict(checkpoint) if checkpoint is not None else None
@@ -641,6 +723,11 @@ class SubstrateRPCClient:
     def proof_worker_bytes(self, worker_id: str | None = None) -> bytes:
         del worker_id
         return bytes(self._signer.public_key)
+
+    def audit_worker_identity(self, worker_id: str | None = None) -> str:
+        """Signer SS58 identity stored in on-chain audit requests."""
+        del worker_id
+        return self.account_id
 
     def is_connected(self) -> bool:
         try:
@@ -838,6 +925,21 @@ class SubstrateRPCClient:
             threshold=threshold,
             randomness_bound_l=int(_mapping_get(stored, "randomness_bound_l")),
         )
+
+    def get_task_params_id(self, task_id: int) -> bytes | None:
+        """Return the authoritative on-chain params id for commitments.
+
+        Since spec 16 this is normally ceremony-bound and therefore differs
+        from ``PublicParams.params_id()``, which intentionally remains the
+        legacy group-only identity used to compare parameter payloads.
+        """
+        stored = self._query_value("FlPow", "TaskPublicParams", [task_id])
+        if stored is None:
+            return None
+        params_id = _mapping_get(stored, "params_id")
+        if params_id is None:
+            return None
+        return _strict_hash32_bytes(params_id, field="on-chain params_id")
 
     def update_worker_record(
         self,
@@ -1552,6 +1654,103 @@ class SubstrateRPCClient:
         block = self._substrate.get_block_number(finalized_hash)
         return int(block or 0)
 
+    def get_dp_noise_beacon(self, task_id: int) -> tuple[int, bytes]:
+        """Return the immutable-key delayed, finalized DP beacon.
+
+        The target is fixed to ``VrfKeyRegisteredAt[signer] +
+        AuditEntropyDelayBlocks``. The worker key is therefore committed before
+        the future block hash exists, eliminating the former choice among any
+        recent finalized block. ``task_id`` is mixed into the VRF/seed domains.
+        """
+        del task_id
+        beacon_block = self._query_value("FlPow", "VrfKeyBeaconBlock", [self.account_id])
+        if beacon_block is None:
+            raise ConnectionError("worker VRF key beacon block is missing")
+        beacon_block = int(beacon_block)
+        deadline = time.monotonic() + float(
+            os.getenv("FLCHAIN_DP_BEACON_WAIT_SECONDS", "120")
+        )
+        while self.get_finalized_block_number() < beacon_block:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"DP beacon block {beacon_block} was not finalized before timeout"
+                )
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        beacon_hash = self._retry_rpc(
+            "get_block_hash", lambda: self._substrate.get_block_hash(beacon_block)
+        )
+        return beacon_block, _strict_hash32_bytes(
+            beacon_hash, field="delayed finalized DP beacon"
+        )
+
+    def validate_dp_noise_beacon(
+        self,
+        worker: str,
+        block_number: int,
+        block_hash: bytes,
+        submitted_at: int,
+    ) -> bool:
+        """Check the exact immutable-key delayed canonical beacon."""
+        block_number = int(block_number)
+        submitted_at = int(submitted_at)
+        if block_number < 0 or block_number > submitted_at:
+            return False
+        account = self._resolve_account_id(worker)
+        expected_block = self._query_value("FlPow", "VrfKeyBeaconBlock", [account])
+        if expected_block is None:
+            return False
+        if block_number != int(expected_block):
+            return False
+        finalized = self.get_finalized_block_number()
+        if block_number > finalized:
+            return False
+        expected = self._retry_rpc(
+            "get_block_hash",
+            lambda: self._substrate.get_block_hash(block_number),
+        )
+        try:
+            expected_hash = _strict_hash32_bytes(expected, field="canonical beacon hash")
+        except ValueError:
+            return False
+        return expected_hash == bytes(block_hash)
+
+    def verify_dp_vrf(
+        self,
+        worker: str,
+        *,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        chain_beacon: bytes,
+        pre_output: bytes,
+        proof: bytes,
+        expected_output: bytes,
+    ) -> bool:
+        """Verify DP entropy under the worker's immutable on-chain VRF key."""
+        record = self._query_value(
+            "FlPow", "WorkerRecords", [self._resolve_account_id(worker)]
+        )
+        if not isinstance(record, dict) or record.get("vrf_public_key") is None:
+            return False
+        public_key = _strict_hash32_bytes(
+            record["vrf_public_key"], field="registered VRF public key"
+        )
+        try:
+            import flchain_privacy as rust_privacy
+
+            output = rust_privacy.verify_sr25519_vrf(
+                public_key,
+                int(task_id),
+                int(epoch),
+                int(shard_index),
+                bytes(chain_beacon),
+                bytes(pre_output),
+                bytes(proof),
+            )
+        except (ImportError, AttributeError, TypeError, ValueError, RuntimeError):
+            return False
+        return output is not None and bytes(output) == bytes(expected_output)
+
     def get_peer_count(self) -> int:
         """Connected peer count from system_health (soak-test collector)."""
         response = self._retry_rpc(
@@ -2018,6 +2217,24 @@ def _hash32_bytes(value: str | bytes | bytearray | memoryview) -> bytes:
         raw = bytes(value)
     if len(raw) != 32:
         raw = hashlib.sha256(raw).digest()
+    return raw
+
+
+def _strict_hash32_bytes(value: Any, *, field: str) -> bytes:
+    """Decode a fixed 32-byte SCALE/hash value without lossy normalization."""
+    if isinstance(value, str):
+        encoded = value[2:] if value.startswith("0x") else value
+        try:
+            raw = bytes.fromhex(encoded)
+        except ValueError as exc:
+            raise ValueError(f"{field} must be 32-byte hex") from exc
+    else:
+        try:
+            raw = bytes(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} must be exactly 32 bytes") from exc
+    if len(raw) != 32:
+        raise ValueError(f"{field} must be exactly 32 bytes")
     return raw
 
 

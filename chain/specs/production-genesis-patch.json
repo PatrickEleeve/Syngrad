@@ -1,0 +1,9 @@
+{
+  "flPow": {
+    "allowInsecureDemoParams": false,
+    "dpBudgetLimitMilli": 100000
+  },
+  "aggregation": {
+    "allowUnattestedFinalize": false
+  }
+}

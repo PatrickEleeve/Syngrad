@@ -3,6 +3,7 @@ import threading
 import pytest
 
 from flchain_fl.chain_client import (
+    InMemoryChainClient,
     SubstrateRPCClient,
     _blob,
     _bounded_vec,
@@ -74,6 +75,52 @@ def test_v2_params_id_is_deterministic_for_public_params():
 
     assert _params_id_from_public_params(params) == _params_id_from_public_params(params)
     assert len(_params_id_from_public_params(params)) == 32
+
+
+def test_in_memory_task_preserves_authoritative_ceremony_params_id():
+    client = InMemoryChainClient()
+    ceremony_bound_id = bytes.fromhex("5a" * 32)
+    client.create_task(
+        7,
+        "model",
+        params_id=ceremony_bound_id,
+        task_profile="HorizontalAdapterFL",
+    )
+
+    assert client.get_task_params_id(7) == ceremony_bound_id
+
+
+def test_rpc_task_params_id_reads_authoritative_fl_pow_storage():
+    client = object.__new__(SubstrateRPCClient)
+    client._query_value = lambda module, storage, keys=None: {
+        "params_id": [0x33] * 32
+    }
+
+    assert client.get_task_params_id(9) == bytes([0x33]) * 32
+
+    client._query_value = lambda module, storage, keys=None: {"params_id": [1, 2]}
+    with pytest.raises(ValueError, match="exactly 32 bytes"):
+        client.get_task_params_id(9)
+
+
+def test_rpc_dp_noise_beacon_uses_registration_delayed_finalized_block():
+    client = object.__new__(SubstrateRPCClient)
+    client._retry_rpc = lambda label, operation: operation()
+    client._signer = type("Signer", (), {"ss58_address": "alice"})()
+    client._query_value = lambda module, storage, keys=None: 15
+    client.get_finalized_block_number = lambda: 20
+    client._substrate = type(
+        "Substrate",
+        (),
+        {
+            "get_block_hash": lambda self, block_number: "0x" + "44" * 32,
+        },
+    )()
+    assert client.get_dp_noise_beacon(9) == (15, bytes([0x44]) * 32)
+
+    client._query_value = lambda module, storage, keys=None: None
+    with pytest.raises(ConnectionError, match="beacon block"):
+        client.get_dp_noise_beacon(9)
 
 
 def test_verification_profile_normalization_accepts_proto_and_runtime_names():

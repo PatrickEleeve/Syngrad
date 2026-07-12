@@ -91,6 +91,13 @@ def main() -> int:
             findings.append("production mode rejects the pure Python VSS fallback")
         if env.get("USE_RUST_VSS") != "1":
             findings.append("production mode requires USE_RUST_VSS=1")
+        for key in (
+            "FLCHAIN_DP_STATE_FILE",
+            "FLCHAIN_VRF_SEED_FILE",
+            "FLCHAIN_DP_AUDIT_REVEAL_DIR",
+        ):
+            if not env.get(key):
+                findings.append(f"production mode requires {key}")
         for key in ("CHAIN_SIGNER_URI", "CHAIN_SUDO_URI"):
             if env.get(key) in PUBLIC_DEV_KEYS:
                 findings.append(f"production mode rejects public dev key {key}={env[key]}")

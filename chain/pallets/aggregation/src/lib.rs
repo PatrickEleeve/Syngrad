@@ -21,7 +21,7 @@
 //!   `TaskEpochStartedAt`, `record_round`, `rotate_aggregator` and
 //!   `selected_aggregator` were DELETED from task-registry (testnet reset, no
 //!   storage migration). `record_round` is superseded by `propose_aggregate`
-//!   + `finalize_unattested`; `rotate_aggregator` is superseded by the
+//!   and `finalize_unattested`; `rotate_aggregator` is superseded by the
 //!   timeout crank (`crank_round`), which bumps `attempt` and thereby rotates
 //!   the leader deterministically.
 //! * **Round cadence** is a per-task storage value (`RoundInterval`,
@@ -35,6 +35,8 @@
 //!   a `Finalized` round drives `advance_task_epoch_unchecked` directly.
 
 #![cfg_attr(not(feature = "std"), no_std)]
+// FRAME generics make some closure return types inherently verbose.
+#![allow(clippy::type_complexity)]
 
 #[cfg(test)]
 mod tests;
@@ -1054,10 +1056,11 @@ pub mod pallet {
             // Keep the live state's phase in sync when the settled round is
             // still the task's most recent round.
             Rounds::<T>::mutate(task_id, |maybe| {
-                if let Some(state) = maybe {
-                    if state.round_id == round_id && state.phase == RoundPhase::Finalized {
-                        state.phase = RoundPhase::Settled;
-                    }
+                if let Some(state) = maybe
+                    && state.round_id == round_id
+                    && state.phase == RoundPhase::Finalized
+                {
+                    state.phase = RoundPhase::Settled;
                 }
             });
             Self::deposit_event(Event::RoundSettled { task_id, round_id });
@@ -1873,12 +1876,8 @@ pub mod pallet {
                     task_epoch,
                     // Spec 14: fold any loss reports cast during Attesting
                     // (median, bound to the pinned validation set).
-                    loss_report: Self::round_loss_median(task_id, state.round_id).and_then(
-                        |median| {
-                            RoundLossValidationSet::<T>::get(task_id, state.round_id)
-                                .map(|hash| (median, hash))
-                        },
-                    ),
+                    loss_report: Self::round_loss_median(task_id, state.round_id)
+                        .zip(RoundLossValidationSet::<T>::get(task_id, state.round_id)),
                 },
             );
             let (round_id, attempt) = (state.round_id, state.attempt);
