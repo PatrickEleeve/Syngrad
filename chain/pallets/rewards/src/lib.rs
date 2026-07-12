@@ -364,6 +364,13 @@ pub mod pallet {
         /// epoch. Only bonded aggregators may report — the bond makes a false
         /// report an accountable, slashable claim (Phase B/C of
         /// docs/AGGREGATOR_DECENTRALIZATION.md).
+        ///
+        /// DEPRECATED for V2.1 rounds (spec 12 / M3): the chain now verifies
+        /// coordinate openings and the aggregate sketch directly and writes
+        /// `Verified` itself via [`Pallet::note_epoch_sketch_verified`].
+        /// This extrinsic remains only for legacy V2.0 tasks (commitments
+        /// without vector metadata) and will be removed with V2.0 support
+        /// (see docs/COMPAT.md).
         #[pallet::call_index(9)]
         #[pallet::weight(Weight::from_parts(30_000_000, 0))]
         pub fn record_epoch_sketch_status(
@@ -658,6 +665,27 @@ pub mod pallet {
             });
 
             num_recipients
+        }
+
+        /// M3: record an ON-CHAIN-verified sketch status for a V2.1 worker
+        /// epoch. Called (via the runtime-wired
+        /// `flchain_aggregation::SketchStatusNotifier` adapter) when a V2.1
+        /// round's coordinate openings all verified against the workers'
+        /// committed update roots AND the leader's aggregate sketch matched
+        /// the on-chain sum. Supersedes the bonded-aggregator
+        /// `record_epoch_sketch_status` extrinsic for V2.1 rounds (that call
+        /// remains only for legacy V2.0 tasks). Idempotent.
+        pub fn note_epoch_sketch_verified(epoch: u32, worker: &T::AccountId) {
+            let status = SketchVerificationStatus::Verified;
+            if EpochSketchStatus::<T>::get(epoch, worker) == Some(status) {
+                return;
+            }
+            EpochSketchStatus::<T>::insert(epoch, worker, status);
+            Self::deposit_event(Event::EpochSketchStatusRecorded {
+                epoch,
+                account: worker.clone(),
+                status,
+            });
         }
 
         fn v2_sketch_slash_reason(epoch: u32, account: &T::AccountId) -> Option<SlashReason> {

@@ -30,6 +30,8 @@ pub enum VerificationError {
     SketchMetadataInvalid,
     #[error("public parameter id does not match task sketch config")]
     ParamsIdMismatch,
+    #[error("V2.1 vector metadata is invalid")]
+    VectorMetaInvalid,
     #[error("commitment epoch does not match task epoch")]
     EpochMismatch,
     #[error("worker did not satisfy minimum training steps")]
@@ -282,7 +284,13 @@ where
     }
 
     match task.verification_profile {
-        VerificationProfile::V1Norm => Ok(()),
+        VerificationProfile::V1Norm => {
+            // V1 commitments must not carry V2.1 vector metadata.
+            if commitment.vector_meta.is_some() {
+                return Err(VerificationError::VectorMetaInvalid);
+            }
+            Ok(())
+        }
         VerificationProfile::V2Sketch => {
             let sketch_config = task
                 .sketch_config
@@ -296,6 +304,22 @@ where
                 || params_payload.params_id != sketch_config.params_id
             {
                 return Err(VerificationError::ParamsIdMismatch);
+            }
+            // V2.1 vector metadata (optional: None = legacy V2.0). New
+            // fields, never reinterpreted old ones.
+            if let Some(meta) = commitment.vector_meta.as_ref() {
+                if meta.vector_len == 0
+                    || meta.chunk_count == 0
+                    || meta.chunk_count > meta.vector_len
+                    || meta.quantization_version != crate::types::V21_QUANTIZATION_VERSION
+                {
+                    return Err(VerificationError::VectorMetaInvalid);
+                }
+                if let Some(payload_root) = meta.payload_root.as_ref() {
+                    if payload_root.iter().all(|byte| *byte == 0) {
+                        return Err(VerificationError::VectorMetaInvalid);
+                    }
+                }
             }
             Ok(())
         }

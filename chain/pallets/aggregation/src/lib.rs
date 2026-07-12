@@ -39,15 +39,69 @@
 #[cfg(test)]
 mod tests;
 
+pub mod binding;
 mod types;
 
+pub use binding::{
+    AGGREGATE_SKETCH_DOMAIN, COORDINATE_DOMAIN, OPENING_SEED_DOMAIN, SignedCoordinate,
+    aggregate_sketch_hash, coordinate_leaf_payload, derive_opening_seed,
+    derive_signed_coordinates, verify_coordinate_opening,
+};
 pub use pallet::*;
 pub use types::{
-    AggregateProposalData, AttemptRecordData, ROUND_CONTEXT_DOMAIN, RoundContext, RoundId,
-    RoundOutcomeData, RoundPhase, RoundStateData,
+    AggregateProposalData, AttemptRecordData, CoordinateOpeningData, OpeningRecordData,
+    ROUND_CONTEXT_DOMAIN, RoundContext, RoundId, RoundOutcomeData, RoundPhase, RoundStateData,
 };
 
 use frame_support::BoundedVec;
+
+/// One task-epoch V2 commitment binding as seen by this pallet, provided by
+/// the fl-pow pallet through the runtime (no crate dependency in either
+/// direction — same pattern as `flchain_rewards::RoundFinalizedProvider`).
+#[derive(Clone, PartialEq, Eq, sp_runtime::RuntimeDebug)]
+pub struct V2CommitmentInfo<AccountId> {
+    pub worker: AccountId,
+    pub shard_index: u16,
+    /// Salted coordinate Merkle root the worker committed on-chain.
+    pub update_root: [u8; 32],
+    /// Committed vector length from the V2.1 metadata; `None` for legacy
+    /// V2.0 commitments (no vector metadata — openings cannot be verified
+    /// on-chain, the round falls back to the bonded-aggregator
+    /// `record_epoch_sketch_status` path).
+    pub vector_len: Option<u32>,
+}
+
+/// Source of verified V2 gradient commitments for a `(task, epoch)`. Wired
+/// to the fl-pow pallet's `VerifiedCommitments` in the runtime.
+pub trait V2CommitmentProvider<AccountId> {
+    fn verified_v2_commitments(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+    ) -> sp_std::vec::Vec<V2CommitmentInfo<AccountId>>;
+}
+
+impl<AccountId> V2CommitmentProvider<AccountId> for () {
+    fn verified_v2_commitments(
+        _task_id: flchain_task_registry::TaskId,
+        _epoch: u32,
+    ) -> sp_std::vec::Vec<V2CommitmentInfo<AccountId>> {
+        sp_std::vec::Vec::new()
+    }
+}
+
+/// Sink for on-chain sketch-verification outcomes (M3): when a V2.1 round's
+/// openings all verified and the leader's aggregate sketch matched the
+/// on-chain sum, every participant's epoch sketch status becomes `Verified`.
+/// Wired to `flchain_rewards::Pallet::note_epoch_sketch_verified` in the
+/// runtime; replaces the bonded-aggregator `record_epoch_sketch_status`
+/// write-path for V2.1 rounds.
+pub trait SketchStatusNotifier<AccountId> {
+    fn note_sketch_verified(epoch: u32, worker: &AccountId);
+}
+
+impl<AccountId> SketchStatusNotifier<AccountId> for () {
+    fn note_sketch_verified(_epoch: u32, _worker: &AccountId) {}
+}
 
 /// Checkpoint-CID bound, shared with task-registry so existing off-chain CID
 /// producers keep working unchanged.
@@ -67,6 +121,12 @@ pub type RoundOutcomeOf<T> = RoundOutcomeData<
     CidOf<T>,
 >;
 pub type AggregateProposalOf<T> = AggregateProposalData<CidOf<T>>;
+pub type CoordinateOpeningOf<T> = CoordinateOpeningData<
+    BoundedVec<u8, <T as pallet::Config>::MaxOpeningSaltBytes>,
+    BoundedVec<[u8; 32], <T as pallet::Config>::MaxOpeningProofDepth>,
+>;
+pub type OpeningRecordOf<T> =
+    OpeningRecordData<BoundedVec<i128, <T as pallet::Config>::MaxOpenedCoords>>;
 
 #[frame_support::pallet]
 pub mod pallet {
@@ -78,8 +138,9 @@ pub mod pallet {
     use sp_std::vec::Vec;
 
     use super::{
-        AggregateProposalOf, AttemptRecordOf, CidOf, RoundContext, RoundId, RoundOutcomeOf,
-        RoundPhase, RoundStateData, RoundStateOf,
+        AggregateProposalOf, AttemptRecordOf, CidOf, CoordinateOpeningOf, OpeningRecordOf,
+        RoundContext, RoundId, RoundOutcomeOf, RoundPhase, RoundStateData, RoundStateOf,
+        SketchStatusNotifier, V2CommitmentInfo, V2CommitmentProvider, binding,
     };
 
     #[pallet::config]
@@ -119,6 +180,38 @@ pub mod pallet {
         /// on production chains.
         #[pallet::constant]
         type AllowUnattestedFinalize: Get<bool>;
+
+        // === M3: V2.1 vector-commitment binding ===
+
+        /// Upper bound on opened coordinates per worker per round
+        /// (`min(sketch_dim, vector_len)` must fit). Task creation caps
+        /// `sketch_dim` at task-registry's `MAX_V2_SKETCH_DIM`, which must be
+        /// `<=` this bound.
+        #[pallet::constant]
+        type MaxOpenedCoords: Get<u32>;
+
+        /// Upper bound on Merkle-path depth per coordinate opening
+        /// (supports committed vectors of up to 2^depth coordinates).
+        #[pallet::constant]
+        type MaxOpeningProofDepth: Get<u32>;
+
+        /// Upper bound on the per-coordinate salt length in bytes.
+        #[pallet::constant]
+        type MaxOpeningSaltBytes: Get<u32>;
+
+        /// Upper bound on participants per round (aligned with fl-pow's
+        /// `MaxVerifiedCommitmentsPerTask` in the runtime).
+        #[pallet::constant]
+        type MaxRoundParticipants: Get<u32>;
+
+        /// Verified V2 commitments per `(task, epoch)` — wired to the fl-pow
+        /// pallet in the runtime.
+        type CommitmentSource: V2CommitmentProvider<Self::AccountId>;
+
+        /// Receives per-worker `Verified` sketch statuses when a V2.1
+        /// round's on-chain sketch check passes — wired to the rewards
+        /// pallet in the runtime.
+        type SketchStatus: SketchStatusNotifier<Self::AccountId>;
     }
 
     #[pallet::pallet]
@@ -168,6 +261,35 @@ pub mod pallet {
     #[pallet::getter(fn finalized_epoch_rounds)]
     pub type FinalizedEpochRounds<T: Config> =
         StorageDoubleMap<_, Blake2_128Concat, TaskId, Blake2_128Concat, u32, RoundId>;
+
+    /// Verified V2.1 coordinate openings for the task's CURRENT round
+    /// attempt, per worker. Written by `submit_openings` (which verifies the
+    /// Merkle paths against the worker's committed `update_root` before
+    /// storing anything); cleared whenever a new attempt or round opens.
+    #[pallet::storage]
+    #[pallet::getter(fn round_openings)]
+    pub type RoundOpenings<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        Blake2_128Concat,
+        T::AccountId,
+        OpeningRecordOf<T>,
+    >;
+
+    /// Participant set frozen at `close_openings` (workers whose openings
+    /// verified; dropped workers excluded) for the task's current round
+    /// attempt. The on-chain sketch-consistency check in `propose_aggregate`
+    /// sums exactly these workers' contributions.
+    #[pallet::storage]
+    #[pallet::getter(fn round_participants)]
+    pub type RoundParticipants<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        BoundedVec<T::AccountId, T::MaxRoundParticipants>,
+        OptionQuery,
+    >;
 
     /// Per-task round cadence override (`target_round_interval_blocks`).
     /// Absent ⇒ `Config::DefaultRoundIntervalBlocks`.
@@ -283,6 +405,35 @@ pub mod pallet {
             task_id: TaskId,
             interval_blocks: u32,
         },
+        /// A worker's V2.1 coordinate openings verified against its
+        /// committed `update_root` at the seed-derived coordinates.
+        OpeningSubmitted {
+            task_id: TaskId,
+            round_id: RoundId,
+            attempt: u32,
+            worker: T::AccountId,
+            opened_coords: u32,
+        },
+        /// All (non-dropped) participants' openings verified; the round
+        /// advanced to `OpeningsVerified` with a frozen participant set.
+        RoundOpeningsVerified {
+            task_id: TaskId,
+            round_id: RoundId,
+            attempt: u32,
+            participants: u32,
+            dropped: u32,
+        },
+        /// The leader's `aggregate_sketch_hash` did not match the on-chain
+        /// sum of the participants' opened sketch contributions. The attempt
+        /// was archived as `Challenged` (objective on-chain evidence) and
+        /// the round retried or closed.
+        RoundChallenged {
+            task_id: TaskId,
+            round_id: RoundId,
+            attempt: u32,
+            expected_sketch_hash: [u8; 32],
+            proposed_sketch_hash: [u8; 32],
+        },
     }
 
     #[pallet::error]
@@ -335,6 +486,50 @@ pub mod pallet {
         /// Attempt-history buffer is full (should be unreachable: the round
         /// closes when `MaxAttemptsPerRound` is reached).
         TooManyAttempts,
+        /// The round has no finalized seed (internal inconsistency guard).
+        SeedMissing,
+        /// The caller has no verified V2 commitment for the round's epoch.
+        NotRoundParticipant,
+        /// The commitment carries no V2.1 vector metadata (legacy V2.0):
+        /// on-chain openings are impossible; the round uses the legacy
+        /// bonded-aggregator sketch-status path instead.
+        LegacyCommitment,
+        /// The number of submitted openings does not equal
+        /// `min(sketch_dim, vector_len)`.
+        OpeningCountMismatch,
+        /// An opening for this worker and round attempt already verified.
+        DuplicateOpening,
+        /// A coordinate's Merkle path does not verify against the worker's
+        /// committed `update_root` at the seed-derived index (covers wrong
+        /// value, wrong salt, wrong path and wrong/foreign index).
+        OpeningProofInvalid,
+        /// An opened value lies outside the task's quantization range
+        /// (`|value| > sketch_config.max_l2_norm_quantized`).
+        OpeningValueOutOfRange,
+        /// Openings within one round attempt disagree on the committed
+        /// vector length.
+        VectorLenMismatch,
+        /// The bounded coordinate-derivation loop failed (degenerate
+        /// vector_len/sketch_dim; practically unreachable for valid tasks).
+        CoordinateDerivationFailed,
+        /// `min(sketch_dim, vector_len)` exceeds `MaxOpenedCoords`.
+        TooManyOpenedCoords,
+        /// `close_openings`: a non-dropped participant has not submitted a
+        /// verified opening for the current attempt.
+        MissingOpening,
+        /// `close_openings`: a dropped worker has a verified opening — it
+        /// must be included, not censored out of the participant set.
+        CannotDropOpened,
+        /// `close_openings`: a dropped account is not a participant.
+        UnknownDroppedWorker,
+        /// `close_openings`: no participant would remain.
+        NoOpeningParticipants,
+        /// Participant set exceeds `MaxRoundParticipants`.
+        TooManyParticipants,
+        /// All of the round's commitments carry V2.1 vector metadata, so the
+        /// openings path is mandatory: `propose_aggregate` from
+        /// `SeedFinalized` (legacy skip) is rejected.
+        OpeningsRequired,
     }
 
     #[pallet::call]
@@ -364,7 +559,13 @@ pub mod pallet {
 
             if state.phase.is_live() {
                 ensure!(now > state.phase_deadline, Error::<T>::DeadlineNotReached);
-                return Self::timeout_attempt(task_id, state, now);
+                Self::deposit_event(Event::RoundTimedOut {
+                    task_id,
+                    round_id: state.round_id,
+                    attempt: state.attempt,
+                    reached_phase: state.phase,
+                });
+                return Self::fail_attempt(task_id, state, now, RoundPhase::TimedOut);
             }
 
             // Terminal phase: open the next round once the cadence interval
@@ -429,17 +630,30 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Leader-only: anchor the aggregate proposal
-        /// (`SeedFinalized` → `Attesting`).
+        /// Leader-only: anchor the aggregate proposal (→ `Attesting`).
         ///
-        /// Phase-2 note: `OpeningsVerified` and `AggregateProposed` are
-        /// skipped until Phase 3 adds on-chain opening verification and
-        /// Phase 4 separates proposal from attestation quorum; the enum
-        /// variants are reserved so the SCALE layout will not change.
+        /// Two entry phases (M3):
         ///
-        /// This supersedes task-registry's `record_round`.
+        /// * `OpeningsVerified` (V2.1 path): the chain recomputes the
+        ///   aggregate sketch as the wrapping-i128 elementwise sum of the
+        ///   frozen participants' verified opening contributions and hashes
+        ///   it (`sha256("flchain-v2-aggregate-sketch-v1" ‖ 16B-BE values)`).
+        ///   A mismatching `aggregate_sketch_hash` is objective on-chain
+        ///   evidence of an inconsistent aggregate: the attempt is archived
+        ///   as `Challenged` and the round retries (rotated leader) or
+        ///   closes. On a match, every participant's epoch sketch status is
+        ///   reported `Verified` to the rewards pallet (`T::SketchStatus`),
+        ///   replacing the bonded-aggregator `record_epoch_sketch_status`
+        ///   path for V2.1 rounds.
+        /// * `SeedFinalized` (legacy V2.0 skip): allowed ONLY while at least
+        ///   one of the epoch's verified commitments lacks V2.1 vector
+        ///   metadata (or none exist). Once every participant is V2.1, the
+        ///   openings pipeline is mandatory (`OpeningsRequired`).
+        ///
+        /// This supersedes task-registry's `record_round`. `AggregateProposed`
+        /// stays reserved for Phase 4's proposal/attestation split.
         #[pallet::call_index(3)]
-        #[pallet::weight(Weight::from_parts(40_000, 0))]
+        #[pallet::weight(Weight::from_parts(80_000, 0))]
         #[allow(clippy::too_many_arguments)]
         pub fn propose_aggregate(
             origin: OriginFor<T>,
@@ -450,8 +664,65 @@ pub mod pallet {
             checkpoint_cid: Vec<u8>,
             da_manifest_hash: [u8; 32],
         ) -> DispatchResult {
-            let (leader, mut state) =
-                Self::ensure_leader_in_phase(origin, task_id, RoundPhase::SeedFinalized)?;
+            let leader = ensure_signed(origin)?;
+            let mut state = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
+            ensure!(leader == state.leader, Error::<T>::NotRoundLeader);
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+
+            let v21 = match state.phase {
+                RoundPhase::OpeningsVerified => true,
+                RoundPhase::SeedFinalized => {
+                    // Legacy V2.0 skip: only while on-chain openings are
+                    // impossible for at least one participant.
+                    let infos =
+                        T::CommitmentSource::verified_v2_commitments(task_id, task.epoch);
+                    ensure!(
+                        infos.is_empty() || infos.iter().any(|info| info.vector_len.is_none()),
+                        Error::<T>::OpeningsRequired
+                    );
+                    false
+                }
+                _ => return Err(Error::<T>::PhaseMismatch.into()),
+            };
+
+            if v21 {
+                let participants =
+                    RoundParticipants::<T>::get(task_id).ok_or(Error::<T>::PhaseMismatch)?;
+                let mut total: Vec<i128> = Vec::new();
+                for worker in participants.iter() {
+                    let record = RoundOpenings::<T>::get(task_id, worker)
+                        .ok_or(Error::<T>::MissingOpening)?;
+                    ensure!(
+                        record.round_id == state.round_id && record.attempt == state.attempt,
+                        Error::<T>::MissingOpening
+                    );
+                    binding::sum_sketches(&mut total, &record.sketch)
+                        .ok_or(Error::<T>::VectorLenMismatch)?;
+                }
+                let expected = binding::aggregate_sketch_hash(&total);
+                if expected != aggregate_sketch_hash {
+                    // Objective inconsistency between the leader's claimed
+                    // aggregate and the verified openings: challenge the
+                    // attempt (archived, never overwritten) and retry/close.
+                    let now = <frame_system::Pallet<T>>::block_number();
+                    let (round_id, attempt) = (state.round_id, state.attempt);
+                    Self::deposit_event(Event::RoundChallenged {
+                        task_id,
+                        round_id,
+                        attempt,
+                        expected_sketch_hash: expected,
+                        proposed_sketch_hash: aggregate_sketch_hash,
+                    });
+                    return Self::fail_attempt(task_id, state, now, RoundPhase::Challenged);
+                }
+                // On-chain sketch consistency proven: report Verified sketch
+                // status for every frozen participant (idempotent).
+                for worker in participants.iter() {
+                    T::SketchStatus::note_sketch_verified(task.epoch, worker);
+                }
+            }
+
             let cid: CidOf<T> = checkpoint_cid
                 .try_into()
                 .map_err(|_| Error::<T>::CheckpointCidTooLong)?;
@@ -655,6 +926,205 @@ pub mod pallet {
             });
             Ok(())
         }
+
+        /// Worker-signed (M3): submit the V2.1 coordinate openings for the
+        /// caller's verified commitment in the current round attempt, while
+        /// the round is `SeedFinalized`.
+        ///
+        /// The chain — not the worker — derives the opened coordinates:
+        /// `seed* = sha256("flchain-v2.1-opening-seed" ‖ round_seed ‖
+        /// RoundContext::hash(shard_id = 0))`, then the shared V2
+        /// rejection-sampling derivation selects `min(sketch_dim,
+        /// vector_len)` distinct signed indices. Entry `k` of `openings`
+        /// must open derived coordinate `k`: its Merkle path is verified
+        /// against the worker's committed `update_root` (the leaf embeds
+        /// the derived index, so an opening of any other coordinate fails),
+        /// and `|value|` must not exceed the task's
+        /// `max_l2_norm_quantized`. Only fully-verified opening sets are
+        /// stored (as the worker's sketch contribution `sign_k * value_k`).
+        #[pallet::call_index(8)]
+        #[pallet::weight(Weight::from_parts(200_000, 0))]
+        pub fn submit_openings(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            openings: BoundedVec<CoordinateOpeningOf<T>, T::MaxOpenedCoords>,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let state = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
+            ensure!(
+                state.phase == RoundPhase::SeedFinalized,
+                Error::<T>::PhaseMismatch
+            );
+            let seed = state.seed.ok_or(Error::<T>::SeedMissing)?;
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            let sketch_config = task.sketch_config.ok_or(Error::<T>::NotSketchTask)?;
+
+            let infos = T::CommitmentSource::verified_v2_commitments(task_id, task.epoch);
+            let info: V2CommitmentInfo<T::AccountId> = infos
+                .into_iter()
+                .find(|info| info.worker == who)
+                .ok_or(Error::<T>::NotRoundParticipant)?;
+            let vector_len = info.vector_len.ok_or(Error::<T>::LegacyCommitment)?;
+            ensure!(vector_len > 0, Error::<T>::LegacyCommitment);
+
+            // One verified opening set per (worker, round, attempt).
+            if let Some(existing) = RoundOpenings::<T>::get(task_id, &who) {
+                ensure!(
+                    existing.round_id != state.round_id || existing.attempt != state.attempt,
+                    Error::<T>::DuplicateOpening
+                );
+            }
+            // Vector-length uniformity across the attempt's openings (the
+            // sketch sum is only meaningful over one coordinate space).
+            for (_, record) in RoundOpenings::<T>::iter_prefix(task_id) {
+                if record.round_id == state.round_id && record.attempt == state.attempt {
+                    ensure!(record.vector_len == vector_len, Error::<T>::VectorLenMismatch);
+                }
+            }
+
+            let count = sketch_config.sketch_dim.min(vector_len);
+            ensure!(
+                count <= T::MaxOpenedCoords::get(),
+                Error::<T>::TooManyOpenedCoords
+            );
+            ensure!(
+                openings.len() as u32 == count,
+                Error::<T>::OpeningCountMismatch
+            );
+
+            // Opening coordinates: derived from the finalized round seed and
+            // the round-attempt domain — the worker cannot choose them.
+            let ctx = Self::round_context(task_id, 0).ok_or(Error::<T>::RoundNotFound)?;
+            let opening_seed = binding::derive_opening_seed(&seed, &ctx.hash());
+            let coords =
+                binding::derive_signed_coordinates(&opening_seed, vector_len as u64, count)
+                    .ok_or(Error::<T>::CoordinateDerivationFailed)?;
+
+            let mut sketch: Vec<i128> = Vec::with_capacity(coords.len());
+            for (coord, opening) in coords.iter().zip(openings.iter()) {
+                ensure!(
+                    opening.value.unsigned_abs() <= sketch_config.max_l2_norm_quantized,
+                    Error::<T>::OpeningValueOutOfRange
+                );
+                ensure!(
+                    binding::verify_coordinate_opening(
+                        &info.update_root,
+                        coord.index,
+                        opening.value,
+                        &opening.salt,
+                        &opening.siblings,
+                    ),
+                    Error::<T>::OpeningProofInvalid
+                );
+                sketch.push(if coord.positive {
+                    opening.value
+                } else {
+                    opening.value.wrapping_neg()
+                });
+            }
+            let sketch: BoundedVec<i128, T::MaxOpenedCoords> = sketch
+                .try_into()
+                .map_err(|_| Error::<T>::TooManyOpenedCoords)?;
+
+            RoundOpenings::<T>::insert(
+                task_id,
+                &who,
+                OpeningRecordOf::<T> {
+                    round_id: state.round_id,
+                    attempt: state.attempt,
+                    shard_index: info.shard_index,
+                    vector_len,
+                    sketch,
+                },
+            );
+            Self::deposit_event(Event::OpeningSubmitted {
+                task_id,
+                round_id: state.round_id,
+                attempt: state.attempt,
+                worker: who,
+                opened_coords: count,
+            });
+            Ok(())
+        }
+
+        /// Leader-only (M3): freeze the round's participant set and advance
+        /// `SeedFinalized → OpeningsVerified` (the reserved Phase-2 state).
+        ///
+        /// Every verified V2 commitment of the round's epoch must either
+        /// have a verified opening for the current attempt or be listed in
+        /// `dropped` (dropout). A worker WITH a verified opening cannot be
+        /// dropped — the leader cannot censor honest openers. Requires every
+        /// commitment to be V2.1 (legacy V2.0 rounds skip this phase and
+        /// propose directly from `SeedFinalized`).
+        #[pallet::call_index(9)]
+        #[pallet::weight(Weight::from_parts(60_000, 0))]
+        pub fn close_openings(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            dropped: Vec<T::AccountId>,
+        ) -> DispatchResult {
+            let (_, mut state) =
+                Self::ensure_leader_in_phase(origin, task_id, RoundPhase::SeedFinalized)?;
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            let infos = T::CommitmentSource::verified_v2_commitments(task_id, task.epoch);
+            ensure!(!infos.is_empty(), Error::<T>::NoOpeningParticipants);
+            ensure!(
+                dropped.len() <= infos.len(),
+                Error::<T>::UnknownDroppedWorker
+            );
+            for account in dropped.iter() {
+                ensure!(
+                    infos.iter().any(|info| &info.worker == account),
+                    Error::<T>::UnknownDroppedWorker
+                );
+            }
+
+            let mut included: Vec<T::AccountId> = Vec::with_capacity(infos.len());
+            for info in infos.iter() {
+                // Every participant must be V2.1: mixed rounds use the
+                // legacy skip path instead.
+                ensure!(info.vector_len.is_some(), Error::<T>::LegacyCommitment);
+                let has_opening = RoundOpenings::<T>::get(task_id, &info.worker)
+                    .map(|record| {
+                        record.round_id == state.round_id && record.attempt == state.attempt
+                    })
+                    .unwrap_or(false);
+                if dropped.contains(&info.worker) {
+                    ensure!(!has_opening, Error::<T>::CannotDropOpened);
+                } else {
+                    ensure!(has_opening, Error::<T>::MissingOpening);
+                    // One opening (and one sketch contribution) per ACCOUNT:
+                    // an account holding several shard commitments is
+                    // deduplicated — its opening binds its first listed
+                    // commitment this milestone (per-shard round
+                    // instantiation is M6).
+                    if !included.contains(&info.worker) {
+                        included.push(info.worker.clone());
+                    }
+                }
+            }
+            ensure!(!included.is_empty(), Error::<T>::NoOpeningParticipants);
+            let participants: BoundedVec<T::AccountId, T::MaxRoundParticipants> = included
+                .try_into()
+                .map_err(|_| Error::<T>::TooManyParticipants)?;
+            let (participant_count, dropped_count) =
+                (participants.len() as u32, dropped.len() as u32);
+            RoundParticipants::<T>::insert(task_id, participants);
+
+            Self::advance_phase(&mut state, RoundPhase::OpeningsVerified);
+            let (round_id, attempt) = (state.round_id, state.attempt);
+            Rounds::<T>::insert(task_id, state);
+            Self::deposit_event(Event::RoundOpeningsVerified {
+                task_id,
+                round_id,
+                attempt,
+                participants: participant_count,
+                dropped: dropped_count,
+            });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
@@ -778,6 +1248,16 @@ pub mod pallet {
             );
             let leader =
                 Self::round_leader(task_id, round_id, attempt).ok_or(Error::<T>::NoAggregators)?;
+            // M3: openings and the frozen participant set are bound to one
+            // round attempt; a new attempt/round restarts the pipeline
+            // (workers resubmit against the new seed). Bounded by the
+            // participant cap, plus slack for stale records.
+            let _ = RoundOpenings::<T>::clear_prefix(
+                task_id,
+                T::MaxRoundParticipants::get().saturating_mul(2),
+                None,
+            );
+            RoundParticipants::<T>::remove(task_id);
             let deadline = now.saturating_add(T::PhaseTimeoutBlocks::get().saturated_into());
             Rounds::<T>::insert(
                 task_id,
@@ -803,14 +1283,16 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Archive a deadline-expired attempt as `TimedOut` (history is
+        /// Archive a failed attempt (`TimedOut` on a deadline miss,
+        /// `Challenged` on an on-chain sketch mismatch; history is
         /// append-only, never overwritten), then either open the next
         /// attempt (`Retrying` semantics, leader rotated via the attempt
         /// bump) or close the round when attempts are exhausted.
-        fn timeout_attempt(
+        fn fail_attempt(
             task_id: TaskId,
             state: RoundStateOf<T>,
             now: BlockNumberFor<T>,
+            failure: RoundPhase,
         ) -> DispatchResult {
             AttemptHistory::<T>::try_mutate(task_id, state.round_id, |history| {
                 history
@@ -818,18 +1300,12 @@ pub mod pallet {
                         attempt: state.attempt,
                         leader: state.leader.clone(),
                         reached_phase: state.phase,
-                        final_phase: RoundPhase::TimedOut,
+                        final_phase: failure,
                         opened_at: state.opened_at,
                         closed_at: now,
                     })
                     .map_err(|_| Error::<T>::TooManyAttempts)
             })?;
-            Self::deposit_event(Event::RoundTimedOut {
-                task_id,
-                round_id: state.round_id,
-                attempt: state.attempt,
-                reached_phase: state.phase,
-            });
 
             if state.attempt >= T::MaxAttemptsPerRound::get() {
                 // Attempts exhausted: the round closes without an aggregate.

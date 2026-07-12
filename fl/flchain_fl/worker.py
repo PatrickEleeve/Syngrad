@@ -1189,9 +1189,12 @@ def _build_v2_update_metadata(
     sketch_seed: bytes | None = None,
     sketch_dim: int = 128,
     masked_payload: bytes | None = None,
+    chunk_size: int = 1024,
 ) -> dict[str, Any]:
     if not quantized_values:
         raise ValueError("quantized_values must not be empty")
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
     salts = salts or [os.urandom(16) for _ in quantized_values]
     if len(salts) != len(quantized_values):
         raise ValueError("salts and quantized_values must have the same length")
@@ -1223,6 +1226,17 @@ def _build_v2_update_metadata(
             "update_root": update_root,
             "masked_payload_hash": masked_payload_hash,
             "params_id": params_id,
+            # V2.1 (spec 12): opt this commitment into on-chain opening
+            # verification. payload_root stays None until the chunked
+            # payload root lands off-chain (chain accepts optional).
+            "vector_meta": {
+                "vector_len": len(quantized_values),
+                "chunk_count": max(
+                    1, -(-len(quantized_values) // chunk_size)
+                ),
+                "quantization_version": 1,
+                "payload_root": None,
+            },
         },
         "opening": opening,
         "update_root": update_root,

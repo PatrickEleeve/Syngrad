@@ -57,6 +57,103 @@ value.
    - dropout recovery met the survivor threshold,
    - pending audit failures are absent or already slashed.
 
+## V2.1 On-Chain Vector Binding (spec 12 / M3)
+
+V2.0 anchored `update_root` on-chain but only checked it structurally
+(non-zero); openings and the sketch audit lived in the aggregator. V2.1 moves
+opening verification and aggregate-sketch consistency on-chain. A commitment
+opts in by carrying `vector_meta` (new OPTIONAL SCALE field appended to
+`GradientCommitment`): `{vector_len: u32, chunk_count: u32,
+quantization_version: u16 (= 1), payload_root: Option<[u8;32]>}`.
+`payload_root` (Merkle root over ordered masked-payload chunk hashes) is
+optional until the off-chain aggregator produces it — today only the
+whole-payload `masked_payload_hash` exists (TODO M3 follow-up). Commitments
+without `vector_meta` are legacy V2.0 and keep the bonded-aggregator
+`record_epoch_sketch_status` path (deprecated).
+
+### Byte-level specification (locked; golden vectors:
+`fl/tests/vectors/v21_golden.json`, Rust twin in
+`chain/pallets/aggregation/src/tests.rs::v21_golden_vectors_match_python`)
+
+All hashes SHA-256 except the RoundContext hash (Substrate `blake2_256`).
+
+- **Coordinate leaf payload** (one leaf per coordinate of the FULL update
+  vector, `i = 0..vector_len-1`):
+  `i (u64 BE, 8B) ‖ value_i (i128 two's-complement BE, 16B) ‖
+   salt_len (u32 BE, 4B) ‖ salt_i`
+- **Merkle tree**: leaf = `H(0x00 ‖ payload_len (u64 BE, 8B) ‖ payload)`,
+  node = `H(0x01 ‖ left ‖ right)`, odd nodes pair with themselves; the empty
+  root is `H("flchain-v2-empty-merkle")`. `update_root` is the root over all
+  `vector_len` coordinate leaves. Paths verify bottom-up by leaf-index
+  parity.
+- **RoundContext hash** (unchanged from spec 11):
+  `blake2_256("FLCHAIN-ROUND-CTX-V1" ‖ SCALE(ctx))`.
+- **Opening seed**:
+  `H("flchain-v2.1-opening-seed" ‖ round_seed(32) ‖ ctx_hash(32))` with
+  `ctx_hash = RoundContext::hash` at `shard_id = 0` for the round's current
+  attempt. The round seed is the on-chain `finalize_seed` output — workers
+  cannot choose or predict the opened coordinates before their commitments
+  are on chain.
+- **Signed coordinates** (identical to the V2.0 off-chain derivation):
+  `d_k = H("flchain-v2-sketch-coordinate" ‖ seed ‖ k (u64 BE))`,
+  `index = u64BE(d_k[0..8]) mod vector_len` (duplicates skipped),
+  `sign = +1` iff `d_k[8] & 1 == 0`, until `min(sketch_dim, vector_len)`
+  distinct indices are chosen (on-chain the rejection loop is bounded by
+  `64·target + 64` iterations).
+- **Sketch domain**: contributions and sums live in Z_2^128, represented as
+  two's-complement `i128` with explicit wrapping add/neg. A worker's
+  contribution is `sign_k · value_k` in derivation order.
+- **Aggregate sketch hash** (unchanged domain from V2.0):
+  `H("flchain-v2-aggregate-sketch-v1" ‖ sum_k (i128 BE, 16B) …)`.
+
+### On-chain flow (aggregation pallet, spec 12)
+
+1. `SeedFinalized`: each worker with a verified V2.1 commitment calls
+   `submit_openings(task, openings)`. The chain derives the coordinate list
+   itself; entry `k` opens derived coordinate `k` as
+   `{value, salt, siblings}`. Checks: Merkle path against the commitment's
+   `update_root` (the leaf embeds the derived index, so an opening of any
+   other coordinate fails), `|value| <= sketch_config.max_l2_norm_quantized`
+   (quantization range), one opening set per account per attempt,
+   vector-length uniformity across the attempt.
+2. `close_openings(task, dropped)` (leader): every epoch commitment must
+   have a verified opening or be listed as dropped; openers cannot be
+   dropped (no censorship); participant set frozen; round →
+   `OpeningsVerified` (the reserved phase).
+3. `propose_aggregate` (leader, from `OpeningsVerified`): the chain sums the
+   frozen participants' contributions (wrapping i128) and hashes them; a
+   mismatch with the proposed `aggregate_sketch_hash` archives the attempt
+   as `Challenged` (objective evidence, leader rotates); a match reports
+   `Verified` sketch status per participant to the rewards pallet, replacing
+   `record_epoch_sketch_status` for V2.1 rounds.
+
+Limitation (M3): one opening set per ACCOUNT per round; an account holding
+several shard commitments binds only its first listed commitment (per-shard
+round instantiation is M6).
+
+### Sketch parameter admission (task creation, spec 12)
+
+Let `d = min(sketch_dim, vector_len)` be the number of uniformly derived
+opened coordinates. An adversary whose committed vector differs from the
+aggregated payload in a fraction `f` of coordinates escapes the opening
+audit with probability at most
+
+```text
+P_miss(f) <= (1 - f)^d
+```
+
+(conservative independent-sampling bound; the on-chain aggregate-sum
+equality additionally catches ANY net deviation at the opened coordinates
+deterministically). Chosen thresholds, enforced by task-registry at
+creation (`InvalidSketchConfig`):
+
+- `MIN_V2_SKETCH_DIM = 64 <= sketch_dim <= MAX_V2_SKETCH_DIM = 256`
+  (`d = 64` gives `P_miss <= 0.9^64 ≈ 1.2e-3` at `f = 10%`; 256 caps the
+  per-opening extrinsic size — must stay `<=` the aggregation pallet's
+  `MaxOpenedCoords`),
+- `sketch_dim <= opened_coords_per_round <= MAX_V2_OPENED_COORDS = 4096`
+  (the declared opening budget must cover the sketch audit).
+
 ## Security Semantics
 
 V2 uses precise claims:

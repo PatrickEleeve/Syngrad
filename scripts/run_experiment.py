@@ -375,11 +375,27 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
             round_state = _wait_for_open_round(chain, task_id)
             chain.close_commits(task_id)
             chain.finalize_seed(task_id)
+            # Spec 12 (M3): V2.1 commitments (vector_meta present) require
+            # on-chain coordinate openings before the proposal, and the
+            # proposed aggregate_sketch_hash must equal the chain's
+            # wrapping-i128 sum over the CHAIN-derived coordinates (not the
+            # aggregator's delayed-seed sketch, which lives in the
+            # transcript). All demo commitments are signed by the single
+            # funded account, so exactly one opening set (binding the first
+            # commitment, shard 0) is submitted.
+            chain_sketch_hash = bytes(anchor.aggregate_sketch_hash)
+            if hasattr(chain, "get_round_context_hash"):
+                chain_sketch_hash = _submit_chain_openings(
+                    chain,
+                    task_id,
+                    results[0].v2_update,
+                    sketch_dim=config.verification.sketch_dim,
+                )
             chain.propose_aggregate(
                 task_id,
                 participant_root=bytes(anchor.participant_set_hash),
                 transcript_root=bytes(anchor.transcript_hash),
-                aggregate_sketch_hash=bytes(anchor.aggregate_sketch_hash),
+                aggregate_sketch_hash=chain_sketch_hash,
                 checkpoint_cid=f"local-round-{round_index}",
                 da_manifest_hash=b"\x00" * 32,
             )
@@ -412,6 +428,48 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
             _settle_round(args, worker, chain, task_id, epoch)
         if args.round_interval > 0 and round_index < args.rounds:
             time.sleep(args.round_interval)
+
+
+def _submit_chain_openings(chain, task_id: int, v2_update, *, sketch_dim: int) -> bytes:
+    """Spec 12 (M3): submit the worker's V2.1 coordinate openings for the
+    chain-derived coordinates and freeze the participant set.
+
+    Returns the aggregate sketch hash the chain will recompute (the
+    wrapping-i128 sum of the submitted contributions), which the leader must
+    echo in ``propose_aggregate``."""
+    from flchain_fl.sketch import (
+        aggregate_sketch_hash,
+        coordinate_merkle_proof,
+        derive_opening_seed,
+        derive_signed_coordinates,
+        wrap_i128,
+    )
+
+    state = chain.get_round(task_id)
+    raw_seed = state.get("seed")
+    if isinstance(raw_seed, str):
+        seed = bytes.fromhex(raw_seed.replace("0x", ""))
+    else:
+        seed = bytes(raw_seed or b"")
+    ctx_hash = chain.get_round_context_hash(task_id, 0)
+    opening_seed = derive_opening_seed(seed, ctx_hash)
+
+    values = [int(value) for value in v2_update["quantized_values"]]
+    salts = [bytes(salt) for salt in v2_update["salts"]]
+    count = min(int(sketch_dim), len(values))
+    coords = derive_signed_coordinates(opening_seed, len(values), count)
+    openings = [
+        {
+            "value": values[coord.index],
+            "salt": salts[coord.index],
+            "siblings": coordinate_merkle_proof(values, salts, coord.index),
+        }
+        for coord in coords
+    ]
+    chain.submit_openings(task_id, openings)
+    chain.close_openings(task_id)
+    sketch = [wrap_i128(coord.sign * values[coord.index]) for coord in coords]
+    return aggregate_sketch_hash(sketch)
 
 
 def _wait_for_open_round(chain, task_id: int, timeout: float = 120.0):

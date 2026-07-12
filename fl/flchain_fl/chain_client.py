@@ -34,7 +34,13 @@ class TaskRecord:
 
 #: Phases of the on-chain aggregation-round state machine mirrored by the
 #: in-memory client (chain/pallets/aggregation, spec 11).
-_LIVE_ROUND_PHASES = ("Open", "CommitClosed", "SeedFinalized", "Attesting")
+_LIVE_ROUND_PHASES = (
+    "Open",
+    "CommitClosed",
+    "SeedFinalized",
+    "OpeningsVerified",
+    "Attesting",
+)
 _TERMINAL_ROUND_PHASES = ("Finalized", "Settled", "Closed")
 
 
@@ -177,6 +183,38 @@ class InMemoryChainClient:
         state["phase"] = "SeedFinalized"
         return "seed_finalized"
 
+    def submit_openings(
+        self,
+        task_id: int,
+        openings: list[dict[str, Any]],
+        *,
+        worker_id: str = "in-memory-worker",
+    ) -> str:
+        """In-memory mirror of the spec-12 V2.1 `submit_openings` extrinsic.
+
+        The in-memory client has no fl-pow commitment registry, so Merkle
+        verification is not replayed here; it records the opening set while
+        the round is `SeedFinalized` (phase gating mirrors the chain)."""
+        state = self._round_in_phase(task_id, "SeedFinalized")
+        recorded = state.setdefault("openings", {})
+        if worker_id in recorded:
+            raise ValueError(f"duplicate opening for worker {worker_id}")
+        recorded[worker_id] = [dict(entry) for entry in openings]
+        return "openings_submitted"
+
+    def close_openings(self, task_id: int, dropped: list[str] | None = None) -> str:
+        """In-memory mirror of `close_openings`:
+        `SeedFinalized -> OpeningsVerified` with a frozen participant set."""
+        state = self._round_in_phase(task_id, "SeedFinalized")
+        openings = state.get("openings", {})
+        dropped = list(dropped or [])
+        for worker_id in dropped:
+            if worker_id in openings:
+                raise ValueError(f"cannot drop worker {worker_id} with a verified opening")
+        state["participants"] = sorted(openings)
+        state["phase"] = "OpeningsVerified"
+        return "openings_verified"
+
     def propose_aggregate(
         self,
         task_id: int,
@@ -187,7 +225,20 @@ class InMemoryChainClient:
         checkpoint_cid: bytes | str = b"",
         da_manifest_hash: bytes = b"\x00" * 32,
     ) -> str:
-        state = self._round_in_phase(task_id, "SeedFinalized")
+        # V2.1 rounds propose from OpeningsVerified; the legacy V2.0 skip
+        # proposes straight from SeedFinalized (mirrors the chain, which
+        # additionally gates the skip on commitment metadata).
+        if not self.aggregator_bonded:
+            raise PermissionError("aggregator is not bonded")
+        self._require_task(task_id)
+        state = self.rounds.get(int(task_id))
+        if state is None:
+            raise ValueError(f"no round exists for task {task_id}")
+        if state["phase"] not in ("SeedFinalized", "OpeningsVerified"):
+            raise ValueError(
+                f"phase mismatch for task {task_id}: expected SeedFinalized or "
+                f"OpeningsVerified, round is {state['phase']}"
+            )
         cid = checkpoint_cid.encode() if isinstance(checkpoint_cid, str) else bytes(checkpoint_cid)
         state["proposal"] = {
             "participant_root": bytes(participant_root),
@@ -386,7 +437,7 @@ class SubstrateRPCClient:
     #: Oldest runtime spec_version this client supports (spec 11 replaced the
     #: TaskRegistry round-anchoring calls with the Aggregation pallet's round
     #: state machine — this client only speaks the Aggregation flow).
-    MIN_SUPPORTED_SPEC_VERSION = 11
+    MIN_SUPPORTED_SPEC_VERSION = 12
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(os.getenv("CHAIN_MIN_SPEC_VERSION", str(self.MIN_SUPPORTED_SPEC_VERSION)))
@@ -463,7 +514,7 @@ class SubstrateRPCClient:
         quantization_bits: int = 24,
         max_l2_norm: float = 10.0,
         sketch_dim: int = 128,
-        opened_coords_per_round: int = 32,
+        opened_coords_per_round: int = 128,
         min_worker_stake: int = 1_000,
         reward_budget: int = 10_000,
     ) -> str:
@@ -822,8 +873,17 @@ class SubstrateRPCClient:
         checkpoint_cid: bytes | str = b"",
         da_manifest_hash: bytes = b"\x00" * 32,
     ) -> str:
-        """Round-leader transition `SeedFinalized -> Attesting`: anchor the
-        aggregate proposal (supersedes the removed ``record_round``)."""
+        """Round-leader transition to `Attesting`: anchor the aggregate
+        proposal (supersedes the removed ``record_round``).
+
+        Spec 12 / M3: for V2.1 rounds this must be called from
+        ``OpeningsVerified`` (after ``close_openings``) and the chain checks
+        ``aggregate_sketch_hash`` against the wrapping-i128 sum of the
+        participants' verified opening contributions
+        (``flchain_fl.sketch.aggregate_sketch_hash``); a mismatch archives
+        the attempt as ``Challenged`` and rotates the leader. Legacy V2.0
+        rounds (commitments without vector metadata) still propose straight
+        from ``SeedFinalized``."""
         cid = checkpoint_cid.encode() if isinstance(checkpoint_cid, str) else bytes(checkpoint_cid)
         call = self._substrate.compose_call(
             call_module="Aggregation",
@@ -860,6 +920,57 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
+    def submit_openings(
+        self,
+        task_id: int,
+        openings: list[dict[str, Any]],
+    ) -> str:
+        """Worker-signed V2.1 coordinate openings (spec 12 / M3), while the
+        round is ``SeedFinalized``.
+
+        ``openings`` is an ordered list (derivation order — entry ``k`` opens
+        derived coordinate ``k``) of dicts::
+
+            {"value": int (signed i128),
+             "salt": bytes,
+             "siblings": [bytes32, ...]}  # bottom-up Merkle path
+
+        The chain derives the opened coordinate indices itself from
+        ``sha256(OPENING_SEED_DOMAIN ‖ round_seed ‖ RoundContext.hash(shard 0))``
+        (see ``flchain_fl.sketch.derive_opening_seed``), so the indices are
+        never submitted."""
+        call = self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function="submit_openings",
+            call_params={
+                "task_id": task_id,
+                "openings": [
+                    {
+                        "value": int(entry["value"]),
+                        "salt": list(bytes(entry["salt"])),
+                        "siblings": [
+                            list(_normalize_hash32(node)) for node in entry["siblings"]
+                        ],
+                    }
+                    for entry in openings
+                ],
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def close_openings(self, task_id: int, dropped: list[str] | None = None) -> str:
+        """Round-leader transition ``SeedFinalized -> OpeningsVerified``
+        (spec 12 / M3): freezes the participant set. Every verified V2.1
+        commitment of the epoch must have a verified opening or appear in
+        ``dropped`` (SS58 addresses); a worker with a verified opening
+        cannot be dropped."""
+        call = self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function="close_openings",
+            call_params={"task_id": task_id, "dropped": list(dropped or [])},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
     def set_round_interval(self, task_id: int, interval_blocks: int) -> str:
         """Set the task's round cadence (task creator or Root only)."""
         call = self._substrate.compose_call(
@@ -880,6 +991,50 @@ class SubstrateRPCClient:
         record = dict(state)
         record["phase"] = _round_phase_value(record.get("phase"))
         return record
+
+    def get_round_context_hash(self, task_id: int, shard_id: int = 0) -> bytes:
+        """Reconstruct the aggregation pallet's `RoundContext::hash` for the
+        task's CURRENT round attempt (spec 12 / M3).
+
+        Byte-for-byte mirror of
+        `flchain_aggregation::Pallet::round_context(task_id, shard_id).hash()`
+        — see `flchain_fl.round_context`. The V2.1 opening-coordinate seed
+        uses ``shard_id = 0``."""
+        from .round_context import RoundContext
+
+        state = self.get_round(task_id)
+        if state is None:
+            raise LookupError(f"no aggregation round exists for task {task_id}")
+        task = self._query_value("TaskRegistry", "Tasks", [task_id])
+        if task is None:
+            raise LookupError(f"task {task_id} not found on chain")
+        task = dict(task)
+        sketch_config = task.get("sketch_config") or {}
+        params_id = (
+            bytes(_normalize_hash32(sketch_config["params_id"]))
+            if sketch_config.get("params_id") is not None
+            else b"\x00" * 32
+        )
+        genesis_hex = self._retry_rpc(
+            "get_block_hash", lambda: self._substrate.get_block_hash(0)
+        )
+        protocol_version = int(
+            self._substrate.get_constant("Aggregation", "FlProtocolVersion").value
+        )
+        ctx = RoundContext(
+            protocol_version=protocol_version,
+            genesis_hash=bytes.fromhex(str(genesis_hex).replace("0x", "")),
+            task_id=int(task_id),
+            round_id=int(state["round_id"]),
+            attempt=int(state["attempt"]),
+            shard_id=int(shard_id),
+            model_hash=bytes(_normalize_hash32(task["model_hash"])),
+            params_id=params_id,
+            verification_profile=_verification_profile_value(
+                _round_phase_value(task.get("verification_profile", "V2Sketch"))
+            ),
+        )
+        return ctx.hash()
 
     def get_canonical_checkpoint(self, task_id: int) -> dict[str, Any] | None:
         """Canonical checkpoint pointer (updated ONLY on round Finalized):
@@ -1142,6 +1297,7 @@ class SubstrateRPCClient:
                 payload.get("masked_payload_hash", b"\x00" * 32)
             ),
             "params_id": list(_hash32_bytes(payload.get("params_id", b"\x00" * 32))),
+            "vector_meta": _encode_vector_meta(payload.get("vector_meta")),
         }
 
     def _submit_call(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
@@ -1559,6 +1715,30 @@ def _hex_or_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:
     if isinstance(value, str) and all(c in "0123456789abcdef" for c in value.lower()) and len(value) == 64:
         return list(bytes.fromhex(value))
     return _normalize_hash32(value)
+
+
+#: V2.1 quantization-scheme version (must match
+#: `flchain_fl_pow::V21_QUANTIZATION_VERSION` on-chain).
+V21_QUANTIZATION_VERSION = 1
+
+
+def _encode_vector_meta(meta: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Encode the optional V2.1 `vector_meta` commitment field (spec 12).
+
+    ``None`` keeps legacy V2.0 semantics (no on-chain openings)."""
+    if meta is None:
+        return None
+    payload_root = meta.get("payload_root")
+    return {
+        "vector_len": int(meta["vector_len"]),
+        "chunk_count": int(meta["chunk_count"]),
+        "quantization_version": int(
+            meta.get("quantization_version", V21_QUANTIZATION_VERSION)
+        ),
+        "payload_root": (
+            list(_hash32_bytes(payload_root)) if payload_root is not None else None
+        ),
+    }
 
 
 def _runtime_square_proof(square_proof: Any) -> dict[str, Any]:

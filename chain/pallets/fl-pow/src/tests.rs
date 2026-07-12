@@ -21,8 +21,9 @@ use crate::{
     AuditRequestData, AuxiliaryCommitmentPayloadData, EpochSubmissionRange, GradientCommitment,
     GradientCommitmentData, IntegerCommitmentPayloadData, ModProofPayloadData, PendingAudits,
     PublicParamsPayload, PublicParamsPayloadData, RangeProofPayloadData, SquareProofPayloadData,
-    VerificationContext, VerificationError, VrfOutputData, WorkerRecord, adjust_difficulty,
-    construct_vrf_input, derive_vrf_output, encode_vrf_proof, verify_commitment,
+    VerificationContext, VerificationError, VectorCommitmentMetaData, VrfOutputData,
+    WorkerRecord, adjust_difficulty, construct_vrf_input, derive_vrf_output, encode_vrf_proof,
+    verify_commitment,
 };
 use flchain_dpos::EpochObserver;
 use sp_core::{
@@ -149,7 +150,7 @@ fn v2_sketch_config() -> SketchConfig {
         quantization_bits: 24,
         max_l2_norm_quantized: 10 * (1u128 << 24),
         sketch_dim: 128,
-        opened_coords_per_round: 32,
+        opened_coords_per_round: 128,
         params_id: [7u8; 32],
         min_worker_stake: 1_000,
     }
@@ -299,6 +300,7 @@ fn encode_commitment(
             .sketch_config
             .map(|config| config.params_id)
             .unwrap_or([0u8; 32]),
+        vector_meta: None,
     }
 }
 
@@ -391,6 +393,7 @@ fn encode_bounded_commitment<Name, Primes>(
             .sketch_config
             .map(|config| config.params_id)
             .unwrap_or([0u8; 32]),
+        vector_meta: None,
     }
 }
 
@@ -641,6 +644,7 @@ fn pallet_verifies_and_stores_commitments() {
             update_root: [0u8; 32],
             masked_payload_hash: [0u8; 32],
             params_id: [0u8; 32],
+            vector_meta: None,
         };
 
         assert_ok!(FlPow::submit_commitment(
@@ -997,6 +1001,7 @@ fn epoch_transition_updates_current_difficulty() {
             update_root: [0u8; 32],
             masked_payload_hash: [0u8; 32],
             params_id: [0u8; 32],
+            vector_meta: None,
         };
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
@@ -1140,6 +1145,7 @@ fn duplicate_submission_is_rejected() {
             update_root: [0u8; 32],
             masked_payload_hash: [0u8; 32],
             params_id: [0u8; 32],
+            vector_meta: None,
         };
 
         assert_ok!(FlPow::submit_commitment(
@@ -1330,6 +1336,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
                 update_root: [0u8; 32],
                 masked_payload_hash: [0u8; 32],
                 params_id: [0u8; 32],
+                vector_meta: None,
             };
             FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment)
         };
@@ -1429,5 +1436,137 @@ fn prune_audit_results_reclaims_slots_for_settled_epochs() {
         // Untouched tasks are unaffected.
         assert_ok!(FlPow::prune_audit_results(RuntimeOrigin::root(), 7, 100));
         assert_eq!(FlPow::audit_results(7).len(), 0);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// M3 (spec 12): V2.1 vector-commitment metadata validation
+// ---------------------------------------------------------------------------
+
+fn v21_meta() -> VectorCommitmentMetaData {
+    VectorCommitmentMetaData {
+        vector_len: 8,
+        chunk_count: 2,
+        quantization_version: crate::V21_QUANTIZATION_VERSION,
+        payload_root: None,
+    }
+}
+
+/// A V2 task + fully valid commitment pair for pure `verify_commitment`
+/// tests of the V2.1 metadata surface.
+fn v2_verify_fixture() -> (
+    PublicParams,
+    TrainingTask,
+    GradientCommitment,
+    VerificationContext,
+    PublicParamsPayload,
+) {
+    let params = PublicParams::demo(4, 3);
+    let mut task = task(&params);
+    task.verification_profile = VerificationProfile::V2Sketch;
+    task.sketch_config = Some(v2_sketch_config());
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    let mut commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    commitment.update_root = [8u8; 32];
+    commitment.masked_payload_hash = [9u8; 32];
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        ..VerificationContext::default()
+    };
+    let mut payload = encode_public_params(&params);
+    payload.params_id = v2_sketch_config().params_id;
+    (params, task, commitment, context, payload)
+}
+
+#[test]
+fn v21_vector_meta_accepted_when_valid() {
+    let (_params, task, mut commitment, context, payload) = v2_verify_fixture();
+    // Legacy V2.0 (no metadata) stays valid.
+    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+    // Valid V2.1 metadata is accepted, with or without a payload root.
+    commitment.vector_meta = Some(v21_meta());
+    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+    commitment.vector_meta = Some(VectorCommitmentMetaData {
+        payload_root: Some([5u8; 32]),
+        ..v21_meta()
+    });
+    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+}
+
+#[test]
+fn v21_vector_meta_rejects_malformed_fields() {
+    let (_params, task, commitment, context, payload) = v2_verify_fixture();
+    let cases = [
+        VectorCommitmentMetaData {
+            vector_len: 0,
+            ..v21_meta()
+        },
+        VectorCommitmentMetaData {
+            chunk_count: 0,
+            ..v21_meta()
+        },
+        VectorCommitmentMetaData {
+            chunk_count: 9, // > vector_len
+            ..v21_meta()
+        },
+        VectorCommitmentMetaData {
+            quantization_version: crate::V21_QUANTIZATION_VERSION + 1,
+            ..v21_meta()
+        },
+        VectorCommitmentMetaData {
+            payload_root: Some([0u8; 32]),
+            ..v21_meta()
+        },
+    ];
+    for meta in cases {
+        let mut tampered = commitment.clone();
+        tampered.vector_meta = Some(meta);
+        assert_eq!(
+            verify_commitment(&tampered, &task, &payload, &context).unwrap_err(),
+            VerificationError::VectorMetaInvalid,
+        );
+    }
+}
+
+#[test]
+fn v21_vector_meta_rejected_on_v1_commitments() {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params); // V1Norm
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    let mut commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    commitment.vector_meta = Some(v21_meta());
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        ..VerificationContext::default()
+    };
+    assert_eq!(
+        verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
+            .unwrap_err(),
+        VerificationError::VectorMetaInvalid,
+    );
+}
+
+#[test]
+fn v2_commitment_bindings_expose_v21_metadata() {
+    // Pure storage-shape test via the runtime-facing helper: verified
+    // commitments surface (worker, shard, update_root, vector_len).
+    new_test_ext().execute_with(|| {
+        assert!(crate::pallet::Pallet::<Test>::v2_commitment_bindings(0, 1).is_empty());
     });
 }

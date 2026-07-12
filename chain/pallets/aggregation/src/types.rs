@@ -208,6 +208,62 @@ pub struct RoundOutcomeData<AccountId, BlockNumber, Cid> {
     pub task_epoch: Option<u32>,
 }
 
+/// One opened coordinate of a V2.1 vector commitment (M3).
+///
+/// The coordinate INDEX is intentionally absent: the chain derives the
+/// opened indices itself from the finalized round seed + `RoundContext`
+/// (see `binding::derive_signed_coordinates`), so a worker cannot choose
+/// which coordinates to open. Entries must be submitted in derivation
+/// order; entry `k` is verified against derived coordinate `k`.
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct CoordinateOpeningData<Salt, Siblings> {
+    /// Signed quantized update value at the derived coordinate
+    /// (two's-complement i128 — the fixed V2.1 integer domain).
+    pub value: i128,
+    /// Per-coordinate salt from the committed leaf
+    /// `H(index ‖ value ‖ salt_len ‖ salt)`.
+    pub salt: Salt,
+    /// Merkle path (bottom-up sibling hashes) to the commitment's
+    /// `update_root`.
+    pub siblings: Siblings,
+}
+
+/// Verified opening record stored per `(task, worker)` for the CURRENT
+/// round attempt (superseded records are overwritten on resubmission for a
+/// newer attempt and cleared when a new attempt/round opens).
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct OpeningRecordData<Sketch> {
+    pub round_id: RoundId,
+    pub attempt: u32,
+    pub shard_index: u16,
+    /// Committed vector length (from the fl-pow V2.1 commitment metadata);
+    /// all openings of one round attempt must agree on it.
+    pub vector_len: u32,
+    /// This worker's sketch contribution: `sign_k * value_k` at each derived
+    /// coordinate, in derivation order (i128 wrapping domain).
+    pub sketch: Sketch,
+}
+
 /// Domain-separation prefix for [`RoundContext::hash`]. Version-bump the
 /// suffix on any layout change of `RoundContext`.
 pub const ROUND_CONTEXT_DOMAIN: &[u8; 20] = b"FLCHAIN-ROUND-CTX-V1";

@@ -68,6 +68,70 @@ def sketch_vector(values: Sequence[int], seed: bytes, count: int) -> list[int]:
     return [coord.sign * int(values[coord.index]) for coord in coords]
 
 
+#: V2.1 fixed integer domain: sketch arithmetic is defined over Z_2^128 in
+#: two's-complement (i128) representation. Sums wrap explicitly so Rust
+#: (`i128::wrapping_add`) and Python produce identical bytes.
+I128_MODULUS = 1 << 128
+I128_MAX = (1 << 127) - 1
+
+#: Domain prefix of the V2.1 opening-coordinate seed (see docs/V2_DESIGN.md,
+#: "V2.1 on-chain vector binding"). Must match
+#: `chain/pallets/aggregation/src/types.rs::OPENING_SEED_DOMAIN`.
+OPENING_SEED_DOMAIN = b"flchain-v2.1-opening-seed"
+
+#: Domain prefix of the aggregate-sketch hash (unchanged from the off-chain
+#: V2 aggregator; the chain reuses it byte-for-byte).
+AGGREGATE_SKETCH_DOMAIN = b"flchain-v2-aggregate-sketch-v1"
+
+
+def wrap_i128(value: int) -> int:
+    """Reduce an integer into the signed 128-bit (two's complement) domain."""
+    value %= I128_MODULUS
+    if value > I128_MAX:
+        value -= I128_MODULUS
+    return value
+
+
+def derive_opening_seed(round_seed: bytes, round_ctx_hash: bytes) -> bytes:
+    """V2.1 opening-coordinate seed: binds the on-chain round seed to the
+    round-attempt domain so opened indices are unique per (task, round,
+    attempt, model, params, chain).
+
+    ``sha256(OPENING_SEED_DOMAIN ‖ round_seed(32) ‖ round_ctx_hash(32))``
+    where ``round_ctx_hash`` is the aggregation pallet's `RoundContext::hash`
+    computed with ``shard_id = 0`` (the opening domain is task-level)."""
+    if len(round_seed) != 32:
+        raise ValueError("round_seed must be 32 bytes")
+    if len(round_ctx_hash) != 32:
+        raise ValueError("round_ctx_hash must be 32 bytes")
+    return hashlib.sha256(OPENING_SEED_DOMAIN + round_seed + round_ctx_hash).digest()
+
+
+def aggregate_sketch_hash(values: Sequence[int]) -> bytes:
+    """Canonical hash of an aggregate sketch vector (V2 domain, V2.1 wraps
+    each entry into i128 first): ``sha256(domain ‖ value_i as 16B BE signed)``."""
+    hasher = hashlib.sha256()
+    hasher.update(AGGREGATE_SKETCH_DOMAIN)
+    for value in values:
+        hasher.update(wrap_i128(int(value)).to_bytes(16, "big", signed=True))
+    return hasher.digest()
+
+
+def aggregate_sketches_wrapped(sketches: Iterable[Sequence[int]]) -> list[int]:
+    """Elementwise sum in the fixed i128 domain (explicit wrap-around),
+    matching the on-chain `i128::wrapping_add` semantics byte-for-byte."""
+    total: list[int] | None = None
+    for sketch in sketches:
+        if total is None:
+            total = [wrap_i128(int(value)) for value in sketch]
+            continue
+        if len(sketch) != len(total):
+            raise ValueError("all sketches must have the same length")
+        for index, value in enumerate(sketch):
+            total[index] = wrap_i128(total[index] + int(value))
+    return total or []
+
+
 def aggregate_sketches(sketches: Iterable[Sequence[int]]) -> list[int]:
     total: list[int] | None = None
     for sketch in sketches:

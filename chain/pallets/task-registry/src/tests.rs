@@ -62,7 +62,7 @@ fn v2_sketch_config() -> SketchConfig {
         quantization_bits: 24,
         max_l2_norm_quantized: 10 * (1u128 << 24),
         sketch_dim: 128,
-        opened_coords_per_round: 32,
+        opened_coords_per_round: 128,
         params_id: [7u8; 32],
         min_worker_stake: 1_000,
     }
@@ -197,7 +197,7 @@ fn pallet_accepts_v2_sketch_tasks_with_complete_config() {
             task.sketch_config
                 .expect("sketch config")
                 .opened_coords_per_round,
-            32
+            128
         );
     });
 }
@@ -782,3 +782,56 @@ fn task_lifecycle_calls_accept_creator_or_root_only() {
     });
 }
 
+
+#[test]
+fn pallet_rejects_weak_v2_sketch_parameters() {
+    // M3 admission bounds (docs/V2_DESIGN.md "Sketch parameter admission"):
+    // P_miss(f) <= (1 - f)^min(sketch_dim, vector_len) demands sketch_dim in
+    // [MIN_V2_SKETCH_DIM, MAX_V2_SKETCH_DIM] and an opening budget covering
+    // the sketch audit.
+    new_test_ext().execute_with(|| {
+        let base = v2_sketch_config();
+        let weak_configs = [
+            SketchConfig {
+                sketch_dim: crate::MIN_V2_SKETCH_DIM - 1,
+                opened_coords_per_round: 128,
+                ..base
+            },
+            SketchConfig {
+                sketch_dim: crate::MAX_V2_SKETCH_DIM + 1,
+                opened_coords_per_round: crate::MAX_V2_SKETCH_DIM + 1,
+                ..base
+            },
+            // Opening budget below the sketch audit width.
+            SketchConfig {
+                sketch_dim: 128,
+                opened_coords_per_round: 127,
+                ..base
+            },
+            SketchConfig {
+                opened_coords_per_round: crate::MAX_V2_OPENED_COORDS + 1,
+                ..base
+            },
+        ];
+        for config in weak_configs {
+            assert_noop!(
+                TaskRegistry::create_task(
+                    RuntimeOrigin::signed(CREATOR),
+                    CreateTaskParams {
+                        epoch: 5,
+                        model_name: BoundedVec::try_from(b"v2-gpt".to_vec()).expect("model name"),
+                        parameter_count: 1_000_000,
+                        num_shards: 2,
+                        model_hash: [4u8; 32],
+                        min_train_steps: 50,
+                        crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
+                        verification_profile: VerificationProfile::V2Sketch,
+                        sketch_config: Some(config),
+                    },
+                    BUDGET,
+                ),
+                crate::Error::<Test>::InvalidSketchConfig
+            );
+        }
+    });
+}

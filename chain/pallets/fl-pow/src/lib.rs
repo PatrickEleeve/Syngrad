@@ -23,8 +23,8 @@ pub use types::{
     AuditSelectionData, AuxiliaryCommitmentPayloadData, GradientCommitment, GradientCommitmentData,
     IntegerCommitmentPayload, IntegerCommitmentPayloadData, ModProofPayload, ModProofPayloadData,
     NO_BASELINE_STD_SENTINEL, PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload,
-    RangeProofPayloadData, SquareProofPayloadData, VerificationContext, VerificationOutcome,
-    VrfOutput, VrfOutputData, WorkerRecord,
+    RangeProofPayloadData, SquareProofPayloadData, V21_QUANTIZATION_VERSION, VerificationContext,
+    VerificationOutcome, VectorCommitmentMetaData, VrfOutput, VrfOutputData, WorkerRecord,
 };
 pub(crate) use verification::validate_public_params_payload;
 pub use verification::{VerificationError, verify_commitment};
@@ -410,6 +410,10 @@ pub mod pallet {
         SketchMetadataMissing,
         SketchMetadataInvalid,
         ParamsIdMismatch,
+        /// V2.1 vector metadata is malformed (zero vector_len/chunk_count,
+        /// unknown quantization version, zero payload_root, or metadata on a
+        /// V1 commitment).
+        VectorMetaInvalid,
         EpochMismatch,
         TaskNotAssigned,
         WorkerNotAssigned,
@@ -939,6 +943,7 @@ pub mod pallet {
                 VerificationError::SketchMetadataMissing => Error::<T>::SketchMetadataMissing,
                 VerificationError::SketchMetadataInvalid => Error::<T>::SketchMetadataInvalid,
                 VerificationError::ParamsIdMismatch => Error::<T>::ParamsIdMismatch,
+                VerificationError::VectorMetaInvalid => Error::<T>::VectorMetaInvalid,
                 VerificationError::EpochMismatch => Error::<T>::EpochMismatch,
                 VerificationError::InsufficientSteps => Error::<T>::InsufficientSteps,
                 VerificationError::UnknownShard => Error::<T>::UnknownShard,
@@ -954,6 +959,33 @@ pub mod pallet {
                 VerificationError::VrfKeyMissing => Error::<T>::VrfKeyMissing,
                 VerificationError::VrfProofInvalid => Error::<T>::VrfProofInvalid,
             }
+        }
+
+        /// V2 commitment bindings for `(task, epoch)` (M3): one entry per
+        /// verified `V2Sketch` commitment —
+        /// `(worker, shard_index, update_root, Some(vector_len) if V2.1)`.
+        /// Consumed by the aggregation pallet's opening verification through
+        /// the runtime-wired `V2CommitmentProvider` adapter.
+        pub fn v2_commitment_bindings(
+            task_id: flchain_task_registry::TaskId,
+            epoch: u32,
+        ) -> Vec<(T::AccountId, u16, [u8; 32], Option<u32>)> {
+            VerifiedCommitments::<T>::get(task_id)
+                .iter()
+                .filter(|commitment| {
+                    commitment.epoch == epoch
+                        && commitment.verification_profile
+                            == flchain_task_registry::VerificationProfile::V2Sketch
+                })
+                .map(|commitment| {
+                    (
+                        commitment.worker.clone(),
+                        commitment.shard_index,
+                        commitment.update_root,
+                        commitment.vector_meta.map(|meta| meta.vector_len),
+                    )
+                })
+                .collect()
         }
 
         fn epoch_round_time_ms(epoch: u32) -> Option<u64> {

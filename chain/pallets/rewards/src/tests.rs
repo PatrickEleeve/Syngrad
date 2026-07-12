@@ -675,3 +675,27 @@ fn settle_epoch_rewards_batch_processes_only_requested_limit() {
         assert_eq!(Rewards::last_settled_epoch(), 1);
     });
 }
+
+#[test]
+fn note_epoch_sketch_verified_settles_v21_contributor_without_aggregator_report() {
+    // M3 (spec 12): the on-chain openings + sketch check write Verified
+    // directly (via the aggregation pallet's SketchStatusNotifier runtime
+    // adapter) — no bonded-aggregator record_epoch_sketch_status needed.
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 90, true);
+        mark_round_finalized(task, 1);
+
+        Rewards::note_epoch_sketch_verified(1, &7);
+        // Idempotent: a second report is a no-op.
+        Rewards::note_epoch_sketch_verified(1, &7);
+        assert_eq!(
+            Rewards::epoch_sketch_status(1, 7),
+            Some(SketchVerificationStatus::Verified),
+        );
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(RuntimeOrigin::root(), 1, 8));
+        assert!(Rewards::reward_balances(7) > 0);
+        assert_eq!(Rewards::slash_count(7), 0);
+    });
+}
