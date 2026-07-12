@@ -52,7 +52,7 @@ safer RPC defaults.
 | `privacy/` — VSS, NIZK, modular secure aggregation, DP | Done | 69 (incl. VSS + Boudot `R_range`/`R_mod` + secure-agg round-trips) |
 | `chain/pallets/fl-pow/` — FRAME pallet, on-chain NIZK verification | Done | 17 |
 | `chain/pallets/task-registry/` — task lifecycle, shard scheduler | Done | 15 |
-| `chain/pallets/rewards/` — Shapley weights, slashing, reputation | Done | 17 |
+| `chain/pallets/rewards/` — ContributionWeights (Shapley-style), slashing, reputation | Done | 32 |
 | `chain/pallets/dpos/` — DPoS pallet, election, rotation, genesis seeding, benchmark-ready weights | Done | 21 (+5 pallet benchmarks under `runtime-benchmarks`) |
 | `chain/runtime/` — `construct_runtime!`, runtime APIs, WASM blob | Done | 6 |
 | `chain/node/` — Substrate node binary (Aura / DPoS-gated dev authoring) | Done | — |
@@ -142,7 +142,7 @@ chain/
   pallets/
     fl-pow/                    On-chain gradient commitment verification
     task-registry/             Training task lifecycle & shard assignment
-    rewards/                   Shapley rewards, escalating slashing, EMA reputation
+    rewards/                   ContributionWeight rewards (Shapley-style), escalating slashing, EMA reputation
     dpos/                      Delegate election & slot rotation pallet
 fl/                            Python: FL worker, VSS prover, aggregator, DP, quantizer
 proto/                         Protobuf message definitions

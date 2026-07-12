@@ -11,7 +11,7 @@ use sp_runtime::Perbill;
 
 use crate::{
     ContributionScore, DEFAULT_REPUTATION, SketchVerificationStatus, SlashReason,
-    approximate_shapley_weights,
+    contribution_weights,
 };
 use pallet_fl_pow::FlPowObserver;
 use pallet_task_registry::{CreateTaskParams, VerificationProfile};
@@ -118,16 +118,41 @@ fn mark_round_finalized(task_id: u64, epoch: u32) {
     });
 }
 
+std::thread_local! {
+    /// (task_id, epoch) -> committee-median loss delta (what the aggregation
+    /// pallet's `epoch_round_loss_delta` answers in the real runtime).
+    static ROUND_LOSS: std::cell::RefCell<std::collections::BTreeMap<(u64, u32), i32>> =
+        std::cell::RefCell::new(std::collections::BTreeMap::new());
+}
+
+/// Mock of the aggregation pallet's committee loss-delta source (spec 14).
+pub struct TestRoundLoss;
+impl crate::RoundLossProvider for TestRoundLoss {
+    fn loss_delta_milli(task_id: u64, epoch: u32) -> Option<i32> {
+        ROUND_LOSS.with(|map| map.borrow().get(&(task_id, epoch)).copied())
+    }
+}
+
+fn set_round_loss(task_id: u64, epoch: u32, delta_milli: i32) {
+    ROUND_LOSS.with(|map| {
+        map.borrow_mut().insert((task_id, epoch), delta_milli);
+    });
+}
+
 impl crate::Config for Test {
     type MaxRewardRecipients = ConstU32<8>;
     type MaxSlashHistory = ConstU32<4>;
     type Currency = Balances;
     type BaseRewardPerCommitment = ConstU128<100>;
     type RoundFinalized = TestRoundFinalized;
+    type MaxSamplesPerCommitment = ConstU32<4_096>;
+    type MaxLossDeltaMilli = ConstU32<1_000>;
+    type RoundLoss = TestRoundLoss;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
     FINALIZED_ROUNDS.with(|set| set.borrow_mut().clear());
+    ROUND_LOSS.with(|map| map.borrow_mut().clear());
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .expect("mock storage");
@@ -252,54 +277,345 @@ fn slash_burns_reserved_worker_bond_even_with_zero_reward_balance() {
     });
 }
 
+/// A ContributionScore with neutral spec-14 multiplier inputs (no audits,
+/// full reliability, zero loss delta).
+fn base_score(
+    account: u64,
+    total_samples: u32,
+    total_steps: u32,
+    commitment_count: u32,
+    shard_coverage: u32,
+    quality_score: u32,
+) -> ContributionScore<u64> {
+    ContributionScore {
+        account,
+        total_samples,
+        total_steps,
+        commitment_count,
+        shard_coverage,
+        quality_score,
+        audit_passes: 0,
+        audit_failures: 0,
+        reliability_bps: 10_000,
+        loss_delta_milli: 0,
+    }
+}
+
+/// Loss-delta clip bound used by the pure weight tests (mirrors the mock
+/// Config's `MaxLossDeltaMilli`).
+const MAX_LOSS_DELTA: u32 = 1_000;
+
 #[test]
-fn shapley_weights_prioritize_high_value_contributors() {
-    let weights = approximate_shapley_weights(&[
-        ContributionScore {
-            account: 1u64,
-            total_samples: 512,
-            total_steps: 200,
-            commitment_count: 3,
-            shard_coverage: 2,
-            quality_score: 9_500,
-        },
-        ContributionScore {
-            account: 2u64,
-            total_samples: 128,
-            total_steps: 80,
-            commitment_count: 1,
-            shard_coverage: 1,
-            quality_score: 8_500,
-        },
-    ]);
+fn contribution_weights_prioritize_high_value_contributors() {
+    let weights = contribution_weights(
+        &[
+            base_score(1, 512, 200, 3, 2, 9_500),
+            base_score(2, 128, 80, 1, 1, 8_500),
+        ],
+        MAX_LOSS_DELTA,
+    );
 
     assert_eq!(weights.len(), 2);
     assert!(weights[0].1 > weights[1].1);
 }
 
 #[test]
-fn shapley_weights_reward_unique_shard_coverage() {
-    let weights = approximate_shapley_weights(&[
-        ContributionScore {
-            account: 1u64,
-            total_samples: 256,
-            total_steps: 120,
-            commitment_count: 2,
-            shard_coverage: 2,
-            quality_score: 9_000,
-        },
-        ContributionScore {
-            account: 2u64,
-            total_samples: 256,
-            total_steps: 120,
-            commitment_count: 2,
-            shard_coverage: 1,
-            quality_score: 9_000,
-        },
-    ]);
+fn contribution_weights_reward_unique_shard_coverage() {
+    let weights = contribution_weights(
+        &[
+            base_score(1, 256, 120, 2, 2, 9_000),
+            base_score(2, 256, 120, 2, 1, 9_000),
+        ],
+        MAX_LOSS_DELTA,
+    );
 
     assert_eq!(weights.len(), 2);
     assert!(weights[0].1 > weights[1].1);
+}
+
+#[test]
+fn deprecated_shapley_alias_still_works() {
+    #[allow(deprecated)]
+    let weights = crate::approximate_shapley_weights(&[
+        base_score(1, 512, 200, 3, 2, 9_500),
+        base_score(2, 128, 80, 1, 1, 8_500),
+    ]);
+    assert_eq!(weights.len(), 2);
+    assert!(weights[0].1 > weights[1].1);
+}
+
+// ---------- Spec 14 scoring-input tests ----------
+
+#[test]
+fn audit_failures_lower_the_weight_via_pass_rate() {
+    let mut flagged = base_score(1, 256, 120, 2, 1, 9_000);
+    flagged.audit_failures = 2;
+    let clean = base_score(2, 256, 120, 2, 1, 9_000);
+
+    let weights = contribution_weights(&[flagged, clean], MAX_LOSS_DELTA);
+    assert!(weights[1].1 > weights[0].1, "audit failures must cost weight");
+
+    // Pure passes are neutral-or-better, never a penalty.
+    let mut audited = base_score(1, 256, 120, 2, 1, 9_000);
+    audited.audit_passes = 3;
+    let unaudited = base_score(2, 256, 120, 2, 1, 9_000);
+    let weights = contribution_weights(&[audited, unaudited], MAX_LOSS_DELTA);
+    assert!(weights[0].1 >= weights[1].1);
+}
+
+#[test]
+fn reliability_folds_into_the_weight() {
+    let mut flaky = base_score(1, 256, 120, 2, 1, 9_000);
+    flaky.reliability_bps = 0;
+    let reliable = base_score(2, 256, 120, 2, 1, 9_000);
+
+    let weights = contribution_weights(&[flaky, reliable], MAX_LOSS_DELTA);
+    assert!(weights[1].1 > weights[0].1, "low reliability must cost weight");
+}
+
+#[test]
+fn clipped_loss_delta_is_alpha_dominant_and_clipped() {
+    let mut improving = base_score(1, 256, 120, 2, 1, 9_000);
+    improving.loss_delta_milli = 500;
+    let mut regressing = base_score(2, 256, 120, 2, 1, 9_000);
+    regressing.loss_delta_milli = -500;
+
+    let weights = contribution_weights(
+        &[improving.clone(), regressing.clone()],
+        MAX_LOSS_DELTA,
+    );
+    assert!(weights[0].1 > weights[1].1);
+
+    // Clipping: a delta far past the bound weighs the same as the bound.
+    let mut outrageous = improving.clone();
+    outrageous.loss_delta_milli = i32::MAX;
+    let mut at_bound = regressing.clone();
+    at_bound.account = 2;
+    at_bound.loss_delta_milli = MAX_LOSS_DELTA as i32;
+    let mut at_bound_twin = at_bound.clone();
+    at_bound_twin.account = 1;
+    let clipped = contribution_weights(
+        &[outrageous, at_bound.clone()],
+        MAX_LOSS_DELTA,
+    );
+    let reference = contribution_weights(&[at_bound_twin, at_bound], MAX_LOSS_DELTA);
+    assert_eq!(clipped[0].1, reference[0].1);
+    assert_eq!(clipped[1].1, reference[1].1);
+}
+
+#[test]
+fn observer_caps_self_reported_samples_per_commitment() {
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 10, 0, u32::MAX, 90, false);
+        note_commitment(task, 1, 10, 1, 100, 90, false);
+
+        let score = Rewards::epoch_contributions(1, 10).expect("contribution recorded");
+        // First commitment clamped to the 4_096 cap, second untouched.
+        assert_eq!(score.total_samples, 4_096 + 100);
+    });
+}
+
+#[test]
+fn observer_counts_audit_passes_and_failures() {
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, true);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, true);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+
+        assert_eq!(Rewards::epoch_audit_stats(1, 7), (2, 1));
+        // The hard exclusion gate still fires on any failure.
+        assert!(Rewards::epoch_audit_failures(1, 7));
+    });
+}
+
+#[test]
+fn settlement_reads_round_loss_from_provider() {
+    new_test_ext().execute_with(|| {
+        // Two V2 workers on two tasks in the same epoch; only task A has a
+        // committee loss report. Both rounds finalized + sketch-verified.
+        let task_a = create_funded_task(100_000);
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_a, 1, 10, 0, 256, 90, true);
+        note_commitment(task_b, 1, 20, 0, 256, 90, true);
+        mark_round_finalized(task_a, 1);
+        mark_round_finalized(task_b, 1);
+        Rewards::note_epoch_sketch_verified(1, &10);
+        Rewards::note_epoch_sketch_verified(1, &20);
+        // Task A's round improved validation loss; task B unreported.
+        set_round_loss(task_a, 1, 800);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+
+        // Identical base contributions, but worker 10 carries the positive
+        // performance term.
+        assert!(
+            Rewards::reward_balances(10) > Rewards::reward_balances(20),
+            "loss-delta boost missing: {} <= {}",
+            Rewards::reward_balances(10),
+            Rewards::reward_balances(20)
+        );
+    });
+}
+
+#[test]
+fn sybil_split_does_not_increase_total_reward() {
+    // The same total samples/steps/commitments split across two identities
+    // must never pay more than one identity (concave sqrt utility +
+    // per-commitment sample cap + per-commitment pool funding).
+    let merged_total = {
+        let mut ext = new_test_ext();
+        ext.execute_with(|| {
+            let task = create_funded_task(100_000);
+            note_commitment(task, 1, 10, 0, 2_000, 100, false);
+            note_commitment(task, 1, 10, 1, 2_000, 100, false);
+            assert_ok!(Rewards::settle_epoch_rewards_batch(
+                RuntimeOrigin::root(),
+                1,
+                8,
+            ));
+            Rewards::reward_balances(10)
+        })
+    };
+
+    let split_total = {
+        let mut ext = new_test_ext();
+        ext.execute_with(|| {
+            let task = create_funded_task(100_000);
+            note_commitment(task, 1, 11, 0, 2_000, 100, false);
+            note_commitment(task, 1, 12, 1, 2_000, 100, false);
+            assert_ok!(Rewards::settle_epoch_rewards_batch(
+                RuntimeOrigin::root(),
+                1,
+                8,
+            ));
+            Rewards::reward_balances(11) + Rewards::reward_balances(12)
+        })
+    };
+
+    assert!(merged_total > 0);
+    assert!(
+        split_total <= merged_total,
+        "sybil split must not pay more: split {split_total} > merged {merged_total}"
+    );
+}
+
+// ---------- Property tests (spec 14) ----------
+
+mod props {
+    use super::*;
+    use crate::apply_slash;
+    use proptest::prelude::*;
+
+    fn arb_score() -> impl Strategy<Value = ContributionScore<u64>> {
+        (
+            1u64..=64,
+            0u32..=100_000,
+            0u32..=100_000,
+            0u32..=1_000,
+            0u32..=64,
+            0u32..=10_000,
+            0u32..=32,
+            0u32..=32,
+            0u16..=10_000,
+            -5_000i32..=5_000,
+        )
+            .prop_map(
+                |(
+                    account,
+                    total_samples,
+                    total_steps,
+                    commitment_count,
+                    shard_coverage,
+                    quality_score,
+                    audit_passes,
+                    audit_failures,
+                    reliability_bps,
+                    loss_delta_milli,
+                )| ContributionScore {
+                    account,
+                    total_samples,
+                    total_steps,
+                    commitment_count,
+                    shard_coverage,
+                    quality_score,
+                    audit_passes,
+                    audit_failures,
+                    reliability_bps,
+                    loss_delta_milli,
+                },
+            )
+    }
+
+    fn arb_reason() -> impl Strategy<Value = SlashReason> {
+        prop_oneof![
+            Just(SlashReason::AuditFailure),
+            Just(SlashReason::ByzantineGradient),
+            Just(SlashReason::MalformedProof),
+            Just(SlashReason::Inactivity),
+            Just(SlashReason::SketchMismatch),
+            Just(SlashReason::PayloadInconsistency),
+            Just(SlashReason::MissingSketchOpening),
+        ]
+    }
+
+    proptest! {
+        /// Weight normalization: for arbitrary contribution sets, the
+        /// Perbill weights sum to at most 1.0 (from_rational rounds down).
+        #[test]
+        fn weights_sum_to_at_most_one(scores in proptest::collection::vec(arb_score(), 1..12)) {
+            let weights = contribution_weights(&scores, MAX_LOSS_DELTA);
+            prop_assert_eq!(weights.len(), scores.len());
+            let sum: u64 = weights.iter().map(|(_, w)| w.deconstruct() as u64).sum();
+            prop_assert!(
+                sum <= sp_runtime::Perbill::one().deconstruct() as u64,
+                "weights sum {} exceeds 1.0", sum
+            );
+        }
+
+        /// Reward conservation: paying `pool * w_i` (integer floor) for any
+        /// weight vector never exceeds the funded pool.
+        #[test]
+        fn payouts_never_exceed_pool(
+            scores in proptest::collection::vec(arb_score(), 1..12),
+            pool in 0u128..=u64::MAX as u128,
+        ) {
+            let weights = contribution_weights(&scores, MAX_LOSS_DELTA);
+            let one = sp_runtime::Perbill::one().deconstruct() as u128;
+            let paid: u128 = weights
+                .iter()
+                .map(|(_, w)| pool.saturating_mul(w.deconstruct() as u128) / one)
+                .sum();
+            prop_assert!(paid <= pool, "paid {} out of pool {}", paid, pool);
+        }
+
+        /// Slash accounting: the slashed amount and the remainder always
+        /// reconstruct the original balance, and the applied fraction is
+        /// monotone in the number of prior offences (capped at 80%).
+        #[test]
+        fn slash_accounting_holds(
+            balance in 0u128..=u128::MAX / 10_000,
+            reason in arb_reason(),
+            offences in 0u32..=100,
+        ) {
+            let outcome = apply_slash(balance, &reason, offences);
+            prop_assert_eq!(
+                outcome.remaining_balance + outcome.slashed_amount,
+                balance
+            );
+            prop_assert!(outcome.applied_bps <= 8_000);
+            let repeat = apply_slash(balance, &reason, offences + 1);
+            prop_assert!(repeat.applied_bps >= outcome.applied_bps);
+            prop_assert!(repeat.slashed_amount >= outcome.slashed_amount);
+        }
+    }
 }
 
 // ---------- Epoch reward settlement tests ----------

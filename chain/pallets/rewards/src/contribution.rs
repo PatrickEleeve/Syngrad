@@ -1,0 +1,277 @@
+//! ContributionWeight computation (spec 14 rename of the former
+//! `shapley.rs` — the algorithm is still a Shapley-style permutation-sampling
+//! approximation over a concave coalition utility, hence
+//! "ContributionWeight (Shapley-style approximation)" in the docs).
+//!
+//! ## Weighting-function properties (Sybil resistance)
+//!
+//! The coalition utility is **concave in every additive resource** — samples,
+//! steps and commitment count enter through an integer square root of the
+//! COALITION TOTAL, and shard coverage is a plain additive total — so
+//! splitting one identity's contribution across k Sybil identities never
+//! increases the grand-coalition utility, and the normalized weights always
+//! sum to (at most) one. Combined with the per-commitment sample cap applied
+//! at observer time (`Config::MaxSamplesPerCommitment`) and per-commitment
+//! pool funding, a Sybil split can never pay more in total than the merged
+//! identity (locked in by `sybil_split_does_not_increase_total_reward` and
+//! the proptest suite in `tests.rs`). No change to the base utility was
+//! needed for the Sybil property: it was already sqrt-concave; spec 14 only
+//! adds the per-identity multipliers below (which are split-neutral — a
+//! clone inherits the same factors).
+//!
+//! ## Scoring inputs (spec 14)
+//!
+//! On top of the Shapley-style marginal over (samples, steps, commitments,
+//! shard coverage, quality), each worker's marginal total is scaled by a
+//! per-identity multiplier folding in:
+//!
+//! * **audit pass rate** — `(1 + passes) / (1 + passes + failures)` (≤ 1,
+//!   neutral with no audits; failures additionally hard-exclude at
+//!   settlement via the existing `EpochAuditFailures` slash gate);
+//! * **reliability** — chain-maintained task-registry
+//!   `WorkerCapabilities.reliability_bps`, mapped to `[0.5, 1.0]`;
+//! * **clipped loss delta** — the attestation committee's median
+//!   `report_round_loss` value for the epoch's finalized round, clipped to
+//!   `±max_loss_delta_milli` and mapped to a `[0.4, 1.6]` factor — the
+//!   α-dominant performance term of the reward formula (α = 0.6).
+
+use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+use scale_info::TypeInfo;
+use sp_runtime::{Perbill, RuntimeDebug};
+use sp_std::{vec, vec::Vec};
+
+/// Fallback loss-delta clip bound (milli-units) used by the deprecated
+/// [`crate::approximate_shapley_weights`] alias; the pallet passes its
+/// `Config::MaxLossDeltaMilli` instead.
+pub const DEFAULT_MAX_LOSS_DELTA_MILLI: u32 = 1_000;
+
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    TypeInfo,
+    MaxEncodedLen,
+    RuntimeDebug,
+)]
+pub struct ContributionScore<AccountId> {
+    pub account: AccountId,
+    /// Accepted samples, capped per commitment at observer time
+    /// (`Config::MaxSamplesPerCommitment`) so self-reported inflation
+    /// stops paying.
+    pub total_samples: u32,
+    pub total_steps: u32,
+    pub commitment_count: u32,
+    pub shard_coverage: u32,
+    pub quality_score: u32,
+    /// Audits resolved `passed` for this (epoch, worker) — spec 14.
+    pub audit_passes: u32,
+    /// Audits resolved `failed` for this (epoch, worker) — spec 14. A
+    /// failing worker is normally hard-excluded at settlement; the field
+    /// keeps the pass-rate math total.
+    pub audit_failures: u32,
+    /// Task-registry `WorkerCapabilities.reliability_bps` snapshot taken at
+    /// settlement time — spec 14.
+    pub reliability_bps: u16,
+    /// Clipped committee-median round loss delta (milli-units, positive =
+    /// loss reduction) for the worker's V2 tasks this epoch — spec 14.
+    pub loss_delta_milli: i32,
+}
+
+fn integer_sqrt(value: u128) -> u128 {
+    if value <= 1 {
+        return value;
+    }
+
+    let mut x = value;
+    let mut y = x.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + value / x) / 2;
+    }
+    x
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e3779b97f4a7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+    value ^ (value >> 31)
+}
+
+fn coalition_utility<AccountId>(
+    contributions: &[ContributionScore<AccountId>],
+    coalition: &[usize],
+) -> u128 {
+    let mut total_samples = 0u128;
+    let mut total_steps = 0u128;
+    let mut total_commitments = 0u128;
+    let mut total_shards = 0u128;
+    let mut total_quality = 0u128;
+
+    for &index in coalition {
+        let contribution = &contributions[index];
+        total_samples = total_samples.saturating_add(contribution.total_samples as u128);
+        total_steps = total_steps.saturating_add(contribution.total_steps as u128);
+        total_commitments = total_commitments.saturating_add(contribution.commitment_count as u128);
+        total_shards = total_shards.saturating_add(contribution.shard_coverage as u128);
+        total_quality = total_quality.saturating_add(contribution.quality_score as u128);
+    }
+
+    let mean_quality = if total_commitments == 0 {
+        0
+    } else {
+        total_quality / total_commitments
+    };
+
+    600u128
+        .saturating_mul(integer_sqrt(total_samples))
+        .saturating_add(300u128.saturating_mul(integer_sqrt(total_steps)))
+        .saturating_add(150u128.saturating_mul(integer_sqrt(total_commitments)))
+        .saturating_add(1_200u128.saturating_mul(total_shards))
+        .saturating_add(
+            mean_quality
+                .saturating_mul(integer_sqrt(total_commitments))
+                .saturating_div(25),
+        )
+}
+
+/// Per-identity multiplier folding audit pass rate, reliability and the
+/// clipped loss delta into the marginal weight (see module docs). Returned
+/// as a `(numerator, denominator)` fixed-point factor; only RATIOS between
+/// identities matter (weights are re-normalized), so no absolute scale is
+/// implied.
+fn score_multiplier<AccountId>(
+    score: &ContributionScore<AccountId>,
+    max_loss_delta_milli: u32,
+) -> (u128, u128) {
+    // Audit pass rate (≤ 1, neutral with no audits): (1 + p) / (1 + p + f).
+    let pass_numerator = 1u128.saturating_add(score.audit_passes as u128);
+    let pass_denominator = pass_numerator.saturating_add(score.audit_failures as u128);
+
+    // Reliability in [0.5, 1.0]: 5_000 + reliability_bps / 2.
+    let reliability_bps = 5_000u128 + (score.reliability_bps.min(10_000) as u128) / 2;
+
+    // Performance (α-dominant, α = 0.6): clipped delta mapped to
+    // [4_000, 16_000] bps. Positive delta = loss reduction = boost.
+    let max_delta = max_loss_delta_milli.max(1) as i128;
+    let clipped = (score.loss_delta_milli as i128).clamp(-max_delta, max_delta);
+    let perf_bps = (10_000i128 + clipped.saturating_mul(6_000) / max_delta) as u128;
+
+    (
+        pass_numerator
+            .saturating_mul(reliability_bps)
+            .saturating_mul(perf_bps),
+        pass_denominator,
+    )
+}
+
+/// Compute normalized ContributionWeights (Shapley-style approximation) for
+/// one settlement batch. `max_loss_delta_milli` is the loss-delta clip bound
+/// (`Config::MaxLossDeltaMilli`).
+///
+/// Renamed from `approximate_shapley_weights` in spec 14; the deprecated
+/// alias in the crate root forwards here for one release.
+pub fn contribution_weights<AccountId: Clone + Encode>(
+    contributions: &[ContributionScore<AccountId>],
+    max_loss_delta_milli: u32,
+) -> Vec<(AccountId, Perbill)> {
+    if contributions.is_empty() {
+        return Vec::new();
+    }
+
+    if contributions.len() == 1 {
+        return vec![(contributions[0].account.clone(), Perbill::one())];
+    }
+
+    let permutations = ((contributions.len() as u32).saturating_mul(8)).clamp(16, 64) as usize;
+    let seed = contributions.iter().enumerate().fold(
+        0x1234_5678_9abc_def0u64,
+        |acc, (index, contribution)| {
+            let account_hash = fnv1a64(&contribution.account.encode());
+            let stats_hash = fnv1a64(
+                &[
+                    contribution.total_samples.to_le_bytes().as_slice(),
+                    contribution.total_steps.to_le_bytes().as_slice(),
+                    contribution.commitment_count.to_le_bytes().as_slice(),
+                    contribution.shard_coverage.to_le_bytes().as_slice(),
+                    contribution.quality_score.to_le_bytes().as_slice(),
+                ]
+                .concat(),
+            );
+            splitmix64(acc ^ account_hash ^ stats_hash ^ index as u64)
+        },
+    );
+
+    let mut marginal_totals = vec![0u128; contributions.len()];
+    let mut order: Vec<usize> = (0..contributions.len()).collect();
+    let mut coalition = Vec::with_capacity(contributions.len());
+
+    for permutation in 0..permutations {
+        order.sort_by_key(|&index| {
+            let contribution = &contributions[index];
+            let account_hash = fnv1a64(&contribution.account.encode());
+            (
+                splitmix64(seed ^ account_hash ^ ((permutation as u64 + 1) * 0x9e37)),
+                index,
+            )
+        });
+
+        coalition.clear();
+        let mut prior_utility = 0u128;
+        for &index in &order {
+            coalition.push(index);
+            let updated_utility = coalition_utility(contributions, &coalition);
+            marginal_totals[index] = marginal_totals[index]
+                .saturating_add(updated_utility.saturating_sub(prior_utility));
+            prior_utility = updated_utility;
+        }
+    }
+
+    // Spec 14: fold the per-identity multipliers (audit pass rate,
+    // reliability, clipped loss delta) into the marginals before
+    // normalization.
+    let adjusted_totals: Vec<u128> = contributions
+        .iter()
+        .zip(marginal_totals.iter())
+        .map(|(contribution, marginal)| {
+            let (numerator, denominator) = score_multiplier(contribution, max_loss_delta_milli);
+            marginal
+                .saturating_mul(numerator)
+                .saturating_div(denominator.max(1))
+        })
+        .collect();
+
+    let total_adjusted: u128 = adjusted_totals
+        .iter()
+        .fold(0u128, |acc, value| acc.saturating_add(*value));
+    if total_adjusted == 0 {
+        let equal_weight = Perbill::from_rational(1u64, contributions.len() as u64);
+        return contributions
+            .iter()
+            .map(|contribution| (contribution.account.clone(), equal_weight))
+            .collect();
+    }
+
+    contributions
+        .iter()
+        .zip(adjusted_totals)
+        .map(|(contribution, score)| {
+            (
+                contribution.account.clone(),
+                Perbill::from_rational(score, total_adjusted),
+            )
+        })
+        .collect()
+}

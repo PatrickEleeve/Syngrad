@@ -154,3 +154,38 @@ def test_settle_requires_finalized_outcome_and_is_not_repeatable():
     client.settle_round(TASK, 1)
     with pytest.raises(ValueError, match="not Finalized"):
         client.settle_round(TASK, 1)
+
+
+def test_report_round_loss_median_window_and_dedup():
+    # Spec 14 mirror: reports accepted while Attesting or Finalized, one per
+    # reporter, first report pins the validation set, median wins.
+    client = _client()
+
+    # Window closed before a proposal exists.
+    client.crank_round(TASK)
+    with pytest.raises(ValueError, match="window closed"):
+        client.report_round_loss(TASK, 1, 100, b"\x77" * 32)
+
+    client.close_commits(TASK)
+    client.finalize_seed(TASK)
+    _propose(client)
+
+    assert client.report_round_loss(TASK, 1, 500, b"\x77" * 32, reporter="v1") == "reported"
+    with pytest.raises(ValueError, match="duplicate"):
+        client.report_round_loss(TASK, 1, 100, b"\x77" * 32, reporter="v1")
+    with pytest.raises(ValueError, match="validation set"):
+        client.report_round_loss(TASK, 1, 100, b"\x11" * 32, reporter="v2")
+    assert client.report_round_loss(TASK, 1, 300, b"\x77" * 32, reporter="v2") == "reported"
+
+    # Finalize folds the median (lower median of [300, 500] = 300).
+    client.finalize_unattested(TASK)
+    assert client.round_outcomes[(TASK, 1)]["loss_report"] == (300, b"\x77" * 32)
+
+    # Post-finalize report recomputes the median: [300, 500, 900] -> 500.
+    assert client.report_round_loss(TASK, 1, 900, b"\x77" * 32, reporter="v3") == "reported"
+    assert client.round_outcomes[(TASK, 1)]["loss_report"] == (500, b"\x77" * 32)
+
+    # Settled closes the window (settlement consumed the value).
+    client.settle_round(TASK, 1)
+    with pytest.raises(ValueError, match="window closed"):
+        client.report_round_loss(TASK, 1, 100, b"\x77" * 32, reporter="v4")

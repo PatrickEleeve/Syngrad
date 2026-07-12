@@ -409,6 +409,38 @@ pub mod pallet {
     #[pallet::getter(fn round_interval)]
     pub type RoundInterval<T: Config> = StorageMap<_, Blake2_128Concat, TaskId, u32, OptionQuery>;
 
+    /// Committee loss-delta reports per (task, round) — spec 14: bounded
+    /// `(reporter, loss_delta_milli)` list from `report_round_loss`. The
+    /// MEDIAN of the reports is what lands in the round outcome. Cleared
+    /// when a new attempt of the round opens (the reports bind to the
+    /// attempt's proposed checkpoint) and by `prune_round`.
+    #[pallet::storage]
+    #[pallet::getter(fn round_loss_reports)]
+    pub type RoundLossReports<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        Blake2_128Concat,
+        RoundId,
+        BoundedVec<(T::AccountId, i32), T::MaxAttestationVotes>,
+        ValueQuery,
+    >;
+
+    /// The validation-set hash the round's loss reports are bound to,
+    /// fixed by the FIRST accepted report (spec 14). Later reports must
+    /// match or are rejected (`ValidationSetMismatch`) — the median is only
+    /// meaningful over one pinned validation set.
+    #[pallet::storage]
+    pub type RoundLossValidationSet<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        Blake2_128Concat,
+        RoundId,
+        [u8; 32],
+        OptionQuery,
+    >;
+
     #[pallet::type_value]
     pub fn DefaultAllowUnattested<T: Config>() -> bool {
         T::AllowUnattestedFinalize::get()
@@ -570,6 +602,15 @@ pub mod pallet {
             challenger: T::AccountId,
             reason: AggregatorSlashReason,
         },
+        /// A committee member reported a round loss delta (spec 14); the
+        /// stored round-outcome value is the running MEDIAN of all reports.
+        RoundLossReported {
+            task_id: TaskId,
+            round_id: RoundId,
+            reporter: T::AccountId,
+            loss_delta_milli: i32,
+            median_loss_delta_milli: i32,
+        },
         /// The leader's aggregator bond was slashed (amount in the
         /// task-registry `AggregatorBondSlashed` event; this one carries the
         /// protocol reason).
@@ -698,6 +739,17 @@ pub mod pallet {
         /// This misbehaviour was already slashed for the round attempt
         /// (double-jeopardy guard).
         ChallengeAlreadyClaimed,
+        /// `report_round_loss`: the round is neither the task's current
+        /// `Attesting` attempt nor a `Finalized` (pre-`Settled`) outcome.
+        LossReportWindowClosed,
+        /// The committee member already reported a loss delta for this
+        /// round.
+        DuplicateLossReport,
+        /// The loss-report buffer for the round is full.
+        TooManyLossReports,
+        /// The report's `validation_set_hash` differs from the one the
+        /// round's first accepted report pinned.
+        ValidationSetMismatch,
     }
 
     #[pallet::call]
@@ -1029,6 +1081,8 @@ pub mod pallet {
             }
             RoundOutcomes::<T>::remove(task_id, round_id);
             AttemptHistory::<T>::remove(task_id, round_id);
+            RoundLossReports::<T>::remove(task_id, round_id);
+            RoundLossValidationSet::<T>::remove(task_id, round_id);
             if let Some(epoch) = outcome.task_epoch {
                 FinalizedEpochRounds::<T>::remove(task_id, epoch);
             }
@@ -1483,6 +1537,96 @@ pub mod pallet {
                 }
             }
         }
+
+        /// Committee-signed (spec 14 / M5): report the round's validation
+        /// loss delta against the proposed/finalized checkpoint and a
+        /// pinned validation set.
+        ///
+        /// * Caller must be an attestation-committee member (active DPoS
+        ///   delegates — the verifier sidecar computes the value against
+        ///   the canonical checkpoint + the validation set identified by
+        ///   `validation_set_hash`; the actual evaluation needs the Phase 6
+        ///   data plane, so today only the chain surface + median math
+        ///   land).
+        /// * Accepted while the round is the task's current `Attesting`
+        ///   attempt, or after it `Finalized` but before it `Settled`
+        ///   (settlement consumes the value).
+        /// * `validation_set_hash` is pinned by the FIRST accepted report;
+        ///   mismatching later reports are rejected.
+        /// * One report per committee member per round; the MEDIAN (lower
+        ///   median for even counts) of all reports is stored in the round
+        ///   outcome's `loss_report` and exposed to the rewards pallet via
+        ///   `epoch_round_loss_delta` (the `RoundLossProvider` runtime
+        ///   wiring), which clips it to `±MaxLossDeltaMilli` and folds it
+        ///   into the ContributionWeight performance term.
+        #[pallet::call_index(12)]
+        #[pallet::weight(Weight::from_parts(60_000, 0))]
+        pub fn report_round_loss(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            round_id: RoundId,
+            loss_delta_milli: i32,
+            validation_set_hash: [u8; 32],
+        ) -> DispatchResult {
+            let reporter = ensure_signed(origin)?;
+            ensure!(
+                T::AttestationCommittee::is_member(&reporter),
+                Error::<T>::NotCommitteeMember
+            );
+
+            let state = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
+            let live_attesting =
+                state.round_id == round_id && state.phase == RoundPhase::Attesting;
+            let finalized_outcome = RoundOutcomes::<T>::get(task_id, round_id)
+                .map(|outcome| outcome.phase == RoundPhase::Finalized)
+                .unwrap_or(false);
+            ensure!(
+                live_attesting || finalized_outcome,
+                Error::<T>::LossReportWindowClosed
+            );
+
+            match RoundLossValidationSet::<T>::get(task_id, round_id) {
+                Some(pinned) => ensure!(
+                    pinned == validation_set_hash,
+                    Error::<T>::ValidationSetMismatch
+                ),
+                None => RoundLossValidationSet::<T>::insert(task_id, round_id, validation_set_hash),
+            }
+
+            RoundLossReports::<T>::try_mutate(task_id, round_id, |reports| -> DispatchResult {
+                ensure!(
+                    !reports.iter().any(|(who, _)| who == &reporter),
+                    Error::<T>::DuplicateLossReport
+                );
+                reports
+                    .try_push((reporter.clone(), loss_delta_milli))
+                    .map_err(|_| Error::<T>::TooManyLossReports)?;
+                Ok(())
+            })?;
+
+            // Fold the running median into an already-Finalized outcome
+            // immediately; for a live Attesting round the fold happens in
+            // `do_finalize_round`.
+            // A report was just pushed, so the median exists; the fallback
+            // (this report's own value) keeps the runtime panic-free.
+            let median = Self::round_loss_median(task_id, round_id).unwrap_or(loss_delta_milli);
+            if finalized_outcome {
+                RoundOutcomes::<T>::mutate(task_id, round_id, |maybe| {
+                    if let Some(outcome) = maybe {
+                        outcome.loss_report = Some((median, validation_set_hash));
+                    }
+                });
+            }
+
+            Self::deposit_event(Event::RoundLossReported {
+                task_id,
+                round_id,
+                reporter,
+                loss_delta_milli,
+                median_loss_delta_milli: median,
+            });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
@@ -1518,6 +1662,29 @@ pub mod pallet {
         /// direction).
         pub fn is_epoch_round_finalized(task_id: TaskId, epoch: u32) -> bool {
             FinalizedEpochRounds::<T>::contains_key(task_id, epoch)
+        }
+
+        /// Committee-median loss delta (milli-units) of the round that
+        /// aggregated training epoch `epoch`; `None` while unreported or
+        /// unfinalized. Backs the rewards pallet's `RoundLossProvider`
+        /// (runtime wiring; spec 14).
+        pub fn epoch_round_loss_delta(task_id: TaskId, epoch: u32) -> Option<i32> {
+            let round_id = FinalizedEpochRounds::<T>::get(task_id, epoch)?;
+            RoundOutcomes::<T>::get(task_id, round_id)?
+                .loss_report
+                .map(|(delta, _)| delta)
+        }
+
+        /// Median (lower median for even counts — deterministic and
+        /// conservative) of the round's committee loss reports.
+        fn round_loss_median(task_id: TaskId, round_id: RoundId) -> Option<i32> {
+            let reports = RoundLossReports::<T>::get(task_id, round_id);
+            if reports.is_empty() {
+                return None;
+            }
+            let mut values: Vec<i32> = reports.iter().map(|(_, value)| *value).collect();
+            values.sort_unstable();
+            Some(values[(values.len() - 1) / 2])
         }
 
         /// Effective `target_round_interval_blocks` for a task.
@@ -1688,6 +1855,14 @@ pub mod pallet {
                     settled_at: None,
                     ended_at: now,
                     task_epoch,
+                    // Spec 14: fold any loss reports cast during Attesting
+                    // (median, bound to the pinned validation set).
+                    loss_report: Self::round_loss_median(task_id, state.round_id).and_then(
+                        |median| {
+                            RoundLossValidationSet::<T>::get(task_id, state.round_id)
+                                .map(|hash| (median, hash))
+                        },
+                    ),
                 },
             );
             let (round_id, attempt) = (state.round_id, state.attempt);
@@ -1767,6 +1942,10 @@ pub mod pallet {
             // stale votes are also rejected by the hash check, but clearing
             // keeps the buffer bounded across attempts.
             AttestationVotes::<T>::remove(task_id);
+            // Spec 14: loss reports bind to one attempt's proposed
+            // checkpoint; a retried (or fresh) round starts with none.
+            RoundLossReports::<T>::remove(task_id, round_id);
+            RoundLossValidationSet::<T>::remove(task_id, round_id);
             let deadline = now.saturating_add(T::PhaseTimeoutBlocks::get().saturated_into());
             Rounds::<T>::insert(
                 task_id,
@@ -1854,6 +2033,9 @@ pub mod pallet {
                         ended_at: now,
                         // A Closed round never advanced an epoch.
                         task_epoch: None,
+                        // ... and produced no accountable checkpoint to
+                        // evaluate a loss delta against.
+                        loss_report: None,
                     },
                 );
                 let mut closed = state;

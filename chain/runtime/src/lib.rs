@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 13,
+    spec_version: 14,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -476,6 +476,16 @@ impl pallet_rewards::RoundFinalizedProvider for AggregationRoundFinalized {
     }
 }
 
+/// Loss-delta wiring (spec 14): the rewards ContributionWeight performance
+/// term reads the attestation committee's median `report_round_loss` value
+/// for the epoch's finalized round.
+pub struct AggregationRoundLoss;
+impl pallet_rewards::RoundLossProvider for AggregationRoundLoss {
+    fn loss_delta_milli(task_id: pallet_task_registry::TaskId, epoch: u32) -> Option<i32> {
+        Aggregation::epoch_round_loss_delta(task_id, epoch)
+    }
+}
+
 impl pallet_rewards::Config for Runtime {
     type MaxRewardRecipients = ConstU32<32>;
     type MaxSlashHistory = ConstU32<16>;
@@ -483,6 +493,11 @@ impl pallet_rewards::Config for Runtime {
     // Reward units drawn from a task's escrow per verified commitment.
     type BaseRewardPerCommitment = ConstU128<100>;
     type RoundFinalized = AggregationRoundFinalized;
+    // Spec 14 scoring inputs: self-reported samples cap and the loss-delta
+    // clip bound (milli-units; ±1.000 in loss units).
+    type MaxSamplesPerCommitment = ConstU32<4_096>;
+    type MaxLossDeltaMilli = ConstU32<1_000>;
+    type RoundLoss = AggregationRoundLoss;
 }
 
 pub type Executive = frame_executive::Executive<

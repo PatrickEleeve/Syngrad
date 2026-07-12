@@ -3,10 +3,12 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **13** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **14** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
-  challenges/slashing + aggregator endpoint discovery)
+  challenges/slashing + aggregator endpoint discovery, 14 = M5
+  contribution-scoring finale: committee `report_round_loss` + completed
+  ContributionWeight inputs)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
@@ -14,11 +16,12 @@ changes an interface listed here must update this file in the same commit.**
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).
 - Python client minimum supported runtime:
-  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 13`
+  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 14`
   (`fl/flchain_fl/chain_client.py`; override `CHAIN_MIN_SPEC_VERSION`). The
-  client speaks the spec-13 surface: the V2.1 openings extrinsics, the
-  changed `bond_aggregator(endpoint: Option<Vec<u8>>)` SCALE layout, and
-  the M4 attestation/challenge/endpoint calls.
+  client speaks the spec-14 surface: the V2.1 openings extrinsics, the
+  changed `bond_aggregator(endpoint: Option<Vec<u8>>)` SCALE layout, the M4
+  attestation/challenge/endpoint calls, and the spec-14
+  `report_round_loss` committee call.
 
 ## Pallet extrinsics (call indices are consensus-relevant)
 
@@ -60,6 +63,7 @@ fl-pow `advance_task_epoch` path. Leader = hash of (task, round) over
 | 9 | `close_openings(task, dropped)` | **new in spec 12** — round leader (`SeedFinalized → OpeningsVerified`): freezes the participant set; every epoch V2.1 commitment must have a verified opening or be in `dropped`; openers cannot be dropped (`CannotDropOpened`); accounts are deduplicated (one opening per account — multi-shard accounts bind their first commitment until M6 per-shard rounds) |
 | 10 | `attest_round(task, proposal_hash, approve)` | **new in spec 13** — attestation-committee member (active DPoS delegates, `Config::AttestationCommittee`). `proposal_hash` must equal the attempt's canonical binding hash `blake2_256("FLCHAIN-AGG-PROPOSAL-V1" ‖ RoundContext::hash(shard 0) ‖ participant_root ‖ transcript_root ‖ aggregate_sketch_hash ‖ blake2_256(checkpoint_cid) ‖ da_manifest_hash)` — a swapped proposal or rotated attempt invalidates votes (`ProposalHashMismatch`). ceil(2c/3) approvals → `Finalized` (full finalize effects, `unattested: false`); ceil(2c/3) rejections → attempt archived `Challenged`, leader slashed `WrongAggregateSlashBps` (30%) + evicted. Duplicate votes `DuplicateAttestation`; votes cleared on resolution and on every new attempt |
 | 11 | `submit_round_challenge(task, evidence)` | **new in spec 13** — any signed. Evidence enum: `ConflictingProposal { alternative_proposal_hash, signature(64B sr25519 by the leader) }` → 30% slash + eviction (+ a live `Attesting` attempt is archived `Challenged`); `SelectiveOmission { worker, scope (0=chunk/1=opening), index, payload_hash, signature }` — receipt digest `blake2_256("FLCHAIN-AGG-RECEIPT-V1" ‖ SCALE(worker) ‖ SCALE(task u64) ‖ SCALE(round u32) ‖ SCALE(attempt u32) ‖ scope ‖ SCALE(index u32) ‖ payload_hash)` must verify under the leader key and `worker` must be absent from the frozen `RoundParticipants` → 20% slash. One accepted claim per (attempt[, worker]) (`ChallengeAlreadyClaimed`) |
+| 12 | `report_round_loss(task, round, loss_delta_milli: i32, validation_set_hash: [u8;32])` | **new in spec 14** — attestation-committee member. Accepted while the round is the task's current `Attesting` attempt OR its outcome is `Finalized` (pre-`Settled`, i.e. before settlement consumes it). One report per member per round (`DuplicateLossReport`, bounded by `MaxAttestationVotes`); the FIRST report pins `validation_set_hash` (`ValidationSetMismatch` otherwise); the committee MEDIAN (lower median for even counts) lands in `RoundOutcomes.loss_report: Option<(i32, [u8;32])>` (SCALE layout change of `RoundOutcomeData`) — reports during `Attesting` fold at finalize, later ones update the outcome in place; reports and the pinned hash are cleared on every new attempt (they bind the attempt's proposed checkpoint) and by `prune_round`. Positive delta = validation loss went DOWN. Exposed to Rewards via `Pallet::epoch_round_loss_delta(task, epoch)` (new storage `RoundLossReports` / `RoundLossValidationSet`); the verifier sidecar's `evaluate_loss_delta()` hook is a stub returning `None` until the Phase 6 data plane |
 
 Spec 13 slashing (runtime constants, bps of the REMAINING bond; table from
 docs/AGGREGATOR_DECENTRALIZATION.md §3.3): `WrongAggregateSlashBps = 3000`
@@ -137,6 +141,30 @@ BoundedVec<TaskId, 16>` per (epoch, worker). V1 tasks are unaffected. Devnet
 consequence: the operator/aggregator MUST drive rounds to `Finalized` before
 settling V2 epochs, or the workers' contributions slash instead of paying.
 
+Spec 14 (M5) contribution-scoring finale (no extrinsic index change):
+- **Rename**: `shapley.rs` → `contribution.rs`;
+  `approximate_shapley_weights` → `contribution_weights(contributions,
+  max_loss_delta_milli)`. A `#[deprecated]` alias with the old name and
+  signature survives exactly one release. Docs wording:
+  "ContributionWeight (Shapley-style approximation)".
+- **`ContributionScore` gained** `audit_passes: u32`, `audit_failures: u32`,
+  `reliability_bps: u16`, `loss_delta_milli: i32` (SCALE layout change;
+  storage type of `EpochContributions`), filled at settlement time.
+- **Scoring inputs**: (1) per-commitment `num_samples` cap
+  (`Config::MaxSamplesPerCommitment` = 4 096 in the runtime) applied in the
+  `FlPowObserver`; (2) audit pass/fail tallies in new storage
+  `EpochAuditStats: (epoch, worker) -> (passed, failed)` (from
+  `on_audit_resolved`, which now counts passes too) folded in as an
+  `(1+p)/(1+p+f)` multiplier; (3) task-registry
+  `WorkerCapabilities.reliability_bps` mapped to a `[0.5, 1.0]` factor;
+  (4) sketch consistency unchanged (verified openings = full quality,
+  missing/failed = the existing slash path); (5) the committee-median
+  round loss delta via new trait `Config::RoundLoss: RoundLossProvider`,
+  clipped to `±Config::MaxLossDeltaMilli` (= 1 000) and mapped to an
+  α-dominant `[0.4, 1.6]` performance factor. The base coalition utility is
+  UNCHANGED (already sqrt-concave ⇒ Sybil splits cannot gain; locked by a
+  dedicated test + proptest suite).
+
 ### Dpos (index 4)
 `register_candidate` (Root today; M1 moves to signed+session-keys), `unregister_candidate`,
 `delegate`, `undelegate`, `run_election` (Root). M1 replaces the block-counter
@@ -147,6 +175,7 @@ election with `pallet_session::SessionManager`.
 - `flchain_fl_pow::FlPowObserver` — wired to `Rewards` (contribution + audit-failure derivation).
 - `flchain_fl_pow::AuditCommitteeProvider` — wired to `DposAuditCommittee` (active delegates).
 - `flchain_rewards::RoundFinalizedProvider` — defined in flchain-rewards, wired in the runtime (`AggregationRoundFinalized`) to `flchain_aggregation::Pallet::is_epoch_round_finalized`; neither pallet crate depends on the other.
+- `flchain_rewards::RoundLossProvider` — **new in spec 14**; defined in flchain-rewards, wired in the runtime (`AggregationRoundLoss`) to `flchain_aggregation::Pallet::epoch_round_loss_delta(task, epoch)` (committee-median `report_round_loss` value of the epoch's finalized round). Same dependency-free pattern as `RoundFinalizedProvider`.
 - `flchain_aggregation::V2CommitmentProvider` — **new in spec 12**; wired in the runtime (`FlPowV2Commitments`) to `flchain_fl_pow::Pallet::v2_commitment_bindings(task, epoch)` (worker, shard, update_root, V2.1 vector_len). No crate dependency in either direction.
 - `flchain_aggregation::SketchStatusNotifier` — **new in spec 12**; wired in the runtime (`RewardsSketchStatus`) to `flchain_rewards::Pallet::note_epoch_sketch_verified(epoch, worker)`.
 - `flchain_aggregation::AttestationCommitteeProvider` — **new in spec 13**; wired in the runtime (`DposAttestationCommittee`) to the active DPoS delegate set (validators double as round verifiers — same committee as fl-pow audits).
@@ -227,6 +256,15 @@ Aggregator gRPC hardening knobs: `AGGREGATOR_MAX_CHUNKS_PER_WORKER`
 (default 4096) and `AGGREGATOR_MAX_CHUNK_BYTES` (default 2 MiB);
 out-of-range sequence numbers now fail `OUT_OF_RANGE` with explicit
 messages. Full protocol fuzzing remains deferred (docs/THREAT_MODEL.md).
+
+Spec 14 (M5) additions: `report_round_loss(task_id, round_id,
+loss_delta_milli, validation_set_hash)` on `SubstrateRPCClient` (committee
+signer), mirrored by `InMemoryChainClient` (dedup / window / pinned
+validation set / median into `round_outcomes[...]["loss_report"]`);
+`RoundVerifier.evaluate_loss_delta()` hook (STUB returning `None` — real
+evaluation needs the Phase 6 data plane; when overridden, an approving
+`run_once` submits `report_round_loss` alongside its vote).
+`MIN_SUPPORTED_SPEC_VERSION` 13 → 14.
 
 ## Known toolchain constraints
 - `rust-toolchain.toml` pin: see file (updated by Phase 0 after ICE fix

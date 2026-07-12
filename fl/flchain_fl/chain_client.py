@@ -61,6 +61,10 @@ class InMemoryChainClient:
         #: Size of the mirrored attestation committee (quorum = ceil(2c/3)).
         self.committee_size = 1
         self.attestation_votes: dict[int, dict[str, bool]] = {}
+        # (task_id, round_id) -> {reporter: loss_delta_milli} (spec 14).
+        self.round_loss_reports: dict[tuple[int, int], dict[str, int]] = {}
+        # (task_id, round_id) -> pinned validation_set_hash (spec 14).
+        self.round_loss_validation: dict[tuple[int, int], bytes] = {}
 
     def create_task(self, task_id: int, model_hash: str, **_: Any) -> None:
         self.tasks.setdefault(task_id, TaskRecord(task_id=task_id, model_hash=model_hash))
@@ -296,7 +300,7 @@ class InMemoryChainClient:
             "round_id": int(state["round_id"]),
             "checkpoint_cid": state["proposal"]["checkpoint_cid"],
         }
-        self.round_outcomes[(int(task_id), int(state["round_id"]))] = {
+        outcome: dict[str, Any] = {
             "round_id": int(state["round_id"]),
             "attempt": int(state["attempt"]),
             "leader": state["leader"],
@@ -304,6 +308,16 @@ class InMemoryChainClient:
             "proposal": dict(state["proposal"]),
             "task_epoch": task_epoch,
         }
+        # Spec 14: fold any loss reports cast during Attesting (median).
+        key = (int(task_id), int(state["round_id"]))
+        reports = self.round_loss_reports.get(key)
+        if reports:
+            values = sorted(reports.values())
+            outcome["loss_report"] = (
+                values[(len(values) - 1) // 2],
+                self.round_loss_validation.get(key, b"\x00" * 32),
+            )
+        self.round_outcomes[key] = outcome
         task.epoch += 1
         return "finalized"
 
@@ -382,6 +396,48 @@ class InMemoryChainClient:
             state["phase"] = "Challenged"
             return "challenged"
         return "voted"
+
+    def report_round_loss(
+        self,
+        task_id: int,
+        round_id: int,
+        loss_delta_milli: int,
+        validation_set_hash: bytes,
+        *,
+        reporter: str = "in-memory-verifier",
+    ) -> str:
+        """Mirror of `Aggregation.report_round_loss` (spec 14): accepted
+        while the round is Attesting or its outcome Finalized; one report
+        per reporter; the first report pins the validation-set hash; the
+        median lands in the outcome's ``loss_report``."""
+        key = (int(task_id), int(round_id))
+        state = self.rounds.get(int(task_id))
+        outcome = self.round_outcomes.get(key)
+        live_attesting = (
+            state is not None
+            and int(state.get("round_id", 0)) == int(round_id)
+            and state.get("phase") == "Attesting"
+        )
+        finalized = outcome is not None and outcome.get("phase") == "Finalized"
+        if not (live_attesting or finalized):
+            raise ValueError(f"loss-report window closed for round {round_id}")
+
+        pinned = self.round_loss_validation.get(key)
+        vset = bytes(validation_set_hash)
+        if pinned is not None and pinned != vset:
+            raise ValueError("validation set hash mismatch")
+        self.round_loss_validation[key] = vset
+
+        reports = self.round_loss_reports.setdefault(key, {})
+        if reporter in reports:
+            raise ValueError(f"duplicate loss report from {reporter}")
+        reports[reporter] = int(loss_delta_milli)
+
+        values = sorted(reports.values())
+        median = values[(len(values) - 1) // 2]
+        if finalized:
+            outcome["loss_report"] = (median, vset)
+        return "reported"
 
     def settle_round(self, task_id: int, round_id: int) -> str:
         self._require_task(task_id)
@@ -534,10 +590,12 @@ class SubstrateRPCClient:
         # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
         self._check_runtime_capability()
 
-    #: Oldest runtime spec_version this client supports (spec 13 changed the
-    #: SCALE layout of `TaskRegistry.bond_aggregator` — optional endpoint —
-    #: and added the M4 attestation/challenge surface this client speaks).
-    MIN_SUPPORTED_SPEC_VERSION = 13
+    #: Oldest runtime spec_version this client supports (spec 14 added the
+    #: `Aggregation.report_round_loss` committee surface and the
+    #: contribution-scoring finale; spec 13 changed the SCALE layout of
+    #: `TaskRegistry.bond_aggregator` and added the M4 attestation/challenge
+    #: surface this client speaks).
+    MIN_SUPPORTED_SPEC_VERSION = 14
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(os.getenv("CHAIN_MIN_SPEC_VERSION", str(self.MIN_SUPPORTED_SPEC_VERSION)))
@@ -1115,6 +1173,33 @@ class SubstrateRPCClient:
             call_module="Aggregation",
             call_function="submit_round_challenge",
             call_params={"task_id": task_id, "evidence": params},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def report_round_loss(
+        self,
+        task_id: int,
+        round_id: int,
+        loss_delta_milli: int,
+        validation_set_hash: bytes,
+    ) -> str:
+        """Committee loss-delta report for a round (`Aggregation.
+        report_round_loss`, spec 14). The signer must be an attestation-
+        committee member; accepted while the round is `Attesting` or
+        `Finalized` (pre-`Settled`). The first report pins
+        ``validation_set_hash`` for the round; the committee MEDIAN lands in
+        the round outcome and feeds the rewards performance term (clipped to
+        ±MaxLossDeltaMilli on-chain). Positive delta = validation loss went
+        down."""
+        call = self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function="report_round_loss",
+            call_params={
+                "task_id": task_id,
+                "round_id": round_id,
+                "loss_delta_milli": int(loss_delta_milli),
+                "validation_set_hash": list(_normalize_hash32(validation_set_hash)),
+            },
         )
         return self._submit_call(call, keypair=self._signer)
 
