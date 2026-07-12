@@ -1,14 +1,17 @@
 extern crate flchain_privacy as privacy_crate;
 
-use codec::Encode;
+use codec::{Decode, Encode};
 use num_bigint::BigUint;
 use num_traits::One;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use sp_core::Pair;
-use sp_core::crypto::VrfSecret;
-use sp_core::sr25519::{self, vrf::VrfInput};
+use sp_core::crypto::{VrfPublic, VrfSecret};
+use sp_core::sr25519::{
+    self, Public,
+    vrf::{VrfInput, VrfPreOutput, VrfProof, VrfSignature},
+};
 
 use std::collections::HashMap;
 
@@ -911,6 +914,51 @@ fn py_sign_sr25519_vrf<'py>(
     Ok(dict)
 }
 
+/// Verify a VRF proof and return its unique 32-byte output.
+///
+/// This is the Python auditor twin of the on-chain FL-PoW verifier.  The DP
+/// noise path uses it with the worker's immutable registered key and delayed
+/// chain beacon, preventing the worker from substituting arbitrary
+/// "local entropy" during an audit.
+// Each argument maps to a distinct Python parameter of the auditor twin, so
+// the argument count mirrors the on-chain VRF verifier's inputs rather than a
+// refactorable Rust signature.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction(name = "verify_sr25519_vrf")]
+fn py_verify_sr25519_vrf<'py>(
+    py: Python<'py>,
+    public_key: &Bound<'_, PyBytes>,
+    task_id: u64,
+    epoch: u32,
+    shard_index: u16,
+    block_hash: &Bound<'_, PyBytes>,
+    pre_output: &Bound<'_, PyBytes>,
+    proof: &Bound<'_, PyBytes>,
+) -> PyResult<Option<Py<PyBytes>>> {
+    let public_key = extract_32_bytes(public_key, "public_key")?;
+    let block_hash = extract_32_bytes(block_hash, "block_hash")?;
+    if pre_output.as_bytes().len() != 32 {
+        return Err(PyValueError::new_err("pre_output must be exactly 32 bytes"));
+    }
+    if proof.as_bytes().len() != 64 {
+        return Err(PyValueError::new_err("proof must be exactly 64 bytes"));
+    }
+    let pre_output = VrfPreOutput::decode(&mut &pre_output.as_bytes()[..])
+        .map_err(|_| PyValueError::new_err("invalid sr25519 VRF pre_output"))?;
+    let proof = VrfProof::decode(&mut &proof.as_bytes()[..])
+        .map_err(|_| PyValueError::new_err("invalid sr25519 VRF proof"))?;
+    let signature = VrfSignature { pre_output, proof };
+    let input = build_vrf_input(task_id, epoch, shard_index, &block_hash);
+    let public = Public::from_raw(public_key);
+    if !public.vrf_verify(&input.clone().into_sign_data(), &signature) {
+        return Ok(None);
+    }
+    let output = public
+        .make_bytes::<32>(b"FLCHAIN-AUDIT-SCORE-V1", &input, &signature.pre_output)
+        .map_err(|_| PyValueError::new_err("could not derive sr25519 VRF output"))?;
+    Ok(Some(PyBytes::new(py, &output).unbind()))
+}
+
 #[pyfunction(name = "generate_x25519_keypair")]
 fn py_generate_x25519_keypair<'py>(py: Python<'py>) -> (Py<PyBytes>, Py<PyBytes>) {
     let keypair = generate_dh_keypair();
@@ -1258,6 +1306,7 @@ fn flchain_privacy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_reconstruct_secret, m)?)?;
     m.add_function(wrap_pyfunction!(py_generate_sr25519_vrf_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(py_sign_sr25519_vrf, m)?)?;
+    m.add_function(wrap_pyfunction!(py_verify_sr25519_vrf, m)?)?;
     m.add_function(wrap_pyfunction!(py_generate_x25519_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_x25519_mask, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_x25519_mask_for_pair, m)?)?;

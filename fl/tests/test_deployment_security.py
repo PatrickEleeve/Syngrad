@@ -13,11 +13,12 @@ from scripts.verify_rsa_ceremony import (
     _params_id,
     validate_transcript,
 )
+from scripts.deploy_task import validate_production_ceremony
 
 
 def _ceremony_record() -> dict:
     public_params = {
-        "rsa_modulus": "0x" + "f" * 512,
+        "rsa_modulus": hex((1 << 2048) - 159),
         "generator_g": "0x05",
         "generator_h": "0x07",
         "lift_prime": 7919,
@@ -26,11 +27,12 @@ def _ceremony_record() -> dict:
         "randomness_bound_l": 2,
     }
     record = {
-        "ceremony_type": "distributed_rsa",
-        "participants": [
-            {"id": "operator-a", "commitment": "a" * 64},
-            {"id": "operator-b", "commitment": "b" * 64},
-        ],
+        "schema": "flchain-ceremony-transcript-v1",
+        "version": 1,
+        "generation_method": "boneh-franklin-mpc",
+        "participants": ["operator-a", "operator-b"],
+        "attestations": ["a" * 64, "b" * 64],
+        "modulus_bits": 2048,
         "public_params": public_params,
     }
     transcript_hash = _canonical_transcript_hash(record)
@@ -45,15 +47,16 @@ def test_rsa_ceremony_transcript_validates(tmp_path):
 
     result = validate_transcript(transcript)
 
-    assert result.ceremony_type == "distributed_rsa"
+    assert result.ceremony_type == "boneh-franklin-mpc"
     assert result.participants == 2
     assert len(result.params_id) == 64
 
 
 def test_rsa_ceremony_rejects_single_party(tmp_path):
     record = _ceremony_record()
-    record["ceremony_type"] = "single_party_rsa"
-    record["participants"] = [{"id": "operator-a", "commitment": "a" * 64}]
+    record["generation_method"] = "single-party-rust-osrng"
+    record["participants"] = ["operator-a"]
+    record["attestations"] = []
     record["transcript_hash"] = _canonical_transcript_hash(record)
     transcript = tmp_path / "ceremony.json"
     transcript.write_text(json.dumps(record), encoding="utf-8")
@@ -64,6 +67,30 @@ def test_rsa_ceremony_rejects_single_party(tmp_path):
         assert "single-party" in str(exc)
     else:
         raise AssertionError("single-party ceremony should be rejected")
+
+
+def test_production_deploy_requires_and_validates_referenced_m7_transcript(tmp_path):
+    record = _ceremony_record()
+    transcript = tmp_path / "ceremony.json"
+    transcript.write_text(json.dumps(record), encoding="utf-8")
+    params_file = tmp_path / "params.json"
+    params_file.write_text("{}", encoding="utf-8")
+    ceremony = {
+        "transcript_hash": record["transcript_hash"],
+        "params_id": record["params_id"],
+        "transcript_path": transcript.name,
+    }
+
+    validate_production_ceremony(str(params_file), ceremony)
+
+    bad = dict(ceremony)
+    bad["params_id"] = "00" * 32
+    try:
+        validate_production_ceremony(str(params_file), bad)
+    except ValueError as exc:
+        assert "params_id" in str(exc)
+    else:
+        raise AssertionError("mismatched ceremony id should be rejected")
 
 
 def test_compose_defaults_are_secure_by_default():
@@ -206,3 +233,6 @@ def test_production_env_requires_rust_vss_and_ceremony(tmp_path):
     assert result.returncode == 1
     assert "USE_RUST_VSS=1" in result.stderr
     assert "RSA_SETUP_TRANSCRIPT_PATH" in result.stderr
+    assert "FLCHAIN_DP_STATE_FILE" in result.stderr
+    assert "FLCHAIN_VRF_SEED_FILE" in result.stderr
+    assert "FLCHAIN_DP_AUDIT_REVEAL_DIR" in result.stderr

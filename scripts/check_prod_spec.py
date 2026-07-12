@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Assert that a chain spec JSON carries the production security flags (M7).
+
+Checks three genesis policies that MUST hold on any production FLChain network:
+
+1. ``FlPow.AllowDemoParams  == false`` — the insecure demo RSA group is
+   rejected and ``set_public_params`` requires a ceremony-transcript binding.
+2. ``Aggregation.AllowUnattested == false`` — the Phase-2
+   ``finalize_unattested`` bridge is disabled (attestation quorum required).
+3. ``FlPow.DpBudgetLimit > 0`` — policy-bound DP commitments and cumulative
+   on-chain budget enforcement are active.
+
+Supports both spec styles:
+
+* **Patch / human-readable** specs (``genesis.runtimeGenesis.patch`` or a
+  bare patch object): reads ``flPow.allowInsecureDemoParams`` and
+  ``aggregation.allowUnattestedFinalize``. An absent fl-pow flag is fine
+  (runtime default: strict/false); an absent aggregation flag FAILS because
+  the checked-in runtime default is the permissive dev bridge (true).
+* **Raw** specs (``genesis.raw.top``): decodes the storage values at
+  ``twox128(pallet) ++ twox128(item)`` (SCALE bool). Both keys are always
+  written by genesis build, so absence FAILS.
+
+Production specs must explicitly enable the fl-pow DP budget. A missing or
+zero ``dpBudgetLimitMilli`` / ``DpBudgetLimit`` is a violation because it
+would also re-enable legacy policy-less DP commitments.
+
+Exit code 0 = production-safe, 1 = violation, 2 = unreadable spec.
+Used by the M8 release pipeline; unit tests: fl/tests/test_check_prod_spec.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Pure-python xxHash64 / twox128 (no third-party deps)
+# ---------------------------------------------------------------------------
+
+_PRIME1 = 0x9E3779B185EBCA87
+_PRIME2 = 0xC2B2AE3D27D4EB4F
+_PRIME3 = 0x165667B19E3779F9
+_PRIME4 = 0x85EBCA77C2B2AE63
+_PRIME5 = 0x27D4EB2F165667C5
+_MASK = 0xFFFFFFFFFFFFFFFF
+
+
+def _rotl(value: int, count: int) -> int:
+    return ((value << count) | (value >> (64 - count))) & _MASK
+
+
+def _round(acc: int, lane: int) -> int:
+    acc = (acc + lane * _PRIME2) & _MASK
+    return (_rotl(acc, 31) * _PRIME1) & _MASK
+
+
+def _merge_round(acc: int, val: int) -> int:
+    acc ^= _round(0, val)
+    return ((acc * _PRIME1) + _PRIME4) & _MASK
+
+
+def xxh64(data: bytes, seed: int = 0) -> int:
+    """xxHash64 (reference algorithm), used by Substrate's twox hashers."""
+    length = len(data)
+    index = 0
+    if length >= 32:
+        v1 = (seed + _PRIME1 + _PRIME2) & _MASK
+        v2 = (seed + _PRIME2) & _MASK
+        v3 = seed & _MASK
+        v4 = (seed - _PRIME1) & _MASK
+        while index <= length - 32:
+            for ref in range(4):
+                lane = int.from_bytes(data[index : index + 8], "little")
+                if ref == 0:
+                    v1 = _round(v1, lane)
+                elif ref == 1:
+                    v2 = _round(v2, lane)
+                elif ref == 2:
+                    v3 = _round(v3, lane)
+                else:
+                    v4 = _round(v4, lane)
+                index += 8
+        acc = (_rotl(v1, 1) + _rotl(v2, 7) + _rotl(v3, 12) + _rotl(v4, 18)) & _MASK
+        acc = _merge_round(acc, v1)
+        acc = _merge_round(acc, v2)
+        acc = _merge_round(acc, v3)
+        acc = _merge_round(acc, v4)
+    else:
+        acc = (seed + _PRIME5) & _MASK
+    acc = (acc + length) & _MASK
+    while index <= length - 8:
+        lane = int.from_bytes(data[index : index + 8], "little")
+        acc ^= _round(0, lane)
+        acc = (_rotl(acc, 27) * _PRIME1 + _PRIME4) & _MASK
+        index += 8
+    if index <= length - 4:
+        lane = int.from_bytes(data[index : index + 4], "little")
+        acc ^= (lane * _PRIME1) & _MASK
+        acc = (_rotl(acc, 23) * _PRIME2 + _PRIME3) & _MASK
+        index += 4
+    while index < length:
+        acc ^= (data[index] * _PRIME5) & _MASK
+        acc = (_rotl(acc, 11) * _PRIME1) & _MASK
+        index += 1
+    acc ^= acc >> 33
+    acc = (acc * _PRIME2) & _MASK
+    acc ^= acc >> 29
+    acc = (acc * _PRIME3) & _MASK
+    acc ^= acc >> 32
+    return acc
+
+
+def twox128(data: bytes) -> bytes:
+    """Substrate Twox128: xxh64(seed=0) ++ xxh64(seed=1), little-endian."""
+    return xxh64(data, 0).to_bytes(8, "little") + xxh64(data, 1).to_bytes(8, "little")
+
+
+def storage_key(pallet: str, item: str) -> str:
+    """Hex (no 0x) top-level storage key for a plain StorageValue."""
+    return (twox128(pallet.encode()) + twox128(item.encode())).hex()
+
+
+ALLOW_DEMO_KEY = ("FlPow", "AllowDemoParams")
+ALLOW_UNATTESTED_KEY = ("Aggregation", "AllowUnattested")
+DP_BUDGET_KEY = ("FlPow", "DpBudgetLimit")
+
+
+# ---------------------------------------------------------------------------
+# Spec inspection
+# ---------------------------------------------------------------------------
+
+
+def _find_patch(spec: dict[str, Any]) -> dict[str, Any] | None:
+    genesis = spec.get("genesis")
+    if isinstance(genesis, dict):
+        runtime_genesis = genesis.get("runtimeGenesis")
+        if isinstance(runtime_genesis, dict):
+            patch = runtime_genesis.get("patch")
+            if isinstance(patch, dict):
+                return patch
+        # Older layouts: genesis.runtime
+        runtime = genesis.get("runtime")
+        if isinstance(runtime, dict):
+            return runtime
+    # A bare patch object.
+    if "flPow" in spec or "aggregation" in spec:
+        return spec
+    return None
+
+
+def _find_raw_top(spec: dict[str, Any]) -> dict[str, str] | None:
+    genesis = spec.get("genesis")
+    if isinstance(genesis, dict):
+        raw = genesis.get("raw")
+        if isinstance(raw, dict) and isinstance(raw.get("top"), dict):
+            return {k.lower(): str(v).lower() for k, v in raw["top"].items()}
+    return None
+
+
+def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Returns ``(violations, warnings)`` for a parsed chain spec."""
+    violations: list[str] = []
+    warnings: list[str] = []
+
+    raw_top = _find_raw_top(spec)
+    if raw_top is not None:
+        def raw_bool(pallet: str, item: str) -> bool | None:
+            value = raw_top.get("0x" + storage_key(pallet, item))
+            if value is None:
+                return None
+            return value not in ("0x00",)
+
+        demo = raw_bool(*ALLOW_DEMO_KEY)
+        if demo is None:
+            violations.append(
+                "raw spec is missing FlPow.AllowDemoParams (genesis build always writes it)"
+            )
+        elif demo:
+            violations.append("FlPow.AllowDemoParams is true (insecure demo RSA group allowed)")
+
+        unattested = raw_bool(*ALLOW_UNATTESTED_KEY)
+        if unattested is None:
+            violations.append(
+                "raw spec is missing Aggregation.AllowUnattested (genesis build always writes it)"
+            )
+        elif unattested:
+            violations.append(
+                "Aggregation.AllowUnattested is true (unattested finalization bridge enabled)"
+            )
+
+        budget = raw_top.get("0x" + storage_key(*DP_BUDGET_KEY))
+        if budget is None:
+            violations.append(
+                "raw spec is missing FlPow.DpBudgetLimit (production budget must be explicit)"
+            )
+        else:
+            try:
+                budget_bytes = bytes.fromhex(budget.removeprefix("0x"))
+            except ValueError:
+                budget_bytes = b""
+            if len(budget_bytes) != 8:
+                violations.append("FlPow.DpBudgetLimit is not a SCALE u64")
+            elif int.from_bytes(budget_bytes, "little") == 0:
+                violations.append("FlPow.DpBudgetLimit is 0 (on-chain DP budget disabled)")
+        return violations, warnings
+
+    patch = _find_patch(spec)
+    if patch is None:
+        raise ValueError("spec has neither genesis.raw.top nor a runtimeGenesis patch")
+
+    fl_pow = patch.get("flPow") or {}
+    aggregation = patch.get("aggregation") or {}
+    if bool(fl_pow.get("allowInsecureDemoParams", False)):
+        violations.append("flPow.allowInsecureDemoParams is true (must be false/absent)")
+    # The checked-in runtime default for the aggregation bridge is the
+    # PERMISSIVE dev value, so production patches must set it explicitly.
+    if "allowUnattestedFinalize" not in aggregation:
+        violations.append(
+            "aggregation.allowUnattestedFinalize is absent (runtime default is the "
+            "permissive dev bridge; production specs must set it to false)"
+        )
+    elif bool(aggregation.get("allowUnattestedFinalize")):
+        violations.append("aggregation.allowUnattestedFinalize is true (must be false)")
+    if "dpBudgetLimitMilli" not in fl_pow:
+        violations.append(
+            "flPow.dpBudgetLimitMilli is absent (production budget must be explicit)"
+        )
+    elif int(fl_pow["dpBudgetLimitMilli"]) <= 0:
+        violations.append("flPow.dpBudgetLimitMilli is 0 (on-chain DP budget disabled)")
+    return violations, warnings
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("spec", type=Path, help="Chain spec JSON (raw or patch style)")
+    args = parser.parse_args()
+
+    try:
+        spec = json.loads(args.spec.read_text(encoding="utf-8"))
+        violations, warnings = check_spec(spec)
+    except (OSError, ValueError) as exc:
+        print(f"check_prod_spec: cannot inspect {args.spec}: {exc}", file=sys.stderr)
+        return 2
+
+    for warning in warnings:
+        print(f"WARNING: {warning}", file=sys.stderr)
+    if violations:
+        for violation in violations:
+            print(f"VIOLATION: {violation}", file=sys.stderr)
+        print(f"{args.spec}: NOT production-safe ({len(violations)} violation(s))")
+        return 1
+    print(f"{args.spec}: production flags OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

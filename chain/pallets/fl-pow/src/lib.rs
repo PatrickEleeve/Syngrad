@@ -1,7 +1,11 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(clippy::large_enum_variant)]
+// FRAME generics make some storage/closure return types inherently verbose;
+// factoring them into aliases hurts readability more than it helps here.
+#![allow(clippy::type_complexity)]
 
 mod difficulty;
+mod dp_budget;
 
 #[cfg(test)]
 mod tests;
@@ -17,17 +21,21 @@ use codec::Encode;
 use frame_support::BoundedVec;
 
 pub use difficulty::adjust_difficulty;
+pub use dp_budget::{DP_SIGMA_QUANT_SCALE, LN_INV_DELTA_MILLI, round_epsilon_milli};
 pub use pallet::*;
 pub use types::{
     AuditRequest, AuditRequestData, AuditResult, AuditResultData, AuditSelection,
-    AuditSelectionData, AuxiliaryCommitmentPayloadData, GradientCommitment, GradientCommitmentData,
-    IntegerCommitmentPayload, IntegerCommitmentPayloadData, ModProofPayload, ModProofPayloadData,
-    NO_BASELINE_STD_SENTINEL, PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload,
-    RangeProofPayloadData, SquareProofPayloadData, V21_QUANTIZATION_VERSION, VerificationContext,
-    VerificationOutcome, VectorCommitmentMetaData, VrfOutput, VrfOutputData, WorkerRecord,
+    AuditSelectionData, AuxiliaryCommitmentPayloadData, DP_ACCOUNTANT_ID_RDP, DpPolicyData,
+    GradientCommitment, GradientCommitmentData, IntegerCommitmentPayload,
+    IntegerCommitmentPayloadData, ModProofPayload, ModProofPayloadData, NO_BASELINE_STD_SENTINEL,
+    PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload, RangeProofPayloadData,
+    SquareProofPayloadData, V21_QUANTIZATION_VERSION, VerificationContext, VerificationOutcome,
+    VectorCommitmentMetaData, VrfOutput, VrfOutputData, WorkerRecord,
 };
 pub(crate) use verification::validate_public_params_payload;
-pub use verification::{VerificationError, verify_commitment};
+pub use verification::{
+    PARAMS_BINDING_DOMAIN, VerificationError, ceremony_params_id, verify_commitment,
+};
 pub use vrf::{
     construct_vrf_input, derive_vrf_output, encode_vrf_proof, evaluate, verify_vrf_proof,
 };
@@ -220,6 +228,19 @@ pub mod pallet {
         /// permissionless pruning may reclaim that epoch's bounded storage.
         #[pallet::constant]
         type PruneRetentionEpochs: Get<u32>;
+
+        /// Default on-chain DP budget ceiling per `(worker, task)` pair, in
+        /// milli-epsilon units (e.g. `8_000` = epsilon 8.0 at delta 1e-5).
+        ///
+        /// Each verified commitment charges a conservative per-round epsilon
+        /// estimate (`dp_budget::round_epsilon_milli`, no-subsampling zCDP
+        /// bound — see docs/PRIVACY.md); once the accumulated spend would
+        /// exceed the ceiling, further submissions are rejected with
+        /// `DpBudgetExhausted`. `0` disables enforcement. Genesis-overridable
+        /// via [`DpBudgetLimit`] (dev chains disable it; the Python
+        /// `RDPAccountant` remains the tight tracker).
+        #[pallet::constant]
+        type MaxDpBudgetMilli: Get<u64>;
     }
 
     #[pallet::pallet]
@@ -234,6 +255,32 @@ pub mod pallet {
     #[pallet::getter(fn worker_records)]
     pub type WorkerRecords<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, WorkerRecord, OptionQuery>;
+
+    /// On-chain record of the block at which a worker first registered its
+    /// (immutable) VRF key. Written once at registration and exposed for
+    /// observability / audit tooling.
+    ///
+    /// NOTE: the anti-grind guarantee is provided by (a) the key being
+    /// immutable once registered and (b) the audit path re-deriving and
+    /// validating the DP beacon against that key (`dp_audit`) — NOT by any
+    /// read of this map. It is a record, not the enforcement mechanism.
+    #[pallet::storage]
+    #[pallet::getter(fn vrf_key_registered_at)]
+    pub type VrfKeyRegisteredAt<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u64, OptionQuery>;
+
+    /// On-chain record of the worker's DP beacon block, computed at
+    /// registration as `registered_at + AuditEntropyDelayBlocks`.
+    ///
+    /// Recorded for auditability. It is NOT currently read by the
+    /// verification/audit path, which recomputes the beacon at audit time;
+    /// wiring this stored value into that path (so a later
+    /// `AuditEntropyDelayBlocks` change cannot retroactively move an
+    /// already-registered key's beacon) is a tracked follow-up.
+    #[pallet::storage]
+    #[pallet::getter(fn vrf_key_beacon_block)]
+    pub type VrfKeyBeaconBlock<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u64, OptionQuery>;
 
     #[pallet::storage]
     #[pallet::getter(fn verified_commitments)]
@@ -324,6 +371,37 @@ pub mod pallet {
         StorageValue<_, u32, ValueQuery, DefaultDifficultyK<T>>;
 
     #[pallet::type_value]
+    pub fn DefaultDpBudgetLimit<T: Config>() -> u64 {
+        T::MaxDpBudgetMilli::get()
+    }
+
+    /// Active DP budget ceiling in milli-epsilon (`0` = enforcement
+    /// disabled). Configured at genesis (dev/local chains set `0`; production
+    /// leaves it at the strict `Config::MaxDpBudgetMilli` default) — the same
+    /// one-binary/two-policies pattern as [`AllowDemoParams`].
+    #[pallet::storage]
+    #[pallet::getter(fn dp_budget_limit_milli)]
+    pub type DpBudgetLimit<T: Config> = StorageValue<_, u64, ValueQuery, DefaultDpBudgetLimit<T>>;
+
+    /// Cumulative conservative DP spend in milli-epsilon per
+    /// `(worker, task)` pair (M7). The budget is intentionally scoped per
+    /// task — a task defines one dataset/model engagement, and a fresh task
+    /// starts a fresh ceiling — rather than folded into the global
+    /// `WorkerRecord` (which is a per-worker baseline, not per-task; a
+    /// per-task map also prunes naturally with the task).
+    #[pallet::storage]
+    #[pallet::getter(fn dp_budget_spent_milli)]
+    pub type DpBudgetSpentMilli<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        Blake2_128Concat,
+        flchain_task_registry::TaskId,
+        u64,
+        ValueQuery,
+    >;
+
+    #[pallet::type_value]
     pub fn DefaultAllowInsecureDemoParams<T: Config>() -> bool {
         T::AllowInsecureDemoParams::get()
     }
@@ -395,6 +473,15 @@ pub mod pallet {
             before_epoch: u32,
             removed: u32,
         },
+        /// A verified commitment charged the worker's on-chain DP budget for
+        /// its task (M7). Emitted only while enforcement is enabled
+        /// (`DpBudgetLimit > 0`).
+        DpBudgetCharged {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            round_epsilon_milli: u64,
+            total_spent_milli: u64,
+        },
     }
 
     #[pallet::error]
@@ -410,6 +497,18 @@ pub mod pallet {
         SketchMetadataMissing,
         SketchMetadataInvalid,
         ParamsIdMismatch,
+        /// Production chains require `params_id` to be derived from the
+        /// supplied ceremony `transcript_hash`
+        /// (`params_id == ceremony_params_id(transcript_hash, ...)`); the
+        /// binding is missing or does not match.
+        CeremonyBindingInvalid,
+        /// The committed DP policy is degenerate (zero sample rate, sample
+        /// rate above 1000 milli, zero clip norm, or an unsupported
+        /// accountant id).
+        DpPolicyInvalid,
+        /// The conservative on-chain DP spend estimate for this submission
+        /// would exceed the worker's remaining budget for the task.
+        DpBudgetExhausted,
         /// V2.1 vector metadata is malformed (zero vector_len/chunk_count,
         /// unknown quantization version, zero payload_root, or metadata on a
         /// V1 commitment).
@@ -446,6 +545,9 @@ pub mod pallet {
         /// Permissionless pruning must wait for the retention window; only
         /// epochs older than `task.epoch - PruneRetentionEpochs` may be pruned.
         RetentionNotElapsed,
+        /// A registered VRF key is immutable. Rotating it after observing the
+        /// delayed DP beacon would enable key/beacon grinding.
+        VrfKeyAlreadyRegistered,
     }
 
     #[pallet::genesis_config]
@@ -454,6 +556,10 @@ pub mod pallet {
         /// chain specs set this `true`; production omits it so it defaults to
         /// the strict `Config::AllowInsecureDemoParams` (`false`).
         pub allow_insecure_demo_params: bool,
+        /// Active DP budget ceiling in milli-epsilon (`0` disables). Dev and
+        /// local chain specs set `0`; production omits it so it defaults to
+        /// the strict `Config::MaxDpBudgetMilli`.
+        pub dp_budget_limit_milli: u64,
         #[serde(skip)]
         pub _config: core::marker::PhantomData<T>,
     }
@@ -462,6 +568,7 @@ pub mod pallet {
         fn default() -> Self {
             Self {
                 allow_insecure_demo_params: T::AllowInsecureDemoParams::get(),
+                dp_budget_limit_milli: T::MaxDpBudgetMilli::get(),
                 _config: Default::default(),
             }
         }
@@ -471,6 +578,7 @@ pub mod pallet {
     impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
         fn build(&self) {
             AllowDemoParams::<T>::put(self.allow_insecure_demo_params);
+            DpBudgetLimit::<T>::put(self.dp_budget_limit_milli);
         }
     }
 
@@ -492,12 +600,18 @@ pub mod pallet {
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
             params: PublicParamsOf<T>,
+            transcript_hash: [u8; 32],
         ) -> DispatchResult {
             ensure_root(origin)?;
             let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
                 .ok_or(Error::<T>::TaskNotFound)?;
-            validate_public_params_payload(&params, &task, AllowDemoParams::<T>::get())
-                .map_err(Self::map_verification_error)?;
+            validate_public_params_payload(
+                &params,
+                &task,
+                AllowDemoParams::<T>::get(),
+                &transcript_hash,
+            )
+            .map_err(Self::map_verification_error)?;
             TaskPublicParams::<T>::insert(task_id, params);
             Self::deposit_event(Event::PublicParamsStored { task_id });
             Ok(())
@@ -558,6 +672,16 @@ pub mod pallet {
             ensure!(assigned, Error::<T>::WorkerNotAssigned);
             let params = TaskPublicParams::<T>::get(commitment.task_id)
                 .ok_or(Error::<T>::PublicParamsMissing)?;
+            // A production-style chain enables the on-chain DP budget.  Such
+            // submissions must use the spec-16 policy-bound attestation; if
+            // `None` remained accepted, a worker could omit sample rate, clip
+            // norm and accountant identity while still consuming budget under
+            // a claimed sigma. Dev/local chains keep the zero-budget legacy
+            // compatibility path.
+            let dp_budget_limit = DpBudgetLimit::<T>::get();
+            if dp_budget_limit > 0 {
+                ensure!(commitment.dp_policy.is_some(), Error::<T>::DpPolicyInvalid);
+            }
             let worker_record = WorkerRecords::<T>::get(&who);
             let submission_block =
                 frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
@@ -578,6 +702,25 @@ pub mod pallet {
             };
             let outcome = verify_commitment(&commitment, &task, &params, &context)
                 .map_err(Self::map_verification_error)?;
+
+            // M7: conservative on-chain DP budget per (worker, task). The
+            // estimate ignores subsampling amplification, so it upper-bounds
+            // the true spend for any declared sample rate; the Python
+            // RDPAccountant remains the tight tracker (docs/PRIVACY.md).
+            let mut dp_charge: Option<(u64, u64)> = None;
+            if dp_budget_limit > 0 {
+                let round_epsilon_milli = crate::dp_budget::round_epsilon_milli(
+                    commitment.dp_sigma_quantized,
+                    commitment.num_steps,
+                );
+                let spent = DpBudgetSpentMilli::<T>::get(&who, commitment.task_id);
+                let new_spent = spent.saturating_add(round_epsilon_milli);
+                ensure!(
+                    new_spent <= dp_budget_limit,
+                    Error::<T>::DpBudgetExhausted
+                );
+                dp_charge = Some((round_epsilon_milli, new_spent));
+            }
 
             // A worker without a calibrated baseline is forced into the audit
             // set immediately rather than passed through on trust.
@@ -629,6 +772,16 @@ pub mod pallet {
                 true,
             );
 
+            if let Some((round_epsilon_milli, total_spent_milli)) = dp_charge {
+                DpBudgetSpentMilli::<T>::insert(&who, commitment.task_id, total_spent_milli);
+                Self::deposit_event(Event::DpBudgetCharged {
+                    task_id: commitment.task_id,
+                    worker: who.clone(),
+                    round_epsilon_milli,
+                    total_spent_milli,
+                });
+            }
+
             EpochSubmissionRange::<T>::mutate(commitment.epoch, |range| {
                 let (min_b, max_b) = range.unwrap_or((submission_block, submission_block));
                 *range = Some((min_b.min(submission_block), max_b.max(submission_block)));
@@ -668,13 +821,34 @@ pub mod pallet {
         #[pallet::weight(T::WeightInfo::register_vrf_key())]
         pub fn register_vrf_key(origin: OriginFor<T>, vrf_public_key: [u8; 32]) -> DispatchResult {
             let who = ensure_signed(origin)?;
-            WorkerRecords::<T>::try_mutate(&who, |maybe_record| -> DispatchResult {
+            let newly_registered = WorkerRecords::<T>::try_mutate(
+                &who,
+                |maybe_record| -> Result<bool, DispatchError> {
                 let record = maybe_record
                     .as_mut()
                     .ok_or(Error::<T>::WorkerRecordMissing)?;
-                record.vrf_public_key = Some(vrf_public_key);
-                Ok(())
-            })?;
+                    match record.vrf_public_key {
+                        Some(existing) => {
+                            ensure!(
+                                existing == vrf_public_key,
+                                Error::<T>::VrfKeyAlreadyRegistered
+                            );
+                            Ok(false)
+                        }
+                        None => {
+                            record.vrf_public_key = Some(vrf_public_key);
+                            Ok(true)
+                        }
+                    }
+                },
+            )?;
+            if newly_registered || !VrfKeyRegisteredAt::<T>::contains_key(&who) {
+                let registered_at = frame_system::Pallet::<T>::block_number()
+                    .saturated_into::<u64>();
+                VrfKeyRegisteredAt::<T>::insert(&who, registered_at);
+                let delay = T::AuditEntropyDelayBlocks::get().max(1) as u64;
+                VrfKeyBeaconBlock::<T>::insert(&who, registered_at.saturating_add(delay));
+            }
             Self::deposit_event(Event::WorkerRecordUpdated { worker: who });
             Ok(())
         }
@@ -943,6 +1117,8 @@ pub mod pallet {
                 VerificationError::SketchMetadataMissing => Error::<T>::SketchMetadataMissing,
                 VerificationError::SketchMetadataInvalid => Error::<T>::SketchMetadataInvalid,
                 VerificationError::ParamsIdMismatch => Error::<T>::ParamsIdMismatch,
+                VerificationError::CeremonyBindingInvalid => Error::<T>::CeremonyBindingInvalid,
+                VerificationError::DpPolicyInvalid => Error::<T>::DpPolicyInvalid,
                 VerificationError::VectorMetaInvalid => Error::<T>::VectorMetaInvalid,
                 VerificationError::EpochMismatch => Error::<T>::EpochMismatch,
                 VerificationError::InsufficientSteps => Error::<T>::InsufficientSteps,

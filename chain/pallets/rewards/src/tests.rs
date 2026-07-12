@@ -93,6 +93,7 @@ impl pallet_fl_pow::Config for Test {
     type AuditCommittee = TestCommittee;
     type MaxAuditVotes = ConstU32<8>;
     type PruneRetentionEpochs = ConstU32<2>;
+    type MaxDpBudgetMilli = ConstU64<0>;
 }
 
 std::thread_local! {

@@ -19,8 +19,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .dp import reproduce_privatized_norm
-from .vss_prover import quantize_dp_sigma, verify_dp_noise_commitment
+from .dp import derive_dp_noise_seed, reproduce_privatized_norm
+from .vss_prover import DpPolicy, quantize_dp_sigma, verify_dp_noise_commitment
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,12 @@ def audit_dp_attestation(
     dp_noise_commitment: str | bytes,
     dp_sigma_quantized: int,
     min_dp_sigma_quantized: int = 0,
+    dp_policy: DpPolicy | None = None,
+    local_entropy: bytes | None = None,
+    chain_beacon: bytes | None = None,
+    task_id: int | None = None,
+    epoch: int | None = None,
+    shard_index: int | None = None,
     reexecuted_clipped_norm: float | None = None,
     claimed_privatized_norm: float | None = None,
     max_gradient_norm: float | None = None,
@@ -49,20 +55,45 @@ def audit_dp_attestation(
     record a slashable ``AuditFailure`` for the given commitment.
 
     Checks performed:
-      1. The on-chain ``dp_noise_commitment`` binds the revealed ``(seed, sigma)``.
+      1. The on-chain ``dp_noise_commitment`` binds the revealed ``(seed,
+         sigma)`` — and, for M7 policy-bound commitments, the full revealed
+         ``dp_policy`` (sample rate, clip norm, accountant id).
       2. The committed ``dp_sigma_quantized`` matches the revealed sigma.
       3. ``dp_sigma_quantized`` meets the required minimum (matches the on-chain
          ``MinDpSigmaQuantized`` gate).
       4. (Optional) If the auditor supplies a re-executed clipped norm, the
          claimed privatized norm is reproduced exactly from the seed and compared.
     """
+    if dp_policy is not None:
+        derivation = (
+            local_entropy,
+            chain_beacon,
+            task_id,
+            epoch,
+            shard_index,
+        )
+        if any(value is None for value in derivation):
+            return DpAuditResult(False, "policy-bound audit is missing chain-beacon derivation")
+        expected_seed = derive_dp_noise_seed(
+            bytes(local_entropy),
+            bytes(chain_beacon),
+            task_id=int(task_id),
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+        )
+        if expected_seed != bytes(dp_noise_seed):
+            return DpAuditResult(False, "DP seed is not derived from the disclosed chain beacon")
+
     if not verify_dp_noise_commitment(
         dp_noise_seed=dp_noise_seed,
         dp_sigma=dp_sigma,
         dp_noise_commitment=dp_noise_commitment,
+        dp_policy=dp_policy,
     ):
         return DpAuditResult(
-            False, "dp_noise_commitment does not match the revealed (seed, sigma)"
+            False,
+            "dp_noise_commitment does not match the revealed (seed, sigma"
+            + (", policy)" if dp_policy is not None else ")"),
         )
 
     if quantize_dp_sigma(dp_sigma) != int(dp_sigma_quantized):

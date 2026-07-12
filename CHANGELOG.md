@@ -6,6 +6,73 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Phase 7 (M7): crypto-parameter ceremony binding + DP hardening — spec_version 16
+
+- **Ceremony-bound RSA parameters (chain, spec 16)**:
+  `FlPow::set_public_params` gained a `transcript_hash: [u8; 32]` argument.
+  Production chains (`AllowDemoParams = false`) require
+  `params_id == blake2b-256("FLCHAIN-PARAMS-V1" ‖ transcript_hash ‖
+  length-prefixed canonical N/g/h ‖ ordered CRT primes ‖ lift_prime(8B BE)
+  ‖ threshold(2B BE) ‖ randomness_bound_l(8B BE))` — new error
+  `CeremonyBindingInvalid`; demo
+  chains keep the existing permissive behavior. Byte-level spec + transcript
+  schema (`flchain-ceremony-transcript-v1`) in docs/CRYPTO_SETUP.md;
+  Python twin `flchain_fl/ceremony.py`, transcript emitter
+  `scripts/gen_params.py --ceremony-transcript`, cross-language golden
+  vectors in both test suites. Workers read the authoritative task params id
+  from `FlPow::TaskPublicParams` so production V2 commitments carry the
+  ceremony-bound id rather than the legacy group-only hash. Boneh-Franklin
+  distributed generation stays an external ceremony dependency. Production
+  deployment now validates the actual referenced multi-party transcript and
+  reads the full stored payload back; a self-consistent embedded hash is not
+  trusted.
+- **DP policy attestation hardening (spec 16)**: `GradientCommitment` gained
+  a trailing OPTIONAL `dp_policy: Option<DpPolicyData { sample_rate_milli:
+  u32, clip_norm_quantized: u64, accountant_id: u8 }>` (SCALE append, like
+  `vector_meta`; `None` = legacy on budget-disabled dev/local chains).
+  Budget-enabled production-style chains require `Some`; it is checked
+  on-chain for the supported RDP accountant (`DpPolicyInvalid`) and bound
+  into the `dp_noise_commitment`
+  preimage: `H(seed ‖ sigma_q(8B BE) ‖ "%.6f" sigma ‖ sample_rate_milli(4B
+  BE) ‖ clip_norm_quantized(8B BE) ‖ accountant_id(1B))` (docs/PRIVACY.md).
+- **Chain-mixed DP noise seed + selected reveal (Python/chain)**: a worker's
+  VRF key is immutable after registration (`VrfKeyRegisteredAt`,
+  `VrfKeyAlreadyRegistered`). DP entropy is the verifiable sr25519 VRF output
+  over the finalized future block at `registered_at + AuditEntropyDelayBlocks`,
+  then `SHA-256("flchain-dp-seed-v1" ‖ vrf_output ‖ beacon ‖
+  task/epoch/shard)`. This fixes the previous latest-block/key choice and is
+  auditable. Full seed material remains in memory until the exact commitment
+  is selected; `AuditRevealStore` publishes a private atomic consume-on-read
+  record, and the operator verifies chain commitment/policy/beacon/VRF before
+  voting. Missing reveals never auto-pass and fail after a grace period.
+- **On-chain DP budget (spec 16)**: per `(worker, task)` storage
+  `DpBudgetSpentMilli` accrues a conservative no-subsampling zCDP epsilon
+  estimate per verified commitment (`round_epsilon_milli`; formula and
+  δ=1e-5 constant in docs/PRIVACY.md); exceeding the active
+  `DpBudgetLimit` (genesis `dpBudgetLimitMilli`, runtime default 100000
+  milli-ε, 0 = disabled — dev/local chain specs set 0) rejects with
+  `DpBudgetExhausted`; event `DpBudgetCharged`. The Python RDPAccountant
+  remains the tight tracker and gained monotone persisted state
+  (`state_dict`/`save_state`/`load_state`, worker env
+  `FLCHAIN_DP_STATE_FILE`, required in production). Workers now charge the
+  actual commitment `num_steps` rather than one synthetic step. The chain
+  remains the rollback-resistant budget authority; the local file preserves
+  tight accounting across normal restarts. The immutable VRF seed is likewise
+  persisted through required production `FLCHAIN_VRF_SEED_FILE`.
+- **Finality-gated round seed (spec 16, closes the M2 TODO)**: aggregation
+  `finalize_seed` entropy now comes from the block hash
+  `SeedFinalityLagBlocks` (runtime: 5) below the head, folded with the
+  `RoundContext` (`FLCHAIN-ROUND-SEED-V2` domain). Residual trust documented
+  honestly (heuristic finality depth, not an on-chain finality proof).
+- **CI production-spec gate**: runtime test
+  `production_genesis_policy_enforces_m7_invariants` (production genesis
+  rejects demo params, rejects unbound params, accepts a ceremony-bound
+  payload, refuses `finalize_unattested`) + new `scripts/check_prod_spec.py`
+  (raw & patch chain-spec flag checker, pure-python twox128) with unit tests;
+  CI/release run it against `chain/specs/production-genesis-patch.json`, where
+  demo params and unattested finalization are false and the DP budget is
+  explicitly non-zero.
+
 ### Phase 6 (M6): 7B LoRA data plane + dual-layer DA — spec_version 15
 
 Code deliverables for the M6 data plane (plan items 1–5; the

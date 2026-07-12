@@ -1,7 +1,7 @@
 # FLChain Threat Model (Testnet Program Baseline)
 
 Honest statement of what each mechanism does and does not defend against, as
-implemented at runtime spec_version 15. Updated per milestone; claims here must
+implemented at runtime spec_version 16. Updated per milestone; claims here must
 never be stronger than the code.
 
 ## Task profiles and privacy claims (spec 15)
@@ -45,9 +45,11 @@ chain safety/liveness.
 | Round attestation quorum (M4, spec 13) | A lying leader finalizing a bad round | `attest_round` by the DPoS delegate committee, ceil(2c/3), votes bound to the canonical proposal binding hash (swap/rotation invalidates votes). Inherits DPoS trust; the verifier sidecar only recomputes what is on-chain (sketch, advisory participant root) — transcript_root stays unverifiable until the DA layer (Phase 6). Deadline without quorum → `Challenged` + withholding slash. `finalize_unattested` is a genesis-gated legacy dev bridge (`allow_unattested_finalize=false` in production). |
 | Signed submission receipts (M4, spec 13) | Silent selective censorship by the leader | Aggregator sr25519-signs a domain-separated digest of every accepted chunk/opening; workers persist receipts locally (`FLCHAIN_RECEIPT_DIR`). A receipt for a worker absent from the frozen participant set is on-chain `SelectiveOmission` evidence (20% slash). Limits: receipts bind chain identities (workers registering without a chain pubkey get none) and the (round, attempt) context the aggregator declares; issued only when the aggregator configures a signing key. |
 | Challenge extrinsic (M4, spec 13) | Conflicting proposals / provable omission | `submit_round_challenge` verifies the leader signature + mismatch (30% slash, eviction) or the receipt + participant-set absence (20%). Double-jeopardy guarded per attempt. Withholding (2%/timeout, accumulating) and wrong aggregates (30%) are chain-detected without a challenge. |
-| DP attestation | Norm-level privacy leakage; sigma under-reporting | **Policy attestation, not enforced DP-SGD.** Clips/noises the scalar norm; per-sample Opacus path exists but is not wired into the committed pipeline. Budget exhaustion not yet enforced on-chain (M7). |
+| DP attestation | Norm-level privacy leakage; sigma/policy under-reporting | **Policy attestation, not enforced DP-SGD.** Clips/noises the scalar norm; per-sample Opacus exists but is not wired into the committed pipeline. Spec 16 binds sample rate, clip norm, sigma and RDP accountant id; budget-enabled chains require it. Entropy is a verifiable VRF under an immutable pre-registered key over one exact delayed finalized beacon, preventing the old worker-selected beacon/key grind. The selected-only reveal transport reads commitment/policy from chain, verifies beacon + VRF + attestation, never auto-passes, and fails missing reveals after a grace period. Honest limit: the selected committee learns the full seed and can remove noise from that audited scalar norm; unselected seeds stay private. The chain's conservative per-(worker,task) budget is authoritative; the local tight accountant is persistent but host-file rollback is not cryptographically prevented. |
+| Ceremony-bound public params (M7, spec 16) | Untraceable / operator-chosen RSA groups on production chains | `set_public_params` carries `transcript_hash`; with `AllowDemoParams=false`, `params_id` binds the transcript plus full canonical `N/g/h`, ordered CRT prime set, lift bound, threshold and randomness bound. Production tooling validates the referenced multi-party transcript and reads chain state back. Honest limit: the chain verifies the BINDING, not ceremony quality; distributed generation remains an external governance/deployment dependency validated by `scripts/verify_rsa_ceremony.py`. |
+| Finality-lagged round seed (M7, spec 16) | Head-author grinding of round randomness | `finalize_seed` entropy = the block hash `SeedFinalityLagBlocks` (5) below the head, folded with the RoundContext — the author including the extrinsic cannot also choose the entropy block. Residual: a heuristic finality depth, not an on-chain finality proof; ≥lag consecutive colluding authors, or a >lag reorg during a finality stall, can still bias it. |
 | Secure aggregation (pairwise masking) | Aggregator reading individual updates | Semi-honest; O(n²) DH bounds scale (~100 workers). |
-| Probabilistic audit + committee vote | Fabricated training | 5% VRF selection; entropy foldable by a majority of consecutive colluding authors (documented residual). Verdict = ceil(2c/3) of DPoS delegates — inherits DPoS trust. Devnet resolves audits as PASSED (no reveal transport yet). |
+| Probabilistic audit + committee vote | Fabricated training | 5% VRF selection; entropy foldable by a majority of consecutive colluding authors (documented residual). Verdict = ceil(2c/3) of DPoS delegates — inherits DPoS trust. The deployed DP audit path verifies policy/seed evidence, but it does **not** independently re-run private-data training; training correctness remains probabilistic/economic, not a full ZK proof. |
 | Reward escrow + conservation | Reward inflation, Root reward injection | Enforced at spec 9: rewards mint only against burned task escrow; no Root injection path exists. |
 | Slashing (named reserves) | Cheap cheating | Real reserved-currency burns for workers AND (spec 13) aggregators: `AGGREGATOR_RESERVE_ID` slashed 30/30/20/2% (wrong aggregate / conflicting proposal / proven omission / per-timeout withholding), 30%-tier slashes evict from the leader registry. Worker deregistration has **no unbonding delay yet** — a worker can front-run a pending slash by unbonding (known gap, tracked). |
 | Consensus (Aura + GRANDPA) | Chain safety | Static GRANDPA set, set_id 0, **no equivocation slashing** until M1; account==key mapping hack for Aura. Clock skew is a hard liveness requirement (3s slots). |
@@ -68,7 +70,10 @@ chain safety/liveness.
    verifies transcript/checkpoint HASHES, not full chunk-level payload
    replay (chunk spot-checking is follow-up work).
 5. **Worker unbond-before-slash** → M1 pattern extended to workers.
-6. **Demo RSA params on dev chains** must never reach production specs → M7
-   ceremony binding (flag exists, `AllowInsecureDemoParams=false` in prod).
+6. ~~Demo RSA params on dev chains reaching production specs~~ — closed at M7
+   (spec 16): ceremony-transcript binding enforced by
+   `validate_public_params_payload` when `AllowDemoParams=false`, plus the
+   `scripts/check_prod_spec.py` CI gate on chain-spec flags. Residual:
+   ceremony *quality* (distributed generation) is off-chain governance.
 7. **Public-endpoint DoS / protocol fuzzing** of the aggregator gRPC surface:
    spec 13 added bounded input guards; systematic fuzzing → Phase 8.

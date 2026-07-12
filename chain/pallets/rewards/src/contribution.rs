@@ -129,11 +129,7 @@ fn coalition_utility<AccountId>(
         total_quality = total_quality.saturating_add(contribution.quality_score as u128);
     }
 
-    let mean_quality = if total_commitments == 0 {
-        0
-    } else {
-        total_quality / total_commitments
-    };
+    let mean_quality = total_quality.checked_div(total_commitments).unwrap_or(0);
 
     600u128
         .saturating_mul(integer_sqrt(total_samples))

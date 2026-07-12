@@ -34,6 +34,100 @@ Implemented in `fl/flchain_fl/dp.py` and enforced by `FLWorker`.
   attestation off-chain (`dp_audit.audit_dp_attestation` +
   `dp.reproduce_privatized_norm`).
 
+#### M7 (spec 16): policy-bound attestation, chain-mixed seed, on-chain budget
+
+**Policy-bound attestation preimage.** With the optional committed
+`dp_policy` (`GradientCommitment.dp_policy = Some(DpPolicyData { sample_rate_milli,
+clip_norm_quantized, accountant_id })`, verified non-degenerate on-chain:
+`1 <= sample_rate_milli <= 1000`, `clip_norm_quantized > 0`,
+`accountant_id == 1` (the supported RDP accountant)), the attestation binds
+the FULL DP policy. Chains with an enabled on-chain DP budget require this
+policy-bound form; the legacy `None` form is accepted only when the budget is
+disabled for dev/local compatibility. Byte-level
+preimage (SHA-256; Python `flchain_fl.vss_prover._dp_noise_commitment`):
+
+```text
+legacy  (dp_policy = None):
+    H( seed(32B) ‖ sigma_quantized(8B BE) ‖ ascii("%.6f" % sigma) )
+policy-bound (M7):
+    H( seed(32B) ‖ sigma_quantized(8B BE) ‖ ascii("%.6f" % sigma)
+         ‖ sample_rate_milli(4B BE) ‖ clip_norm_quantized(8B BE)
+         ‖ accountant_id(1B) )
+```
+
+A worker that trains under a different sampling rate, clipping bound, sigma
+or accountant than it committed fails the attestation recomputation during
+audit re-execution.
+
+**Delayed-beacon + registered-VRF noise seed.** Aggregation's opening seed is
+created only after commitments close, so it cannot honestly seed the DP value
+inside those same commitments. M7 instead anchors each worker to an immutable
+VRF key and a future chain beacon:
+
+```text
+registration_block = FlPow::VrfKeyRegisteredAt[worker]
+beacon_block = registration_block + AuditEntropyDelayBlocks
+beacon = canonical GRANDPA-finalized block_hash(beacon_block)
+local_entropy = sr25519_VRF(registered_key, task_id, epoch, shard, beacon)
+seed = SHA-256("flchain-dp-seed-v1" ‖ local_entropy(32B) ‖ beacon(32B) ‖
+              task_id(8B BE) ‖ epoch(4B BE) ‖ shard(2B BE))
+```
+
+The key is fixed before the future beacon exists; registering another key is
+rejected. The auditor requires that exact canonical finalized block and
+verifies the VRF proof under the key stored in `WorkerRecords`, so the worker
+cannot substitute arbitrary entropy or choose among a window of recent
+beacons. Validator collusion over the delayed beacon remains the same
+chain-randomness trust boundary as probabilistic audit selection.
+
+The worker keeps reveal material in memory until its exact
+`(worker, task, epoch, shard)` appears in `PendingAudits`. It then writes a
+private atomic consume-on-read record (`FLCHAIN_DP_AUDIT_REVEAL_DIR`) containing
+the derived seed, beacon and VRF proof. Missing material never auto-passes and
+fails after `AUDIT_REVEAL_GRACE_BLOCKS`. This is the plan's selected-round
+reveal option, not a zero-knowledge interval proof: the selected committee can
+remove the scalar norm noise for audited rounds, so committee confidentiality
+is still assumed for that narrow disclosure. Unselected rounds never publish
+their seed.
+
+**On-chain DP budget (conservative ceiling).** Each verified commitment
+charges the `(worker, task)` pair `FlPow::DpBudgetSpentMilli` with a
+conservative per-round epsilon estimate; when the accumulated spend would
+exceed the active limit (`FlPow::DpBudgetLimit`, genesis-overridable from
+`Config::MaxDpBudgetMilli` = 100000 milli = ε 100.0 in the checked-in runtime;
+`0` disables — dev/local chain specs set 0), the submission is rejected with
+`DpBudgetExhausted`. The bound (all integer math, every rounding upward,
+δ fixed at 1e-5):
+
+```text
+rho_milli = ceil( 1000 · num_steps · S² / (2 · dp_sigma_quantized²) )   S = 1e6
+eps_round_milli = rho_milli + 2·ceil( sqrt(rho_milli · 11513) )         11513 ≥ 1000·ln(1e5)
+```
+
+This is the zCDP composition bound `eps ≤ ρ + 2√(ρ·ln(1/δ))` for
+`num_steps` Gaussian-mechanism steps at noise multiplier σ, deliberately
+**ignoring Poisson subsampling amplification** — amplification only ever
+reduces the true epsilon, so the chain estimate upper-bounds the real spend
+for every declared `sample_rate_milli`. The Python `RDPAccountant` remains
+the tight tracker (full Mironov subsampled-Gaussian bound); the chain
+enforces the coarse ceiling.
+
+The checked-in defaults are cross-layer consistent: sigma `0.8` and the
+minimum `50` steps cost about `81.5` epsilon under the conservative chain
+formula (and about `88.9` in the tight full-sampling Python RDP accountant), so
+the first default production commitment fits the epsilon-100 ceiling. A later
+round is rejected once cumulative spend would exceed it.
+
+**Accountant/key persistence.** The worker charges the Python accountant by
+the actual submitted `num_steps`. `RDPAccountant.save_state`/`load_state`
+persist via `FLCHAIN_DP_STATE_FILE`, which is required in production; normal
+reloads merge via elementwise max. `FLCHAIN_VRF_SEED_FILE` is also required so
+the immutable registered VRF identity survives restarts. A host rollback can
+still replace either local file, so the local state is not claimed to be
+rollback-proof; the on-chain `DpBudgetSpentMilli` map is the authoritative
+monotone budget gate. Docker workers mount a dedicated persistent volume for
+both files.
+
 **Threat**: an adversary observing the final aggregate learns nothing about any single
 training example beyond what follows from (ε, δ)-DP.
 
@@ -113,15 +207,29 @@ producing a forged NIZK proof, which is computationally infeasible under Strong 
 Implemented in `chain/pallets/fl-pow/src/vrf.rs` + `verification.rs`.
 
 - VRF output from each commitment is compared against a block-hash-derived threshold
-- 5% of submissions are selected for expensive re-execution (off-chain)
+- 5% of submissions are selected for committee audit (off-chain evidence)
 - Selected submissions are written to the pallet's pending-audit queue
-- Selected workers must re-submit a gradient over a 64-sample audit dataset
+- The worker publishes only that selected round's DP seed/beacon/VRF proof;
+  auditors read the authoritative commitment and policy from chain
 - The audit committee (active DPoS delegates) resolves the queue on-chain by
   threshold vote (`vote_audit(...)`, ceil(2c/3) agreeing members)
-- Cosine similarity ≥ 0.95 required; failure triggers slashing
+- Missing/invalid evidence fails and triggers the on-chain slashing workflow
 
-**Threat**: a worker who submits a valid NIZK proof but did not actually perform the
-declared training is caught with probability 1 − 0.95^k over k epochs.
+**Honest limit**: the production operator path verifies the DP policy/seed
+attestation, not an independent replay of private-data SGD. The repository has
+an optional norm-reexecution comparison hook when an agreed audit sample and
+independently computed clipped norm are available, but no deployed transport
+currently supplies that private training witness.
+
+**Training-correctness claim (final wording, M7).** FLChain does NOT prove
+training correctness cryptographically (there is no ZK proof of SGD). The
+guarantee is *probabilistic audit + economic security*: every commitment is
+audit-eligible with 5% VRF-selected probability; a detected fabrication burns
+reserved stake (15% `AuditFailure` tier) and destroys the offender's future
+reward stream, so sustained cheating has negative expected value whenever
+`audit_probability × slash ≥ per-round cheating gain`. Parties that need
+stronger guarantees must treat model quality as attested by the attestation
+committee + loss reporting (spec 14), not as a cryptographic fact.
 
 ---
 
@@ -129,8 +237,8 @@ declared training is caught with probability 1 − 0.95^k over k epochs.
 
 | Party | Sees | Trust assumption |
 |---|---|---|
-| Worker | Own data, own gradient | Semi-honest (VSS proves input validity) |
-| Aggregator | Sum of masked gradients only | Semi-honest (sufficient — VSS guarantees inputs are well-formed) |
+| Worker | Own data, own gradient | Untrusted; scalar VSS/policy checks + probabilistic/economic audit |
+| Aggregator | Sum of masked gradients only | Semi-honest for masking; V2 openings/committee attest aggregate consistency |
 | Blockchain | Commitments + NIZK transcripts | Trustless (Σ-protocol verification on-chain) |
 | Other workers | Nothing about peer data | No trust required |
 
@@ -154,6 +262,12 @@ declared training is caught with probability 1 − 0.95^k over k epochs.
   recovery share with a nonce during masked submission, then reveal
   `share + nonce` only for dropped peers; malformed late shares are rejected
 - RDP accountant and DP noise commitment admission checks
+- M7 (spec 16): policy-bound DP attestation preimage, immutable-key VRF over
+  a delayed finalized beacon, selected-only audit reveal, conservative on-chain
+  DP budget per (worker, task), persistent local accountant/key state, and
+  ceremony-transcript binding for production
+  public parameters (`params_id = blake2b-256("FLCHAIN-PARAMS-V1" ‖
+  transcript_hash ‖ …)`, see docs/CRYPTO_SETUP.md)
 - On-chain NIZK verification in the `fl-pow` pallet (range + modular consistency)
 - On-chain task epoch, shard assignment, VRF, DP attestation, and pending-audit checks
 - End-to-end test: worker commits → on-chain verification → aggregation round

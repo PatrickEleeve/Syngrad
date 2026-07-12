@@ -30,6 +30,10 @@ pub enum VerificationError {
     SketchMetadataInvalid,
     #[error("public parameter id does not match task sketch config")]
     ParamsIdMismatch,
+    #[error("public parameter id is not bound to a ceremony transcript")]
+    CeremonyBindingInvalid,
+    #[error("committed DP policy is degenerate")]
+    DpPolicyInvalid,
     #[error("V2.1 vector metadata is invalid")]
     VectorMetaInvalid,
     #[error("commitment epoch does not match task epoch")]
@@ -142,6 +146,16 @@ where
     if commitment.dp_sigma_quantized < context.min_dp_sigma_quantized {
         return Err(VerificationError::DpSigmaTooLow);
     }
+    // M7: when the commitment carries the policy-bound attestation, the
+    // committed policy must be non-degenerate. (`None` = legacy preimage.)
+    if let Some(policy) = commitment.dp_policy.as_ref()
+        && (policy.sample_rate_milli == 0
+            || policy.sample_rate_milli > 1_000
+            || policy.clip_norm_quantized == 0
+            || policy.accountant_id != crate::DP_ACCOUNTANT_ID_RDP)
+    {
+        return Err(VerificationError::DpPolicyInvalid);
+    }
 
     let shard_prime = *task
         .crt_primes
@@ -247,10 +261,81 @@ where
     })
 }
 
+/// Domain-separation prefix for the ceremony-bound `params_id` (M7).
+pub const PARAMS_BINDING_DOMAIN: &[u8] = b"FLCHAIN-PARAMS-V1";
+
+/// Ceremony-bound public-parameter identifier (M7).
+///
+/// Byte-level spec (documented in docs/CRYPTO_SETUP.md; Python twin:
+/// `flchain_fl.ceremony.ceremony_params_id`):
+///
+/// ```text
+/// params_id = blake2b-256(
+///     "FLCHAIN-PARAMS-V1"          // 17 raw bytes, no length prefix
+///     ‖ transcript_hash            // 32 bytes (blake2b-256 of the
+///                                  //  canonical ceremony transcript JSON)
+///     ‖ len(N)          (u32, 4B big-endian) ‖ N (canonical big-endian)
+///     ‖ len(g)          (u32, 4B big-endian) ‖ g (canonical big-endian)
+///     ‖ len(h)          (u32, 4B big-endian) ‖ h (canonical big-endian)
+///     ‖ num_crt_primes  (u32, 4B big-endian)
+///     ‖ each p_i        (u64, 8B big-endian, task order)
+///     ‖ lift_prime      (u64, 8B big-endian)
+///     ‖ threshold       (u16, 2B big-endian)
+///     ‖ randomness_bound_l (u64, 8B big-endian)
+/// )
+/// ```
+// Each argument is a distinct field of the ceremony preimage the chain binds;
+// grouping them into a struct would only add an indirection here.
+#[allow(clippy::too_many_arguments)]
+pub fn ceremony_params_id(
+    transcript_hash: &[u8; 32],
+    rsa_modulus: &[u8],
+    generator_g: &[u8],
+    generator_h: &[u8],
+    crt_primes: &[u64],
+    lift_prime: u64,
+    threshold: u16,
+    randomness_bound_l: u64,
+) -> [u8; 32] {
+    fn append_bytes(preimage: &mut Vec<u8>, value: &[u8]) {
+        let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        preimage.extend_from_slice(&len.to_be_bytes());
+        preimage.extend_from_slice(value);
+    }
+
+    let mut preimage = Vec::with_capacity(
+        PARAMS_BINDING_DOMAIN.len()
+            + 32
+            + 12
+            + rsa_modulus.len()
+            + generator_g.len()
+            + generator_h.len()
+            + 4
+            + crt_primes.len() * 8
+            + 8
+            + 2
+            + 8,
+    );
+    preimage.extend_from_slice(PARAMS_BINDING_DOMAIN);
+    preimage.extend_from_slice(transcript_hash);
+    append_bytes(&mut preimage, rsa_modulus);
+    append_bytes(&mut preimage, generator_g);
+    append_bytes(&mut preimage, generator_h);
+    preimage.extend_from_slice(&(crt_primes.len() as u32).to_be_bytes());
+    for prime in crt_primes {
+        preimage.extend_from_slice(&prime.to_be_bytes());
+    }
+    preimage.extend_from_slice(&lift_prime.to_be_bytes());
+    preimage.extend_from_slice(&threshold.to_be_bytes());
+    preimage.extend_from_slice(&randomness_bound_l.to_be_bytes());
+    sp_io::hashing::blake2_256(&preimage)
+}
+
 pub(crate) fn validate_public_params_payload<Bytes, Name, Primes>(
     payload: &PublicParamsPayloadData<Bytes>,
     task: &TrainingTaskData<Name, Primes>,
     allow_insecure_demo: bool,
+    transcript_hash: &[u8; 32],
 ) -> Result<(), VerificationError>
 where
     Bytes: AsRef<[u8]>,
@@ -268,7 +353,31 @@ where
     }
     params
         .validate_with_policy(allow_insecure_demo)
-        .map_err(|_| VerificationError::InvalidPublicParams)
+        .map_err(|_| VerificationError::InvalidPublicParams)?;
+
+    // M7 ceremony binding: production chains (AllowDemoParams = false) only
+    // accept parameters whose `params_id` is derived from a supplied ceremony
+    // transcript hash, so the on-chain group is publicly attributable to a
+    // recorded setup ceremony. Demo chains are exempt (existing behavior).
+    if !allow_insecure_demo {
+        if transcript_hash.iter().all(|byte| *byte == 0) {
+            return Err(VerificationError::CeremonyBindingInvalid);
+        }
+        let expected = ceremony_params_id(
+            transcript_hash,
+            payload.rsa_modulus.as_ref(),
+            payload.generator_g.as_ref(),
+            payload.generator_h.as_ref(),
+            task.crt_primes.as_ref(),
+            payload.lift_prime,
+            payload.threshold,
+            payload.randomness_bound_l,
+        );
+        if payload.params_id != expected {
+            return Err(VerificationError::CeremonyBindingInvalid);
+        }
+    }
+    Ok(())
 }
 
 fn validate_commitment_profile<AccountId, Bytes, Name, Primes>(
@@ -315,10 +424,10 @@ where
                 {
                     return Err(VerificationError::VectorMetaInvalid);
                 }
-                if let Some(payload_root) = meta.payload_root.as_ref() {
-                    if payload_root.iter().all(|byte| *byte == 0) {
-                        return Err(VerificationError::VectorMetaInvalid);
-                    }
+                if let Some(payload_root) = meta.payload_root.as_ref()
+                    && payload_root.iter().all(|byte| *byte == 0)
+                {
+                    return Err(VerificationError::VectorMetaInvalid);
                 }
             }
             Ok(())

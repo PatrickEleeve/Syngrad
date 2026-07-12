@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from .dp_audit import audit_dp_attestation
 
@@ -35,8 +35,11 @@ class AuditReveal:
 
     dp_noise_seed: bytes
     dp_sigma: float
-    dp_sigma_quantized: int
-    dp_noise_commitment: str | bytes
+    local_entropy: bytes
+    chain_beacon: bytes
+    beacon_block: int
+    dp_vrf_pre_output: bytes
+    dp_vrf_proof: bytes
     claimed_privatized_norm: float | None = None
     reexecuted_clipped_norm: float | None = None
     max_gradient_norm: float | None = None
@@ -53,6 +56,23 @@ class AuditOutcome:
 
 
 PASS_SCORE_BPS = 10_000
+
+
+def _as_dp_policy(policy: Any):
+    # Normalize a revealed policy (dict or DpPolicy) for the audit check.
+    if policy is None:
+        return None
+    from .vss_prover import DpPolicy
+
+    if isinstance(policy, DpPolicy):
+        return policy
+    if isinstance(policy, dict) and "Some" in policy:
+        policy = policy["Some"]
+    return DpPolicy(
+        sample_rate_milli=int(policy["sample_rate_milli"]),
+        clip_norm_quantized=int(policy["clip_norm_quantized"]),
+        accountant_id=int(policy["accountant_id"]),
+    )
 
 
 class AuditorDaemon:
@@ -74,34 +94,74 @@ class AuditorDaemon:
     def resolve_pending(
         self,
         task_id: int,
-        reveals: dict[tuple[int, int, int], AuditReveal],
+        reveals: dict[tuple[str, int, int, int], AuditReveal],
     ) -> list[AuditOutcome]:
         """Resolve every pending audit for ``task_id``.
 
-        ``reveals`` maps ``(task_id, epoch, shard_index)`` to the worker's
-        revealed DP material. A missing reveal is itself a failure: refusing
-        to open the attestation must not be cheaper than failing it.
+        ``reveals`` maps ``(worker, task_id, epoch, shard_index)`` to ONLY the
+        secret derivation material. Commitment, quantized sigma and policy are
+        always read from chain storage; a worker may not self-report them.
         """
         outcomes: list[AuditOutcome] = []
+        commitments = self._chain.list_commitments(task_id)
         for entry in self._chain.list_pending_audits(task_id):
             worker = str(entry["worker"])
             epoch = int(entry["epoch"])
             shard_index = int(entry["shard_index"])
-            reveal = reveals.get((task_id, epoch, shard_index))
+            reveal = reveals.get((worker, task_id, epoch, shard_index))
             if reveal is None:
                 passed, reason = False, "worker did not reveal DP audit material"
             else:
-                result = audit_dp_attestation(
-                    dp_noise_seed=reveal.dp_noise_seed,
-                    dp_sigma=reveal.dp_sigma,
-                    dp_noise_commitment=reveal.dp_noise_commitment,
-                    dp_sigma_quantized=reveal.dp_sigma_quantized,
-                    min_dp_sigma_quantized=self._min_dp_sigma_quantized,
-                    reexecuted_clipped_norm=reveal.reexecuted_clipped_norm,
-                    claimed_privatized_norm=reveal.claimed_privatized_norm,
-                    max_gradient_norm=reveal.max_gradient_norm,
+                commitment = next(
+                    (
+                        item
+                        for item in commitments
+                        if str(item.get("worker", item.get("worker_id", ""))) == worker
+                        and int(item.get("epoch", -1)) == epoch
+                        and int(item.get("shard_index", -1)) == shard_index
+                    ),
+                    None,
                 )
-                passed, reason = result.passed, result.reason
+                if commitment is None:
+                    passed, reason = False, "matching verified on-chain commitment not found"
+                elif not self._chain.validate_dp_noise_beacon(
+                    worker,
+                    reveal.beacon_block,
+                    bytes(reveal.chain_beacon),
+                    int(commitment.get("submitted_at", reveal.beacon_block)),
+                ):
+                    passed, reason = False, "DP reveal uses a stale or non-canonical chain beacon"
+                elif not self._chain.verify_dp_vrf(
+                    worker,
+                    task_id=task_id,
+                    epoch=epoch,
+                    shard_index=shard_index,
+                    chain_beacon=bytes(reveal.chain_beacon),
+                    pre_output=bytes(reveal.dp_vrf_pre_output),
+                    proof=bytes(reveal.dp_vrf_proof),
+                    expected_output=bytes(reveal.local_entropy),
+                ):
+                    passed, reason = False, "DP reveal has an invalid registered-key VRF proof"
+                else:
+                    onchain_commitment = commitment.get("dp_noise_commitment", b"")
+                    if isinstance(onchain_commitment, str):
+                        onchain_commitment = onchain_commitment.removeprefix("0x")
+                    else:
+                        onchain_commitment = bytes(onchain_commitment)
+                    result = audit_dp_attestation(
+                        dp_noise_seed=reveal.dp_noise_seed,
+                        dp_sigma=reveal.dp_sigma,
+                        dp_noise_commitment=onchain_commitment,
+                        dp_sigma_quantized=int(commitment["dp_sigma_quantized"]),
+                        min_dp_sigma_quantized=self._min_dp_sigma_quantized,
+                        dp_policy=_as_dp_policy(commitment.get("dp_policy")),
+                        local_entropy=reveal.local_entropy,
+                        chain_beacon=reveal.chain_beacon,
+                        task_id=task_id,
+                        epoch=epoch,
+                        shard_index=shard_index,
+                    )
+                    passed, reason = result.passed, result.reason
 
             self._chain.resolve_audit(
                 task_id=task_id,
@@ -129,8 +189,9 @@ class AuditorDaemon:
     def wait_and_resolve(
         self,
         task_id: int,
-        reveals: dict[tuple[int, int, int], AuditReveal],
+        reveals: dict[tuple[str, int, int, int], AuditReveal] | None = None,
         *,
+        reveal_provider: Callable[[str, int, int, int], AuditReveal | None] | None = None,
         timeout: float = 30.0,
         interval: float = 2.0,
     ) -> list[AuditOutcome]:
@@ -146,7 +207,19 @@ class AuditorDaemon:
             if self._chain.list_pending_audits(task_id):
                 break
             time.sleep(interval)
-        return self.resolve_pending(task_id, reveals)
+        selected = dict(reveals or {})
+        if reveal_provider is not None:
+            for entry in self._chain.list_pending_audits(task_id):
+                key = (
+                    str(entry["worker"]),
+                    int(task_id),
+                    int(entry["epoch"]),
+                    int(entry["shard_index"]),
+                )
+                reveal = reveal_provider(*key)
+                if reveal is not None:
+                    selected[key] = reveal
+        return self.resolve_pending(task_id, selected)
 
 
 @dataclass

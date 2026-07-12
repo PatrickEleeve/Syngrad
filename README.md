@@ -72,7 +72,7 @@ safer RPC defaults.
 Two audit rounds plus follow-ups (see `CHANGELOG.md`) hardened the stack:
 
 - **Secure aggregation** now masks over the output group `Z_{2^k}` (default 64-bit, configurable) with full-width masks combined modulo `2^k`, so a single masked value is uniformly random to an honest-but-curious aggregator (previously 48-bit, non-modular).
-- **Differential privacy is enforced on-chain**: a committed `dp_sigma_quantized` field plus a `MinDpSigmaQuantized` floor (`DpSigmaTooLow`) reject workers that skip DP. The RDP accountant uses the full Mironov subsampled-Gaussian bound, the DP seed is a genuine reproducible 256-bit value, and `fl/flchain_fl/dp_audit.py` re-executes the DP attestation off-chain. Opacus DP-SGD is available for the training loop (`dp.attach_dp_to_model`).
+- **DP policy and budget are enforced on-chain; DP-SGD execution is not**: commitments bind sigma, sample rate, clip norm and accountant id, while `MinDpSigmaQuantized` plus the per-worker/task budget reject under-declared or exhausted policies. Selected audits verify the delayed chain beacon, immutable-key VRF and reproducible noise attestation. This protects the committed scalar-norm path; Opacus per-sample DP-SGD is available but is not automatically proven by the chain.
 - **Consensus safety**: length-safe parent-hash handling (no `on_initialize` panic), fresh workers without a calibrated baseline are forced into the audit set, and DPoS weights are declared via a benchmark-ready `WeightInfo` trait.
 - **Deployment is secure-by-default**: Compose defaults to production mode with insecure gRPC and dev keys off, and the aggregator refuses to start in production with insecure opt-ins or a plaintext public bind.
 

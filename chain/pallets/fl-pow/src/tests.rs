@@ -110,6 +110,9 @@ impl crate::Config for Test {
     type AuditCommittee = TestCommittee;
     type MaxAuditVotes = ConstU32<8>;
     type PruneRetentionEpochs = ConstU32<2>;
+    // Mock default disables the on-chain DP budget; the dedicated budget
+    // tests enable it via the DpBudgetLimit storage override.
+    type MaxDpBudgetMilli = ConstU64<0>;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
@@ -302,6 +305,7 @@ fn encode_commitment(
             .map(|config| config.params_id)
             .unwrap_or([0u8; 32]),
         vector_meta: None,
+        dp_policy: None,
     }
 }
 
@@ -395,6 +399,7 @@ fn encode_bounded_commitment<Name, Primes>(
             .map(|config| config.params_id)
             .unwrap_or([0u8; 32]),
         vector_meta: None,
+        dp_policy: None,
     }
 }
 
@@ -591,6 +596,7 @@ fn pallet_verifies_and_stores_commitments() {
                 randomness_bound_l: params.randomness_bound_l,
                 params_id: [0u8; 32],
             },
+            [0u8; 32],
         ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
@@ -647,6 +653,7 @@ fn pallet_verifies_and_stores_commitments() {
             masked_payload_hash: [0u8; 32],
             params_id: [0u8; 32],
             vector_meta: None,
+            dp_policy: None,
         };
 
         assert_ok!(FlPow::submit_commitment(
@@ -722,6 +729,7 @@ fn parent_hash_only_vrf_submission_is_rejected() {
                 randomness_bound_l: params.randomness_bound_l,
                 params_id: [0u8; 32],
             },
+            [0u8; 32],
         ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
@@ -793,6 +801,7 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
                 randomness_bound_l: params.randomness_bound_l,
                 params_id: sketch_config.params_id,
             },
+            [0u8; 32],
         ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
@@ -861,6 +870,7 @@ fn set_public_params_rejects_malformed_setup() {
                     randomness_bound_l: params.randomness_bound_l,
                     params_id: [0u8; 32],
                 },
+                [0u8; 32],
             ),
             crate::Error::<Test>::InvalidPublicParams
         );
@@ -871,7 +881,7 @@ fn set_public_params_rejects_malformed_setup() {
 fn production_policy_rejects_demo_setup() {
     let params = PublicParams::demo(4, 3);
     let task = task(&params);
-    let error = crate::validate_public_params_payload(&encode_public_params(&params), &task, false)
+    let error = crate::validate_public_params_payload(&encode_public_params(&params), &task, false, &[0u8; 32])
         .unwrap_err();
     assert_eq!(error, VerificationError::InvalidPublicParams);
 }
@@ -952,6 +962,7 @@ fn epoch_transition_updates_current_difficulty() {
                 randomness_bound_l: params.randomness_bound_l,
                 params_id: [0u8; 32],
             },
+            [0u8; 32],
         ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
@@ -1008,6 +1019,7 @@ fn epoch_transition_updates_current_difficulty() {
             masked_payload_hash: [0u8; 32],
             params_id: [0u8; 32],
             vector_meta: None,
+            dp_policy: None,
         };
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
@@ -1097,6 +1109,7 @@ fn duplicate_submission_is_rejected() {
                 randomness_bound_l: params.randomness_bound_l,
                 params_id: [0u8; 32],
             },
+            [0u8; 32],
         ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
@@ -1153,6 +1166,7 @@ fn duplicate_submission_is_rejected() {
             masked_payload_hash: [0u8; 32],
             params_id: [0u8; 32],
             vector_meta: None,
+            dp_policy: None,
         };
 
         assert_ok!(FlPow::submit_commitment(
@@ -1289,6 +1303,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
                 randomness_bound_l: params.randomness_bound_l,
                 params_id: [0u8; 32],
             },
+            [0u8; 32],
         ));
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
@@ -1345,6 +1360,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
                 masked_payload_hash: [0u8; 32],
                 params_id: [0u8; 32],
                 vector_meta: None,
+                dp_policy: None,
             };
             FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment)
         };
@@ -1576,5 +1592,377 @@ fn v2_commitment_bindings_expose_v21_metadata() {
     // commitments surface (worker, shard, update_root, vector_len).
     new_test_ext().execute_with(|| {
         assert!(crate::pallet::Pallet::<Test>::v2_commitment_bindings(0, 1).is_empty());
+    });
+}
+
+// === M7: ceremony-bound public parameters ===
+
+#[test]
+fn ceremony_params_id_matches_python_golden_vector() {
+    // Cross-language golden vector (Python twin:
+    // fl/tests/test_ceremony.py::test_ceremony_params_id_golden_vector).
+    let id = crate::ceremony_params_id(
+        &[0x11u8; 32],
+        &[0x01, 0x02],
+        &[0x03],
+        &[0x04],
+        &[59, 61],
+        127,
+        2,
+        999,
+    );
+    assert_eq!(
+        hex_of(&id),
+        "d980dc35345fcc2ae403104766419b0dcd67c346605016bbef3c4c3f5e4a5d30",
+    );
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn production_params_require_ceremony_binding() {
+    let wide = PublicParams::insecure_wide_for_tests(4, 3);
+    let wide_task = task(&wide);
+    let mut payload = encode_public_params(&wide);
+
+    // Production policy + zero transcript hash: rejected.
+    assert_eq!(
+        crate::validate_public_params_payload(&payload, &wide_task, false, &[0u8; 32])
+            .unwrap_err(),
+        VerificationError::CeremonyBindingInvalid,
+    );
+
+    // Non-zero transcript but params_id not derived from it: rejected.
+    let transcript_hash = [0x5Au8; 32];
+    assert_eq!(
+        crate::validate_public_params_payload(&payload, &wide_task, false, &transcript_hash)
+            .unwrap_err(),
+        VerificationError::CeremonyBindingInvalid,
+    );
+
+    // Correct binding: accepted under the production policy.
+    payload.params_id = crate::ceremony_params_id(
+        &transcript_hash,
+        payload.rsa_modulus.as_ref(),
+        payload.generator_g.as_ref(),
+        payload.generator_h.as_ref(),
+        wide_task.crt_primes.as_ref(),
+        wide.lift_prime,
+        wide.threshold as u16,
+        wide.randomness_bound_l,
+    );
+    assert!(
+        crate::validate_public_params_payload(&payload, &wide_task, false, &transcript_hash)
+            .is_ok()
+    );
+
+    // A different transcript hash invalidates the binding again.
+    assert_eq!(
+        crate::validate_public_params_payload(&payload, &wide_task, false, &[0x5Bu8; 32])
+            .unwrap_err(),
+        VerificationError::CeremonyBindingInvalid,
+    );
+
+    // The transcript hash and scalar metadata are unchanged, but replacing
+    // any actual group field or CRT prime produces a different id.
+    let changed_g = (&wide.generator_g + 1u8).to_bytes_be();
+    let replaced_id = crate::ceremony_params_id(
+        &transcript_hash,
+        payload.rsa_modulus.as_ref(),
+        &changed_g,
+        payload.generator_h.as_ref(),
+        wide_task.crt_primes.as_ref(),
+        wide.lift_prime,
+        wide.threshold as u16,
+        wide.randomness_bound_l,
+    );
+    assert_ne!(payload.params_id, replaced_id);
+    let mut changed_primes = wide.crt_primes.clone();
+    changed_primes[0] += 2;
+    assert_ne!(
+        payload.params_id,
+        crate::ceremony_params_id(
+            &transcript_hash,
+            payload.rsa_modulus.as_ref(),
+            payload.generator_g.as_ref(),
+            payload.generator_h.as_ref(),
+            &changed_primes,
+            wide.lift_prime,
+            wide.threshold as u16,
+            wide.randomness_bound_l,
+        )
+    );
+}
+
+#[test]
+fn demo_chains_are_exempt_from_ceremony_binding() {
+    let demo = PublicParams::demo(4, 3);
+    let demo_task = task(&demo);
+    // allow_insecure_demo = true: zero transcript + zero params_id accepted
+    // (existing dev behavior preserved).
+    assert!(
+        crate::validate_public_params_payload(
+            &encode_public_params(&demo),
+            &demo_task,
+            true,
+            &[0u8; 32],
+        )
+        .is_ok()
+    );
+    // Production policy still rejects demo-width params before the binding
+    // check is even relevant.
+    assert_eq!(
+        crate::validate_public_params_payload(
+            &encode_public_params(&demo),
+            &demo_task,
+            false,
+            &[0x5Au8; 32],
+        )
+        .unwrap_err(),
+        VerificationError::InvalidPublicParams,
+    );
+}
+
+// === M7: committed DP policy ===
+
+#[test]
+fn dp_policy_bound_commitment_accepted_and_degenerate_rejected() {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    let mut commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        ..VerificationContext::default()
+    };
+    let payload = encode_public_params(&params);
+
+    // Legacy path: no policy, still accepted.
+    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+
+    // Policy-bound path: valid policy accepted.
+    let valid = crate::DpPolicyData {
+        sample_rate_milli: 1_000,
+        clip_norm_quantized: 1_000_000,
+        accountant_id: crate::DP_ACCOUNTANT_ID_RDP,
+    };
+    commitment.dp_policy = Some(valid);
+    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+
+    // Degenerate policies rejected.
+    let degenerate = [
+        crate::DpPolicyData {
+            sample_rate_milli: 0,
+            ..valid
+        },
+        crate::DpPolicyData {
+            sample_rate_milli: 1_001,
+            ..valid
+        },
+        crate::DpPolicyData {
+            clip_norm_quantized: 0,
+            ..valid
+        },
+        crate::DpPolicyData {
+            accountant_id: 0,
+            ..valid
+        },
+        crate::DpPolicyData {
+            accountant_id: 2,
+            ..valid
+        },
+    ];
+    for policy in degenerate {
+        let mut tampered = commitment.clone();
+        tampered.dp_policy = Some(policy);
+        assert_eq!(
+            verify_commitment(&tampered, &task, &payload, &context).unwrap_err(),
+            VerificationError::DpPolicyInvalid,
+        );
+    }
+}
+
+// === M7: on-chain DP budget ===
+
+/// Full extrinsic-path setup shared by the DP budget tests: registered
+/// worker 1, assigned V1 task 0 (4 shards), stored demo params, calibrated
+/// worker record and registered VRF key.
+fn setup_worker1_v1_task(params: &PublicParams, vrf_pair: &sr25519::Pair) {
+    assert_ok!(TaskRegistry::register_worker(
+        RuntimeOrigin::signed(1),
+        80,
+        5_000,
+        9_900,
+        4,
+    ));
+    assert_ok!(TaskRegistry::create_task(
+        RuntimeOrigin::signed(1),
+        CreateTaskParams {
+            task_profile: Default::default(),
+            epoch: 1,
+            model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+            parameter_count: 7_000_000_000,
+            num_shards: 4,
+            model_hash: [3u8; 32],
+            min_train_steps: 50,
+            crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+            verification_profile: VerificationProfile::V1Norm,
+            sketch_config: None,
+        },
+        10_000,
+    ));
+    assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+    assert_ok!(FlPow::set_public_params(
+        RuntimeOrigin::root(),
+        0,
+        PublicParamsPayloadData {
+            rsa_modulus: bounded(encode_biguint(&params.rsa_modulus)),
+            generator_g: bounded(encode_biguint(&params.generator_g)),
+            generator_h: bounded(encode_biguint(&params.generator_h)),
+            lift_prime: params.lift_prime,
+            threshold: params.threshold as u16,
+            randomness_bound_l: params.randomness_bound_l,
+            params_id: [0u8; 32],
+        },
+        [0u8; 32],
+    ));
+    assert_ok!(FlPow::update_worker_record(
+        RuntimeOrigin::root(),
+        1u64,
+        12_300,
+        100,
+    ));
+    assert_ok!(FlPow::register_vrf_key(
+        RuntimeOrigin::signed(1),
+        vrf_pair.public().0,
+    ));
+}
+
+/// Build a shard-0 commitment for the task's CURRENT epoch, signed against
+/// the current submission context.
+fn worker1_shard0_commitment(
+    params: &PublicParams,
+    vrf_pair: &sr25519::Pair,
+) -> GradientCommitmentData<u64, ProofBlob> {
+    let task = TaskRegistry::tasks(0).expect("task stored");
+    let bundle = prove_for(params, &task, &1u64, 0, task.epoch, 12_345, 19);
+    let submission_context_hash = current_submission_context_hash();
+    let vrf_data = make_vrf_output(vrf_pair, task.id, task.epoch, 0, &submission_context_hash);
+    let mut commitment = encode_bounded_commitment(&task, &bundle, 1u64, 0, 60, vrf_data, 99);
+    commitment.dp_policy = Some(crate::DpPolicyData {
+        sample_rate_milli: 1_000,
+        clip_norm_quantized: 1_000_000,
+        accountant_id: crate::DP_ACCOUNTANT_ID_RDP,
+    });
+    commitment
+}
+
+#[test]
+fn enabled_dp_budget_requires_policy_bound_attestation() {
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&params, &vrf_pair);
+        crate::DpBudgetLimit::<Test>::put(u64::MAX);
+
+        let mut commitment = worker1_shard0_commitment(&params, &vrf_pair);
+        commitment.dp_policy = None;
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
+            crate::Error::<Test>::DpPolicyInvalid,
+        );
+        assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), 0);
+    });
+}
+
+#[test]
+fn dp_budget_accrues_and_exhausts_per_worker_task() {
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&params, &vrf_pair);
+
+        // Enable enforcement with room for exactly one round at the test
+        // sigma/steps (sigma 0.8 quantized, 60 steps ~ 93.3 eps-milli).
+        let per_round = crate::round_epsilon_milli(800_000, 60);
+        assert!(per_round > 90_000 && per_round < 100_000);
+        crate::DpBudgetLimit::<Test>::put(per_round + 10_000);
+
+        assert_ok!(FlPow::submit_commitment(
+            RuntimeOrigin::signed(1),
+            worker1_shard0_commitment(&params, &vrf_pair),
+        ));
+        assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), per_round);
+
+        // Next epoch: the same (worker, task) pair would exceed the ceiling.
+        assert_ok!(FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 0));
+        assert_noop!(
+            FlPow::submit_commitment(
+                RuntimeOrigin::signed(1),
+                worker1_shard0_commitment(&params, &vrf_pair),
+            ),
+            crate::Error::<Test>::DpBudgetExhausted,
+        );
+        // Rejected submissions charge nothing.
+        assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), per_round);
+    });
+}
+
+#[test]
+fn dp_budget_disabled_charges_nothing() {
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&params, &vrf_pair);
+
+        // Mock default: MaxDpBudgetMilli = 0 (disabled).
+        assert_eq!(crate::DpBudgetLimit::<Test>::get(), 0);
+        assert_ok!(FlPow::submit_commitment(
+            RuntimeOrigin::signed(1),
+            worker1_shard0_commitment(&params, &vrf_pair),
+        ));
+        assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), 0);
+    });
+}
+
+#[test]
+fn vrf_key_is_immutable_and_registration_block_is_stable() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(7);
+        assert_ok!(FlPow::update_worker_record(
+            RuntimeOrigin::root(),
+            1u64,
+            12_300,
+            100,
+        ));
+        let key = test_vrf_keypair().public().0;
+        assert_ok!(FlPow::register_vrf_key(RuntimeOrigin::signed(1), key));
+        assert_eq!(FlPow::vrf_key_registered_at(1u64), Some(7));
+        // beacon = registered_at(7) + AuditEntropyDelayBlocks (this mock: 1).
+        assert_eq!(FlPow::vrf_key_beacon_block(1u64), Some(8));
+
+        // Retrying the same registration is idempotent and does not move the
+        // future-beacon anchor.
+        System::set_block_number(9);
+        assert_ok!(FlPow::register_vrf_key(RuntimeOrigin::signed(1), key));
+        assert_eq!(FlPow::vrf_key_registered_at(1u64), Some(7));
+        // beacon = registered_at(7) + AuditEntropyDelayBlocks (this mock: 1).
+        assert_eq!(FlPow::vrf_key_beacon_block(1u64), Some(8));
+
+        assert_noop!(
+            FlPow::register_vrf_key(RuntimeOrigin::signed(1), [0x55; 32]),
+            crate::Error::<Test>::VrfKeyAlreadyRegistered,
+        );
+        assert_eq!(FlPow::worker_records(1u64).unwrap().vrf_public_key, Some(key));
     });
 }

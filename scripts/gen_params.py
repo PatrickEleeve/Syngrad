@@ -32,6 +32,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR / "fl"))
 
 from flchain_fl import PublicParams, save_public_params
+from flchain_fl.ceremony import build_ceremony_transcript
 
 # Small distinct primes used only for the insecure demo group. Mirrors
 # deploy_task.py's demo CRT prime selection.
@@ -59,12 +60,38 @@ def main() -> int:
         help="Secret-space bit width (quantized norm domain)",
     )
     parser.add_argument(
+        "--ceremony-transcript",
+        default=None,
+        help="Also write an M7 ceremony transcript JSON to this path and embed its "
+        "binding (transcript_hash + ceremony params_id) into the params file. "
+        "Production chains require this binding for set_public_params.",
+    )
+    parser.add_argument(
+        "--participant",
+        action="append",
+        default=None,
+        help="Ceremony participant label (repeatable). Default: single-party-dev",
+    )
+    parser.add_argument(
+        "--generation-method",
+        default="single-party-rust-osrng",
+        help="Recorded prime-generation method (e.g. boneh-franklin-mpc for a "
+        "future distributed ceremony)",
+    )
+    parser.add_argument(
         "--insecure-demo",
         action="store_true",
         help="Emit the small insecure demo group instead of generating a real RSA modulus "
         "(fast, NOT for production; rejected by production runtimes)",
     )
     args = parser.parse_args()
+
+    if args.generation_method != "single-party-rust-osrng":
+        raise SystemExit(
+            "gen_params.py performs single-party generation and may not label its "
+            "output as a distributed ceremony; import externally generated "
+            "parameters/transcript instead"
+        )
 
     if args.insecure_demo:
         primes = demo_crt_primes(args.num_shards)
@@ -100,6 +127,39 @@ def main() -> int:
     # Sanity-check before writing (production mode rejects demo-width moduli).
     params.validate(allow_insecure_demo=args.insecure_demo)
     save_public_params(params, args.out)
+
+    if args.ceremony_transcript:
+        import json
+        from datetime import datetime, timezone
+
+        transcript = build_ceremony_transcript(
+            params,
+            participants=args.participant or ["single-party-dev"],
+            generation_method=args.generation_method,
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        with open(args.ceremony_transcript, "w", encoding="utf-8") as handle:
+            json.dump(transcript, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        # Embed the binding into the params JSON so downstream tooling
+        # (deploy_task.py) can pass transcript_hash / ceremony params_id to
+        # set_public_params without re-reading the transcript.
+        with open(args.out, "r", encoding="utf-8") as handle:
+            params_doc = json.load(handle)
+        params_doc["ceremony"] = {
+            "transcript_hash": transcript["transcript_hash"],
+            "params_id": transcript["params_id"],
+            "transcript_path": str(Path(args.ceremony_transcript).name),
+        }
+        with open(args.out, "w", encoding="utf-8") as handle:
+            json.dump(params_doc, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        print(
+            f"Wrote ceremony transcript to {args.ceremony_transcript} "
+            f"(transcript_hash={transcript['transcript_hash']}, "
+            f"ceremony params_id={transcript['params_id']})"
+        )
+
     print(
         f"Wrote params to {args.out} "
         f"(params_id={params.params_id().hex()}, is_demo={params.is_demo()})"

@@ -99,6 +99,11 @@ pub fn development_config() -> Result<ChainSpec, String> {
             // Production chain specs omit this (defaults to strict / false).
             "flPow": {
                 "allowInsecureDemoParams": true,
+                // M7: dev/local chains disable the conservative on-chain DP
+                // budget ceiling. Production uses the checked-in explicit
+                // 100000 milli-epsilon policy, which admits one default
+                // sigma=0.8 / 50-step round under the conservative bound.
+                "dpBudgetLimitMilli": 0,
             },
         }))
         .build())
@@ -142,6 +147,11 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
             // chain specs omit this (defaults to strict / false).
             "flPow": {
                 "allowInsecureDemoParams": true,
+                // M7: dev/local chains disable the conservative on-chain DP
+                // budget ceiling. Production uses the checked-in explicit
+                // 100000 milli-epsilon policy, which admits one default
+                // sigma=0.8 / 50-step round under the conservative bound.
+                "dpBudgetLimitMilli": 0,
             },
         }))
         // NOTE: do NOT call `.with_genesis_config_preset_name(...)` here. That

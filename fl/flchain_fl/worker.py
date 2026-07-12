@@ -30,7 +30,7 @@ from .chain_client import InMemoryChainClient, SubstrateRPCClient
 from .chain_client import _params_id_from_public_params
 from .config import FLConfig
 from .data_loader import TorchDataLoader
-from .dp import DifferentialPrivacy, RDPAccountant
+from .dp import DifferentialPrivacy, RDPAccountant, derive_dp_noise_seed
 from .gradient_quantizer import quantize_vector
 from .model_vector import flatten_state
 from .round_watchdog import RoundWatchdog
@@ -48,7 +48,14 @@ from .sketch import (
     encode_int_vector,
 )
 from .trainer import LocalTrainer, TrainerConfig, TrainResult
-from .vss_prover import CommitmentBundle, ProofContext, PublicParams, VSSConfig, VSSProver
+from .vss_prover import (
+    CommitmentBundle,
+    DpPolicy,
+    ProofContext,
+    PublicParams,
+    VSSConfig,
+    VSSProver,
+)
 
 try:
     import grpc
@@ -929,10 +936,50 @@ class FLWorker:
             max_gradient_norm=config.privacy.max_gradient_norm,
             sigma=config.privacy.dp_sigma,
         )
-        self.dp_accountant = RDPAccountant()
+        # M7: optional accountant persistence — reported epsilon stays
+        # monotone across worker restarts / retries (state file is reloaded
+        # via the conservative elementwise-max merge in load_state_dict).
+        self._dp_state_file = os.getenv("FLCHAIN_DP_STATE_FILE") or None
+        deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+        if deployment_mode == "production" and not self._dp_state_file:
+            raise RuntimeError(
+                "FLCHAIN_DP_STATE_FILE is required in production so the tight "
+                "RDP accountant survives worker restarts"
+            )
+        if self._dp_state_file:
+            parent = os.path.dirname(os.path.abspath(self._dp_state_file))
+            os.makedirs(parent, exist_ok=True)
+            self.dp_accountant = RDPAccountant.load_state(self._dp_state_file)
+            # Create/validate the state file before doing any training. The
+            # chain budget is the rollback-resistant authority; this file
+            # provides tight local accounting across normal restarts.
+            self.dp_accountant.save_state(self._dp_state_file)
+        else:
+            self.dp_accountant = RDPAccountant()
+        # M7: the FULL DP policy committed into every noise attestation.
+        self.dp_policy = DpPolicy.from_floats(
+            sample_rate=config.privacy.dp_sampling_rate,
+            clip_norm=config.privacy.max_gradient_norm,
+        )
         self.params = PublicParams.demo(config.privacy.crt_primes)
-        self._vrf_keypair = _generate_vrf_keypair()
-        vrf_pub = self._vrf_keypair[0] if sr25519 is not None else None
+        # Spec 16 distinguishes the legacy group-only parameter hash from the
+        # authoritative ceremony-bound id stored with the task.  V2
+        # commitments must carry the latter.
+        self.params_id = _params_id_from_public_params(self.params)
+        self._vrf_seed_file = os.getenv("FLCHAIN_VRF_SEED_FILE") or None
+        if deployment_mode == "production" and not self._vrf_seed_file:
+            raise RuntimeError(
+                "FLCHAIN_VRF_SEED_FILE is required in production because the "
+                "registered VRF key is immutable"
+            )
+        self._vrf_keypair = (
+            _load_or_create_vrf_keypair(self._vrf_seed_file)
+            if self._vrf_seed_file
+            else _generate_vrf_keypair()
+        )
+        # The in-memory backend also records this key so its wheel-free audit
+        # verifier can exercise the full selected-reveal path.
+        vrf_pub = self._vrf_keypair[0]
         self.chain_client.bootstrap_demo_state(
             task_id=config.chain.task_id,
             model_hash=config.chain.model_hash,
@@ -943,8 +990,10 @@ class FLWorker:
             vrf_public_key=vrf_pub,
         )
         self.prover = self._build_prover()
-        # (task_id, epoch, shard_index) -> DP audit reveal material, bounded.
-        self.audit_reveals: dict[tuple[int, int, int], dict[str, Any]] = {}
+        # (worker, task_id, epoch, shard_index) -> DP audit reveal material,
+        # bounded. Including worker prevents cross-worker reuse in a shared
+        # reveal transport.
+        self.audit_reveals: dict[tuple[str, int, int, int], dict[str, Any]] = {}
         self._max_audit_reveals = 256
 
     def _build_prover(self) -> VSSProver:
@@ -957,13 +1006,80 @@ class FLWorker:
             ),
         )
 
-    def update_public_params(self, params: PublicParams) -> None:
+    def consume_audit_reveal(
+        self,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+    ) -> dict[str, Any] | None:
+        """Return and erase reveal material for one selected commitment."""
+        key = (str(worker), int(task_id), int(epoch), int(shard_index))
+        if key[0] != self._audit_worker_identity():
+            return None
+        return self.audit_reveals.pop(key, None)
+
+    def _audit_worker_identity(self) -> str:
+        """Return the identity represented in ``PendingAudits`` storage."""
+        resolver = getattr(self.chain_client, "audit_worker_identity", None)
+        if resolver is None:
+            return str(self.config.worker.worker_id)
+        return str(resolver(self.config.worker.worker_id))
+
+    def publish_selected_audit_reveals(self, store: Any) -> int:
+        """Publish only reveals that the chain has selected for audit.
+
+        Reveal material remains memory-only until the exact commitment key is
+        present in ``PendingAudits``.  A failed atomic publish restores the
+        in-memory entry so the next poll can retry without losing evidence.
+        """
+        worker = self._audit_worker_identity()
+        task_id = int(self.config.chain.task_id)
+        published = 0
+        for entry in self.chain_client.list_pending_audits(task_id):
+            if str(entry.get("worker", "")) != worker:
+                continue
+            key = (
+                worker,
+                task_id,
+                int(entry["epoch"]),
+                int(entry["shard_index"]),
+            )
+            reveal = self.consume_audit_reveal(*key)
+            if reveal is None:
+                continue
+            try:
+                store.publish(*key, reveal)
+            except Exception:
+                self.audit_reveals[key] = reveal
+                raise
+            published += 1
+        return published
+
+    def update_public_params(
+        self,
+        params: PublicParams,
+        *,
+        params_id: bytes | str | None = None,
+    ) -> None:
         self.params = params
+        if params_id is None:
+            self.params_id = _params_id_from_public_params(params)
+        elif isinstance(params_id, str):
+            value = params_id[2:] if params_id.startswith("0x") else params_id
+            self.params_id = bytes.fromhex(value)
+        else:
+            self.params_id = bytes(params_id)
+        if len(self.params_id) != 32:
+            raise ValueError("params_id must be exactly 32 bytes")
         self.prover = self._build_prover()
 
-    def _record_privacy_spend(self) -> float:
+    def _record_privacy_spend(self, num_steps: int) -> float:
+        num_steps = int(num_steps)
+        if num_steps <= 0:
+            raise ValueError("num_steps must be positive for DP accounting")
         projected_epsilon = self.dp_accountant.projected_epsilon(
-            additional_steps=1,
+            additional_steps=num_steps,
             sigma=self.config.privacy.dp_sigma,
             delta=self.config.privacy.dp_delta,
             sampling_rate=self.config.privacy.dp_sampling_rate,
@@ -974,11 +1090,89 @@ class FLWorker:
                 f"{projected_epsilon:.6f} exceeds target "
                 f"{self.config.privacy.dp_target_epsilon:.6f}"
             )
-        self.dp_accountant.record_step(
+        self.dp_accountant.record_steps(
+            num_steps,
             sigma=self.config.privacy.dp_sigma,
             sampling_rate=self.config.privacy.dp_sampling_rate,
         )
+        if self._dp_state_file:
+            self.dp_accountant.save_state(self._dp_state_file)
         return projected_epsilon
+
+    def _current_chain_beacon(self) -> tuple[int, bytes]:
+        """Fetch the pre-commitment chain beacon used by the DP PRF.
+
+        The aggregation opening seed does not exist until commitments have
+        closed, so M7 uses a GRANDPA-finalized block available before the
+        worker produces its commitment. Production fails closed if that beacon
+        cannot be obtained; dev/in-memory clients provide a synthetic beacon.
+        """
+        try:
+            block_number, beacon = self.chain_client.get_dp_noise_beacon(
+                self.config.chain.task_id
+            )
+            beacon = bytes(beacon)
+            if len(beacon) != 32 or not any(beacon):
+                raise ValueError("chain beacon must be a non-zero 32-byte hash")
+            return int(block_number), beacon
+        except Exception as exc:
+            if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+                raise RuntimeError(
+                    "could not obtain a finalized chain beacon for DP noise; "
+                    "refusing production commitment"
+                ) from exc
+            return 0, hashlib.sha256(b"flchain-local-dp-beacon").digest()
+
+    def _dp_vrf_entropy(
+        self,
+        chain_beacon: bytes,
+        *,
+        epoch: int,
+        shard_index: int,
+    ) -> tuple[bytes, bytes, bytes]:
+        """Unique, auditable VRF entropy for the delayed chain beacon.
+
+        Production requires the Rust sr25519 implementation. The key was
+        immutably registered before the beacon block existed; the auditor can
+        therefore verify both the proof and that the worker had no alternate
+        key/beacon pair to grind.
+        """
+        if _rust_privacy is not None and hasattr(
+            _rust_privacy, "sign_sr25519_vrf"
+        ):
+            result = _rust_privacy.sign_sr25519_vrf(
+                self._vrf_keypair[1],
+                int(self.config.chain.task_id),
+                int(epoch),
+                int(shard_index),
+                bytes(chain_beacon),
+            )
+            output = bytes(result["output"])
+            pre_output = bytes(result["pre_output"])
+            proof = bytes(result["proof"])
+            if len(output) != 32 or len(pre_output) != 32 or len(proof) != 64:
+                raise RuntimeError("Rust DP VRF returned malformed output")
+            return output, pre_output, proof
+
+        if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+            raise RuntimeError(
+                "production DP entropy requires the flchain_privacy sr25519 VRF"
+            )
+
+        # Wheel-free unit-test fallback. It is intentionally accepted only by
+        # InMemoryChainClient, never by the Substrate production verifier.
+        message = (
+            b"FLCHAIN-DP-VRF-FALLBACK-V1"
+            + int(self.config.chain.task_id).to_bytes(8, "little")
+            + int(epoch).to_bytes(4, "little")
+            + int(shard_index).to_bytes(2, "little")
+            + bytes(chain_beacon)
+        )
+        signature = hashlib.pbkdf2_hmac(
+            "sha256", message, self._vrf_keypair[0], 1, dklen=32
+        )
+        output = hashlib.sha256(b"FLCHAIN-DP-VRF-OUTPUT-V1" + signature).digest()
+        return output, output, signature + hashlib.sha256(signature).digest()
 
     def process_round(
         self,
@@ -991,14 +1185,45 @@ class FLWorker:
         loss: float = 0.0,
         v2_update: dict[str, Any] | None = None,
     ) -> WorkerResult:
-        self._record_privacy_spend()
-        privatized_norm, dp_seed = self.dp.privatize_norm(gradient_norm)
+        effective_num_steps = (
+            int(num_steps) if num_steps is not None else int(self.config.worker.local_steps)
+        )
+        self._record_privacy_spend(effective_num_steps)
+        # M7: mix fresh worker entropy with the on-chain round seed so noise
+        # cannot be pre-ground before the chain fixes the round randomness;
+        # the derived seed is still what the attestation commits to (and is
+        # revealed on audit), so audit reproducibility is unchanged.
+        beacon_block, chain_beacon = self._current_chain_beacon()
+        local_entropy, dp_vrf_pre_output, dp_vrf_proof = self._dp_vrf_entropy(
+            chain_beacon,
+            epoch=epoch,
+            shard_index=shard_index,
+        )
+        dp_seed = derive_dp_noise_seed(
+            local_entropy,
+            chain_beacon,
+            task_id=self.config.chain.task_id,
+            epoch=epoch,
+            shard_index=shard_index,
+        )
+        privatized_norm, dp_seed = self.dp.privatize_norm(gradient_norm, seed=dp_seed)
         # Retain the DP audit material so this worker can answer a
         # probabilistic audit for this commitment (see flchain_fl.settlement).
         clipped_norm = max(0.0, min(gradient_norm, self.dp.max_gradient_norm))
-        self.audit_reveals[(self.config.chain.task_id, epoch, shard_index)] = {
+        reveal_key = (
+            self._audit_worker_identity(),
+            int(self.config.chain.task_id),
+            int(epoch),
+            int(shard_index),
+        )
+        self.audit_reveals[reveal_key] = {
             "dp_noise_seed": dp_seed,
             "dp_sigma": self.config.privacy.dp_sigma,
+            "local_entropy": local_entropy,
+            "chain_beacon": chain_beacon,
+            "beacon_block": beacon_block,
+            "dp_vrf_pre_output": dp_vrf_pre_output,
+            "dp_vrf_proof": dp_vrf_proof,
             "claimed_privatized_norm": privatized_norm,
             "reexecuted_clipped_norm": clipped_norm,
             "max_gradient_norm": self.dp.max_gradient_norm,
@@ -1018,31 +1243,26 @@ class FLWorker:
             dp_noise_seed=dp_seed,
             dp_sigma=self.config.privacy.dp_sigma,
             proof_context=proof_context,
+            dp_policy=self.dp_policy,
         )
-        reveal = self.audit_reveals.get(
-            (self.config.chain.task_id, epoch, shard_index)
-        )
-        if reveal is not None:
-            reveal["dp_sigma_quantized"] = bundle.dp_sigma_quantized
-            reveal["dp_noise_commitment"] = bundle.dp_noise_commitment
-
         payload = {
             "worker_id": self.config.worker.worker_id,
             "epoch": epoch,
             "shard_index": shard_index,
             "quantized_norm": bundle.quantized_norm,
             "num_samples": num_samples,
-            "num_steps": num_steps if num_steps is not None else self.config.worker.local_steps,
+            "num_steps": effective_num_steps,
             "commitment": bundle.commitment,
             "bundle": bundle,
             "dp_noise_commitment": bundle.dp_noise_commitment,
             "dp_sigma_quantized": bundle.dp_sigma_quantized,
+            "dp_policy": self.dp_policy.as_dict(),
             "model_hash": self.config.chain.model_hash,
             **(v2_update.get("commitment_metadata", {}) if v2_update else {}),
         }
         # The VRF is signed over the predicted inclusion block's context; if the
         # extrinsic slips to a later block the chain rejects it with
-        # VrfProofInvalid (fl-pow error 0x1a). Re-sign against the new head and
+        # VrfProofInvalid (spec-16 fl-pow error 0x1e). Re-sign against the new head and
         # retry rather than failing the round on an inclusion race.
         last_error: Exception | None = None
         submission_index = None
@@ -1061,7 +1281,8 @@ class FLWorker:
                 last_error = None
                 break
             except ConnectionError as exc:
-                if "0x1a000000" not in str(exc):
+                message = str(exc).lower()
+                if "vrfproofinvalid" not in message and "0x1e000000" not in message:
                     raise
                 last_error = exc
         if last_error is not None:
@@ -1072,7 +1293,7 @@ class FLWorker:
             quantized_norm=bundle.quantized_norm,
             epoch=epoch,
             num_samples=num_samples,
-            num_steps=num_steps if num_steps is not None else self.config.worker.local_steps,
+            num_steps=effective_num_steps,
             loss=loss,
             v2_update=v2_update,
         )
@@ -1099,7 +1320,7 @@ class FLWorker:
             epoch=epoch,
             shard_index=shard_index,
             quantized_values=quantized_values,
-            params_id=_params_id_from_public_params(self.params),
+            params_id=self.params_id,
             salts=salts,
             sketch_seed=sketch_seed,
             sketch_dim=self.config.verification.sketch_dim,
@@ -1228,21 +1449,72 @@ class FLWorker:
         return result
 
 
-def _generate_vrf_keypair() -> tuple[bytes, bytes]:
+def _generate_vrf_keypair(seed: bytes | None = None) -> tuple[bytes, bytes]:
     """Generate an sr25519 VRF keypair as `(public_key, 32-byte seed)`."""
+    if seed is not None and len(seed) != 32:
+        raise ValueError("VRF seed must be exactly 32 bytes")
     if _rust_privacy is not None and hasattr(_rust_privacy, "generate_sr25519_vrf_keypair"):
-        public_key, seed = _rust_privacy.generate_sr25519_vrf_keypair()
-        return bytes(public_key), bytes(seed)
+        if seed is None:
+            public_key, generated_seed = _rust_privacy.generate_sr25519_vrf_keypair()
+        else:
+            public_key, generated_seed = _rust_privacy.generate_sr25519_vrf_keypair(seed)
+        return bytes(public_key), bytes(generated_seed)
 
     if sr25519 is not None:
-        seed = os.urandom(32)
+        seed = seed or os.urandom(32)
         public_key, _secret_key = sr25519.pair_from_seed(seed)
         return public_key, seed
 
     # Fallback: return dummy keypair for in-memory-only mode
     import secrets as _secrets
-    dummy = _secrets.token_bytes(32)
+    dummy = seed or _secrets.token_bytes(32)
     return (dummy, dummy)
+
+
+def _load_or_create_vrf_keypair(path: str) -> tuple[bytes, bytes]:
+    """Load a private 32-byte VRF seed, creating it atomically if absent."""
+    seed_path = os.path.abspath(path)
+    parent = os.path.dirname(seed_path)
+    os.makedirs(parent, exist_ok=True)
+    if os.path.islink(seed_path):
+        raise RuntimeError("FLCHAIN_VRF_SEED_FILE must not be a symlink")
+
+    def read_seed() -> bytes:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(seed_path, flags)
+        try:
+            seed = os.read(descriptor, 33)
+        finally:
+            os.close(descriptor)
+        if len(seed) != 32:
+            raise RuntimeError("FLCHAIN_VRF_SEED_FILE must contain exactly 32 bytes")
+        if os.name == "posix" and os.stat(seed_path).st_mode & 0o077:
+            raise RuntimeError("FLCHAIN_VRF_SEED_FILE permissions must be 0600 or stricter")
+        return seed
+
+    try:
+        seed = read_seed()
+    except FileNotFoundError:
+        candidate = secrets.token_bytes(32)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            descriptor = os.open(seed_path, flags, 0o600)
+        except FileExistsError:
+            seed = read_seed()
+        else:
+            try:
+                written = os.write(descriptor, candidate)
+                if written != len(candidate):
+                    raise OSError("short write while persisting VRF seed")
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            seed = candidate
+    return _generate_vrf_keypair(seed)
 
 
 def _construct_vrf_input(
@@ -1788,6 +2060,35 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _apply_privacy_env(config: FLConfig) -> None:
+    """Apply and validate worker DP policy environment overrides."""
+    config.privacy.max_gradient_norm = float(
+        os.getenv("MAX_GRADIENT_NORM", str(config.privacy.max_gradient_norm))
+    )
+    config.privacy.dp_sigma = float(
+        os.getenv("DP_SIGMA", str(config.privacy.dp_sigma))
+    )
+    config.privacy.dp_target_epsilon = float(
+        os.getenv("DP_TARGET_EPSILON", str(config.privacy.dp_target_epsilon))
+    )
+    config.privacy.dp_delta = float(
+        os.getenv("DP_DELTA", str(config.privacy.dp_delta))
+    )
+    config.privacy.dp_sampling_rate = float(
+        os.getenv("DP_SAMPLING_RATE", str(config.privacy.dp_sampling_rate))
+    )
+    if config.privacy.max_gradient_norm <= 0:
+        raise ValueError("MAX_GRADIENT_NORM must be positive")
+    if config.privacy.dp_sigma <= 0:
+        raise ValueError("DP_SIGMA must be positive")
+    if config.privacy.dp_target_epsilon <= 0:
+        raise ValueError("DP_TARGET_EPSILON must be positive")
+    if not 0 < config.privacy.dp_delta < 1:
+        raise ValueError("DP_DELTA must be between 0 and 1")
+    if not 0 < config.privacy.dp_sampling_rate <= 1:
+        raise ValueError("DP_SAMPLING_RATE must be in (0, 1]")
+
+
 def _build_chain_client(config: FLConfig, chain_backend: str):
     if chain_backend == "substrate":
         auto_seal = _env_flag("CHAIN_AUTO_SEAL", False)
@@ -1817,6 +2118,7 @@ def _build_chain_client(config: FLConfig, chain_backend: str):
 def main() -> int:
     config = FLConfig()
     chain_backend = os.getenv("CHAIN_BACKEND", "memory").lower()
+    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
 
     config.chain.rpc_url = os.getenv("CHAIN_RPC_URL", config.chain.rpc_url)
     if chain_backend == "substrate" and "TASK_ID" not in os.environ:
@@ -1824,6 +2126,7 @@ def main() -> int:
     config.chain.task_id = int(os.getenv("TASK_ID", str(config.chain.task_id)))
     config.chain.model_hash = os.getenv("MODEL_HASH", config.chain.model_hash)
     config.privacy.use_rust_vss = os.getenv("USE_RUST_VSS", "0") == "1"
+    _apply_privacy_env(config)
     if chain_backend == "substrate":
         config.privacy.use_rust_vss = True
     config.worker.worker_id = os.getenv("WORKER_ID", config.worker.worker_id)
@@ -1857,19 +2160,35 @@ def main() -> int:
     if hasattr(chain_client, "wait_until_ready"):
         chain_client.wait_until_ready(timeout=chain_ready_timeout)
     worker = FLWorker(config=config, chain_client=chain_client)
+    audit_reveal_store = None
+    audit_reveal_directory = os.getenv("FLCHAIN_DP_AUDIT_REVEAL_DIR")
+    if audit_reveal_directory:
+        from .audit_transport import AuditRevealStore
+
+        audit_reveal_store = AuditRevealStore(audit_reveal_directory)
 
     # Prefer the on-chain public parameters when available so the worker proves
     # against exactly what validators verify. Falls back to whatever the worker
     # bootstrapped (Register-response params are cross-checked below).
-    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
     if hasattr(chain_client, "get_public_params"):
         try:
             chain_params = chain_client.get_public_params(config.chain.task_id)
-        except Exception:
+        except Exception as exc:
+            if deployment_mode == "production":
+                raise RuntimeError(
+                    "could not read authoritative task public parameters"
+                ) from exc
             chain_params = None
         if chain_params is not None:
             chain_params.validate(allow_insecure_demo=(deployment_mode != "production"))
-            worker.update_public_params(chain_params)
+            chain_params_id = None
+            if hasattr(chain_client, "get_task_params_id"):
+                chain_params_id = chain_client.get_task_params_id(config.chain.task_id)
+            if deployment_mode == "production" and chain_params_id is None:
+                raise RuntimeError("production task is missing ceremony-bound params_id")
+            worker.update_public_params(chain_params, params_id=chain_params_id)
+        elif deployment_mode == "production":
+            raise RuntimeError("production task public parameters are not configured")
     # WORKER_MODEL selects what this worker actually trains (model_zoo):
     # "demo" keeps the tiny regressor; "mnist-cnn" is the first real model.
     from .model_zoo import build_trainer as build_zoo_trainer
@@ -1963,6 +2282,29 @@ def main() -> int:
 
     try:
         while max_rounds <= 0 or round_index < max_rounds:
+            if audit_reveal_store is not None:
+                try:
+                    published = worker.publish_selected_audit_reveals(audit_reveal_store)
+                    if published:
+                        print(
+                            json.dumps(
+                                {
+                                    "event": "dp_audit_reveals_published",
+                                    "count": published,
+                                }
+                            ),
+                            flush=True,
+                        )
+                except Exception as exc:  # noqa: BLE001 - retain and retry next poll
+                    print(
+                        json.dumps(
+                            {
+                                "event": "dp_audit_reveal_publish_error",
+                                "error": str(exc)[:200],
+                            }
+                        ),
+                        flush=True,
+                    )
             epoch = _resolve_round_epoch(
                 chain_client, config.chain.task_id, initial_epoch + round_index
             )
@@ -2019,7 +2361,11 @@ def main() -> int:
                             f"(params_id {reg_params.params_id().hex()} != "
                             f"{worker.params.params_id().hex()})"
                         )
-                    worker.update_public_params(reg_params)
+                    # The Register response proves the aggregator serves the
+                    # same group payload; it does not carry the spec-16
+                    # ceremony binding. Preserve the authoritative id fetched
+                    # from the chain when replacing the local params object.
+                    worker.update_public_params(reg_params, params_id=worker.params_id)
                 if aggregator_client.secure_agg_protocol == "dh":
                     try:
                         aggregator_client.share_key(config.worker.worker_id, epoch)
@@ -2068,13 +2414,13 @@ def main() -> int:
                 # process — not knowing what it already submitted — re-submits
                 # and hits DuplicateCommitment, cascading into a restart burst
                 # (observed live on the devnet). Two cases:
-                #   * DuplicateCommitment (fl-pow error 0x1e): this worker
+                #   * DuplicateCommitment (spec-16 fl-pow error 0x22): this worker
                 #     already submitted for ``epoch`` (e.g. just before a
                 #     restart); mark the epoch done and wait for it to advance.
                 #   * anything else (submit timeout, aggregator hiccup): log
                 #     and retry the next iteration at the live chain epoch.
                 msg = str(exc)
-                if "0x1e" in msg or "duplicatecommitment" in msg.lower():
+                if "0x22000000" in msg.lower() or "duplicatecommitment" in msg.lower():
                     last_processed_epoch = epoch
                 print(
                     json.dumps(
@@ -2112,6 +2458,20 @@ def main() -> int:
                     chain_client.advance_task_epoch(config.chain.task_id)
                 except Exception:  # noqa: BLE001
                     pass
+
+            if audit_reveal_store is not None:
+                try:
+                    worker.publish_selected_audit_reveals(audit_reveal_store)
+                except Exception as exc:  # noqa: BLE001 - retain and retry next poll
+                    print(
+                        json.dumps(
+                            {
+                                "event": "dp_audit_reveal_publish_error",
+                                "error": str(exc)[:200],
+                            }
+                        ),
+                        flush=True,
+                    )
 
             round_index += 1
             # Round finished: disarm before the idle interval so the sleep is

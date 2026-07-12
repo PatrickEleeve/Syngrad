@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Devnet operator loop: resolve pending audits + settle epochs continuously.
+"""Operator loop: verify selected DP reveals and settle epochs continuously.
 
 FL-PoW schedules probabilistic audits on ~5% of submissions; if nobody
 resolves them the pending queue hits its on-chain bound and every further
@@ -23,10 +23,12 @@ Run one instance per devnet (any machine), e.g. in the worker image:
       -e PYTHONPATH=/app/fl -e CHAIN_ALLOW_DEV_KEYS=1 \
       --entrypoint python docker-worker /app/loop.py
 
-Devnet caveat: pending audits are resolved as PASSED without checking DP
-reveal material — the reveal transport (worker -> auditor) is not deployed
-yet, and failing them would slash honest workers. Replace with
-AuditorDaemon.resolve_pending(+reveals) once the reveal channel exists.
+Workers publish DP reveal material only after the corresponding commitment is
+present in ``PendingAudits``.  Configure the worker and this operator with the
+same private ``FLCHAIN_DP_AUDIT_REVEAL_DIR``. Missing reveals wait for
+``AUDIT_REVEAL_GRACE_BLOCKS`` and then fail; they are never treated as passing.
+A local-only unverified bypass exists for emergency development use, but is
+explicit and rejected in production.
 """
 
 from __future__ import annotations
@@ -35,13 +37,28 @@ import os
 import time
 import traceback
 
+from flchain_fl.audit_transport import AuditRevealStore, AuditRevealStoreError
 from flchain_fl.chain_client import SubstrateRPCClient
-from flchain_fl.settlement import PASS_SCORE_BPS, SettlementDriver
+from flchain_fl.settlement import AuditorDaemon, PASS_SCORE_BPS, SettlementDriver
 
 RPC_URL = os.getenv("CHAIN_RPC_URL", "ws://node:9944")
 TASK_ID = int(os.getenv("TASK_ID", "0"))
 INTERVAL = float(os.getenv("OPERATOR_INTERVAL_SECONDS", "30"))
 SETTLE_LAG = 1  # settle epochs strictly older than (current - SETTLE_LAG)
+DEPLOYMENT_MODE = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+REVEAL_DIRECTORY = os.getenv("FLCHAIN_DP_AUDIT_REVEAL_DIR")
+MIN_DP_SIGMA_QUANTIZED = int(os.getenv("MIN_DP_SIGMA_QUANTIZED", "0"))
+AUDIT_REVEAL_GRACE_BLOCKS = int(os.getenv("AUDIT_REVEAL_GRACE_BLOCKS", "20"))
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+ALLOW_UNVERIFIED_AUDITS = _env_flag("OPERATOR_ALLOW_UNVERIFIED_AUDITS", False)
 # Audit verdicts are a committee threshold vote (ceil(2c/3) of the DPoS
 # delegates). On the dev/devnet chains the operator holds the well-known
 # delegate keys and casts all votes itself; a production operator only
@@ -62,9 +79,160 @@ def build_chain() -> SubstrateRPCClient:
     )
 
 
+def validate_audit_transport_config(
+    *,
+    deployment_mode: str,
+    reveal_directory: str | None,
+    allow_unverified_audits: bool,
+) -> None:
+    """Reject unsafe audit-loop settings before any vote is cast."""
+    if deployment_mode.strip().lower() != "production":
+        return
+    if allow_unverified_audits:
+        raise RuntimeError(
+            "OPERATOR_ALLOW_UNVERIFIED_AUDITS is forbidden in production"
+        )
+    if not reveal_directory:
+        raise RuntimeError(
+            "FLCHAIN_DP_AUDIT_REVEAL_DIR is required in production"
+        )
+
+
+class _SinglePendingAuditChain:
+    """Delegate all calls except expose exactly one pending audit to a daemon."""
+
+    def __init__(self, chain, entry: dict) -> None:
+        self._chain = chain
+        self._entry = dict(entry)
+
+    def list_pending_audits(self, task_id: int) -> list[dict]:
+        if int(self._entry.get("task_id", task_id)) != int(task_id):
+            return []
+        return [dict(self._entry)]
+
+    def __getattr__(self, name: str):
+        return getattr(self._chain, name)
+
+
+def drain_pending_audits(
+    chain,
+    *,
+    task_id: int,
+    reveal_store: AuditRevealStore | None,
+    committee_uris: list[str] | None,
+    min_dp_sigma_quantized: int = 0,
+    allow_unverified_audits: bool = False,
+    reveal_grace_blocks: int = 20,
+) -> tuple[int, int, int]:
+    """Resolve available verified reveals; return ``(resolved, skipped, bypassed)``.
+
+    Entries are handled individually so one missing worker reveal cannot make
+    ``AuditorDaemon`` fail unrelated workers.  If an RPC vote fails after a
+    reveal is consumed, the reveal is atomically put back for a later retry.
+    """
+    resolved = 0
+    skipped = 0
+    bypassed = 0
+    for raw_entry in chain.list_pending_audits(task_id):
+        entry = dict(raw_entry)
+        key = (
+            str(entry["worker"]),
+            int(task_id),
+            int(entry["epoch"]),
+            int(entry["shard_index"]),
+        )
+        reveal = None
+        if reveal_store is not None:
+            try:
+                reveal = reveal_store.consume(*key)
+            except AuditRevealStoreError as exc:
+                skipped += 1
+                print(
+                    f"audit reveal rejected: epoch={key[2]} worker={key[0]} "
+                    f"error={exc}",
+                    flush=True,
+                )
+                continue
+
+        if reveal is None:
+            if allow_unverified_audits:
+                chain.resolve_audit(
+                    task_id=task_id,
+                    worker=key[0],
+                    epoch=key[2],
+                    shard_index=key[3],
+                    passed=True,
+                    audit_score_bps=PASS_SCORE_BPS,
+                    committee_uris=committee_uris or None,
+                )
+                bypassed += 1
+                print(
+                    "UNVERIFIED DEV AUDIT BYPASS: "
+                    f"epoch={key[2]} worker={key[0]}",
+                    flush=True,
+                )
+            else:
+                requested_at = entry.get("requested_at")
+                expired = False
+                if requested_at is not None and hasattr(chain, "get_block_number"):
+                    expired = int(chain.get_block_number()) >= int(requested_at) + max(
+                        1, int(reveal_grace_blocks)
+                    )
+                if expired:
+                    daemon = AuditorDaemon(
+                        _SinglePendingAuditChain(chain, entry),
+                        min_dp_sigma_quantized=min_dp_sigma_quantized,
+                        committee_uris=committee_uris,
+                    )
+                    outcomes = daemon.resolve_pending(task_id, {})
+                    resolved += len(outcomes)
+                    print(
+                        f"audit failed after reveal deadline: epoch={key[2]} "
+                        f"worker={key[0]}",
+                        flush=True,
+                    )
+                else:
+                    skipped += 1
+                    print(
+                        f"audit awaiting selected reveal: epoch={key[2]} worker={key[0]}",
+                        flush=True,
+                    )
+            continue
+
+        daemon = AuditorDaemon(
+            _SinglePendingAuditChain(chain, entry),
+            min_dp_sigma_quantized=min_dp_sigma_quantized,
+            committee_uris=committee_uris,
+        )
+        try:
+            outcomes = daemon.resolve_pending(task_id, {key: reveal})
+        except Exception:
+            # Preserve the one-shot reveal if voting/RPC failed. Duplicate
+            # committee votes are ignored by the chain client on retry.
+            if reveal_store is not None:
+                reveal_store.publish(*key, reveal)
+            raise
+        for outcome in outcomes:
+            resolved += 1
+            print(
+                f"audit resolved: epoch={outcome.epoch} worker={outcome.worker} "
+                f"passed={outcome.passed} reason={outcome.reason}",
+                flush=True,
+            )
+    return resolved, skipped, bypassed
+
+
 def main() -> None:
+    validate_audit_transport_config(
+        deployment_mode=DEPLOYMENT_MODE,
+        reveal_directory=REVEAL_DIRECTORY,
+        allow_unverified_audits=ALLOW_UNVERIFIED_AUDITS,
+    )
     chain = build_chain()
     driver = SettlementDriver(chain)
+    reveal_store = (
+        AuditRevealStore(REVEAL_DIRECTORY) if REVEAL_DIRECTORY else None
+    )
     last_settled = int(os.getenv("OPERATOR_START_EPOCH", "0"))
 
     print(f"operator loop: rpc={RPC_URL} task={TASK_ID} interval={INTERVAL}s", flush=True)
@@ -156,21 +324,20 @@ def main() -> None:
                 except Exception:
                     traceback.print_exc()
 
-            # 1. Drain pending audits (devnet: resolve as passed, see docstring).
-            for entry in chain.list_pending_audits(TASK_ID):
-                try:
-                    chain.resolve_audit(
-                        task_id=TASK_ID,
-                        worker=str(entry["worker"]),
-                        epoch=int(entry["epoch"]),
-                        shard_index=int(entry["shard_index"]),
-                        passed=True,
-                        audit_score_bps=PASS_SCORE_BPS,
-                        committee_uris=COMMITTEE_URIS,
-                    )
-                    print(f"audit resolved: epoch={entry['epoch']} worker={entry['worker']}", flush=True)
-                except Exception:
-                    traceback.print_exc()
+            # 1. Verify and resolve only those selected audits whose private
+            # reveal has arrived. Missing reveals never pass by default.
+            try:
+                drain_pending_audits(
+                    chain,
+                    task_id=TASK_ID,
+                    reveal_store=reveal_store,
+                    committee_uris=COMMITTEE_URIS,
+                    min_dp_sigma_quantized=MIN_DP_SIGMA_QUANTIZED,
+                    allow_unverified_audits=ALLOW_UNVERIFIED_AUDITS,
+                    reveal_grace_blocks=AUDIT_REVEAL_GRACE_BLOCKS,
+                )
+            except Exception:
+                traceback.print_exc()
 
             # 2. Record contributions + settle every fully-elapsed epoch.
             current = chain.get_task_epoch(TASK_ID)

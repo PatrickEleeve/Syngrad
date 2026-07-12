@@ -2,11 +2,53 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import math
+import os
 import secrets
 
 # Width of the genuine random DP noise seed committed on-chain.
 DP_SEED_BYTES = 32
+
+#: Domain-separation label for the M7 chain-mixed DP noise seed derivation.
+DP_SEED_DOMAIN = b"flchain-dp-seed-v1"
+
+
+def derive_dp_noise_seed(
+    local_entropy: bytes,
+    chain_beacon: bytes,
+    *,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+) -> bytes:
+    """Mix worker randomness with chain randomness into the DP noise seed (M7).
+
+    ::
+
+        seed = SHA-256( b"flchain-dp-seed-v1"
+                        ‖ local_entropy          # 32B registered-key VRF output
+                        ‖ chain_beacon           # 32B delayed finalized hash
+                        ‖ task_id  (8B BE)
+                        ‖ epoch    (4B BE)
+                        ‖ shard    (2B BE) )
+
+    The immutable key is registered before the future beacon block exists;
+    auditors verify the VRF proof and exact canonical beacon. Only a selected
+    audit reveals the derived seed.
+    """
+    if len(local_entropy) != 32:
+        raise ValueError("local_entropy must be exactly 32 bytes")
+    if len(chain_beacon) != 32 or not any(chain_beacon):
+        raise ValueError("chain_beacon must be a non-zero 32-byte hash")
+    hasher = hashlib.sha256()
+    hasher.update(DP_SEED_DOMAIN)
+    hasher.update(bytes(local_entropy))
+    hasher.update(bytes(chain_beacon))
+    hasher.update(int(task_id).to_bytes(8, "big"))
+    hasher.update(int(epoch).to_bytes(4, "big"))
+    hasher.update(int(shard_index).to_bytes(2, "big"))
+    return hasher.digest()
 
 
 def gaussian_from_seed(seed: bytes, mean: float, std: float) -> float:
@@ -39,17 +81,26 @@ class DifferentialPrivacy:
     def noise_std(self) -> float:
         return self.sigma * max(self.max_gradient_norm, 1e-9)
 
-    def privatize_norm(self, gradient_norm: float) -> tuple[float, bytes]:
+    def privatize_norm(
+        self, gradient_norm: float, *, seed: bytes | None = None
+    ) -> tuple[float, bytes]:
         """Clip the norm and add calibrated Gaussian noise.
 
-        Returns ``(privatized_norm, seed)`` where ``seed`` is a genuine 256-bit
-        random value that DETERMINISTICALLY produced the noise. The on-chain
+        Returns ``(privatized_norm, seed)`` where ``seed`` is a 256-bit value
+        that DETERMINISTICALLY produced the noise. The on-chain
         ``dp_noise_commitment`` is taken over this seed, so the attestation is
         actually reproducible at audit time (unlike the previous low-entropy
         ``H(nonce:clipped:sigma:noise)`` seed derived *from* the noise).
+
+        ``seed=None`` draws a fresh random seed (legacy behavior); M7 workers
+        pass a chain-mixed seed from :func:`derive_dp_noise_seed`, using an
+        immutable registered-key VRF over a delayed finalized chain beacon.
         """
         clipped = max(0.0, min(gradient_norm, self.max_gradient_norm))
-        seed = secrets.token_bytes(DP_SEED_BYTES)
+        if seed is None:
+            seed = secrets.token_bytes(DP_SEED_BYTES)
+        elif len(seed) != DP_SEED_BYTES:
+            raise ValueError(f"seed must be exactly {DP_SEED_BYTES} bytes")
         noise = gaussian_from_seed(seed, 0.0, self.noise_std())
         privatized = max(0.0, clipped + noise)
         return privatized, seed
@@ -269,14 +320,29 @@ class RDPAccountant:
             Poisson subsampling rate q = batch_size / dataset_size.
             When 1.0 (the default), no subsampling amplification is applied.
         """
+        self.record_steps(1, sigma=sigma, sampling_rate=sampling_rate)
+
+    def record_steps(
+        self,
+        steps: int,
+        *,
+        sigma: float,
+        sampling_rate: float = 1.0,
+    ) -> None:
+        """Record ``steps`` identical DP-SGD mechanisms in one update."""
+        steps = int(steps)
+        if steps < 0:
+            raise ValueError("steps must be non-negative")
+        if steps == 0:
+            return
         sampling_rate = max(0.0, min(sampling_rate, 1.0))
         for i, alpha in enumerate(self.alphas):
             if sampling_rate >= 1.0:
                 step_eps = self._gaussian_rdp(alpha, sigma)
             else:
                 step_eps = self._subsampled_gaussian_rdp(alpha, sigma, sampling_rate)
-            self._rdp_epsilons[i] += step_eps
-        self._steps += 1
+            self._rdp_epsilons[i] += steps * step_eps
+        self._steps += steps
 
     def projected_epsilon(
         self,
@@ -348,6 +414,62 @@ class RDPAccountant:
             if candidate < best_epsilon:
                 best_epsilon = candidate
         return best_epsilon
+
+    # ------------------------------------------------------------------
+    # Persistence (M7): conservative merge and atomic local restart state
+    # ------------------------------------------------------------------
+
+    STATE_SCHEMA = "flchain-rdp-accountant-state-v1"
+
+    def state_dict(self) -> dict:
+        """JSON-serializable snapshot of the accountant state."""
+        return {
+            "schema": self.STATE_SCHEMA,
+            "alphas": list(self.alphas),
+            "rdp_epsilons": list(self._rdp_epsilons),
+            "steps": int(self._steps),
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        """Restore accountant state, enforcing monotonicity.
+
+        Within a running process, loading a state whose cumulative RDP values
+        are lower is folded conservatively by elementwise maximum. A fresh
+        process cannot detect host-level rollback of the file; production uses
+        the on-chain DP budget as the rollback-resistant authority.
+        """
+        if state.get("schema") not in (None, self.STATE_SCHEMA):
+            raise ValueError(f"unsupported accountant state schema: {state.get('schema')!r}")
+        alphas = tuple(float(a) for a in state["alphas"])
+        if alphas != self.alphas:
+            raise ValueError("accountant state has a different alpha order set")
+        loaded = [float(v) for v in state["rdp_epsilons"]]
+        if len(loaded) != len(self._rdp_epsilons):
+            raise ValueError("accountant state has a mismatched epsilon vector")
+        self._rdp_epsilons = [
+            max(current, incoming)
+            for current, incoming in zip(self._rdp_epsilons, loaded)
+        ]
+        self._steps = max(self._steps, int(state.get("steps", 0)))
+
+    def save_state(self, path: str) -> None:
+        """Atomically persist the accountant state to ``path`` (JSON)."""
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump(self.state_dict(), handle)
+        os.replace(tmp_path, path)
+
+    @classmethod
+    def load_state(
+        cls, path: str, alphas: tuple[float, ...] | list[float] = DEFAULT_ALPHAS
+    ) -> "RDPAccountant":
+        """Load a persisted accountant; a missing file yields a fresh one."""
+        accountant = cls(alphas)
+        if not os.path.exists(path):
+            return accountant
+        with open(path, "r", encoding="utf-8") as handle:
+            accountant.load_state_dict(json.load(handle))
+        return accountant
 
     def remaining_budget(self, target_epsilon: float, delta: float) -> float:
         """Return how much epsilon budget remains before reaching *target_epsilon*.

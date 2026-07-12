@@ -63,6 +63,14 @@ x-worker-env: &worker-env
   WORKER_MODEL: ${WORKER_MODEL:-demo}
   MNIST_DATA_DIR: ${MNIST_DATA_DIR:-}
   LOCAL_STEPS: ${LOCAL_STEPS:-50}
+  MAX_GRADIENT_NORM: ${MAX_GRADIENT_NORM:-10.0}
+  DP_SIGMA: ${DP_SIGMA:-0.8}
+  DP_TARGET_EPSILON: ${DP_TARGET_EPSILON:-100.0}
+  DP_DELTA: ${DP_DELTA:-0.00001}
+  DP_SAMPLING_RATE: ${DP_SAMPLING_RATE:-1.0}
+  FLCHAIN_DP_STATE_FILE: /var/lib/flchain/dp-accountant.json
+  FLCHAIN_VRF_SEED_FILE: /var/lib/flchain/vrf-seed.bin
+  FLCHAIN_DP_AUDIT_REVEAL_DIR: /var/lib/flchain/audit-reveals
   MAX_ROUNDS: ${MAX_ROUNDS:-0}
   ROUND_INTERVAL_SECONDS: ${ROUND_INTERVAL_SECONDS:-5}
   HOME: /tmp/flchain
@@ -322,6 +330,8 @@ services:
 
   worker:
     <<: *worker-common
+    volumes:
+      - worker-data:/var/lib/flchain
 
   worker-1:
     <<: *worker-common
@@ -330,6 +340,8 @@ services:
       <<: *worker-env
       WORKER_ID: worker-1
       CHAIN_SIGNER_URI: //Bob
+    volumes:
+      - worker-1-data:/var/lib/flchain
 
   worker-2:
     <<: *worker-common
@@ -338,6 +350,8 @@ services:
       <<: *worker-env
       WORKER_ID: worker-2
       CHAIN_SIGNER_URI: //Charlie
+    volumes:
+      - worker-2-data:/var/lib/flchain
 
   worker-3:
     <<: *worker-common
@@ -346,6 +360,8 @@ services:
       <<: *worker-env
       WORKER_ID: worker-3
       CHAIN_SIGNER_URI: //Dave
+    volumes:
+      - worker-3-data:/var/lib/flchain
 
   worker-4:
     <<: *worker-common
@@ -354,6 +370,8 @@ services:
       <<: *worker-env
       WORKER_ID: worker-4
       CHAIN_SIGNER_URI: //Eve
+    volumes:
+      - worker-4-data:/var/lib/flchain
 
   # M4 verifier sidecar: one per validator machine, voting attest_round with
   # THAT validator's delegate key (CHAIN_SIGNER_URI). Mirrors the operator
@@ -524,3 +542,8 @@ volumes:
   node-dave-data:
   prometheus-data:
   grafana-data:
+  worker-data:
+  worker-1-data:
+  worker-2-data:
+  worker-3-data:
+  worker-4-data:

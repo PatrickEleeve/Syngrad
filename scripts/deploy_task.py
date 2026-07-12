@@ -16,9 +16,12 @@ import sys
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT_DIR))
 sys.path.insert(0, str(ROOT_DIR / "fl"))
 
-from flchain_fl import PublicParams, SubstrateRPCClient, load_public_params
+from flchain_fl import PublicParams, SubstrateRPCClient
+from flchain_fl.vss_prover import load_public_params_with_ceremony
+from scripts.verify_rsa_ceremony import validate_transcript
 
 
 DEFAULT_CRT_PRIMES: dict[int, tuple[int, ...]] = {
@@ -26,6 +29,42 @@ DEFAULT_CRT_PRIMES: dict[int, tuple[int, ...]] = {
     4: (59, 61, 67, 71),
     8: (59, 61, 67, 71, 73, 79, 83, 89),
 }
+
+
+def validate_production_ceremony(
+    params_file: str,
+    ceremony: dict | None,
+) -> None:
+    """Fail closed unless the embedded binding has a real, valid transcript."""
+    if not ceremony:
+        raise ValueError("production deployment requires an embedded ceremony binding")
+    transcript_name = ceremony.get("transcript_path")
+    if not transcript_name:
+        raise ValueError("production ceremony binding is missing transcript_path")
+    transcript_path = Path(params_file).resolve().parent / str(transcript_name)
+    validation = validate_transcript(transcript_path, allow_single_party=False)
+    if validation.transcript_hash != str(ceremony.get("transcript_hash", "")).lower():
+        raise ValueError("referenced transcript hash does not match the params ceremony block")
+    if validation.params_id != str(ceremony.get("params_id", "")).lower():
+        raise ValueError("referenced transcript params_id does not match the params ceremony block")
+
+
+def _decoded_hash32(value: object, field: str) -> bytes:
+    if isinstance(value, str):
+        encoded = value.removeprefix("0x")
+        try:
+            raw = bytes.fromhex(encoded)
+        except ValueError as exc:
+            raise ValueError(f"{field} is not 32-byte hex") from exc
+    else:
+        try:
+            raw = bytes(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field} is not 32 bytes") from exc
+    if len(raw) != 32:
+        raise ValueError(f"{field} is not 32 bytes")
+    return raw
+
 
 PUBLIC_DEV_KEY_URIS = frozenset({"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"})
 
@@ -83,13 +122,19 @@ def main() -> int:
     deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
     if args.params_file and args.insecure_demo:
         raise SystemExit("--params-file and --insecure-demo are mutually exclusive")
+    ceremony = None
     if args.params_file:
-        params = load_public_params(args.params_file)
+        params, ceremony = load_public_params_with_ceremony(args.params_file)
         crt_primes = tuple(params.crt_primes)
         threshold = params.threshold
         params.validate(allow_insecure_demo=params.is_demo())
         if params.is_demo() and deployment_mode == "production":
             raise SystemExit("refusing to deploy demo params in production mode")
+        if deployment_mode == "production":
+            try:
+                validate_production_ceremony(args.params_file, ceremony)
+            except (OSError, ValueError) as exc:
+                raise SystemExit(f"invalid production ceremony: {exc}") from exc
     elif args.insecure_demo:
         if deployment_mode == "production":
             raise SystemExit("--insecure-demo is not allowed when FLCHAIN_DEPLOYMENT_MODE=production")
@@ -112,6 +157,12 @@ def main() -> int:
     )
     client.wait_until_ready()
 
+    ceremony_params_id = (
+        bytes.fromhex(str(ceremony["params_id"])) if ceremony else None
+    )
+    ceremony_transcript_hash = (
+        bytes.fromhex(str(ceremony["transcript_hash"])) if ceremony else None
+    )
     client.create_task(
         args.task_id,
         args.model,
@@ -121,19 +172,53 @@ def main() -> int:
         min_train_steps=args.min_steps,
         epoch=args.epoch,
         public_params=params,
+        **({"params_id": ceremony_params_id} if ceremony_params_id else {}),
     )
 
     if client._query_value("FlPow", "TaskPublicParams", [args.task_id]) is None:
-        client.set_public_params(args.task_id, params)
+        client.set_public_params(
+            args.task_id,
+            params,
+            params_id=ceremony_params_id,
+            transcript_hash=ceremony_transcript_hash,
+        )
+
+    # Read back the authoritative state even when a prior deployment already
+    # populated it; silently accepting a different ceremony/group would make
+    # workers prove against the wrong parameters.
+    stored_params = client.get_public_params(args.task_id)
+    stored_params_id = client.get_task_params_id(args.task_id)
+    expected_params_id = ceremony_params_id or params.params_id()
+    if stored_params != params or stored_params_id != expected_params_id:
+        raise SystemExit(
+            "on-chain public parameters do not match the validated local ceremony/params file"
+        )
 
     task = client._query_value("TaskRegistry", "Tasks", [args.task_id])
+    sketch = task.get("sketch_config") if isinstance(task, dict) else None
+    if isinstance(sketch, dict) and "Some" in sketch:
+        sketch = sketch["Some"]
+    if expected_params_id is not None:
+        if not isinstance(sketch, dict) or sketch.get("params_id") is None:
+            raise SystemExit("on-chain V2 task is missing its ceremony-bound sketch params_id")
+        try:
+            task_params_id = _decoded_hash32(sketch["params_id"], "task sketch params_id")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        if task_params_id != expected_params_id:
+            raise SystemExit(
+                "on-chain task sketch params_id does not match the validated ceremony"
+            )
     result = {
         "task_id": args.task_id,
         "model": args.model,
         "normalized_model_hash": client._query_value("TaskRegistry", "Tasks", [args.task_id])["model_hash"],
         "crt_primes": list(crt_primes),
         "threshold": threshold,
-        "params_id": params.params_id().hex(),
+        "params_id": (
+            ceremony["params_id"] if ceremony else params.params_id().hex()
+        ),
+        "ceremony_transcript_hash": ceremony["transcript_hash"] if ceremony else None,
         "is_demo_params": params.is_demo(),
         "min_train_steps": args.min_steps,
         "rpc": args.rpc,

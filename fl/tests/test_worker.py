@@ -5,9 +5,11 @@ import pytest
 from flchain_fl import FLConfig, FLWorker, InMemoryChainClient, LocalTrainer, TrainerConfig
 from flchain_fl.worker import (
     _allow_insecure_grpc_target,
+    _apply_privacy_env,
     _env_flag,
     _int_to_bytes,
     _is_dh_rekey_rejection,
+    _load_or_create_vrf_keypair,
     _public_params_from_proto,
     _resolve_min_local_steps,
     _resolve_round_epoch,
@@ -185,6 +187,9 @@ def test_worker_submits_commitment():
     assert submissions[0]["worker_id"] == "worker-1"
     assert "pre_output" in submissions[0]["vrf_output"]
     assert "proof" in submissions[0]["vrf_output"]
+    # The tight local accountant charges every actual training step, not one
+    # synthetic step per commitment.
+    assert worker.dp_accountant.steps == 50
 
 
 def test_worker_builds_v2_vector_metadata_for_commitment():
@@ -211,6 +216,29 @@ def test_worker_builds_v2_vector_metadata_for_commitment():
     assert len(submissions[0]["update_root"]) == 32
     assert len(submissions[0]["masked_payload_hash"]) == 32
     assert len(submissions[0]["params_id"]) == 32
+
+
+def test_worker_uses_ceremony_bound_task_params_id_for_v2_commitment():
+    client = InMemoryChainClient()
+    config = FLConfig()
+    config.verification.profile = "v2_sketch"
+    config.verification.sketch_dim = 3
+    worker = FLWorker(config, client)
+    ceremony_bound_id = bytes.fromhex("a5" * 32)
+    assert ceremony_bound_id != worker.params.params_id()
+    worker.update_public_params(worker.params, params_id=ceremony_bound_id)
+
+    worker.process_v2_vector_round(
+        gradient_norm=1.2,
+        quantized_values=[11, -22, 33],
+        shard_index=0,
+        num_samples=32,
+        epoch=1,
+        salts=[b"a" * 16, b"b" * 16, b"c" * 16],
+        sketch_seed=b"s" * 32,
+    )
+
+    assert client.list_commitments(1)[0]["params_id"] == ceremony_bound_id
 
 
 def test_worker_trains_then_submits_commitment():
@@ -274,3 +302,43 @@ def test_plain_grpc_requires_loopback_or_explicit_dev_override(monkeypatch):
     monkeypatch.setenv("FLCHAIN_ALLOW_INSECURE_GRPC", "1")
     assert _allow_insecure_grpc_target("aggregator:8080")
     assert _allow_insecure_grpc_target("10.0.0.10:8080")
+
+
+def test_production_worker_requires_persistent_dp_and_vrf_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    monkeypatch.delenv("FLCHAIN_DP_STATE_FILE", raising=False)
+    monkeypatch.delenv("FLCHAIN_VRF_SEED_FILE", raising=False)
+    with pytest.raises(RuntimeError, match="FLCHAIN_DP_STATE_FILE"):
+        FLWorker(FLConfig(), InMemoryChainClient())
+
+    monkeypatch.setenv("FLCHAIN_DP_STATE_FILE", str(tmp_path / "dp.json"))
+    with pytest.raises(RuntimeError, match="FLCHAIN_VRF_SEED_FILE"):
+        FLWorker(FLConfig(), InMemoryChainClient())
+
+
+def test_vrf_seed_file_keeps_registered_key_stable(tmp_path):
+    seed_file = tmp_path / "vrf-seed.bin"
+    first = _load_or_create_vrf_keypair(str(seed_file))
+    second = _load_or_create_vrf_keypair(str(seed_file))
+
+    assert first == second
+    assert seed_file.read_bytes() == first[1]
+
+
+def test_privacy_environment_overrides_are_validated(monkeypatch):
+    config = FLConfig()
+    monkeypatch.setenv("MAX_GRADIENT_NORM", "2.5")
+    monkeypatch.setenv("DP_SIGMA", "1.25")
+    monkeypatch.setenv("DP_TARGET_EPSILON", "25")
+    monkeypatch.setenv("DP_DELTA", "0.000001")
+    monkeypatch.setenv("DP_SAMPLING_RATE", "0.2")
+    _apply_privacy_env(config)
+    assert config.privacy.max_gradient_norm == 2.5
+    assert config.privacy.dp_sigma == 1.25
+    assert config.privacy.dp_target_epsilon == 25
+    assert config.privacy.dp_delta == 0.000001
+    assert config.privacy.dp_sampling_rate == 0.2
+
+    monkeypatch.setenv("DP_SAMPLING_RATE", "0")
+    with pytest.raises(ValueError, match="DP_SAMPLING_RATE"):
+        _apply_privacy_env(FLConfig())
