@@ -3,9 +3,10 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **12** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **13** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
-  on-chain vector-commitment binding)
+  on-chain vector-commitment binding, 13 = M4 attestation quorum +
+  challenges/slashing + aggregator endpoint discovery)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
@@ -13,11 +14,11 @@ changes an interface listed here must update this file in the same commit.**
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).
 - Python client minimum supported runtime:
-  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 12`
+  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 13`
   (`fl/flchain_fl/chain_client.py`; override `CHAIN_MIN_SPEC_VERSION`). The
-  client speaks the spec-12 Aggregation round flow including the V2.1
-  openings extrinsics and the new optional `vector_meta` commitment field
-  (SCALE layout of `submit_commitment` changed).
+  client speaks the spec-13 surface: the V2.1 openings extrinsics, the
+  changed `bond_aggregator(endpoint: Option<Vec<u8>>)` SCALE layout, and
+  the M4 attestation/challenge/endpoint calls.
 
 ## Pallet extrinsics (call indices are consensus-relevant)
 
@@ -31,8 +32,15 @@ changes an interface listed here must update this file in the same commit.**
 | 4 | `complete_task(task_id)` | task creator or Root |
 | 5 | `auto_assign_epoch_tasks(epoch, max_tasks)` | any signed / Root (bounded crank) |
 | 6 | `deregister_worker()` | signed (no unbonding delay yet — M1 adds one for validators; worker delay is future work) |
-| 7 | `bond_aggregator()` | signed (reserves `MinAggregatorBond` under `AGGREGATOR_RESERVE_ID = b"flaggreg"`, joins ordered `AggregatorList`) |
+| 7 | `bond_aggregator(endpoint: Option<Vec<u8>>)` | signed (reserves `MinAggregatorBond` under `AGGREGATOR_RESERVE_ID = b"flaggreg"`, joins ordered `AggregatorList`). **Spec 13**: gained the optional advertised endpoint (≤ `MAX_AGGREGATOR_ENDPOINT_LEN = 128` bytes; SCALE layout change — old encoders must append `0x00`) |
 | 8–9 | **removed in spec 11** (`record_round`, `rotate_aggregator` → Aggregation pallet; indices retired, not reused) |
+| 10 | `set_aggregator_endpoint(endpoint)` | **new in spec 13** — bonded aggregator; writes `AggregatorEndpoints` (M4 endpoint discovery: workers resolve the round leader's gRPC endpoint from chain, `AGGREGATOR_URL` becomes the fallback) |
+
+Spec 13 storage/helpers: `AggregatorEndpoints: AccountId -> BoundedVec<u8, 128>`;
+`Pallet::slash_aggregator_bond(who, bps)` (slashes the `AGGREGATOR_RESERVE_ID`
+named reserve, tracks the remaining bond, emits `AggregatorBondSlashed`) and
+`Pallet::evict_aggregator(who)` (removes from `AggregatorList` only; bond
+record + remaining reserve stay), both called by the aggregation pallet.
 
 ### Aggregation (appended in construct_runtime, spec 11 — M2 round state machine)
 Rounds exist only for `V2Sketch` tasks while `Assigned`; V1 tasks keep the
@@ -44,21 +52,39 @@ fl-pow `advance_task_epoch` path. Leader = hash of (task, round) over
 | 1 | `close_commits(task)` | round leader (`Open → CommitClosed`) |
 | 2 | `finalize_seed(task)` | round leader (`CommitClosed → SeedFinalized`; seed from recent block hashes — TODO finality-gated source) |
 | 3 | `propose_aggregate(task, participant_root, transcript_root, aggregate_sketch_hash, checkpoint_cid, da_manifest_hash)` | round leader. **Spec 12**: V2.1 rounds propose from `OpeningsVerified` and the chain recomputes the aggregate sketch (wrapping-i128 sum of verified opening contributions, `sha256("flchain-v2-aggregate-sketch-v1" ‖ 16B-BE values)`) — a mismatch archives the attempt as `Challenged` (leader rotates); a match writes `Verified` sketch statuses into Rewards. Legacy V2.0 rounds (any commitment without `vector_meta`) still propose from `SeedFinalized`; when ALL commitments are V2.1 that skip fails `OpeningsRequired`. `AggregateProposed` stays reserved for M4 |
-| 4 | `finalize_unattested(task)` | any signed, ONLY if genesis `allow_unattested_finalize` (dev chains; TEMPORARY until Phase 4 attestation). `Attesting → Finalized`: sets `CanonicalCheckpoint` (sole writer) and advances the task training epoch |
+| 4 | `finalize_unattested(task)` | any signed, ONLY if genesis `allow_unattested_finalize`. **LEGACY dev bridge since spec 13**: `attest_round` quorum is the real finalization path; production chain specs MUST set `allow_unattested_finalize: false` (now viable). Same effects as an approved quorum: `CanonicalCheckpoint` (sole writer), outcome archive, epoch advance |
 | 5 | `settle_round(task, round)` | any signed (`Finalized → Settled` bookkeeping) |
 | 6 | `prune_round(task, round)` | Root, or any signed once `round + RetentionRounds(2) <= current round`; only `Settled`/`Closed`, never the current round |
 | 7 | `set_round_interval(task, blocks)` | task creator or Root |
 | 8 | `submit_openings(task, openings)` | **new in spec 12** — signed worker with a verified V2.1 commitment for the round's epoch, while `SeedFinalized`. `openings` = BoundedVec (≤ `MaxOpenedCoords` = 256) of `{value: i128, salt: BoundedVec<u8,64>, siblings: BoundedVec<[u8;32],40>}` in derivation order; the chain derives the coordinate indices from `sha256("flchain-v2.1-opening-seed" ‖ round_seed ‖ RoundContext::hash(shard 0))` and verifies every Merkle path against the commitment's `update_root` plus the `max_l2_norm_quantized` value bound. Full byte spec: docs/V2_DESIGN.md "V2.1 On-Chain Vector Binding" + golden vectors `fl/tests/vectors/v21_golden.json` |
 | 9 | `close_openings(task, dropped)` | **new in spec 12** — round leader (`SeedFinalized → OpeningsVerified`): freezes the participant set; every epoch V2.1 commitment must have a verified opening or be in `dropped`; openers cannot be dropped (`CannotDropOpened`); accounts are deduplicated (one opening per account — multi-shard accounts bind their first commitment until M6 per-shard rounds) |
+| 10 | `attest_round(task, proposal_hash, approve)` | **new in spec 13** — attestation-committee member (active DPoS delegates, `Config::AttestationCommittee`). `proposal_hash` must equal the attempt's canonical binding hash `blake2_256("FLCHAIN-AGG-PROPOSAL-V1" ‖ RoundContext::hash(shard 0) ‖ participant_root ‖ transcript_root ‖ aggregate_sketch_hash ‖ blake2_256(checkpoint_cid) ‖ da_manifest_hash)` — a swapped proposal or rotated attempt invalidates votes (`ProposalHashMismatch`). ceil(2c/3) approvals → `Finalized` (full finalize effects, `unattested: false`); ceil(2c/3) rejections → attempt archived `Challenged`, leader slashed `WrongAggregateSlashBps` (30%) + evicted. Duplicate votes `DuplicateAttestation`; votes cleared on resolution and on every new attempt |
+| 11 | `submit_round_challenge(task, evidence)` | **new in spec 13** — any signed. Evidence enum: `ConflictingProposal { alternative_proposal_hash, signature(64B sr25519 by the leader) }` → 30% slash + eviction (+ a live `Attesting` attempt is archived `Challenged`); `SelectiveOmission { worker, scope (0=chunk/1=opening), index, payload_hash, signature }` — receipt digest `blake2_256("FLCHAIN-AGG-RECEIPT-V1" ‖ SCALE(worker) ‖ SCALE(task u64) ‖ SCALE(round u32) ‖ SCALE(attempt u32) ‖ scope ‖ SCALE(index u32) ‖ payload_hash)` must verify under the leader key and `worker` must be absent from the frozen `RoundParticipants` → 20% slash. One accepted claim per (attempt[, worker]) (`ChallengeAlreadyClaimed`) |
+
+Spec 13 slashing (runtime constants, bps of the REMAINING bond; table from
+docs/AGGREGATOR_DECENTRALIZATION.md §3.3): `WrongAggregateSlashBps = 3000`
+(sketch mismatch in `propose_aggregate` — chain-detected — or attestation
+rejection quorum; evicts), `ConflictingProposalSlashBps = 3000` (evicts),
+`SelectiveOmissionSlashBps = 2000`, `WithholdingSlashBps = 200` per
+timed-out attempt (chain-detected via `crank_round`; accumulates). An
+`Attesting` deadline passing without quorum is archived as `Challenged`
+(withholding slash), not `TimedOut`. If no leader can be elected for a
+retry (e.g. all aggregators evicted), the round `Closed`s instead of
+wedging.
 
 Key storage: `Rounds` (live state: round_id, attempt, phase, leader,
 phase_deadline, seed, proposal), `RoundOpenings` (**spec 12**: per (task,
 worker) verified V2.1 opening record — round_id, attempt, shard_index,
 vector_len, sketch contribution i128-vec; cleared when a new attempt/round
 opens), `RoundParticipants` (**spec 12**: frozen participant set per task,
-written by `close_openings`), `AttemptHistory` (bounded, append-only
+written by `close_openings`), `AttestationVotes` (**spec 13**: per-task
+bounded `(voter, approve)` list for the current attempt, cleared on
+resolution/new attempt), `ConflictClaims` / `OmissionClaims` (**spec 13**:
+double-jeopardy guards for accepted challenges), `AttemptHistory` (bounded, append-only
 failed attempts; **spec 12** adds `Challenged` as a recorded failure
-classification for on-chain sketch mismatches), `RoundOutcomes` (terminal record per round; carries
+classification for on-chain sketch mismatches; **spec 13** also uses it for
+attestation rejections/timeouts and accepted conflicting-proposal
+challenges), `RoundOutcomes` (terminal record per round; carries
 `task_epoch: Option<u32>` — the training epoch the round aggregated, `None`
 for `Closed` rounds), `CanonicalCheckpoint` (round_id, cid — updated only on
 `Finalized`), `FinalizedEpochRounds` (`(task, task_epoch) -> round_id`,
@@ -123,6 +149,8 @@ election with `pallet_session::SessionManager`.
 - `flchain_rewards::RoundFinalizedProvider` — defined in flchain-rewards, wired in the runtime (`AggregationRoundFinalized`) to `flchain_aggregation::Pallet::is_epoch_round_finalized`; neither pallet crate depends on the other.
 - `flchain_aggregation::V2CommitmentProvider` — **new in spec 12**; wired in the runtime (`FlPowV2Commitments`) to `flchain_fl_pow::Pallet::v2_commitment_bindings(task, epoch)` (worker, shard, update_root, V2.1 vector_len). No crate dependency in either direction.
 - `flchain_aggregation::SketchStatusNotifier` — **new in spec 12**; wired in the runtime (`RewardsSketchStatus`) to `flchain_rewards::Pallet::note_epoch_sketch_verified(epoch, worker)`.
+- `flchain_aggregation::AttestationCommitteeProvider` — **new in spec 13**; wired in the runtime (`DposAttestationCommittee`) to the active DPoS delegate set (validators double as round verifiers — same committee as fl-pow audits).
+- `flchain_aggregation::LeaderSignatureVerifier` — **new in spec 13**; wired in the runtime (`Sr25519LeaderSignature`) to `sp_io::crypto::sr25519_verify` against the `AccountId32` bytes (mocks inject deterministic verifiers).
 - Task-registry admission constants (spec 12): `MIN_V2_SKETCH_DIM = 64`, `MAX_V2_SKETCH_DIM = 256` (≤ aggregation `MaxOpenedCoords`), `MAX_V2_OPENED_COORDS = 4096`, and `opened_coords_per_round >= sketch_dim` (see docs/V2_DESIGN.md "Sketch parameter admission"). Existing weaker configs are rejected at `create_task` (`InvalidSketchConfig`) — the Python client default `opened_coords_per_round` moved 32 → 128.
 - `flchain_task_registry::Pallet::draw_task_reward(task, amount)` — called by Rewards to burn escrow into `EpochRewardPool`.
 - `flchain_task_registry::Pallet::selected_aggregator` — **removed in spec 11**; use `flchain_aggregation::Pallet::round_leader(task, round, attempt)` / the `Rounds` storage (leader snapshot).
@@ -175,6 +203,30 @@ hash) and `flchain_fl.sketch` helpers `derive_opening_seed` /
 `fl/tests/vectors/v21_golden.json` (+ generator) with twins
 `fl/tests/test_cross_lang_vectors.py` and the aggregation pallet's
 `v21_golden_vectors_match_python`.
+
+Spec 13 (M4) additions: `attest_round(task_id, proposal_hash, approve)`,
+`submit_round_challenge(task_id, evidence)`, `get_round_participants`,
+`get_round_openings`, `get_proposal_binding_hash(task_id)` (client-side
+recomputation of the canonical binding hash),
+`bond_aggregator(endpoint=None)` (SIGNATURE CHANGE),
+`set_aggregator_endpoint(endpoint)`, `get_aggregator_endpoint(account)`;
+new import-light modules `flchain_fl/receipts.py` (receipt/proposal
+digests — blake2b-256 twins of the pallet — plus the bounded JSONL
+`ReceiptStore`; worker persists receipts when `FLCHAIN_RECEIPT_DIR` is
+set) and `flchain_fl/verifier.py` (`RoundVerifier` sidecar logic) with
+the `scripts/verifier_loop.py` daemon (compose profile `verifier`, one per
+validator, env `CHAIN_RPC_URL` + `CHAIN_SIGNER_URI` +
+`VERIFIER_TASK_IDS`). `worker.py` resolves the round leader's endpoint
+from chain when `FLCHAIN_ENDPOINT_FROM_CHAIN=1` (AGGREGATOR_URL stays the
+fallback/devnet default). Proto: `GradientChunkResponse` gained optional
+`receipt_signature`/`receipt_signer`/`receipt_round_id`/`receipt_attempt`
+(fields 3–6), `SketchOpeningResponse` the same (fields 2–5); the
+aggregator signs them with `CHAIN_SIGNER_URI` when configured (bind the
+on-chain round via `AggregatorWorkerService.set_receipt_context`).
+Aggregator gRPC hardening knobs: `AGGREGATOR_MAX_CHUNKS_PER_WORKER`
+(default 4096) and `AGGREGATOR_MAX_CHUNK_BYTES` (default 2 MiB);
+out-of-range sequence numbers now fail `OUT_OF_RANGE` with explicit
+messages. Full protocol fuzzing remains deferred (docs/THREAT_MODEL.md).
 
 ## Known toolchain constraints
 - `rust-toolchain.toml` pin: see file (updated by Phase 0 after ICE fix

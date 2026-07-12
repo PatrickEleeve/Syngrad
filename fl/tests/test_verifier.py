@@ -1,0 +1,149 @@
+"""M4 verifier sidecar logic (import-light: no torch/grpc/substrate)."""
+
+from flchain_fl.chain_client import InMemoryChainClient
+from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
+from flchain_fl.verifier import (
+    RoundVerifier,
+    VerifierVerdict,
+    participant_root_from_accounts,
+)
+
+
+def _drive_to_openings_verified(client: InMemoryChainClient, task_id: int = 0):
+    client.create_task(task_id, "aa" * 32)
+    client.bond_aggregator()
+    client.crank_round(task_id)
+    client.close_commits(task_id)
+    client.finalize_seed(task_id)
+    client.submit_openings(task_id, [{"value": 3}, {"value": -2}], worker_id="w1")
+    client.close_openings(task_id)
+    return aggregate_sketch_hash([wrap_i128(3), wrap_i128(-2)])
+
+
+def _propose(client: InMemoryChainClient, task_id: int, sketch_hash: bytes):
+    client.propose_aggregate(
+        task_id,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=b"\x04" * 32,
+    )
+
+
+def test_verifier_skips_non_attesting_rounds():
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32)
+    verifier = RoundVerifier(client, 0)
+    assert verifier.check_round() is None
+    client.bond_aggregator()
+    client.crank_round(0)
+    assert verifier.run_once() is None  # Open, nothing to attest
+
+
+def test_verifier_approves_consistent_round_and_finalizes_via_quorum():
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    _propose(client, 0, sketch_hash)
+
+    verifier = RoundVerifier(client, 0)
+    verdict = verifier.run_once()
+    assert isinstance(verdict, VerifierVerdict)
+    assert verdict.approve is True
+    assert verdict.dimensions["sketch"] == "ok"
+    assert verdict.dimensions["participant_root"] == "ok"
+    assert verdict.dimensions["transcript_root"] == "unverified"
+    # committee_size = 1 -> the single approval reached quorum.
+    assert client.get_round(0)["phase"] == "Finalized"
+    assert client.get_canonical_checkpoint(0)["checkpoint_cid"] == b"bafy-checkpoint"
+
+
+def test_verifier_rejects_sketch_mismatch():
+    client = InMemoryChainClient()
+    _drive_to_openings_verified(client)
+    _propose(client, 0, b"\x09" * 32)  # wrong aggregate sketch hash
+
+    verifier = RoundVerifier(client, 0)
+    verdict = verifier.run_once()
+    assert verdict.approve is False
+    assert verdict.dimensions["sketch"] == "mismatch"
+    # The single rejection reached quorum: the round is challenged.
+    assert client.get_round(0)["phase"] == "Challenged"
+
+
+def test_verifier_abstains_when_nothing_is_checkable():
+    # Legacy V2.0-style round: proposal straight from SeedFinalized, no
+    # on-chain openings or frozen participants.
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32)
+    client.bond_aggregator()
+    client.crank_round(0)
+    client.close_commits(0)
+    client.finalize_seed(0)
+    _propose(client, 0, b"\x03" * 32)
+
+    verifier = RoundVerifier(client, 0)
+    verdict = verifier.run_once()
+    assert verdict is not None
+    assert verdict.approve is None  # abstain
+    assert verdict.dimensions["sketch"] == "unverified"
+    # No vote was cast: the round is still Attesting.
+    assert client.get_round(0)["phase"] == "Attesting"
+    assert client.attestation_votes.get(0, {}) == {}
+
+
+def test_verifier_advisory_participant_root_never_rejects_alone():
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    client.propose_aggregate(
+        0,
+        participant_root=b"\x77" * 32,  # legacy worker-id derivation
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"cid",
+        da_manifest_hash=b"\x04" * 32,
+    )
+    verifier = RoundVerifier(client, 0)
+    verdict = verifier.check_round()
+    assert verdict.dimensions["sketch"] == "ok"
+    assert verdict.dimensions["participant_root"] == "unverified"
+    assert verdict.approve is True
+
+
+def test_verifier_votes_once_per_round_attempt():
+    client = InMemoryChainClient()
+    client.committee_size = 5  # quorum = 4: a single vote resolves nothing
+    sketch_hash = _drive_to_openings_verified(client)
+    _propose(client, 0, sketch_hash)
+
+    calls: list[tuple[int, bytes, bool]] = []
+    original = client.attest_round
+
+    def recording_attest(task_id, proposal_hash, approve, **kwargs):
+        calls.append((task_id, bytes(proposal_hash), approve))
+        return original(task_id, proposal_hash, approve, **kwargs)
+
+    client.attest_round = recording_attest
+    verifier = RoundVerifier(client, 0)
+    assert verifier.run_once().approve is True
+    assert verifier.run_once().approve is True  # idempotent second pass
+    assert len(calls) == 1
+    assert client.get_round(0)["phase"] == "Attesting"  # below quorum
+
+
+def test_verifier_vote_binds_to_proposal_hash():
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    _propose(client, 0, sketch_hash)
+    expected = client.get_proposal_binding_hash(0)
+
+    verifier = RoundVerifier(client, 0)
+    verdict = verifier.check_round()
+    assert verdict.proposal_hash == expected
+    # A stale/foreign hash is rejected by the (mirrored) chain.
+    try:
+        client.attest_round(0, b"\x00" * 32, True)
+    except ValueError as exc:
+        assert "hash mismatch" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("stale proposal hash must be rejected")

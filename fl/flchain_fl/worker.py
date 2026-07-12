@@ -114,6 +114,19 @@ class AggregatorClient:
         self._dh_keypairs_by_epoch: dict[int, tuple[object, bytes]] = {}
         self._peer_public_keys_by_epoch: dict[int, dict[str, bytes]] = {}
         self._unmask_openings_by_round: dict[tuple[int, int], dict[str, bytes]] = {}
+        # M4 signed receipts: persist aggregator submission receipts to a
+        # bounded local JSONL store when FLCHAIN_RECEIPT_DIR is set (a
+        # receipt for a worker omitted from the on-chain participant set is
+        # selective-omission challenge evidence).
+        self._receipt_store = None
+        receipt_dir = os.getenv("FLCHAIN_RECEIPT_DIR", "")
+        if receipt_dir:
+            from .receipts import ReceiptStore
+
+            self._receipt_store = ReceiptStore(
+                receipt_dir,
+                max_records=int(os.getenv("FLCHAIN_RECEIPT_MAX_RECORDS", "10000")),
+            )
         effective_auth_token = auth_token or os.getenv("AGGREGATOR_AUTH_TOKEN")
         self._auth_metadata = (
             (("authorization", f"Bearer {effective_auth_token}"),)
@@ -362,13 +375,60 @@ class AggregatorClient:
             vector_length=vector_length,
             unmask_stream_hashes=unmask_stream_hashes or {},
         )
-        return self._call_with_retry(
+        response = self._call_with_retry(
             "submit_gradient_chunk",
             lambda: self._stub.SubmitGradientChunk(
                 request,
                 **self._rpc_call_kwargs(),
             ),
         )
+        self._persist_receipt(
+            response,
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            scope=0,
+            index=chunk_index,
+            payload_hash=payload_hash,
+        )
+        return response
+
+    def _persist_receipt(
+        self,
+        response,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        scope: int,
+        index: int,
+        payload_hash: bytes,
+    ) -> None:
+        """Store an M4 aggregator receipt if the response carries one."""
+        if self._receipt_store is None:
+            return
+        signature = bytes(getattr(response, "receipt_signature", b"") or b"")
+        if not signature:
+            return
+        from .receipts import Receipt
+
+        try:
+            self._receipt_store.append(
+                Receipt(
+                    worker_id=worker_id,
+                    task_id=int(task_id),
+                    epoch=int(epoch),
+                    round_id=int(getattr(response, "receipt_round_id", 0)),
+                    attempt=int(getattr(response, "receipt_attempt", 0)),
+                    scope=int(scope),
+                    index=int(index),
+                    payload_hash=bytes(payload_hash).hex(),
+                    signature=signature.hex(),
+                    signer=bytes(getattr(response, "receipt_signer", b"") or b"").hex(),
+                )
+            )
+        except Exception:  # noqa: BLE001 - receipts must never fail a submit
+            pass
 
     def submit_v2_vector(
         self,
@@ -579,13 +639,27 @@ class AggregatorClient:
             epoch=epoch,
             opening=opening,
         )
-        return self._call_with_retry(
+        response = self._call_with_retry(
             "submit_sketch_opening",
             lambda: self._stub.SubmitSketchOpening(
                 request,
                 **self._rpc_call_kwargs(),
             ),
         )
+        self._persist_receipt(
+            response,
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            scope=1,
+            index=0,
+            payload_hash=hashlib.sha256(
+                opening.SerializeToString(deterministic=True)
+                if hasattr(opening, "SerializeToString")
+                else bytes(opening)
+            ).digest(),
+        )
+        return response
 
     def get_round_sketch_seed(self, *, worker_id: str, task_id: int, epoch: int):
         """Poll the delayed shared sketch seed (ready once all chunks are in)."""
@@ -1680,6 +1754,33 @@ def main() -> int:
     aggregator_client = None
     peer_worker_ids: list[str] = []
     aggregator_url = os.getenv("AGGREGATOR_URL")
+    # M4 endpoint discovery (opt-in: FLCHAIN_ENDPOINT_FROM_CHAIN=1): resolve
+    # the current round leader's advertised endpoint from the chain
+    # (TaskRegistry.AggregatorEndpoints), keeping AGGREGATOR_URL as the
+    # devnet fallback when the round/leader/endpoint is not resolvable yet.
+    if os.getenv("FLCHAIN_ENDPOINT_FROM_CHAIN", "0") == "1" and hasattr(
+        chain_client, "get_aggregator_endpoint"
+    ):
+        try:
+            leader = None
+            if hasattr(chain_client, "get_round"):
+                round_state = chain_client.get_round(config.chain.task_id) or {}
+                leader = round_state.get("leader")
+            chain_endpoint = chain_client.get_aggregator_endpoint(leader)
+            if chain_endpoint:
+                aggregator_url = chain_endpoint
+                print(
+                    json.dumps(
+                        {
+                            "worker_id": config.worker.worker_id,
+                            "aggregator_endpoint_from_chain": chain_endpoint,
+                            "round_leader": str(leader) if leader else None,
+                        }
+                    ),
+                    flush=True,
+                )
+        except Exception:  # noqa: BLE001 - fall back to AGGREGATOR_URL
+            pass
     if aggregator_url:
         aggregator_client = AggregatorClient(
             aggregator_url,

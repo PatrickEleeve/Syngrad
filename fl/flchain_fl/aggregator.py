@@ -54,6 +54,13 @@ MAX_VECTOR_LENGTH = int(os.getenv("AGGREGATOR_MAX_VECTOR_LENGTH", str(2**32 - 1)
 DEFAULT_MAX_GRPC_MESSAGE_BYTES = int(
     os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(4 * 1024 * 1024))
 )
+# M4 gRPC hardening: per-worker in-flight limits. A single worker may hold at
+# most this many chunk records per round, and no single masked chunk may
+# exceed this byte budget (independent of the transport-level message limit).
+# NOTE: full protocol fuzzing of the gRPC surface is deferred (tracked in
+# docs/THREAT_MODEL.md); these are the bounded-scope input guards.
+DEFAULT_MAX_CHUNKS_PER_WORKER = int(os.getenv("AGGREGATOR_MAX_CHUNKS_PER_WORKER", "4096"))
+DEFAULT_MAX_CHUNK_BYTES = int(os.getenv("AGGREGATOR_MAX_CHUNK_BYTES", str(2 * 1024 * 1024)))
 
 
 @dataclass(slots=True)
@@ -330,6 +337,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         v2_int_bytes: int = 16,
         v2_quantization_bits: int = 24,
         v2_round_deadline_seconds: float | None = None,
+        receipt_signer: Any | None = None,
+        max_chunks_per_worker: int = DEFAULT_MAX_CHUNKS_PER_WORKER,
+        max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
     ) -> None:
         self.public_params = public_params or PublicParams.demo((59, 61, 67, 71))
         self.min_steps = _validate_uint_range(min_steps, "min_steps", 1, MAX_TRAIN_STEPS)
@@ -353,6 +363,17 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             v2_quantization_bits, "v2_quantization_bits", 1, 64
         )
         self._auth_token = auth_token or os.getenv("AGGREGATOR_AUTH_TOKEN")
+        # M4 signed receipts: an object with `.sign(bytes) -> bytes` and a
+        # 32-byte `.public_key` (a substrateinterface Keypair satisfies
+        # both). When None, responses carry no receipt fields.
+        self._receipt_signer = receipt_signer
+        # On-chain (round_id, attempt) the receipts are bound to, per task.
+        # Updated by the operator/experiment loop via set_receipt_context;
+        # (0, 0) receipts are still signed but only match a chain challenge
+        # if the chain round agrees.
+        self._receipt_context: dict[int, tuple[int, int]] = {}
+        self._max_chunks_per_worker = max(1, int(max_chunks_per_worker))
+        self._max_chunk_bytes = max(1, int(max_chunk_bytes))
         self._lock = Lock()
         self._max_seen_epoch = -1
         self._workers_by_epoch: dict[int, dict[str, RegisteredWorker]] = {}
@@ -386,6 +407,55 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # fixed at construction), so the accumulated global state is a single
         # record even when on-chain tasks rotate per round.
         self._global_model: dict[str, Any] | None = None
+
+    # === M4 signed receipts ================================================
+
+    def set_receipt_context(self, task_id: int, round_id: int, attempt: int) -> None:
+        """Bind future receipts for ``task_id`` to the on-chain aggregation
+        round attempt (called by the operator/experiment loop when the chain
+        round opens)."""
+        with self._lock:
+            self._receipt_context[int(task_id)] = (int(round_id), int(attempt))
+
+    def _receipt_fields(
+        self,
+        *,
+        worker_record: RegisteredWorker,
+        task_id: int,
+        scope: int,
+        index: int,
+        payload_hash: bytes,
+    ) -> dict[str, Any]:
+        """Receipt response fields for one accepted submission (empty when
+        no signing key is configured or the worker registered no chain
+        pubkey — receipts bind chain identities, not gRPC worker_ids)."""
+        signer = self._receipt_signer
+        pubkey = bytes(worker_record.chain_pubkey or b"")
+        if signer is None or len(pubkey) != 32:
+            return {}
+        from .receipts import receipt_digest
+
+        round_id, attempt = self._receipt_context.get(int(task_id), (0, 0))
+        digest = receipt_digest(
+            pubkey,
+            int(task_id),
+            round_id,
+            attempt,
+            scope,
+            index,
+            bytes(payload_hash),
+        )
+        try:
+            signature = bytes(signer.sign(digest))
+            signer_pub = bytes(signer.public_key)
+        except Exception:  # pragma: no cover - defensive: never fail a submit
+            return {}
+        return {
+            "receipt_signature": signature,
+            "receipt_signer": signer_pub,
+            "receipt_round_id": round_id,
+            "receipt_attempt": attempt,
+        }
 
     def Register(self, request, context):  # noqa: N802
         self._authorize(context)
@@ -638,6 +708,11 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         _validate_uint_range(request.chunk_index, "chunk_index", 0, 2**32 - 1, context)
         if not request.masked_chunk:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "masked_chunk is required")
+        if len(request.masked_chunk) > self._max_chunk_bytes:
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                f"masked_chunk exceeds the {self._max_chunk_bytes}-byte per-chunk limit",
+            )
         if len(request.payload_hash) != 32:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "payload_hash must be 32 bytes")
         if not request.commitment_ref or len(request.commitment_ref) > 128:
@@ -660,12 +735,21 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             total_chunks = int(request.total_chunks)
             vector_length = int(request.vector_length)
             if total_chunks:
-                _validate_uint_range(total_chunks, "total_chunks", 1, 2**20, context)
+                _validate_uint_range(
+                    total_chunks, "total_chunks", 1, self._max_chunks_per_worker, context
+                )
                 if int(request.chunk_index) >= total_chunks:
                     context.abort(
-                        grpc.StatusCode.INVALID_ARGUMENT,
-                        "chunk_index must be below total_chunks",
+                        grpc.StatusCode.OUT_OF_RANGE,
+                        f"chunk_index {int(request.chunk_index)} is out of order: "
+                        f"total_chunks is {total_chunks}",
                     )
+            elif int(request.chunk_index) >= self._max_chunks_per_worker:
+                context.abort(
+                    grpc.StatusCode.OUT_OF_RANGE,
+                    f"chunk_index exceeds the {self._max_chunks_per_worker}-chunk "
+                    "per-worker limit",
+                )
             if vector_length:
                 _validate_uint_range(vector_length, "vector_length", 1, MAX_VECTOR_LENGTH, context)
 
@@ -712,6 +796,15 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         grpc.StatusCode.INVALID_ARGUMENT,
                         "total_chunks/vector_length must be consistent across chunks",
                     )
+            if (
+                int(request.chunk_index) not in worker_chunks
+                and len(worker_chunks) >= self._max_chunks_per_worker
+            ):
+                context.abort(
+                    grpc.StatusCode.RESOURCE_EXHAUSTED,
+                    f"worker exceeded the {self._max_chunks_per_worker}-chunk "
+                    "per-round limit",
+                )
             existing = worker_chunks.get(int(request.chunk_index))
             chunk_record = {
                 "worker_id": request.worker_id,
@@ -726,11 +819,19 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "vector_length": vector_length,
                 "unmask_stream_hashes": stream_hashes,
             }
+            receipt = self._receipt_fields(
+                worker_record=worker_record,
+                task_id=int(request.task_id),
+                scope=0,  # receipts.SCOPE_CHUNK
+                index=int(request.chunk_index),
+                payload_hash=bytes(request.payload_hash),
+            )
             if existing is not None:
                 if existing == chunk_record:
                     return worker_pb2.GradientChunkResponse(
                         accepted=True,
                         chunks_received=len(worker_chunks),
+                        **receipt,
                     )
                 context.abort(grpc.StatusCode.ALREADY_EXISTS, "chunk already submitted")
             worker_chunks[int(request.chunk_index)] = chunk_record
@@ -743,6 +844,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         return worker_pb2.GradientChunkResponse(
             accepted=True,
             chunks_received=chunks_received,
+            **receipt,
         )
 
     def _worker_chunks_complete(self, worker_chunks: dict[int, dict[str, Any]]) -> bool:
@@ -1049,11 +1151,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 )
 
             opening_bytes = _proto_bytes(opening)
+            receipt = self._receipt_fields(
+                worker_record=worker_record,
+                task_id=int(request.task_id),
+                scope=1,  # receipts.SCOPE_OPENING
+                index=0,
+                payload_hash=hashlib.sha256(opening_bytes).digest(),
+            )
             openings = self._sketch_openings_by_round.setdefault(key, {})
             existing = openings.get(request.worker_id)
             if existing is not None:
                 if existing["opening_bytes"] == opening_bytes:
-                    return worker_pb2.SketchOpeningResponse(accepted=True)
+                    return worker_pb2.SketchOpeningResponse(accepted=True, **receipt)
                 context.abort(grpc.StatusCode.ALREADY_EXISTS, "sketch opening already submitted")
             openings[request.worker_id] = {
                 "worker_id": request.worker_id,
@@ -1070,7 +1179,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             # the mean delta into the global model.
             self._maybe_finalize_v2_round_locked(key, context)
 
-        return worker_pb2.SketchOpeningResponse(accepted=True)
+        return worker_pb2.SketchOpeningResponse(accepted=True, **receipt)
 
     def _finalize_v2_round_locked(self, key: tuple[int, int], round_seed: bytes, context) -> None:
         """Unmask the vector aggregate, audit it against the openings, and
@@ -1695,9 +1804,18 @@ class AggregatorGrpcServer:
         v2_int_bytes: int = 16,
         v2_quantization_bits: int = 24,
         v2_round_deadline_seconds: float | None = None,
+        receipt_signer: Any | None = None,
+        max_chunks_per_worker: int = DEFAULT_MAX_CHUNKS_PER_WORKER,
+        max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
     ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to start the aggregator server")
+
+        # M4 signed receipts: default to the bonded aggregator key from
+        # CHAIN_SIGNER_URI when substrate-interface is available (the same
+        # key the aggregator uses for chain extrinsics).
+        if receipt_signer is None:
+            receipt_signer = _receipt_signer_from_env()
 
         effective_auth_token = auth_token or os.getenv("AGGREGATOR_AUTH_TOKEN")
         if not _is_loopback_bind(host) and not effective_auth_token and not _allow_unauthenticated_grpc():
@@ -1724,6 +1842,9 @@ class AggregatorGrpcServer:
             v2_int_bytes=v2_int_bytes,
             v2_quantization_bits=v2_quantization_bits,
             v2_round_deadline_seconds=v2_round_deadline_seconds,
+            receipt_signer=receipt_signer,
+            max_chunks_per_worker=max_chunks_per_worker,
+            max_chunk_bytes=max_chunk_bytes,
         )
         max_message_bytes = max(1024, int(max_message_bytes))
         self._server = grpc.server(
@@ -1766,6 +1887,23 @@ class AggregatorGrpcServer:
 
     def stop(self, grace: float = 0.0) -> None:
         self._server.stop(grace)
+
+
+def _receipt_signer_from_env() -> Any | None:
+    """Build the M4 receipt-signing keypair from ``CHAIN_SIGNER_URI``.
+
+    Returns ``None`` when no signer URI is configured or the optional
+    ``substrate-interface`` dependency is missing — receipts are then simply
+    omitted from responses (proto3 fields stay empty)."""
+    signer_uri = os.getenv("CHAIN_SIGNER_URI", "")
+    if not signer_uri:
+        return None
+    try:
+        from substrateinterface import Keypair  # type: ignore[import-untyped]
+
+        return Keypair.create_from_uri(signer_uri)
+    except Exception:  # pragma: no cover - optional dependency / bad URI
+        return None
 
 
 def _proto_bytes(message) -> bytes:

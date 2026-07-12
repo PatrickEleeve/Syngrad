@@ -144,6 +144,20 @@ message GradientChunkRequest {
 message GradientChunkResponse {
   bool accepted = 1;
   uint32 chunks_received = 2;
+  // M4 signed receipt (optional; empty when the aggregator has no signing
+  // key configured). sr25519 signature by the aggregator's bonded key over
+  // the domain-separated receipt digest
+  //   blake2_256("FLCHAIN-AGG-RECEIPT-V1" || worker_pubkey(32) ||
+  //              task_id(u64 LE) || round_id(u32 LE) || attempt(u32 LE) ||
+  //              scope(1B = 0 for chunks) || chunk_index(u32 LE) ||
+  //              payload_hash(32))
+  // (see flchain_fl.receipts / chain/pallets/aggregation). A receipt for a
+  // worker omitted from the frozen on-chain participant set is
+  // selective-omission challenge evidence.
+  bytes receipt_signature = 3;      // 64-byte sr25519 signature
+  bytes receipt_signer = 4;         // aggregator sr25519 public key (32B)
+  uint32 receipt_round_id = 5;      // on-chain aggregation round id signed
+  uint32 receipt_attempt = 6;       // round attempt signed
 }
 
 message SketchOpeningRequest {
@@ -155,6 +169,13 @@ message SketchOpeningRequest {
 
 message SketchOpeningResponse {
   bool accepted = 1;
+  // M4 signed receipt over the opening submission (scope byte = 1,
+  // index = 0, payload_hash = sha256 of the serialized opening). Same
+  // digest layout and semantics as GradientChunkResponse.
+  bytes receipt_signature = 2;
+  bytes receipt_signer = 3;
+  uint32 receipt_round_id = 4;
+  uint32 receipt_attempt = 5;
 }
 
 // --- Secure Aggregation: Unmask (Phase 3) ---

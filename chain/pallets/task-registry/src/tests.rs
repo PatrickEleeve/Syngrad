@@ -644,9 +644,9 @@ fn advance_task_epoch_unchecked_requires_assigned_state() {
 #[test]
 fn bond_aggregator_reserves_named_bond_once() {
     new_test_ext().execute_with(|| {
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9)));
+        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None));
         assert_noop!(
-            TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9)),
+            TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None),
             crate::Error::<Test>::AggregatorAlreadyBonded,
         );
         assert_eq!(pallet_balances::Pallet::<Test>::reserved_balance(9), 5_000);
@@ -656,9 +656,87 @@ fn bond_aggregator_reserves_named_bond_once() {
         // An unfunded account cannot bond. Account 200 is outside the funded
         // genesis range.
         assert_noop!(
-            TaskRegistry::bond_aggregator(RuntimeOrigin::signed(200)),
+            TaskRegistry::bond_aggregator(RuntimeOrigin::signed(200), None),
             crate::Error::<Test>::InsufficientBond,
         );
+    });
+}
+
+#[test]
+fn aggregator_endpoint_set_and_get() {
+    new_test_ext().execute_with(|| {
+        // Endpoint may be advertised at bonding time…
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(9),
+            Some(b"agg-a:8080".to_vec()),
+        ));
+        assert_eq!(
+            TaskRegistry::aggregator_endpoints(9).map(|endpoint| endpoint.to_vec()),
+            Some(b"agg-a:8080".to_vec()),
+        );
+
+        // …and updated later with the dedicated extrinsic.
+        assert_ok!(TaskRegistry::set_aggregator_endpoint(
+            RuntimeOrigin::signed(9),
+            b"agg-a.internal:9090".to_vec(),
+        ));
+        assert_eq!(
+            TaskRegistry::aggregator_endpoints(9).map(|endpoint| endpoint.to_vec()),
+            Some(b"agg-a.internal:9090".to_vec()),
+        );
+
+        // Unbonded accounts cannot advertise.
+        assert_noop!(
+            TaskRegistry::set_aggregator_endpoint(RuntimeOrigin::signed(10), b"x:1".to_vec()),
+            crate::Error::<Test>::NotBondedAggregator,
+        );
+        // Oversized endpoints are rejected in both paths.
+        assert_noop!(
+            TaskRegistry::set_aggregator_endpoint(RuntimeOrigin::signed(9), vec![b'a'; 129]),
+            crate::Error::<Test>::EndpointTooLong,
+        );
+        assert_noop!(
+            TaskRegistry::bond_aggregator(RuntimeOrigin::signed(10), Some(vec![b'a'; 129])),
+            crate::Error::<Test>::EndpointTooLong,
+        );
+        // Bonding without an endpoint stores none.
+        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(10), None));
+        assert!(TaskRegistry::aggregator_endpoints(10).is_none());
+    });
+}
+
+#[test]
+fn slash_aggregator_bond_and_evict() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None));
+        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(10), None));
+
+        // 30% of the 5_000 bond is slashed from the named reserve.
+        let slashed = TaskRegistry::slash_aggregator_bond(&9, 3_000);
+        assert_eq!(slashed, 1_500);
+        assert_eq!(TaskRegistry::aggregator_bonds(9), Some(3_500));
+        assert_eq!(
+            <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+                u64,
+            >>::reserved_balance_named(&crate::AGGREGATOR_RESERVE_ID, &9),
+            3_500
+        );
+
+        // Slashing tracks the REMAINING bond (2% of 3_500 = 70).
+        assert_eq!(TaskRegistry::slash_aggregator_bond(&9, 200), 70);
+        assert_eq!(TaskRegistry::aggregator_bonds(9), Some(3_430));
+
+        // Unbonded accounts slash to zero (no-op).
+        assert_eq!(TaskRegistry::slash_aggregator_bond(&99, 3_000), 0);
+
+        // Eviction removes only the registry entry; bond record and reserve
+        // remain.
+        TaskRegistry::evict_aggregator(&9);
+        assert_eq!(TaskRegistry::aggregator_list().to_vec(), vec![10]);
+        assert_eq!(TaskRegistry::aggregator_bonds(9), Some(3_430));
+        // Evicting a non-listed account is a silent no-op.
+        TaskRegistry::evict_aggregator(&9);
+        assert_eq!(TaskRegistry::aggregator_list().to_vec(), vec![10]);
     });
 }
 

@@ -6,6 +6,72 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Phase 4 (M4): attestation quorum, receipts, challenges, slashing, endpoint discovery — spec_version 13
+
+The round-finalization trust moves from the permissionless dev bridge to a
+verifier-committee quorum, and every slash condition in the
+docs/AGGREGATOR_DECENTRALIZATION.md table is wired to the aggregator bond.
+Interface deltas in docs/COMPAT.md; threat-model rows updated.
+
+- **Attestation quorum** (aggregation extrinsic 10 `attest_round(task,
+  proposal_hash, approve)`): committee = active DPoS delegates (new trait
+  `AttestationCommitteeProvider`, runtime adapter `DposAttestationCommittee`
+  — same pattern as fl-pow audits). Votes bind to the canonical proposal
+  binding hash `blake2_256("FLCHAIN-AGG-PROPOSAL-V1" ‖ RoundContext::hash
+  (shard 0) ‖ proposal fields ‖ blake2_256(cid) ‖ da_manifest)` so a swapped
+  proposal or rotated attempt invalidates votes. ceil(2c/3) approvals →
+  `Finalized` (shared `do_finalize_round` with the full checkpoint/epoch
+  effects, `unattested: false`); ceil(2c/3) rejections → attempt archived
+  `Challenged` + 30% leader slash + eviction; an `Attesting` deadline
+  passing without quorum is now archived as `Challenged` (withholding
+  slash) by `crank_round`. `finalize_unattested` is downgraded to a LEGACY
+  genesis-gated dev bridge — production chain specs set
+  `aggregation.allow_unattested_finalize = false` (now viable).
+- **Verifier sidecar**: new import-light `fl/flchain_fl/verifier.py`
+  (`RoundVerifier`: recomputes the aggregate sketch from on-chain
+  `RoundOpenings` × frozen `RoundParticipants`, advisory participant-root
+  comparison, transcript root explicitly unverifiable until Phase 6 DA;
+  approve/reject only on verified dimensions, abstain otherwise) +
+  `scripts/verifier_loop.py` daemon (operator-loop skeleton) + compose
+  profile `verifier` (one per validator, its own `CHAIN_SIGNER_URI`).
+- **Signed receipts**: `GradientChunkResponse`/`SketchOpeningResponse`
+  gained optional `receipt_signature`/`receipt_signer`/`receipt_round_id`/
+  `receipt_attempt`; the aggregator signs
+  `blake2_256("FLCHAIN-AGG-RECEIPT-V1" ‖ worker pubkey ‖ task ‖ round ‖
+  attempt ‖ scope ‖ index ‖ payload_hash)` with its bonded key
+  (`CHAIN_SIGNER_URI` env plumbing; round context via
+  `set_receipt_context`). Workers persist receipts to a bounded JSONL store
+  (new `fl/flchain_fl/receipts.py`, `FLCHAIN_RECEIPT_DIR`). Cross-language
+  golden digests locked (Rust `m4_digest_layouts_match_python_golden_vectors`
+  ↔ `fl/tests/test_receipts.py`).
+- **Challenges** (aggregation extrinsic 11 `submit_round_challenge`):
+  `ConflictingProposal` (leader-signed second binding hash; sr25519 verified
+  via new `LeaderSignatureVerifier` trait → runtime `Sr25519LeaderSignature`)
+  and `SelectiveOmission` (leader-signed receipt for a worker absent from
+  the frozen participant set). Slash table wired as runtime constants
+  (30/30/20/2% bps of the remaining bond) through new task-registry helpers
+  `slash_aggregator_bond(who, bps)` / `evict_aggregator(who)`; 30%-tier
+  slashes evict from `AggregatorList`; wrong aggregates (spec-12 sketch
+  mismatch) and withholding (timeout crank, accumulating 2%) slash without
+  a challenge. Double-jeopardy guards (`ConflictClaims`/`OmissionClaims`);
+  a round whose retry cannot elect a leader (all evicted) closes instead of
+  wedging.
+- **Endpoint discovery** (task-registry): `bond_aggregator` gained an
+  optional bounded `endpoint` (≤128 B, SCALE layout change), new extrinsic
+  10 `set_aggregator_endpoint`, new storage `AggregatorEndpoints`;
+  `worker.py` resolves the round leader's endpoint from chain under
+  `FLCHAIN_ENDPOINT_FROM_CHAIN=1` (AGGREGATOR_URL stays the devnet
+  default).
+- **gRPC hardening (bounded scope)**: per-worker chunk budget + per-chunk
+  byte cap + explicit out-of-order sequence errors on the aggregator;
+  malformed-input tests added. Full protocol fuzzing deferred to Phase 8.
+- Python client: `MIN_SUPPORTED_SPEC_VERSION` 12 → 13; new methods
+  `attest_round` / `submit_round_challenge` / `get_round_participants` /
+  `get_round_openings` / `get_proposal_binding_hash` /
+  `set_aggregator_endpoint` / `get_aggregator_endpoint`;
+  `bond_aggregator(endpoint=None)` signature change. `InMemoryChainClient`
+  mirrors the attestation flow (configurable `committee_size`).
+
 ### Phase 3 (M3): V2.1 on-chain vector-commitment binding — spec_version 12
 
 Binds the scalar norm proof to the actual aggregated vector: salted

@@ -273,6 +273,9 @@ services:
       AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
       AGGREGATOR_PORT: ${FLCHAIN_AGGREGATOR_PORT:-8080}
       FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-0}
+      # M4 signed receipts: the aggregator signs chunk/opening receipts with
+      # its bonded key when CHAIN_SIGNER_URI is set (empty = no receipts).
+      CHAIN_SIGNER_URI: ${AGGREGATOR_SIGNER_URI:-}
       HOME: /tmp/flchain
       XDG_CACHE_HOME: /tmp/.cache
     tmpfs:
@@ -334,6 +337,48 @@ services:
       <<: *worker-env
       WORKER_ID: worker-4
       CHAIN_SIGNER_URI: //Eve
+
+  # M4 verifier sidecar: one per validator machine, voting attest_round with
+  # THAT validator's delegate key (CHAIN_SIGNER_URI). Mirrors the operator
+  # container pattern (worker image, chain RPC only, no gRPC data plane).
+  verifier:
+    profiles: ["verifier"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
+    mem_limit: ${FLCHAIN_VERIFIER_MEM_LIMIT:-512m}
+    cpus: ${FLCHAIN_VERIFIER_CPUS:-0.5}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+      args:
+        <<: *common-build-args
+        PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+    read_only: true
+    environment:
+      CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
+      CHAIN_SIGNER_URI: ${VERIFIER_SIGNER_URI:-${CHAIN_SIGNER_URI:-//Alice}}
+      CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-0}
+      TASK_ID: ${TASK_ID:-0}
+      VERIFIER_TASK_IDS: ${VERIFIER_TASK_IDS:-}
+      VERIFIER_INTERVAL_SECONDS: ${VERIFIER_INTERVAL_SECONDS:-15}
+      PYTHONPATH: /app/fl
+      HOME: /tmp/flchain
+      XDG_CACHE_HOME: /tmp/.cache
+    volumes:
+      - ../scripts/verifier_loop.py:/app/verifier_loop.py:ro
+    entrypoint: ["python", "/app/verifier_loop.py"]
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
+    depends_on:
+      node:
+        condition: service_healthy
+    pids_limit: ${FLCHAIN_PYTHON_PIDS_LIMIT:-256}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *common-logging
 
   monitor:
     profiles: ["monitoring"]

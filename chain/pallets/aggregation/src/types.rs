@@ -264,6 +264,103 @@ pub struct OpeningRecordData<Sketch> {
     pub sketch: Sketch,
 }
 
+/// Domain-separation prefix of the canonical proposal binding hash (M4).
+///
+/// `proposal_hash = blake2_256(FLCHAIN-AGG-PROPOSAL-V1 ‖ round_ctx_hash(32)
+/// ‖ participant_root(32) ‖ transcript_root(32) ‖ aggregate_sketch_hash(32)
+/// ‖ blake2_256(checkpoint_cid)(32) ‖ da_manifest_hash(32))`, where
+/// `round_ctx_hash = RoundContext::hash()` with `shard_id = 0` for the
+/// proposal's round attempt. Attestation votes bind to this hash, so a
+/// swapped proposal (or a retried attempt) invalidates prior votes; a
+/// leader-signed alternative hash for the same round attempt is objective
+/// conflicting-proposal evidence. Python twin:
+/// `flchain_fl.receipts.proposal_binding_hash`.
+pub const PROPOSAL_BINDING_DOMAIN: &[u8; 23] = b"FLCHAIN-AGG-PROPOSAL-V1";
+
+/// Domain-separation prefix of aggregator submission receipts (M4).
+///
+/// `receipt_digest = blake2_256(FLCHAIN-AGG-RECEIPT-V1 ‖ SCALE(worker) ‖
+/// SCALE(task_id: u64) ‖ SCALE(round_id: u32) ‖ SCALE(attempt: u32) ‖
+/// scope(1B: 0 = gradient chunk, 1 = sketch opening) ‖ SCALE(index: u32) ‖
+/// payload_hash(32))`. The leader signs this digest (sr25519) in its gRPC
+/// `SubmitGradientChunk`/`SubmitSketchOpening` responses; a receipt for a
+/// worker absent from the frozen participant set is objective
+/// selective-omission evidence. Python twin:
+/// `flchain_fl.receipts.receipt_digest`.
+pub const RECEIPT_DOMAIN: &[u8; 22] = b"FLCHAIN-AGG-RECEIPT-V1";
+
+/// Receipt scope discriminants (the `scope` byte of the receipt digest).
+pub const RECEIPT_SCOPE_CHUNK: u8 = 0;
+pub const RECEIPT_SCOPE_OPENING: u8 = 1;
+
+/// Reason for an on-chain aggregator-bond slash (M4). The basis-point
+/// fractions are runtime constants (`Config::*SlashBps`, defaults 30/30/20/2
+/// per docs/AGGREGATOR_DECENTRALIZATION.md §3.3).
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub enum AggregatorSlashReason {
+    /// The proposed aggregate failed the on-chain sketch recomputation, or
+    /// the attestation committee rejected the proposal by quorum.
+    WrongAggregate,
+    /// Two leader-signed proposals exist for one (task, round, attempt).
+    ConflictingProposal,
+    /// A leader-signed receipt exists for a worker omitted from the frozen
+    /// participant set.
+    SelectiveOmission,
+    /// The attempt timed out (withholding); small escalating slash per
+    /// occurrence.
+    Withholding,
+}
+
+/// Evidence payload of `submit_round_challenge` (M4). Only the
+/// objectively-verifiable-on-chain subset is represented; wrong aggregates
+/// and withholding are detected by the chain itself (sketch recomputation /
+/// timeout crank) and need no challenge extrinsic.
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub enum RoundChallengeEvidence<AccountId> {
+    /// The current attempt's leader signed a SECOND proposal binding hash
+    /// for the same round attempt (see [`PROPOSAL_BINDING_DOMAIN`]). The
+    /// chain verifies the sr25519 signature by the leader over
+    /// `alternative_proposal_hash` and that it differs from the stored
+    /// proposal's binding hash.
+    ConflictingProposal {
+        alternative_proposal_hash: [u8; 32],
+        signature: [u8; 64],
+    },
+    /// The current attempt's leader signed a submission receipt (see
+    /// [`RECEIPT_DOMAIN`]) for `worker`, but `worker` is absent from the
+    /// frozen `RoundParticipants` set after `close_openings`.
+    SelectiveOmission {
+        worker: AccountId,
+        /// [`RECEIPT_SCOPE_CHUNK`] or [`RECEIPT_SCOPE_OPENING`].
+        scope: u8,
+        /// Chunk index (chunk scope) or 0 (opening scope).
+        index: u32,
+        payload_hash: [u8; 32],
+        signature: [u8; 64],
+    },
+}
+
 /// Domain-separation prefix for [`RoundContext::hash`]. Version-bump the
 /// suffix on any layout change of `RoundContext`.
 pub const ROUND_CONTEXT_DOMAIN: &[u8; 20] = b"FLCHAIN-ROUND-CTX-V1";
