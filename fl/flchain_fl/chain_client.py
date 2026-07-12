@@ -56,6 +56,11 @@ class InMemoryChainClient:
         self.rounds: dict[int, dict[str, Any]] = {}
         self.round_outcomes: dict[tuple[int, int], dict[str, Any]] = {}
         self.canonical_checkpoints: dict[int, dict[str, Any]] = {}
+        # M4 mirror: aggregator endpoint registry and attestation votes.
+        self.aggregator_endpoints: dict[str, str] = {}
+        #: Size of the mirrored attestation committee (quorum = ceil(2c/3)).
+        self.committee_size = 1
+        self.attestation_votes: dict[int, dict[str, bool]] = {}
 
     def create_task(self, task_id: int, model_hash: str, **_: Any) -> None:
         self.tasks.setdefault(task_id, TaskRecord(task_id=task_id, model_hash=model_hash))
@@ -116,11 +121,25 @@ class InMemoryChainClient:
         del task_id
         return "V1Norm"
 
-    def bond_aggregator(self) -> str:
+    def bond_aggregator(self, endpoint: str | bytes | None = None) -> str:
         if self.aggregator_bonded:
             raise ValueError("aggregator is already bonded")
         self.aggregator_bonded = True
+        if endpoint is not None:
+            self.set_aggregator_endpoint(endpoint)
         return "bonded"
+
+    def set_aggregator_endpoint(self, endpoint: str | bytes) -> str:
+        if not self.aggregator_bonded:
+            raise PermissionError("aggregator is not bonded")
+        decoded = endpoint.decode() if isinstance(endpoint, (bytes, bytearray)) else str(endpoint)
+        if len(decoded.encode()) > 128:
+            raise ValueError("endpoint exceeds the 128-byte bound")
+        self.aggregator_endpoints[self.IN_MEMORY_LEADER] = decoded
+        return "endpoint_set"
+
+    def get_aggregator_endpoint(self, account: str | None = None) -> str | None:
+        return self.aggregator_endpoints.get(account or self.IN_MEMORY_LEADER)
 
     # === Aggregation-round state machine (mirrors the on-chain pallet) ===
 
@@ -160,6 +179,7 @@ class InMemoryChainClient:
             raise ValueError("deadline not reached: round is still live")
         else:
             round_id = int(state["round_id"]) + 1
+        self.attestation_votes.pop(int(task_id), None)
         self.rounds[int(task_id)] = {
             "round_id": round_id,
             "attempt": 1,
@@ -251,10 +271,14 @@ class InMemoryChainClient:
         return "proposed"
 
     def finalize_unattested(self, task_id: int) -> str:
-        """Dev bridge: Attesting -> Finalized (permissionless on dev chains).
+        """LEGACY dev bridge: Attesting -> Finalized (permissionless on dev
+        chains; M4 committee attestation is the real path).
 
         Sets the canonical checkpoint pointer (its ONLY writer), archives the
         round outcome, and advances the task training epoch (V2 path)."""
+        return self._finalize_current_round(task_id)
+
+    def _finalize_current_round(self, task_id: int) -> str:
         task = self._require_task(task_id)
         state = self.rounds.get(int(task_id))
         if state is None:
@@ -282,6 +306,82 @@ class InMemoryChainClient:
         }
         task.epoch += 1
         return "finalized"
+
+    # === M4 mirror: attestation, participants, endpoint discovery =========
+
+    def get_round_participants(self, task_id: int) -> list[str]:
+        state = self.rounds.get(int(task_id)) or {}
+        return list(state.get("participants") or [])
+
+    def get_round_openings(self, task_id: int) -> dict[str, dict[str, Any]]:
+        state = self.rounds.get(int(task_id)) or {}
+        openings = state.get("openings") or {}
+        return {
+            worker_id: {
+                "round_id": int(state.get("round_id", 0)),
+                "attempt": int(state.get("attempt", 0)),
+                "sketch": [int(entry.get("value", 0)) for entry in entries],
+            }
+            for worker_id, entries in openings.items()
+        }
+
+    def get_proposal_binding_hash(self, task_id: int, shard_id: int = 0) -> bytes:
+        """In-memory analogue of the chain's canonical proposal binding
+        hash (same domain + layout, with a synthetic round-context hash)."""
+        from .receipts import blake2_256, proposal_binding_hash
+
+        del shard_id
+        state = self.rounds.get(int(task_id))
+        if state is None or not state.get("proposal"):
+            raise LookupError(f"no proposal stored for task {task_id}")
+        proposal = state["proposal"]
+        ctx_hash = blake2_256(
+            f"in-memory-ctx:{task_id}:{state['round_id']}:{state['attempt']}".encode()
+        )
+        return proposal_binding_hash(
+            ctx_hash,
+            bytes(proposal["participant_root"]),
+            bytes(proposal["transcript_root"]),
+            bytes(proposal["aggregate_sketch_hash"]),
+            bytes(proposal["checkpoint_cid"]),
+            bytes(proposal["da_manifest_hash"]),
+        )
+
+    def attest_round(
+        self,
+        task_id: int,
+        proposal_hash: bytes,
+        approve: bool,
+        *,
+        voter: str = "in-memory-verifier",
+    ) -> str:
+        """Mirror of `Aggregation.attest_round`: votes bind to the current
+        proposal hash; ceil(2 * committee_size / 3) approvals finalize,
+        the same quorum of rejections challenges the attempt."""
+        state = self.rounds.get(int(task_id))
+        if state is None:
+            raise ValueError(f"no round exists for task {task_id}")
+        if state["phase"] != "Attesting":
+            raise ValueError(f"phase mismatch: round is {state['phase']}")
+        expected = self.get_proposal_binding_hash(task_id)
+        if bytes(proposal_hash) != expected:
+            raise ValueError("proposal hash mismatch (stale or swapped proposal)")
+        votes = self.attestation_votes.setdefault(int(task_id), {})
+        if voter in votes:
+            raise ValueError(f"duplicate attestation vote from {voter}")
+        votes[voter] = bool(approve)
+
+        threshold = max(1, -(-2 * max(1, int(self.committee_size)) // 3))
+        approvals = sum(1 for vote in votes.values() if vote)
+        rejections = len(votes) - approvals
+        if approvals >= threshold:
+            self.attestation_votes.pop(int(task_id), None)
+            return self._finalize_current_round(task_id)
+        if rejections >= threshold:
+            self.attestation_votes.pop(int(task_id), None)
+            state["phase"] = "Challenged"
+            return "challenged"
+        return "voted"
 
     def settle_round(self, task_id: int, round_id: int) -> str:
         self._require_task(task_id)
@@ -434,10 +534,10 @@ class SubstrateRPCClient:
         # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
         self._check_runtime_capability()
 
-    #: Oldest runtime spec_version this client supports (spec 11 replaced the
-    #: TaskRegistry round-anchoring calls with the Aggregation pallet's round
-    #: state machine — this client only speaks the Aggregation flow).
-    MIN_SUPPORTED_SPEC_VERSION = 12
+    #: Oldest runtime spec_version this client supports (spec 13 changed the
+    #: SCALE layout of `TaskRegistry.bond_aggregator` — optional endpoint —
+    #: and added the M4 attestation/challenge surface this client speaks).
+    MIN_SUPPORTED_SPEC_VERSION = 13
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(os.getenv("CHAIN_MIN_SPEC_VERSION", str(self.MIN_SUPPORTED_SPEC_VERSION)))
@@ -813,15 +913,51 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
-    def bond_aggregator(self) -> str:
+    def bond_aggregator(self, endpoint: str | bytes | None = None) -> str:
         """Reserve the aggregator bond, joining the ordered `AggregatorList`
-        the Aggregation pallet elects round leaders from (signed)."""
+        the Aggregation pallet elects round leaders from (signed).
+
+        Spec 13 (M4): optionally advertises this aggregator's gRPC
+        ``endpoint`` (e.g. ``host:port``, max 128 bytes) for on-chain leader
+        endpoint discovery."""
+        endpoint_bytes = (
+            endpoint.encode() if isinstance(endpoint, str) else endpoint
+        )
         call = self._substrate.compose_call(
             call_module="TaskRegistry",
             call_function="bond_aggregator",
-            call_params={},
+            call_params={
+                "endpoint": list(endpoint_bytes) if endpoint_bytes is not None else None,
+            },
         )
         return self._submit_call(call, keypair=self._signer)
+
+    def set_aggregator_endpoint(self, endpoint: str | bytes) -> str:
+        """Advertise (or update) the signer's aggregator endpoint on-chain
+        (spec 13 / M4 endpoint discovery). Requires an existing bond."""
+        endpoint_bytes = endpoint.encode() if isinstance(endpoint, str) else bytes(endpoint)
+        call = self._substrate.compose_call(
+            call_module="TaskRegistry",
+            call_function="set_aggregator_endpoint",
+            call_params={"endpoint": list(endpoint_bytes)},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def get_aggregator_endpoint(self, account: str | None = None) -> str | None:
+        """The advertised gRPC endpoint of a bonded aggregator (``None``
+        when the account never advertised one). ``account`` defaults to the
+        current round leader lookup callers pass in; SS58 or hex pubkey."""
+        target = self._resolve_account_id(account) if account else self.account_id
+        stored = self._query_value("TaskRegistry", "AggregatorEndpoints", [target])
+        if stored is None:
+            return None
+        if isinstance(stored, str):
+            raw = stored.removeprefix("0x")
+            try:
+                return bytes.fromhex(raw).decode("utf-8", "replace")
+            except ValueError:
+                return stored
+        return bytes(bytearray(int(b) & 0xFF for b in stored)).decode("utf-8", "replace")
 
     # === Aggregation pallet: on-chain round state machine (spec 11) ===
     # Replaces the removed TaskRegistry `record_round` / `rotate_aggregator` /
@@ -919,6 +1055,128 @@ class SubstrateRPCClient:
             call_params={"task_id": task_id, "round_id": round_id},
         )
         return self._submit_call(call, keypair=self._signer)
+
+    # === M4 (spec 13): attestation, challenges, endpoint discovery ========
+
+    def attest_round(self, task_id: int, proposal_hash: bytes, approve: bool) -> str:
+        """Committee attestation vote on the current round proposal
+        (`Aggregation.attest_round`, spec 13). The signer must be an active
+        DPoS delegate; ``proposal_hash`` must equal the chain's canonical
+        binding hash (`get_proposal_binding_hash`) or the vote is rejected
+        (`ProposalHashMismatch`). ceil(2c/3) approvals finalize the round;
+        the same quorum of rejections challenges it (leader slashed)."""
+        call = self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function="attest_round",
+            call_params={
+                "task_id": task_id,
+                "proposal_hash": list(_normalize_hash32(proposal_hash)),
+                "approve": bool(approve),
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def submit_round_challenge(self, task_id: int, evidence: dict[str, Any]) -> str:
+        """Submit objective leader-misbehaviour evidence (spec 13).
+
+        ``evidence`` is the SCALE enum payload, one of::
+
+            {"ConflictingProposal": {
+                "alternative_proposal_hash": bytes32, "signature": bytes64}}
+            {"SelectiveOmission": {
+                "worker": ss58, "scope": 0|1, "index": int,
+                "payload_hash": bytes32, "signature": bytes64}}
+        """
+        params: dict[str, Any] = {}
+        if "ConflictingProposal" in evidence:
+            payload = evidence["ConflictingProposal"]
+            params = {
+                "ConflictingProposal": {
+                    "alternative_proposal_hash": list(
+                        _normalize_hash32(payload["alternative_proposal_hash"])
+                    ),
+                    "signature": list(bytes(payload["signature"])),
+                }
+            }
+        elif "SelectiveOmission" in evidence:
+            payload = evidence["SelectiveOmission"]
+            params = {
+                "SelectiveOmission": {
+                    "worker": self._resolve_account_id(str(payload["worker"])),
+                    "scope": int(payload["scope"]),
+                    "index": int(payload["index"]),
+                    "payload_hash": list(_normalize_hash32(payload["payload_hash"])),
+                    "signature": list(bytes(payload["signature"])),
+                }
+            }
+        else:
+            raise ValueError(f"unknown challenge evidence: {sorted(evidence)}")
+        call = self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function="submit_round_challenge",
+            call_params={"task_id": task_id, "evidence": params},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def get_round_participants(self, task_id: int) -> list[str]:
+        """The frozen participant set of the task's current round attempt
+        (`Aggregation.RoundParticipants`, written by `close_openings`).
+        Empty before `OpeningsVerified` (and for legacy V2.0 rounds)."""
+        stored = self._query_value("Aggregation", "RoundParticipants", [task_id])
+        return [str(account) for account in (stored or [])]
+
+    def get_round_openings(self, task_id: int) -> dict[str, dict[str, Any]]:
+        """All verified V2.1 opening records of the task's current round
+        attempt: worker account -> {round_id, attempt, shard_index,
+        vector_len, sketch: [int, ...]} (`Aggregation.RoundOpenings`)."""
+
+        def _query():
+            return self._substrate.query_map(
+                module="Aggregation",
+                storage_function="RoundOpenings",
+                params=[task_id],
+            )
+
+        result = self._retry_rpc("query_map RoundOpenings", _query)
+        openings: dict[str, dict[str, Any]] = {}
+        for key, value in result:
+            record = value.value if hasattr(value, "value") else value
+            record = dict(record)
+            record["sketch"] = [int(entry) for entry in record.get("sketch", [])]
+            account = key.value if hasattr(key, "value") else key
+            openings[str(account)] = record
+        return openings
+
+    def get_proposal_binding_hash(self, task_id: int, shard_id: int = 0) -> bytes:
+        """Recompute the chain's canonical proposal binding hash for the
+        task's CURRENT round attempt (byte-for-byte
+        `flchain_aggregation::Pallet::proposal_binding_hash`; see
+        `flchain_fl.receipts.proposal_binding_hash`). Raises ``LookupError``
+        when the round has no stored proposal."""
+        from .receipts import proposal_binding_hash
+
+        state = self.get_round(task_id)
+        if state is None or not state.get("proposal"):
+            raise LookupError(f"no proposal stored for task {task_id}")
+        proposal = dict(state["proposal"])
+        ctx_hash = self.get_round_context_hash(task_id, shard_id)
+        cid = proposal.get("checkpoint_cid") or b""
+        if isinstance(cid, str):
+            raw = cid.removeprefix("0x")
+            try:
+                cid = bytes.fromhex(raw)
+            except ValueError:
+                cid = cid.encode()
+        else:
+            cid = bytes(bytearray(int(b) & 0xFF for b in cid))
+        return proposal_binding_hash(
+            ctx_hash,
+            bytes(_normalize_hash32(proposal["participant_root"])),
+            bytes(_normalize_hash32(proposal["transcript_root"])),
+            bytes(_normalize_hash32(proposal["aggregate_sketch_hash"])),
+            cid,
+            bytes(_normalize_hash32(proposal["da_manifest_hash"])),
+        )
 
     def submit_openings(
         self,

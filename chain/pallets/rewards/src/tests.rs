@@ -431,7 +431,7 @@ fn settle_epoch_rewards_v2_verified_sketch_contributor() {
         mark_round_finalized(task, 1);
 
         // Sketch statuses are reported by bonded aggregators, not Root.
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9)));
+        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None));
         assert_noop!(
             Rewards::record_epoch_sketch_status(
                 RuntimeOrigin::signed(11),
@@ -473,7 +473,7 @@ fn settle_epoch_slashes_v2_contribution_when_round_not_finalized() {
         // Even a Verified sketch status must NOT settle while the epoch's
         // aggregation round never reached Finalized: there is no accountable
         // on-chain aggregate behind the epoch.
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9)));
+        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None));
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(9),
             1,
@@ -535,7 +535,7 @@ fn settle_epoch_slashes_v2_sketch_mismatch() {
         note_commitment(task, 1, 7, 0, 256, 90, true);
         mark_round_finalized(task, 1);
 
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9)));
+        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None));
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(9),
             1,

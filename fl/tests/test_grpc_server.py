@@ -818,3 +818,264 @@ def test_aggregator_grpc_server_requires_auth_token_when_configured():
         unauthenticated.close()
         authenticated.close()
         server.stop(0)
+
+
+# ---------------------------------------------------------------------------
+# M4: gRPC hardening (bounded scope) + signed receipts
+# ---------------------------------------------------------------------------
+
+
+class _FakeReceiptSigner:
+    """Deterministic signer stand-in: records the digests it signed."""
+
+    public_key = b"\xEE" * 32
+
+    def __init__(self) -> None:
+        self.signed: list[bytes] = []
+
+    def sign(self, digest: bytes) -> bytes:
+        self.signed.append(bytes(digest))
+        return hashlib.sha256(b"fake-sig" + digest).digest() * 2  # 64 bytes
+
+
+def _hardening_server(**kwargs):
+    return AggregatorGrpcServer(
+        port=0,
+        min_steps=1,
+        secure_agg_protocol="simple",
+        **kwargs,
+    )
+
+
+def test_aggregator_rejects_oversized_chunk_with_clear_error():
+    server = _hardening_server(max_chunk_bytes=64)
+    bound_port = server.start()
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    try:
+        client.wait_until_ready(timeout=5)
+        client.register_worker("worker-h", 1)
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client.submit_gradient_chunk(
+                worker_id="worker-h",
+                task_id=1,
+                epoch=1,
+                shard_index=0,
+                chunk_index=0,
+                masked_chunk=b"x" * 65,
+                payload_hash=b"p" * 32,
+                commitment_ref=b"ref",
+            )
+        assert exc_info.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+        assert "per-chunk limit" in exc_info.value.details()
+    finally:
+        client.close()
+        server.stop(0)
+
+
+def test_aggregator_rejects_out_of_order_sequence_numbers():
+    server = _hardening_server(max_chunks_per_worker=8)
+    bound_port = server.start()
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    try:
+        client.wait_until_ready(timeout=5)
+        client.register_worker("worker-h", 1)
+        # chunk_index beyond the declared total_chunks.
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client.submit_gradient_chunk(
+                worker_id="worker-h",
+                task_id=1,
+                epoch=1,
+                shard_index=0,
+                chunk_index=3,
+                masked_chunk=b"chunk",
+                payload_hash=b"p" * 32,
+                commitment_ref=b"ref",
+                total_chunks=3,
+                vector_length=6,
+            )
+        assert exc_info.value.code() == grpc.StatusCode.OUT_OF_RANGE
+        assert "out of order" in exc_info.value.details()
+        # Undeclared totals: sequence numbers are still bounded.
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client.submit_gradient_chunk(
+                worker_id="worker-h",
+                task_id=1,
+                epoch=1,
+                shard_index=0,
+                chunk_index=99,
+                masked_chunk=b"chunk",
+                payload_hash=b"p" * 32,
+                commitment_ref=b"ref",
+            )
+        assert exc_info.value.code() == grpc.StatusCode.OUT_OF_RANGE
+        # Declared totals above the per-worker budget are rejected outright.
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client.submit_gradient_chunk(
+                worker_id="worker-h",
+                task_id=1,
+                epoch=1,
+                shard_index=0,
+                chunk_index=0,
+                masked_chunk=b"chunk",
+                payload_hash=b"p" * 32,
+                commitment_ref=b"ref",
+                total_chunks=9,
+                vector_length=18,
+            )
+        assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    finally:
+        client.close()
+        server.stop(0)
+
+
+def test_aggregator_rejects_unknown_worker_chunks():
+    server = _hardening_server()
+    bound_port = server.start()
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    try:
+        client.wait_until_ready(timeout=5)
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client.submit_gradient_chunk(
+                worker_id="never-registered",
+                task_id=1,
+                epoch=1,
+                shard_index=0,
+                chunk_index=0,
+                masked_chunk=b"chunk",
+                payload_hash=b"p" * 32,
+                commitment_ref=b"ref",
+            )
+        assert exc_info.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    finally:
+        client.close()
+        server.stop(0)
+
+
+def test_aggregator_enforces_per_worker_chunk_budget():
+    server = _hardening_server(max_chunks_per_worker=2)
+    bound_port = server.start()
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    try:
+        client.wait_until_ready(timeout=5)
+        client.register_worker("worker-h", 1)
+        for index in range(2):
+            response = client.submit_gradient_chunk(
+                worker_id="worker-h",
+                task_id=1,
+                epoch=1,
+                shard_index=0,
+                chunk_index=index,
+                masked_chunk=b"chunk",
+                payload_hash=b"p" * 32,
+                commitment_ref=b"ref",
+            )
+            assert response.accepted is True
+        # A third distinct sequence number is over the per-worker budget
+        # (it is also over the sequence bound -> OUT_OF_RANGE).
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client.submit_gradient_chunk(
+                worker_id="worker-h",
+                task_id=1,
+                epoch=1,
+                shard_index=0,
+                chunk_index=5,
+                masked_chunk=b"chunk",
+                payload_hash=b"p" * 32,
+                commitment_ref=b"ref",
+            )
+        assert exc_info.value.code() == grpc.StatusCode.OUT_OF_RANGE
+        # Replacing an existing record is still rejected as a duplicate.
+        with pytest.raises(grpc.RpcError) as exc_info:
+            client.submit_gradient_chunk(
+                worker_id="worker-h",
+                task_id=1,
+                epoch=1,
+                shard_index=0,
+                chunk_index=1,
+                masked_chunk=b"different-chunk",
+                payload_hash=b"q" * 32,
+                commitment_ref=b"ref",
+            )
+        assert exc_info.value.code() == grpc.StatusCode.ALREADY_EXISTS
+    finally:
+        client.close()
+        server.stop(0)
+
+
+def test_aggregator_signs_receipts_and_worker_persists_them(tmp_path, monkeypatch):
+    from flchain_fl.receipts import ReceiptStore, receipt_digest
+
+    signer = _FakeReceiptSigner()
+    chain_pubkey = b"\x21" * 32
+    server = _hardening_server(receipt_signer=signer)
+    server.service.set_receipt_context(11, 4, 2)
+    bound_port = server.start()
+    monkeypatch.setenv("FLCHAIN_RECEIPT_DIR", str(tmp_path))
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    try:
+        client.wait_until_ready(timeout=5)
+        client.register_worker("worker-r", 7, chain_pubkey=chain_pubkey)
+        payload_hash = hashlib.sha256(b"chunk-bytes").digest()
+        response = client.submit_gradient_chunk(
+            worker_id="worker-r",
+            task_id=11,
+            epoch=7,
+            shard_index=0,
+            chunk_index=3,
+            masked_chunk=b"chunk-bytes",
+            payload_hash=payload_hash,
+            commitment_ref=b"ref",
+        )
+        assert response.accepted is True
+        assert response.receipt_signer == signer.public_key
+        assert response.receipt_round_id == 4
+        assert response.receipt_attempt == 2
+        expected_digest = receipt_digest(chain_pubkey, 11, 4, 2, 0, 3, payload_hash)
+        assert signer.signed == [expected_digest]
+        assert (
+            response.receipt_signature
+            == hashlib.sha256(b"fake-sig" + expected_digest).digest() * 2
+        )
+
+        # The worker persisted the receipt to its bounded local store.
+        receipts = ReceiptStore(str(tmp_path)).load()
+        assert len(receipts) == 1
+        assert receipts[0].worker_id == "worker-r"
+        assert receipts[0].round_id == 4
+        assert receipts[0].attempt == 2
+        assert receipts[0].scope == 0
+        assert receipts[0].index == 3
+        assert receipts[0].payload_hash == payload_hash.hex()
+        assert receipts[0].signature == response.receipt_signature.hex()
+        assert receipts[0].signer == signer.public_key.hex()
+    finally:
+        client.close()
+        server.stop(0)
+
+
+def test_aggregator_omits_receipts_without_chain_pubkey():
+    signer = _FakeReceiptSigner()
+    server = _hardening_server(receipt_signer=signer)
+    bound_port = server.start()
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    try:
+        client.wait_until_ready(timeout=5)
+        # No chain_pubkey at registration: receipts cannot bind a chain
+        # identity, so none are issued.
+        client.register_worker("worker-n", 1)
+        response = client.submit_gradient_chunk(
+            worker_id="worker-n",
+            task_id=1,
+            epoch=1,
+            shard_index=0,
+            chunk_index=0,
+            masked_chunk=b"chunk",
+            payload_hash=b"p" * 32,
+            commitment_ref=b"ref",
+        )
+        assert response.accepted is True
+        assert response.receipt_signature == b""
+        assert signer.signed == []
+    finally:
+        client.close()
+        server.stop(0)

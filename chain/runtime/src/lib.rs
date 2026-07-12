@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 12,
+    spec_version: 13,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -354,6 +354,30 @@ impl pallet_aggregation::SketchStatusNotifier<AccountId> for RewardsSketchStatus
     }
 }
 
+/// M4 adapter: the round-attestation committee is the active DPoS delegate
+/// set (validators double as verifiers, same as the fl-pow audit committee).
+pub struct DposAttestationCommittee;
+impl pallet_aggregation::AttestationCommitteeProvider<AccountId> for DposAttestationCommittee {
+    fn is_member(who: &AccountId) -> bool {
+        Dpos::active_delegates().contains(who)
+    }
+    fn member_count() -> u32 {
+        Dpos::active_delegates().len() as u32
+    }
+}
+
+/// M4 adapter: detached sr25519 verification of leader signatures on
+/// challenge evidence (conflicting proposals, submission receipts). The
+/// `AccountId32` bytes ARE the sr25519 public key on this chain.
+pub struct Sr25519LeaderSignature;
+impl pallet_aggregation::LeaderSignatureVerifier<AccountId> for Sr25519LeaderSignature {
+    fn verify(signer: &AccountId, message: &[u8; 32], signature: &[u8; 64]) -> bool {
+        let public = sp_core::sr25519::Public::from_raw(*AsRef::<[u8; 32]>::as_ref(signer));
+        let signature = sp_core::sr25519::Signature::from_raw(*signature);
+        sp_io::crypto::sr25519_verify(&signature, &message[..], &public)
+    }
+}
+
 impl pallet_aggregation::Config for Runtime {
     // The FL application-protocol version is part of every RoundContext
     // domain separator.
@@ -386,6 +410,19 @@ impl pallet_aggregation::Config for Runtime {
     type MaxRoundParticipants = ConstU32<64>;
     type CommitmentSource = FlPowV2Commitments;
     type SketchStatus = RewardsSketchStatus;
+    // === M4: attestation quorum, challenges & slashing ===
+    type AttestationCommittee = DposAttestationCommittee;
+    // Covers the 21-delegate committee with headroom.
+    type MaxAttestationVotes = ConstU32<32>;
+    type LeaderSignature = Sr25519LeaderSignature;
+    // Slash table per docs/AGGREGATOR_DECENTRALIZATION.md §3.3 (basis
+    // points of the remaining AGGREGATOR_RESERVE_ID bond): 30% wrong
+    // aggregate / 30% conflicting proposal (both evict), 20% proven
+    // omission, 2% per withheld (timed-out) attempt.
+    type WrongAggregateSlashBps = ConstU32<3_000>;
+    type ConflictingProposalSlashBps = ConstU32<3_000>;
+    type SelectiveOmissionSlashBps = ConstU32<2_000>;
+    type WithholdingSlashBps = ConstU32<200>;
 }
 
 /// The audit committee is the active DPoS delegate set: validators double as
@@ -777,9 +814,10 @@ mod tests {
                 10_000,
             ));
             assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-            assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(
-                aggregator.clone()
-            )));
+            assert_ok!(TaskRegistry::bond_aggregator(
+                RuntimeOrigin::signed(aggregator.clone()),
+                Some(b"aggregator:8080".to_vec()),
+            ));
 
             // Permissionless crank opens round 1; the single bonded
             // aggregator leads it through to unattested finalization

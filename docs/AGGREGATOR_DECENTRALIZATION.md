@@ -1,17 +1,35 @@
 # Aggregator Decentralization — Design Document (M2 → M3)
 
-Status: **Phase A implemented** (round anchoring, bonded aggregators);
-**Phase C partially implemented** (spec_version 9): deterministic per-round
-leader election over the ordered bonded-aggregator registry
-(`TaskRegistry::selected_aggregator`), `record_round` gated to the selected
-leader, and permissionless timeout rotation (`rotate_aggregator`,
-`RoundLeaderTimeoutBlocks`). Still open from Phase C: stake×reputation
-weighting, on-chain endpoint discovery (workers still use a configured
-`AGGREGATOR_URL`; the sole bonded aggregator on a devnet is always the
-leader), and the slashing table below. Phase B (attestation) and Phase D
-(shard committees) are unimplemented. Related: sketch statuses
-(`record_epoch_sketch_status`) now require a bonded aggregator signature
-instead of Root, making them accountable claims.
+Status (spec_version 13, M4): **Phases A, B and C implemented**; Phase D
+(shard committees) remains open for M6.
+
+* **Phase A** (spec 9–11): round anchoring via the aggregation pallet's
+  round state machine (`propose_aggregate` supersedes `record_round`),
+  bonded aggregators, deterministic per-round leader election with
+  permissionless timeout rotation (`crank_round` attempt bumps).
+* **Phase B** (spec 13): committee attestation is live —
+  `Aggregation::attest_round(proposal_hash, approve)` with the active DPoS
+  delegate set as the verifier committee, ceil(2c/3) quorum, votes bound to
+  the canonical proposal binding hash. The per-validator verifier sidecar
+  (`fl/flchain_fl/verifier.py` + `scripts/verifier_loop.py`, compose
+  profile `verifier`) recomputes the aggregate sketch from the on-chain
+  `RoundOpenings`/`RoundParticipants` and votes. `finalize_unattested` is
+  now a genesis-gated LEGACY dev bridge; production chain specs set
+  `aggregation.allow_unattested_finalize = false`.
+* **Phase C** (spec 13): the slashing table below is wired
+  (`AGGREGATOR_RESERVE_ID` named reserve, runtime constants
+  `*SlashBps` = 3000/3000/2000/200; 30%-tier slashes evict from
+  `AggregatorList`); signed submission receipts (§3.5) are issued over
+  gRPC and are on-chain `SelectiveOmission` challenge evidence
+  (`submit_round_challenge`); on-chain endpoint discovery is live
+  (`bond_aggregator(endpoint)` / `set_aggregator_endpoint` /
+  `AggregatorEndpoints`, worker opt-in `FLCHAIN_ENDPOINT_FROM_CHAIN=1`
+  with `AGGREGATOR_URL` fallback). Still open: stake×reputation weighting
+  of the leader election (M5 scoring) and libp2p rendezvous (§5.3).
+
+Related: sketch statuses (`record_epoch_sketch_status`) are deprecated for
+V2.1 rounds — the chain writes `Verified` itself after the on-chain sketch
+recomputation (spec 12).
 
 ## 1. Problem
 

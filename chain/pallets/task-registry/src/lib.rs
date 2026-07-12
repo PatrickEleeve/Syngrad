@@ -38,6 +38,11 @@ pub const WORKER_RESERVE_ID: [u8; 8] = *b"flworker";
 /// rewards pallet also gates on [`AggregatorBonds`].
 pub const AGGREGATOR_RESERVE_ID: [u8; 8] = *b"flaggreg";
 
+/// Maximum length (bytes) of a bonded aggregator's advertised endpoint
+/// (plain URL string for now; libp2p rendezvous is future work — see
+/// docs/AGGREGATOR_DECENTRALIZATION.md §3.3 / §5.3).
+pub const MAX_AGGREGATOR_ENDPOINT_LEN: u32 = 128;
+
 /// Named-reserve identifier for the task creator's reward escrow. The rewards
 /// pallet draws the per-commitment reward from this reserve (burning the
 /// creator's reserved funds as internal reward ledger entries are minted), so
@@ -220,6 +225,20 @@ pub mod pallet {
     pub type AggregatorList<T: Config> =
         StorageValue<_, BoundedVec<T::AccountId, T::MaxAggregators>, ValueQuery>;
 
+    /// Advertised gRPC endpoint per bonded aggregator (M4 endpoint
+    /// discovery): workers resolve the round leader's endpoint from here
+    /// instead of a static `AGGREGATOR_URL`. Plain bounded byte string
+    /// (e.g. `host:port`); set at `bond_aggregator` or via
+    /// `set_aggregator_endpoint`.
+    #[pallet::storage]
+    #[pallet::getter(fn aggregator_endpoints)]
+    pub type AggregatorEndpoints<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        BoundedVec<u8, ConstU32<{ super::MAX_AGGREGATOR_ENDPOINT_LEN }>>,
+    >;
+
     /// Account that created (and funded) each task. Task-lifecycle calls
     /// (`assign_task`, `complete_task`) accept this account or Root.
     #[pallet::storage]
@@ -278,6 +297,22 @@ pub mod pallet {
             account: T::AccountId,
             bond: super::BalanceOf<T>,
         },
+        /// A bonded aggregator advertised (or updated) its endpoint.
+        AggregatorEndpointSet {
+            account: T::AccountId,
+        },
+        /// Part of an aggregator's `AGGREGATOR_RESERVE_ID` bond was slashed
+        /// (proven misbehaviour reported by the aggregation pallet).
+        AggregatorBondSlashed {
+            account: T::AccountId,
+            amount: super::BalanceOf<T>,
+            remaining: super::BalanceOf<T>,
+        },
+        /// An aggregator was removed from the leader-election registry
+        /// (30%-tier slash).
+        AggregatorEvicted {
+            account: T::AccountId,
+        },
         TaskRewardDrawn {
             task_id: TaskId,
             amount: super::BalanceOf<T>,
@@ -316,6 +351,10 @@ pub mod pallet {
         NotTaskOwner,
         /// The bonded-aggregator registry is full.
         TooManyAggregators,
+        /// The advertised endpoint exceeds `MAX_AGGREGATOR_ENDPOINT_LEN`.
+        EndpointTooLong,
+        /// The caller holds no aggregator bond.
+        NotBondedAggregator,
     }
 
     #[pallet::call]
@@ -586,14 +625,27 @@ pub mod pallet {
 
         /// Reserve the aggregator bond, enabling this account to post round
         /// records (Phase A of docs/AGGREGATOR_DECENTRALIZATION.md).
+        ///
+        /// M4: optionally advertises the aggregator's gRPC `endpoint`
+        /// (bounded byte string, e.g. `host:port`) for on-chain leader
+        /// endpoint discovery; may also be set later via
+        /// `set_aggregator_endpoint`.
         #[pallet::call_index(7)]
         #[pallet::weight(Weight::from_parts(20_000, 0))]
-        pub fn bond_aggregator(origin: OriginFor<T>) -> DispatchResult {
+        pub fn bond_aggregator(origin: OriginFor<T>, endpoint: Option<Vec<u8>>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(
                 !AggregatorBonds::<T>::contains_key(&who),
                 Error::<T>::AggregatorAlreadyBonded
             );
+            let bounded_endpoint = endpoint
+                .map(|bytes| {
+                    BoundedVec::<u8, ConstU32<{ super::MAX_AGGREGATOR_ENDPOINT_LEN }>>::try_from(
+                        bytes,
+                    )
+                    .map_err(|_| Error::<T>::EndpointTooLong)
+                })
+                .transpose()?;
             let bond = T::MinAggregatorBond::get();
             <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
                 &AGGREGATOR_RESERVE_ID,
@@ -607,6 +659,12 @@ pub mod pallet {
                 Ok(())
             })?;
             AggregatorBonds::<T>::insert(&who, bond);
+            if let Some(bounded) = bounded_endpoint {
+                AggregatorEndpoints::<T>::insert(&who, bounded);
+                Self::deposit_event(Event::AggregatorEndpointSet {
+                    account: who.clone(),
+                });
+            }
             Self::deposit_event(Event::AggregatorBonded { account: who, bond });
             Ok(())
         }
@@ -616,6 +674,26 @@ pub mod pallet {
         // `propose_aggregate`/`finalize_unattested` and `crank_round`
         // (attempt bump = leader rotation) supersede them. Indices 8/9 are
         // retired, not reused (testnet reset; spec_version bump).
+
+        /// Advertise (or update) the caller's aggregator endpoint (M4
+        /// endpoint discovery). Requires an existing aggregator bond.
+        #[pallet::call_index(10)]
+        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        pub fn set_aggregator_endpoint(origin: OriginFor<T>, endpoint: Vec<u8>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(
+                AggregatorBonds::<T>::contains_key(&who),
+                Error::<T>::NotBondedAggregator
+            );
+            let bounded =
+                BoundedVec::<u8, ConstU32<{ super::MAX_AGGREGATOR_ENDPOINT_LEN }>>::try_from(
+                    endpoint,
+                )
+                .map_err(|_| Error::<T>::EndpointTooLong)?;
+            AggregatorEndpoints::<T>::insert(&who, bounded);
+            Self::deposit_event(Event::AggregatorEndpointSet { account: who });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
@@ -663,6 +741,51 @@ pub mod pallet {
                 });
             }
             actual.saturated_into::<u128>()
+        }
+
+        /// Slash `bps` basis points of `who`'s remaining aggregator bond
+        /// (`AGGREGATOR_RESERVE_ID` named reserve). Called by the aggregation
+        /// pallet on proven leader misbehaviour (M4 challenge/attestation
+        /// wiring — slash table in docs/AGGREGATOR_DECENTRALIZATION.md §3.3).
+        /// Returns the amount actually slashed (zero for unbonded accounts).
+        pub fn slash_aggregator_bond(who: &T::AccountId, bps: u32) -> super::BalanceOf<T> {
+            let Some(bond) = AggregatorBonds::<T>::get(who) else {
+                return Zero::zero();
+            };
+            let amount = sp_runtime::Perbill::from_rational(bps.min(10_000), 10_000u32) * bond;
+            if amount.is_zero() {
+                return Zero::zero();
+            }
+            let (_imbalance, remainder) = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::slash_reserved_named(&AGGREGATOR_RESERVE_ID, who, amount);
+            let actual = amount.saturating_sub(remainder);
+            let remaining = bond.saturating_sub(actual);
+            AggregatorBonds::<T>::insert(who, remaining);
+            Self::deposit_event(Event::AggregatorBondSlashed {
+                account: who.clone(),
+                amount: actual,
+                remaining,
+            });
+            actual
+        }
+
+        /// Remove `who` from the ordered leader-election registry (30%-tier
+        /// slashes evict — the account keeps its remaining reserved bond and
+        /// `AggregatorBonds` record, but can no longer be elected leader).
+        pub fn evict_aggregator(who: &T::AccountId) {
+            let mut removed = false;
+            AggregatorList::<T>::mutate(|list| {
+                if let Some(index) = list.iter().position(|account| account == who) {
+                    list.remove(index);
+                    removed = true;
+                }
+            });
+            if removed {
+                Self::deposit_event(Event::AggregatorEvicted {
+                    account: who.clone(),
+                });
+            }
         }
 
         fn active_worker_capabilities() -> Vec<WorkerCapabilityOf<T>> {

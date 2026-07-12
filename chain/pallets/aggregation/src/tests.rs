@@ -65,6 +65,55 @@ impl crate::Config for Test {
     type MaxRoundParticipants = ConstU32<8>;
     type CommitmentSource = MockCommitments;
     type SketchStatus = MockSketchStatus;
+    type AttestationCommittee = MockCommittee;
+    type MaxAttestationVotes = ConstU32<8>;
+    type LeaderSignature = MockLeaderSignature;
+    type WrongAggregateSlashBps = ConstU32<3_000>;
+    type ConflictingProposalSlashBps = ConstU32<3_000>;
+    type SelectiveOmissionSlashBps = ConstU32<2_000>;
+    type WithholdingSlashBps = ConstU32<200>;
+}
+
+// --- M4 mocks: attestation committee + deterministic signature verifier ----
+
+std::thread_local! {
+    static COMMITTEE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Default three-member committee used by the attestation tests.
+const COMMITTEE_MEMBERS: [u64; 3] = [101, 102, 103];
+
+fn set_committee(members: &[u64]) {
+    COMMITTEE.with(|cell| *cell.borrow_mut() = members.to_vec());
+}
+
+pub struct MockCommittee;
+impl crate::AttestationCommitteeProvider<u64> for MockCommittee {
+    fn is_member(who: &u64) -> bool {
+        COMMITTEE.with(|cell| cell.borrow().contains(who))
+    }
+    fn member_count() -> u32 {
+        COMMITTEE.with(|cell| cell.borrow().len() as u32)
+    }
+}
+
+/// Deterministic stand-in for sr25519 verification: a "signature" is valid
+/// iff its first 8 bytes are the signer's little-endian account id and the
+/// next 32 bytes equal the message. Tests forge valid and invalid
+/// signatures without real crypto (the runtime wires actual sr25519).
+pub struct MockLeaderSignature;
+impl crate::LeaderSignatureVerifier<u64> for MockLeaderSignature {
+    fn verify(signer: &u64, message: &[u8; 32], signature: &[u8; 64]) -> bool {
+        signature[0..8] == signer.to_le_bytes() && signature[8..40] == message[..]
+    }
+}
+
+/// Forge a mock-valid leader signature over `message`.
+fn mock_signature(signer: u64, message: &[u8; 32]) -> [u8; 64] {
+    let mut signature = [0u8; 64];
+    signature[0..8].copy_from_slice(&signer.to_le_bytes());
+    signature[8..40].copy_from_slice(message);
+    signature
 }
 
 // --- M3 mocks: fl-pow commitment source + rewards sketch-status sink -------
@@ -150,6 +199,7 @@ fn task_params(
 
 fn new_test_ext() -> sp_io::TestExternalities {
     clear_mock_commitments();
+    set_committee(&COMMITTEE_MEMBERS);
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .expect("mock storage");
@@ -188,8 +238,8 @@ fn setup_v2_task() -> u64 {
     let task_id = TaskRegistry::next_task_id() - 1;
     assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), task_id));
     if !pallet_task_registry::AggregatorBonds::<Test>::contains_key(AGG_A) {
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(AGG_A)));
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(AGG_B)));
+        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(AGG_A), None));
+        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(AGG_B), None));
     }
     task_id
 }
@@ -273,7 +323,7 @@ fn crank_rejects_v1_pending_and_missing_tasks() {
             BUDGET,
         ));
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(AGG_A)));
+        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(AGG_A), None));
         assert_noop!(
             Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), 0),
             crate::Error::<Test>::NotSketchTask,
@@ -1671,4 +1721,526 @@ fn v21_sketch_mismatch_challenges_attempt_and_recovers() {
         );
         assert_eq!(sketch_verified_log(), vec![(epoch, 1)]);
     });
+}
+
+// ---------------------------------------------------------------------------
+// M4: attestation quorum, challenges & slashing
+// ---------------------------------------------------------------------------
+
+/// Drive the current attempt from `Open` to `Attesting` (legacy V2.0 skip:
+/// no verified commitments registered) and return (leader, proposal_hash).
+fn run_round_to_attesting(task_id: u64) -> (u64, [u8; 32]) {
+    let leader = current_leader(task_id);
+    assert_ok!(Aggregation::close_commits(
+        RuntimeOrigin::signed(leader),
+        task_id
+    ));
+    assert_ok!(Aggregation::finalize_seed(
+        RuntimeOrigin::signed(leader),
+        task_id
+    ));
+    assert_ok!(Aggregation::propose_aggregate(
+        RuntimeOrigin::signed(leader),
+        task_id,
+        [1u8; 32],
+        [2u8; 32],
+        [3u8; 32],
+        b"bafy-checkpoint".to_vec(),
+        [4u8; 32],
+    ));
+    let state = Aggregation::rounds(task_id).expect("state");
+    let hash = Aggregation::proposal_binding_hash(task_id, &state).expect("proposal hash");
+    (leader, hash)
+}
+
+fn aggregator_bond(who: u64) -> u128 {
+    pallet_task_registry::AggregatorBonds::<Test>::get(who).unwrap_or(0)
+}
+
+fn aggregator_listed(who: u64) -> bool {
+    pallet_task_registry::AggregatorList::<Test>::get().contains(&who)
+}
+
+#[test]
+fn attest_quorum_approve_finalizes_round() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (_leader, hash) = run_round_to_attesting(task);
+
+        // 1 of 3 approvals: below ceil(2*3/3) = 2, still Attesting.
+        assert_ok!(Aggregation::attest_round(
+            RuntimeOrigin::signed(101),
+            task,
+            hash,
+            true
+        ));
+        assert_eq!(
+            Aggregation::rounds(task).unwrap().phase,
+            RoundPhase::Attesting
+        );
+
+        // Second approval reaches quorum -> Finalized with the full
+        // finalize_unattested effect set.
+        assert_ok!(Aggregation::attest_round(
+            RuntimeOrigin::signed(102),
+            task,
+            hash,
+            true
+        ));
+        let state = Aggregation::rounds(task).unwrap();
+        assert_eq!(state.phase, RoundPhase::Finalized);
+        let (round_id, cid) = Aggregation::canonical_checkpoint(task).expect("checkpoint");
+        assert_eq!(round_id, 1);
+        assert_eq!(cid.to_vec(), b"bafy-checkpoint".to_vec());
+        // Task epoch advanced (was 1), and the epoch->round gate is set.
+        assert_eq!(TaskRegistry::tasks(task).unwrap().epoch, 2);
+        assert!(Aggregation::is_epoch_round_finalized(task, 1));
+        // Votes are cleaned on resolution.
+        assert!(Aggregation::attestation_votes(task).is_empty());
+        // No slash occurred.
+        assert_eq!(aggregator_bond(AGG_A), 5_000);
+        assert_eq!(aggregator_bond(AGG_B), 5_000);
+    });
+}
+
+#[test]
+fn attest_quorum_reject_challenges_slashes_and_evicts_leader() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (leader, hash) = run_round_to_attesting(task);
+
+        assert_ok!(Aggregation::attest_round(
+            RuntimeOrigin::signed(101),
+            task,
+            hash,
+            false
+        ));
+        assert_ok!(Aggregation::attest_round(
+            RuntimeOrigin::signed(103),
+            task,
+            hash,
+            false
+        ));
+
+        // The attempt is archived as Challenged and a new attempt opened
+        // with a rotated leader.
+        let history = Aggregation::attempt_history(task, 1);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].final_phase, RoundPhase::Challenged);
+        assert_eq!(history[0].reached_phase, RoundPhase::Attesting);
+        let state = Aggregation::rounds(task).unwrap();
+        assert_eq!(state.attempt, 2);
+        assert_eq!(state.phase, RoundPhase::Open);
+        assert_eq!(state.leader, other_aggregator(leader));
+
+        // Wrong-aggregate tier: 30% of the 5_000 bond, and eviction.
+        assert_eq!(aggregator_bond(leader), 3_500);
+        assert!(!aggregator_listed(leader));
+        assert!(aggregator_listed(other_aggregator(leader)));
+        assert!(Aggregation::attestation_votes(task).is_empty());
+    });
+}
+
+#[test]
+fn attestation_deadline_without_quorum_challenges_with_withholding_slash() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (leader, hash) = run_round_to_attesting(task);
+
+        // One lonely approval: no quorum.
+        assert_ok!(Aggregation::attest_round(
+            RuntimeOrigin::signed(101),
+            task,
+            hash,
+            true
+        ));
+
+        // Attesting deadline passes -> crank archives the attempt as
+        // Challenged (not TimedOut) with the small withholding slash.
+        System::set_block_number(60);
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let history = Aggregation::attempt_history(task, 1);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].final_phase, RoundPhase::Challenged);
+        assert_eq!(history[0].reached_phase, RoundPhase::Attesting);
+        // 2% of 5_000 = 100.
+        assert_eq!(aggregator_bond(leader), 4_900);
+        // Withholding does not evict.
+        assert!(aggregator_listed(leader));
+        // Votes cleared for the new attempt.
+        assert!(Aggregation::attestation_votes(task).is_empty());
+    });
+}
+
+#[test]
+fn attest_rejects_non_member_duplicate_and_wrong_hash() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (_leader, hash) = run_round_to_attesting(task);
+
+        assert_noop!(
+            Aggregation::attest_round(RuntimeOrigin::signed(ANYONE), task, hash, true),
+            crate::Error::<Test>::NotCommitteeMember,
+        );
+        assert_noop!(
+            Aggregation::attest_round(RuntimeOrigin::signed(101), task, [9u8; 32], true),
+            crate::Error::<Test>::ProposalHashMismatch,
+        );
+        assert_ok!(Aggregation::attest_round(
+            RuntimeOrigin::signed(101),
+            task,
+            hash,
+            true
+        ));
+        assert_noop!(
+            Aggregation::attest_round(RuntimeOrigin::signed(101), task, hash, false),
+            crate::Error::<Test>::DuplicateAttestation,
+        );
+    });
+}
+
+#[test]
+fn attest_vote_bound_to_proposal_is_invalid_after_rotation() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (_leader, old_hash) = run_round_to_attesting(task);
+
+        // The attempt times out; a new attempt reproposes an identical
+        // payload — but the RoundContext (attempt) changed, so the old
+        // proposal hash no longer verifies.
+        System::set_block_number(60);
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (_leader2, new_hash) = run_round_to_attesting(task);
+        assert_ne!(old_hash, new_hash);
+        assert_noop!(
+            Aggregation::attest_round(RuntimeOrigin::signed(101), task, old_hash, true),
+            crate::Error::<Test>::ProposalHashMismatch,
+        );
+        assert_ok!(Aggregation::attest_round(
+            RuntimeOrigin::signed(101),
+            task,
+            new_hash,
+            true
+        ));
+    });
+}
+
+#[test]
+fn attest_round_requires_attesting_phase() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        assert_noop!(
+            Aggregation::attest_round(RuntimeOrigin::signed(101), task, [0u8; 32], true),
+            crate::Error::<Test>::PhaseMismatch,
+        );
+    });
+}
+
+#[test]
+fn conflicting_proposal_challenge_slashes_and_evicts() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (leader, stored_hash) = run_round_to_attesting(task);
+
+        let alternative = [0xABu8; 32];
+        assert_ne!(alternative, stored_hash);
+
+        // A signature by someone other than the leader is rejected.
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::ConflictingProposal {
+                    alternative_proposal_hash: alternative,
+                    signature: mock_signature(other_aggregator(leader), &alternative),
+                },
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+        // "Alternative" equal to the stored proposal is not a conflict.
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::ConflictingProposal {
+                    alternative_proposal_hash: stored_hash,
+                    signature: mock_signature(leader, &stored_hash),
+                },
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
+        // Valid leader-signed conflicting proposal: 30% slash + eviction,
+        // and the live Attesting attempt is archived as Challenged.
+        assert_ok!(Aggregation::submit_round_challenge(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            crate::RoundChallengeEvidence::ConflictingProposal {
+                alternative_proposal_hash: alternative,
+                signature: mock_signature(leader, &alternative),
+            },
+        ));
+        assert_eq!(aggregator_bond(leader), 3_500);
+        assert!(!aggregator_listed(leader));
+        let history = Aggregation::attempt_history(task, 1);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].final_phase, RoundPhase::Challenged);
+        let state = Aggregation::rounds(task).unwrap();
+        assert_eq!(state.attempt, 2);
+        assert_eq!(state.phase, RoundPhase::Open);
+    });
+}
+
+#[test]
+fn conflicting_proposal_challenge_is_single_shot_per_attempt() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (leader, _hash) = run_round_to_attesting(task);
+        // Finalize first (dev bridge), so the challenge does not retire the
+        // attempt and a second claim would target the same (round, attempt).
+        assert_ok!(Aggregation::finalize_unattested(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+
+        let alternative = [0xCDu8; 32];
+        assert_ok!(Aggregation::submit_round_challenge(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            crate::RoundChallengeEvidence::ConflictingProposal {
+                alternative_proposal_hash: alternative,
+                signature: mock_signature(leader, &alternative),
+            },
+        ));
+        assert_eq!(aggregator_bond(leader), 3_500);
+
+        // A second signed alternative cannot slash the same attempt again.
+        let another = [0xEFu8; 32];
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::ConflictingProposal {
+                    alternative_proposal_hash: another,
+                    signature: mock_signature(leader, &another),
+                },
+            ),
+            crate::Error::<Test>::ChallengeAlreadyClaimed,
+        );
+        assert_eq!(aggregator_bond(leader), 3_500);
+    });
+}
+
+#[test]
+fn omission_challenge_verifies_receipt_and_slashes() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let (leader, _hash) = run_round_to_attesting(task);
+        let state = Aggregation::rounds(task).unwrap();
+
+        // Freeze a participant set that omits worker 2 (worker 1 included).
+        crate::pallet::RoundParticipants::<Test>::insert(
+            task,
+            BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64]).unwrap(),
+        );
+
+        let payload_hash = [0x11u8; 32];
+        let digest = Aggregation::receipt_digest(
+            &2u64,
+            task,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            0,
+            &payload_hash,
+        );
+
+        // Unknown scope byte.
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::SelectiveOmission {
+                    worker: 2,
+                    scope: 7,
+                    index: 0,
+                    payload_hash,
+                    signature: mock_signature(leader, &digest),
+                },
+            ),
+            crate::Error::<Test>::InvalidReceiptScope,
+        );
+        // A worker inside the participant set was not omitted.
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::SelectiveOmission {
+                    worker: 1,
+                    scope: crate::RECEIPT_SCOPE_CHUNK,
+                    index: 0,
+                    payload_hash,
+                    signature: mock_signature(leader, &digest),
+                },
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+        // Receipt signed by a non-leader is rejected.
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::SelectiveOmission {
+                    worker: 2,
+                    scope: crate::RECEIPT_SCOPE_CHUNK,
+                    index: 0,
+                    payload_hash,
+                    signature: mock_signature(other_aggregator(leader), &digest),
+                },
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
+        // Valid leader-signed receipt for an omitted worker: 20% slash,
+        // no eviction.
+        assert_ok!(Aggregation::submit_round_challenge(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            crate::RoundChallengeEvidence::SelectiveOmission {
+                worker: 2,
+                scope: crate::RECEIPT_SCOPE_CHUNK,
+                index: 0,
+                payload_hash,
+                signature: mock_signature(leader, &digest),
+            },
+        ));
+        assert_eq!(aggregator_bond(leader), 4_000);
+        assert!(aggregator_listed(leader));
+
+        // Double-jeopardy guard: the same omission cannot slash twice.
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::SelectiveOmission {
+                    worker: 2,
+                    scope: crate::RECEIPT_SCOPE_CHUNK,
+                    index: 0,
+                    payload_hash,
+                    signature: mock_signature(leader, &digest),
+                },
+            ),
+            crate::Error::<Test>::ChallengeAlreadyClaimed,
+        );
+        assert_eq!(aggregator_bond(leader), 4_000);
+    });
+}
+
+#[test]
+fn withholding_slash_accumulates_per_timeout() {
+    new_test_ext().execute_with(|| {
+        // Bespoke fixture with a SINGLE bonded aggregator so every rotated
+        // attempt lands on the same leader and the 2% slashes accumulate.
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            48,
+            2_000,
+            9_500,
+            2,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            task_params(VerificationProfile::V2Sketch),
+            BUDGET,
+        ));
+        let task = TaskRegistry::next_task_id() - 1;
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), task));
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(AGG_A),
+            None
+        ));
+
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        assert_eq!(aggregator_bond(AGG_A), 5_000);
+
+        // Two consecutive timeouts: 2% of the REMAINING bond each time.
+        System::set_block_number(20);
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        assert_eq!(aggregator_bond(AGG_A), 4_900);
+        System::set_block_number(40);
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        assert_eq!(aggregator_bond(AGG_A), 4_802);
+        // Withholding never evicts.
+        assert!(aggregator_listed(AGG_A));
+    });
+}
+
+#[test]
+fn m4_digest_layouts_match_python_golden_vectors() {
+    // Locks the documented byte layouts of the M4 digests to the Python
+    // twins (fl/flchain_fl/receipts.py; golden hex from
+    // fl/tests/test_receipts.py). The pallet functions are generic over
+    // AccountId (SCALE-encoded), so the AccountId32 case is reconstructed
+    // manually here with the same layout the pallet uses, plus an equality
+    // check tying the pallet fn itself to that layout for the mock account
+    // type.
+    use codec::Encode;
+    use sp_io::hashing::blake2_256;
+
+    // --- receipt digest ---------------------------------------------------
+    let worker32: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let mut preimage = Vec::new();
+    preimage.extend_from_slice(crate::RECEIPT_DOMAIN);
+    preimage.extend_from_slice(&worker32); // AccountId32.encode() == raw bytes
+    preimage.extend_from_slice(&7u64.encode());
+    preimage.extend_from_slice(&3u32.encode());
+    preimage.extend_from_slice(&2u32.encode());
+    preimage.push(crate::RECEIPT_SCOPE_CHUNK);
+    preimage.extend_from_slice(&5u32.encode());
+    preimage.extend_from_slice(&[0xAAu8; 32]);
+    assert_eq!(
+        hex_string(&blake2_256(&preimage)),
+        "2a07e144eb135f69e03a47d18e4d82930b81045a31a9dc7dc4a08461326e2acf",
+    );
+    // The pallet fn follows the identical layout for the mock u64 account.
+    let mut mock_preimage = Vec::new();
+    mock_preimage.extend_from_slice(crate::RECEIPT_DOMAIN);
+    mock_preimage.extend_from_slice(&9u64.encode());
+    mock_preimage.extend_from_slice(&7u64.encode());
+    mock_preimage.extend_from_slice(&3u32.encode());
+    mock_preimage.extend_from_slice(&2u32.encode());
+    mock_preimage.push(crate::RECEIPT_SCOPE_CHUNK);
+    mock_preimage.extend_from_slice(&5u32.encode());
+    mock_preimage.extend_from_slice(&[0xAAu8; 32]);
+    assert_eq!(
+        Aggregation::receipt_digest(&9u64, 7, 3, 2, crate::RECEIPT_SCOPE_CHUNK, 5, &[0xAAu8; 32]),
+        blake2_256(&mock_preimage),
+    );
+
+    // --- proposal binding hash ---------------------------------------------
+    let mut proposal_preimage = Vec::new();
+    proposal_preimage.extend_from_slice(crate::PROPOSAL_BINDING_DOMAIN);
+    proposal_preimage.extend_from_slice(&[1u8; 32]); // round ctx hash
+    proposal_preimage.extend_from_slice(&[2u8; 32]); // participant root
+    proposal_preimage.extend_from_slice(&[3u8; 32]); // transcript root
+    proposal_preimage.extend_from_slice(&[4u8; 32]); // aggregate sketch hash
+    proposal_preimage.extend_from_slice(&blake2_256(b"bafy-checkpoint"));
+    proposal_preimage.extend_from_slice(&[5u8; 32]); // da manifest hash
+    assert_eq!(
+        hex_string(&blake2_256(&proposal_preimage)),
+        "8d6bf5a10fa7e2ef16ad80060e90f53a11e3c43c1b7bdfdd88b3c86f8f21a92f",
+    );
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

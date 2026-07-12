@@ -1,0 +1,208 @@
+"""Per-validator round-verifier sidecar (M4).
+
+Each validator runs one verifier daemon (scripts/verifier_loop.py) with its
+OWN delegate key (``CHAIN_SIGNER_URI``). For every aggregation round in
+``Attesting`` the verifier recomputes what is checkable from ON-CHAIN data
+alone and casts an ``attest_round`` vote bound to the proposal's canonical
+binding hash. ``ceil(2c/3)`` matching votes finalize (or challenge) the
+round on-chain, replacing the ``finalize_unattested`` dev bridge.
+
+Verdict dimensions (spec 13 — what the chain lets an independent party
+recompute today):
+
+* ``sketch``           — VERIFIABLE for V2.1 rounds: the aggregate sketch is
+  recomputed as the wrapping-i128 elementwise sum of the frozen
+  participants' verified ``RoundOpenings`` contributions and hashed
+  (``flchain_fl.sketch.aggregate_sketch_hash``); it must equal the
+  proposal's ``aggregate_sketch_hash``. This is the same computation the
+  chain itself performs in ``propose_aggregate``, re-executed independently.
+* ``participant_root`` — ADVISORY: the canonical chain-side derivation
+  (sha256 over the frozen participant accounts, see
+  ``participant_root_from_accounts``) is compared, but legacy aggregators
+  derive their ``participant_root`` from gRPC worker-id strings, so a
+  mismatch alone is NOT proof of misbehaviour and never triggers a
+  rejection by itself.
+* ``transcript_root``  — NOT CHECKABLE from chain data (requires the
+  off-chain transcript / DA layer — Phase 6); always reported unverified.
+
+Voting policy: approve iff every VERIFIABLE dimension passed; reject iff a
+verifiable dimension FAILED; abstain (no vote) when nothing was verifiable
+(e.g. legacy V2.0 rounds without on-chain openings — those still need the
+dev bridge or a Phase 6 DA-backed verifier).
+
+Import policy: standard library + the dependency-light ``sketch`` /
+``receipts`` modules only (same rule as ``round_watchdog.py``), so the
+module unit-tests on hosts without torch / grpc / substrate-interface. The
+chain client is injected by the caller.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from .sketch import aggregate_sketch_hash, wrap_i128
+
+__all__ = [
+    "VerifierVerdict",
+    "RoundVerifier",
+    "participant_root_from_accounts",
+]
+
+#: Domain prefix of the canonical chain-side participant root (sha256 over
+#: the frozen participant ACCOUNTS). Deliberately the same prefix the
+#: aggregator uses over worker-id strings so a chain-aware aggregator can
+#: emit a chain-verifiable participant_root without a new domain.
+PARTICIPANT_SET_DOMAIN = b"flchain-v2-participant-set-v1"
+
+
+def participant_root_from_accounts(accounts: list[str]) -> bytes:
+    """Canonical participant root over the frozen on-chain participant set:
+    ``sha256(domain ‖ (len(acc) u32 BE ‖ acc-utf8)...)`` in storage order."""
+    hasher = hashlib.sha256()
+    hasher.update(PARTICIPANT_SET_DOMAIN)
+    for account in accounts:
+        encoded = str(account).encode()
+        hasher.update(len(encoded).to_bytes(4, "big"))
+        hasher.update(encoded)
+    return hasher.digest()
+
+
+@dataclass(slots=True)
+class VerifierVerdict:
+    """Outcome of one round check. ``approve is None`` = abstain."""
+
+    task_id: int
+    round_id: int
+    attempt: int
+    proposal_hash: bytes
+    approve: bool | None
+    #: dimension -> "ok" | "mismatch" | "unverified"
+    dimensions: dict[str, str] = field(default_factory=dict)
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "task_id": self.task_id,
+                "round_id": self.round_id,
+                "attempt": self.attempt,
+                "proposal_hash": self.proposal_hash.hex(),
+                "approve": self.approve,
+                "dimensions": self.dimensions,
+            },
+            sort_keys=True,
+        )
+
+
+class RoundVerifier:
+    """Checks one task's current Attesting round and votes on it.
+
+    ``chain`` must provide ``get_round``, ``get_round_participants``,
+    ``get_round_openings``, ``get_proposal_binding_hash`` and
+    ``attest_round`` (both ``SubstrateRPCClient`` and
+    ``InMemoryChainClient`` do)."""
+
+    def __init__(self, chain: Any, task_id: int) -> None:
+        self._chain = chain
+        self._task_id = int(task_id)
+        # (round_id, attempt) already voted on — idempotent across passes.
+        self._voted: set[tuple[int, int]] = set()
+
+    def check_round(self) -> VerifierVerdict | None:
+        """Recompute the checkable dimensions for the current round. Returns
+        ``None`` when the round is not in ``Attesting`` (nothing to do)."""
+        state = self._chain.get_round(self._task_id)
+        if not state or state.get("phase") != "Attesting" or not state.get("proposal"):
+            return None
+        round_id = int(state["round_id"])
+        attempt = int(state["attempt"])
+        proposal = dict(state["proposal"])
+        proposal_hash = bytes(self._chain.get_proposal_binding_hash(self._task_id))
+
+        dimensions: dict[str, str] = {"transcript_root": "unverified"}
+
+        participants = list(self._chain.get_round_participants(self._task_id))
+        openings = dict(self._chain.get_round_openings(self._task_id))
+
+        # --- sketch dimension (the strong, chain-recomputable one) --------
+        if participants:
+            total: list[int] | None = []
+            for account in participants:
+                record = openings.get(str(account))
+                if record is None or (
+                    int(record.get("round_id", round_id)) != round_id
+                    or int(record.get("attempt", attempt)) != attempt
+                ):
+                    total = None
+                    break
+                sketch = [int(value) for value in record.get("sketch", [])]
+                if not total:
+                    total = list(sketch)
+                elif len(total) != len(sketch):
+                    total = None
+                    break
+                else:
+                    total = [wrap_i128(a + b) for a, b in zip(total, sketch)]
+            if total:
+                expected = aggregate_sketch_hash(total)
+                declared = _as_bytes32(proposal.get("aggregate_sketch_hash"))
+                dimensions["sketch"] = "ok" if expected == declared else "mismatch"
+            else:
+                dimensions["sketch"] = "unverified"
+        else:
+            # Legacy V2.0 rounds (or pre-close_openings proposals): no
+            # frozen on-chain participant set, nothing to recompute.
+            dimensions["sketch"] = "unverified"
+
+        # --- participant_root dimension (advisory only) --------------------
+        if participants:
+            canonical = participant_root_from_accounts(participants)
+            declared = _as_bytes32(proposal.get("participant_root"))
+            dimensions["participant_root"] = (
+                "ok" if canonical == declared else "unverified"
+            )
+        else:
+            dimensions["participant_root"] = "unverified"
+
+        verified = [value for value in dimensions.values() if value != "unverified"]
+        if not verified:
+            approve: bool | None = None  # abstain
+        else:
+            approve = all(value == "ok" for value in verified)
+        return VerifierVerdict(
+            task_id=self._task_id,
+            round_id=round_id,
+            attempt=attempt,
+            proposal_hash=proposal_hash,
+            approve=approve,
+            dimensions=dimensions,
+        )
+
+    def run_once(self) -> VerifierVerdict | None:
+        """One idempotent pass: check the round and submit the vote (at most
+        once per round attempt; abstentions submit nothing)."""
+        verdict = self.check_round()
+        if verdict is None or verdict.approve is None:
+            return verdict
+        key = (verdict.round_id, verdict.attempt)
+        if key in self._voted:
+            return verdict
+        self._chain.attest_round(self._task_id, verdict.proposal_hash, verdict.approve)
+        self._voted.add(key)
+        # Bounded memory across long runs.
+        if len(self._voted) > 1024:
+            self._voted = set(sorted(self._voted)[-512:])
+        return verdict
+
+
+def _as_bytes32(value: Any) -> bytes:
+    """Normalize a 32-byte hash from hex string / int list / bytes."""
+    if value is None:
+        return b"\x00" * 32
+    if isinstance(value, str):
+        return bytes.fromhex(value.removeprefix("0x"))
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    return bytes(bytearray(int(b) & 0xFF for b in value))
