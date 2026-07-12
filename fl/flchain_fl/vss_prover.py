@@ -19,6 +19,14 @@ except ImportError:  # pragma: no cover - exercised when the wheel is not instal
 # the on-chain minimum-sigma floor (pallet_fl_pow::Config::MinDpSigmaQuantized).
 DP_SIGMA_QUANT_SCALE = 1_000_000
 
+# Fixed-point scale for the per-sample clipping bound committed in the M7
+# DP policy (``DpPolicyData::clip_norm_quantized`` on-chain).
+DP_CLIP_QUANT_SCALE = 1_000_000
+
+#: Accountant identifier for the RDP moments accountant
+#: (``flchain_fl_pow::DP_ACCOUNTANT_ID_RDP`` on-chain).
+DP_ACCOUNTANT_ID_RDP = 1
+
 
 def quantize_dp_sigma(dp_sigma: float) -> int:
     """Quantize the DP noise multiplier to the fixed-point integer scale used
@@ -26,13 +34,74 @@ def quantize_dp_sigma(dp_sigma: float) -> int:
     return max(0, round(float(dp_sigma) * DP_SIGMA_QUANT_SCALE))
 
 
-def _dp_noise_commitment(dp_noise_seed: bytes, dp_sigma: float) -> str:
-    """Bind the (public) quantized sigma into the DP noise attestation.
+def quantize_dp_clip_norm(clip_norm: float) -> int:
+    """Quantize the per-sample clipping bound to the on-chain fixed-point
+    scale. Clamped to non-negative."""
+    return max(0, round(float(clip_norm) * DP_CLIP_QUANT_SCALE))
 
-    Including ``dp_sigma_quantized`` in the preimage ties the on-chain sigma
-    claim to the attestation, so a worker cannot declare a high sigma on-chain
-    while having actually used a lower one without that mismatch surfacing when
-    the attestation is recomputed during audit re-execution.
+
+@dataclass(slots=True, frozen=True)
+class DpPolicy:
+    """Full DP policy bound into the M7 noise attestation preimage.
+
+    Mirror of the on-chain ``flchain_fl_pow::DpPolicyData``. All fields are
+    committed: a worker that trains under a different policy than it committed
+    fails the attestation recomputation during audit re-execution.
+    """
+
+    #: Poisson subsampling rate q in milli-units (``round(q * 1000)``,
+    #: clamped to [1, 1000] on-chain).
+    sample_rate_milli: int
+    #: Per-sample clipping bound C at :data:`DP_CLIP_QUANT_SCALE`.
+    clip_norm_quantized: int
+    #: Accountant type id (:data:`DP_ACCOUNTANT_ID_RDP`).
+    accountant_id: int = DP_ACCOUNTANT_ID_RDP
+
+    @classmethod
+    def from_floats(
+        cls,
+        *,
+        sample_rate: float,
+        clip_norm: float,
+        accountant_id: int = DP_ACCOUNTANT_ID_RDP,
+    ) -> "DpPolicy":
+        sample_rate_milli = min(1_000, max(1, round(float(sample_rate) * 1_000)))
+        return cls(
+            sample_rate_milli=sample_rate_milli,
+            clip_norm_quantized=quantize_dp_clip_norm(clip_norm),
+            accountant_id=int(accountant_id),
+        )
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "sample_rate_milli": int(self.sample_rate_milli),
+            "clip_norm_quantized": int(self.clip_norm_quantized),
+            "accountant_id": int(self.accountant_id),
+        }
+
+
+def _dp_noise_commitment(
+    dp_noise_seed: bytes, dp_sigma: float, dp_policy: DpPolicy | None = None
+) -> str:
+    """Bind the (public) quantized sigma — and, with an M7 policy, the FULL
+    DP policy — into the DP noise attestation.
+
+    Byte-level preimage spec (SHA-256; documented in docs/PRIVACY.md):
+
+    Legacy (``dp_policy is None``)::
+
+        H( seed ‖ sigma_quantized(8B BE) ‖ ascii("%.6f" % sigma) )
+
+    Policy-bound (M7)::
+
+        H( seed ‖ sigma_quantized(8B BE) ‖ ascii("%.6f" % sigma)
+             ‖ sample_rate_milli(4B BE) ‖ clip_norm_quantized(8B BE)
+             ‖ accountant_id(1B) )
+
+    Including the committed fields in the preimage ties the on-chain claims
+    to the attestation, so a worker cannot declare one policy on-chain while
+    having trained under another without the mismatch surfacing when the
+    attestation is recomputed during audit re-execution.
     """
     sigma_quantized = quantize_dp_sigma(dp_sigma)
     hasher = hashlib.sha256()
@@ -40,24 +109,34 @@ def _dp_noise_commitment(dp_noise_seed: bytes, dp_sigma: float) -> str:
     hasher.update(sigma_quantized.to_bytes(8, "big"))
     # Retain the legacy float-precision component for backwards continuity.
     hasher.update(f"{dp_sigma:.6f}".encode())
+    if dp_policy is not None:
+        hasher.update(int(dp_policy.sample_rate_milli).to_bytes(4, "big"))
+        hasher.update(int(dp_policy.clip_norm_quantized).to_bytes(8, "big"))
+        hasher.update(int(dp_policy.accountant_id).to_bytes(1, "big"))
     return hasher.hexdigest()
 
 
 def verify_dp_noise_commitment(
-    *, dp_noise_seed: bytes, dp_sigma: float, dp_noise_commitment: str | bytes
+    *,
+    dp_noise_seed: bytes,
+    dp_sigma: float,
+    dp_noise_commitment: str | bytes,
+    dp_policy: DpPolicy | None = None,
 ) -> bool:
-    """Recompute the DP noise attestation from a revealed ``(seed, sigma)`` and
-    compare it to the on-chain commitment.
+    """Recompute the DP noise attestation from a revealed ``(seed, sigma[,
+    policy])`` and compare it to the on-chain commitment.
 
     Used by the probabilistic audit path: a worker that committed a high
-    ``dp_sigma_quantized`` on-chain but used a different sigma to generate noise
-    will fail this check, which the auditor flags as an ``AuditFailure``.
+    ``dp_sigma_quantized`` (or a different policy) on-chain but used other
+    values to generate noise will fail this check, which the auditor flags as
+    an ``AuditFailure``. ``dp_policy=None`` verifies a legacy pre-M7
+    attestation.
 
     This is the commitment-binding half of the DP audit re-execution; the full
     check (including the optional gradient-statistic re-execution) is available
     via ``flchain_fl.dp_audit.audit_dp_attestation``.
     """
-    expected = _dp_noise_commitment(dp_noise_seed, dp_sigma)
+    expected = _dp_noise_commitment(dp_noise_seed, dp_sigma, dp_policy)
     actual = (
         dp_noise_commitment.hex()
         if isinstance(dp_noise_commitment, (bytes, bytearray))
@@ -262,6 +341,37 @@ def load_public_params(path: str) -> PublicParams:
         return PublicParams.from_dict(json.load(handle))
 
 
+def load_public_params_with_ceremony(
+    path: str,
+) -> tuple[PublicParams, dict[str, Any] | None]:
+    """Load params plus the optional M7 ``ceremony`` block (spec 16).
+
+    Returns ``(params, ceremony)`` where ``ceremony`` is the embedded
+    ``{"transcript_hash": hex, "params_id": hex, ...}`` binding written by
+    ``scripts/gen_params.py --ceremony-transcript``, verified against the
+    loaded parameters (the ceremony ``params_id`` must be derivable from the
+    stored ``transcript_hash`` and the parameter fields), or ``None`` for
+    legacy/demo files.
+    """
+    import json
+
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    params = PublicParams.from_dict(data)
+    ceremony = data.get("ceremony")
+    if ceremony is None:
+        return params, None
+    from .ceremony import params_ceremony_id
+
+    transcript_hash = bytes.fromhex(str(ceremony["transcript_hash"]))
+    expected_id = params_ceremony_id(params, transcript_hash)
+    if expected_id.hex() != str(ceremony["params_id"]).lower():
+        raise ValueError(
+            "ceremony params_id does not bind these parameters to the recorded transcript"
+        )
+    return params, dict(ceremony)
+
+
 @dataclass(slots=True)
 class VSSConfig:
     quantization_bits: int = 16
@@ -333,6 +443,9 @@ class CommitmentBundle:
     backend: str = "python"
     vss_bundle: dict[str, Any] | None = None
     proof_context: ProofContext | None = None
+    #: M7 committed DP policy bound into ``dp_noise_commitment`` (None =
+    #: legacy attestation preimage).
+    dp_policy: DpPolicy | None = None
 
     def verify(self, params: PublicParams) -> bool:
         if self.vss_bundle is not None:
@@ -445,6 +558,7 @@ class VSSProver:
         dp_noise_seed: bytes,
         dp_sigma: float,
         proof_context: ProofContext | None = None,
+        dp_policy: DpPolicy | None = None,
     ) -> CommitmentBundle:
         quantized_norm = self._quantize_and_validate_gradient_norm(gradient_norm)
         if proof_context is not None and proof_context.shard_index != shard_index:
@@ -457,6 +571,7 @@ class VSSProver:
                 dp_noise_seed=dp_noise_seed,
                 dp_sigma=dp_sigma,
                 proof_context=proof_context,
+                dp_policy=dp_policy,
             )
         if _rust_vss_required():
             raise RuntimeError(
@@ -518,7 +633,7 @@ class VSSProver:
             response_zk=blind_k + mod_challenge * quotient,
             response_zr=blind_r + mod_challenge * randomness,
         )
-        dp_noise_commitment = _dp_noise_commitment(dp_noise_seed, dp_sigma)
+        dp_noise_commitment = _dp_noise_commitment(dp_noise_seed, dp_sigma, dp_policy)
 
         return CommitmentBundle(
             quantized_norm=quantized_norm,
@@ -531,6 +646,7 @@ class VSSProver:
             shard_index=shard_index,
             dp_sigma_quantized=quantize_dp_sigma(dp_sigma),
             proof_context=proof_context,
+            dp_policy=dp_policy,
         )
 
     def _commit_and_prove_with_rust_backend(
@@ -541,6 +657,7 @@ class VSSProver:
         dp_noise_seed: bytes,
         dp_sigma: float,
         proof_context: ProofContext | None,
+        dp_policy: DpPolicy | None = None,
     ) -> CommitmentBundle:
         if _rust_privacy is None:
             raise ImportError(
@@ -558,7 +675,7 @@ class VSSProver:
             seed,
             context,
         )
-        dp_noise_commitment = _dp_noise_commitment(dp_noise_seed, dp_sigma)
+        dp_noise_commitment = _dp_noise_commitment(dp_noise_seed, dp_sigma, dp_policy)
 
         return CommitmentBundle(
             quantized_norm=quantized_norm,
@@ -573,6 +690,7 @@ class VSSProver:
             backend="rust",
             vss_bundle=bundle,
             proof_context=proof_context,
+            dp_policy=dp_policy,
         )
 
 

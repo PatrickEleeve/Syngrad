@@ -169,7 +169,7 @@ pub mod pallet {
     use flchain_task_registry::{TaskId, TaskStatus, VerificationProfile};
     use frame_support::{pallet_prelude::*, weights::Weight};
     use frame_system::pallet_prelude::*;
-    use sp_runtime::traits::{One, SaturatedConversion, Saturating, Zero};
+    use sp_runtime::traits::{SaturatedConversion, Saturating, Zero};
     use sp_std::vec::Vec;
 
     use super::{
@@ -213,6 +213,24 @@ pub mod pallet {
         /// and attempt history may be pruned permissionlessly.
         #[pallet::constant]
         type RetentionRounds: Get<u32>;
+
+        /// Finality lag (in blocks) of the block hash that seeds round
+        /// randomness (M7, closes the M2 TODO). `finalize_seed` derives its
+        /// entropy from the hash of the block `SeedFinalityLagBlocks` below
+        /// the current head instead of the freshest hashes: with GRANDPA
+        /// running, a block that many slots deep is virtually always final,
+        /// so the entropy block can no longer be replaced by a short reorg
+        /// and the head author cannot choose it in the same breath as
+        /// including the `finalize_seed` extrinsic.
+        ///
+        /// Residual trust (documented honestly): the runtime has no on-chain
+        /// view of the GRANDPA-finalized head, so this is a heuristic depth,
+        /// not a finality proof — `lag` consecutive colluding block authors
+        /// (or a >lag-deep reorg while finality is stalled) can still grind
+        /// the seed. Must stay well under the runtime's `BlockHashCount`.
+        /// Treated as at least 1.
+        #[pallet::constant]
+        type SeedFinalityLagBlocks: Get<u32>;
 
         /// Whether `finalize_unattested` is available (genesis-overridable
         /// via [`AllowUnattested`]). TEMPORARY Phase-2 bridge: Phase 4
@@ -838,15 +856,13 @@ pub mod pallet {
         /// Leader-only: fix the round randomness
         /// (`CommitClosed` → `SeedFinalized`).
         ///
-        /// The seed is derived from recent block hashes folded with the
-        /// round-attempt domain.
-        ///
-        /// TODO(M2 follow-up): source the entropy from a finality-gated
-        /// (GRANDPA-finalized) block hash instead of best-effort recent
-        /// hashes; the runtime currently has no on-chain view of the
-        /// finalized head, so a colluding string of block authors can bias
-        /// this seed (same residual trust as fl-pow's audit entropy — see
-        /// docs/CONSENSUS.md).
+        /// M7: the seed entropy comes from the block hash
+        /// `SeedFinalityLagBlocks` below the current head — deep enough to
+        /// be GRANDPA-final in normal operation — folded with the canonical
+        /// `RoundContext` of the current attempt (see `derive_round_seed`
+        /// for the exact domain). Residual trust: the lag is a heuristic
+        /// finality depth, not an on-chain finality proof (see the
+        /// `SeedFinalityLagBlocks` docs and docs/CONSENSUS.md).
         #[pallet::call_index(2)]
         #[pallet::weight(Weight::from_parts(20_000, 0))]
         pub fn finalize_seed(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
@@ -2052,28 +2068,40 @@ pub mod pallet {
             }
         }
 
-        /// Best-effort round randomness: fold the parent hash and the two
-        /// preceding block hashes with the round-attempt domain.
+        /// Finality-gated round randomness (M7, closes the M2 TODO):
         ///
-        /// TODO(M2 follow-up): replace with a finality-gated source once the
-        /// runtime can observe the GRANDPA-finalized head (see
-        /// `finalize_seed` docs).
+        /// ```text
+        /// seed = blake2_256(SCALE(
+        ///     "FLCHAIN-ROUND-SEED-V2",
+        ///     FL_PROTOCOL_VERSION,
+        ///     task_id, round_id, attempt,
+        ///     RoundContext::hash(shard 0),     // full round domain
+        ///     block_hash(now - max(SeedFinalityLagBlocks, 1)),
+        /// ))
+        /// ```
+        ///
+        /// The entropy block is `SeedFinalityLagBlocks` deep, so with GRANDPA
+        /// live it is (heuristically) final and cannot be swapped by the
+        /// author who includes `finalize_seed`. Folding the `RoundContext`
+        /// binds the seed to protocol version, genesis hash, model hash,
+        /// params id and verification profile in addition to the
+        /// task/round/attempt triple. Deterministic given chain state.
         fn derive_round_seed(task_id: TaskId, round_id: RoundId, attempt: u32) -> [u8; 32] {
             let current = <frame_system::Pallet<T>>::block_number();
-            let mut preimage: Vec<u8> = Vec::new();
-            let mut height = current;
-            for _ in 0..3u32 {
-                height = height.saturating_sub(One::one());
-                let hash = <frame_system::Pallet<T>>::block_hash(height);
-                preimage.extend_from_slice(hash.as_ref());
-            }
+            let lag: BlockNumberFor<T> = T::SeedFinalityLagBlocks::get().max(1).into();
+            let height = current.saturating_sub(lag);
+            let lagged_hash = <frame_system::Pallet<T>>::block_hash(height);
+            let ctx_hash = Self::round_context(task_id, 0)
+                .map(|ctx| ctx.hash())
+                .unwrap_or_default();
             (
-                b"FLCHAIN-ROUND-SEED-V1".as_slice(),
+                b"FLCHAIN-ROUND-SEED-V2".as_slice(),
                 T::FlProtocolVersion::get(),
                 task_id,
                 round_id,
                 attempt,
-                preimage,
+                ctx_hash,
+                lagged_hash.as_ref().to_vec(),
             )
                 .using_encoded(sp_io::hashing::blake2_256)
         }

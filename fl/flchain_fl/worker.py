@@ -30,7 +30,7 @@ from .chain_client import InMemoryChainClient, SubstrateRPCClient
 from .chain_client import _params_id_from_public_params
 from .config import FLConfig
 from .data_loader import TorchDataLoader
-from .dp import DifferentialPrivacy, RDPAccountant
+from .dp import DifferentialPrivacy, RDPAccountant, derive_dp_noise_seed
 from .gradient_quantizer import quantize_vector
 from .model_vector import flatten_state
 from .round_watchdog import RoundWatchdog
@@ -48,7 +48,14 @@ from .sketch import (
     encode_int_vector,
 )
 from .trainer import LocalTrainer, TrainerConfig, TrainResult
-from .vss_prover import CommitmentBundle, ProofContext, PublicParams, VSSConfig, VSSProver
+from .vss_prover import (
+    CommitmentBundle,
+    DpPolicy,
+    ProofContext,
+    PublicParams,
+    VSSConfig,
+    VSSProver,
+)
 
 try:
     import grpc
@@ -929,7 +936,19 @@ class FLWorker:
             max_gradient_norm=config.privacy.max_gradient_norm,
             sigma=config.privacy.dp_sigma,
         )
-        self.dp_accountant = RDPAccountant()
+        # M7: optional accountant persistence — reported epsilon stays
+        # monotone across worker restarts / retries (state file is reloaded
+        # via the conservative elementwise-max merge in load_state_dict).
+        self._dp_state_file = os.getenv("FLCHAIN_DP_STATE_FILE") or None
+        if self._dp_state_file:
+            self.dp_accountant = RDPAccountant.load_state(self._dp_state_file)
+        else:
+            self.dp_accountant = RDPAccountant()
+        # M7: the FULL DP policy committed into every noise attestation.
+        self.dp_policy = DpPolicy.from_floats(
+            sample_rate=config.privacy.dp_sampling_rate,
+            clip_norm=config.privacy.max_gradient_norm,
+        )
         self.params = PublicParams.demo(config.privacy.crt_primes)
         self._vrf_keypair = _generate_vrf_keypair()
         vrf_pub = self._vrf_keypair[0] if sr25519 is not None else None
@@ -978,7 +997,34 @@ class FLWorker:
             sigma=self.config.privacy.dp_sigma,
             sampling_rate=self.config.privacy.dp_sampling_rate,
         )
+        if self._dp_state_file:
+            self.dp_accountant.save_state(self._dp_state_file)
         return projected_epsilon
+
+    def _current_round_seed(self) -> bytes:
+        """Best-effort fetch of the on-chain round seed for DP seed mixing.
+
+        Returns 32 zero bytes when no round/seed exists yet (V1 tasks, round
+        not yet `SeedFinalized`, or clients without round support) — the
+        derived seed then still carries the fresh worker entropy.
+        """
+        try:
+            state = self.chain_client.get_round(self.config.chain.task_id)
+        except Exception:
+            return bytes(32)
+        seed = (state or {}).get("seed")
+        if seed is None:
+            return bytes(32)
+        try:
+            if isinstance(seed, str):
+                raw = bytes.fromhex(seed[2:] if seed.startswith("0x") else seed)
+            elif isinstance(seed, (list, tuple)):
+                raw = bytes(seed)
+            else:
+                raw = bytes(seed)
+        except (ValueError, TypeError):
+            return bytes(32)
+        return raw[:32].ljust(32, bytes(1)) if raw else bytes(32)
 
     def process_round(
         self,
@@ -992,13 +1038,25 @@ class FLWorker:
         v2_update: dict[str, Any] | None = None,
     ) -> WorkerResult:
         self._record_privacy_spend()
-        privatized_norm, dp_seed = self.dp.privatize_norm(gradient_norm)
+        # M7: mix fresh worker entropy with the on-chain round seed so noise
+        # cannot be pre-ground before the chain fixes the round randomness;
+        # the derived seed is still what the attestation commits to (and is
+        # revealed on audit), so audit reproducibility is unchanged.
+        dp_seed = derive_dp_noise_seed(
+            secrets.token_bytes(32),
+            self._current_round_seed(),
+            task_id=self.config.chain.task_id,
+            epoch=epoch,
+            shard_index=shard_index,
+        )
+        privatized_norm, dp_seed = self.dp.privatize_norm(gradient_norm, seed=dp_seed)
         # Retain the DP audit material so this worker can answer a
         # probabilistic audit for this commitment (see flchain_fl.settlement).
         clipped_norm = max(0.0, min(gradient_norm, self.dp.max_gradient_norm))
         self.audit_reveals[(self.config.chain.task_id, epoch, shard_index)] = {
             "dp_noise_seed": dp_seed,
             "dp_sigma": self.config.privacy.dp_sigma,
+            "dp_policy": self.dp_policy.as_dict(),
             "claimed_privatized_norm": privatized_norm,
             "reexecuted_clipped_norm": clipped_norm,
             "max_gradient_norm": self.dp.max_gradient_norm,
@@ -1018,6 +1076,7 @@ class FLWorker:
             dp_noise_seed=dp_seed,
             dp_sigma=self.config.privacy.dp_sigma,
             proof_context=proof_context,
+            dp_policy=self.dp_policy,
         )
         reveal = self.audit_reveals.get(
             (self.config.chain.task_id, epoch, shard_index)
@@ -1037,6 +1096,7 @@ class FLWorker:
             "bundle": bundle,
             "dp_noise_commitment": bundle.dp_noise_commitment,
             "dp_sigma_quantized": bundle.dp_sigma_quantized,
+            "dp_policy": self.dp_policy.as_dict(),
             "model_hash": self.config.chain.model_hash,
             **(v2_update.get("commitment_metadata", {}) if v2_update else {}),
         }

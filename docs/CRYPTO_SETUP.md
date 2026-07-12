@@ -40,6 +40,83 @@ RSA modulus `N`.
   `RSA_SETUP_TRANSCRIPT_PATH`, `USE_RUST_VSS=1`, and rejects the Python VSS
   fallback, legacy VSS admission, and insecure dropout unmasking.
 
+## M7 (spec 16): On-Chain Ceremony-Transcript Binding
+
+Since spec 16, `FlPow::set_public_params(task, params, transcript_hash)`
+carries a 32-byte `transcript_hash`, and production chains
+(`AllowDemoParams = false`) reject any payload whose `params_id` is not
+derived from it. Demo chains are exempt (dev behavior unchanged: all-zero
+hash accepted).
+
+### Transcript format (`flchain-ceremony-transcript-v1`)
+
+Canonical JSON object produced by
+`scripts/gen_params.py --ceremony-transcript <path>` (builder:
+`flchain_fl.ceremony.build_ceremony_transcript`):
+
+```json
+{
+  "schema": "flchain-ceremony-transcript-v1",
+  "version": 1,
+  "participants": ["operator-a", "operator-b"],
+  "generation_method": "single-party-rust-osrng",
+  "modulus_bits": 2048,
+  "attestations": ["<hex prime-generation commitment hashes>"],
+  "public_params": {
+    "rsa_modulus": "<hex>", "generator_g": "<hex>", "generator_h": "<hex>",
+    "lift_prime": 53, "crt_primes": [59, 61, 67, 71],
+    "threshold": 2, "randomness_bound_l": 123
+  },
+  "created_at": "<ISO 8601, NOT hashed>",
+  "transcript_hash": "<derived, NOT hashed>",
+  "params_id": "<derived, NOT hashed>"
+}
+```
+
+### Byte-level derivation (Rust `flchain_fl_pow::ceremony_params_id` ==
+Python `flchain_fl.ceremony.ceremony_params_id`)
+
+```text
+canonical_bytes = UTF-8( json.dumps(transcript minus
+                    {transcript_hash, params_id, created_at},
+                    sort_keys=True, separators=(",", ":")) )
+transcript_hash = blake2b-256(canonical_bytes)
+
+params_id = blake2b-256(
+    "FLCHAIN-PARAMS-V1"            # 17 raw domain bytes, no length prefix
+    ‖ transcript_hash              # 32 bytes
+    ‖ modulus_bits        (u32, 4B big-endian)   # bit length of N
+    ‖ lift_prime          (u64, 8B big-endian)
+    ‖ threshold           (u16, 2B big-endian)
+    ‖ randomness_bound_l  (u64, 8B big-endian)
+)
+```
+
+On-chain rule (`validate_public_params_payload`, `AllowDemoParams = false`):
+`transcript_hash != [0u8; 32]` AND `payload.params_id ==
+ceremony_params_id(transcript_hash, N.bits(), payload.lift_prime,
+payload.threshold, payload.randomness_bound_l)`, else
+`CeremonyBindingInvalid`. For V2 tasks, `sketch_config.params_id` must carry
+the same ceremony-bound id (existing `ParamsIdMismatch` check).
+
+What this binds: the on-chain group parameters become publicly attributable
+to exactly one published transcript. What it does NOT prove: that the
+ceremony itself was honest or multi-party — that remains an off-chain
+governance fact (publish the transcript; validate it with
+`scripts/verify_rsa_ceremony.py`). Cross-language golden vectors:
+`fl/tests/test_ceremony.py` / `chain/pallets/fl-pow/src/tests.rs`.
+
+### Distributed generation (documented future work)
+
+Boneh-Franklin distributed RSA key generation (MPC — no party ever learns
+the factorization) is the target production `generation_method`
+(`"boneh-franklin-mpc"`); the transcript's `participants` +
+`attestations` fields are shaped to record each party's share commitments.
+It is NOT implemented in this repository; until it lands, production
+deployments must use an externally run multi-party ceremony and record it in
+this transcript format. Class groups (transparent setup) remain the
+long-term replacement.
+
 ## Minimum Production Ceremony Record
 
 Before a production task accepts commitments, publish a setup record containing:

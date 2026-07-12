@@ -2,11 +2,55 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import math
+import os
 import secrets
 
 # Width of the genuine random DP noise seed committed on-chain.
 DP_SEED_BYTES = 32
+
+#: Domain-separation label for the M7 chain-mixed DP noise seed derivation.
+DP_SEED_DOMAIN = b"flchain-dp-seed-v1"
+
+
+def derive_dp_noise_seed(
+    local_entropy: bytes,
+    round_seed: bytes,
+    *,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+) -> bytes:
+    """Mix worker randomness with chain randomness into the DP noise seed (M7).
+
+    ::
+
+        seed = SHA-256( b"flchain-dp-seed-v1"
+                        ‖ local_entropy          # >= 32 fresh random bytes
+                        ‖ round_seed             # 32B on-chain round seed
+                        ‖ task_id  (8B BE)
+                        ‖ epoch    (4B BE)
+                        ‖ shard    (2B BE) )
+
+    Rationale: the worker cannot pre-grind a favorable noise sample before
+    the chain fixes the round seed (`finalize_seed` derives it from a
+    finality-lagged block hash), and the chain cannot know the seed because
+    of the worker-local entropy. The audit reveal path is unchanged — the
+    DERIVED seed is what the attestation commits to and what the worker
+    reveals when audited, so reproducibility is preserved while the seed
+    stays unpredictable in advance.
+    """
+    if len(local_entropy) < 16:
+        raise ValueError("local_entropy must supply at least 16 bytes")
+    hasher = hashlib.sha256()
+    hasher.update(DP_SEED_DOMAIN)
+    hasher.update(bytes(local_entropy))
+    hasher.update(bytes(round_seed or b"\x00" * 32))
+    hasher.update(int(task_id).to_bytes(8, "big"))
+    hasher.update(int(epoch).to_bytes(4, "big"))
+    hasher.update(int(shard_index).to_bytes(2, "big"))
+    return hasher.digest()
 
 
 def gaussian_from_seed(seed: bytes, mean: float, std: float) -> float:
@@ -39,17 +83,26 @@ class DifferentialPrivacy:
     def noise_std(self) -> float:
         return self.sigma * max(self.max_gradient_norm, 1e-9)
 
-    def privatize_norm(self, gradient_norm: float) -> tuple[float, bytes]:
+    def privatize_norm(
+        self, gradient_norm: float, *, seed: bytes | None = None
+    ) -> tuple[float, bytes]:
         """Clip the norm and add calibrated Gaussian noise.
 
-        Returns ``(privatized_norm, seed)`` where ``seed`` is a genuine 256-bit
-        random value that DETERMINISTICALLY produced the noise. The on-chain
+        Returns ``(privatized_norm, seed)`` where ``seed`` is a 256-bit value
+        that DETERMINISTICALLY produced the noise. The on-chain
         ``dp_noise_commitment`` is taken over this seed, so the attestation is
         actually reproducible at audit time (unlike the previous low-entropy
         ``H(nonce:clipped:sigma:noise)`` seed derived *from* the noise).
+
+        ``seed=None`` draws a fresh random seed (legacy behavior); M7 workers
+        pass a chain-mixed seed from :func:`derive_dp_noise_seed` so the noise
+        cannot be pre-ground before the round seed is finalized on-chain.
         """
         clipped = max(0.0, min(gradient_norm, self.max_gradient_norm))
-        seed = secrets.token_bytes(DP_SEED_BYTES)
+        if seed is None:
+            seed = secrets.token_bytes(DP_SEED_BYTES)
+        elif len(seed) != DP_SEED_BYTES:
+            raise ValueError(f"seed must be exactly {DP_SEED_BYTES} bytes")
         noise = gaussian_from_seed(seed, 0.0, self.noise_std())
         privatized = max(0.0, clipped + noise)
         return privatized, seed
@@ -348,6 +401,64 @@ class RDPAccountant:
             if candidate < best_epsilon:
                 best_epsilon = candidate
         return best_epsilon
+
+    # ------------------------------------------------------------------
+    # Persistence (M7): monotone state across restart / retry / replay
+    # ------------------------------------------------------------------
+
+    STATE_SCHEMA = "flchain-rdp-accountant-state-v1"
+
+    def state_dict(self) -> dict:
+        """JSON-serializable snapshot of the accountant state."""
+        return {
+            "schema": self.STATE_SCHEMA,
+            "alphas": list(self.alphas),
+            "rdp_epsilons": list(self._rdp_epsilons),
+            "steps": int(self._steps),
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        """Restore accountant state, enforcing monotonicity.
+
+        Privacy spend can only grow: loading a state whose cumulative RDP
+        epsilons (or step count) are LOWER than the current in-memory values
+        at any order is a replay/rollback and is folded conservatively by
+        taking the elementwise maximum. This makes restart, retry and replay
+        of the same persisted state monotone — reported epsilon never
+        decreases (see fl/tests/test_dp_accountant_persistence.py).
+        """
+        if state.get("schema") not in (None, self.STATE_SCHEMA):
+            raise ValueError(f"unsupported accountant state schema: {state.get('schema')!r}")
+        alphas = tuple(float(a) for a in state["alphas"])
+        if alphas != self.alphas:
+            raise ValueError("accountant state has a different alpha order set")
+        loaded = [float(v) for v in state["rdp_epsilons"]]
+        if len(loaded) != len(self._rdp_epsilons):
+            raise ValueError("accountant state has a mismatched epsilon vector")
+        self._rdp_epsilons = [
+            max(current, incoming)
+            for current, incoming in zip(self._rdp_epsilons, loaded)
+        ]
+        self._steps = max(self._steps, int(state.get("steps", 0)))
+
+    def save_state(self, path: str) -> None:
+        """Atomically persist the accountant state to ``path`` (JSON)."""
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump(self.state_dict(), handle)
+        os.replace(tmp_path, path)
+
+    @classmethod
+    def load_state(
+        cls, path: str, alphas: tuple[float, ...] | list[float] = DEFAULT_ALPHAS
+    ) -> "RDPAccountant":
+        """Load a persisted accountant; a missing file yields a fresh one."""
+        accountant = cls(alphas)
+        if not os.path.exists(path):
+            return accountant
+        with open(path, "r", encoding="utf-8") as handle:
+            accountant.load_state_dict(json.load(handle))
+        return accountant
 
     def remaining_budget(self, target_epsilon: float, delta: float) -> float:
         """Return how much epsilon budget remains before reaching *target_epsilon*.

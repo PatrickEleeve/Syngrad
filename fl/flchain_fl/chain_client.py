@@ -612,7 +612,7 @@ class SubstrateRPCClient:
     #: added the `Aggregation.report_round_loss` committee surface; spec 13
     #: changed the SCALE layout of `TaskRegistry.bond_aggregator` and added
     #: the M4 attestation/challenge surface).
-    MIN_SUPPORTED_SPEC_VERSION = 15
+    MIN_SUPPORTED_SPEC_VERSION = 16
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(os.getenv("CHAIN_MIN_SPEC_VERSION", str(self.MIN_SUPPORTED_SPEC_VERSION)))
@@ -772,11 +772,23 @@ class SubstrateRPCClient:
         *,
         randomness_bound_l: int | None = None,
         params_id: bytes | str | None = None,
+        transcript_hash: bytes | str | None = None,
     ) -> str:
+        """Store task public parameters on-chain (spec 16 signature).
+
+        ``transcript_hash`` is the 32-byte blake2b-256 hash of the canonical
+        ceremony transcript (``flchain_fl.ceremony``). Production chains
+        (``AllowDemoParams = false``) require ``params_id`` to equal
+        ``ceremony_params_id(transcript_hash, ...)``; demo chains accept the
+        default all-zero hash.
+        """
         randomness_bound_l = (
             int(randomness_bound_l)
             if randomness_bound_l is not None
             else int(getattr(params, "randomness_bound_l", 1))
+        )
+        transcript_bytes = (
+            _hash32_bytes(transcript_hash) if transcript_hash is not None else b"\x00" * 32
         )
         call = self._substrate.compose_call(
             call_module="FlPow",
@@ -792,6 +804,7 @@ class SubstrateRPCClient:
                     "randomness_bound_l": randomness_bound_l,
                     "params_id": list(_params_id_bytes(params_id, params)),
                 },
+                "transcript_hash": list(transcript_bytes),
             },
         )
         return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
@@ -1674,6 +1687,7 @@ class SubstrateRPCClient:
             ),
             "params_id": list(_hash32_bytes(payload.get("params_id", b"\x00" * 32))),
             "vector_meta": _encode_vector_meta(payload.get("vector_meta")),
+            "dp_policy": _encode_dp_policy(payload.get("dp_policy")),
         }
 
     def _submit_call(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
@@ -2126,6 +2140,22 @@ def _encode_vector_meta(meta: dict[str, Any] | None) -> dict[str, Any] | None:
         "payload_root": (
             list(_hash32_bytes(payload_root)) if payload_root is not None else None
         ),
+    }
+
+
+def _encode_dp_policy(policy: Any) -> dict[str, Any] | None:
+    """Encode the optional M7 committed DP policy (spec 16).
+
+    Accepts a ``flchain_fl.vss_prover.DpPolicy`` or a plain dict; ``None``
+    keeps the legacy attestation semantics."""
+    if policy is None:
+        return None
+    if hasattr(policy, "as_dict"):
+        policy = policy.as_dict()
+    return {
+        "sample_rate_milli": int(policy["sample_rate_milli"]),
+        "clip_norm_quantized": int(policy["clip_norm_quantized"]),
+        "accountant_id": int(policy["accountant_id"]),
     }
 
 

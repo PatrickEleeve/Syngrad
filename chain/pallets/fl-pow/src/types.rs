@@ -197,6 +197,41 @@ pub struct VectorCommitmentMetaData {
     pub payload_root: Option<[u8; 32]>,
 }
 
+/// DP accountant identifier committed in [`DpPolicyData`]. `1` = the RDP
+/// (Renyi) moments accountant (`fl/flchain_fl/dp.py::RDPAccountant`).
+pub const DP_ACCOUNTANT_ID_RDP: u8 = 1;
+
+/// Committed DP policy (M7). New OPTIONAL surface appended to
+/// [`GradientCommitmentData`] — `None` preserves the legacy attestation
+/// preimage `H(seed ‖ sigma)`; `Some` opts the commitment into the extended
+/// policy-bound preimage `H(seed ‖ sigma ‖ sample_rate_milli ‖
+/// clip_norm_quantized ‖ accountant_id)` (byte-level spec in
+/// docs/PRIVACY.md). The fields are structural inputs to the audit
+/// re-execution: a worker that commits one policy on-chain but trained with
+/// another fails the attestation recomputation during audit.
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct DpPolicyData {
+    /// Poisson subsampling rate `q` in milli-units (`round(q * 1000)`),
+    /// clamped to `[1, 1000]` by verification.
+    pub sample_rate_milli: u32,
+    /// Per-sample clipping bound `C` at the worker's 1e6 fixed-point scale
+    /// (`fl/flchain_fl/vss_prover.py::DP_CLIP_QUANT_SCALE`). Must be > 0.
+    pub clip_norm_quantized: u64,
+    /// Accountant type id (see [`DP_ACCOUNTANT_ID_RDP`]). Must be non-zero.
+    pub accountant_id: u8,
+}
+
 #[derive(
     Clone,
     Eq,
@@ -242,6 +277,11 @@ pub struct GradientCommitmentData<AccountId, Bytes> {
     /// V2.1 vector metadata (M3): `Some` opts this commitment into on-chain
     /// opening verification; `None` = legacy V2.0 commitment.
     pub vector_meta: Option<VectorCommitmentMetaData>,
+    /// Committed DP policy (M7): `Some` binds the full DP policy into the
+    /// `dp_noise_commitment` preimage; `None` = legacy `H(seed ‖ sigma)`
+    /// attestation. Trailing optional SCALE append (same pattern as
+    /// `vector_meta`).
+    pub dp_policy: Option<DpPolicyData>,
 }
 
 #[derive(

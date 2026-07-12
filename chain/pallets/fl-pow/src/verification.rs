@@ -30,6 +30,10 @@ pub enum VerificationError {
     SketchMetadataInvalid,
     #[error("public parameter id does not match task sketch config")]
     ParamsIdMismatch,
+    #[error("public parameter id is not bound to a ceremony transcript")]
+    CeremonyBindingInvalid,
+    #[error("committed DP policy is degenerate")]
+    DpPolicyInvalid,
     #[error("V2.1 vector metadata is invalid")]
     VectorMetaInvalid,
     #[error("commitment epoch does not match task epoch")]
@@ -142,6 +146,17 @@ where
     if commitment.dp_sigma_quantized < context.min_dp_sigma_quantized {
         return Err(VerificationError::DpSigmaTooLow);
     }
+    // M7: when the commitment carries the policy-bound attestation, the
+    // committed policy must be non-degenerate. (`None` = legacy preimage.)
+    if let Some(policy) = commitment.dp_policy.as_ref() {
+        if policy.sample_rate_milli == 0
+            || policy.sample_rate_milli > 1_000
+            || policy.clip_norm_quantized == 0
+            || policy.accountant_id == 0
+        {
+            return Err(VerificationError::DpPolicyInvalid);
+        }
+    }
 
     let shard_prime = *task
         .crt_primes
@@ -247,10 +262,47 @@ where
     })
 }
 
+/// Domain-separation prefix for the ceremony-bound `params_id` (M7).
+pub const PARAMS_BINDING_DOMAIN: &[u8] = b"FLCHAIN-PARAMS-V1";
+
+/// Ceremony-bound public-parameter identifier (M7).
+///
+/// Byte-level spec (documented in docs/CRYPTO_SETUP.md; Python twin:
+/// `flchain_fl.ceremony.ceremony_params_id`):
+///
+/// ```text
+/// params_id = blake2b-256(
+///     "FLCHAIN-PARAMS-V1"          // 17 raw bytes, no length prefix
+///     ‖ transcript_hash            // 32 bytes (blake2b-256 of the
+///                                  //  canonical ceremony transcript JSON)
+///     ‖ modulus_bits    (u32, 4B big-endian)
+///     ‖ lift_prime      (u64, 8B big-endian)
+///     ‖ threshold       (u16, 2B big-endian)
+///     ‖ randomness_bound_l (u64, 8B big-endian)
+/// )
+/// ```
+pub fn ceremony_params_id(
+    transcript_hash: &[u8; 32],
+    modulus_bits: u32,
+    lift_prime: u64,
+    threshold: u16,
+    randomness_bound_l: u64,
+) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(PARAMS_BINDING_DOMAIN.len() + 32 + 4 + 8 + 2 + 8);
+    preimage.extend_from_slice(PARAMS_BINDING_DOMAIN);
+    preimage.extend_from_slice(transcript_hash);
+    preimage.extend_from_slice(&modulus_bits.to_be_bytes());
+    preimage.extend_from_slice(&lift_prime.to_be_bytes());
+    preimage.extend_from_slice(&threshold.to_be_bytes());
+    preimage.extend_from_slice(&randomness_bound_l.to_be_bytes());
+    sp_io::hashing::blake2_256(&preimage)
+}
+
 pub(crate) fn validate_public_params_payload<Bytes, Name, Primes>(
     payload: &PublicParamsPayloadData<Bytes>,
     task: &TrainingTaskData<Name, Primes>,
     allow_insecure_demo: bool,
+    transcript_hash: &[u8; 32],
 ) -> Result<(), VerificationError>
 where
     Bytes: AsRef<[u8]>,
@@ -268,7 +320,28 @@ where
     }
     params
         .validate_with_policy(allow_insecure_demo)
-        .map_err(|_| VerificationError::InvalidPublicParams)
+        .map_err(|_| VerificationError::InvalidPublicParams)?;
+
+    // M7 ceremony binding: production chains (AllowDemoParams = false) only
+    // accept parameters whose `params_id` is derived from a supplied ceremony
+    // transcript hash, so the on-chain group is publicly attributable to a
+    // recorded setup ceremony. Demo chains are exempt (existing behavior).
+    if !allow_insecure_demo {
+        if transcript_hash.iter().all(|byte| *byte == 0) {
+            return Err(VerificationError::CeremonyBindingInvalid);
+        }
+        let expected = ceremony_params_id(
+            transcript_hash,
+            params.rsa_modulus.bits() as u32,
+            payload.lift_prime,
+            payload.threshold,
+            payload.randomness_bound_l,
+        );
+        if payload.params_id != expected {
+            return Err(VerificationError::CeremonyBindingInvalid);
+        }
+    }
+    Ok(())
 }
 
 fn validate_commitment_profile<AccountId, Bytes, Name, Primes>(

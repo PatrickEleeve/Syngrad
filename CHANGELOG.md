@@ -6,6 +6,53 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Phase 7 (M7): crypto-parameter ceremony binding + DP hardening — spec_version 16
+
+- **Ceremony-bound RSA parameters (chain, spec 16)**:
+  `FlPow::set_public_params` gained a `transcript_hash: [u8; 32]` argument.
+  Production chains (`AllowDemoParams = false`) require
+  `params_id == blake2b-256("FLCHAIN-PARAMS-V1" ‖ transcript_hash ‖
+  modulus_bits(4B BE) ‖ lift_prime(8B BE) ‖ threshold(2B BE) ‖
+  randomness_bound_l(8B BE))` — new error `CeremonyBindingInvalid`; demo
+  chains keep the existing permissive behavior. Byte-level spec + transcript
+  schema (`flchain-ceremony-transcript-v1`) in docs/CRYPTO_SETUP.md;
+  Python twin `flchain_fl/ceremony.py`, transcript emitter
+  `scripts/gen_params.py --ceremony-transcript`, cross-language golden
+  vectors in both test suites. Boneh-Franklin distributed generation stays
+  documented future work.
+- **DP policy attestation hardening (spec 16)**: `GradientCommitment` gained
+  a trailing OPTIONAL `dp_policy: Option<DpPolicyData { sample_rate_milli:
+  u32, clip_norm_quantized: u64, accountant_id: u8 }>` (SCALE append, like
+  `vector_meta`; `None` = legacy). When present it is checked non-degenerate
+  on-chain (`DpPolicyInvalid`) and bound into the `dp_noise_commitment`
+  preimage: `H(seed ‖ sigma_q(8B BE) ‖ "%.6f" sigma ‖ sample_rate_milli(4B
+  BE) ‖ clip_norm_quantized(8B BE) ‖ accountant_id(1B))` (docs/PRIVACY.md).
+- **Chain-mixed DP noise seed (Python)**: worker seeds are now
+  `SHA-256("flchain-dp-seed-v1" ‖ local_entropy ‖ on-chain round_seed ‖
+  task/epoch/shard)` (`dp.derive_dp_noise_seed`) — no noise pre-grinding
+  before the round seed finalizes; audit reveal path unchanged.
+- **On-chain DP budget (spec 16)**: per `(worker, task)` storage
+  `DpBudgetSpentMilli` accrues a conservative no-subsampling zCDP epsilon
+  estimate per verified commitment (`round_epsilon_milli`; formula and
+  δ=1e-5 constant in docs/PRIVACY.md); exceeding the active
+  `DpBudgetLimit` (genesis `dpBudgetLimitMilli`, runtime default 8000
+  milli-ε, 0 = disabled — dev/local chain specs set 0) rejects with
+  `DpBudgetExhausted`; event `DpBudgetCharged`. The Python RDPAccountant
+  remains the tight tracker and gained monotone persisted state
+  (`state_dict`/`save_state`/`load_state`, worker env
+  `FLCHAIN_DP_STATE_FILE`; replay/restart cannot lower reported epsilon).
+- **Finality-gated round seed (spec 16, closes the M2 TODO)**: aggregation
+  `finalize_seed` entropy now comes from the block hash
+  `SeedFinalityLagBlocks` (runtime: 5) below the head, folded with the
+  `RoundContext` (`FLCHAIN-ROUND-SEED-V2` domain). Residual trust documented
+  honestly (heuristic finality depth, not an on-chain finality proof).
+- **CI production-spec gate**: runtime test
+  `production_genesis_policy_enforces_m7_invariants` (production genesis
+  rejects demo params, rejects unbound params, accepts a ceremony-bound
+  payload, refuses `finalize_unattested`) + new `scripts/check_prod_spec.py`
+  (raw & patch chain-spec flag checker, pure-python twox128) with unit
+  tests.
+
 ### Phase 6 (M6): 7B LoRA data plane + dual-layer DA — spec_version 15
 
 Code deliverables for the M6 data plane (plan items 1–5; the

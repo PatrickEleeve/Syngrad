@@ -295,6 +295,41 @@ impl PublicParams {
         }
     }
 
+    /// Structure-valid parameters with a >= 2048-bit modulus, for TESTS ONLY.
+    ///
+    /// The modulus is a deterministic odd composite with NO hidden
+    /// factorization guarantee — it merely passes `validate_with_policy(false)`
+    /// (production width + structural checks) without the multi-minute
+    /// safe-prime search of [`PublicParams::generate`]. Used by the fl-pow /
+    /// runtime CI tests that assert the production genesis policy rejects
+    /// demo parameters yet accepts ceremony-bound production-width payloads.
+    /// NEVER deploy these parameters.
+    pub fn insecure_wide_for_tests(num_shards: usize, threshold: usize) -> Self {
+        let demo = Self::demo(num_shards, threshold);
+        // Deterministic >= 2048-bit odd candidate; bump by 2 until coprime
+        // with both generators and every CRT / lift prime so the structural
+        // validation's gcd checks pass.
+        let mut modulus = (BigUint::one() << 2047u32) + BigUint::one();
+        let mut required: Vec<u64> = Vec::with_capacity(demo.crt_primes.len() + 3);
+        required.push(u64::try_from(&demo.generator_g).expect("small demo generator"));
+        required.push(u64::try_from(&demo.generator_h).expect("small demo generator"));
+        required.push(demo.lift_prime);
+        required.extend(demo.crt_primes.iter().copied());
+        loop {
+            let coprime = required
+                .iter()
+                .all(|prime| (&modulus % BigUint::from(*prime)) != BigUint::zero());
+            if coprime {
+                break;
+            }
+            modulus += BigUint::from(2u8);
+        }
+        Self {
+            rsa_modulus: modulus,
+            ..demo
+        }
+    }
+
     pub fn demo(num_shards: usize, threshold: usize) -> Self {
         const SHARD_PRIMES: [u64; 12] = [59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107];
 
@@ -512,6 +547,16 @@ mod tests {
         // lift_prime too
         let lp = BigUint::from(pp.lift_prime);
         assert_eq!(gcd_biguint(&lp, &pp.rsa_modulus), BigUint::one());
+    }
+
+    #[test]
+    fn insecure_wide_for_tests_passes_production_policy() {
+        let pp = PublicParams::insecure_wide_for_tests(4, 3);
+        assert!(!pp.is_demo());
+        assert!(pp.rsa_modulus.bits() >= 2048);
+        assert!(pp.validate().is_ok());
+        // Deterministic: two invocations agree (tests may hardcode hashes).
+        assert_eq!(pp, PublicParams::insecure_wide_for_tests(4, 3));
     }
 
     #[test]

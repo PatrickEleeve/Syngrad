@@ -58,6 +58,8 @@ impl crate::Config for Test {
     type PhaseTimeoutBlocks = ConstU32<10>;
     type DefaultRoundIntervalBlocks = ConstU32<5>;
     type RetentionRounds = ConstU32<2>;
+    // M7: seed entropy comes from the block hash 3 blocks below the head.
+    type SeedFinalityLagBlocks = ConstU32<3>;
     type AllowUnattestedFinalize = ConstBool<true>;
     type MaxOpenedCoords = ConstU32<256>;
     type MaxOpeningProofDepth = ConstU32<40>;
@@ -2401,4 +2403,84 @@ fn round_loss_reports_cleared_on_new_attempt() {
             [0x11u8; 32]
         ));
     });
+}
+
+// ---------------------------------------------------------------------------
+// M7: finality-gated round seed
+// ---------------------------------------------------------------------------
+
+/// Drive a fresh task to `CommitClosed`, install `hash` as the block hash at
+/// height `hash_at`, advance the head to `now` and finalize the seed.
+fn seed_with_block_hash(now: u64, hash_at: u64, hash: [u8; 32]) -> [u8; 32] {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let leader = current_leader(task);
+        assert_ok!(Aggregation::close_commits(
+            RuntimeOrigin::signed(leader),
+            task
+        ));
+        frame_system::BlockHash::<Test>::insert(
+            hash_at,
+            sp_runtime::testing::H256::from(hash),
+        );
+        System::set_block_number(now);
+        assert_ok!(Aggregation::finalize_seed(RuntimeOrigin::signed(leader), task));
+        Aggregation::rounds(task)
+            .expect("round exists")
+            .seed
+            .expect("seed finalized")
+    })
+}
+
+#[test]
+fn round_seed_is_deterministic_and_reads_the_lagged_hash() {
+    // SeedFinalityLagBlocks = 3 (mock): at head 10 the entropy block is 7.
+    let base = seed_with_block_hash(10, 7, [0u8; 32]);
+
+    // Deterministic: identical chain state yields the identical seed.
+    assert_eq!(base, seed_with_block_hash(10, 7, [0u8; 32]));
+
+    // Changing the hash of the LAGGED block changes the seed.
+    let biased = seed_with_block_hash(10, 7, [0xAAu8; 32]);
+    assert_ne!(base, biased);
+
+    // Changing a FRESH (non-final) hash — the parent — does NOT: the head
+    // author can no longer bias the seed with the block that includes
+    // `finalize_seed`.
+    let fresh_tampered = seed_with_block_hash(10, 9, [0xAAu8; 32]);
+    assert_eq!(base, fresh_tampered);
+}
+
+#[test]
+fn round_seed_binds_the_round_context() {
+    // Same block hashes, different attempt (leader timeout → retry): the
+    // folded RoundContext (and attempt counter) changes the seed.
+    let seed_attempt_1 = seed_with_block_hash(20, 17, [0x33u8; 32]);
+    let seed_attempt_2 = new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        // Time the first attempt out (PhaseTimeoutBlocks = 10) to open
+        // attempt 2 with a rotated leader.
+        System::set_block_number(12);
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        let state = Aggregation::rounds(task).expect("round");
+        assert_eq!(state.attempt, 2);
+        let leader = state.leader;
+        assert_ok!(Aggregation::close_commits(
+            RuntimeOrigin::signed(leader),
+            task
+        ));
+        frame_system::BlockHash::<Test>::insert(
+            17u64,
+            sp_runtime::testing::H256::from([0x33u8; 32]),
+        );
+        System::set_block_number(20);
+        assert_ok!(Aggregation::finalize_seed(RuntimeOrigin::signed(leader), task));
+        Aggregation::rounds(task)
+            .expect("round exists")
+            .seed
+            .expect("seed finalized")
+    });
+    assert_ne!(seed_attempt_1, seed_attempt_2);
 }

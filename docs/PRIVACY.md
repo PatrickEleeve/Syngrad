@@ -34,6 +34,66 @@ Implemented in `fl/flchain_fl/dp.py` and enforced by `FLWorker`.
   attestation off-chain (`dp_audit.audit_dp_attestation` +
   `dp.reproduce_privatized_norm`).
 
+#### M7 (spec 16): policy-bound attestation, chain-mixed seed, on-chain budget
+
+**Policy-bound attestation preimage.** With the optional committed
+`dp_policy` (`GradientCommitment.dp_policy = Some(DpPolicyData { sample_rate_milli,
+clip_norm_quantized, accountant_id })`, verified non-degenerate on-chain:
+`1 <= sample_rate_milli <= 1000`, `clip_norm_quantized > 0`,
+`accountant_id != 0`), the attestation binds the FULL DP policy. Byte-level
+preimage (SHA-256; Python `flchain_fl.vss_prover._dp_noise_commitment`):
+
+```text
+legacy  (dp_policy = None):
+    H( seed(32B) ‖ sigma_quantized(8B BE) ‖ ascii("%.6f" % sigma) )
+policy-bound (M7):
+    H( seed(32B) ‖ sigma_quantized(8B BE) ‖ ascii("%.6f" % sigma)
+         ‖ sample_rate_milli(4B BE) ‖ clip_norm_quantized(8B BE)
+         ‖ accountant_id(1B) )
+```
+
+A worker that trains under a different sampling rate, clipping bound, sigma
+or accountant than it committed fails the attestation recomputation during
+audit re-execution.
+
+**Chain-mixed noise seed.** The worker no longer picks the DP seed alone:
+`seed = SHA-256("flchain-dp-seed-v1" ‖ local_entropy(32B) ‖ round_seed(32B) ‖
+task_id(8B BE) ‖ epoch(4B BE) ‖ shard(2B BE))` (`dp.derive_dp_noise_seed`),
+where `round_seed` is the on-chain aggregation round seed (itself derived
+from a finality-lagged block hash, see docs/CONSENSUS.md). The worker cannot
+pre-grind favorable noise before the chain fixes the round randomness, and
+the chain cannot predict the seed because of the fresh local entropy. The
+audit reveal path is unchanged: the DERIVED seed is what the attestation
+commits to and what is revealed on audit, so reproducibility is preserved
+while the seed stays unpredictable in advance.
+
+**On-chain DP budget (conservative ceiling).** Each verified commitment
+charges the `(worker, task)` pair `FlPow::DpBudgetSpentMilli` with a
+conservative per-round epsilon estimate; when the accumulated spend would
+exceed the active limit (`FlPow::DpBudgetLimit`, genesis-overridable from
+`Config::MaxDpBudgetMilli` = 8000 milli = ε 8.0 in the checked-in runtime;
+`0` disables — dev/local chain specs set 0), the submission is rejected with
+`DpBudgetExhausted`. The bound (all integer math, every rounding upward,
+δ fixed at 1e-5):
+
+```text
+rho_milli = ceil( 1000 · num_steps · S² / (2 · dp_sigma_quantized²) )   S = 1e6
+eps_round_milli = rho_milli + 2·ceil( sqrt(rho_milli · 11513) )         11513 ≥ 1000·ln(1e5)
+```
+
+This is the zCDP composition bound `eps ≤ ρ + 2√(ρ·ln(1/δ))` for
+`num_steps` Gaussian-mechanism steps at noise multiplier σ, deliberately
+**ignoring Poisson subsampling amplification** — amplification only ever
+reduces the true epsilon, so the chain estimate upper-bounds the real spend
+for every declared `sample_rate_milli`. The Python `RDPAccountant` remains
+the tight tracker (full Mironov subsampled-Gaussian bound); the chain
+enforces the coarse ceiling.
+
+**Accountant persistence.** `RDPAccountant.save_state`/`load_state`
+(`FLCHAIN_DP_STATE_FILE` on the worker) persist the RDP state; reloads merge
+via elementwise max, so reported epsilon is monotone across restart, retry
+and replay (fl/tests/test_dp_accountant_persistence.py).
+
 **Threat**: an adversary observing the final aggregate learns nothing about any single
 training example beyond what follows from (ε, δ)-DP.
 
@@ -123,6 +183,16 @@ Implemented in `chain/pallets/fl-pow/src/vrf.rs` + `verification.rs`.
 **Threat**: a worker who submits a valid NIZK proof but did not actually perform the
 declared training is caught with probability 1 − 0.95^k over k epochs.
 
+**Training-correctness claim (final wording, M7).** FLChain does NOT prove
+training correctness cryptographically (there is no ZK proof of SGD). The
+guarantee is *probabilistic audit + economic security*: every commitment is
+audit-eligible with 5% VRF-selected probability; a detected fabrication burns
+reserved stake (15% `AuditFailure` tier) and destroys the offender's future
+reward stream, so sustained cheating has negative expected value whenever
+`audit_probability × slash ≥ per-round cheating gain`. Parties that need
+stronger guarantees must treat model quality as attested by the attestation
+committee + loss reporting (spec 14), not as a cryptographic fact.
+
 ---
 
 ## Trust Model
@@ -154,6 +224,11 @@ declared training is caught with probability 1 − 0.95^k over k epochs.
   recovery share with a nonce during masked submission, then reveal
   `share + nonce` only for dropped peers; malformed late shares are rejected
 - RDP accountant and DP noise commitment admission checks
+- M7 (spec 16): policy-bound DP attestation preimage, chain-mixed DP noise
+  seed, conservative on-chain DP budget per (worker, task), persisted
+  monotone accountant state, ceremony-transcript binding for production
+  public parameters (`params_id = blake2b-256("FLCHAIN-PARAMS-V1" ‖
+  transcript_hash ‖ …)`, see docs/CRYPTO_SETUP.md)
 - On-chain NIZK verification in the `fl-pow` pallet (range + modular consistency)
 - On-chain task epoch, shard assignment, VRF, DP attestation, and pending-audit checks
 - End-to-end test: worker commits → on-chain verification → aggregation round

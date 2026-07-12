@@ -18,7 +18,8 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR / "fl"))
 
-from flchain_fl import PublicParams, SubstrateRPCClient, load_public_params
+from flchain_fl import PublicParams, SubstrateRPCClient
+from flchain_fl.vss_prover import load_public_params_with_ceremony
 
 
 DEFAULT_CRT_PRIMES: dict[int, tuple[int, ...]] = {
@@ -83,8 +84,9 @@ def main() -> int:
     deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
     if args.params_file and args.insecure_demo:
         raise SystemExit("--params-file and --insecure-demo are mutually exclusive")
+    ceremony = None
     if args.params_file:
-        params = load_public_params(args.params_file)
+        params, ceremony = load_public_params_with_ceremony(args.params_file)
         crt_primes = tuple(params.crt_primes)
         threshold = params.threshold
         params.validate(allow_insecure_demo=params.is_demo())
@@ -112,6 +114,12 @@ def main() -> int:
     )
     client.wait_until_ready()
 
+    ceremony_params_id = (
+        bytes.fromhex(str(ceremony["params_id"])) if ceremony else None
+    )
+    ceremony_transcript_hash = (
+        bytes.fromhex(str(ceremony["transcript_hash"])) if ceremony else None
+    )
     client.create_task(
         args.task_id,
         args.model,
@@ -121,10 +129,16 @@ def main() -> int:
         min_train_steps=args.min_steps,
         epoch=args.epoch,
         public_params=params,
+        **({"params_id": ceremony_params_id} if ceremony_params_id else {}),
     )
 
     if client._query_value("FlPow", "TaskPublicParams", [args.task_id]) is None:
-        client.set_public_params(args.task_id, params)
+        client.set_public_params(
+            args.task_id,
+            params,
+            params_id=ceremony_params_id,
+            transcript_hash=ceremony_transcript_hash,
+        )
 
     task = client._query_value("TaskRegistry", "Tasks", [args.task_id])
     result = {
@@ -133,7 +147,10 @@ def main() -> int:
         "normalized_model_hash": client._query_value("TaskRegistry", "Tasks", [args.task_id])["model_hash"],
         "crt_primes": list(crt_primes),
         "threshold": threshold,
-        "params_id": params.params_id().hex(),
+        "params_id": (
+            ceremony["params_id"] if ceremony else params.params_id().hex()
+        ),
+        "ceremony_transcript_hash": ceremony["transcript_hash"] if ceremony else None,
         "is_demo_params": params.is_demo(),
         "min_train_steps": args.min_steps,
         "rpc": args.rpc,

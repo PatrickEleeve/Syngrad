@@ -3,13 +3,20 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **15** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **16** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
   contribution-scoring finale: committee `report_round_loss` + completed
   ContributionWeight inputs, 15 = M6 task data-plane profile: trailing
-  `TaskProfile` field appended to `TrainingTaskData`/`CreateTaskParams`)
+  `TaskProfile` field appended to `TrainingTaskData`/`CreateTaskParams`,
+  16 = M7 crypto-parameter ceremony binding + DP hardening:
+  `set_public_params` gained a `transcript_hash` argument,
+  `GradientCommitment` a trailing optional `dp_policy`, fl-pow the
+  `DpBudgetLimit`/`DpBudgetSpentMilli` storage + `DpBudgetCharged` event +
+  `CeremonyBindingInvalid`/`DpPolicyInvalid`/`DpBudgetExhausted` errors, and
+  aggregation the finality-lagged round-seed derivation
+  `FLCHAIN-ROUND-SEED-V2`)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
@@ -17,9 +24,12 @@ changes an interface listed here must update this file in the same commit.**
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).
 - Python client minimum supported runtime:
-  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 15`
+  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 16`
   (`fl/flchain_fl/chain_client.py`; override `CHAIN_MIN_SPEC_VERSION`). The
-  client speaks the spec-15 surface: it ALWAYS encodes the trailing
+  client speaks the spec-16 surface: `set_public_params(...,
+  transcript_hash=...)` (spec-15 runtimes cannot decode the extra
+  argument), the optional `dp_policy` commitment field, and everything
+  below — it ALWAYS encodes the trailing
   `task_profile` field of `CreateTaskParams` (spec-14 runtimes cannot
   decode it), plus the V2.1 openings extrinsics, the
   `bond_aggregator(endpoint: Option<Vec<u8>>)` SCALE layout, the M4
@@ -114,9 +124,9 @@ reimplementations must match byte-for-byte.
 ### FlPow (index 6)
 | idx | call | origin |
 |---|---|---|
-| 0 | `set_public_params(task, params)` | Root (M7 binds params to ceremony transcript) |
+| 0 | `set_public_params(task, params, transcript_hash)` | Root. **Spec 16 (M7)**: gained `transcript_hash: [u8;32]`; production chains (`AllowDemoParams=false`) require `params.params_id == blake2b-256("FLCHAIN-PARAMS-V1" ‖ transcript_hash ‖ modulus_bits(4B BE) ‖ lift_prime(8B BE) ‖ threshold(2B BE) ‖ randomness_bound_l(8B BE))` (`CeremonyBindingInvalid` otherwise); demo chains accept the all-zero hash (byte spec: docs/CRYPTO_SETUP.md) |
 | 1 | `update_worker_record(worker, avg, std)` | Root (statistical baseline bootstrap) |
-| 2 | `submit_commitment(commitment)` | signed worker (feeds Rewards via `FlPowObserver`). **Spec 12**: `GradientCommitment` gained a trailing OPTIONAL `vector_meta: Option<{vector_len: u32, chunk_count: u32, quantization_version: u16 (=1), payload_root: Option<[u8;32]>}>` (SCALE layout change — old encoders must append `0x00`). `Some` opts the commitment into on-chain opening verification (V2.1); `None` keeps legacy V2.0 semantics. V1Norm commitments must not carry it (`VectorMetaInvalid`) |
+| 2 | `submit_commitment(commitment)` | signed worker (feeds Rewards via `FlPowObserver`). **Spec 12**: `GradientCommitment` gained a trailing OPTIONAL `vector_meta: Option<{vector_len: u32, chunk_count: u32, quantization_version: u16 (=1), payload_root: Option<[u8;32]>}>` (SCALE layout change — old encoders must append `0x00`). `Some` opts the commitment into on-chain opening verification (V2.1); `None` keeps legacy V2.0 semantics. V1Norm commitments must not carry it (`VectorMetaInvalid`). **Spec 16 (M7)**: a second trailing OPTIONAL `dp_policy: Option<{sample_rate_milli: u32, clip_norm_quantized: u64, accountant_id: u8}>` (pre-spec-16 encoders append another `0x00`); `Some` binds the full DP policy into the `dp_noise_commitment` preimage and is checked non-degenerate (`DpPolicyInvalid`). Submissions also charge the conservative on-chain DP budget per (worker, task): storage `DpBudgetSpentMilli`, limit `DpBudgetLimit` (genesis `dpBudgetLimitMilli`, 0 = disabled — dev/local set 0), rejection error `DpBudgetExhausted`, event `DpBudgetCharged` (formula: docs/PRIVACY.md) |
 | 3 | `register_vrf_key(key)` | signed |
 | 4 | `vote_audit(task, worker, epoch, shard, passed, score_bps)` | audit-committee member (active DPoS delegates); resolves at ceil(2c/3) |
 | 5 | `prune_verified_commitments(task, before_epoch)` | Root, or any signed after `PruneRetentionEpochs` |
@@ -268,6 +278,35 @@ validation set / median into `round_outcomes[...]["loss_report"]`);
 evaluation needs the Phase 6 data plane; when overridden, an approving
 `run_once` submits `report_round_loss` alongside its vote).
 `MIN_SUPPORTED_SPEC_VERSION` 13 → 14.
+
+Spec 16 (M7) additions — crypto-parameter ceremony binding + DP hardening:
+- **Ceremony binding (Python)**: NEW module `flchain_fl/ceremony.py`
+  (`build_ceremony_transcript` / `verify_ceremony_transcript` /
+  `load_ceremony_transcript` / `transcript_hash` / `ceremony_params_id` —
+  byte spec in docs/CRYPTO_SETUP.md, cross-language golden vectors vs the
+  Rust `flchain_fl_pow::ceremony_params_id`).
+  `scripts/gen_params.py --ceremony-transcript <path>` writes the
+  transcript and embeds `{"ceremony": {transcript_hash, params_id}}` into
+  the params JSON; `vss_prover.load_public_params_with_ceremony` loads and
+  re-verifies it; `scripts/deploy_task.py` passes the ceremony params_id
+  into `create_task`/`set_public_params`.
+- **Chain client**: `set_public_params(..., transcript_hash=None)` (all-zero
+  default for demo chains); `submit_commitment` payloads accept
+  `dp_policy={sample_rate_milli, clip_norm_quantized, accountant_id}`
+  (encoded as the trailing `Option` commitment field);
+  `MIN_SUPPORTED_SPEC_VERSION` 15 → 16.
+- **DP hardening (Python)**: `vss_prover.DpPolicy` (+
+  `quantize_dp_clip_norm`, `DP_ACCOUNTANT_ID_RDP`), policy-bound
+  `_dp_noise_commitment`/`verify_dp_noise_commitment(dp_policy=...)`,
+  `dp_audit.audit_dp_attestation(dp_policy=...)`;
+  `dp.derive_dp_noise_seed(local_entropy, round_seed, task_id, epoch,
+  shard)` chain-mixed seed (worker fetches the round seed via
+  `get_round`); `RDPAccountant.state_dict/load_state_dict/save_state/
+  load_state` monotone persistence (worker env `FLCHAIN_DP_STATE_FILE`).
+- **Ops**: NEW `scripts/check_prod_spec.py` — asserts a chain spec (raw or
+  patch style) sets `FlPow.AllowDemoParams=false` and
+  `Aggregation.AllowUnattested=false` (used by the M8 release gate); dev
+  and local chain specs now set `flPow.dpBudgetLimitMilli: 0`.
 
 Spec 15 (M6) additions — 7B LoRA data plane + dual-layer DA:
 - **Chain client**: `create_task(..., task_profile="HorizontalAdapterFL")`

@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 15,
+    spec_version: 16,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -395,6 +395,11 @@ impl pallet_aggregation::Config for Runtime {
     // Keep 2 rounds of history before permissionless pruning may reclaim
     // outcomes/attempt history (aligned with fl-pow PruneRetentionEpochs).
     type RetentionRounds = ConstU32<2>;
+    // M7: round-seed entropy comes from the block hash 5 blocks below the
+    // head — deep enough to be GRANDPA-final in normal 3 s-block operation
+    // (finality typically lags 2-3 blocks). Heuristic depth, not a finality
+    // proof: see the pallet docs for the residual-trust note.
+    type SeedFinalityLagBlocks = ConstU32<5>;
     // TEMPORARY Phase-2 bridge until Phase 4 attestation: this runtime
     // serves the devnet, so the genesis default allows unattested
     // finalization. Production chain specs MUST set the aggregation
@@ -463,6 +468,11 @@ impl pallet_fl_pow::Config for Runtime {
     // Epochs settle quickly (operator loop); keep 2 rounds of history before
     // permissionless pruning may reclaim the bounded buffers.
     type PruneRetentionEpochs = ConstU32<2>;
+    // M7: conservative on-chain DP ceiling of epsilon 8.0 (milli-units) per
+    // (worker, task) at the fixed delta 1e-5. Dev/local chain specs disable
+    // it via the genesis flag `dpBudgetLimitMilli: 0`; the Python
+    // RDPAccountant remains the tight tracker (docs/PRIVACY.md).
+    type MaxDpBudgetMilli = ConstU64<8_000>;
 }
 
 /// Settlement gate wiring: V2 contributions for epoch E only settle once the
@@ -677,8 +687,8 @@ mod tests {
     use frame_support::{assert_noop, assert_ok, traits::Currency};
 
     use super::{
-        AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, RuntimeOrigin, TaskRegistry,
-        new_test_ext,
+        AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, RuntimeOrigin, System,
+        TaskRegistry, new_test_ext,
     };
     use flchain_fl_pow::PublicParamsPayloadData;
     use flchain_privacy::PublicParams;
@@ -925,8 +935,142 @@ mod tests {
                         randomness_bound_l: params.randomness_bound_l,
                         params_id: [7u8; 32],
                     },
+                    [0u8; 32],
                 ),
                 flchain_fl_pow::Error::<super::Runtime>::InvalidPublicParams
+            );
+        });
+    }
+
+    /// M7 / M8 CI assertion: a production-flavored genesis policy
+    /// (`allow_insecure_demo_params = false`, `allow_unattested_finalize =
+    /// false`, DP budget enabled) rejects demo parameters, rejects
+    /// production-width parameters without a valid ceremony-transcript
+    /// binding, accepts a correctly bound payload, and refuses the
+    /// unattested finalization bridge.
+    #[test]
+    fn production_genesis_policy_enforces_m7_invariants() {
+        use sp_runtime::BuildStorage;
+
+        let mut genesis = super::RuntimeGenesisConfig::default();
+        // Explicit production policy (the runtime defaults already are
+        // strict; spelled out so this test keeps failing loudly if the
+        // defaults are ever loosened for dev convenience).
+        genesis.fl_pow.allow_insecure_demo_params = false;
+        genesis.fl_pow.dp_budget_limit_milli = 8_000;
+        genesis.aggregation.allow_unattested_finalize = false;
+        let mut ext: sp_io::TestExternalities =
+            genesis.build_storage().expect("runtime storage").into();
+
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            assert!(!FlPow::allow_insecure_demo_params());
+            assert!(!Aggregation::allow_unattested_finalize());
+            assert_eq!(FlPow::dp_budget_limit_milli(), 8_000);
+
+            let alice = account(1);
+            fund(&alice, 1_000_000);
+            assert_ok!(TaskRegistry::register_worker(
+                RuntimeOrigin::signed(alice.clone()),
+                48,
+                2_500,
+                9_500,
+                3,
+            ));
+
+            // Production-width (structure-valid, test-only) parameters and
+            // their ceremony binding for the V2 task's sketch config.
+            let wide = PublicParams::insecure_wide_for_tests(1, 1);
+            let transcript_hash = [0x5Au8; 32];
+            let bound_params_id = flchain_fl_pow::ceremony_params_id(
+                &transcript_hash,
+                wide.rsa_modulus.bits() as u32,
+                wide.lift_prime,
+                wide.threshold as u16,
+                wide.randomness_bound_l,
+            );
+            let mut sketch = v2_sketch_config();
+            sketch.params_id = bound_params_id;
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(alice),
+                CreateTaskParams {
+                    task_profile: Default::default(),
+                    epoch: 1,
+                    model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                    parameter_count: 7_000_000_000,
+                    num_shards: 1,
+                    model_hash: [1u8; 32],
+                    min_train_steps: 50,
+                    crt_primes: BoundedVec::try_from(vec![wide.crt_primes[0]])
+                        .expect("crt primes"),
+                    verification_profile: VerificationProfile::V2Sketch,
+                    sketch_config: Some(sketch),
+                },
+                10_000,
+            ));
+
+            let payload_for = |params: &PublicParams, params_id: [u8; 32]| {
+                PublicParamsPayloadData {
+                    rsa_modulus: BoundedVec::try_from(params.rsa_modulus.to_bytes_be())
+                        .expect("bounded modulus"),
+                    generator_g: BoundedVec::try_from(params.generator_g.to_bytes_be())
+                        .expect("bounded g"),
+                    generator_h: BoundedVec::try_from(params.generator_h.to_bytes_be())
+                        .expect("bounded h"),
+                    lift_prime: params.lift_prime,
+                    threshold: params.threshold as u16,
+                    randomness_bound_l: params.randomness_bound_l,
+                    params_id,
+                }
+            };
+
+            // 1. Demo parameters: rejected outright.
+            let demo = PublicParams::demo(1, 1);
+            assert_noop!(
+                FlPow::set_public_params(
+                    RuntimeOrigin::root(),
+                    0,
+                    payload_for(&demo, bound_params_id),
+                    transcript_hash,
+                ),
+                flchain_fl_pow::Error::<super::Runtime>::InvalidPublicParams
+            );
+
+            // 2. Production-width parameters WITHOUT a transcript binding
+            //    (zero transcript hash): rejected.
+            assert_noop!(
+                FlPow::set_public_params(
+                    RuntimeOrigin::root(),
+                    0,
+                    payload_for(&wide, bound_params_id),
+                    [0u8; 32],
+                ),
+                flchain_fl_pow::Error::<super::Runtime>::CeremonyBindingInvalid
+            );
+
+            // 3. Wrong transcript hash for the committed params_id: rejected.
+            assert_noop!(
+                FlPow::set_public_params(
+                    RuntimeOrigin::root(),
+                    0,
+                    payload_for(&wide, bound_params_id),
+                    [0x5Bu8; 32],
+                ),
+                flchain_fl_pow::Error::<super::Runtime>::CeremonyBindingInvalid
+            );
+
+            // 4. Correct ceremony binding: accepted.
+            assert_ok!(FlPow::set_public_params(
+                RuntimeOrigin::root(),
+                0,
+                payload_for(&wide, bound_params_id),
+                transcript_hash,
+            ));
+
+            // 5. The unattested finalization bridge is disabled.
+            assert_noop!(
+                Aggregation::finalize_unattested(RuntimeOrigin::signed(account(2)), 0),
+                flchain_aggregation::Error::<super::Runtime>::UnattestedFinalizeDisabled
             );
         });
     }

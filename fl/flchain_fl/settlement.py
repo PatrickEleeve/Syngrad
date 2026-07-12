@@ -40,6 +40,10 @@ class AuditReveal:
     claimed_privatized_norm: float | None = None
     reexecuted_clipped_norm: float | None = None
     max_gradient_norm: float | None = None
+    #: M7 committed DP policy (dict with sample_rate_milli /
+    #: clip_norm_quantized / accountant_id, or a DpPolicy). None = legacy
+    #: pre-policy attestation.
+    dp_policy: Any | None = None
 
 
 @dataclass
@@ -53,6 +57,21 @@ class AuditOutcome:
 
 
 PASS_SCORE_BPS = 10_000
+
+
+def _as_dp_policy(policy: Any):
+    # Normalize a revealed policy (dict or DpPolicy) for the audit check.
+    if policy is None:
+        return None
+    from .vss_prover import DpPolicy
+
+    if isinstance(policy, DpPolicy):
+        return policy
+    return DpPolicy(
+        sample_rate_milli=int(policy["sample_rate_milli"]),
+        clip_norm_quantized=int(policy["clip_norm_quantized"]),
+        accountant_id=int(policy["accountant_id"]),
+    )
 
 
 class AuditorDaemon:
@@ -97,6 +116,7 @@ class AuditorDaemon:
                     dp_noise_commitment=reveal.dp_noise_commitment,
                     dp_sigma_quantized=reveal.dp_sigma_quantized,
                     min_dp_sigma_quantized=self._min_dp_sigma_quantized,
+                    dp_policy=_as_dp_policy(reveal.dp_policy),
                     reexecuted_clipped_norm=reveal.reexecuted_clipped_norm,
                     claimed_privatized_norm=reveal.claimed_privatized_norm,
                     max_gradient_norm=reveal.max_gradient_norm,
