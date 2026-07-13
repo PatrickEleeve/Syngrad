@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""FLChain testnet faucet — a rate-limited token dispenser.
+
+A small HTTP endpoint that sends a fixed, signed balance transfer from a funded
+faucet account to a requested ss58 address. Two independent limits protect the
+faucet balance from draining:
+
+  * a persisted **per-address cooldown** (default: one drip / 12 h), and
+  * a **global sliding-window cap** (default: 200 drips / hour across all
+    addresses).
+
+Design notes
+------------
+* **Import-light.** This module imports no torch and no ``substrateinterface``
+  at module load — the substrate import is deferred into the connection path
+  (mirroring ``flchain_fl.chain_client.SubstrateRPCClient``) so the module,
+  its unit tests, and CI can import it without those heavy/optional deps.
+* **ss58 validation is self-contained.** :func:`validate_ss58_address` does a
+  pure-Python base58 decode + blake2b checksum check (stdlib only), so requests
+  are validated even where ``substrateinterface`` is absent.
+* **Injectable seams.** :class:`FaucetService` accepts an injected substrate +
+  signer (and clock), so tests drive the full dispense path against a fake
+  chain with a fake clock — no network, no real keys.
+
+Signing/submission reuses the exact primitives of ``SubstrateRPCClient``:
+``compose_call`` → ``get_account_nonce`` → ``create_signed_extrinsic`` →
+``submit_extrinsic``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
+
+# --- ss58 validation (pure Python, stdlib only) -----------------------------
+
+_SS58_PREFIX = b"SS58PRE"
+_BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_BASE58_INDEX = {c: i for i, c in enumerate(_BASE58_ALPHABET)}
+
+
+def _b58decode(value: str) -> bytes:
+    """Decode a base58 string to bytes (Bitcoin/Substrate alphabet).
+
+    Raises ``ValueError`` on any non-alphabet character or empty input.
+    """
+    if not value:
+        raise ValueError("empty base58 string")
+    num = 0
+    for char in value:
+        digit = _BASE58_INDEX.get(char)
+        if digit is None:
+            raise ValueError(f"invalid base58 character: {char!r}")
+        num = num * 58 + digit
+    # Convert the integer to big-endian bytes.
+    body = num.to_bytes((num.bit_length() + 7) // 8, "big") if num else b""
+    # Restore leading zero bytes (encoded as leading '1's).
+    n_pad = len(value) - len(value.lstrip("1"))
+    return b"\x00" * n_pad + body
+
+
+def validate_ss58_address(address: str) -> bool:
+    """Return ``True`` iff *address* is a well-formed ss58 account address.
+
+    Validates a standard 32-byte account id with a 1- or 2-byte network prefix
+    and the 2-byte blake2b checksum defined by the SS58 format. This covers all
+    standard Substrate/Polkadot account addresses (dev prefix 42, Polkadot 0,
+    Kusama 2, ...). Not a network-prefix allow-list: any valid checksum passes.
+    """
+    if not isinstance(address, str) or not address:
+        return False
+    try:
+        raw = _b58decode(address)
+    except ValueError:
+        return False
+    if len(raw) < 3:
+        return False
+    first = raw[0]
+    if first < 64:
+        prefix_len = 1
+    elif first < 128:
+        prefix_len = 2
+    else:
+        return False
+    # Standard account id: 32-byte public key + 2-byte checksum.
+    if len(raw) != prefix_len + 32 + 2:
+        return False
+    body, checksum = raw[:-2], raw[-2:]
+    expected = hashlib.blake2b(_SS58_PREFIX + body, digest_size=64).digest()[:2]
+    return expected == checksum
+
+
+# --- rate limiting ----------------------------------------------------------
+
+
+@dataclass(slots=True)
+class RateLimitDecision:
+    """Outcome of a rate-limit acquisition."""
+
+    allowed: bool
+    scope: str = ""            # "" | "address" | "global"
+    retry_after: float = 0.0   # seconds until the request would be permitted
+
+
+class FaucetRateLimiter:
+    """Persisted per-address cooldown + global sliding-window cap.
+
+    Thread-safe. State is a small JSON document (per-address last-drip unixtime
+    map + a list of recent global drip times); it is flushed after every
+    mutation so a restart preserves cooldowns. Acquisition is atomic: a
+    successful :meth:`acquire` reserves the slot; roll it back with
+    :meth:`rollback` if the downstream transfer fails.
+    """
+
+    def __init__(
+        self,
+        *,
+        cooldown_seconds: float = 12 * 3600,
+        global_limit: int = 200,
+        global_window_seconds: float = 3600,
+        state_path: str | os.PathLike[str] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._cooldown = float(cooldown_seconds)
+        self._global_limit = int(global_limit)
+        self._global_window = float(global_window_seconds)
+        self._state_path = Path(state_path) if state_path is not None else None
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._per_address: dict[str, float] = {}
+        self._global_events: list[float] = []
+        self._load()
+
+    # -- persistence --
+    def _load(self) -> None:
+        if self._state_path is None or not self._state_path.exists():
+            return
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        raw_addr = data.get("per_address", {})
+        if isinstance(raw_addr, dict):
+            self._per_address = {
+                str(k): float(v) for k, v in raw_addr.items()
+            }
+        raw_global = data.get("global_events", [])
+        if isinstance(raw_global, list):
+            self._global_events = [float(v) for v in raw_global]
+
+    def _save(self) -> None:
+        if self._state_path is None:
+            return
+        payload = {
+            "per_address": self._per_address,
+            "global_events": self._global_events,
+        }
+        tmp = self._state_path.with_suffix(self._state_path.suffix + ".tmp")
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.replace(self._state_path)
+        except OSError:
+            pass
+
+    # -- window maintenance (call under lock) --
+    def _prune_global(self, now: float) -> None:
+        cutoff = now - self._global_window
+        self._global_events = [t for t in self._global_events if t > cutoff]
+
+    def acquire(self, address: str, now: float | None = None) -> RateLimitDecision:
+        """Atomically check both limits and, if allowed, reserve a slot."""
+        if now is None:
+            now = self._clock()
+        with self._lock:
+            last = self._per_address.get(address)
+            if last is not None and now - last < self._cooldown:
+                return RateLimitDecision(
+                    allowed=False,
+                    scope="address",
+                    retry_after=max(0.0, self._cooldown - (now - last)),
+                )
+            self._prune_global(now)
+            if len(self._global_events) >= self._global_limit:
+                oldest = min(self._global_events)
+                return RateLimitDecision(
+                    allowed=False,
+                    scope="global",
+                    retry_after=max(0.0, self._global_window - (now - oldest)),
+                )
+            # Reserve.
+            self._per_address[address] = now
+            self._global_events.append(now)
+            self._save()
+            return RateLimitDecision(allowed=True)
+
+    def rollback(self, address: str, reserved_at: float) -> None:
+        """Undo a reservation made by :meth:`acquire` (transfer failed)."""
+        with self._lock:
+            if self._per_address.get(address) == reserved_at:
+                del self._per_address[address]
+            try:
+                self._global_events.remove(reserved_at)
+            except ValueError:
+                pass
+            self._save()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            self._prune_global(self._clock())
+            return {
+                "tracked_addresses": len(self._per_address),
+                "global_events_in_window": len(self._global_events),
+                "global_limit": self._global_limit,
+            }
+
+
+# --- faucet service ---------------------------------------------------------
+
+
+@dataclass(slots=True)
+class FaucetConfig:
+    """Faucet configuration (env-overridable via :meth:`from_env`)."""
+
+    rpc_url: str = "ws://127.0.0.1:9944"
+    signer_uri: str = ""
+    amount_plancks: int = 1_000_000_000_000  # 1 unit at 12 decimals
+    transfer_call: str = "transfer_keep_alive"
+    cooldown_seconds: float = 12 * 3600
+    global_limit: int = 200
+    global_window_seconds: float = 3600
+    state_path: str = "faucet_state.json"
+    bind_host: str = "127.0.0.1"
+    port: int = 9109
+    ws_options: dict[str, Any] = field(default_factory=lambda: {"max_size": 2**24})
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None) -> "FaucetConfig":
+        env = env if env is not None else dict(os.environ)
+        return cls(
+            rpc_url=env.get("CHAIN_RPC_URL", cls.rpc_url),
+            signer_uri=env.get("FAUCET_SIGNER_URI", env.get("CHAIN_SIGNER_URI", "")),
+            amount_plancks=int(env.get("FAUCET_AMOUNT_PLANCKS", cls.amount_plancks)),
+            transfer_call=env.get("FAUCET_TRANSFER_CALL", cls.transfer_call),
+            cooldown_seconds=float(env.get("FAUCET_COOLDOWN_SECONDS", cls.cooldown_seconds)),
+            global_limit=int(env.get("FAUCET_GLOBAL_LIMIT", cls.global_limit)),
+            global_window_seconds=float(
+                env.get("FAUCET_GLOBAL_WINDOW_SECONDS", cls.global_window_seconds)
+            ),
+            state_path=env.get("FAUCET_STATE_PATH", cls.state_path),
+            bind_host=env.get("FAUCET_BIND_HOST", cls.bind_host),
+            port=int(env.get("FAUCET_PORT", cls.port)),
+        )
+
+
+class FaucetError(Exception):
+    """Raised for a caller-visible faucet failure (validation / rate limit)."""
+
+    def __init__(self, code: str, message: str, *, retry_after: float = 0.0) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retry_after = retry_after
+
+
+class FaucetService:
+    """Validates, rate-limits, and dispenses testnet tokens.
+
+    ``substrate`` and ``signer`` may be injected for tests; otherwise they are
+    lazily constructed from *config* on first dispense (deferring the
+    ``substrateinterface`` import).
+    """
+
+    def __init__(
+        self,
+        config: FaucetConfig,
+        *,
+        substrate: Any | None = None,
+        signer: Any | None = None,
+        limiter: FaucetRateLimiter | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._config = config
+        self._clock = clock
+        self._substrate = substrate
+        self._signer = signer
+        self._nonce_lock = threading.Lock()
+        self._limiter = limiter or FaucetRateLimiter(
+            cooldown_seconds=config.cooldown_seconds,
+            global_limit=config.global_limit,
+            global_window_seconds=config.global_window_seconds,
+            state_path=config.state_path,
+            clock=clock,
+        )
+
+    # -- connection (deferred substrate import) --
+    def _ensure_connected(self) -> None:
+        if self._substrate is not None and self._signer is not None:
+            return
+        try:
+            from substrateinterface import (  # type: ignore[import-untyped]
+                Keypair,
+                SubstrateInterface,
+            )
+        except ImportError as exc:  # pragma: no cover - exercised only w/o dep
+            raise ImportError(
+                "The 'substrate-interface' package is required to run the faucet. "
+                "Install it with: pip install substrate-interface"
+            ) from exc
+        if self._signer is None:
+            if not self._config.signer_uri:
+                raise RuntimeError(
+                    "faucet signer URI is required (set FAUCET_SIGNER_URI)"
+                )
+            self._signer = Keypair.create_from_uri(self._config.signer_uri)
+        if self._substrate is None:
+            try:
+                self._substrate = SubstrateInterface(
+                    url=self._config.rpc_url, ws_options=self._config.ws_options
+                )
+            except TypeError:
+                self._substrate = SubstrateInterface(url=self._config.rpc_url)
+
+    def _transfer(self, dest: str) -> str:
+        """Compose, sign, and submit a Balances transfer; return the tx hash."""
+        self._ensure_connected()
+        call = self._substrate.compose_call(
+            call_module="Balances",
+            call_function=self._config.transfer_call,
+            call_params={"dest": dest, "value": self._config.amount_plancks},
+        )
+        with self._nonce_lock:
+            addr = self._signer.ss58_address
+            nonce = self._substrate.get_account_nonce(addr)
+            extrinsic = self._substrate.create_signed_extrinsic(
+                call=call, keypair=self._signer, nonce=nonce
+            )
+        receipt = self._substrate.submit_extrinsic(
+            extrinsic, wait_for_inclusion=True
+        )
+        return str(getattr(receipt, "extrinsic_hash", receipt))
+
+    def dispense(self, address: str) -> dict[str, Any]:
+        """Validate, rate-limit, and transfer to *address*.
+
+        Returns a JSON-serialisable result dict. Raises :class:`FaucetError`
+        for an invalid address or a rate-limit rejection (never touching the
+        chain in those cases).
+        """
+        if not validate_ss58_address(address):
+            raise FaucetError("invalid_address", f"not a valid ss58 address: {address!r}")
+        now = self._clock()
+        decision = self._limiter.acquire(address, now)
+        if not decision.allowed:
+            raise FaucetError(
+                "rate_limited",
+                f"rate limited ({decision.scope}); retry after "
+                f"{decision.retry_after:.0f}s",
+                retry_after=decision.retry_after,
+            )
+        try:
+            tx_hash = self._transfer(address)
+        except Exception:
+            # Transfer failed: release the reservation so the caller may retry.
+            self._limiter.rollback(address, now)
+            raise
+        return {
+            "ok": True,
+            "address": address,
+            "amount": self._config.amount_plancks,
+            "tx_hash": tx_hash,
+        }
+
+
+# --- HTTP surface -----------------------------------------------------------
+
+
+def _make_handler(service: FaucetService) -> type[BaseHTTPRequestHandler]:
+    class FaucetHandler(BaseHTTPRequestHandler):
+        server_version = "flchain-faucet/1"
+
+        def _send(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _address_from_request(self) -> str | None:
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            if "address" in qs and qs["address"]:
+                return qs["address"][0]
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            if length:
+                try:
+                    data = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if isinstance(data, dict) and isinstance(data.get("address"), str):
+                        return data["address"]
+                except ValueError:
+                    return None
+            return None
+
+        def _handle(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path in ("/healthz", "/readyz"):
+                self._send(HTTPStatus.OK, {"status": "ok"})
+                return
+            if parsed.path not in ("/", "/drip", "/request"):
+                self._send(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+                return
+            address = self._address_from_request()
+            if address is None:
+                self._send(
+                    HTTPStatus.BAD_REQUEST,
+                    {"ok": False, "error": "missing_address"},
+                )
+                return
+            try:
+                result = service.dispense(address)
+            except FaucetError as exc:
+                status = (
+                    HTTPStatus.TOO_MANY_REQUESTS
+                    if exc.code == "rate_limited"
+                    else HTTPStatus.BAD_REQUEST
+                )
+                self._send(
+                    status,
+                    {
+                        "ok": False,
+                        "error": exc.code,
+                        "message": str(exc),
+                        "retry_after": exc.retry_after,
+                    },
+                )
+                return
+            except Exception as exc:  # pragma: no cover - transport failures
+                self._send(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"ok": False, "error": "transfer_failed", "message": str(exc)},
+                )
+                return
+            self._send(HTTPStatus.OK, result)
+
+        def do_GET(self) -> None:  # noqa: N802 - stdlib naming
+            self._handle()
+
+        def do_POST(self) -> None:  # noqa: N802 - stdlib naming
+            self._handle()
+
+        def log_message(self, *_args: Any) -> None:  # silence default logging
+            pass
+
+    return FaucetHandler
+
+
+def serve_forever(service: FaucetService, host: str, port: int) -> None:  # pragma: no cover
+    handler = _make_handler(service)
+    httpd = ThreadingHTTPServer((host, port), handler)
+    print(f"flchain faucet listening on http://{host}:{port} (POST /drip)", file=sys.stderr)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        httpd.shutdown()
+
+
+def main(argv: list[str] | None = None) -> int:  # pragma: no cover - CLI glue
+    parser = argparse.ArgumentParser(description="FLChain testnet faucet")
+    parser.add_argument("--host", default=None, help="bind host")
+    parser.add_argument("--port", type=int, default=None, help="bind port")
+    parser.add_argument("--serve", action="store_true", help="run the HTTP faucet")
+    parser.add_argument(
+        "--drip", metavar="SS58", default=None, help="one-shot: dispense to an address and exit"
+    )
+    args = parser.parse_args(argv)
+
+    config = FaucetConfig.from_env()
+    if args.host:
+        config.bind_host = args.host
+    if args.port:
+        config.port = args.port
+
+    # Reuse chain_client's dev-key guard on the funded faucet account.
+    if config.signer_uri:
+        try:
+            from flchain_fl.chain_client import _validate_signer_uri
+
+            _validate_signer_uri("FAUCET_SIGNER_URI", config.signer_uri)
+        except ImportError:
+            pass
+
+    service = FaucetService(config)
+    if args.drip:
+        try:
+            print(json.dumps(service.dispense(args.drip)))
+        except FaucetError as exc:
+            print(json.dumps({"ok": False, "error": exc.code, "message": str(exc)}))
+            return 1
+        return 0
+    serve_forever(service, config.bind_host, config.port)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

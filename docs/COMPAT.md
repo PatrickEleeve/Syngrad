@@ -3,7 +3,7 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **16** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **17** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -16,7 +16,12 @@ changes an interface listed here must update this file in the same commit.**
   `DpBudgetLimit`/`DpBudgetSpentMilli` storage + `DpBudgetCharged` event +
   `CeremonyBindingInvalid`/`DpPolicyInvalid`/`DpBudgetExhausted` errors, and
   aggregation the finality-lagged round-seed derivation
-  `FLCHAIN-ROUND-SEED-V2`)
+  `FLCHAIN-ROUND-SEED-V2`,
+  17 = M8 governance emergency pause: aggregation gained a genesis-configurable
+  `Paused` storage flag, the `set_paused(bool)` Root extrinsic (call index 13),
+  the `PausedSet` event and the `Paused` error. Purely additive — new call at a
+  new index, all existing calls/layouts unchanged; spec-16 clients interoperate
+  with a spec-17 chain and vice versa)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
@@ -76,6 +81,7 @@ fl-pow `advance_task_epoch` path. Leader = hash of (task, round) over
 | 9 | `close_openings(task, dropped)` | **new in spec 12** — round leader (`SeedFinalized → OpeningsVerified`): freezes the participant set; every epoch V2.1 commitment must have a verified opening or be in `dropped`; openers cannot be dropped (`CannotDropOpened`); accounts are deduplicated (one opening per account — multi-shard accounts bind their first commitment until M6 per-shard rounds) |
 | 10 | `attest_round(task, proposal_hash, approve)` | **new in spec 13** — attestation-committee member (active DPoS delegates, `Config::AttestationCommittee`). `proposal_hash` must equal the attempt's canonical binding hash `blake2_256("FLCHAIN-AGG-PROPOSAL-V1" ‖ RoundContext::hash(shard 0) ‖ participant_root ‖ transcript_root ‖ aggregate_sketch_hash ‖ blake2_256(checkpoint_cid) ‖ da_manifest_hash)` — a swapped proposal or rotated attempt invalidates votes (`ProposalHashMismatch`). ceil(2c/3) approvals → `Finalized` (full finalize effects, `unattested: false`); ceil(2c/3) rejections → attempt archived `Challenged`, leader slashed `WrongAggregateSlashBps` (30%) + evicted. Duplicate votes `DuplicateAttestation`; votes cleared on resolution and on every new attempt |
 | 11 | `submit_round_challenge(task, evidence)` | **new in spec 13** — any signed. Evidence enum: `ConflictingProposal { alternative_proposal_hash, signature(64B sr25519 by the leader) }` → 30% slash + eviction (+ a live `Attesting` attempt is archived `Challenged`); `SelectiveOmission { worker, scope (0=chunk/1=opening), index, payload_hash, signature }` — receipt digest `blake2_256("FLCHAIN-AGG-RECEIPT-V1" ‖ SCALE(worker) ‖ SCALE(task u64) ‖ SCALE(round u32) ‖ SCALE(attempt u32) ‖ scope ‖ SCALE(index u32) ‖ payload_hash)` must verify under the leader key and `worker` must be absent from the frozen `RoundParticipants` → 20% slash. One accepted claim per (attempt[, worker]) (`ChallengeAlreadyClaimed`) |
+| 13 | `set_paused(paused: bool)` | **new in spec 17** — Root/governance. M8 emergency pause: sets the `Paused` storage flag. While `true`, `crank_round` opens no new round and no new attempt (returns `Error::Paused`) — the round cadence is frozen — but already-live rounds still `settle_round` / `prune_round`, and the leader/committee phase calls still run, so an in-flight round drains to `Finalized`/`Settled`. Emits `PausedSet { paused }`. Idempotent. The rollback-safety control: pause → roll runtime back / resolve incident → unpause |
 | 12 | `report_round_loss(task, round, loss_delta_milli: i32, validation_set_hash: [u8;32])` | **new in spec 14** — attestation-committee member. Accepted while the round is the task's current `Attesting` attempt OR its outcome is `Finalized` (pre-`Settled`, i.e. before settlement consumes it). One report per member per round (`DuplicateLossReport`, bounded by `MaxAttestationVotes`); the FIRST report pins `validation_set_hash` (`ValidationSetMismatch` otherwise); the committee MEDIAN (lower median for even counts) lands in `RoundOutcomes.loss_report: Option<(i32, [u8;32])>` (SCALE layout change of `RoundOutcomeData`) — reports during `Attesting` fold at finalize, later ones update the outcome in place; reports and the pinned hash are cleared on every new attempt (they bind the attempt's proposed checkpoint) and by `prune_round`. Positive delta = validation loss went DOWN. Exposed to Rewards via `Pallet::epoch_round_loss_delta(task, epoch)` (new storage `RoundLossReports` / `RoundLossValidationSet`); the verifier sidecar's `evaluate_loss_delta()` hook is a stub returning `None` until the Phase 6 data plane |
 
 Spec 13 slashing (runtime constants, bps of the REMAINING bond; table from
@@ -107,7 +113,8 @@ for `Closed` rounds), `CanonicalCheckpoint` (round_id, cid — updated only on
 `Finalized`), `FinalizedEpochRounds` (`(task, task_epoch) -> round_id`,
 written only on `Finalized`, removed by `prune_round`; backs the rewards
 settlement gate via `Pallet::is_epoch_round_finalized`), `RoundInterval`,
-`AllowUnattested` (genesis flag).
+`AllowUnattested` (genesis flag), `Paused` (**spec 17**: genesis-configurable
+`bool` cadence pause, default `false`; set by `set_paused`).
 
 **Epoch ↔ round mapping**: aggregation is the V2 epoch driver — finalizing a
 round advances `task.epoch` from E to E+1. "The round for epoch E" is the

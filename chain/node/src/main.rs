@@ -38,6 +38,9 @@ impl SubstrateCli for Cli {
         match id {
             "" | "dev" => Ok(Box::new(chain_spec::development_config()?)),
             "local" | "local_testnet" => Ok(Box::new(chain_spec::local_testnet_config()?)),
+            "testnet" | "public_testnet" => {
+                Ok(Box::new(chain_spec::public_testnet_config()?))
+            }
             path => Ok(Box::new(chain_spec::ChainSpec::from_json_file(
                 PathBuf::from(path),
             )?)),

@@ -1,4 +1,6 @@
+use sc_network::config::MultiaddrWithPeerId;
 use sc_service::{ChainType, GenericChainSpec, Properties};
+use sc_telemetry::TelemetryEndpoints;
 use sp_core::{Pair, ed25519, sr25519};
 use sp_runtime::{
     MultiSigner,
@@ -160,4 +162,109 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
         // empty genesis (no authorities, no funds). The patch is the source of
         // truth for the local testnet genesis.
         .build())
+}
+
+/// Comma-separated `--bootnodes` multiaddrs from `FLCHAIN_BOOTNODES`, e.g.
+/// `/dns/boot-0.testnet.flchain.io/tcp/30333/p2p/12D3Koo...,/ip4/.../p2p/...`.
+/// Returns `Ok(None)` when unset/empty; `Err` on a malformed multiaddr.
+fn public_testnet_boot_nodes() -> Result<Option<Vec<MultiaddrWithPeerId>>, String> {
+    let raw = match std::env::var("FLCHAIN_BOOTNODES") {
+        Ok(value) if !value.trim().is_empty() => value,
+        _ => return Ok(None),
+    };
+    let mut nodes = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let addr = entry
+            .parse::<MultiaddrWithPeerId>()
+            .map_err(|err| format!("invalid bootnode multiaddr {entry:?}: {err}"))?;
+        nodes.push(addr);
+    }
+    Ok((!nodes.is_empty()).then_some(nodes))
+}
+
+/// Telemetry endpoint from `FLCHAIN_TELEMETRY_URL` (e.g.
+/// `wss://telemetry.polkadot.io/submit/`) with verbosity `0..=9` from
+/// `FLCHAIN_TELEMETRY_VERBOSITY` (default `0`). Returns `Ok(None)` when the URL
+/// is unset so the public testnet spec stays telemetry-free unless configured.
+fn public_testnet_telemetry() -> Result<Option<TelemetryEndpoints>, String> {
+    let url = match std::env::var("FLCHAIN_TELEMETRY_URL") {
+        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => return Ok(None),
+    };
+    let verbosity: u8 = std::env::var("FLCHAIN_TELEMETRY_VERBOSITY")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0);
+    let endpoints = TelemetryEndpoints::new(vec![(url, verbosity)])
+        .map_err(|err| format!("invalid telemetry endpoint: {err}"))?;
+    Ok(Some(endpoints))
+}
+
+/// Public testnet chain spec: production security posture (strict RSA params,
+/// no unattested finalize, explicit on-chain DP budget) plus operator-supplied
+/// bootnodes + telemetry via `FLCHAIN_BOOTNODES` / `FLCHAIN_TELEMETRY_URL`.
+///
+/// The genesis validator/sudo set below uses well-known dev seeds as a runnable
+/// bootstrap TEMPLATE. For a real public deployment, `build-spec` this into a
+/// raw spec and replace the sudo key + session keys with rotated production
+/// keys (see docs/DEPLOYMENT.md → "Public testnet node operators"). The
+/// production security flags here match `chain/specs/production-genesis-patch.json`
+/// and are enforced by `scripts/check_prod_spec.py`.
+pub fn public_testnet_config() -> Result<ChainSpec, String> {
+    let mut builder = ChainSpec::builder(wasm_binary()?, Default::default())
+        .with_name("FLChain Public Testnet")
+        .with_id("flchain-testnet")
+        .with_chain_type(ChainType::Live)
+        .with_protocol_id("flchain")
+        .with_properties(chain_properties())
+        .with_genesis_config_patch(serde_json::json!({
+            "sudo": {
+                "key": account_id_from_seed("Alice"),
+            },
+            "balances": {
+                "balances": [
+                    endowed_account("Alice", 1_000_000_000_000_000u128),
+                    endowed_account("Bob", 1_000_000_000_000_000u128),
+                    endowed_account("Charlie", 1_000_000_000_000_000u128),
+                ],
+            },
+            "dpos": {
+                "candidates": [
+                    dpos_candidate("Alice", 1_000_000, 9_500),
+                    dpos_candidate("Bob", 800_000, 9_000),
+                    dpos_candidate("Charlie", 600_000, 8_500),
+                ],
+            },
+            "session": {
+                "keys": [
+                    session_keys("Alice"),
+                    session_keys("Bob"),
+                    session_keys("Charlie"),
+                ],
+            },
+            // Production security posture (must match production-genesis-patch.json):
+            // strict RSA params (no fast insecure demo group), an explicit
+            // nonzero on-chain DP budget ceiling.
+            "flPow": {
+                "allowInsecureDemoParams": false,
+                "dpBudgetLimitMilli": 100_000,
+            },
+            // Phase-2 unattested-finalize bridge disabled on production chains.
+            "aggregation": {
+                "allowUnattestedFinalize": false,
+            },
+        }));
+
+    if let Some(boot_nodes) = public_testnet_boot_nodes()? {
+        builder = builder.with_boot_nodes(boot_nodes);
+    }
+    if let Some(telemetry_endpoints) = public_testnet_telemetry()? {
+        builder = builder.with_telemetry_endpoints(telemetry_endpoints);
+    }
+
+    Ok(builder.build())
 }

@@ -475,12 +475,26 @@ pub mod pallet {
     pub type AllowUnattested<T: Config> =
         StorageValue<_, bool, ValueQuery, DefaultAllowUnattested<T>>;
 
+    /// M8 governance emergency pause. When `true`, `crank_round` opens no new
+    /// round and no new attempt (the round cadence is frozen), but already-live
+    /// rounds can still be driven to `Finalized` and then `settle_round` /
+    /// `prune_round` — so an in-flight round drains cleanly. Genesis-configurable
+    /// (defaults `false`); toggled at runtime by Root/governance via
+    /// [`Call::set_paused`]. This is the rollback-safety control: pause, roll the
+    /// runtime back, then unpause.
+    #[pallet::storage]
+    #[pallet::getter(fn paused)]
+    pub type Paused<T: Config> = StorageValue<_, bool, ValueQuery>;
+
     #[pallet::genesis_config]
     pub struct GenesisConfig<T: Config> {
         /// Whether the chain accepts the Phase-2 `finalize_unattested`
         /// bridge. Dev/local chain specs set this `true`; production omits
         /// it so it defaults to `Config::AllowUnattestedFinalize`.
         pub allow_unattested_finalize: bool,
+        /// Whether the round cadence starts paused (M8 emergency pause).
+        /// Defaults `false`; almost always left unset.
+        pub paused: bool,
         #[serde(skip)]
         pub _config: core::marker::PhantomData<T>,
     }
@@ -489,6 +503,7 @@ pub mod pallet {
         fn default() -> Self {
             Self {
                 allow_unattested_finalize: T::AllowUnattestedFinalize::get(),
+                paused: false,
                 _config: Default::default(),
             }
         }
@@ -498,6 +513,7 @@ pub mod pallet {
     impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
         fn build(&self) {
             AllowUnattested::<T>::put(self.allow_unattested_finalize);
+            Paused::<T>::put(self.paused);
         }
     }
 
@@ -568,6 +584,12 @@ pub mod pallet {
         RoundIntervalSet {
             task_id: TaskId,
             interval_blocks: u32,
+        },
+        /// The M8 governance emergency pause flag was set (`paused`) by
+        /// Root/governance. While paused the round cadence is frozen (see
+        /// [`Paused`]).
+        PausedSet {
+            paused: bool,
         },
         /// A worker's V2.1 coordinate openings verified against its
         /// committed `update_root` at the seed-derived coordinates.
@@ -770,6 +792,10 @@ pub mod pallet {
         /// The report's `validation_set_hash` differs from the one the
         /// round's first accepted report pinned.
         ValidationSetMismatch,
+        /// M8: the round cadence is paused (`Paused` is `true`), so
+        /// `crank_round` will not open a new round or attempt. In-flight
+        /// rounds can still be settled/pruned.
+        Paused,
     }
 
     #[pallet::call]
@@ -789,6 +815,13 @@ pub mod pallet {
         #[pallet::weight(Weight::from_parts(40_000, 0))]
         pub fn crank_round(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             ensure_signed(origin)?;
+            // M8 emergency pause: freeze the round cadence. Every `crank_round`
+            // path either opens Round 1, opens the next round, or archives a
+            // timed-out attempt and opens a retry — all of which create a new
+            // round or a new attempt. Refuse the whole crank while paused;
+            // `settle_round` / `prune_round` remain available so an in-flight
+            // round still drains.
+            ensure!(!Paused::<T>::get(), Error::<T>::Paused);
             let now = <frame_system::Pallet<T>>::block_number();
 
             let Some(state) = Rounds::<T>::get(task_id) else {
@@ -1644,6 +1677,21 @@ pub mod pallet {
                 loss_delta_milli,
                 median_loss_delta_milli: median,
             });
+            Ok(())
+        }
+
+        /// M8 governance emergency pause. Root/governance sets the round-cadence
+        /// pause flag ([`Paused`]): when `true`, `crank_round` opens no new round
+        /// or attempt, so no fresh training round can start; already-live rounds
+        /// still `settle_round` / `prune_round`. This is the rollback-safety
+        /// control — pause, roll the runtime back (or resolve an incident), then
+        /// unpause. Idempotent (setting the current value re-emits the event).
+        #[pallet::call_index(13)]
+        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        pub fn set_paused(origin: OriginFor<T>, paused: bool) -> DispatchResult {
+            ensure_root(origin)?;
+            Paused::<T>::put(paused);
+            Self::deposit_event(Event::PausedSet { paused });
             Ok(())
         }
     }

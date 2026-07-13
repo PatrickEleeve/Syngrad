@@ -8,9 +8,10 @@ and the 72-hour soak gate that closes the M1 milestone.
 Scope note: this is the *devnet* configuration. It uses the `local` chain
 spec's dev Aura authorities (Alice/Bob/Charlie) on a private, firewalled
 network segment, with unique libp2p node keys per machine. A public testnet
-additionally requires a custom chain spec with fresh authority keys,
-keystore provisioning (`key insert`), TLS on the aggregator, and non-dev
-worker accounts — tracked as M2 work.
+additionally requires a custom chain spec with fresh authority keys, keystore
+provisioning (`author_rotateKeys`/`session.setKeys`), TLS on the aggregator, and
+non-dev worker accounts — all covered in **"Public Testnet Node Operators (M8)"**
+at the end of this document.
 
 ## Topology
 
@@ -238,3 +239,187 @@ Exit code 0 means the gate passes. Criteria, each reported explicitly:
   (`scripts/run_experiment.py --settle` cadence, or your operator loop) —
   rewards only move when epochs are settled, not merely when commitments
   verify.
+
+---
+
+# Public Testnet Node Operators (M8)
+
+The devnet above uses the fixed dev authority set (`--chain local`). A **public
+testnet** replaces those with operator-supplied validators, a production
+security posture, and open peering. This section covers onboarding a validator,
+running the aggregator + verifier sidecar, the faucet, monitoring, and the
+emergency pause/rollback lever. See `docs/RELEASE.md` for the deprecation &
+rollback strategy and `docs/DEPLOYMENT_SECURITY.md` for the hardening checklist.
+
+## 1. Production chain spec
+
+Build the public-testnet spec from the in-code builder, which already carries
+the production security flags (strict RSA params, no unattested-finalize bridge,
+an explicit on-chain DP budget) and reads bootnodes + telemetry from the
+environment:
+
+```bash
+# Optional: bake bootnodes + telemetry into the spec (also settable per-node
+# on the CLI). Comma-separated multiaddrs; telemetry verbosity 0..=9.
+export FLCHAIN_BOOTNODES="/dns/boot-0.testnet.flchain.io/tcp/30333/p2p/12D3Koo...,/dns/boot-1.testnet.flchain.io/tcp/30333/p2p/12D3Koo..."
+export FLCHAIN_TELEMETRY_URL="wss://telemetry.polkadot.io/submit/"
+export FLCHAIN_TELEMETRY_VERBOSITY=0
+
+flchain-node build-spec --chain testnet --raw > testnet-raw.json
+```
+
+`--chain testnet` (alias `public_testnet`) resolves to
+`chain_spec::public_testnet_config()`. The genesis validator/sudo set in that
+builder uses well-known dev seeds as a **runnable bootstrap template** — for a
+real deployment, `build-spec` it, then replace the `sudo.key` and `session.keys`
+with rotated production keys (step 2) before distributing the raw spec. Freeze
+**one** raw spec and ship it to every node (same reasoning as the devnet
+"one raw chain spec for mixed architectures" section above).
+
+> **Bootnodes vs telemetry wiring.** `FLCHAIN_BOOTNODES` is fully honored — the
+> network layer dials the spec's boot nodes at startup (and `--bootnodes` on the
+> CLI still works as before). The telemetry endpoint is **carried in the spec**
+> but not yet dialed: `chain/node/src/service.rs` still constructs components
+> with `telemetry: None`, so spawning the telemetry worker from
+> `config.telemetry_endpoints` is a follow-up. Until then, treat
+> `FLCHAIN_TELEMETRY_URL` as forward-declaring the endpoint in the spec.
+
+**Validate the production policy before shipping** — CI runs this on
+`chain/specs/production-genesis-patch.json`, and you should run it on your
+spec's genesis patch too:
+
+```bash
+python scripts/check_prod_spec.py testnet-raw.json
+# exit 0 = production-safe. It enforces:
+#   flPow.allowInsecureDemoParams  == false (or absent → strict default)
+#   aggregation.allowUnattestedFinalize == false (MUST be present + false)
+#   flPow.dpBudgetLimitMilli       present and > 0
+```
+
+A raw spec stores these as SCALE values at the `FlPow/AllowDemoParams`,
+`Aggregation/AllowUnattested`, and `FlPow/DpBudgetLimit` storage keys; the
+checker validates both the patch and raw layouts.
+
+## 2. Validator onboarding
+
+A new validator joins in three steps (node running against the shared spec):
+
+1. **Generate session keys in the node keystore** (Aura sr25519 + GRANDPA
+   ed25519), via the local RPC:
+
+   ```bash
+   curl -s -H 'Content-Type: application/json' \
+     --data '{"jsonrpc":"2.0","id":1,"method":"author_rotateKeys","params":[]}' \
+     http://127.0.0.1:9944
+   # returns 0x<aura||grandpa> — the concatenated public session keys
+   ```
+
+2. **Associate the keys with your account on-chain** — sign `session.setKeys`
+   from your validator (stash) account with the `rotateKeys` output and an empty
+   proof:
+
+   ```
+   session.setKeys(keys = 0x<from rotateKeys>, proof = 0x)
+   ```
+
+3. **Register as a DPoS candidate** so the election can pick you up — self-signed
+   `dpos.register_candidate`; a self-registration MUST pass `reputation = 0`
+   (self-reported reputation is rejected), and `stake >= MinCandidateStake`:
+
+   ```
+   dpos.register_candidate(delegate_id = <your AccountId>, stake = <planck>, reputation = 0)
+   ```
+
+   Delegators can then `dpos.delegate(...)` to you; the top-N by stake are
+   elected each session (`dpos.run_election` / the periodic session rotation
+   promotes candidates into the Aura+GRANDPA authority set). Leave gracefully
+   with `dpos.unregister_candidate` → `dpos.withdraw_unbonded` after the
+   unbonding delay.
+
+Keep the keystore (`--keystore-path`) and the stash key offline-backed; losing
+the session keys just means re-running `rotateKeys` + `setKeys`, but losing the
+stash key loses the stake.
+
+## 3. Aggregator + verifier sidecar
+
+Exactly one bonded aggregator leads each round; additional bonded aggregators
+provide failover (leader rotates on timeout/challenge). Per aggregator host:
+
+- **Bond + advertise**: `task_registry.bond_aggregator(endpoint = Some(<gRPC
+  url>))` reserves `MinAggregatorBond` and publishes the endpoint workers resolve
+  from chain. Serve gRPC over TLS in production (`TLS_CERT_PATH`/`TLS_KEY_PATH`);
+  the devnet insecure exception (`FLCHAIN_ALLOW_INSECURE_GRPC=1`) must be unset.
+- **Run the aggregator** (`docker/Dockerfile.aggregator`) with the shared VSS
+  params (`FLCHAIN_PARAMS_FILE`), the round-deadline env, and its signer.
+- **Run the verifier sidecar** (`scripts/verifier_loop.py`) — it independently
+  re-derives the round seed, fetches the DA manifest from the object store, and
+  re-checks the aggregate sketch, submitting `attest_round` votes and
+  `submit_round_challenge` evidence. Pair it with `scripts/auditor_settle_loop.py`
+  to drive `settle_round`.
+
+## 4. Environment matrix
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `CHAIN_RPC_URL` | all clients | node RPC (`ws://node:9944`) |
+| `CHAIN_SIGNER_URI` | worker/aggregator/verifier | account seed/URI; required, dev keys gated by `CHAIN_ALLOW_DEV_KEYS=1` |
+| `FLCHAIN_BOOTNODES` | chain spec / node | comma-separated `--bootnodes` multiaddrs |
+| `FLCHAIN_TELEMETRY_URL` / `FLCHAIN_TELEMETRY_VERBOSITY` | chain spec / node | telemetry submit endpoint + verbosity 0..=9 |
+| `FLCHAIN_PARAMS_FILE` | aggregator/worker | shared VSS public params (`scripts/gen_params.py`) |
+| `FAUCET_SIGNER_URI` | faucet | funded faucet account (falls back to `CHAIN_SIGNER_URI`) |
+| `FAUCET_AMOUNT_PLANCKS`, `FAUCET_COOLDOWN_SECONDS`, `FAUCET_GLOBAL_LIMIT`, `FAUCET_GLOBAL_WINDOW_SECONDS`, `FAUCET_STATE_PATH` | faucet | dispense amount + rate limits + persistence |
+| `FLCHAIN_OPS_REPORT_PATH` | monitor | JSON ops report feeding the M8 Prometheus metrics |
+
+## 5. Faucet
+
+`scripts/faucet.py` dispenses testnet tokens with a persisted per-address
+cooldown (default 1 / 12 h) and a global sliding-window cap (default 200 / h). It
+is import-light (no torch), guards the `substrate-interface` import, and reuses
+the `chain_client` signing pattern:
+
+```bash
+FAUCET_SIGNER_URI="//FaucetAcct" CHAIN_ALLOW_DEV_KEYS=1 \
+CHAIN_RPC_URL="ws://127.0.0.1:9944" \
+python scripts/faucet.py --serve --host 0.0.0.0 --port 9109
+# request:  curl -s "http://<host>:9109/drip?address=<ss58>"
+#           curl -s -X POST http://<host>:9109/drip -d '{"address":"<ss58>"}'
+```
+
+Rate-limit state persists to `FAUCET_STATE_PATH` so cooldowns survive restarts.
+Fund the faucet account generously and put the endpoint behind a reverse proxy /
+CAPTCHA for a public deployment.
+
+## 6. Monitoring
+
+`scripts/monitor.py --serve-metrics` exposes Prometheus metrics on `:9108`
+(`docker/prometheus.yml` scrapes it; `docker/grafana-dashboard.json` includes an
+"M8 Release Surface" panel row). On-chain gauges (active rounds, DP budget cap)
+come straight from chain storage. The richer M8 operational metrics — round
+timeouts/retries/challenges, attestation participation, aggregator
+failover/slash counts, sketch mismatches, chunk throughput, S3/IPFS
+availability, checkpoint recovery, reward/slash accounting, DP budget consumed —
+are read from an **ops-report JSON** written by the aggregator/verifier/object-
+store health sidecars and pointed to by `FLCHAIN_OPS_REPORT_PATH` (schema:
+`_M8_COUNTER_FIELDS` / `_M8_GAUGE_FIELDS` in `scripts/monitor.py`).
+
+## 7. Emergency pause & rollback
+
+The aggregation pallet ships a governance kill-switch for the round cadence
+(spec 17):
+
+```
+aggregation.set_paused(true)    # Root/governance — freeze new rounds
+aggregation.set_paused(false)   # resume
+```
+
+While paused, `crank_round` opens **no new round and no new attempt** (returns
+`Error::Paused`), so no fresh training round starts — but already-live rounds
+still run their leader/committee phase calls and can `settle_round` /
+`prune_round`, so in-flight work drains cleanly. This is the first action of any
+incident response or runtime rollback: pause, let the chain quiesce, enact the
+WASM swap (`system.setCode` / `authorizeUpgrade`), confirm the head advances on
+the target `spec_version`, then unpause. Because M8 is purely additive, a
+17→16 rollback is layout-safe (see `docs/RELEASE.md` → "Per-milestone
+spec_version rollback"). Before mainnet, move Root behind a multisig+timelock
+with `set_paused` on a fast emergency track (see `docs/RELEASE.md` → "Emergency
+governance").

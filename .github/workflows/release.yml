@@ -89,16 +89,54 @@ jobs:
       - run: python3 ../scripts/long_run_convergence.py --rounds 1000
 
   build-node-binary:
-    name: Build release binary
+    name: Build release binary (${{ matrix.target }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     needs: [rust-tests, python-tests, phase4-ops]
+
+    # Debug symbols are the dominant disk consumer for the Substrate build
+    # (wasmtime/cranelift); dropping them + incremental keeps the hosted
+    # runner from exhausting disk (matches ci.yml).
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      # aarch64 cross toolchain wiring (no-op for the native x86_64 leg): the
+      # cargo linker plus the `cc`/`librocksdb-sys` C/C++ cross compilers and
+      # the pkg-config cross allowance.
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+      CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+      PKG_CONFIG_ALLOW_CROSS: "1"
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            arch_suffix: linux-x86_64
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            arch_suffix: linux-aarch64
+            cross: true
 
     steps:
       - uses: actions/checkout@v4
 
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
+
       - name: Install system dependencies
         run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
+
+      - name: Install aarch64 cross toolchain
+        if: matrix.cross
+        run: sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Add rustup target
+        run: rustup target add ${{ matrix.target }}
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -111,13 +149,19 @@ jobs:
           restore-keys: cargo-registry-
 
       - name: Build release binary
-        run: cargo build -p flchain-node --release
+        run: cargo build -p flchain-node --release --target ${{ matrix.target }}
+
+      - name: Stage binary
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/flchain-node \
+            dist/flchain-node-${{ matrix.arch_suffix }}
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: flchain-node-${{ github.ref_name }}-linux-x86_64
-          path: target/release/flchain-node
+          name: flchain-node-${{ github.ref_name }}-${{ matrix.arch_suffix }}
+          path: dist/flchain-node-${{ matrix.arch_suffix }}
           if-no-files-found: error
 
   create-release:
@@ -144,19 +188,26 @@ jobs:
           echo "$NOTES" >> "$GITHUB_OUTPUT"
           echo "EOF" >> "$GITHUB_OUTPUT"
 
-      - name: Download binary
+      - name: Download all binaries
         uses: actions/download-artifact@v4
         with:
-          name: flchain-node-${{ github.ref_name }}-linux-x86_64
+          pattern: flchain-node-${{ github.ref_name }}-*
           path: artifacts/
+          merge-multiple: true
 
-      - name: Rename binary
-        run: mv artifacts/flchain-node artifacts/flchain-node-linux-x86_64
+      - name: Generate SHA-256 checksums
+        run: |
+          cd artifacts
+          sha256sum flchain-node-* > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           body: ${{ steps.notes.outputs.RELEASE_NOTES }}
-          files: artifacts/flchain-node-linux-x86_64
+          files: |
+            artifacts/flchain-node-linux-x86_64
+            artifacts/flchain-node-linux-aarch64
+            artifacts/SHA256SUMS
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}

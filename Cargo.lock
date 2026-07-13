@@ -2334,6 +2334,7 @@ dependencies = [
  "sc-executor",
  "sc-network",
  "sc-service",
+ "sc-telemetry",
  "sc-transaction-pool",
  "sc-transaction-pool-api",
  "serde_json",

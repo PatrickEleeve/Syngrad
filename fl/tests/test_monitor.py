@@ -26,6 +26,8 @@ class _FakeSubstrate:
         data = {
             ("Dpos", "ActiveDelegates"): _FakeValue(["alice", "bob", "charlie"]),
             ("Dpos", "CurrentEpoch"): _FakeValue(7),
+            # M8: on-chain DP budget cap.
+            ("FlPow", "DpBudgetLimit"): _FakeValue(100000),
         }
         return data[(module, storage_function)]
 
@@ -47,6 +49,11 @@ class _FakeSubstrate:
             ("Rewards", "RewardBalances"): [
                 (_FakeValue("worker-a"), _FakeValue(100)),
                 (_FakeValue("worker-b"), _FakeValue(250)),
+            ],
+            # M8: two live aggregation rounds.
+            ("Aggregation", "Rounds"): [
+                (_FakeValue(0), _FakeValue({"phase": "Open"})),
+                (_FakeValue(1), _FakeValue({"phase": "Attesting"})),
             ],
         }
         return data[(module, storage_function)]
@@ -70,6 +77,9 @@ def test_query_chain_status_reads_real_storage_snapshot(monkeypatch):
     assert status.active_delegates == 3
     assert status.current_epoch == 7
     assert status.aggregator_reachable is True
+    # M8 on-chain gauges sourced from Aggregation/Rounds + FlPow/DpBudgetLimit.
+    assert status.aggregation_active_rounds == 2
+    assert status.dp_budget_limit_milli == 100000
 
 
 def test_format_status_includes_aggregator_health():
@@ -98,6 +108,9 @@ def test_render_prometheus_metrics_exports_snapshot_values(monkeypatch):
     assert "flchain_dpos_active_validators 3" in rendered
     assert "flchain_current_epoch 7" in rendered
     assert "flchain_epoch_blocks_remaining 158" in rendered
+    # M8 on-chain gauges.
+    assert "flchain_aggregation_active_rounds 2" in rendered
+    assert "flchain_fl_pow_dp_budget_limit_milli 100000" in rendered
 
 
 def test_render_prometheus_metrics_exports_phase4_reports(tmp_path):
@@ -165,3 +178,61 @@ def test_render_includes_da_probe_gauges_only_when_probed():
     text = render_prometheus_metrics(probed)
     assert "flchain_da_manifest_readable 1" in text
     assert "flchain_da_manifest_hash_match 0" in text
+
+
+def test_render_exports_m8_ops_report_metrics(tmp_path):
+    ops = tmp_path / "ops.json"
+    ops.write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "round_timeouts": 4,
+                    "round_retries": 2,
+                    "round_challenges": 1,
+                    "aggregator_failovers": 3,
+                    "aggregator_slashes": 1,
+                    "sketch_mismatches": 0,
+                    "reward_accounting_total": 987,
+                    "slash_accounting_total": 12,
+                    "attestation_participation_ratio": 0.83,
+                    "chunk_throughput_bps": 1048576.0,
+                    "checkpoint_recovery_success": 1,
+                    "dp_budget_consumed_milli": 42000,
+                    "round_phase_durations": {"Open": 3.1, "Attesting": 5.0},
+                    "object_store_available": {"s3": 1, "ipfs": 0},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rendered = render_prometheus_metrics(
+        query_chain_status(None, substrate=None),
+        ops_report_path=str(ops),
+    )
+
+    # Counters carry the counter TYPE and their values.
+    assert "# TYPE flchain_round_timeouts_total counter" in rendered
+    assert "flchain_round_timeouts_total 4" in rendered
+    assert "flchain_round_retries_total 2" in rendered
+    assert "flchain_round_challenges_total 1" in rendered
+    assert "flchain_aggregator_failovers_total 3" in rendered
+    assert "flchain_aggregator_slashes_total 1" in rendered
+    assert "flchain_reward_accounting_total 987" in rendered
+    assert "flchain_slash_accounting_total 12" in rendered
+    # Gauges.
+    assert "flchain_attestation_participation_ratio 0.83" in rendered
+    assert "flchain_chunk_throughput_bytes_per_second 1048576.0" in rendered
+    assert "flchain_dp_budget_consumed_milli 42000" in rendered
+    # Labeled per-phase durations + per-backend availability.
+    assert 'flchain_round_phase_duration_seconds{phase="Attesting"} 5.0' in rendered
+    assert 'flchain_object_store_available{backend="s3"} 1' in rendered
+    assert 'flchain_object_store_available{backend="ipfs"} 0' in rendered
+
+
+def test_render_omits_m8_ops_metrics_when_unconfigured():
+    # No ops report path → none of the M8 ops metrics appear.
+    rendered = render_prometheus_metrics(query_chain_status(None, substrate=None))
+    assert "flchain_round_timeouts_total" not in rendered
+    assert "flchain_object_store_available" not in rendered
+    assert "flchain_dp_budget_consumed_milli" not in rendered

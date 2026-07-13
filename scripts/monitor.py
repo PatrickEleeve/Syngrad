@@ -50,6 +50,12 @@ class NetworkStatus:
     # does its blake2b-256 match the on-chain da_manifest_hash?
     da_manifest_readable: int = -1
     da_manifest_hash_match: int = -1
+    # M8 release-surface on-chain gauges (-1 = unqueried/unavailable):
+    #   aggregation_active_rounds  — live entries in Aggregation/Rounds
+    #   dp_budget_limit_milli      — on-chain DP budget cap (FlPow/DpBudgetLimit),
+    #                                the denominator for DP-budget consumption.
+    aggregation_active_rounds: int = -1
+    dp_budget_limit_milli: int = -1
 
 
 DEFAULT_EPOCH_DURATION_BLOCKS = 200
@@ -154,6 +160,12 @@ def query_chain_status(
 
         da_readable, da_match = _probe_da(substrate)
 
+        # M8: defensively sourced from chain storage — each guarded so a
+        # missing/renamed storage item leaves the sentinel (-1) rather than
+        # sinking the whole scrape to a disconnected status.
+        aggregation_active_rounds = _safe_count_map(substrate, "Aggregation", "Rounds")
+        dp_budget_limit_milli = _safe_query_int(substrate, "FlPow", "DpBudgetLimit")
+
         return NetworkStatus(
             timestamp=now,
             chain_connected=True,
@@ -168,6 +180,8 @@ def query_chain_status(
             aggregator_reachable=aggregator_reachable,
             da_manifest_readable=da_readable,
             da_manifest_hash_match=da_match,
+            aggregation_active_rounds=aggregation_active_rounds,
+            dp_budget_limit_milli=dp_budget_limit_milli,
         )
     except Exception:
         return NetworkStatus(
@@ -259,6 +273,7 @@ def render_prometheus_metrics(
     epoch_duration_blocks: int = DEFAULT_EPOCH_DURATION_BLOCKS,
     chaos_report_path: str | None = None,
     convergence_report_path: str | None = None,
+    ops_report_path: str | None = None,
 ) -> str:
     """Render a Prometheus text exposition snapshot for the current status."""
     epoch_duration_blocks = max(1, epoch_duration_blocks)
@@ -292,6 +307,15 @@ def render_prometheus_metrics(
         metrics.append(
             ("flchain_da_manifest_hash_match", "gauge", status.da_manifest_hash_match, None)
         )
+    # M8 on-chain gauges — only exposed when sourced from chain storage.
+    if status.aggregation_active_rounds >= 0:
+        metrics.append(
+            ("flchain_aggregation_active_rounds", "gauge", status.aggregation_active_rounds, None)
+        )
+    if status.dp_budget_limit_milli >= 0:
+        metrics.append(
+            ("flchain_fl_pow_dp_budget_limit_milli", "gauge", status.dp_budget_limit_milli, None)
+        )
 
     rendered: list[str] = []
     seen: set[str] = set()
@@ -304,6 +328,12 @@ def render_prometheus_metrics(
         _render_phase4_report_metrics(
             chaos_report_path or os.getenv("FLCHAIN_CHAOS_REPORT_PATH"),
             convergence_report_path or os.getenv("FLCHAIN_CONVERGENCE_REPORT_PATH"),
+            seen,
+        )
+    )
+    rendered.extend(
+        _render_m8_ops_metrics(
+            ops_report_path or os.getenv("FLCHAIN_OPS_REPORT_PATH"),
             seen,
         )
     )
@@ -380,6 +410,95 @@ def _render_phase4_report_metrics(
             "gauge",
             int(summary.get("rounds", 0)),
         )
+    return rendered
+
+
+def _report_num(value: Any) -> float | int:
+    """Coerce a JSON report value to a numeric, tolerating stringified nums."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return value
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+# M8 ops-report schema (written by operator sidecars — the aggregator, the
+# verifier, and the object-store health checker). The exporter reads it from
+# FLCHAIN_OPS_REPORT_PATH and emits the M8 release-surface metric set. Keys are
+# all optional: a metric is only exposed when its key is present, so a partial
+# report (e.g. an aggregator that only tracks failover/slash) still renders.
+#
+# TODO(M8): several of these (round timeouts/retries/challenges) are also
+# derivable on-chain by scanning Aggregation/AttemptHistory; that scan is a
+# heavy double-map walk, so today they are sourced from the aggregator sidecar
+# report. Move to native chain-storage derivation once an indexer exists.
+_M8_COUNTER_FIELDS: tuple[tuple[str, str], ...] = (
+    ("flchain_round_timeouts_total", "round_timeouts"),
+    ("flchain_round_retries_total", "round_retries"),
+    ("flchain_round_challenges_total", "round_challenges"),
+    ("flchain_aggregator_failovers_total", "aggregator_failovers"),
+    ("flchain_aggregator_slashes_total", "aggregator_slashes"),
+    ("flchain_sketch_mismatches_total", "sketch_mismatches"),
+    ("flchain_reward_accounting_total", "reward_accounting_total"),
+    ("flchain_slash_accounting_total", "slash_accounting_total"),
+)
+_M8_GAUGE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("flchain_attestation_participation_ratio", "attestation_participation_ratio"),
+    ("flchain_chunk_throughput_bytes_per_second", "chunk_throughput_bps"),
+    ("flchain_checkpoint_recovery_success", "checkpoint_recovery_success"),
+    ("flchain_dp_budget_consumed_milli", "dp_budget_consumed_milli"),
+)
+
+
+def _render_m8_ops_metrics(ops_report_path: str | None, seen: set[str]) -> list[str]:
+    """Render the M8 release-surface metric set from an ops-report JSON.
+
+    Sourced from the operator sidecars' report (see ``_M8_*_FIELDS`` above);
+    returns an empty list when no report is configured/present.
+    """
+    rendered: list[str] = []
+    report = _load_json_report(ops_report_path)
+    if not report:
+        return rendered
+    summary = report.get("summary", report)
+    if not isinstance(summary, dict):
+        return rendered
+
+    for name, key in _M8_COUNTER_FIELDS:
+        if key in summary:
+            _append_metric(rendered, seen, name, "counter", _report_num(summary[key]))
+    for name, key in _M8_GAUGE_FIELDS:
+        if key in summary:
+            _append_metric(rendered, seen, name, "gauge", _report_num(summary[key]))
+
+    # Per-phase round-phase durations: {"Open": 3.1, "Attesting": 5.0, ...}
+    durations = summary.get("round_phase_durations")
+    if isinstance(durations, dict):
+        for phase, secs in durations.items():
+            _append_metric(
+                rendered,
+                seen,
+                "flchain_round_phase_duration_seconds",
+                "gauge",
+                _report_num(secs),
+                {"phase": str(phase)},
+            )
+
+    # Object-store availability by backend: {"s3": 1, "ipfs": 0}
+    availability = summary.get("object_store_available")
+    if isinstance(availability, dict):
+        for backend, up in availability.items():
+            _append_metric(
+                rendered,
+                seen,
+                "flchain_object_store_available",
+                "gauge",
+                int(bool(up)),
+                {"backend": str(backend)},
+            )
     return rendered
 
 
@@ -488,6 +607,26 @@ def _query_map(substrate: Any, module: str, storage_function: str) -> list[tuple
             key, value = row
             rows.append((_value_of(key), _value_of(value)))
     return rows
+
+
+def _safe_count_map(substrate: Any, module: str, storage_function: str) -> int:
+    """Count entries in a storage map, returning -1 on any error.
+
+    Used for M8 gauges that must never destabilise the primary scrape: an
+    absent/renamed storage item yields the sentinel rather than raising.
+    """
+    try:
+        return len(_query_map(substrate, module, storage_function))
+    except Exception:
+        return -1
+
+
+def _safe_query_int(substrate: Any, module: str, storage_function: str) -> int:
+    """Read a scalar storage value as int, returning -1 on any error."""
+    try:
+        return _coerce_int(_query_value(substrate, module, storage_function))
+    except Exception:
+        return -1
 
 
 def _extract_task_status(task: Any) -> str:
