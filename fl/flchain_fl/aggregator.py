@@ -18,6 +18,7 @@ from ._encoding import (
 )
 from .ipfs_client import IPFSClient, LocalFileStorage
 from .model_sharding import ModelShard, shard_for_index
+from .ops_report import OpsReportWriter
 from .secure_agg import DHMaskingProtocol, reduce_centered
 from .sketch import (
     aggregate_sketches,
@@ -106,6 +107,7 @@ class SecureAggregator:
         max_submissions_per_round: int = MAX_SUBMISSIONS_PER_ROUND,
         object_store: Any | None = None,
         object_store_keep_last: int | None = None,
+        ops_report: OpsReportWriter | None = None,
     ) -> None:
         self._checkpoint_store = checkpoint_store
         self._checkpoint_retention = checkpoint_retention
@@ -124,6 +126,11 @@ class SecureAggregator:
             if object_store_keep_last is not None
             else os.getenv("FLCHAIN_CHECKPOINT_KEEP_LAST", "5")
         )
+        self._ops_report = ops_report or OpsReportWriter.from_env("aggregator")
+
+    @property
+    def ops_report(self) -> OpsReportWriter:
+        return self._ops_report
 
     def aggregate(
         self,
@@ -279,9 +286,16 @@ class SecureAggregator:
                 for submission in submissions
             ],
         }
-        cid = self._checkpoint_store.upload_checkpoint(checkpoint)
-        if self._pin_checkpoints and hasattr(self._checkpoint_store, "pin"):
-            self._checkpoint_store.pin(cid)
+        checkpoint_backend = _storage_backend_name(self._checkpoint_store)
+        checkpoint_metric = f"aggregator:checkpoint:{checkpoint_backend}"
+        try:
+            cid = self._checkpoint_store.upload_checkpoint(checkpoint)
+            if self._pin_checkpoints and hasattr(self._checkpoint_store, "pin"):
+                self._checkpoint_store.pin(cid)
+        except Exception:
+            self._record_store_availability(checkpoint_metric, False)
+            raise
+        self._record_store_availability(checkpoint_metric, True)
         self._mirror_checkpoint_to_object_store(task_id, epoch, checkpoint, cid)
 
         with self._checkpoint_lock:
@@ -301,6 +315,8 @@ class SecureAggregator:
         permitting). Never fails the round."""
         if self._object_store is None:
             return
+        backend = _storage_backend_name(self._object_store)
+        mirror_metric = f"aggregator:mirror:{backend}"
         try:
             from .ipfs_client import _encode_checkpoint  # canonical JSON bytes
 
@@ -313,7 +329,9 @@ class SecureAggregator:
                 self._object_store.prune_prefix_keep_last(
                     prefix, self._object_store_keep_last
                 )
+            self._record_store_availability(mirror_metric, True)
         except Exception as exc:  # noqa: BLE001 - DA mirror must not fail rounds
+            self._record_store_availability(mirror_metric, False)
             print(
                 json.dumps(
                     {"event": "checkpoint_mirror_failed", "error": str(exc)[:200]}
@@ -324,7 +342,29 @@ class SecureAggregator:
     def load_checkpoint(self, cid: str) -> dict[str, Any]:
         if self._checkpoint_store is None:
             raise RuntimeError("checkpoint persistence is not configured")
-        return self._checkpoint_store.download_checkpoint(cid)
+        backend = _storage_backend_name(self._checkpoint_store)
+        checkpoint_metric = f"aggregator:checkpoint:{backend}"
+        try:
+            checkpoint = self._checkpoint_store.download_checkpoint(cid)
+        except Exception:
+            self._ops_report.set_gauge("checkpoint_recovery_success", 0)
+            self._record_store_availability(checkpoint_metric, False)
+            raise
+        self._ops_report.set_gauge("checkpoint_recovery_success", 1)
+        self._record_store_availability(checkpoint_metric, True)
+        return checkpoint
+
+    def _record_store_availability(
+        self,
+        metric_label: str,
+        operation_succeeded: bool,
+    ) -> None:
+        # Record the actual application operation. A shallow health probe must
+        # not turn a failed upload/download into a healthy signal (for example,
+        # S3 HeadBucket may succeed while PutObject is denied).
+        self._ops_report.set_mapping_value(
+            "object_store_available", metric_label, int(operation_succeeded)
+        )
 
     def latest_checkpoint_cid(self, task_id: int) -> str | None:
         with self._checkpoint_lock:
@@ -394,6 +434,15 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._secure_agg_protocol = _select_secure_agg_protocol(secure_agg_protocol)
         self._secure_aggregator = secure_aggregator or SecureAggregator(
             secure_agg_protocol=self._secure_agg_protocol,
+        )
+        self._ops_report = self._secure_aggregator.ops_report
+        self._ops_started_at = time.monotonic()
+        self._ops_window_started_at = self._ops_started_at
+        self._ops_window_chunk_bytes = 0
+        self._ops_last_chunk_report_at: float | None = None
+        self._ops_report_interval_seconds = max(
+            0.1,
+            float(os.getenv("FLCHAIN_OPS_REPORT_INTERVAL_SECONDS", "5")),
         )
         self._session_retention_epochs = max(1, session_retention_epochs)
         self._model_layers = max(0, model_layers)
@@ -883,17 +932,38 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     )
                 context.abort(grpc.StatusCode.ALREADY_EXISTS, "chunk already submitted")
             worker_chunks[int(request.chunk_index)] = chunk_record
+            chunk_throughput_bps = self._observe_chunk_bytes_locked(
+                len(request.masked_chunk)
+            )
             if stream_hashes:
                 self._v2_stream_hashes_by_round.setdefault(key, {})[request.worker_id] = stream_hashes
             self._v2_first_chunk_at.setdefault(key, time.monotonic())
             chunks_received = len(worker_chunks)
             self._maybe_fix_round_seed_locked(key)
 
+        if chunk_throughput_bps is not None:
+            self._ops_report.set_gauge("chunk_throughput_bps", chunk_throughput_bps)
         return worker_pb2.GradientChunkResponse(
             accepted=True,
             chunks_received=chunks_received,
             **receipt,
         )
+
+    def _observe_chunk_bytes_locked(self, byte_count: int) -> float | None:
+        """Return a throttled throughput sample while the service lock is held."""
+        now = time.monotonic()
+        self._ops_window_chunk_bytes += max(0, int(byte_count))
+        if (
+            self._ops_last_chunk_report_at is not None
+            and now - self._ops_last_chunk_report_at < self._ops_report_interval_seconds
+        ):
+            return None
+        elapsed = max(now - self._ops_window_started_at, 0.001)
+        throughput = self._ops_window_chunk_bytes / elapsed
+        self._ops_last_chunk_report_at = now
+        self._ops_window_started_at = now
+        self._ops_window_chunk_bytes = 0
+        return throughput
 
     def _worker_chunks_complete(self, worker_chunks: dict[int, dict[str, Any]]) -> bool:
         if not worker_chunks:
@@ -924,9 +994,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             for worker_id in workers
             if self._worker_chunks_complete(chunks.get(worker_id, {}))
         }
-        if complete != set(workers):
+        started = self._v2_first_chunk_at.get(key)
+        timed_out = complete != set(workers)
+        if timed_out:
             deadline = self._v2_round_deadline_seconds
-            started = self._v2_first_chunk_at.get(key)
             if deadline is None or started is None:
                 return
             if time.monotonic() - started < deadline:
@@ -942,6 +1013,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._v2_dropped_by_round[key] = set(workers) - survivors
         self._round_seed_by_round[key] = os.urandom(32)
         self._v2_seed_fixed_at[key] = time.monotonic()
+        if timed_out:
+            self._ops_report.increment("round_timeouts")
+        if started is not None:
+            self._ops_report.set_mapping_value(
+                "round_phase_durations",
+                "DataUpload",
+                max(0.0, self._v2_seed_fixed_at[key] - started),
+            )
 
     def _demote_unrecoverable_survivors_locked(
         self,
@@ -1319,6 +1398,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             openings[worker_id]["sketch_values"] for worker_id in sorted(survivors)
         )
         if summed != expected:
+            self._ops_report.increment("sketch_mismatches")
             context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
                 "aggregate sketch mismatch: masked submissions are inconsistent "
@@ -1411,6 +1491,13 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             "transcript_hash": transcript_hash,
             "aggregate_sketch_hash": sketch_hasher.digest(),
         }
+        fixed_at = self._v2_seed_fixed_at.get(key)
+        if fixed_at is not None:
+            self._ops_report.set_mapping_value(
+                "round_phase_durations",
+                "SketchOpening",
+                max(0.0, time.monotonic() - fixed_at),
+            )
         # Round state is consumed; drop it so memory does not grow per round.
         self._chunks_by_round.pop(key, None)
         self._round_seed_by_round.pop(key, None)
@@ -2644,6 +2731,13 @@ def _build_checkpoint_store() -> Any | None:
     if backend in {"ipfs", "auto"}:
         return IPFSClient(api_url=ipfs_api_url, fallback_path=checkpoint_path)
     raise ValueError(f"unsupported checkpoint backend: {backend}")
+
+
+def _storage_backend_name(store: Any) -> str:
+    name = str(getattr(store, "backend_name", "")).strip().lower()
+    if name:
+        return name
+    return store.__class__.__name__.removesuffix("ObjectStore").removesuffix("Storage").lower()
 
 
 def main() -> int:

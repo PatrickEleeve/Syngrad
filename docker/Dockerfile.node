@@ -7,7 +7,8 @@ ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
 
 COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
 
-RUN chmod +x /usr/local/bin/configure-apt-mirror && \
+RUN sed -i 's/\r$//' /usr/local/bin/configure-apt-mirror && \
+    chmod +x /usr/local/bin/configure-apt-mirror && \
     configure-apt-mirror "${DEBIAN_MIRROR}" "${DEBIAN_SECURITY_MIRROR}" && \
     apt-get install -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 --fix-missing --no-install-recommends \
         clang \
@@ -36,7 +37,8 @@ ARG FLCHAIN_GID=10001
 COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
 COPY docker/entrypoint-node.sh /usr/local/bin/entrypoint-node
 
-RUN chmod +x /usr/local/bin/configure-apt-mirror && \
+RUN sed -i 's/\r$//' /usr/local/bin/configure-apt-mirror /usr/local/bin/entrypoint-node && \
+    chmod +x /usr/local/bin/configure-apt-mirror && \
     configure-apt-mirror "${DEBIAN_MIRROR}" "${DEBIAN_SECURITY_MIRROR}" && \
     apt-get install -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 --fix-missing --no-install-recommends \
         ca-certificates \

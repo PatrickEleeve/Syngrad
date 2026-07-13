@@ -68,6 +68,13 @@ class LocalDirObjectStore:
         self.retention_seconds = max(0, int(retention_seconds))
         self.label = label
 
+    @property
+    def backend_name(self) -> str:
+        return "local"
+
+    def healthcheck(self) -> bool:
+        return self.base_dir.is_dir() and os.access(self.base_dir, os.R_OK | os.W_OK)
+
     def _path(self, key: str) -> Path:
         path = (self.base_dir / _validate_key(key)).resolve()
         if self.base_dir not in path.parents and path != self.base_dir:
@@ -165,6 +172,17 @@ class S3ObjectStore:
             endpoint_url=endpoint_url or os.getenv("FLCHAIN_S3_ENDPOINT") or None,
             region_name=region_name or os.getenv("FLCHAIN_S3_REGION") or None,
         )
+
+    @property
+    def backend_name(self) -> str:
+        return "s3"
+
+    def healthcheck(self) -> bool:
+        try:
+            self._client.head_bucket(Bucket=self.bucket)
+            return True
+        except Exception:
+            return False
 
     def _full_key(self, key: str) -> str:
         key = _validate_key(key)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -118,8 +119,10 @@ def test_write_deployment_layout_and_permissions(tmp_path):
         # Hex key with no trailing newline (substrate --node-key-file format).
         content = key_path.read_text()
         assert content == bundle.node_key and not content.endswith("\n")
-        assert key_path.stat().st_mode & 0o777 == 0o600
-        assert env_path.stat().st_mode & 0o777 == 0o600
+        # Windows ACLs do not expose POSIX chmod bits through ``st_mode``.
+        if os.name != "nt":
+            assert key_path.stat().st_mode & 0o777 == 0o600
+            assert env_path.stat().st_mode & 0o777 == 0o600
         env_text = env_path.read_text()
         assert f"FLCHAIN_NODE_NAME=flchain-{bundle.spec.name}" in env_text
         assert derive_peer_id(content) == bundle.peer_id

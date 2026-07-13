@@ -1,6 +1,9 @@
 """M4 verifier sidecar logic (import-light: no torch/grpc/substrate)."""
 
+import json
+
 from flchain_fl.chain_client import InMemoryChainClient
+from flchain_fl.ops_report import OpsReportWriter
 from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
 from flchain_fl.verifier import (
     RoundVerifier,
@@ -69,6 +72,24 @@ def test_verifier_rejects_sketch_mismatch():
     assert verdict.dimensions["sketch"] == "mismatch"
     # The single rejection reached quorum: the round is challenged.
     assert client.get_round(0)["phase"] == "Challenged"
+
+
+def test_verifier_writes_mismatch_and_challenge_metrics(tmp_path):
+    client = InMemoryChainClient()
+    _drive_to_openings_verified(client)
+    _propose(client, 0, b"\x09" * 32)
+    report_path = tmp_path / "ops.json"
+
+    verdict = RoundVerifier(
+        client,
+        0,
+        ops_report=OpsReportWriter(report_path, "verifier"),
+    ).run_once()
+
+    assert verdict.approve is False
+    summary = json.loads(report_path.read_text(encoding="utf-8"))["summary"]
+    assert summary["sketch_mismatches"] == 1
+    assert summary["round_challenges"] == 1
 
 
 def test_verifier_abstains_when_nothing_is_checkable():

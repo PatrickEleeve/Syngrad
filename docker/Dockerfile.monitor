@@ -13,7 +13,8 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 
 COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
 
-RUN chmod +x /usr/local/bin/configure-apt-mirror && \
+RUN sed -i 's/\r$//' /usr/local/bin/configure-apt-mirror && \
+    chmod +x /usr/local/bin/configure-apt-mirror && \
     configure-apt-mirror "${DEBIAN_MIRROR}" "${DEBIAN_SECURITY_MIRROR}" && \
     apt-get install -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 --fix-missing --no-install-recommends \
         ca-certificates \
@@ -21,13 +22,15 @@ RUN chmod +x /usr/local/bin/configure-apt-mirror && \
         && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --system --gid "${FLCHAIN_GID}" flchain && \
-    useradd --system --uid "${FLCHAIN_UID}" --gid "${FLCHAIN_GID}" --create-home --home-dir /home/flchain flchain
+    useradd --system --uid "${FLCHAIN_UID}" --gid "${FLCHAIN_GID}" --create-home --home-dir /home/flchain flchain && \
+    install -d -o flchain -g flchain -m 0750 /var/lib/flchain-ops && \
+    install -d -o flchain -g flchain -m 0750 /var/lib/flchain-checkpoints
 
 WORKDIR /app
 COPY --chown=flchain:flchain fl/ fl/
 COPY --chown=flchain:flchain scripts/monitor.py scripts/monitor.py
 
-RUN pip install --no-cache-dir -e './fl[substrate]'
+RUN pip install --no-cache-dir -e './fl[substrate,s3,ipfs]'
 
 ENV HOME=/home/flchain \
     PYTHONPATH=/app/fl

@@ -8,6 +8,7 @@ use sc_network::{
     Litep2pNetworkBackend, config::FullNetworkConfiguration, service::NotificationMetrics,
 };
 use sc_service::{Configuration, PartialComponents, TFullBackend, TFullClient, TaskManager};
+use sc_telemetry::{Telemetry, TelemetryWorker};
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use sp_consensus_aura::sr25519::AuthorityPair as AuraPair;
 use sp_keystore::Keystore;
@@ -19,6 +20,8 @@ const AURA_KEY_TYPE: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"
 const GRANDPA_KEY_TYPE: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"gran");
 /// Blocks between persisted GRANDPA justifications (standard default).
 const GRANDPA_JUSTIFICATION_PERIOD: u32 = 512;
+/// Buffered messages retained by the telemetry worker before backpressure.
+const TELEMETRY_BUFFER_SIZE: usize = 16;
 
 pub type Block = flchain_runtime::Block;
 pub type FullBackend = TFullBackend<Block>;
@@ -40,16 +43,35 @@ pub fn new_partial(
         FullSelectChain,
         sc_consensus::import_queue::BasicQueue<Block>,
         FullPool,
-        (GrandpaBlockImport, GrandpaLinkHalf),
+        (GrandpaBlockImport, GrandpaLinkHalf, Option<Telemetry>),
     >,
     sc_service::Error,
 > {
+    let telemetry = config
+        .telemetry_endpoints
+        .clone()
+        .filter(|endpoints| !endpoints.is_empty())
+        .map(|endpoints| -> Result<_, sc_telemetry::Error> {
+            let worker = TelemetryWorker::new(TELEMETRY_BUFFER_SIZE)?;
+            let telemetry = worker.handle().new_telemetry(endpoints);
+            Ok((worker, telemetry))
+        })
+        .transpose()?;
+
     let executor = sc_service::new_wasm_executor(&config.executor);
     let (client, backend, keystore_container, task_manager) =
         sc_service::new_full_parts::<Block, flchain_runtime::RuntimeApi, _>(
-            config, None, executor,
+            config,
+            telemetry.as_ref().map(|(_, telemetry)| telemetry.handle()),
+            executor,
         )?;
     let client = Arc::new(client);
+    let telemetry = telemetry.map(|(worker, telemetry)| {
+        task_manager
+            .spawn_handle()
+            .spawn("telemetry", None, worker.run());
+        telemetry
+    });
     let select_chain = LongestChain::new(backend.clone());
 
     let transaction_pool = Arc::new(
@@ -71,7 +93,7 @@ pub fn new_partial(
         GRANDPA_JUSTIFICATION_PERIOD,
         &client,
         select_chain.clone(),
-        None,
+        telemetry.as_ref().map(|telemetry| telemetry.handle()),
     )?;
 
     let slot_duration = sc_consensus_aura::slot_duration(&*client)?;
@@ -93,7 +115,7 @@ pub fn new_partial(
             spawner: &task_manager.spawn_essential_handle(),
             registry: config.prometheus_config.as_ref().map(|cfg| &cfg.registry),
             check_for_equivocation: Default::default(),
-            telemetry: None,
+            telemetry: telemetry.as_ref().map(|telemetry| telemetry.handle()),
             compatibility_mode: Default::default(),
         },
     )?;
@@ -106,7 +128,7 @@ pub fn new_partial(
         select_chain,
         import_queue,
         transaction_pool,
-        other: (grandpa_block_import, grandpa_link),
+        other: (grandpa_block_import, grandpa_link, telemetry),
     })
 }
 
@@ -121,7 +143,7 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
         select_chain,
         import_queue,
         transaction_pool,
-        other: (grandpa_block_import, grandpa_link),
+        other: (grandpa_block_import, grandpa_link, mut telemetry),
     } = new_partial(&config)?;
 
     // Insert the Aura authoring key derived from the dev seed so keyring
@@ -171,9 +193,7 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
     // Register the GRANDPA gossip protocol before the network is built —
     // finality votes travel over their own notification protocol.
     let grandpa_protocol_name = sc_consensus_grandpa::protocol_standard_name(
-        &client
-            .chain_info()
-            .genesis_hash,
+        &client.chain_info().genesis_hash,
         &config.chain_spec,
     );
     let (grandpa_protocol_config, grandpa_notification_service) =
@@ -210,7 +230,7 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
         system_rpc_tx,
         tx_handler_controller,
         sync_service: sync_service.clone(),
-        telemetry: None,
+        telemetry: telemetry.as_mut(),
         tracing_execute_block: None,
     })?;
 
@@ -220,7 +240,7 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
             client.clone(),
             transaction_pool.clone(),
             None,
-            None,
+            telemetry.as_ref().map(|telemetry| telemetry.handle()),
         );
 
         let slot_duration = sc_consensus_aura::slot_duration(&*client)?;
@@ -248,7 +268,7 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
                 justification_sync_link: sync_service.clone(),
                 block_proposal_slot_portion: SlotProportion::new(2f32 / 3f32),
                 max_block_proposal_slot_portion: None,
-                telemetry: None,
+                telemetry: telemetry.as_ref().map(|telemetry| telemetry.handle()),
                 compatibility_mode: Default::default(),
             },
         )?;
@@ -273,22 +293,23 @@ pub fn new_full(config: Configuration) -> Result<TaskManager, sc_service::Error>
             None
         },
         local_role: role,
-        telemetry: None,
+        telemetry: telemetry.as_ref().map(|telemetry| telemetry.handle()),
         protocol_name: grandpa_protocol_name,
     };
 
-    let grandpa_voter = sc_consensus_grandpa::run_grandpa_voter(sc_consensus_grandpa::GrandpaParams {
-        config: grandpa_config,
-        link: grandpa_link,
-        network: network.clone(),
-        sync: Arc::new(sync_service.clone()),
-        notification_service: grandpa_notification_service,
-        voting_rule: sc_consensus_grandpa::VotingRulesBuilder::default().build(),
-        prometheus_registry: None,
-        shared_voter_state: sc_consensus_grandpa::SharedVoterState::empty(),
-        telemetry: None,
-        offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(transaction_pool.clone()),
-    })?;
+    let grandpa_voter =
+        sc_consensus_grandpa::run_grandpa_voter(sc_consensus_grandpa::GrandpaParams {
+            config: grandpa_config,
+            link: grandpa_link,
+            network: network.clone(),
+            sync: Arc::new(sync_service.clone()),
+            notification_service: grandpa_notification_service,
+            voting_rule: sc_consensus_grandpa::VotingRulesBuilder::default().build(),
+            prometheus_registry: None,
+            shared_voter_state: sc_consensus_grandpa::SharedVoterState::empty(),
+            telemetry: telemetry.as_ref().map(|telemetry| telemetry.handle()),
+            offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(transaction_pool.clone()),
+        })?;
 
     task_manager
         .spawn_essential_handle()

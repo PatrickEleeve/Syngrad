@@ -17,6 +17,7 @@ dependencies = [
 [project.scripts]
 flchain-worker = "flchain_fl.worker:main"
 flchain-aggregator = "flchain_fl.aggregator:main"
+flchain-ops-health = "flchain_fl.storage_health:main"
 
 [project.optional-dependencies]
 torch = ["torch>=2.0"]

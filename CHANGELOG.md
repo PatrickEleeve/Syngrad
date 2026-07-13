@@ -38,6 +38,24 @@ Version tags use the `vX.Y.Z` format.
   ops-report JSON (`FLCHAIN_OPS_REPORT_PATH`, same pattern as the phase-4
   reports). New "M8 Release Surface" Grafana panel row. Monitor unit tests
   extended.
+- **M8 monitoring producers (`flchain_fl.ops_report` +
+  `scripts/ops_health.py`)**: the aggregator and verifier now write the metrics
+  they can authoritatively observe (chunk throughput, phase durations, round
+  timeouts/challenges, sketch mismatches, checkpoint recovery, and DA/store
+  availability) into the shared report. Concurrent processes merge updates
+  under a cross-platform advisory lock and publish snapshots atomically. The
+  independent storage probe supports one-shot and watch modes; Compose shares
+  the report volume between aggregator, verifier, and monitor.
+- **Monitoring hardening**: the packaged `flchain-ops-health` sidecar now runs
+  in the monitoring profile against the aggregator's shared storage settings
+  and persistent checkpoint volume. Ops-report schema v2 adds per-observation
+  freshness timestamps, role-scoped backend labels, and stale-gauge eviction;
+  chunk throughput writes are throttled off the per-chunk hot path.
+- **Windows Docker build portability**: copied shell entrypoints are normalized
+  before execution and `.gitattributes` pins `*.sh` to LF.
+- **Node telemetry worker**: chain-spec telemetry endpoints now create and run
+  the `sc-telemetry` background worker and feed its handle through the client,
+  Aura import/authoring, GRANDPA import/voter, and standard service tasks.
 - **Multi-arch release workflow (`.github/workflows/release.yml`)**: the
   tag-triggered node-binary build now matrixes `x86_64-unknown-linux-gnu` +
   `aarch64-unknown-linux-gnu` (apt cross-linker for aarch64), with the ci.yml

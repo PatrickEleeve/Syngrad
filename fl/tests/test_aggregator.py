@@ -1,7 +1,11 @@
+import json
+import time
+
 import pytest
 
 from flchain_fl.aggregator import AggregatorWorkerService, SecureAggregator
 from flchain_fl.ipfs_client import LocalFileStorage
+from flchain_fl.ops_report import OpsReportWriter
 
 
 def test_aggregator_computes_weighted_average():
@@ -79,6 +83,98 @@ def test_aggregator_persists_checkpoint_and_restores_it(tmp_path):
     assert restored["metadata"] == {"loss": 0.125}
     assert restored["model_state"] == {"layer.weight": [1.0, 2.0]}
     assert aggregator.latest_checkpoint_cid(7) == result.checkpoint_cid
+
+
+def test_checkpoint_operations_write_storage_health_metrics(tmp_path):
+    report_path = tmp_path / "ops.json"
+    aggregator = SecureAggregator(
+        checkpoint_store=LocalFileStorage(base_path=str(tmp_path / "checkpoints")),
+        ops_report=OpsReportWriter(report_path, "aggregator"),
+    )
+
+    result = aggregator.aggregate(
+        task_id=7,
+        submissions=[
+            {"worker_id": "a", "epoch": 4, "quantized_norm": 100, "num_samples": 10}
+        ],
+        epoch=4,
+    )
+    aggregator.load_checkpoint(result.checkpoint_cid)
+
+    summary = json.loads(report_path.read_text(encoding="utf-8"))["summary"]
+    assert summary["checkpoint_recovery_success"] == 1
+    assert summary["object_store_available"]["aggregator:checkpoint:local"] == 1
+
+
+def test_failed_checkpoint_operation_is_not_overridden_by_shallow_healthcheck(tmp_path):
+    class WriteDeniedStore:
+        backend_name = "s3"
+
+        def healthcheck(self):
+            return True
+
+        def upload_checkpoint(self, _checkpoint):
+            raise PermissionError("PutObject denied")
+
+    report_path = tmp_path / "ops.json"
+    aggregator = SecureAggregator(
+        checkpoint_store=WriteDeniedStore(),
+        ops_report=OpsReportWriter(report_path, "aggregator"),
+    )
+
+    with pytest.raises(PermissionError, match="PutObject denied"):
+        aggregator.aggregate(
+            task_id=7,
+            submissions=[
+                {"worker_id": "a", "epoch": 4, "quantized_norm": 100, "num_samples": 10}
+            ],
+            epoch=4,
+        )
+
+    summary = json.loads(report_path.read_text(encoding="utf-8"))["summary"]
+    assert summary["object_store_available"]["aggregator:checkpoint:s3"] == 0
+
+
+def test_checkpoint_pin_failure_marks_backend_unavailable(tmp_path):
+    class PinFailureStore:
+        backend_name = "ipfs"
+
+        def upload_checkpoint(self, _checkpoint):
+            return "bafy-checkpoint"
+
+        def pin(self, _cid):
+            raise RuntimeError("pin failed")
+
+    report_path = tmp_path / "ops.json"
+    aggregator = SecureAggregator(
+        checkpoint_store=PinFailureStore(),
+        ops_report=OpsReportWriter(report_path, "aggregator"),
+    )
+
+    with pytest.raises(RuntimeError, match="pin failed"):
+        aggregator.aggregate(
+            task_id=7,
+            submissions=[
+                {"worker_id": "a", "epoch": 4, "quantized_norm": 100, "num_samples": 10}
+            ],
+            epoch=4,
+        )
+
+    summary = json.loads(report_path.read_text(encoding="utf-8"))["summary"]
+    assert summary["object_store_available"]["aggregator:checkpoint:ipfs"] == 0
+
+
+def test_chunk_throughput_observations_are_throttled(monkeypatch):
+    service = AggregatorWorkerService()
+    service._ops_started_at = 0.0
+    service._ops_window_started_at = 0.0
+    service._ops_report_interval_seconds = 5.0
+    samples = iter((1.0, 2.0, 7.0))
+    monkeypatch.setattr(time, "monotonic", lambda: next(samples))
+
+    assert service._observe_chunk_bytes_locked(100) == 100.0
+    assert service._observe_chunk_bytes_locked(100) is None
+    assert service._observe_chunk_bytes_locked(100) == pytest.approx(200 / 6)
 
 
 def test_checkpoint_retention_unpins_old_epochs(tmp_path):

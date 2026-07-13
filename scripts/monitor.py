@@ -471,13 +471,15 @@ def _render_m8_ops_metrics(ops_report_path: str | None, seen: set[str]) -> list[
         if key in summary:
             _append_metric(rendered, seen, name, "counter", _report_num(summary[key]))
     for name, key in _M8_GAUGE_FIELDS:
-        if key in summary:
+        if key in summary and _ops_metric_is_fresh(report, key):
             _append_metric(rendered, seen, name, "gauge", _report_num(summary[key]))
 
     # Per-phase round-phase durations: {"Open": 3.1, "Attesting": 5.0, ...}
     durations = summary.get("round_phase_durations")
     if isinstance(durations, dict):
         for phase, secs in durations.items():
+            if not _ops_metric_is_fresh(report, "round_phase_durations", str(phase)):
+                continue
             _append_metric(
                 rendered,
                 seen,
@@ -491,6 +493,8 @@ def _render_m8_ops_metrics(ops_report_path: str | None, seen: set[str]) -> list[
     availability = summary.get("object_store_available")
     if isinstance(availability, dict):
         for backend, up in availability.items():
+            if not _ops_metric_is_fresh(report, "object_store_available", str(backend)):
+                continue
             _append_metric(
                 rendered,
                 seen,
@@ -500,6 +504,43 @@ def _render_m8_ops_metrics(ops_report_path: str | None, seen: set[str]) -> list[
                 {"backend": str(backend)},
             )
     return rendered
+
+
+def _ops_metric_is_fresh(
+    report: dict[str, Any],
+    field: str,
+    label: str | None = None,
+) -> bool:
+    """Return whether a writer-owned gauge observation is still current.
+
+    Schema-v1/manual reports have no per-metric timestamps and remain
+    backward-compatible. Once a field has schema-v2 metadata, missing,
+    malformed, or expired label metadata is omitted so Prometheus can mark the
+    old series stale instead of exporting a producer's last healthy value
+    forever.
+    """
+    updates = report.get("metric_updates")
+    if not isinstance(updates, dict) or field not in updates:
+        return True
+    observation = updates.get(field)
+    if label is not None:
+        if not isinstance(observation, dict):
+            return False
+        observation = observation.get(label)
+    if not isinstance(observation, dict):
+        return False
+    raw_updated_at = observation.get("updated_at")
+    if not isinstance(raw_updated_at, str):
+        return False
+    try:
+        updated_at = datetime.fromisoformat(raw_updated_at.replace("Z", "+00:00"))
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=timezone.utc)
+        ttl = max(1.0, float(os.getenv("FLCHAIN_OPS_GAUGE_STALE_SECONDS", "120")))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    age = (datetime.now(timezone.utc) - updated_at.astimezone(timezone.utc)).total_seconds()
+    return age <= ttl
 
 
 def run_fl_smoke_test() -> dict[str, Any]:
