@@ -236,3 +236,44 @@ def test_render_omits_m8_ops_metrics_when_unconfigured():
     assert "flchain_round_timeouts_total" not in rendered
     assert "flchain_object_store_available" not in rendered
     assert "flchain_dp_budget_consumed_milli" not in rendered
+
+
+def test_render_omits_stale_writer_gauges_but_keeps_counters(tmp_path, monkeypatch):
+    ops = tmp_path / "ops.json"
+    stale = "2000-01-01T00:00:00+00:00"
+    ops.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "summary": {
+                    "round_timeouts": 3,
+                    "chunk_throughput_bps": 4096,
+                    "object_store_available": {"aggregator:checkpoint:s3": 1},
+                },
+                "metric_updates": {
+                    "round_timeouts": {"component": "aggregator", "updated_at": stale},
+                    "chunk_throughput_bps": {
+                        "component": "aggregator",
+                        "updated_at": stale,
+                    },
+                    "object_store_available": {
+                        "aggregator:checkpoint:s3": {
+                            "component": "aggregator",
+                            "updated_at": stale,
+                        }
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FLCHAIN_OPS_GAUGE_STALE_SECONDS", "1")
+
+    rendered = render_prometheus_metrics(
+        query_chain_status(None, substrate=None),
+        ops_report_path=str(ops),
+    )
+
+    assert "flchain_round_timeouts_total 3" in rendered
+    assert "flchain_chunk_throughput_bytes_per_second" not in rendered
+    assert "flchain_object_store_available" not in rendered

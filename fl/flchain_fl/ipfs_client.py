@@ -31,6 +31,14 @@ class LocalFileStorage:
         self.base_path = Path(base_path).expanduser().resolve()
         self.base_path.mkdir(parents=True, exist_ok=True)
 
+    @property
+    def backend_name(self) -> str:
+        return "local"
+
+    def healthcheck(self) -> bool:
+        """Return whether the checkpoint directory is currently usable."""
+        return self.base_path.is_dir() and os.access(self.base_path, os.R_OK | os.W_OK)
+
     # ------------------------------------------------------------------
     # Upload / download
     # ------------------------------------------------------------------
@@ -135,6 +143,20 @@ class IPFSClient:
                 stacklevel=2,
             )
             self._fallback = LocalFileStorage(fallback_path)
+
+    @property
+    def backend_name(self) -> str:
+        return "ipfs" if self.is_ipfs else "local"
+
+    def healthcheck(self) -> bool:
+        """Probe the active IPFS client, or its explicitly selected fallback."""
+        if self._fallback is not None:
+            return self._fallback.healthcheck()
+        try:
+            self._client.id()
+            return True
+        except Exception:
+            return False
 
     # ------------------------------------------------------------------
     # Upload / download

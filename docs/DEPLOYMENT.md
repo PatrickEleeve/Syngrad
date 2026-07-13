@@ -207,6 +207,14 @@ default 120 in the host compose) lets rounds finalize over the surviving
 python scripts/soak_check.py gate --file soak.jsonl --min-hours 72
 ```
 
+The 72-hour threshold closes the local M1 gate. Before promoting a public
+testnet release, keep the same collector running for seven days and apply the
+stricter handoff gate:
+
+```bash
+python scripts/soak_check.py gate --file public-testnet-soak.jsonl --min-hours 168
+```
+
 Exit code 0 means the gate passes. Criteria, each reported explicitly:
 
 | Criterion | Pass condition |
@@ -276,13 +284,12 @@ with rotated production keys (step 2) before distributing the raw spec. Freeze
 **one** raw spec and ship it to every node (same reasoning as the devnet
 "one raw chain spec for mixed architectures" section above).
 
-> **Bootnodes vs telemetry wiring.** `FLCHAIN_BOOTNODES` is fully honored — the
+> **Bootnodes and telemetry wiring.** `FLCHAIN_BOOTNODES` is fully honored — the
 > network layer dials the spec's boot nodes at startup (and `--bootnodes` on the
-> CLI still works as before). The telemetry endpoint is **carried in the spec**
-> but not yet dialed: `chain/node/src/service.rs` still constructs components
-> with `telemetry: None`, so spawning the telemetry worker from
-> `config.telemetry_endpoints` is a follow-up. Until then, treat
-> `FLCHAIN_TELEMETRY_URL` as forward-declaring the endpoint in the spec.
+> CLI still works as before). When the resolved chain spec contains telemetry
+> endpoints, `chain/node/src/service.rs` starts a telemetry worker and connects
+> the client, Aura, GRANDPA, and standard service tasks to it. No worker is
+> started when the endpoint list is empty.
 
 **Validate the production policy before shipping** — CI runs this on
 `chain/specs/production-genesis-patch.json`, and you should run it on your
@@ -368,7 +375,8 @@ provide failover (leader rotates on timeout/challenge). Per aggregator host:
 | `FLCHAIN_PARAMS_FILE` | aggregator/worker | shared VSS public params (`scripts/gen_params.py`) |
 | `FAUCET_SIGNER_URI` | faucet | funded faucet account (falls back to `CHAIN_SIGNER_URI`) |
 | `FAUCET_AMOUNT_PLANCKS`, `FAUCET_COOLDOWN_SECONDS`, `FAUCET_GLOBAL_LIMIT`, `FAUCET_GLOBAL_WINDOW_SECONDS`, `FAUCET_STATE_PATH` | faucet | dispense amount + rate limits + persistence |
-| `FLCHAIN_OPS_REPORT_PATH` | monitor | JSON ops report feeding the M8 Prometheus metrics |
+| `FLCHAIN_OPS_REPORT_PATH` | aggregator/verifier/storage-health/monitor | Shared JSON ops report feeding the M8 Prometheus metrics |
+| `VERIFIER_DA_BACKEND` | verifier | Optional metric label for `VERIFIER_DA_URL` (defaults to `s3`; directory fetchers use `local`) |
 
 ## 5. Faucet
 
@@ -401,6 +409,47 @@ availability, checkpoint recovery, reward/slash accounting, DP budget consumed �
 are read from an **ops-report JSON** written by the aggregator/verifier/object-
 store health sidecars and pointed to by `FLCHAIN_OPS_REPORT_PATH` (schema:
 `_M8_COUNTER_FIELDS` / `_M8_GAUGE_FIELDS` in `scripts/monitor.py`).
+
+The writers are live rather than placeholders. The aggregator records accepted
+chunk throughput, upload/opening phase durations, deadline timeouts, sketch
+mismatches, checkpoint recovery, and the availability observed during
+checkpoint/DA writes. The verifier records rejected sketch proposals, exactly
+observed challenge transitions, and independent DA-read availability.
+Production challenge totals still come from the chain-event indexer because an
+RPC submission returns only its extrinsic hash; post-state inference would
+double-count concurrent votes. The writers merge their partial snapshots under
+an advisory cross-process lock and publish with an atomic rename, so the
+monitor never reads a half-written document. Schema v2 records a timestamp for
+every scalar or labeled observation. The exporter omits gauges older than
+`FLCHAIN_OPS_GAUGE_STALE_SECONDS` (120 seconds by default), allowing Prometheus
+to mark a dead producer's last value stale while preserving cumulative
+counters. Keys that a component cannot authoritatively observe remain absent
+instead of being filled with synthetic zeroes.
+
+Run the independent storage probe once or as a sidecar to keep availability
+fresh even when no round is writing a checkpoint:
+
+```bash
+export FLCHAIN_OPS_REPORT_PATH=/var/lib/flchain-ops/ops.json
+flchain-ops-health
+flchain-ops-health --watch --interval 30
+```
+
+The Docker `monitoring` profile starts this as the `ops-health` service and
+mounts `ops-report-data` read-write there alongside the aggregator/verifier;
+the monitor mounts the same report read-only. Configure `FLCHAIN_OBJECT_STORE`
+and its `FLCHAIN_S3_*` settings and/or `CHECKPOINT_BACKEND` + `IPFS_API_URL`
+once; Compose passes the same environment to the aggregator and sidecar. The
+default `auto` checkpoint backend uses the shared persistent
+`checkpoint-data` volume when IPFS is unavailable. Filesystem-local DA stores
+still need their data directory mounted at the same path in both containers.
+Probe labels include their role, for example
+`storage-health:object-store:s3` and `storage-health:checkpoint:ipfs`, so two
+backends with the same implementation name cannot overwrite each other.
+
+Counters that require historical chain-event indexing (retries, failovers,
+slashing/reward totals, and DP-budget consumption) remain optional report keys
+until the production indexer is deployed.
 
 ## 7. Emergency pause & rollback
 

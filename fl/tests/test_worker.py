@@ -193,6 +193,7 @@ def test_worker_submits_commitment():
 
 
 def test_worker_builds_v2_vector_metadata_for_commitment():
+    pytest.importorskip("grpc")
     client = InMemoryChainClient()
     config = FLConfig()
     config.verification.profile = "v2_sketch"

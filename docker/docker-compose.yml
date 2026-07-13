@@ -10,12 +10,29 @@ x-common-logging: &common-logging
     max-size: ${FLCHAIN_LOG_MAX_SIZE:-10m}
     max-file: ${FLCHAIN_LOG_MAX_FILES:-3}
 
+x-storage-env: &storage-env
+  FLCHAIN_OBJECT_STORE: ${FLCHAIN_OBJECT_STORE:-none}
+  FLCHAIN_DA_DIR: ${FLCHAIN_DA_DIR:-}
+  FLCHAIN_S3_BUCKET: ${FLCHAIN_S3_BUCKET:-}
+  FLCHAIN_S3_ENDPOINT: ${FLCHAIN_S3_ENDPOINT:-}
+  FLCHAIN_S3_REGION: ${FLCHAIN_S3_REGION:-}
+  FLCHAIN_S3_PREFIX: ${FLCHAIN_S3_PREFIX:-}
+  FLCHAIN_S3_LABEL: ${FLCHAIN_S3_LABEL:-}
+  FLCHAIN_DA_RETENTION_SECONDS: ${FLCHAIN_DA_RETENTION_SECONDS:-604800}
+  FLCHAIN_CHECKPOINT_KEEP_LAST: ${FLCHAIN_CHECKPOINT_KEEP_LAST:-5}
+  CHECKPOINT_BACKEND: ${CHECKPOINT_BACKEND:-auto}
+  CHECKPOINT_PATH: ${CHECKPOINT_PATH:-/var/lib/flchain-checkpoints}
+  IPFS_API_URL: ${IPFS_API_URL:-/ip4/127.0.0.1/tcp/5001}
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+  AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+
 # FLChain local testnet
 #
 # Default profile: 1 validator node + 1 aggregator + 1 worker.
 # Multi-validator profile: adds bob, charlie, dave as additional validators.
 # Multi-worker profile: adds named workers with distinct dev keys.
-# Monitoring profile: adds monitor, Prometheus, and Grafana.
+# Monitoring profile: adds the storage-health probe, monitor, Prometheus, and Grafana.
 #
 # Usage:
 #   Single-node (default):
@@ -278,12 +295,15 @@ services:
       args: *common-build-args
     read_only: true
     environment:
+      <<: *storage-env
       AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
       AGGREGATOR_PORT: ${FLCHAIN_AGGREGATOR_PORT:-8080}
       FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-0}
       # M4 signed receipts: the aggregator signs chunk/opening receipts with
       # its bonded key when CHAIN_SIGNER_URI is set (empty = no receipts).
       CHAIN_SIGNER_URI: ${AGGREGATOR_SIGNER_URI:-}
+      FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
+      FLCHAIN_OPS_REPORT_INTERVAL_SECONDS: ${FLCHAIN_OPS_REPORT_INTERVAL_SECONDS:-5}
       HOME: /tmp/flchain
       XDG_CACHE_HOME: /tmp/.cache
       # --- M6 dual-layer DA (S3-compatible object store; OPTIONAL) --------
@@ -305,6 +325,9 @@ services:
       # AGGREGATOR_MAX_STREAM_FRAMES: "65536"  # streaming backpressure budget
     tmpfs:
       - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
+    volumes:
+      - ops-report-data:/var/lib/flchain-ops
+      - checkpoint-data:/var/lib/flchain-checkpoints
     ports:
       - "${FLCHAIN_AGGREGATOR_BIND_HOST:-127.0.0.1}:${FLCHAIN_AGGREGATOR_PORT:-8080}:8080"
     depends_on:
@@ -397,6 +420,10 @@ services:
       TASK_ID: ${TASK_ID:-0}
       VERIFIER_TASK_IDS: ${VERIFIER_TASK_IDS:-}
       VERIFIER_INTERVAL_SECONDS: ${VERIFIER_INTERVAL_SECONDS:-15}
+      VERIFIER_DA_BACKEND: ${VERIFIER_DA_BACKEND:-}
+      VERIFIER_DA_URL: ${VERIFIER_DA_URL:-}
+      VERIFIER_DA_DIR: ${VERIFIER_DA_DIR:-}
+      FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
       # --- M6 DA verification (INDEPENDENT store — never the aggregator's
       # own copy). When set, an unverifiable DA layer makes the verifier
       # abstain instead of approving.
@@ -407,12 +434,50 @@ services:
       XDG_CACHE_HOME: /tmp/.cache
     volumes:
       - ../scripts/verifier_loop.py:/app/verifier_loop.py:ro
+      - ops-report-data:/var/lib/flchain-ops
     entrypoint: ["python", "/app/verifier_loop.py"]
     tmpfs:
       - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
     depends_on:
       node:
         condition: service_healthy
+    pids_limit: ${FLCHAIN_PYTHON_PIDS_LIMIT:-256}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *common-logging
+
+  # Independent object-store probe for the M8 release-surface metrics. It
+  # shares only the atomic ops report with the monitor; configure the same
+  # external S3/IPFS endpoints used by the aggregator deployment.
+  ops-health:
+    profiles: ["monitoring"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
+    mem_limit: ${FLCHAIN_OPS_HEALTH_MEM_LIMIT:-256m}
+    cpus: ${FLCHAIN_OPS_HEALTH_CPUS:-0.25}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.monitor
+      args: *common-build-args
+    read_only: true
+    environment:
+      <<: *storage-env
+      FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
+      HOME: /tmp/flchain
+      XDG_CACHE_HOME: /tmp/.cache
+    entrypoint:
+      - flchain-ops-health
+      - --watch
+      - --interval
+      - ${FLCHAIN_OPS_HEALTH_INTERVAL_SECONDS:-30}
+    tmpfs:
+      - "/tmp:size=64m,noexec,nosuid,nodev"
+    volumes:
+      - ops-report-data:/var/lib/flchain-ops
+      - checkpoint-data:/var/lib/flchain-checkpoints
     pids_limit: ${FLCHAIN_PYTHON_PIDS_LIMIT:-256}
     cap_drop:
       - ALL
@@ -441,10 +506,14 @@ services:
       FLCHAIN_EPOCH_DURATION_BLOCKS: ${FLCHAIN_EPOCH_DURATION_BLOCKS:-200}
       FLCHAIN_CHAOS_REPORT_PATH: ${FLCHAIN_CHAOS_REPORT_PATH:-}
       FLCHAIN_CONVERGENCE_REPORT_PATH: ${FLCHAIN_CONVERGENCE_REPORT_PATH:-}
+      FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
+      FLCHAIN_OPS_GAUGE_STALE_SECONDS: ${FLCHAIN_OPS_GAUGE_STALE_SECONDS:-120}
       HOME: /tmp/flchain
       XDG_CACHE_HOME: /tmp/.cache
     tmpfs:
       - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
+    volumes:
+      - ops-report-data:/var/lib/flchain-ops:ro
     depends_on:
       node:
         condition: service_healthy
@@ -547,3 +616,5 @@ volumes:
   worker-2-data:
   worker-3-data:
   worker-4-data:
+  ops-report-data:
+  checkpoint-data:

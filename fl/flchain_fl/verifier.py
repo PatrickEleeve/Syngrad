@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .ops_report import OpsReportWriter
 from .sketch import aggregate_sketch_hash, wrap_i128
 
 __all__ = [
@@ -63,11 +64,19 @@ class DAFetcher:
     website/presigned gateway) or ``VERIFIER_DA_DIR`` (a directory the
     verifier host syncs/mounts itself). Import-light: stdlib only."""
 
-    def __init__(self, base_url: str | None = None, base_dir: str | None = None) -> None:
+    def __init__(
+        self,
+        base_url: str | None = None,
+        base_dir: str | None = None,
+        backend_name: str | None = None,
+    ) -> None:
         if not base_url and not base_dir:
             raise ValueError("DAFetcher needs a base_url or base_dir")
         self._base_url = base_url.rstrip("/") if base_url else None
         self._base_dir = Path(base_dir).expanduser() if base_dir else None
+        self.backend_name = str(
+            backend_name or ("local" if self._base_dir is not None else "s3")
+        )
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "DAFetcher | None":
@@ -76,7 +85,8 @@ class DAFetcher:
         base_dir = environ.get("VERIFIER_DA_DIR", "").strip() or None
         if not base_url and not base_dir:
             return None
-        return cls(base_url=base_url, base_dir=base_dir)
+        backend_name = environ.get("VERIFIER_DA_BACKEND", "").strip() or None
+        return cls(base_url=base_url, base_dir=base_dir, backend_name=backend_name)
 
     def fetch(self, key: str) -> bytes:
         """Fetch one object by its DA storage key; raises on failure."""
@@ -140,12 +150,19 @@ class RoundVerifier:
     ``attest_round`` (both ``SubstrateRPCClient`` and
     ``InMemoryChainClient`` do)."""
 
-    def __init__(self, chain: Any, task_id: int, da_fetcher: Any | None = None) -> None:
+    def __init__(
+        self,
+        chain: Any,
+        task_id: int,
+        da_fetcher: Any | None = None,
+        ops_report: OpsReportWriter | None = None,
+    ) -> None:
         self._chain = chain
         self._task_id = int(task_id)
         # M6: independent DA store (VERIFIER_DA_URL / VERIFIER_DA_DIR).
         # When configured, an unverifiable DA layer forces an abstention.
         self._da_fetcher = da_fetcher if da_fetcher is not None else DAFetcher.from_env()
+        self._ops_report = ops_report or OpsReportWriter.from_env("verifier")
         # (round_id, attempt) already voted on — idempotent across passes.
         self._voted: set[tuple[int, int]] = set()
 
@@ -165,13 +182,16 @@ class RoundVerifier:
         try:
             raw = self._da_fetcher.fetch(manifest_key(self._task_id, round_id, attempt))
         except Exception:
+            self._record_da_availability(False)
             return "unverified"
         actual = hashlib.blake2b(raw, digest_size=32).digest()
         if actual != declared:
+            self._record_da_availability(True)
             return "mismatch"
         try:
             manifest = DataAvailabilityManifest.from_json(raw)
         except Exception:
+            self._record_da_availability(True)
             return "mismatch"
         name_by_kind = {"transcript": "transcript.json", "checkpoint": "checkpoint.json"}
         for entry in manifest.entries:
@@ -183,12 +203,22 @@ class RoundVerifier:
                     entry_key(self._task_id, round_id, attempt, entry.kind, name)
                 )
             except Exception:
+                self._record_da_availability(False)
                 return "unverified"
             if hashlib.sha256(payload).hexdigest() != entry.sha256:
+                self._record_da_availability(True)
                 return "mismatch"
             if len(payload) != int(entry.size):
+                self._record_da_availability(True)
                 return "mismatch"
+        self._record_da_availability(True)
         return "ok"
+
+    def _record_da_availability(self, available: bool) -> None:
+        backend = str(getattr(self._da_fetcher, "backend_name", "verifier-da"))
+        self._ops_report.set_mapping_value(
+            "object_store_available", f"verifier:da:{backend}", int(available)
+        )
 
     def check_round(self) -> VerifierVerdict | None:
         """Recompute the checkable dimensions for the current round. Returns
@@ -310,7 +340,16 @@ class RoundVerifier:
         key = (verdict.round_id, verdict.attempt)
         if key in self._voted:
             return verdict
-        self._chain.attest_round(self._task_id, verdict.proposal_hash, verdict.approve)
+        vote_result = self._chain.attest_round(
+            self._task_id, verdict.proposal_hash, verdict.approve
+        )
+        if verdict.dimensions.get("sketch") == "mismatch":
+            self._ops_report.increment("sketch_mismatches")
+        # The in-memory backend reports the exact transition. Production RPC
+        # returns an extrinsic hash, so its authoritative challenge counter is
+        # left to an event indexer rather than inferred from racy post-state.
+        if not verdict.approve and vote_result == "challenged":
+            self._ops_report.increment("round_challenges")
         if verdict.approve:
             evaluation = self.evaluate_loss_delta()
             if evaluation is not None and hasattr(self._chain, "report_round_loss"):
