@@ -1,7 +1,7 @@
 # FLChain Threat Model (Testnet Program Baseline)
 
 Honest statement of what each mechanism does and does not defend against, as
-implemented at runtime spec_version 16. Updated per milestone; claims here must
+implemented at runtime spec_version 17. Updated per milestone; claims here must
 never be stronger than the code.
 
 ## Task profiles and privacy claims (spec 15)
@@ -55,6 +55,8 @@ chain safety/liveness.
 | Consensus (Aura + GRANDPA) | Chain safety | Static GRANDPA set, set_id 0, **no equivocation slashing** until M1; account==key mapping hack for Aura. Clock skew is a hard liveness requirement (3s slots). |
 | Aggregator leader election | Fixed-aggregator SPOF | Deterministic (hash-based) selection + timeout rotation (spec 11) + on-chain endpoint discovery (spec 13, worker opt-in `FLCHAIN_ENDPOINT_FROM_CHAIN=1`) + attestation quorum (spec 13). Still **not stake-weighted** (M5 scoring). |
 | Aggregator gRPC input hardening | Malformed/oversized inputs, sequence abuse | Spec 13 bounded scope: per-worker chunk budget (`AGGREGATOR_MAX_CHUNKS_PER_WORKER`), per-chunk byte cap (`AGGREGATOR_MAX_CHUNK_BYTES`), explicit `OUT_OF_RANGE` on out-of-order sequence numbers, unknown-worker rejection, auth token for non-loopback binds. **Full protocol fuzzing deferred** (tracked below). |
+| Governance emergency pause (M8, spec 17) | A live incident / bad runtime with no clean stop point; unsafe rollback | `aggregation.set_paused(true)` (Root) freezes the round cadence — `crank_round` opens no new round/attempt — while in-flight rounds still settle/prune, so the chain quiesces before a WASM rollback (`docs/RELEASE.md`). Honest limits: it does NOT halt block production, transfers, or already-live rounds' leader/committee calls (it is a cadence brake, not a chain halt); and Root is a **single sudo key** on the bootstrap testnet — the multisig+timelock with a fast emergency-pause track is a pre-mainnet governance change, not yet implemented. |
+| Faucet rate limiting (M8) | Testnet-token drain / faucet-account depletion by an outsider | `scripts/faucet.py` enforces a persisted per-address cooldown + a global sliding-window cap and validates the ss58 checksum before any transfer. Honest limits: address-based limits are **Sybil-bypassable** (an attacker generates fresh addresses up to the global cap) — the global cap bounds the bleed rate but not a determined drainer; put the endpoint behind a proxy/CAPTCHA and fund conservatively. Testnet tokens have no value, so this is a spam/availability control, not a security boundary. |
 
 ## Top open risks (ranked, drive the roadmap)
 

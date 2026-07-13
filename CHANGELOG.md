@@ -6,6 +6,59 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Phase 8 (M8): production-testnet release surface — spec_version 17
+
+- **Governance emergency pause (chain, spec 17)**: the aggregation pallet gained
+  a genesis-configurable `Paused` storage flag (default `false`), the
+  `set_paused(bool)` Root/governance extrinsic (call index 13), the `PausedSet`
+  event, and the `Paused` error. While paused, `crank_round` opens no new round
+  and no new attempt (the round cadence is frozen), but already-live rounds still
+  `settle_round` / `prune_round` and their leader/committee phase calls run, so
+  in-flight work drains cleanly. This is the rollback-safety lever — pause, swap
+  the runtime, unpause. Purely additive (new call at a new index; no existing
+  call/event/error/storage layout changed) → spec-16/17 interoperate. Pallet unit
+  tests cover: signed origin rejected, pause blocks the first crank + no round
+  created, unpause restores the cadence, and settle/prune still drain while
+  paused. Runtime `spec_version` 16 → 17.
+- **Testnet faucet (`scripts/faucet.py` + `fl/tests/test_faucet.py`)**: a
+  rate-limited token dispenser — small HTTP endpoint (`GET/POST /drip`) that
+  sends a fixed signed `Balances` transfer from a funded account, with a
+  persisted per-address cooldown (default 1 / 12 h) and a global sliding-window
+  cap (default 200 / h). Import-light (no torch; the `substrate-interface` import
+  is deferred), pure-Python ss58 checksum validation, reuses the `chain_client`
+  signing pattern. 15 unit tests (cooldown, global cap, rollback, persistence,
+  address validation, dispense against a fake chain).
+- **M8 monitoring metrics (`scripts/monitor.py` + `docker/grafana-dashboard.json`)**:
+  new on-chain gauges (`flchain_aggregation_active_rounds`,
+  `flchain_fl_pow_dp_budget_limit_milli`, defensively sourced from chain storage)
+  plus the M8 operational metric set (round timeouts/retries/challenges,
+  attestation participation, aggregator failover/slash counts, sketch mismatches,
+  chunk throughput, S3/IPFS availability, checkpoint recovery, reward/slash
+  accounting, DP budget consumed, per-phase round durations) read from an
+  ops-report JSON (`FLCHAIN_OPS_REPORT_PATH`, same pattern as the phase-4
+  reports). New "M8 Release Surface" Grafana panel row. Monitor unit tests
+  extended.
+- **Multi-arch release workflow (`.github/workflows/release.yml`)**: the
+  tag-triggered node-binary build now matrixes `x86_64-unknown-linux-gnu` +
+  `aarch64-unknown-linux-gnu` (apt cross-linker for aarch64), with the ci.yml
+  disk-cleanup + protoc setup, and uploads both binaries plus a `SHA256SUMS` to
+  the GitHub Release.
+- **Public-testnet chain spec + node-operator docs**: `chain/node/src/chain_spec.rs`
+  gained `public_testnet_config()` (`--chain testnet`) — production security flags
+  (`allowInsecureDemoParams=false`, `allowUnattestedFinalize=false`,
+  `dpBudgetLimitMilli=100000`, matching `chain/specs/production-genesis-patch.json`
+  / `scripts/check_prod_spec.py`) with env-driven bootnodes (`FLCHAIN_BOOTNODES`)
+  and telemetry (`FLCHAIN_TELEMETRY_URL`). New "Public Testnet Node Operators (M8)"
+  section in docs/DEPLOYMENT.md (validator onboarding via `author_rotateKeys` →
+  `session.setKeys` → `dpos.register_candidate`, aggregator + verifier sidecar,
+  env matrix, faucet, monitoring, emergency pause/rollback).
+- **Deprecation & rollback strategy (docs/RELEASE.md)**: production
+  `AllowV1Tasks=false` + the `V1Norm` removal timeline, per-milestone
+  `spec_version` rollback (17→16 is layout-safe), the pause control as the
+  rollback lever, and the emergency multisig+timelock governance intent.
+- Docs: docs/COMPAT.md (spec 17 + `set_paused`/`Paused`), docs/THREAT_MODEL.md
+  (pause control + faucet abuse surface, spec 17 baseline).
+
 ### Phase 7 (M7): crypto-parameter ceremony binding + DP hardening — spec_version 16
 
 - **Ceremony-bound RSA parameters (chain, spec 16)**:

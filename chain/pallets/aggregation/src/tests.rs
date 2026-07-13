@@ -214,6 +214,7 @@ fn new_test_ext() -> sp_io::TestExternalities {
     .expect("balances genesis");
     crate::pallet::GenesisConfig::<Test> {
         allow_unattested_finalize: true,
+        paused: false,
         _config: Default::default(),
     }
     .assimilate_storage(&mut storage)
@@ -1000,6 +1001,87 @@ fn settled_closed_rounds_prune_only_after_retention() {
         assert_ok!(Aggregation::settle_round(RuntimeOrigin::signed(ANYONE), task, 3));
         assert_ok!(Aggregation::prune_round(RuntimeOrigin::root(), task, 3));
         assert!(Aggregation::round_outcomes(task, 3).is_none());
+    });
+}
+
+// ---------------------------------------------------------------------------
+// M8 (spec 17): governance emergency pause
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_paused_is_root_only_and_blocks_first_crank() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+
+        // A signed origin cannot toggle the pause.
+        assert_noop!(
+            Aggregation::set_paused(RuntimeOrigin::signed(ANYONE), true),
+            sp_runtime::DispatchError::BadOrigin,
+        );
+        assert!(!Aggregation::paused());
+
+        // Root pauses the cadence.
+        assert_ok!(Aggregation::set_paused(RuntimeOrigin::root(), true));
+        assert!(Aggregation::paused());
+
+        // Even opening Round 1 is refused while paused, and no round is created.
+        assert_noop!(
+            Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task),
+            crate::Error::<Test>::Paused,
+        );
+        assert!(Aggregation::rounds(task).is_none());
+
+        // Unpausing restores the cadence: the next crank opens Round 1.
+        assert_ok!(Aggregation::set_paused(RuntimeOrigin::root(), false));
+        assert!(!Aggregation::paused());
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        assert_eq!(Aggregation::rounds(task).expect("round opened").round_id, 1);
+    });
+}
+
+#[test]
+fn pause_freezes_cadence_but_settle_and_prune_still_drain_inflight_rounds() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+
+        // Round 1: open → finalize → settle (so it is non-current once round 2
+        // opens, and thus eligible for pruning).
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        run_round_to_finalized(task);
+        assert_ok!(Aggregation::settle_round(RuntimeOrigin::signed(ANYONE), task, 1));
+
+        // Round 2: open → finalize, but leave it unsettled so we can settle it
+        // *after* pausing (proving settle is not gated by the pause).
+        System::set_block_number(6);
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        run_round_to_finalized(task);
+
+        // Pause the cadence.
+        assert_ok!(Aggregation::set_paused(RuntimeOrigin::root(), true));
+
+        // The next crank would open Round 3 — refused while paused.
+        System::set_block_number(11);
+        assert_noop!(
+            Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task),
+            crate::Error::<Test>::Paused,
+        );
+
+        // settle_round still works while paused (drains the in-flight round 2).
+        assert_ok!(Aggregation::settle_round(RuntimeOrigin::signed(ANYONE), task, 2));
+        assert_eq!(
+            Aggregation::round_outcomes(task, 2).expect("outcome").phase,
+            RoundPhase::Settled,
+        );
+
+        // prune_round still works while paused (root bypasses retention). Round 1
+        // is settled and non-current, so it prunes.
+        assert_ok!(Aggregation::prune_round(RuntimeOrigin::root(), task, 1));
+        assert!(Aggregation::round_outcomes(task, 1).is_none());
+
+        // Unpause: the cadence resumes and Round 3 opens.
+        assert_ok!(Aggregation::set_paused(RuntimeOrigin::root(), false));
+        assert_ok!(Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task));
+        assert_eq!(Aggregation::rounds(task).expect("round opened").round_id, 3);
     });
 }
 

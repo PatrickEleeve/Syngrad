@@ -24,6 +24,7 @@ sc-consensus-grandpa = "0.40.0"
 sc-executor = "0.47.0"
 sc-network = "0.55.0"
 sc-service = { version = "0.56.0", default-features = false }
+sc-telemetry = "30.0.0"
 sc-transaction-pool = "44.0.0"
 sc-transaction-pool-api = "43.0.0"
 serde_json.workspace = true
