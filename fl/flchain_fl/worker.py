@@ -1410,7 +1410,7 @@ def _select_secure_agg_protocol(protocol: str | None) -> str:
 def _public_params_from_proto(proto_params) -> PublicParams:
     crt_primes = tuple(int(prime) for prime in proto_params.crt_primes)
     threshold = int(proto_params.threshold) if proto_params.threshold else len(crt_primes)
-    p_min = int(proto_params.p_min)
+    p_min = int.from_bytes(proto_params.p_min, "big") if proto_params.p_min else 0
     if p_min == 0:
         p_min = 1
         for prime in sorted(crt_primes)[:threshold]:
@@ -1535,7 +1535,8 @@ def main() -> int:
     if chain_backend == "substrate":
         config.worker.local_steps = max(50, config.worker.local_steps)
 
-    shard_index = int(os.getenv("SHARD_INDEX", "0"))
+    shard_index_env = os.getenv("SHARD_INDEX")
+    shard_index = int(shard_index_env) if shard_index_env is not None else 0
     initial_epoch = int(os.getenv("EPOCH", "1"))
     max_rounds = int(os.getenv("MAX_ROUNDS", "1"))
     round_interval_seconds = float(os.getenv("ROUND_INTERVAL_SECONDS", "0"))
@@ -1576,6 +1577,27 @@ def main() -> int:
     if hasattr(chain_client, "get_task_verification_profile"):
         task_profile = chain_client.get_task_verification_profile(config.chain.task_id)
 
+    # Without an explicit SHARD_INDEX, follow the on-chain shard assignment for
+    # this signer (fl-pow rejects commitments for shards the worker is not
+    # assigned to, and assignments differ per worker on a multi-machine devnet).
+    if shard_index_env is None and hasattr(chain_client, "get_assigned_shards"):
+        try:
+            assigned = chain_client.get_assigned_shards(config.chain.task_id, None)
+        except Exception:  # noqa: BLE001 - keep the default on RPC hiccups
+            assigned = []
+        if assigned:
+            shard_index = assigned[0]
+            print(
+                json.dumps(
+                    {
+                        "worker_id": config.worker.worker_id,
+                        "assigned_shards": assigned,
+                        "using_shard": shard_index,
+                    }
+                ),
+                flush=True,
+            )
+
     aggregator_client = None
     peer_worker_ids: list[str] = []
     aggregator_url = os.getenv("AGGREGATOR_URL")
@@ -1599,20 +1621,68 @@ def main() -> int:
 
     round_index = 0
     registered_epoch: int | None = None
+    last_processed_epoch: int | None = None
 
     try:
         while max_rounds <= 0 or round_index < max_rounds:
+            # Follow the on-chain task epoch when the backend exposes it: all
+            # workers then agree on the epoch by construction (heterogeneous
+            # hardware paces rounds very differently, so free-running local
+            # counters drift apart and fall out of the aggregator's retained
+            # session window). Falls back to the local counter for backends
+            # without task epochs (in-memory tests).
             epoch = initial_epoch + round_index
+            if hasattr(chain_client, "get_task_epoch"):
+                try:
+                    chain_epoch = int(chain_client.get_task_epoch(config.chain.task_id))
+                    if chain_epoch >= 1:
+                        epoch = chain_epoch
+                except Exception:
+                    pass  # transient RPC failure: keep the local counter this round
+
+            if last_processed_epoch is not None and epoch == last_processed_epoch:
+                # Chain epoch has not advanced yet; re-poll instead of
+                # double-submitting for the same (task, epoch).
+                time.sleep(max(round_interval_seconds, 3.0))
+                continue
+
+            # FL-PoW adaptive difficulty: the chain's minimum step count k
+            # moves over time; train at least that many steps or the
+            # commitment is rejected with InsufficientSteps.
+            if hasattr(chain_client, "get_current_difficulty_k"):
+                try:
+                    difficulty_k = chain_client.get_current_difficulty_k()
+                except Exception:  # noqa: BLE001 - keep previous value on RPC hiccups
+                    difficulty_k = 0
+                if difficulty_k > 0:
+                    config.worker.local_steps = max(
+                        int(os.getenv("LOCAL_STEPS", "50")), difficulty_k
+                    )
 
             if aggregator_client is not None and registered_epoch != epoch:
-                registration = aggregator_client.register_worker(
-                    config.worker.worker_id,
-                    epoch,
-                    # Bind the aggregator's expected proof_worker to the same
-                    # identity the on-chain commitment uses (sr25519 pubkey for
-                    # the substrate backend, ascii worker_id for in-memory).
-                    chain_pubkey=chain_client.proof_worker_bytes(config.worker.worker_id),
-                )
+                try:
+                    registration = aggregator_client.register_worker(
+                        config.worker.worker_id,
+                        epoch,
+                        # Bind the aggregator's expected proof_worker to the same
+                        # identity the on-chain commitment uses (sr25519 pubkey for
+                        # the substrate backend, ascii worker_id for in-memory).
+                        chain_pubkey=chain_client.proof_worker_bytes(config.worker.worker_id),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if "already registered" in str(exc).lower():
+                        # This worker restarted mid-epoch: its old DH public key
+                        # is on file with the aggregator but the matching private
+                        # key died with the previous process, so it cannot mask
+                        # correctly this epoch. Wait and retry: either the epoch
+                        # advances (peers submitted) or the aggregator was reset
+                        # (fresh session state) — both unblock registration.
+                        # Deliberately do NOT mark the epoch processed, so all
+                        # workers sitting out simultaneously keep probing instead
+                        # of deadlocking the permissionless epoch advance.
+                        time.sleep(max(round_interval_seconds, 3.0))
+                        continue
+                    raise
                 peer_worker_ids = list(registration.peer_worker_ids)
                 if registration.public_params.crt_primes:
                     reg_params = _public_params_from_proto(registration.public_params)
@@ -1627,7 +1697,13 @@ def main() -> int:
                         )
                     worker.update_public_params(reg_params)
                 if aggregator_client.secure_agg_protocol == "dh":
-                    aggregator_client.share_key(config.worker.worker_id, epoch)
+                    try:
+                        aggregator_client.share_key(config.worker.worker_id, epoch)
+                    except Exception as exc:  # noqa: BLE001
+                        if "already registered" in str(exc).lower():
+                            time.sleep(max(round_interval_seconds, 3.0))
+                            continue
+                        raise
                 registered_epoch = epoch
 
             if task_profile == "V2Sketch":
@@ -1678,6 +1754,16 @@ def main() -> int:
                 ),
                 flush=True,
             )
+
+            last_processed_epoch = epoch
+            # Opportunistically crank the permissionless epoch advance (gated
+            # on-chain on the current epoch having a verified commitment).
+            # Racing workers are fine: one wins, the rest fail harmlessly.
+            if hasattr(chain_client, "advance_task_epoch"):
+                try:
+                    chain_client.advance_task_epoch(config.chain.task_id)
+                except Exception:  # noqa: BLE001
+                    pass
 
             round_index += 1
             if max_rounds <= 0 or round_index < max_rounds:
