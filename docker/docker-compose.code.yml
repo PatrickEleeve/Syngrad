@@ -1,0 +1,6 @@
+# Mount the host checkout's fl/ package over the image's /app/fl so worker
+# code fixes deploy without rebuilding the image (devnet convenience).
+services:
+  worker:
+    volumes:
+      - /Users/patrick/Documents/FLChain/fl:/app/fl:ro
