@@ -154,6 +154,11 @@ it does **not** relax duration, block-production, or finality.
 "min peers never < 1" to "no peers-below-1 *window* longer than N seconds" so
 single-sample reconnects don't require a manual waiver.
 
+> **✅ Implemented (2026-07-17):** connectivity is now a window criterion —
+> the gate fails only when a contiguous peers-below-`--min-peers` stretch
+> exceeds `--max-peer-outage` (default 300 s). A run-3-style single-sample
+> blip passes without a waiver; the run-2 sustained partition still fails.
+
 ---
 
 ## 5. Deployment gotchas (consolidated)
@@ -222,22 +227,37 @@ independent of session state). In-session crons are best-effort reminders only.
 
 ## 7. Known issues carried into M2
 
+Status re-audited 2026-07-17 (main @ spec 17 / M8):
+
 1. **Websocket wedge still recurs every ~10–15 min** on the deployed (pre-#26)
    code. Root fix merged in `main` (#26); **deploy it** by switching all three
    machines' bind-mounted `fl/` to merged `main`, which removes the need for the
    external watchdogs.
+   **✅ Fixed in repo** (`CHAIN_WS_TIMEOUT_SECONDS` socket timeout + stale-connection
+   rebuild + `RoundWatchdog`); the remaining action is deployment-side only.
 2. **`kill_storage` stopgap** for `AuditResults` is a sudo hack; replace with the
    #27 runtime prune path via a `system.setCode` forkless upgrade.
+   **✅ Fixed** — `FlPow::prune_audit_results` (permissionless once the retention
+   window elapses; Root may prune early) shipped in spec 9.
 3. **`MaxVerifiedCommitmentsPerTask = 64` is brittle** — a stalled operator fills
    it in ~64 epochs and stalls the whole fleet (§3.4). Either raise the bound,
    add a time-based prune independent of settlement, or make submission tolerant
    of a full vec.
+   **✅ Mitigated** — `prune_verified_commitments` is permissionless
+   (retention-gated) since spec 9, so any account can reclaim slots without the
+   operator; the bound is now a liveness window, not a hard cap.
 4. **GRANDPA fixed voter set** — any one of the 3 nodes going offline threatens
    the finality criterion (run-2). The DPoS-rotated voter set is still planned,
    not implemented.
+   **✅ Fixed** — M1/spec 10: flchain-dpos is the `SessionManager`; the validator
+   set (and GRANDPA authorities) rotates with the DPoS election.
 5. **worker-a ⇄ operator share `//Alice`** → constant nonce-collision noise
    ("Priority is too low", "Transaction is temporarily banned"). Harmless
    (workers retry) but pollutes logs; give the operator its own key.
+   **✅ Fixed (2026-07-17)** — `deployment.DEV_WORKER_SIGNER_URIS` no longer
+   hands out `//Alice` (workers start at `//Bob`; the local spec now endows
+   `//Ferdie` so all five slots are funded), and `auditor_settle_loop.py`
+   honors a dedicated `OPERATOR_SIGNER_URI`.
 6. **Demo model, not a real workload.** `WORKER_MODEL=demo` is an 8→1 linear
    regressor on 128 fixed synthetic samples; it converged to the noise floor
    (loss ~8.9e-05) in the first hour and stayed flat. The federated loop is also
@@ -246,6 +266,11 @@ independent of session state). In-session crons are best-effort reminders only.
    sharded-model training (7B, pipeline-parallel) is the next phase; the soak
    validated *infrastructure*, not model convergence. To show a loss curve,
    swap in a non-trivial model config for a short run.
+   **✅ Fixed** — real models landed in M2 (`WORKER_MODEL=mnist-cnn`) and M6
+   (`WORKER_MODEL=lora`), and the worker daemon now pulls the aggregator's
+   accumulated global delta at each epoch and loads init+delta into the local
+   model (2026-07-17; opt out with `FLCHAIN_PULL_GLOBAL=0`), closing the loop
+   the way `run_experiment --v2-loop` already did.
 
 ---
 
@@ -254,9 +279,12 @@ independent of session state). In-session crons are best-effort reminders only.
 - [x] Run final acceptance gate → **PASSED** (this doc, `soak-run3-gate.json`)
 - [x] Archive results to repo docs (this doc)
 - [ ] Switch all three machines' bind-mounted `fl/` to merged `main` (kills the
-      websocket-wedge class; retires the external watchdogs)
-- [ ] #27 runtime upgrade: build WASM, `sudo system.setCode` (adds AuditResults
-      prune path; retires the `kill_storage` stopgap)
-- [ ] Give the operator its own signer key (issue #5 above)
+      websocket-wedge class; retires the external watchdogs) — *deployment-side;
+      the code fix has long been on `main`*
+- [x] #27 runtime upgrade: prune path shipped (`prune_audit_results`, spec 9);
+      the `kill_storage` stopgap is retired
+- [x] Give the operator its own signer key (issue #5 above) — `OPERATOR_SIGNER_URI`
+      \+ workers no longer default to `//Alice` (2026-07-17)
 - [ ] MacBook housekeeping: `caffeinate -dims`, Docker Desktop autostart
-- [ ] Next phase: real sharded-model training + closed federated loop (issue #6)
+- [x] Next phase: real sharded-model training + closed federated loop (issue #6)
+      — mnist-cnn/LoRA trainers + worker-daemon global-model pull-back

@@ -6,6 +6,38 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### M1-soak follow-ups + faucet hardening
+
+Closes the remaining open items from docs/SOAK_M1_RESULTS.md (merged onto
+main from `docs/m1-soak-results`, statuses re-audited) and fixes three
+defects found reviewing the M8 faucet.
+
+- **Soak gate connectivity window** (`flchain_fl/soak.py`): the connectivity
+  criterion is now a *window* check — fail only when a contiguous
+  peers-below-`--min-peers` stretch exceeds `--max-peer-outage` (default
+  300 s) — so a single-sample reconnect blip no longer voids a multi-day run
+  (the run-3 manual waiver), while a sustained partition (run-2) still fails.
+- **Operator signer separation** (SOAK §7.5): `deployment.DEV_WORKER_SIGNER_URIS`
+  starts at `//Bob` (`//Alice` stays reserved for sudo/operator; the local
+  chain spec now endows `//Ferdie` so all five worker slots are funded) and
+  `auditor_settle_loop.py` honors a dedicated `OPERATOR_SIGNER_URI`
+  (fallback: `CHAIN_SIGNER_URI`, then `//Alice`).
+- **Closed federated loop in the worker daemon** (SOAK §7.6): for V2Sketch
+  tasks the worker now pulls the aggregator's accumulated global mean-delta
+  at each new epoch (paged `fetch_global_model`) and loads init+delta into
+  its local model — the same base+delta scheme `run_experiment --v2-loop`
+  already used. Best-effort and non-fatal; opt out with
+  `FLCHAIN_PULL_GLOBAL=0`.
+- **Faucet fixes** (`scripts/faucet.py`): the per-address cooldown is keyed
+  on the decoded 32-byte account id (new `ss58_account_id`), so re-encoding
+  the same key under another ss58 network prefix no longer bypasses the
+  limit; the signing nonce lock now spans `submit_extrinsic` (two overlapping
+  drips no longer produce a colliding nonce and a spurious 502); expired
+  cooldown entries are pruned so the state file stays bounded.
+- Housekeeping: `cargo fmt` drift (toolchain 1.96.1 / edition 2024) applied
+  across `chain/`; unused imports and placeholder-less f-strings removed
+  from `fl/`, `scripts/`, `simulation/` (generated proto stubs untouched).
+
 ### Phase 8 (M8): production-testnet release surface — spec_version 17
 
 - **Governance emergency pause (chain, spec 17)**: the aggregation pallet gained
