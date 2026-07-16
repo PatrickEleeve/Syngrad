@@ -20,12 +20,31 @@ from scripts.faucet import (  # noqa: E402
     FaucetError,
     FaucetRateLimiter,
     FaucetService,
+    ss58_account_id,
     validate_ss58_address,
 )
 
 # A couple of well-known dev addresses (real ss58 checksums).
 ALICE = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
 BOB = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def _ss58_encode(account_id: bytes, prefix: int) -> str:
+    """Minimal ss58 encoder (single-byte prefix) for re-encoding tests."""
+    import hashlib
+
+    body = bytes([prefix]) + account_id
+    checksum = hashlib.blake2b(b"SS58PRE" + body, digest_size=64).digest()[:2]
+    raw = body + checksum
+    num = int.from_bytes(raw, "big")
+    encoded = ""
+    while num:
+        num, rem = divmod(num, 58)
+        encoded = _B58_ALPHABET[rem] + encoded
+    n_pad = len(raw) - len(raw.lstrip(b"\x00"))
+    return "1" * n_pad + encoded
 
 
 # --- fake chain -------------------------------------------------------------
@@ -128,6 +147,16 @@ def test_validate_accepts_wellformed_addresses(addr):
 )
 def test_validate_rejects_bad_addresses(addr):
     assert validate_ss58_address(addr) is False
+
+
+def test_ss58_account_id_is_prefix_independent():
+    account_id = ss58_account_id(ALICE)
+    assert isinstance(account_id, bytes) and len(account_id) == 32
+    # Re-encode the same public key under other network prefixes.
+    for prefix in (0, 2):
+        reencoded = _ss58_encode(account_id, prefix)
+        assert reencoded != ALICE
+        assert ss58_account_id(reencoded) == account_id
 
 
 # --- rate limiter -----------------------------------------------------------
@@ -244,6 +273,34 @@ def test_dispense_second_request_rate_limited_without_chain_call(tmp_path):
     clock.advance(12 * 3600 + 1)
     assert service.dispense(ALICE)["ok"] is True
     assert len(substrate.submitted) == 2
+
+
+def test_dispense_cooldown_not_bypassed_by_prefix_reencoding(tmp_path):
+    clock = _Clock()
+    service, substrate = _make_service(tmp_path, clock)
+    service.dispense(ALICE)
+    # The same account re-encoded under another prefix shares the cooldown.
+    reencoded = _ss58_encode(ss58_account_id(ALICE), 0)
+    with pytest.raises(FaucetError) as excinfo:
+        service.dispense(reencoded)
+    assert excinfo.value.code == "rate_limited"
+    assert len(substrate.submitted) == 1
+
+
+def test_stale_address_entries_are_pruned(tmp_path):
+    clock = _Clock()
+    limiter = FaucetRateLimiter(
+        cooldown_seconds=100,
+        global_limit=1000,
+        global_window_seconds=3600,
+        state_path=str(tmp_path / "s.json"),
+        clock=clock,
+    )
+    assert limiter.acquire("addr-a").allowed is True
+    clock.advance(101)
+    # An unrelated acquisition prunes the expired entry.
+    assert limiter.acquire("addr-b").allowed is True
+    assert limiter.snapshot()["tracked_addresses"] == 1
 
 
 def test_dispense_rejects_invalid_address_without_chain_call(tmp_path):

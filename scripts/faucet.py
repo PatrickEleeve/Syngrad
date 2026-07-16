@@ -70,35 +70,44 @@ def _b58decode(value: str) -> bytes:
     return b"\x00" * n_pad + body
 
 
-def validate_ss58_address(address: str) -> bool:
-    """Return ``True`` iff *address* is a well-formed ss58 account address.
+def ss58_account_id(address: str) -> bytes | None:
+    """Return the 32-byte account id of a well-formed ss58 address, else ``None``.
 
     Validates a standard 32-byte account id with a 1- or 2-byte network prefix
     and the 2-byte blake2b checksum defined by the SS58 format. This covers all
     standard Substrate/Polkadot account addresses (dev prefix 42, Polkadot 0,
     Kusama 2, ...). Not a network-prefix allow-list: any valid checksum passes.
+    The returned account id is prefix-independent, so rate limiting keyed on it
+    cannot be bypassed by re-encoding the same key under another prefix.
     """
     if not isinstance(address, str) or not address:
-        return False
+        return None
     try:
         raw = _b58decode(address)
     except ValueError:
-        return False
+        return None
     if len(raw) < 3:
-        return False
+        return None
     first = raw[0]
     if first < 64:
         prefix_len = 1
     elif first < 128:
         prefix_len = 2
     else:
-        return False
+        return None
     # Standard account id: 32-byte public key + 2-byte checksum.
     if len(raw) != prefix_len + 32 + 2:
-        return False
+        return None
     body, checksum = raw[:-2], raw[-2:]
     expected = hashlib.blake2b(_SS58_PREFIX + body, digest_size=64).digest()[:2]
-    return expected == checksum
+    if expected != checksum:
+        return None
+    return body[prefix_len:]
+
+
+def validate_ss58_address(address: str) -> bool:
+    """Return ``True`` iff *address* is a well-formed ss58 account address."""
+    return ss58_account_id(address) is not None
 
 
 # --- rate limiting ----------------------------------------------------------
@@ -179,6 +188,12 @@ class FaucetRateLimiter:
         cutoff = now - self._global_window
         self._global_events = [t for t in self._global_events if t > cutoff]
 
+    def _prune_addresses(self, now: float) -> None:
+        cutoff = now - self._cooldown
+        expired = [k for k, t in self._per_address.items() if t <= cutoff]
+        for key in expired:
+            del self._per_address[key]
+
     def acquire(self, address: str, now: float | None = None) -> RateLimitDecision:
         """Atomically check both limits and, if allowed, reserve a slot."""
         if now is None:
@@ -191,6 +206,7 @@ class FaucetRateLimiter:
                     scope="address",
                     retry_after=max(0.0, self._cooldown - (now - last)),
                 )
+            self._prune_addresses(now)
             self._prune_global(now)
             if len(self._global_events) >= self._global_limit:
                 oldest = min(self._global_events)
@@ -339,15 +355,18 @@ class FaucetService:
             call_function=self._config.transfer_call,
             call_params={"dest": dest, "value": self._config.amount_plancks},
         )
+        # The lock must span submission: the on-chain nonce only advances once
+        # a prior extrinsic is included, so a concurrent request that read the
+        # same nonce would produce a colliding (rejected) extrinsic.
         with self._nonce_lock:
             addr = self._signer.ss58_address
             nonce = self._substrate.get_account_nonce(addr)
             extrinsic = self._substrate.create_signed_extrinsic(
                 call=call, keypair=self._signer, nonce=nonce
             )
-        receipt = self._substrate.submit_extrinsic(
-            extrinsic, wait_for_inclusion=True
-        )
+            receipt = self._substrate.submit_extrinsic(
+                extrinsic, wait_for_inclusion=True
+            )
         return str(getattr(receipt, "extrinsic_hash", receipt))
 
     def dispense(self, address: str) -> dict[str, Any]:
@@ -357,10 +376,15 @@ class FaucetService:
         for an invalid address or a rate-limit rejection (never touching the
         chain in those cases).
         """
-        if not validate_ss58_address(address):
+        account_id = ss58_account_id(address)
+        if account_id is None:
             raise FaucetError("invalid_address", f"not a valid ss58 address: {address!r}")
+        # Rate-limit on the decoded public key, not the address string — the
+        # same account re-encoded under another ss58 network prefix must share
+        # one cooldown slot.
+        limiter_key = account_id.hex()
         now = self._clock()
-        decision = self._limiter.acquire(address, now)
+        decision = self._limiter.acquire(limiter_key, now)
         if not decision.allowed:
             raise FaucetError(
                 "rate_limited",
@@ -372,7 +396,7 @@ class FaucetService:
             tx_hash = self._transfer(address)
         except Exception:
             # Transfer failed: release the reservation so the caller may retry.
-            self._limiter.rollback(address, now)
+            self._limiter.rollback(limiter_key, now)
             raise
         return {
             "ok": True,
