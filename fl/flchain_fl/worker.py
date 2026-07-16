@@ -47,7 +47,7 @@ from .sketch import (
     derive_signed_coordinates,
     encode_int_vector,
 )
-from .trainer import LocalTrainer, TrainerConfig, TrainResult
+from .trainer import LocalTrainer, TrainerConfig
 from .vss_prover import (
     CommitmentBundle,
     DpPolicy,
@@ -2206,6 +2206,31 @@ def main() -> int:
     if hasattr(chain_client, "get_task_verification_profile"):
         task_profile = chain_client.get_task_verification_profile(config.chain.task_id)
 
+    # Closed federated loop (docs/SOAK_M1_RESULTS.md §7.6): before each epoch,
+    # pull the aggregator's accumulated global mean-delta and load
+    # init + delta into the local model — the same base+delta scheme as
+    # run_experiment's --v2-loop. Workers build the trainer from a fixed seed,
+    # so the flattened init vector is identical across the fleet and the
+    # accumulated delta applies cleanly. Opt out with FLCHAIN_PULL_GLOBAL=0.
+    pull_global = _env_flag("FLCHAIN_PULL_GLOBAL", True)
+    global_baseline: tuple[list[float], Any] | None = None
+    if pull_global and task_profile == "V2Sketch":
+        try:
+            from .model_vector import flatten_trainable_state
+
+            init_flat, init_manifest = flatten_trainable_state(trainer.model)
+            global_baseline = (init_flat, init_manifest)
+        except Exception as exc:  # noqa: BLE001 - pull-back is best-effort
+            print(
+                json.dumps(
+                    {
+                        "event": "global_model_pull_disabled",
+                        "error": str(exc)[:200],
+                    }
+                ),
+                flush=True,
+            )
+
     # Without an explicit SHARD_INDEX, follow the on-chain shard assignment for
     # this signer (fl-pow rejects commitments for shards the worker is not
     # assigned to, and assignments differ per worker on a multi-machine devnet).
@@ -2375,6 +2400,68 @@ def main() -> int:
                             continue
                         raise
                 registered_epoch = epoch
+
+                if global_baseline is not None:
+                    try:
+                        rounds, delta = aggregator_client.fetch_global_model(
+                            worker_id=config.worker.worker_id,
+                            task_id=config.chain.task_id,
+                        )
+                        base, manifest = global_baseline
+                        if rounds > 0 and len(delta) >= manifest.total:
+                            # Shard-range rounds zero-pad the shared vector
+                            # beyond the model size; the model's coordinates
+                            # are always the leading manifest.total entries.
+                            from .model_vector import unflatten
+
+                            import torch
+
+                            updated = [
+                                base[i] + float(delta[i])
+                                for i in range(manifest.total)
+                            ]
+                            state = unflatten(updated, manifest)
+                            trainer.model.load_state_dict(
+                                {
+                                    key: torch.tensor(value)
+                                    for key, value in state.items()
+                                },
+                                strict=False,
+                            )
+                            print(
+                                json.dumps(
+                                    {
+                                        "event": "global_model_pulled",
+                                        "epoch": epoch,
+                                        "rounds_aggregated": rounds,
+                                    }
+                                ),
+                                flush=True,
+                            )
+                        elif rounds > 0:
+                            print(
+                                json.dumps(
+                                    {
+                                        "event": "global_model_pull_skipped",
+                                        "epoch": epoch,
+                                        "reason": "vector_shorter_than_model",
+                                        "vector_len": len(delta),
+                                        "model_len": manifest.total,
+                                    }
+                                ),
+                                flush=True,
+                            )
+                    except Exception as exc:  # noqa: BLE001 - never fail the round
+                        print(
+                            json.dumps(
+                                {
+                                    "event": "global_model_pull_error",
+                                    "epoch": epoch,
+                                    "error": str(exc)[:200],
+                                }
+                            ),
+                            flush=True,
+                        )
 
             try:
                 if task_profile == "V2Sketch":
