@@ -228,6 +228,12 @@ Exit code 0 means the gate passes. Criteria, each reported explicitly:
 | economics | total worker reward balance grew (settlement ran) |
 | slashes | informational — churn legitimately produces slashes |
 
+**M1 was passed on 2026-07-12** (73 h run, 4401 samples). For the full verdict,
+the three-run history, every incident + fix, the self-healing architecture, and
+the carried-forward issues, see [SOAK_M1_RESULTS.md](SOAK_M1_RESULTS.md). Read it
+before a future soak — it documents the DHCP/finality void, the websocket-wedge
+freeze class, and why the acceptance runner must run detached from any session.
+
 ## Troubleshooting
 
 - **Peers stay at 0**: check the firewall on 30333 and that

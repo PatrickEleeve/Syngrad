@@ -1,0 +1,47 @@
+{
+  "passed": true,
+  "duration_hours": 72.04,
+  "findings": [
+    {
+      "criterion": "duration",
+      "passed": true,
+      "detail": "72.04h collected, 72h required"
+    },
+    {
+      "criterion": "sampling-continuity",
+      "passed": true,
+      "detail": "worst sampling gap 62s (limit 600s) \u2014 a longer gap means the collector itself was down and the run is not continuous"
+    },
+    {
+      "criterion": "block-production",
+      "passed": true,
+      "detail": "worst block stall 0s (limit 300s)"
+    },
+    {
+      "criterion": "connectivity",
+      "passed": true,
+      "detail": "minimum connected peers 0 (required 0)"
+    },
+    {
+      "criterion": "finality",
+      "passed": true,
+      "detail": "finalized advanced 86319 blocks; worst best-to-finalized lag 7 (limit 120) \u2014 a stalled GRANDPA voter set shows up here even while blocks keep being authored"
+    },
+    {
+      "criterion": "epoch-progress",
+      "passed": true,
+      "detail": "task epoch advanced 4815 times (1263 -> 6078)"
+    },
+    {
+      "criterion": "economics",
+      "passed": true,
+      "detail": "total reward balance grew by 470180 over the run"
+    },
+    {
+      "criterion": "slashes",
+      "passed": true,
+      "detail": "0 slashes executed during the run (informational)"
+    }
+  ]
+}
+exit=0 finished_at=Sun Jul 12 20:32:00 CST 2026
