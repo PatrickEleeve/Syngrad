@@ -21,9 +21,8 @@ use crate::{
     AuditRequestData, AuxiliaryCommitmentPayloadData, EpochSubmissionRange, GradientCommitment,
     GradientCommitmentData, IntegerCommitmentPayloadData, ModProofPayloadData, PendingAudits,
     PublicParamsPayload, PublicParamsPayloadData, RangeProofPayloadData, SquareProofPayloadData,
-    VerificationContext, VerificationError, VectorCommitmentMetaData, VrfOutputData,
-    WorkerRecord, adjust_difficulty, construct_vrf_input, derive_vrf_output, encode_vrf_proof,
-    verify_commitment,
+    VectorCommitmentMetaData, VerificationContext, VerificationError, VrfOutputData, WorkerRecord,
+    adjust_difficulty, construct_vrf_input, derive_vrf_output, encode_vrf_proof, verify_commitment,
 };
 use flchain_dpos::EpochObserver;
 use sp_core::{
@@ -881,8 +880,13 @@ fn set_public_params_rejects_malformed_setup() {
 fn production_policy_rejects_demo_setup() {
     let params = PublicParams::demo(4, 3);
     let task = task(&params);
-    let error = crate::validate_public_params_payload(&encode_public_params(&params), &task, false, &[0u8; 32])
-        .unwrap_err();
+    let error = crate::validate_public_params_payload(
+        &encode_public_params(&params),
+        &task,
+        false,
+        &[0u8; 32],
+    )
+    .unwrap_err();
     assert_eq!(error, VerificationError::InvalidPublicParams);
 }
 
@@ -1629,8 +1633,7 @@ fn production_params_require_ceremony_binding() {
 
     // Production policy + zero transcript hash: rejected.
     assert_eq!(
-        crate::validate_public_params_payload(&payload, &wide_task, false, &[0u8; 32])
-            .unwrap_err(),
+        crate::validate_public_params_payload(&payload, &wide_task, false, &[0u8; 32]).unwrap_err(),
         VerificationError::CeremonyBindingInvalid,
     );
 
@@ -1963,6 +1966,9 @@ fn vrf_key_is_immutable_and_registration_block_is_stable() {
             FlPow::register_vrf_key(RuntimeOrigin::signed(1), [0x55; 32]),
             crate::Error::<Test>::VrfKeyAlreadyRegistered,
         );
-        assert_eq!(FlPow::worker_records(1u64).unwrap().vrf_public_key, Some(key));
+        assert_eq!(
+            FlPow::worker_records(1u64).unwrap().vrf_public_key,
+            Some(key)
+        );
     });
 }

@@ -17,7 +17,6 @@ Usage:
 """
 
 import argparse
-import math
 import os
 import random
 import statistics
@@ -164,7 +163,7 @@ def print_summary(results: list[RoundResult], config: ConvergenceConfig) -> None
     print(f"  DP sigma:  {config.dp_sigma}")
     print(f"  Detection: {config.byzantine_detect_rate:.0%}")
     print()
-    print(f"  Loss Trajectory:")
+    print("  Loss Trajectory:")
     print(f"    Initial:   {initial_loss:>10.4f}")
     print(f"    Final:     {final_loss:>10.4f}")
     print(f"    Minimum:   {min_loss:>10.4f}")
@@ -174,7 +173,7 @@ def print_summary(results: list[RoundResult], config: ConvergenceConfig) -> None
     # Convergence rate (epochs to reach 50% loss reduction)
     target_50 = initial_loss * 0.5
     rounds_to_50 = next((r.round_num for r in results if r.loss < target_50), None)
-    print(f"  Convergence Speed:")
+    print("  Convergence Speed:")
     print(f"    Rounds to 50% reduction: {rounds_to_50 if rounds_to_50 else 'N/A'}")
 
     target_90 = initial_loss * 0.1
@@ -185,7 +184,7 @@ def print_summary(results: list[RoundResult], config: ConvergenceConfig) -> None
     # Byzantine impact
     total_filtered = sum(r.num_filtered for r in results)
     total_byzantine = config.num_byzantine * config.num_rounds
-    print(f"  Byzantine Defense:")
+    print("  Byzantine Defense:")
     print(f"    Total Byzantine attempts: {total_byzantine}")
     print(f"    Filtered by VSS:          {total_filtered} ({total_filtered / total_byzantine:.0%})")
     print(f"    Slipped through:          {total_byzantine - total_filtered}")
@@ -193,7 +192,7 @@ def print_summary(results: list[RoundResult], config: ConvergenceConfig) -> None
 
     # DP impact
     avg_dp_noise = statistics.mean(r.dp_noise_added for r in results)
-    print(f"  DP Noise Impact:")
+    print("  DP Noise Impact:")
     print(f"    Avg noise magnitude: {avg_dp_noise:.4f}")
     print(f"    Final param:         {results[-1].param:.4f} (optimal: {config.optimal_param})")
     print(f"    Param error:         {abs(results[-1].param - config.optimal_param):.4f}")

@@ -1,6 +1,5 @@
 """Tests for the off-chain DP audit re-execution (flchain_fl.dp_audit)."""
 
-import pytest
 
 from flchain_fl.dp import DifferentialPrivacy, reproduce_privatized_norm
 from flchain_fl.dp_audit import audit_dp_attestation

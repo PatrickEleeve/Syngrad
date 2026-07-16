@@ -212,7 +212,7 @@ fn pallet_rejects_v2_sketch_tasks_without_config() {
             TaskRegistry::create_task(
                 RuntimeOrigin::signed(CREATOR),
                 CreateTaskParams {
-                task_profile: Default::default(),
+                    task_profile: Default::default(),
                     epoch: 5,
                     model_name: BoundedVec::try_from(b"v2-gpt".to_vec()).expect("model name"),
                     parameter_count: 1_000_000,
@@ -498,7 +498,7 @@ fn epoch_observer_processes_only_one_indexed_task() {
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(CREATOR),
                 CreateTaskParams {
-                task_profile: Default::default(),
+                    task_profile: Default::default(),
                     epoch: 7,
                     model_name: BoundedVec::try_from(name.to_vec()).expect("model name"),
                     parameter_count: 100,
@@ -657,7 +657,10 @@ fn advance_task_epoch_unchecked_requires_assigned_state() {
 #[test]
 fn bond_aggregator_reserves_named_bond_once() {
     new_test_ext().execute_with(|| {
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None));
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(9),
+            None
+        ));
         assert_noop!(
             TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None),
             crate::Error::<Test>::AggregatorAlreadyBonded,
@@ -713,7 +716,10 @@ fn aggregator_endpoint_set_and_get() {
             crate::Error::<Test>::EndpointTooLong,
         );
         // Bonding without an endpoint stores none.
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(10), None));
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(10),
+            None
+        ));
         assert!(TaskRegistry::aggregator_endpoints(10).is_none());
     });
 }
@@ -721,8 +727,14 @@ fn aggregator_endpoint_set_and_get() {
 #[test]
 fn slash_aggregator_bond_and_evict() {
     new_test_ext().execute_with(|| {
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None));
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(10), None));
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(9),
+            None
+        ));
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(10),
+            None
+        ));
 
         // 30% of the 5_000 bond is slashed from the named reserve.
         let slashed = TaskRegistry::slash_aggregator_bond(&9, 3_000);
@@ -753,9 +765,11 @@ fn slash_aggregator_bond_and_evict() {
     });
 }
 
-fn default_task_params(epoch: u32) -> CreateTaskParams<BoundedVec<u8, ConstU32<32>>, BoundedVec<u64, ConstU32<8>>> {
+fn default_task_params(
+    epoch: u32,
+) -> CreateTaskParams<BoundedVec<u8, ConstU32<32>>, BoundedVec<u64, ConstU32<8>>> {
     CreateTaskParams {
-                task_profile: Default::default(),
+        task_profile: Default::default(),
         epoch,
         model_name: BoundedVec::try_from(b"escrow".to_vec()).expect("model name"),
         parameter_count: 1_000,
@@ -836,7 +850,10 @@ fn draw_task_reward_burns_escrowed_reserve() {
         // Draw more than remains: clamped to the remaining escrow.
         assert_eq!(TaskRegistry::draw_task_reward(0, BUDGET), BUDGET - 400);
         assert_eq!(TaskRegistry::task_reward_escrow(0), 0);
-        assert_eq!(pallet_balances::Pallet::<Test>::reserved_balance(CREATOR), 0);
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::reserved_balance(CREATOR),
+            0
+        );
 
         // Exhausted escrow / unknown tasks draw nothing.
         assert_eq!(TaskRegistry::draw_task_reward(0, 1), 0);
@@ -874,7 +891,6 @@ fn task_lifecycle_calls_accept_creator_or_root_only() {
     });
 }
 
-
 #[test]
 fn pallet_rejects_weak_v2_sketch_parameters() {
     // M3 admission bounds (docs/V2_DESIGN.md "Sketch parameter admission"):
@@ -910,7 +926,7 @@ fn pallet_rejects_weak_v2_sketch_parameters() {
                 TaskRegistry::create_task(
                     RuntimeOrigin::signed(CREATOR),
                     CreateTaskParams {
-                task_profile: Default::default(),
+                        task_profile: Default::default(),
                         epoch: 5,
                         model_name: BoundedVec::try_from(b"v2-gpt".to_vec()).expect("model name"),
                         parameter_count: 1_000_000,
@@ -943,10 +959,14 @@ fn task_profile_defaults_and_experimental_profile_is_stored_and_flagged() {
         ));
         let task = TaskRegistry::tasks(0).expect("task stored");
         assert_eq!(task.task_profile, TaskProfile::HorizontalAdapterFL);
-        assert!(!frame_system::Pallet::<Test>::events().iter().any(|record| matches!(
-            record.event,
-            RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile { .. })
-        )));
+        assert!(
+            !frame_system::Pallet::<Test>::events()
+                .iter()
+                .any(|record| matches!(
+                    record.event,
+                    RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile { .. })
+                ))
+        );
 
         // Experimental profile: stored and loudly flagged by event.
         let mut params = default_task_params(6);
@@ -958,9 +978,15 @@ fn task_profile_defaults_and_experimental_profile_is_stored_and_flagged() {
         ));
         let task = TaskRegistry::tasks(1).expect("task stored");
         assert_eq!(task.task_profile, TaskProfile::ModelParallelExperimental);
-        assert!(frame_system::Pallet::<Test>::events().iter().any(|record| matches!(
-            record.event,
-            RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile { task_id: 1 })
-        )));
+        assert!(
+            frame_system::Pallet::<Test>::events()
+                .iter()
+                .any(|record| matches!(
+                    record.event,
+                    RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile {
+                        task_id: 1
+                    })
+                ))
+        );
     });
 }

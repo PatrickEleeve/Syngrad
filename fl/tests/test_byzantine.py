@@ -6,7 +6,6 @@ and that honest-majority aggregation remains resilient.
 
 import copy
 
-import pytest
 
 from flchain_fl.aggregator import SecureAggregator
 from flchain_fl.vss_prover import CommitmentBundle, PublicParams, VSSConfig, VSSProver

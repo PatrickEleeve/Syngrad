@@ -46,8 +46,8 @@ mod types;
 
 pub use binding::{
     AGGREGATE_SKETCH_DOMAIN, COORDINATE_DOMAIN, OPENING_SEED_DOMAIN, SignedCoordinate,
-    aggregate_sketch_hash, coordinate_leaf_payload, derive_opening_seed,
-    derive_signed_coordinates, verify_coordinate_opening,
+    aggregate_sketch_hash, coordinate_leaf_payload, derive_opening_seed, derive_signed_coordinates,
+    verify_coordinate_opening,
 };
 pub use pallet::*;
 pub use types::{
@@ -962,8 +962,7 @@ pub mod pallet {
                 RoundPhase::SeedFinalized => {
                     // Legacy V2.0 skip: only while on-chain openings are
                     // impossible for at least one participant.
-                    let infos =
-                        T::CommitmentSource::verified_v2_commitments(task_id, task.epoch);
+                    let infos = T::CommitmentSource::verified_v2_commitments(task_id, task.epoch);
                     ensure!(
                         infos.is_empty() || infos.iter().any(|info| info.vector_len.is_none()),
                         Error::<T>::OpeningsRequired
@@ -1119,8 +1118,8 @@ pub mod pallet {
             }
             let current = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
             ensure!(round_id != current.round_id, Error::<T>::RoundStillCurrent);
-            let outcome =
-                RoundOutcomes::<T>::get(task_id, round_id).ok_or(Error::<T>::RoundOutcomeNotFound)?;
+            let outcome = RoundOutcomes::<T>::get(task_id, round_id)
+                .ok_or(Error::<T>::RoundOutcomeNotFound)?;
             ensure!(
                 matches!(outcome.phase, RoundPhase::Settled | RoundPhase::Closed),
                 Error::<T>::RoundNotPrunable
@@ -1223,7 +1222,10 @@ pub mod pallet {
             // sketch sum is only meaningful over one coordinate space).
             for (_, record) in RoundOpenings::<T>::iter_prefix(task_id) {
                 if record.round_id == state.round_id && record.attempt == state.attempt {
-                    ensure!(record.vector_len == vector_len, Error::<T>::VectorLenMismatch);
+                    ensure!(
+                        record.vector_len == vector_len,
+                        Error::<T>::VectorLenMismatch
+                    );
                 }
             }
 
@@ -1407,7 +1409,8 @@ pub mod pallet {
                 state.phase == RoundPhase::Attesting,
                 Error::<T>::PhaseMismatch
             );
-            let expected = Self::proposal_binding_hash(task_id, &state).ok_or(Error::<T>::NoProposal)?;
+            let expected =
+                Self::proposal_binding_hash(task_id, &state).ok_or(Error::<T>::NoProposal)?;
             ensure!(proposal_hash == expected, Error::<T>::ProposalHashMismatch);
 
             let votes = AttestationVotes::<T>::try_mutate(
@@ -1627,8 +1630,7 @@ pub mod pallet {
             );
 
             let state = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
-            let live_attesting =
-                state.round_id == round_id && state.phase == RoundPhase::Attesting;
+            let live_attesting = state.round_id == round_id && state.phase == RoundPhase::Attesting;
             let finalized_outcome = RoundOutcomes::<T>::get(task_id, round_id)
                 .map(|outcome| outcome.phase == RoundPhase::Finalized)
                 .unwrap_or(false);
@@ -1805,8 +1807,7 @@ pub mod pallet {
             let proposal = state.proposal.as_ref()?;
             let ctx_hash = Self::round_context(task_id, 0)?.hash();
             let cid_hash = sp_io::hashing::blake2_256(proposal.checkpoint_cid.as_slice());
-            let mut preimage =
-                Vec::with_capacity(PROPOSAL_BINDING_DOMAIN.len() + 32 * 6);
+            let mut preimage = Vec::with_capacity(PROPOSAL_BINDING_DOMAIN.len() + 32 * 6);
             preimage.extend_from_slice(PROPOSAL_BINDING_DOMAIN);
             preimage.extend_from_slice(&ctx_hash);
             preimage.extend_from_slice(&proposal.participant_root);
@@ -1832,7 +1833,8 @@ pub mod pallet {
             index: u32,
             payload_hash: &[u8; 32],
         ) -> [u8; 32] {
-            let mut preimage = Vec::with_capacity(RECEIPT_DOMAIN.len() + 32 + 8 + 4 + 4 + 1 + 4 + 32);
+            let mut preimage =
+                Vec::with_capacity(RECEIPT_DOMAIN.len() + 32 + 8 + 4 + 4 + 1 + 4 + 32);
             preimage.extend_from_slice(RECEIPT_DOMAIN);
             preimage.extend_from_slice(&worker.encode());
             preimage.extend_from_slice(&task_id.encode());
@@ -1854,10 +1856,8 @@ pub mod pallet {
             reason: AggregatorSlashReason,
             slash_bps: u32,
         ) {
-            let _ = flchain_task_registry::Pallet::<T>::slash_aggregator_bond(
-                &state.leader,
-                slash_bps,
-            );
+            let _ =
+                flchain_task_registry::Pallet::<T>::slash_aggregator_bond(&state.leader, slash_bps);
             if matches!(
                 reason,
                 AggregatorSlashReason::WrongAggregate | AggregatorSlashReason::ConflictingProposal

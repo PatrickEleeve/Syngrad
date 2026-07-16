@@ -8,7 +8,7 @@ import grpc
 
 from flchain_fl.aggregator import AggregatorGrpcServer
 from flchain_fl.secure_agg import PairwiseMaskingProtocol
-from flchain_fl.proto import flchain_pb2, worker_pb2, worker_pb2_grpc
+from flchain_fl.proto import flchain_pb2
 from flchain_fl.vss_prover import ProofContext, PublicParams, VSSConfig, VSSProver
 from flchain_fl.worker import AggregatorClient
 from flchain_fl.aggregator import SecureAggregator

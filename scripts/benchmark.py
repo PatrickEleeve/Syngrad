@@ -48,7 +48,7 @@ from flchain_fl import (
 )
 from flchain_fl.gradient_quantizer import GradientQuantizer
 from flchain_fl.secure_agg import PairwiseMaskingProtocol
-from flchain_fl.vss_prover import CommitmentBundle, PublicParams, VSSConfig, VSSProver
+from flchain_fl.vss_prover import PublicParams, VSSConfig, VSSProver
 
 try:
     import flchain_privacy as _rust_privacy

@@ -16,12 +16,11 @@ Usage:
 """
 
 import argparse
-import math
 import os
 import random
 import statistics
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sim_csv import write_rows
@@ -174,7 +173,7 @@ def print_summary(results: list[EpochResult], config: ConsensusConfig) -> None:
     # Convergence: did round time stabilize near target?
     last_10 = round_times[-10:]
     convergence_error = abs(statistics.mean(last_10) - config.target_round_time_s)
-    print(f"  Convergence (last 10 epochs):")
+    print("  Convergence (last 10 epochs):")
     print(f"    Mean round time:  {statistics.mean(last_10):.2f}s")
     print(f"    Error from target: {convergence_error:.2f}s ({convergence_error / config.target_round_time_s:.1%})")
     print("=" * 60)

@@ -330,16 +330,14 @@ impl pallet_aggregation::V2CommitmentProvider<AccountId> for FlPowV2Commitments 
     ) -> Vec<pallet_aggregation::V2CommitmentInfo<AccountId>> {
         FlPow::v2_commitment_bindings(task_id, epoch)
             .into_iter()
-            .map(
-                |(worker, shard_index, update_root, vector_len)| {
-                    pallet_aggregation::V2CommitmentInfo {
-                        worker,
-                        shard_index,
-                        update_root,
-                        vector_len,
-                    }
-                },
-            )
+            .map(|(worker, shard_index, update_root, vector_len)| {
+                pallet_aggregation::V2CommitmentInfo {
+                    worker,
+                    shard_index,
+                    update_root,
+                    vector_len,
+                }
+            })
             .collect()
     }
 }
@@ -793,7 +791,7 @@ mod tests {
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(alice),
                 CreateTaskParams {
-                task_profile: Default::default(),
+                    task_profile: Default::default(),
                     epoch: 2,
                     model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                     parameter_count: 7_000_000_000,
@@ -830,7 +828,7 @@ mod tests {
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(alice.clone()),
                 CreateTaskParams {
-                task_profile: Default::default(),
+                    task_profile: Default::default(),
                     epoch: 1,
                     model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                     parameter_count: 7_000_000_000,
@@ -908,7 +906,7 @@ mod tests {
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(alice.clone()),
                 CreateTaskParams {
-                task_profile: Default::default(),
+                    task_profile: Default::default(),
                     epoch: 2,
                     model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
                     parameter_count: 7_000_000_000,
@@ -1010,16 +1008,15 @@ mod tests {
                     num_shards: 1,
                     model_hash: [1u8; 32],
                     min_train_steps: 50,
-                    crt_primes: BoundedVec::try_from(vec![wide.crt_primes[0]])
-                        .expect("crt primes"),
+                    crt_primes: BoundedVec::try_from(vec![wide.crt_primes[0]]).expect("crt primes"),
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(sketch),
                 },
                 10_000,
             ));
 
-            let payload_for = |params: &PublicParams, params_id: [u8; 32]| {
-                PublicParamsPayloadData {
+            let payload_for =
+                |params: &PublicParams, params_id: [u8; 32]| PublicParamsPayloadData {
                     rsa_modulus: BoundedVec::try_from(params.rsa_modulus.to_bytes_be())
                         .expect("bounded modulus"),
                     generator_g: BoundedVec::try_from(params.generator_g.to_bytes_be())
@@ -1030,8 +1027,7 @@ mod tests {
                     threshold: params.threshold as u16,
                     randomness_bound_l: params.randomness_bound_l,
                     params_id,
-                }
-            };
+                };
 
             // 1. Demo parameters: rejected outright.
             let demo = PublicParams::demo(1, 1);

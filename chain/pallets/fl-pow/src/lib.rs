@@ -29,8 +29,8 @@ pub use types::{
     GradientCommitment, GradientCommitmentData, IntegerCommitmentPayload,
     IntegerCommitmentPayloadData, ModProofPayload, ModProofPayloadData, NO_BASELINE_STD_SENTINEL,
     PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload, RangeProofPayloadData,
-    SquareProofPayloadData, V21_QUANTIZATION_VERSION, VerificationContext, VerificationOutcome,
-    VectorCommitmentMetaData, VrfOutput, VrfOutputData, WorkerRecord,
+    SquareProofPayloadData, V21_QUANTIZATION_VERSION, VectorCommitmentMetaData,
+    VerificationContext, VerificationOutcome, VrfOutput, VrfOutputData, WorkerRecord,
 };
 pub(crate) use verification::validate_public_params_payload;
 pub use verification::{
@@ -715,10 +715,7 @@ pub mod pallet {
                 );
                 let spent = DpBudgetSpentMilli::<T>::get(&who, commitment.task_id);
                 let new_spent = spent.saturating_add(round_epsilon_milli);
-                ensure!(
-                    new_spent <= dp_budget_limit,
-                    Error::<T>::DpBudgetExhausted
-                );
+                ensure!(new_spent <= dp_budget_limit, Error::<T>::DpBudgetExhausted);
                 dp_charge = Some((round_epsilon_milli, new_spent));
             }
 
@@ -824,9 +821,9 @@ pub mod pallet {
             let newly_registered = WorkerRecords::<T>::try_mutate(
                 &who,
                 |maybe_record| -> Result<bool, DispatchError> {
-                let record = maybe_record
-                    .as_mut()
-                    .ok_or(Error::<T>::WorkerRecordMissing)?;
+                    let record = maybe_record
+                        .as_mut()
+                        .ok_or(Error::<T>::WorkerRecordMissing)?;
                     match record.vrf_public_key {
                         Some(existing) => {
                             ensure!(
@@ -843,8 +840,8 @@ pub mod pallet {
                 },
             )?;
             if newly_registered || !VrfKeyRegisteredAt::<T>::contains_key(&who) {
-                let registered_at = frame_system::Pallet::<T>::block_number()
-                    .saturated_into::<u64>();
+                let registered_at =
+                    frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
                 VrfKeyRegisteredAt::<T>::insert(&who, registered_at);
                 let delay = T::AuditEntropyDelayBlocks::get().max(1) as u64;
                 VrfKeyBeaconBlock::<T>::insert(&who, registered_at.saturating_add(delay));
@@ -940,7 +937,14 @@ pub mod pallet {
             let audit_score_bps = (score_sum / score_count.max(1)) as u16;
 
             AuditVotes::<T>::remove(&key);
-            Self::finalize_audit(task_id, worker, epoch, shard_index, final_passed, audit_score_bps)
+            Self::finalize_audit(
+                task_id,
+                worker,
+                epoch,
+                shard_index,
+                final_passed,
+                audit_score_bps,
+            )
         }
 
         /// Prune verified commitments for `task_id` from epochs strictly before
@@ -1049,8 +1053,8 @@ pub mod pallet {
                 return Ok(());
             }
             ensure_signed(origin)?;
-            let task =
-                flchain_task_registry::Pallet::<T>::tasks(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
             ensure!(
                 before_epoch.saturating_add(T::PruneRetentionEpochs::get()) <= task.epoch,
                 Error::<T>::RetentionNotElapsed

@@ -25,7 +25,7 @@ Pure Python, no torch — importable and unit-testable everywhere.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Sequence
 
 __all__ = [
