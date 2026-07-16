@@ -65,6 +65,9 @@ jobs:
             cargo-build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-build-${{ runner.os }}-
 
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
       # SKIP_WASM_BUILD avoids compiling the runtime WASM blob in every
       # step (check/clippy/test would each trigger wbuild); a dedicated step
       # below still builds the real WASM runtime once for coverage.
@@ -106,6 +109,15 @@ jobs:
 
       - name: Install dependencies
         run: pip install -e ".[dev]"
+
+      # F-class only (unused imports/variables, broken f-strings): E-class
+      # module-level-import placement is intentionally violated by the
+      # sys.path-shim pattern used across scripts/ and tests/. Generated
+      # proto stubs are excluded.
+      - name: ruff (F-class lint)
+        run: |
+          pip install ruff
+          ruff check --select F --exclude flchain_fl/proto . ../scripts ../simulation
 
       - name: Validate checked-in production genesis policy
         run: python ../scripts/check_prod_spec.py ../chain/specs/production-genesis-patch.json
