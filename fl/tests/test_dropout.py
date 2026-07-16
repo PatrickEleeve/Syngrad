@@ -13,8 +13,7 @@ class TestAggregationWithDropout:
     """Start with 5 workers, only 3 submit -- aggregation still works."""
 
     def test_aggregation_with_dropout(self):
-        # Simulate 5 workers, but only 3 actually submit.
-        all_workers = ["w0", "w1", "w2", "w3", "w4"]
+        # Simulate 5 workers (w0..w4), but only 3 actually submit.
         surviving_workers = ["w0", "w2", "w4"]
 
         submissions = [

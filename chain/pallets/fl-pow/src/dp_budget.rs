@@ -71,10 +71,9 @@ pub fn round_epsilon_milli(dp_sigma_quantized: u64, num_steps: u32) -> u64 {
         .saturating_mul(DP_SIGMA_QUANT_SCALE);
     let denominator = 2u128.saturating_mul(sigma_q).saturating_mul(sigma_q);
     let rho_milli = numerator.div_ceil(denominator);
-    let eps_milli =
-        rho_milli.saturating_add(2u128.saturating_mul(isqrt_ceil(
-            rho_milli.saturating_mul(LN_INV_DELTA_MILLI),
-        )));
+    let eps_milli = rho_milli.saturating_add(
+        2u128.saturating_mul(isqrt_ceil(rho_milli.saturating_mul(LN_INV_DELTA_MILLI))),
+    );
     u64::try_from(eps_milli).unwrap_or(u64::MAX)
 }
 
@@ -120,7 +119,10 @@ mod tests {
         // rho_milli = 46_875; eps = rho + 2 sqrt(rho * ln(1e5))
         //           = 46.875 + 2 * 23.230... ~= 93.34.
         let eps = round_epsilon_milli(800_000, 60);
-        assert_eq!(eps, 46_875 + 2 * isqrt_ceil(46_875 * LN_INV_DELTA_MILLI) as u64);
+        assert_eq!(
+            eps,
+            46_875 + 2 * isqrt_ceil(46_875 * LN_INV_DELTA_MILLI) as u64
+        );
         assert!(eps > 93_000 && eps < 94_000, "eps_milli = {eps}");
     }
 

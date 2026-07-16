@@ -242,8 +242,7 @@ pub mod pallet {
     /// the epoch finishes settling — the escrow was already burned.
     #[pallet::storage]
     #[pallet::getter(fn epoch_reward_pool)]
-    pub type EpochRewardPool<T: Config> =
-        StorageMap<_, Blake2_128Concat, u32, u128, ValueQuery>;
+    pub type EpochRewardPool<T: Config> = StorageMap<_, Blake2_128Concat, u32, u128, ValueQuery>;
 
     /// Tracks the number of verified commitments per worker for a given epoch.
     /// Maps (epoch, worker) to commitment count.
@@ -864,9 +863,12 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         // Spec 14: `num_samples` is self-reported by the worker, so it is
         // capped per commitment — inflating the field beyond the cap earns
         // nothing.
-        let capped_samples = num_samples.min(
-            <<T as pallet::Config>::MaxSamplesPerCommitment as frame_support::traits::Get<u32>>::get(),
-        );
+        let capped_samples =
+            num_samples.min(
+                <<T as pallet::Config>::MaxSamplesPerCommitment as frame_support::traits::Get<
+                    u32,
+                >>::get(),
+            );
         pallet::Pallet::<T>::record_contribution_internal(
             epoch,
             worker.clone(),
@@ -889,14 +891,15 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         // Fund the epoch pool from the task's escrow: the drawn amount is
         // burned from the creator's reserve, so every distributable reward
         // unit is backed by real task funding.
-        let drawn = flchain_task_registry::Pallet::<T>::draw_task_reward(
-            task_id,
-            <<T as pallet::Config>::BaseRewardPerCommitment as frame_support::traits::Get<u128>>::get(),
-        );
+        let drawn =
+            flchain_task_registry::Pallet::<T>::draw_task_reward(
+                task_id,
+                <<T as pallet::Config>::BaseRewardPerCommitment as frame_support::traits::Get<
+                    u128,
+                >>::get(),
+            );
         if drawn > 0 {
-            pallet::EpochRewardPool::<T>::mutate(epoch, |pool| {
-                *pool = pool.saturating_add(drawn)
-            });
+            pallet::EpochRewardPool::<T>::mutate(epoch, |pool| *pool = pool.saturating_add(drawn));
         }
     }
 

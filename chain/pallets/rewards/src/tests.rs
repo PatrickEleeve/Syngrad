@@ -175,7 +175,7 @@ fn create_funded_task(reward_budget: u128) -> u64 {
     assert_ok!(TaskRegistry::create_task(
         RuntimeOrigin::signed(CREATOR),
         CreateTaskParams {
-                task_profile: Default::default(),
+            task_profile: Default::default(),
             epoch: 1,
             model_name: BoundedVec::try_from(b"reward-test".to_vec()).expect("model name"),
             parameter_count: 1_000,
@@ -355,7 +355,10 @@ fn audit_failures_lower_the_weight_via_pass_rate() {
     let clean = base_score(2, 256, 120, 2, 1, 9_000);
 
     let weights = contribution_weights(&[flagged, clean], MAX_LOSS_DELTA);
-    assert!(weights[1].1 > weights[0].1, "audit failures must cost weight");
+    assert!(
+        weights[1].1 > weights[0].1,
+        "audit failures must cost weight"
+    );
 
     // Pure passes are neutral-or-better, never a penalty.
     let mut audited = base_score(1, 256, 120, 2, 1, 9_000);
@@ -372,7 +375,10 @@ fn reliability_folds_into_the_weight() {
     let reliable = base_score(2, 256, 120, 2, 1, 9_000);
 
     let weights = contribution_weights(&[flaky, reliable], MAX_LOSS_DELTA);
-    assert!(weights[1].1 > weights[0].1, "low reliability must cost weight");
+    assert!(
+        weights[1].1 > weights[0].1,
+        "low reliability must cost weight"
+    );
 }
 
 #[test]
@@ -382,10 +388,7 @@ fn clipped_loss_delta_is_alpha_dominant_and_clipped() {
     let mut regressing = base_score(2, 256, 120, 2, 1, 9_000);
     regressing.loss_delta_milli = -500;
 
-    let weights = contribution_weights(
-        &[improving.clone(), regressing.clone()],
-        MAX_LOSS_DELTA,
-    );
+    let weights = contribution_weights(&[improving.clone(), regressing.clone()], MAX_LOSS_DELTA);
     assert!(weights[0].1 > weights[1].1);
 
     // Clipping: a delta far past the bound weighs the same as the bound.
@@ -396,10 +399,7 @@ fn clipped_loss_delta_is_alpha_dominant_and_clipped() {
     at_bound.loss_delta_milli = MAX_LOSS_DELTA as i32;
     let mut at_bound_twin = at_bound.clone();
     at_bound_twin.account = 1;
-    let clipped = contribution_weights(
-        &[outrageous, at_bound.clone()],
-        MAX_LOSS_DELTA,
-    );
+    let clipped = contribution_weights(&[outrageous, at_bound.clone()], MAX_LOSS_DELTA);
     let reference = contribution_weights(&[at_bound_twin, at_bound], MAX_LOSS_DELTA);
     assert_eq!(clipped[0].1, reference[0].1);
     assert_eq!(clipped[1].1, reference[1].1);
@@ -749,7 +749,10 @@ fn settle_epoch_rewards_v2_verified_sketch_contributor() {
         mark_round_finalized(task, 1);
 
         // Sketch statuses are reported by bonded aggregators, not Root.
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None));
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(9),
+            None
+        ));
         assert_noop!(
             Rewards::record_epoch_sketch_status(
                 RuntimeOrigin::signed(11),
@@ -791,7 +794,10 @@ fn settle_epoch_slashes_v2_contribution_when_round_not_finalized() {
         // Even a Verified sketch status must NOT settle while the epoch's
         // aggregation round never reached Finalized: there is no accountable
         // on-chain aggregate behind the epoch.
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None));
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(9),
+            None
+        ));
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(9),
             1,
@@ -853,7 +859,10 @@ fn settle_epoch_slashes_v2_sketch_mismatch() {
         note_commitment(task, 1, 7, 0, 256, 90, true);
         mark_round_finalized(task, 1);
 
-        assert_ok!(TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None));
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(9),
+            None
+        ));
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(9),
             1,
@@ -1012,7 +1021,11 @@ fn note_epoch_sketch_verified_settles_v21_contributor_without_aggregator_report(
             Some(SketchVerificationStatus::Verified),
         );
 
-        assert_ok!(Rewards::settle_epoch_rewards_batch(RuntimeOrigin::root(), 1, 8));
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8
+        ));
         assert!(Rewards::reward_balances(7) > 0);
         assert_eq!(Rewards::slash_count(7), 0);
     });

@@ -1,7 +1,5 @@
 """Tests for LocalFileStorage in flchain_fl.ipfs_client."""
 
-import os
-import tempfile
 
 import pytest
 

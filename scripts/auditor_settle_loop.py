@@ -71,9 +71,17 @@ COMMITTEE_URIS = [
 
 
 def build_chain() -> SubstrateRPCClient:
+    # OPERATOR_SIGNER_URI gives the operator its own key so it never shares
+    # a nonce sequence with a worker (see docs/SOAK_M1_RESULTS.md §7.5);
+    # CHAIN_SIGNER_URI stays as the fallback for existing deployments.
+    signer_uri = (
+        os.getenv("OPERATOR_SIGNER_URI")
+        or os.getenv("CHAIN_SIGNER_URI")
+        or "//Alice"
+    )
     return SubstrateRPCClient(
         RPC_URL,
-        signer_uri=os.getenv("CHAIN_SIGNER_URI", "//Alice"),
+        signer_uri=signer_uri,
         sudo_uri=os.getenv("CHAIN_SUDO_URI", "//Alice"),
         auto_seal=False,
     )

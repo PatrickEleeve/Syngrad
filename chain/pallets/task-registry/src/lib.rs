@@ -78,12 +78,12 @@ pub mod pallet {
     use frame_system::pallet_prelude::*;
     use sp_std::vec::Vec;
 
+    use super::BalanceOf;
     use super::{
         AGGREGATOR_RESERVE_ID, CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData,
         ShardAssignmentOf, SketchConfig, TASK_RESERVE_ID, TaskId, TaskStatus, TrainingTaskOf,
         VerificationProfile, WORKER_RESERVE_ID, WorkerCapabilityOf, assign_shards,
     };
-    use super::BalanceOf;
     use sp_runtime::traits::{SaturatedConversion, Saturating, Zero};
 
     const EPOCH_OBSERVER_TASK_LIMIT: u32 = 1;
@@ -852,8 +852,7 @@ pub mod pallet {
                         config.sketch_dim >= crate::types::MIN_V2_SKETCH_DIM
                             && config.sketch_dim <= crate::types::MAX_V2_SKETCH_DIM
                             && config.opened_coords_per_round >= config.sketch_dim
-                            && config.opened_coords_per_round
-                                <= crate::types::MAX_V2_OPENED_COORDS,
+                            && config.opened_coords_per_round <= crate::types::MAX_V2_OPENED_COORDS,
                         Error::<T>::InvalidSketchConfig
                     );
                 }

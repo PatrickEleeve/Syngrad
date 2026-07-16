@@ -7,7 +7,6 @@ requiring Flower in the environment.
 """
 from __future__ import annotations
 
-import itertools
 import logging
 import math
 import random

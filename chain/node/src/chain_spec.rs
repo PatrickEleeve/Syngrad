@@ -129,6 +129,9 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
                     endowed_account("Charlie", 1_000_000_000_000_000u128),
                     endowed_account("Dave", 1_000_000_000_000_000u128),
                     endowed_account("Eve", 1_000_000_000_000_000u128),
+                    // Ferdie funds the 5th devnet worker signer
+                    // (deployment.DEV_WORKER_SIGNER_URIS ends at //Ferdie).
+                    endowed_account("Ferdie", 1_000_000_000_000_000u128),
                 ],
             },
             "dpos": {

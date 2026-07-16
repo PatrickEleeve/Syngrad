@@ -25,6 +25,7 @@ DEFAULT_MIN_HOURS = 72.0
 DEFAULT_MAX_SAMPLE_GAP_SECONDS = 600.0
 DEFAULT_MAX_BLOCK_STALL_SECONDS = 300.0
 DEFAULT_MIN_PEERS = 1
+DEFAULT_MAX_PEER_OUTAGE_SECONDS = 300.0
 DEFAULT_MAX_FINALITY_LAG_BLOCKS = 120  # ~6 min of 3s blocks
 
 
@@ -127,6 +128,7 @@ def evaluate_soak(
     max_sample_gap_seconds: float = DEFAULT_MAX_SAMPLE_GAP_SECONDS,
     max_block_stall_seconds: float = DEFAULT_MAX_BLOCK_STALL_SECONDS,
     min_peers: int = DEFAULT_MIN_PEERS,
+    max_peer_outage_seconds: float = DEFAULT_MAX_PEER_OUTAGE_SECONDS,
     max_finality_lag_blocks: int = DEFAULT_MAX_FINALITY_LAG_BLOCKS,
     require_epoch_advance: bool = True,
     require_rewards: bool = True,
@@ -196,12 +198,30 @@ def evaluate_soak(
             )
         )
 
+    # Connectivity is a *window* criterion, not a whole-run minimum: the
+    # criterion exists to catch sustained network partition (which drags
+    # finality with it), so a single-sample reconnect blip must not void a
+    # multi-day run (M1 run-3 needed a manual waiver for exactly that). An
+    # outage window runs from the first below-threshold sample to the sample
+    # where connectivity recovers (or the end of the run if it never does).
     min_observed_peers = min(sample.peers for sample in ordered)
+    worst_outage = 0.0
+    outage_started: float | None = None
+    for sample in ordered:
+        if sample.peers < min_peers:
+            if outage_started is None:
+                outage_started = sample.timestamp
+            worst_outage = max(worst_outage, sample.timestamp - outage_started)
+        elif outage_started is not None:
+            worst_outage = max(worst_outage, sample.timestamp - outage_started)
+            outage_started = None
     findings.append(
         SoakFinding(
             "connectivity",
-            min_observed_peers >= min_peers,
-            f"minimum connected peers {min_observed_peers} (required {min_peers})",
+            worst_outage <= max_peer_outage_seconds,
+            f"worst peers-below-{min_peers} window {worst_outage:.0f}s "
+            f"(limit {max_peer_outage_seconds:.0f}s); minimum connected peers "
+            f"{min_observed_peers}",
         )
     )
 

@@ -559,8 +559,8 @@ pub mod pallet {
             if amount == 0 {
                 return Ok(());
             }
-            let withdrawable_at = <frame_system::Pallet<T>>::block_number()
-                + T::UnbondingDelayBlocks::get().into();
+            let withdrawable_at =
+                <frame_system::Pallet<T>>::block_number() + T::UnbondingDelayBlocks::get().into();
             UnbondingQueue::<T>::try_mutate(account, |chunks| {
                 chunks
                     .try_push((amount, withdrawable_at))

@@ -109,6 +109,48 @@ def test_dropped_peers_fail_connectivity():
     assert "connectivity" in failed
 
 
+def test_single_sample_peer_blip_passes_connectivity():
+    """A one-sample reconnect blip must not void the run (window criterion)."""
+    samples = _series()
+    blip_index = len(samples) // 2
+    s = samples[blip_index]
+    samples[blip_index] = SoakSample(
+        timestamp=s.timestamp,
+        block_number=s.block_number,
+        finalized_number=s.finalized_number,
+        peers=0,
+        task_epoch=s.task_epoch,
+        verified_commitments=s.verified_commitments,
+        reward_total=s.reward_total,
+        slash_total=s.slash_total,
+    )
+    report = evaluate_soak(samples)
+    by_criterion = {f.criterion: f.passed for f in report.findings}
+    assert by_criterion["connectivity"] is True, report.to_dict()
+
+
+def test_sustained_peer_outage_fails_connectivity_window():
+    """An outage longer than the window limit fails even if peers recover."""
+    samples = _series()
+    outage_start = len(samples) // 3
+    outage_samples = 10  # 10 consecutive minutes at 60s interval > 300s limit
+    for index in range(outage_start, outage_start + outage_samples):
+        s = samples[index]
+        samples[index] = SoakSample(
+            timestamp=s.timestamp,
+            block_number=s.block_number,
+            finalized_number=s.finalized_number,
+            peers=0,
+            task_epoch=s.task_epoch,
+            verified_commitments=s.verified_commitments,
+            reward_total=s.reward_total,
+            slash_total=s.slash_total,
+        )
+    report = evaluate_soak(samples)
+    failed = {f.criterion for f in report.findings if not f.passed}
+    assert "connectivity" in failed
+
+
 def test_too_few_samples_fail():
     assert not evaluate_soak([]).passed
     assert not evaluate_soak(_series()[:1]).passed

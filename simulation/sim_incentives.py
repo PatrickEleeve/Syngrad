@@ -14,12 +14,11 @@ Usage:
 """
 
 import argparse
-import math
 import os
 import random
 import statistics
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

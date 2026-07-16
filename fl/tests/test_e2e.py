@@ -4,13 +4,12 @@ This test exercises the full pipeline:
   InMemoryChainClient -> FLWorker (x3) -> SecureAggregator
 """
 
-import pytest
 
 from flchain_fl.chain_client import InMemoryChainClient
 from flchain_fl.config import ChainConfig, FLConfig, PrivacyConfig, WorkerConfig
 from flchain_fl.worker import FLWorker, WorkerResult
 from flchain_fl.aggregator import SecureAggregator
-from flchain_fl.vss_prover import PublicParams, VSSConfig
+from flchain_fl.vss_prover import PublicParams
 
 
 def _make_worker(chain_client, worker_id, task_id=1, model_hash="test-model"):

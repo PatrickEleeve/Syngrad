@@ -39,7 +39,11 @@ LOCAL_SPEC_AUTHORITY_FLAGS = ("--alice", "--bob", "--charlie")
 
 # Funded dev accounts assigned to worker hosts in order (devnet only): each
 # worker needs its own chain identity to bond stake and sign commitments.
-DEV_WORKER_SIGNER_URIS = ("//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie")
+# //Alice is deliberately NOT a worker signer: it is the devnet sudo key and
+# the operator loop's default signer (auditor_settle_loop.py), and a worker
+# sharing it produces constant nonce-collision noise ("Priority is too low")
+# — observed live during the M1 soak (docs/SOAK_M1_RESULTS.md §7.5).
+DEV_WORKER_SIGNER_URIS = ("//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie")
 
 DEFAULT_P2P_PORT = 30333
 DEFAULT_RPC_PORT = 9944
