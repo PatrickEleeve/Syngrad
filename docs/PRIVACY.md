@@ -185,6 +185,22 @@ and generates two NIZK proofs:
 Both proofs use the Fiat-Shamir transform to produce non-interactive transcripts that
 are verified on-chain by the `fl-pow` pallet.
 
+**The scalar norm `S` is public by design — these are correctness proofs, not
+norm-hiding proofs.** The lifted quantized norm is published in the
+`GradientCommitment` as `gradient_norm_quantized` (a `pub` field) and consumed
+on-chain as the mod-proof `claimed_value` and for the statistical-anomaly
+(`avg_norm`/`std_norm`) and Shapley-contribution paths. `R_range` and `R_mod`
+therefore exist to prove the committed norm is *bounded* and *shard-consistent*,
+not to hide it. Consequently the intentionally unblinded square-root commitment
+`A = g^w` in the Boudot sub-proof (`privacy/src/nizk/range_proof.rs`) and the
+collapse of the CRT lift for small parameter sets are **not** confidentiality
+defects: recovering `S` from the proof reveals only what is already published on
+chain. Confidentiality of the individual gradient *vector* is provided by Layer 2
+(secure aggregation / pairwise masking) and Layer 1 (DP), never by hiding `S`.
+Do not "fix" the range proof to blind `A` without first changing the design so
+that `S` is no longer published — doing so would break the cross-language golden
+vectors and the on-chain verifier for no confidentiality gain.
+
 The Fiat-Shamir transcript is bound to `(task_id, epoch, shard_index, worker identity
 bytes, model_hash)`.  Off-chain gRPC commitments carry `proof_worker` so the
 aggregator verifies the same transcript as the chain. This prevents replaying a
