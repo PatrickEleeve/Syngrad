@@ -204,6 +204,26 @@ def test_checkpoint_retention_unpins_old_epochs(tmp_path):
         store.download_checkpoint(cid_epoch_1)
 
 
+def test_cleanup_prunes_v2_round_results_and_seeds():
+    # Round results and fixed seeds are keyed (task_id, epoch) and must be
+    # pruned with the rest of the per-round state once the epoch falls outside
+    # the retention window; otherwise round results grow unbounded and an
+    # abandoned round's secret seed leaks indefinitely.
+    service = AggregatorWorkerService(session_retention_epochs=2)
+    service._round_seed_by_round[(9, 1)] = b"\x00" * 32
+    service._v2_round_results[(9, 1)] = {"survivors": 3}
+    service._round_seed_by_round[(9, 5)] = b"\x11" * 32
+    service._v2_round_results[(9, 5)] = {"survivors": 4}
+
+    service._max_seen_epoch = 5
+    service._cleanup_epoch_state_locked()  # cutoff = 5 - 2 = 3
+
+    assert (9, 1) not in service._round_seed_by_round
+    assert (9, 1) not in service._v2_round_results
+    assert (9, 5) in service._round_seed_by_round
+    assert (9, 5) in service._v2_round_results
+
+
 def test_aggregator_service_aggregate_round_persists_checkpoint(tmp_path):
     store = LocalFileStorage(base_path=str(tmp_path / "checkpoints"))
     service = AggregatorWorkerService(

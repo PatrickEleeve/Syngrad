@@ -13,7 +13,7 @@ interaction.
 | Purpose | Block production, tx ordering | Compute contribution proof |
 | Cycle time | ~3 seconds (Aura slot) | ~30 seconds (training round) |
 | Participants | 21 elected delegates | All registered workers |
-| Finality | Probabilistic (longest chain; no finality gadget) | Per-epoch aggregation |
+| Finality | GRANDPA (static devnet voter set, `set_id` 0) | Per-epoch aggregation |
 | Output | Authored block | Verified gradient commitment |
 | Pallet | `dpos` | `fl-pow` |
 
@@ -357,12 +357,17 @@ delegates are online.
 online delegate produces the block in its own slot, so liveness degrades gracefully
 with offline delegates.
 
-**Finality caveat (as implemented)**: the node uses longest-chain fork choice with
-**no finality gadget**, so blocks are only *probabilistically* final — a client should
-wait for several confirmations before treating a block as settled. There is no
-GRANDPA/BFT integration in the codebase today; adding a deterministic finality gadget
-(so that the ⌈2/3⌉-honest threshold yields BFT safety) is future work. Do not rely on
-"instant" or "guaranteed" finality against a reorg-capable adversary.
+**Finality (as implemented)**: since M1 (spec 10) the runtime runs standard
+`pallet_grandpa`, so finalized blocks carry BFT safety under the ⌈2/3⌉-honest
+threshold — a GRANDPA-finalized block will not be reverted by a reorg. The
+residual caveat is that the voter set is **static** (`set_id` 0, a fixed
+devnet key set) rather than rotated with the DPoS delegate election, so
+finality is only as robust as that fixed set; rotating the GRANDPA voter set
+with the elected delegates is the remaining hardening step. GRANDPA
+equivocation reports are wired end-to-end (Historical key-ownership proofs →
+Offences → DPoS bond slash). Before finalization, best-chain blocks are still
+only probabilistically final under longest-chain fork choice, so wait for the
+finalized head before treating a block as settled.
 
 ### Privacy
 
