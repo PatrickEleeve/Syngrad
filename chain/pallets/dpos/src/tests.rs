@@ -122,7 +122,7 @@ fn run_to_block(n: u64) {
     while frame_system::Pallet::<Test>::block_number() < n {
         let next = frame_system::Pallet::<Test>::block_number() + 1;
         frame_system::Pallet::<Test>::set_block_number(next);
-        if next % 10 == 0 {
+        if next.is_multiple_of(10) {
             let session = (next / 10) as u32;
             let _ = Dpos::plan_new_session(session);
             Dpos::do_start_session(session);

@@ -78,7 +78,7 @@ impl flchain_task_registry::Config for Test {
 pub struct TestCommittee;
 impl crate::AuditCommitteeProvider<u64> for TestCommittee {
     fn is_member(who: &u64) -> bool {
-        matches!(who, 90 | 91 | 92)
+        matches!(who, 90..=92)
     }
     fn member_count() -> u32 {
         3
