@@ -1836,6 +1836,12 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._v2_dropped_by_round,
             self._v2_stream_hashes_by_round,
             self._v2_unmask_streams_by_round,
+            # Finalized-round results grow one entry per round forever if not
+            # pruned; the round seed is popped on finalize but a round that
+            # fixes a seed and is then abandoned in the opening phase would
+            # otherwise leak its 32-byte secret seed indefinitely.
+            self._v2_round_results,
+            self._round_seed_by_round,
         ):
             for round_key in [key for key in state if key[1] <= cutoff]:
                 state.pop(round_key, None)
