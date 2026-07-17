@@ -440,6 +440,47 @@ class AggregatorClient:
         except Exception:  # noqa: BLE001 - receipts must never fail a submit
             pass
 
+    def _persist_chunk_receipts(
+        self,
+        response,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+    ) -> None:
+        """Persist the repeated ``ChunkReceipt`` receipts of a streaming
+        UploadAck / UploadStatus (each entry carries its own chunk_index and
+        payload_hash, unlike the unary response fields)."""
+        if self._receipt_store is None:
+            return
+        for entry in getattr(response, "receipts", ()) or ():
+            signature = bytes(getattr(entry, "receipt_signature", b"") or b"")
+            if not signature:
+                continue
+            from .receipts import Receipt
+
+            try:
+                self._receipt_store.append(
+                    Receipt(
+                        worker_id=worker_id,
+                        task_id=int(task_id),
+                        epoch=int(epoch),
+                        round_id=int(getattr(entry, "receipt_round_id", 0)),
+                        attempt=int(getattr(entry, "receipt_attempt", 0)),
+                        scope=0,
+                        index=int(getattr(entry, "chunk_index", 0)),
+                        payload_hash=bytes(
+                            getattr(entry, "payload_hash", b"") or b""
+                        ).hex(),
+                        signature=signature.hex(),
+                        signer=bytes(
+                            getattr(entry, "receipt_signer", b"") or b""
+                        ).hex(),
+                    )
+                )
+            except Exception:  # noqa: BLE001 - receipts must never fail a submit
+                pass
+
     def submit_v2_vector(
         self,
         *,
@@ -598,6 +639,19 @@ class AggregatorClient:
             )
             if not ack.accepted:
                 raise RuntimeError(f"streaming upload rejected: {ack.message}")
+            # The ack carries receipts for the FULL stored vector (including
+            # chunks from an earlier aborted stream), so persisting from the
+            # ack alone covers everything without double-writing the status
+            # receipts.
+            self._persist_chunk_receipts(
+                ack, worker_id=worker_id, task_id=task_id, epoch=epoch
+            )
+        else:
+            # Nothing left to stream: the vector already completed in a
+            # previous process, so recover receipts from the resume query.
+            self._persist_chunk_receipts(
+                status, worker_id=worker_id, task_id=task_id, epoch=epoch
+            )
         return len(chunks)
 
     @staticmethod

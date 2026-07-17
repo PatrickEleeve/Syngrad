@@ -101,6 +101,30 @@ message UploadAck {
   // Distinct chunk_indices stored for this worker's round vector.
   uint32 chunks_received = 3;
   string message = 4;
+  // M4 signed receipts for EVERY chunk currently stored for this worker's
+  // (task, epoch) round vector — not just the frames of this stream. An
+  // aborted stream never returns its UploadAck, so receipts for chunks that
+  // landed before the abort must be recoverable from the resume stream's
+  // ack (they are re-signed against the aggregator's current receipt
+  // context). Empty when the aggregator has no signing key or the worker
+  // registered no chain pubkey. Same digest semantics as
+  // GradientChunkResponse (scope byte = 0).
+  repeated ChunkReceipt receipts = 5;
+}
+
+// One signed chunk receipt on the streaming plane. Mirrors the receipt
+// fields of the unary GradientChunkResponse; the digest is
+//   blake2_256("FLCHAIN-AGG-RECEIPT-V1" || worker_pubkey(32) ||
+//              task_id(u64 LE) || round_id(u32 LE) || attempt(u32 LE) ||
+//              scope(1B = 0 for chunks) || chunk_index(u32 LE) ||
+//              payload_hash(32))
+message ChunkReceipt {
+  uint32 chunk_index = 1;
+  bytes payload_hash = 2;           // sha256 of the stored masked chunk
+  bytes receipt_signature = 3;      // 64-byte sr25519 signature
+  bytes receipt_signer = 4;         // aggregator sr25519 public key (32B)
+  uint32 receipt_round_id = 5;      // on-chain aggregation round id signed
+  uint32 receipt_attempt = 6;       // round attempt signed
 }
 
 message UploadQuery {
@@ -118,6 +142,12 @@ message UploadStatus {
   // Last contiguous sequence received; resume from last_sequence + 1.
   uint64 last_sequence = 2;
   uint32 chunks_received = 3;
+  // Signed receipts for every stored chunk of the session's round vector
+  // (see UploadAck.receipts): a worker whose upload already completed in a
+  // previous process recovers its receipts idempotently from QueryUpload
+  // without re-streaming. Empty when the session is unknown or receipts
+  // are not configured.
+  repeated ChunkReceipt receipts = 4;
 }
 
 // --- Registration ---

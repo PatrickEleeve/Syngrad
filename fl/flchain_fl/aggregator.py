@@ -58,8 +58,9 @@ DEFAULT_MAX_GRPC_MESSAGE_BYTES = int(
 # M4 gRPC hardening: per-worker in-flight limits. A single worker may hold at
 # most this many chunk records per round, and no single masked chunk may
 # exceed this byte budget (independent of the transport-level message limit).
-# NOTE: full protocol fuzzing of the gRPC surface is deferred (tracked in
-# docs/THREAT_MODEL.md); these are the bounded-scope input guards.
+# The gRPC surface is covered by the seeded fuzz pass in
+# fl/tests/test_grpc_fuzz.py (descriptor-driven random requests across every
+# RPC; invariant = deliberate status codes only, never UNKNOWN/INTERNAL).
 DEFAULT_MAX_CHUNKS_PER_WORKER = int(os.getenv("AGGREGATOR_MAX_CHUNKS_PER_WORKER", "4096"))
 DEFAULT_MAX_CHUNK_BYTES = int(os.getenv("AGGREGATOR_MAX_CHUNK_BYTES", str(2 * 1024 * 1024)))
 # M6 streaming data plane: per-stream frame budget (backpressure — the sync
@@ -553,6 +554,48 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             "receipt_round_id": round_id,
             "receipt_attempt": attempt,
         }
+
+    def chunk_receipts_for(
+        self, *, worker_id: str, task_id: int, epoch: int
+    ) -> list[dict[str, Any]]:
+        """Signed receipts for EVERY chunk currently stored for this worker's
+        (task, epoch) round vector, ordered by chunk_index.
+
+        The streaming plane needs this because an aborted stream never
+        returns its ``UploadAck``: receipts for chunks that landed before the
+        abort would otherwise be lost, so the resume stream's ack (and
+        ``QueryUpload``) re-derive them here. Receipts are re-signed against
+        the CURRENT receipt context — same binding rules as the unary path.
+        Empty when no signing key is configured, the worker registered no
+        chain pubkey, or the worker/round is unknown."""
+        with self._lock:
+            workers = self._workers_by_epoch.get(int(epoch), {})
+            worker_record = workers.get(worker_id)
+            if worker_record is None:
+                return []
+            worker_chunks = self._chunks_by_round.get(
+                (int(task_id), int(epoch)), {}
+            ).get(worker_id, {})
+            receipts: list[dict[str, Any]] = []
+            for index in sorted(worker_chunks):
+                payload_hash = bytes(worker_chunks[index]["payload_hash"])
+                fields = self._receipt_fields(
+                    worker_record=worker_record,
+                    task_id=int(task_id),
+                    scope=0,  # receipts.SCOPE_CHUNK
+                    index=int(index),
+                    payload_hash=payload_hash,
+                )
+                if not fields:
+                    return []
+                receipts.append(
+                    {
+                        "chunk_index": int(index),
+                        "payload_hash": payload_hash,
+                        **fields,
+                    }
+                )
+            return receipts
 
     def Register(self, request, context):  # noqa: N802
         self._authorize(context)
@@ -2051,11 +2094,18 @@ class WorkerDataPlaneV2Service(
             return worker_pb2.UploadAck(
                 accepted=False, last_sequence=0, chunks_received=0, message="empty stream"
             )
+        # M4 receipts for the full stored round vector (not just this
+        # stream's frames): an aborted earlier stream never got its ack, so
+        # its chunks' receipts are recovered here.
+        receipts = self._worker_service.chunk_receipts_for(
+            worker_id=key[2], task_id=key[0], epoch=key[1]
+        )
         return worker_pb2.UploadAck(
             accepted=True,
             last_sequence=max(0, last_seq),
             chunks_received=chunks_received,
             message="",
+            receipts=[worker_pb2.ChunkReceipt(**fields) for fields in receipts],
         )
 
     def QueryUpload(self, request, context):  # noqa: N802
@@ -2069,10 +2119,19 @@ class WorkerDataPlaneV2Service(
             session = self._sessions.get(key)
         if session is None or session["last_seq"] < 0:
             return worker_pb2.UploadStatus(known=False, last_sequence=0, chunks_received=0)
+        # Receipt recovery for a completed upload: a restarted worker whose
+        # vector is already fully stored streams nothing, so QueryUpload is
+        # its only chance to (re)collect the signed receipts.
+        receipts = self._worker_service.chunk_receipts_for(
+            worker_id=str(request.worker_id),
+            task_id=int(request.task_id),
+            epoch=int(request.epoch),
+        )
         return worker_pb2.UploadStatus(
             known=True,
             last_sequence=session["last_seq"],
             chunks_received=session["chunks"],
+            receipts=[worker_pb2.ChunkReceipt(**fields) for fields in receipts],
         )
 
 

@@ -286,6 +286,27 @@ evaluation needs the Phase 6 data plane; when overridden, an approving
 `run_once` submits `report_round_loss` alongside its vote).
 `MIN_SUPPORTED_SPEC_VERSION` 13 → 14.
 
+Post-spec-17 additions (proto-additive, no runtime change) — streaming
+receipts:
+- **Proto (`proto/worker.proto`)**: NEW message `ChunkReceipt`
+  (`chunk_index`, `payload_hash`, `receipt_signature`, `receipt_signer`,
+  `receipt_round_id`, `receipt_attempt` — same M4 receipt digest as the
+  unary `GradientChunkResponse`, scope byte 0) plus trailing
+  `repeated ChunkReceipt receipts` on `UploadAck` (field 5) and
+  `UploadStatus` (field 4). Wire-additive: old clients ignore the field,
+  old servers send it empty. The final `UploadAck` (and `QueryUpload`)
+  carry re-signed receipts for EVERY stored chunk of the worker's
+  (task, epoch) round vector — an aborted stream never returns its ack, so
+  receipts must be recoverable from the resume stream / status query.
+- **Aggregator**: `AggregatorWorkerService.chunk_receipts_for(worker_id,
+  task_id, epoch)`; `WorkerDataPlaneV2Service` attaches the receipts to
+  `UploadAck`/`UploadStatus` (empty without a signing key or registered
+  chain pubkey).
+- **Worker**: `AggregatorClient._stream_v2_chunks` persists the streamed
+  receipts to `FLCHAIN_RECEIPT_DIR` (from the ack after streaming; from
+  `QueryUpload` when the vector already completed), closing the M6
+  "streaming receipts are follow-up work" gap.
+
 Spec 16 (M7) additions — crypto-parameter ceremony binding + DP hardening:
 - **Ceremony binding (Python)**: NEW module `flchain_fl/ceremony.py`
   (`build_ceremony_transcript` / `verify_ceremony_transcript` /
@@ -335,8 +356,9 @@ Spec 15 (M6) additions — 7B LoRA data plane + dual-layer DA:
   (out-of-budget/out-of-order → `RESOURCE_EXHAUSTED`/`OUT_OF_RANGE`).
   Every frame's inner `GradientChunkRequest` goes through the SAME unary
   validation/receipt path. Workers opt in with `FLCHAIN_STREAMING=1`
-  (`AggregatorClient.submit_v2_vector`). Streaming acks carry no per-chunk
-  receipts (unary path keeps them); streaming receipts are follow-up work.
+  (`AggregatorClient.submit_v2_vector`). (Streaming acks originally carried
+  no per-chunk receipts; closed post-spec-17 — see the streaming-receipts
+  entry above.)
 - **LoRA/adapter path**: `model_zoo` family `lora`
   (`pip install flchain-fl[lora]`; base model `FLCHAIN_LORA_BASE`, default
   `sshleifer/tiny-gpt2`; `FLCHAIN_LORA_R`/`FLCHAIN_LORA_ALPHA`). Only LoRA
