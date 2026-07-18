@@ -31,9 +31,11 @@ verifiable dimension FAILED; abstain (no vote) when nothing was verifiable
 dev bridge or a Phase 6 DA-backed verifier).
 
 Import policy: standard library + the dependency-light ``sketch`` /
-``receipts`` modules only (same rule as ``round_watchdog.py``), so the
-module unit-tests on hosts without torch / grpc / substrate-interface. The
-chain client is injected by the caller.
+``receipts`` / ``da_manifest`` / ``da_checkpoint`` / ``loss_eval`` modules
+only (same rule as ``round_watchdog.py``), so the module unit-tests on
+hosts without torch / grpc / substrate-interface. Torch is only imported
+when checkpoint loss evaluation is explicitly enabled
+(``VERIFIER_EVAL_MODEL``). The chain client is injected by the caller.
 """
 
 from __future__ import annotations
@@ -156,6 +158,7 @@ class RoundVerifier:
         task_id: int,
         da_fetcher: Any | None = None,
         ops_report: OpsReportWriter | None = None,
+        loss_evaluator: Any | None = None,
     ) -> None:
         self._chain = chain
         self._task_id = int(task_id)
@@ -163,6 +166,14 @@ class RoundVerifier:
         # When configured, an unverifiable DA layer forces an abstention.
         self._da_fetcher = da_fetcher if da_fetcher is not None else DAFetcher.from_env()
         self._ops_report = ops_report or OpsReportWriter.from_env("verifier")
+        # Spec 14: checkpoint loss evaluation (VERIFIER_EVAL_MODEL). The
+        # torch-optional evaluator is env-gated; unset keeps the pre-data-
+        # plane behaviour (evaluate_loss_delta -> None, no loss report).
+        if loss_evaluator is None:
+            from .loss_eval import CheckpointLossEvaluator
+
+            loss_evaluator = CheckpointLossEvaluator.from_env()
+        self._loss_evaluator = loss_evaluator
         # (round_id, attempt) already voted on — idempotent across passes.
         self._voted: set[tuple[int, int]] = set()
 
@@ -317,23 +328,99 @@ class RoundVerifier:
         )
 
     def evaluate_loss_delta(self) -> tuple[int, bytes] | None:
-        """Spec 14 stub: evaluate the proposed checkpoint's validation-loss
-        delta (milli-units, positive = loss went down) against the canonical
-        checkpoint and a pinned validation set, returning
-        ``(loss_delta_milli, validation_set_hash)``.
+        """Spec 14: evaluate the proposed checkpoint's validation-loss delta
+        (milli-units, positive = loss went down) on the pinned validation
+        set, returning ``(loss_delta_milli, validation_set_hash)``.
 
-        TODO(Phase 6): real evaluation needs the data plane — fetch the
-        proposed checkpoint from the DA layer (S3/IPFS manifest), load the
-        pinned validation set, and run the model forward pass. Until then
-        this returns ``None`` and no ``report_round_loss`` is submitted; the
-        chain surface and the scoring math are what land in spec 14."""
-        return None
+        Data plane: the v2 DA checkpoint (``da_checkpoint.RoundCheckpoint``)
+        carries the accumulated + per-round delta vectors; the payload is
+        fetched from the INDEPENDENT store and hash-verified against the
+        proposal's ``da_manifest_hash`` chain before it is trusted. Returns
+        ``None`` (no report) when no evaluator is configured
+        (``VERIFIER_EVAL_MODEL`` unset), no DA store is configured, the
+        checkpoint is v1 metadata-only, or anything fails to fetch/verify —
+        the loss report is best-effort and never blocks the vote path."""
+        if self._loss_evaluator is None or self._da_fetcher is None:
+            return None
+        state = self._chain.get_round(self._task_id)
+        # run_once evaluates AFTER the vote, which may already have
+        # finalized the round via quorum; the report window matches
+        # (Attesting or Finalized) and the proposal is retained.
+        if (
+            not state
+            or state.get("phase") not in ("Attesting", "Finalized")
+            or not state.get("proposal")
+        ):
+            return None
+        proposal = dict(state["proposal"])
+        declared = _as_bytes32(proposal.get("da_manifest_hash"))
+        if declared == b"\x00" * 32:
+            return None
+        checkpoint = self._fetch_verified_checkpoint(
+            int(state["round_id"]), int(state["attempt"]), declared
+        )
+        if checkpoint is None:
+            return None
+        try:
+            return self._loss_evaluator.evaluate(checkpoint)
+        except Exception as exc:  # noqa: BLE001 - never block the vote path
+            print(
+                json.dumps(
+                    {
+                        "event": "verifier_loss_eval_error",
+                        "task_id": self._task_id,
+                        "round_id": int(state["round_id"]),
+                        "attempt": int(state["attempt"]),
+                        "error": str(exc),
+                    }
+                ),
+                flush=True,
+            )
+            return None
+
+    def _fetch_verified_checkpoint(
+        self, round_id: int, attempt: int, declared_manifest_hash: bytes
+    ) -> Any | None:
+        """Fetch the round's DA checkpoint through the manifest hash chain:
+        manifest blake2b must match the proposal, the payload sha256/size
+        must match the manifest entry. Returns ``None`` on any failure."""
+        from .da_checkpoint import RoundCheckpoint
+        from .da_manifest import DataAvailabilityManifest, entry_key, manifest_key
+
+        try:
+            raw = self._da_fetcher.fetch(manifest_key(self._task_id, round_id, attempt))
+        except Exception:
+            return None
+        if hashlib.blake2b(raw, digest_size=32).digest() != declared_manifest_hash:
+            return None
+        try:
+            manifest = DataAvailabilityManifest.from_json(raw)
+        except Exception:
+            return None
+        entry = manifest.entry("checkpoint")
+        if entry is None:
+            return None
+        try:
+            payload = self._da_fetcher.fetch(
+                entry_key(self._task_id, round_id, attempt, "checkpoint", "checkpoint.json")
+            )
+        except Exception:
+            return None
+        if hashlib.sha256(payload).hexdigest() != entry.sha256:
+            return None
+        if len(payload) != int(entry.size):
+            return None
+        try:
+            return RoundCheckpoint.from_json(payload)
+        except Exception:
+            return None
 
     def run_once(self) -> VerifierVerdict | None:
         """One idempotent pass: check the round and submit the vote (at most
         once per round attempt; abstentions submit nothing). When the
-        loss-delta evaluation hook yields a value (Phase 6), an approving
-        verifier also submits a ``report_round_loss`` alongside its vote."""
+        loss-delta evaluation yields a value (checkpoint loss evaluation
+        enabled and a v2 DA checkpoint is fetchable), an approving verifier
+        also submits a ``report_round_loss`` alongside its vote."""
         verdict = self.check_round()
         if verdict is None or verdict.approve is None:
             return verdict

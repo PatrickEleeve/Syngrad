@@ -6,6 +6,41 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Verifier real loss evaluation (spec 14 data plane)
+
+Fills the `RoundVerifier.evaluate_loss_delta()` stub — the last unwired
+piece of the spec-14 committee loss-report surface. Python-only; no chain
+change.
+
+- **DA checkpoint format v2** (`flchain_fl/da_checkpoint.py`): the round's
+  `checkpoint.json` DA object now carries the model-delta vectors on top of
+  the v1 metadata — `accumulated_delta` (the aggregator's tracked global
+  mean-delta AFTER the round; the pipeline-wide contract is global model =
+  deterministic init + accumulated delta) and `round_delta` (post − pre),
+  plus the `model` registry family. One object therefore pins both the
+  proposed and the previous model — no cross-round DA fetches. v1
+  metadata-only payloads still parse (delta fields `None`) and are skipped.
+  `run_experiment.py --v2-loop` publishes the v2 payload (tracks the
+  previous accumulated delta across rounds).
+- **Torch-optional evaluator** (`flchain_fl/loss_eval.py`):
+  `CheckpointLossEvaluator` rebuilds the deterministic initial model
+  (byte-for-byte the worker's init draw sequence; parity-tested), applies
+  the checkpoint deltas, and measures the validation-loss delta on a fixed
+  held-out set. `validation_set_hash` commits to the canonical validation
+  SET DESCRIPTOR (`sha256(domain ‖ {family, seed, num_samples, version})`),
+  not raw tensor bytes — identically configured committee members derive
+  the same pinned hash, and the chain's first-report-pins rule rejects
+  divergent configurations. Families: `demo`, `mnist-cnn` (lora deferred).
+- **Verifier wiring** (`flchain_fl/verifier.py`):
+  `evaluate_loss_delta()` fetches the checkpoint from the INDEPENDENT
+  verifier store through the manifest hash chain (proposal
+  `da_manifest_hash` → manifest blake2b → entry sha256/size) before
+  trusting it; an approving `run_once` then submits `report_round_loss`
+  alongside its vote. Env-gated via `VERIFIER_EVAL_MODEL` /
+  `VERIFIER_EVAL_SEED` / `VERIFIER_EVAL_SAMPLES` (unset keeps the old
+  stub behaviour). Best-effort: any fetch/verify/eval failure logs
+  `verifier_loss_eval_error` and never blocks the attestation vote.
+
 ### M1-soak follow-ups + faucet hardening
 
 Closes the remaining open items from docs/SOAK_M1_RESULTS.md (merged onto

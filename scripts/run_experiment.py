@@ -270,6 +270,9 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
 
     task_id = config.chain.task_id
     chain = worker.chain_client
+    # Accumulated global delta BEFORE the current round — the v2 DA
+    # checkpoint derives its per-round delta from it (post − pre).
+    previous_accumulated: list[float] = []
     for round_index in range(1, args.rounds + 1):
         epoch = chain.get_task_epoch(task_id)
 
@@ -404,6 +407,7 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
                 anchor=anchor,
                 checkpoint_cid=checkpoint_cid,
                 snapshot=snapshot,
+                previous_delta=previous_accumulated,
             )
             chain.propose_aggregate(
                 task_id,
@@ -438,6 +442,8 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
         if not epoch_advanced_by_round:
             chain.advance_task_epoch(task_id)
 
+        previous_accumulated = [float(x) for x in snapshot.accumulated_delta]
+
         if args.settle:
             _settle_round(args, worker, chain, task_id, epoch)
         if args.round_interval > 0 and round_index < args.rounds:
@@ -453,13 +459,21 @@ def _publish_round_da(
     anchor,
     checkpoint_cid: str,
     snapshot,
+    previous_delta: list[float] | None = None,
 ) -> bytes:
     """M6: publish the round's DA objects and return the manifest hash.
+
+    The checkpoint payload is version 2 (``da_checkpoint.RoundCheckpoint``):
+    it carries the accumulated global delta after this round plus this
+    round's contribution (post − ``previous_delta``), so a verifier can
+    rebuild both models and evaluate the round's validation-loss delta from
+    this one object.
 
     Returns 32 zero bytes when no object store is configured (the proposal
     then commits to no manifest, pre-M6 semantics)."""
     import json as _json
 
+    from flchain_fl.da_checkpoint import RoundCheckpoint
     from flchain_fl.da_manifest import build_round_manifest
     from flchain_fl.object_store import build_object_store
 
@@ -483,13 +497,20 @@ def _publish_round_da(
         "aggregate_sketch_hash": bytes(anchor.aggregate_sketch_hash).hex(),
         "num_workers": int(anchor.num_workers),
     }
-    checkpoint = {
-        "task_id": int(task_id),
-        "epoch": int(epoch),
-        "checkpoint_cid": checkpoint_cid,
-        "rounds_aggregated": int(snapshot.rounds_aggregated),
-        "vector_length": int(snapshot.vector_length),
-    }
+    accumulated = [float(x) for x in snapshot.accumulated_delta]
+    prev = [float(x) for x in (previous_delta or [])]
+    if len(prev) < len(accumulated):
+        prev.extend([0.0] * (len(accumulated) - len(prev)))
+    checkpoint = RoundCheckpoint(
+        task_id=int(task_id),
+        epoch=int(epoch),
+        checkpoint_cid=checkpoint_cid,
+        rounds_aggregated=int(snapshot.rounds_aggregated),
+        vector_length=len(accumulated),
+        model="demo",
+        accumulated_delta=accumulated,
+        round_delta=[accumulated[i] - prev[i] for i in range(len(accumulated))],
+    )
     encode = lambda obj: _json.dumps(  # noqa: E731 - canonical JSON bytes
         obj, sort_keys=True, separators=(",", ":")
     ).encode()
@@ -499,7 +520,7 @@ def _publish_round_da(
         attempt=attempt,
         epoch=int(epoch),
         transcript_bytes=encode(transcript),
-        checkpoint_bytes=encode(checkpoint),
+        checkpoint_bytes=checkpoint.to_canonical_json(),
         checkpoint_cid=checkpoint_cid,
         replicas=[getattr(store, "label", "localdir")],
     )
