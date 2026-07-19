@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Round-leader daemon for the bonded aggregator (V2 production loop).
+
+Runs next to the aggregator with the BONDED aggregator's key
+(``CHAIN_SIGNER_URI``). Every pass it drives the leader-only transitions
+of each configured task's aggregation round (``flchain_fl.leader``):
+close_commits once the aggregator's gRPC round is aggregated, finalize the
+seed, close the workers' spec-12 openings (grace window, laggards
+dropped), publish the round DA objects (v2 checkpoint) and
+propose_aggregate with the real ``da_manifest_hash``. Attestation belongs
+to the verifier sidecars, cranking/settlement to the operator loop —
+together the three daemons close the V2 loop without ``run_experiment``.
+
+Environment:
+
+  CHAIN_RPC_URL                    ws://node:9944
+  CHAIN_SIGNER_URI                 bonded aggregator suri (required)
+  TASK_ID / LEADER_TASK_IDS        task ids (comma separated)
+  AGGREGATOR_URL                   the aggregator's own gRPC endpoint
+  AGGREGATOR_AUTH_TOKEN            optional gRPC auth token
+  LEADER_INTERVAL_SECONDS          pass interval (default 5)
+  LEADER_OPENINGS_GRACE_SECONDS    openings grace window (default 60)
+  LEADER_CHECKPOINT_MODEL          checkpoint model family
+                                   (default WORKER_MODEL, then "demo")
+  FLCHAIN_OBJECT_STORE=s3|local    DA store (optional — zeros without one)
+
+Reuses the operator/verifier loop skeleton: reconnect on websocket death,
+idempotent passes, deterministic chain rejections tolerated.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import traceback
+
+from flchain_fl.chain_client import SubstrateRPCClient
+from flchain_fl.leader import RoundLeader
+
+RPC_URL = os.getenv("CHAIN_RPC_URL", "ws://node:9944")
+TASK_IDS = [
+    int(raw)
+    for raw in os.getenv("LEADER_TASK_IDS", os.getenv("TASK_ID", "0")).split(",")
+    if raw.strip()
+]
+INTERVAL = float(os.getenv("LEADER_INTERVAL_SECONDS", "5"))
+OPENINGS_GRACE = float(os.getenv("LEADER_OPENINGS_GRACE_SECONDS", "60"))
+CHECKPOINT_MODEL = (
+    os.getenv("LEADER_CHECKPOINT_MODEL", "").strip()
+    or os.getenv("WORKER_MODEL", "").strip()
+    or "demo"
+)
+AGGREGATOR_URL = os.getenv("AGGREGATOR_URL", "aggregator:8080")
+
+#: Deterministic chain rejections that are expected in normal operation
+#: (races with our own previous pass, another leader's slot, settled rounds).
+_TOLERATED_MARKERS = (
+    "PhaseMismatch",
+    "NotRoundLeader",
+    "DeadlineNotReached",
+    "IntervalNotElapsed",
+    "OpeningMissing",
+    "DuplicateProposal",
+)
+
+
+class AggregatorAnchor:
+    """gRPC adapter giving RoundLeader its aggregator's anchor + snapshot."""
+
+    def __init__(self, url: str) -> None:
+        from flchain_fl.worker import AggregatorClient
+
+        self._worker_id = "leader-loop"
+        self._client = AggregatorClient(
+            url,
+            tls_ca_cert_path=os.getenv("AGGREGATOR_CA_CERT_PATH"),
+            auth_token=os.getenv("AGGREGATOR_AUTH_TOKEN"),
+        )
+        self._client.wait_until_ready(timeout=30)
+
+    def get_round_anchor(self, task_id: int, epoch: int):
+        return self._client.get_round_anchor(
+            worker_id=self._worker_id, task_id=task_id, epoch=epoch
+        )
+
+    def get_global_model(self, task_id: int) -> tuple[int, list[float]]:
+        return self._client.fetch_global_model(
+            worker_id=self._worker_id, task_id=task_id
+        )
+
+
+def build_leaders() -> dict[int, RoundLeader]:
+    from flchain_fl.object_store import build_object_store
+
+    chain = SubstrateRPCClient(
+        RPC_URL,
+        signer_uri=os.environ["CHAIN_SIGNER_URI"],
+        auto_seal=False,
+    )
+    anchor = AggregatorAnchor(AGGREGATOR_URL)
+    store = None
+    try:
+        store = build_object_store()
+    except Exception as exc:  # noqa: BLE001 - loud but non-fatal (zeros manifest)
+        print(f"leader: object store disabled: {exc}", flush=True)
+    return {
+        task_id: RoundLeader(
+            chain,
+            task_id,
+            anchor=anchor,
+            store=store,
+            checkpoint_model=CHECKPOINT_MODEL,
+            openings_grace_seconds=OPENINGS_GRACE,
+        )
+        for task_id in TASK_IDS
+    }
+
+
+def main() -> None:
+    leaders = build_leaders()
+    print(
+        f"leader loop: rpc={RPC_URL} aggregator={AGGREGATOR_URL} "
+        f"tasks={TASK_IDS} interval={INTERVAL}s model={CHECKPOINT_MODEL}",
+        flush=True,
+    )
+    while True:
+        try:
+            for task_id, leader in leaders.items():
+                try:
+                    event = leader.run_once()
+                    if event is not None:
+                        print(json.dumps(event), flush=True)
+                except Exception as exc:
+                    message = str(exc)
+                    if not any(marker in message for marker in _TOLERATED_MARKERS):
+                        traceback.print_exc()
+        except Exception:
+            traceback.print_exc()
+            # A node restart leaves the websocket permanently broken;
+            # rebuild the clients (and the leaders holding them).
+            try:
+                leaders = build_leaders()
+                print("leader clients reconnected", flush=True)
+            except Exception:
+                traceback.print_exc()
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

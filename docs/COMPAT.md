@@ -261,7 +261,14 @@ and opens the chain-derived coordinates once the round is
 Enabled by default for V2Sketch tasks; opt out with
 `FLCHAIN_CHAIN_OPENINGS=0`. Previously only `run_experiment.py --v2-loop`
 submitted openings, so daemon deployments could never reach
-`OpeningsVerified`.
+`OpeningsVerified`. The LEADER-ONLY transitions have a daemon too:
+`flchain_fl/leader.py` (`RoundLeader`) + `scripts/leader_loop.py` (compose
+profile `leader`, bonded aggregator signer) drive
+`close_commits`/`finalize_seed`/`close_openings`/`propose_aggregate`,
+recompute the chain-side aggregate sketch hash, emit the CANONICAL
+participant root and publish the round DA objects (shared
+`da_publisher`), so operator + leader + verifier daemons close the V2
+loop without the experiment driver.
 
 Spec 13 (M4) additions: `attest_round(task_id, proposal_hash, approve)`,
 `submit_round_challenge(task_id, evidence)`, `get_round_participants`,

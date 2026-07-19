@@ -279,7 +279,7 @@ def main() -> None:
             #   interval), plus `finalize_unattested` (dev bridge) and
             #   `settle_round` bookkeeping. The leader-only transitions
             #   (close_commits/finalize_seed/propose_aggregate) belong to the
-            #   bonded aggregator, not this loop.
+            #   bonded aggregator — scripts/leader_loop.py, not this loop.
             # * V1 tasks: keep the legacy fl-pow `advance_task_epoch` crank
             #   (gated on-chain on >=1 verified commitment for the epoch).
             try:
