@@ -68,16 +68,27 @@ if [[ "${1:-}" == "down" ]]; then
   exit 0
 fi
 
-# 1. Node + aggregator via the existing harness.
+# 1. ONE set of VSS public params shared by the chain task AND the
+#    aggregator — deploying with ad-hoc demo params while the aggregator
+#    serves its own defaults yields a params_id mismatch that the worker
+#    (correctly) refuses.
+PARAMS_FILE="$RUN_DIR/params.json"
+if [[ ! -f "$PARAMS_FILE" ]]; then
+  "$PYTHON_BIN" "$ROOT_DIR/scripts/gen_params.py" \
+    --insecure-demo --num-shards 4 --threshold 2 --out "$PARAMS_FILE"
+fi
+export FLCHAIN_PARAMS_FILE="$PARAMS_FILE"  # picked up by the aggregator
+
+# 2. Node + aggregator via the existing harness.
 bash "$ROOT_DIR/scripts/local_testnet.sh" up
 
-# 2. Create the V2Sketch task (idempotent: an existing identical task is
+# 3. Create the V2Sketch task (idempotent: an existing identical task is
 #    validated and accepted by deploy_task's read-back).
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI=//Alice \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/deploy_task.py" \
-  --rpc "$WS_URL" --task-id "$TASK_ID" --insecure-demo
+  --rpc "$WS_URL" --task-id "$TASK_ID" --params-file "$PARAMS_FILE"
 
-# 3. Bond the aggregator (leader identity) + tight round cadence.
+# 4. Bond the aggregator (leader identity) + tight round cadence.
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
   "$PYTHON_BIN" - <<'PY'
 import os
@@ -98,7 +109,7 @@ except Exception as exc:
     print(f"set_round_interval: {exc}")
 PY
 
-# 4. The three daemons + one worker.
+# 5. The three daemons + one worker.
 start_daemon leader \
   CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
   TASK_ID="$TASK_ID" AGGREGATOR_URL="$AGGREGATOR_URL" \
@@ -126,7 +137,7 @@ start_daemon worker-smoke \
   LOCAL_STEPS=8 MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
   "$PYTHON_BIN" -m flchain_fl.worker
 
-# 5. Poll the chain for the success criteria.
+# 6. Poll the chain for the success criteria.
 POLL_STATUS=0
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
   SMOKE_TIMEOUT_SECONDS="$TIMEOUT_SECONDS" "$PYTHON_BIN" - <<'PY' || POLL_STATUS=$?
