@@ -1,0 +1,319 @@
+"""Round-leader daemon logic — the bonded aggregator's side of the V2 loop.
+
+The aggregation pallet's leader-only transitions (``close_commits`` →
+``finalize_seed`` → ``close_openings`` → ``propose_aggregate``) were only
+ever driven by the demo script (``run_experiment.py``); the operator loop
+deliberately runs just the PERMISSIONLESS side (crank/settle), and the
+verifier sidecars only vote. This module gives the bonded aggregator a
+daemon (``scripts/leader_loop.py``) that drives its own transitions, so a
+deployed stack progresses V2 rounds without the experiment driver:
+
+* ``Open``              → ``close_commits`` once the aggregator's gRPC round
+  for the task epoch is aggregated (round anchor ready);
+* ``CommitClosed``      → ``finalize_seed`` immediately;
+* ``SeedFinalized``     → wait for the workers' spec-12 on-chain openings
+  (``flchain_fl.chain_openings`` submits them); close as soon as every
+  verified V2.1 committer of the epoch has opened, or after a grace window
+  with the laggards in ``dropped`` — never before at least one opening;
+* ``OpeningsVerified``  → recompute the chain-side aggregate sketch hash
+  (wrapping-i128 sum over the frozen participants' ``RoundOpenings`` — the
+  same computation the chain and the verifier perform), derive the
+  canonical participant root, publish the round DA objects (v2 checkpoint
+  via ``da_publisher``) and ``propose_aggregate`` binding the real
+  ``da_manifest_hash``.
+
+Attestation/finalization stays with the verifier committee; settlement
+stays with the operator loop.
+
+Import policy: standard library + the dependency-light ``sketch`` /
+``verifier`` / ``da_publisher`` / ``da_checkpoint`` sibling modules, so the
+logic unit-tests against ``InMemoryChainClient`` without torch / grpc /
+substrate-interface. The chain client, aggregator anchor provider and
+object store are injected by the caller.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from .da_publisher import build_round_checkpoint, publish_round_da
+from .sketch import aggregate_sketch_hash, wrap_i128
+from .verifier import participant_root_from_accounts
+
+__all__ = ["RoundLeader"]
+
+_ZERO32 = b"\x00" * 32
+
+
+def _field(record: Any, name: str, default: Any = None) -> Any:
+    """Read ``name`` from an attr-style (gRPC response) or dict record."""
+    if isinstance(record, dict):
+        return record.get(name, default)
+    return getattr(record, name, default)
+
+
+def _as_hash32(value: Any) -> bytes:
+    raw = bytes(value or b"")
+    return raw if len(raw) == 32 else _ZERO32
+
+
+class RoundLeader:
+    """Drives one task's leader-only round transitions, one pass at a time.
+
+    ``chain`` must provide ``get_round`` / ``get_task_epoch`` /
+    ``list_commitments`` / ``get_round_openings`` /
+    ``get_round_participants`` and the leader extrinsics ``close_commits`` /
+    ``finalize_seed`` / ``close_openings`` / ``propose_aggregate`` (both
+    ``SubstrateRPCClient`` and ``InMemoryChainClient`` do). ``anchor``
+    must provide ``get_round_anchor(task_id, epoch)`` (ready +
+    transcript_hash) and ``get_global_model(task_id)`` →
+    ``(rounds_aggregated, accumulated_delta)``."""
+
+    def __init__(
+        self,
+        chain: Any,
+        task_id: int,
+        *,
+        anchor: Any,
+        store: Any | None = None,
+        checkpoint_model: str = "demo",
+        openings_grace_seconds: float = 60.0,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self._chain = chain
+        self._task_id = int(task_id)
+        self._anchor = anchor
+        self._store = store
+        self._checkpoint_model = str(checkpoint_model)
+        self._openings_grace = float(openings_grace_seconds)
+        self._clock = clock
+        #: (round_id, attempt) -> grace deadline for closing openings.
+        self._openings_deadline: dict[tuple[int, int], float] = {}
+        #: Accumulated global delta at the last SUCCESSFUL proposal (for the
+        #: next checkpoint's round_delta); recovered from the DA store on
+        #: restart (``_recover_previous_delta``).
+        self._previous_delta: list[float] | None = None
+
+    def run_once(self) -> dict[str, Any] | None:
+        """One idempotent pass; returns a loggable event dict when a
+        transition fired, ``None`` when there was nothing to do."""
+        state = self._chain.get_round(self._task_id)
+        if not state:
+            return None  # the operator's permissionless crank opens rounds
+        me = getattr(self._chain, "account_id", None)
+        leader = state.get("leader")
+        if me is not None and leader is not None and str(leader) != str(me):
+            return None  # another aggregator's slot — never race its calls
+        phase = state.get("phase")
+        round_id = int(state.get("round_id", 0))
+        attempt = int(state.get("attempt", 0))
+        epoch = int(self._chain.get_task_epoch(self._task_id))
+
+        if phase == "Open":
+            anchor = self._anchor.get_round_anchor(self._task_id, epoch)
+            if not anchor or not _field(anchor, "ready", False):
+                return None  # data-plane aggregation still running
+            self._chain.close_commits(self._task_id)
+            return self._event("leader_commits_closed", round_id, attempt, epoch)
+
+        if phase == "CommitClosed":
+            self._chain.finalize_seed(self._task_id)
+            return self._event("leader_seed_finalized", round_id, attempt, epoch)
+
+        if phase == "SeedFinalized":
+            return self._maybe_close_openings(round_id, attempt, epoch)
+
+        if phase == "OpeningsVerified":
+            return self._propose(round_id, attempt, epoch)
+
+        return None  # Attesting/Finalized/...: not the leader's move
+
+    # ------------------------------------------------------------------
+
+    def _maybe_close_openings(
+        self, round_id: int, attempt: int, epoch: int
+    ) -> dict[str, Any] | None:
+        opened = self._opened_accounts(round_id, attempt)
+        if not opened:
+            return None  # never close a round nobody opened
+        expected = self._expected_openers(epoch)
+        missing = expected - opened
+        key = (round_id, attempt)
+        if missing:
+            deadline = self._openings_deadline.setdefault(
+                key, self._clock() + self._openings_grace
+            )
+            if self._clock() < deadline:
+                return None  # grace window: give laggards time to open
+        if len(self._openings_deadline) > 64:  # abandoned attempts, bounded
+            for stale in sorted(self._openings_deadline)[:-32]:
+                del self._openings_deadline[stale]
+        self._chain.close_openings(self._task_id, dropped=sorted(missing))
+        self._openings_deadline.pop(key, None)
+        event = self._event("leader_openings_closed", round_id, attempt, epoch)
+        event["opened"] = len(opened)
+        event["dropped"] = sorted(missing)
+        return event
+
+    def _propose(
+        self, round_id: int, attempt: int, epoch: int
+    ) -> dict[str, Any] | None:
+        participants = [str(p) for p in self._chain.get_round_participants(self._task_id)]
+        if not participants:
+            return None
+        openings = dict(self._chain.get_round_openings(self._task_id))
+        total: list[int] | None = None
+        for account in participants:
+            record = openings.get(account)
+            if record is None or (
+                int(record.get("round_id", round_id)) != round_id
+                or int(record.get("attempt", attempt)) != attempt
+            ):
+                return None  # storage race — retry next pass
+            sketch = [int(value) for value in record.get("sketch", [])]
+            if total is None:
+                total = list(sketch)
+            elif len(total) != len(sketch):
+                return None
+            else:
+                total = [wrap_i128(a + b) for a, b in zip(total, sketch)]
+        if not total:
+            return None
+        sketch_hash = aggregate_sketch_hash(total)
+
+        anchor = self._anchor.get_round_anchor(self._task_id, epoch)
+        transcript_root = (
+            _as_hash32(_field(anchor, "transcript_hash"))
+            if anchor is not None and _field(anchor, "ready", False)
+            else _ZERO32
+        )
+        checkpoint_cid = f"round-{round_id}-attempt-{attempt}"
+
+        da_manifest_hash = _ZERO32
+        accumulated: list[float] | None = None
+        if self._store is not None:
+            rounds_aggregated, accumulated = self._anchor.get_global_model(self._task_id)
+            previous = (
+                self._previous_delta
+                if self._previous_delta is not None
+                else self._recover_previous_delta(round_id)
+            )
+            checkpoint = build_round_checkpoint(
+                task_id=self._task_id,
+                epoch=epoch,
+                checkpoint_cid=checkpoint_cid,
+                rounds_aggregated=int(rounds_aggregated),
+                model=self._checkpoint_model,
+                accumulated_delta=[float(x) for x in accumulated],
+                previous_delta=previous,
+            )
+            transcript = {
+                "task_id": self._task_id,
+                "epoch": epoch,
+                "round_id": round_id,
+                "attempt": attempt,
+                "participant_root": participant_root_from_accounts(participants).hex(),
+                "aggregate_sketch_hash": sketch_hash.hex(),
+                "num_workers": len(participants),
+            }
+            _manifest, da_manifest_hash = publish_round_da(
+                self._store,
+                task_id=self._task_id,
+                round_id=round_id,
+                attempt=attempt,
+                epoch=epoch,
+                transcript=transcript,
+                checkpoint=checkpoint,
+            )
+
+        self._chain.propose_aggregate(
+            self._task_id,
+            participant_root=participant_root_from_accounts(participants),
+            transcript_root=transcript_root,
+            aggregate_sketch_hash=sketch_hash,
+            checkpoint_cid=checkpoint_cid,
+            da_manifest_hash=da_manifest_hash,
+        )
+        # Only advance the delta baseline once the proposal actually landed:
+        # a failed propose retries next pass and must re-derive the SAME
+        # round_delta.
+        if accumulated is not None:
+            self._previous_delta = [float(x) for x in accumulated]
+        event = self._event("leader_proposed", round_id, attempt, epoch)
+        event["participants"] = len(participants)
+        event["da_manifest_hash"] = da_manifest_hash.hex()
+        return event
+
+    # ------------------------------------------------------------------
+
+    def _opened_accounts(self, round_id: int, attempt: int) -> set[str]:
+        openings = dict(self._chain.get_round_openings(self._task_id))
+        return {
+            str(account)
+            for account, record in openings.items()
+            if int(record.get("round_id", round_id)) == round_id
+            and int(record.get("attempt", attempt)) == attempt
+        }
+
+    def _expected_openers(self, epoch: int) -> set[str]:
+        """Accounts of the epoch's verified V2.1 commitments (the set
+        ``close_openings`` requires to be opened-or-dropped). Best-effort:
+        an unreadable commitment list yields the empty set, so closing
+        falls back to grace-then-close over whoever opened."""
+        try:
+            commitments = self._chain.list_commitments(self._task_id)
+        except Exception:
+            return set()
+        expected: set[str] = set()
+        for raw in commitments or []:
+            entry = dict(raw)
+            if int(entry.get("epoch", -1)) != int(epoch):
+                continue
+            if not entry.get("vector_meta"):
+                continue  # legacy V2.0 commitment: no opening obligation
+            account = str(entry.get("worker") or entry.get("worker_id") or "")
+            if account:
+                expected.add(account)
+        return expected
+
+    def _recover_previous_delta(self, round_id: int) -> list[float]:
+        """Restart recovery: read the PREVIOUS round's published checkpoint
+        from our own DA store so the next round_delta stays post − pre even
+        across a leader restart. Best-effort; empty = first round."""
+        if round_id <= 1 or self._store is None or not hasattr(self._store, "list_keys"):
+            return []
+        from .da_checkpoint import RoundCheckpoint
+
+        prefix = f"da/task-{self._task_id}/round-{round_id - 1}/"
+        try:
+            keys = [
+                key
+                for key in self._store.list_keys(prefix)
+                if key.endswith("/checkpoint.json")
+            ]
+            if not keys:
+                return []
+
+            def _attempt_of(key: str) -> int:
+                try:
+                    return int(key.split("attempt-")[1].split("/")[0])
+                except (IndexError, ValueError):
+                    return 0
+
+            latest = max(keys, key=_attempt_of)
+            checkpoint = RoundCheckpoint.from_json(self._store.get(latest))
+            return [float(x) for x in checkpoint.accumulated_delta or []]
+        except Exception:
+            return []
+
+    def _event(
+        self, name: str, round_id: int, attempt: int, epoch: int
+    ) -> dict[str, Any]:
+        return {
+            "event": name,
+            "task_id": self._task_id,
+            "round_id": round_id,
+            "attempt": attempt,
+            "epoch": epoch,
+        }

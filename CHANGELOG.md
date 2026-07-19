@@ -6,6 +6,41 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Round-leader daemon closes the production V2 loop
+
+Second half of removing the demo driver from the round path (the first
+half — worker-daemon chain openings — is below). The bonded aggregator
+now has a leader sidecar, so the three daemons together (operator:
+crank/settle; leader: leader-only transitions; verifiers: attest) run V2
+rounds end-to-end without `run_experiment.py`.
+
+- **`flchain_fl/leader.py`** (new): `RoundLeader` drives one idempotent
+  pass per call: `Open` → `close_commits` once the aggregator's gRPC
+  round anchor is ready; `CommitClosed` → `finalize_seed`;
+  `SeedFinalized` → wait for the workers' spec-12 openings, closing as
+  soon as every verified V2.1 committer opened, or after a grace window
+  (default 60 s) with the laggards in `dropped` — never before at least
+  one opening; `OpeningsVerified` → recompute the chain-side aggregate
+  sketch hash (wrapping-i128 sum over the frozen participants'
+  `RoundOpenings` — the exact computation the chain and verifier
+  perform), derive the CANONICAL participant root
+  (`participant_root_from_accounts`, so the verifier's advisory dimension
+  now verifies), publish the round DA objects (v2 checkpoint via the
+  shared `da_publisher`) and `propose_aggregate` binding the real
+  `da_manifest_hash`. Skips rounds led by another aggregator. On restart
+  the previous accumulated delta is recovered from the leader's own DA
+  store so `round_delta` stays post − pre across restarts.
+- **`scripts/leader_loop.py`** (new): the runner — bonded aggregator
+  signer (`CHAIN_SIGNER_URI`), its own aggregator's gRPC endpoint
+  (`AGGREGATOR_URL`), optional object store; reconnect-on-death,
+  deterministic chain rejections tolerated. Compose service `leader`
+  (profile `leader`).
+- Closed-loop test: worker commits + opens (`chain_openings`), leader
+  drives every transition + DA publish, verifier fetches the leader's DA
+  objects and approves with ALL dimensions ok (`sketch`,
+  `participant_root`, `da`) and the loss report landing — zero
+  `run_experiment` involvement.
+
 ### Worker daemon submits spec-12 chain openings
 
 First half of closing the production V2 round loop (the demo driver was
