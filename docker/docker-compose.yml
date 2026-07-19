@@ -430,11 +430,13 @@ services:
       AGGREGATOR_URL: ${LEADER_AGGREGATOR_URL:-aggregator:8080}
       AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:-}
       AGGREGATOR_CA_CERT_PATH: ${AGGREGATOR_CA_CERT_PATH:-}
+      FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
       PYTHONPATH: /app/fl
       HOME: /tmp/flchain
       XDG_CACHE_HOME: /tmp/.cache
     volumes:
       - ../scripts/leader_loop.py:/app/leader_loop.py:ro
+      - ops-report-data:/var/lib/flchain-ops
     entrypoint: ["python", "/app/leader_loop.py"]
     tmpfs:
       - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"

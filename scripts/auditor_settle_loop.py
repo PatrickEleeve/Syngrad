@@ -15,6 +15,11 @@ next round after the cadence interval), plus the `finalize_unattested` dev
 bridge and `settle_round` bookkeeping. V1 tasks keep the legacy fl-pow
 `advance_task_epoch` crank.
 
+Set ``OPERATOR_UNATTESTED_FINALIZE=0`` whenever verifier sidecars run —
+the dev bridge would otherwise race the attestation committee and finalize
+rounds before any vote lands. Default: on in local/dev mode (legacy
+single-daemon behaviour), off in ``FLCHAIN_DEPLOYMENT_MODE=production``.
+
 Run one instance per devnet (any machine), e.g. in the worker image:
 
   docker run -d --name flchain-operator --restart unless-stopped \
@@ -56,6 +61,17 @@ def _env_flag(name: str, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+# Attesting -> Finalized via the `finalize_unattested` DEV BRIDGE. With the
+# verifier sidecars attesting for real (and the leader daemon proposing),
+# this operator call would race the committee and finalize rounds BEFORE any
+# vote lands — so it must be off wherever verifiers run. Default: on for
+# local/dev (legacy single-daemon behaviour), off in production mode (where
+# the chain's genesis `allow_unattested_finalize=false` rejects it anyway).
+UNATTESTED_FINALIZE = _env_flag(
+    "OPERATOR_UNATTESTED_FINALIZE", DEPLOYMENT_MODE != "production"
+)
 
 
 ALLOW_UNVERIFIED_AUDITS = _env_flag("OPERATOR_ALLOW_UNVERIFIED_AUDITS", False)
@@ -243,7 +259,11 @@ def main() -> None:
     )
     last_settled = int(os.getenv("OPERATOR_START_EPOCH", "0"))
 
-    print(f"operator loop: rpc={RPC_URL} task={TASK_ID} interval={INTERVAL}s", flush=True)
+    print(
+        f"operator loop: rpc={RPC_URL} task={TASK_ID} interval={INTERVAL}s "
+        f"unattested_finalize={int(UNATTESTED_FINALIZE)}",
+        flush=True,
+    )
     while True:
         try:
             # 0. DEVNET WORKAROUND: the fl-pow pallet has no prune path for
@@ -314,8 +334,16 @@ def main() -> None:
                 try:
                     state = chain.get_round(TASK_ID)
                     if state and state.get("phase") == "Attesting":
-                        chain.finalize_unattested(TASK_ID)
-                        print(f"round {state['round_id']} finalized (unattested dev bridge)", flush=True)
+                        # With OPERATOR_UNATTESTED_FINALIZE=0 the round stays
+                        # Attesting until the verifier committee's quorum
+                        # finalizes (or challenges) it — the dev bridge would
+                        # race and preempt the vote.
+                        if UNATTESTED_FINALIZE:
+                            chain.finalize_unattested(TASK_ID)
+                            print(
+                                f"round {state['round_id']} finalized (unattested dev bridge)",
+                                flush=True,
+                            )
                     elif state and state.get("phase") == "Finalized":
                         chain.settle_round(TASK_ID, int(state["round_id"]))
                         print(f"round {state['round_id']} settled", flush=True)

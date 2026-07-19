@@ -38,6 +38,7 @@ import time
 from typing import Any
 
 from .da_publisher import build_round_checkpoint, publish_round_da
+from .ops_report import OpsReportWriter
 from .sketch import aggregate_sketch_hash, wrap_i128
 from .verifier import participant_root_from_accounts
 
@@ -80,6 +81,7 @@ class RoundLeader:
         checkpoint_model: str = "demo",
         openings_grace_seconds: float = 60.0,
         clock: Any = time.monotonic,
+        ops_report: OpsReportWriter | None = None,
     ) -> None:
         self._chain = chain
         self._task_id = int(task_id)
@@ -88,6 +90,7 @@ class RoundLeader:
         self._checkpoint_model = str(checkpoint_model)
         self._openings_grace = float(openings_grace_seconds)
         self._clock = clock
+        self._ops_report = ops_report or OpsReportWriter.from_env("leader")
         #: (round_id, attempt) -> grace deadline for closing openings.
         self._openings_deadline: dict[tuple[int, int], float] = {}
         #: Accumulated global delta at the last SUCCESSFUL proposal (for the
@@ -151,6 +154,8 @@ class RoundLeader:
                 del self._openings_deadline[stale]
         self._chain.close_openings(self._task_id, dropped=sorted(missing))
         self._openings_deadline.pop(key, None)
+        if missing:
+            self._ops_report.increment("leader_dropped_openers", len(missing))
         event = self._event("leader_openings_closed", round_id, attempt, epoch)
         event["opened"] = len(opened)
         event["dropped"] = sorted(missing)
@@ -240,6 +245,7 @@ class RoundLeader:
         # round_delta.
         if accumulated is not None:
             self._previous_delta = [float(x) for x in accumulated]
+        self._ops_report.increment("leader_rounds_proposed")
         event = self._event("leader_proposed", round_id, attempt, epoch)
         event["participants"] = len(participants)
         event["da_manifest_hash"] = da_manifest_hash.hex()

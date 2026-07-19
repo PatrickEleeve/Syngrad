@@ -235,6 +235,43 @@ def test_restarted_leader_recovers_previous_delta_from_its_store(tmp_path):
     assert checkpoint.round_delta == [0.25, 0.0]
 
 
+def test_leader_writes_ops_metrics(tmp_path):
+    import json
+
+    from flchain_fl.ops_report import OpsReportWriter
+
+    client, anchor, store, _ = _setup(tmp_path)
+    now = [0.0]
+    report_path = tmp_path / "ops.json"
+    leader = RoundLeader(
+        client,
+        0,
+        anchor=anchor,
+        store=store,
+        openings_grace_seconds=30.0,
+        clock=lambda: now[0],
+        ops_report=OpsReportWriter(report_path, "leader"),
+    )
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    _commit(client, "w-laggard", epoch)
+    client.crank_round(0)
+    anchor.ready = True
+    leader.run_once()  # close commits
+    leader.run_once()  # finalize seed
+    submitter = ChainOpeningsSubmitter(client, 0, sketch_dim=SKETCH_DIM)
+    submitter.retain(epoch, _v2_update())
+    submitter.poll()
+    leader.run_once()  # grace armed
+    now[0] += 31.0
+    assert leader.run_once()["dropped"] == ["w-laggard"]
+    assert leader.run_once()["event"] == "leader_proposed"
+
+    summary = json.loads(report_path.read_text(encoding="utf-8"))["summary"]
+    assert summary["leader_rounds_proposed"] == 1
+    assert summary["leader_dropped_openers"] == 1
+
+
 def test_leader_without_store_proposes_with_zero_manifest(tmp_path):
     client = _CtxChain()
     client.create_task(0, "aa" * 32)
