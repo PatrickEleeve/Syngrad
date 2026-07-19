@@ -1,7 +1,5 @@
 """Round-leader daemon logic (import-light: no torch/grpc)."""
 
-import hashlib
-
 from flchain_fl.chain_client import InMemoryChainClient
 from flchain_fl.chain_openings import ChainOpeningsSubmitter
 from flchain_fl.da_checkpoint import RoundCheckpoint
@@ -17,16 +15,7 @@ from flchain_fl.verifier import (
 SKETCH_DIM = 4
 WORKER = "in-memory-worker"  # in-memory submit_openings default identity
 
-
-class _CtxChain(InMemoryChainClient):
-    """In-memory chain + the spec-12 round-context surface the real RPC has."""
-
-    def get_round_context_hash(self, task_id: int, shard_id: int = 0) -> bytes:
-        state = self.rounds[int(task_id)]
-        return hashlib.sha256(
-            f"in-memory-ctx:{task_id}:{shard_id}:"
-            f"{state['round_id']}:{state['attempt']}".encode()
-        ).digest()
+_CtxChain = InMemoryChainClient  # carries the spec-12 surface natively now
 
 
 class _Anchor:
