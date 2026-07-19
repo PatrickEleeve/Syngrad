@@ -2579,7 +2579,14 @@ def main() -> int:
             # Opportunistically crank the permissionless epoch advance (gated
             # on-chain on the current epoch having a verified commitment).
             # Racing workers are fine: one wins, the rest fail harmlessly.
-            if hasattr(chain_client, "advance_task_epoch"):
+            # V1 tasks ONLY: V2Sketch epochs advance via Aggregation round
+            # finalization — cranking the fl-pow path here runs the task
+            # epoch ahead of the live round, so the leader (which anchors on
+            # the CURRENT task epoch) never sees the aggregated round and
+            # the round strands in Open. (Found live by the three-daemon
+            # smoke; the fl-pow pallet has no verification-profile gate on
+            # advance_task_epoch yet, so the client must not call it.)
+            if task_profile != "V2Sketch" and hasattr(chain_client, "advance_task_epoch"):
                 try:
                     chain_client.advance_task_epoch(config.chain.task_id)
                 except Exception:  # noqa: BLE001
