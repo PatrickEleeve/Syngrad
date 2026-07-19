@@ -359,6 +359,49 @@ def test_assert_block_success_absent_extrinsic_keeps_scanning():
         client._assert_block_success("0xhead", "0x" + "cc" * 32)
 
 
+def test_submit_call_rebuilds_with_fresh_nonce_after_inclusion_timeout():
+    # Shared-signer regression (found live): a same-nonce competitor from
+    # another daemon replaces our transaction in the pool; the inclusion
+    # wait times out and only a REBUILT extrinsic with a fresh nonce can
+    # land. Deterministic dispatch failures must NOT be retried.
+    client = _make_test_client(_FlakySubstrate())
+    outcomes = [
+        ConnectionError(
+            "Extrinsic submission failed: Timed out waiting for extrinsic 0xaa inclusion"
+        ),
+        "0x" + "aa" * 32,
+    ]
+    calls = []
+
+    def fake_once(call, *, keypair, sudo=False):
+        calls.append(call)
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    client._submit_call_once = fake_once
+    assert client._submit_call({"module": "X"}, keypair=client._signer) == "0x" + "aa" * 32
+    assert len(calls) == 2  # first attempt timed out, second landed
+
+
+def test_submit_call_never_retries_executed_dispatch_failures():
+    client = _make_test_client(_FlakySubstrate())
+    calls = []
+
+    def fake_once(call, *, keypair, sudo=False):
+        calls.append(call)
+        raise ConnectionError(
+            "Extrinsic submission failed: Extrinsic 0xaa failed in block 0xbb: "
+            "{'Module': {'index': 15, 'error': '0x01000000'}}"
+        )
+
+    client._submit_call_once = fake_once
+    with pytest.raises(ConnectionError, match="failed in block"):
+        client._submit_call({"module": "X"}, keypair=client._signer)
+    assert len(calls) == 1  # executed-and-rejected: retry would re-execute
+
+
 # === Socket-layer resilience: wedged websocket detection + reconnect ===
 
 

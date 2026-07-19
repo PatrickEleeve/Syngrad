@@ -1904,6 +1904,27 @@ class SubstrateRPCClient:
         }
 
     def _submit_call(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
+        """Submit a call, retrying WITH A FRESH NONCE on failures where the
+        extrinsic never executed (inclusion timeout, temporary ban, stale
+        nonce). With several daemons sharing a signer (dev chains sign
+        operator/leader/verifier with one key), a same-nonce competitor can
+        replace our transaction in the pool — the locally cached nonce is
+        then stale and only a rebuilt extrinsic can land. Deterministic
+        dispatch failures (the extrinsic EXECUTED and was rejected) are
+        never retried."""
+        attempts = max(1, int(self._max_retries) + 1)
+        last_exc: Exception | None = None
+        for _ in range(attempts):
+            try:
+                return self._submit_call_once(call, keypair=keypair, sudo=sudo)
+            except ConnectionError as exc:
+                last_exc = exc
+                if not _submission_retryable(exc):
+                    raise
+        assert last_exc is not None  # attempts >= 1
+        raise last_exc
+
+    def _submit_call_once(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
         signing_keypair = keypair
         try:
             previous_head = self._retry_rpc(
@@ -2028,30 +2049,23 @@ class SubstrateRPCClient:
         interval: float = 0.5,
     ) -> None:
         deadline = time.monotonic() + timeout
-        seen = {previous_head}
-        last_error: Exception | None = None
 
         while time.monotonic() < deadline:
             block_hash = self._retry_rpc(
                 "get_chain_head",
                 lambda: self._substrate.get_chain_head(),
             )
-            if block_hash not in seen:
-                seen.add(block_hash)
+            # Deliberately RE-scan the current head each poll (no seen-set):
+            # a block whose events were not yet readable on the first look
+            # must be checked again, and re-checking is two cheap RPCs.
+            if block_hash != previous_head:
                 try:
                     self._assert_block_success(block_hash, extrinsic_hash)
                     return
                 except LookupError:
-                    pass
-                except Exception as exc:
-                    last_error = exc
-                    raise
+                    pass  # not (yet) in this block — keep scanning
             time.sleep(interval)
 
-        if last_error is not None:
-            raise TimeoutError(
-                f"Timed out waiting for extrinsic {extrinsic_hash} inclusion after error: {last_error}"
-            )
         raise TimeoutError(f"Timed out waiting for extrinsic {extrinsic_hash} inclusion")
 
     def _query_value(
@@ -2321,6 +2335,26 @@ def _verification_profile_value(value: Any) -> str:
     if normalized in {"V2", "V2_SKETCH", "V2SKETCH"}:
         return "V2Sketch"
     raise ValueError(f"unknown verification profile: {value}")
+
+
+#: Failure signatures where the extrinsic NEVER EXECUTED, so rebuilding it
+#: with a fresh nonce is safe: pool replacement / stale local nonce cache
+#: (inclusion timeout, outdated, priority) and identical-bytes resubmission
+#: bans. A dispatch failure ("failed in block", sudo Err) means the call
+#: RAN and was rejected — retrying would re-execute it.
+_RETRYABLE_SUBMISSION_MARKERS = (
+    "timed out waiting for extrinsic",
+    "temporarily banned",
+    "priority is too low",
+    "transaction is outdated",
+)
+
+
+def _submission_retryable(exc: Exception) -> bool:
+    text = str(exc).lower()
+    if "failed in block" in text or "sudo call for extrinsic" in text:
+        return False
+    return any(marker in text for marker in _RETRYABLE_SUBMISSION_MARKERS)
 
 
 def _normalize_extrinsic_hash(value: Any) -> str:
