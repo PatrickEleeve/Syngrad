@@ -6,6 +6,21 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### In-memory spec-12 fidelity + full-dependency test sweep
+
+- **`InMemoryChainClient.get_round_context_hash`**: the in-memory client
+  now carries the spec-12 round-context surface (synthetic, deterministic
+  — same role as its synthetic proposal binding hash, NOT byte-compatible
+  with the pallet). `ChainOpeningsSubmitter.for_chain` and
+  `run_experiment`'s dry-run therefore exercise the on-chain openings
+  path against the in-memory client too; the test-local `_CtxChain`
+  subclasses are gone.
+- Verified the daemon slices under the REAL data plane: with grpcio,
+  cryptography, opacus, substrate-interface and a locally built
+  `flchain_privacy` wheel installed, the previously-skipped gRPC / secure
+  aggregation / VSS / deployment suites all run — 443 passed (was 367
+  with the heavy deps skipped).
+
 ### Committee-posture hardening + leader observability
 
 - **Operator dev bridge is now gated** (`scripts/auditor_settle_loop.py`):

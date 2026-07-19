@@ -8,16 +8,7 @@ from flchain_fl.sketch import derive_opening_seed, derive_signed_coordinates
 
 SKETCH_DIM = 4
 
-
-class _CtxChain(InMemoryChainClient):
-    """In-memory chain + the spec-12 round-context surface the real RPC has."""
-
-    def get_round_context_hash(self, task_id: int, shard_id: int = 0) -> bytes:
-        state = self.rounds[int(task_id)]
-        return hashlib.sha256(
-            f"in-memory-ctx:{task_id}:{shard_id}:"
-            f"{state['round_id']}:{state['attempt']}".encode()
-        ).digest()
+_CtxChain = InMemoryChainClient  # carries the spec-12 surface natively now
 
 
 def _v2_update(length: int = 12) -> dict:
@@ -37,10 +28,23 @@ def _drive_to_seed_finalized(client: InMemoryChainClient, task_id: int = 0):
 
 
 def test_for_chain_requires_the_spec12_surface():
-    plain = InMemoryChainClient()  # lacks get_round_context_hash
-    assert ChainOpeningsSubmitter.for_chain(plain, 0, sketch_dim=SKETCH_DIM) is None
+    class _PreSpec12Chain:
+        """A chain client without the opening surface (e.g. old node)."""
+
+        def get_round(self, task_id):
+            return None
+
+        def submit_openings(self, task_id, openings):
+            raise NotImplementedError
+
     assert (
-        ChainOpeningsSubmitter.for_chain(_CtxChain(), 0, sketch_dim=SKETCH_DIM)
+        ChainOpeningsSubmitter.for_chain(_PreSpec12Chain(), 0, sketch_dim=SKETCH_DIM)
+        is None
+    )
+    assert (
+        ChainOpeningsSubmitter.for_chain(
+            InMemoryChainClient(), 0, sketch_dim=SKETCH_DIM
+        )
         is not None
     )
 

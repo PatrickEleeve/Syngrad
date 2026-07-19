@@ -380,6 +380,20 @@ class InMemoryChainClient:
             for worker_id, entries in openings.items()
         }
 
+    def get_round_context_hash(self, task_id: int, shard_id: int = 0) -> bytes:
+        """Synthetic (deterministic) analogue of the aggregation pallet's
+        `RoundContext::hash` — same role, NOT byte-compatible with the real
+        chain (the in-memory client has no task/model context to bind).
+        Present so the spec-12 opening path (`ChainOpeningsSubmitter`,
+        `run_experiment` dry-run) exercises against the in-memory client."""
+        state = self.rounds.get(int(task_id))
+        if state is None:
+            raise LookupError(f"no aggregation round exists for task {task_id}")
+        return hashlib.sha256(
+            f"in-memory-round-ctx:{int(task_id)}:{int(shard_id)}:"
+            f"{state['round_id']}:{state['attempt']}".encode()
+        ).digest()
+
     def get_proposal_binding_hash(self, task_id: int, shard_id: int = 0) -> bytes:
         """In-memory analogue of the chain's canonical proposal binding
         hash (same domain + layout, with a synthetic round-context hash)."""
