@@ -59,6 +59,26 @@ def _as_hash32(value: Any) -> bytes:
     return raw if len(raw) == 32 else _ZERO32
 
 
+def _same_account(left: Any, right: Any) -> bool:
+    """Whether two account renderings name the same key.
+
+    The chain returns the runtime's ss58 format while the client renders
+    its default prefix — the SAME public key under two different strings
+    (found live: round leader ``15oF4…`` vs client ``5Grwv…``, both
+    //Alice). Compare decoded public keys when the codec is available;
+    plain string equality otherwise (in-memory clients)."""
+    if str(left) == str(right):
+        return True
+    try:
+        from substrateinterface.utils.ss58 import ss58_decode
+    except ImportError:  # pragma: no cover - substrate-interface not installed
+        return False
+    try:
+        return ss58_decode(str(left)).lower() == ss58_decode(str(right)).lower()
+    except Exception:
+        return False
+
+
 class RoundLeader:
     """Drives one task's leader-only round transitions, one pass at a time.
 
@@ -106,7 +126,7 @@ class RoundLeader:
             return None  # the operator's permissionless crank opens rounds
         me = getattr(self._chain, "account_id", None)
         leader = state.get("leader")
-        if me is not None and leader is not None and str(leader) != str(me):
+        if me is not None and leader is not None and not _same_account(leader, me):
             return None  # another aggregator's slot — never race its calls
         phase = state.get("phase")
         round_id = int(state.get("round_id", 0))
