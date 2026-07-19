@@ -315,11 +315,14 @@ is real: it fetches `checkpoint.json` from the INDEPENDENT verifier store
 through the manifest hash chain (proposal `da_manifest_hash` → manifest
 blake2b → entry sha256/size) and delegates to the torch-optional
 `flchain_fl/loss_eval.py` evaluator (`CheckpointLossEvaluator`), enabled
-via `VERIFIER_EVAL_MODEL` (`demo`|`mnist-cnn`; unset = old stub
+via `VERIFIER_EVAL_MODEL` (`demo`|`mnist-cnn`|`lora`; unset = old stub
 behaviour), `VERIFIER_EVAL_SEED` (default 1337), `VERIFIER_EVAL_SAMPLES`
-(default 256). The reported `validation_set_hash` commits to the canonical
-validation-set DESCRIPTOR — `sha256("flchain-validation-set-v1" ‖
-canonical-JSON{family, seed, num_samples, version})` — not raw tensor
+(default 256); the lora family additionally pins
+`VERIFIER_EVAL_LORA_BASE/R/ALPHA` into the hashed identity and evaluates
+over the ADAPTER-only flatten. The reported `validation_set_hash` commits
+to the canonical validation-set DESCRIPTOR —
+`sha256("flchain-validation-set-v1" ‖ canonical-JSON{family, seed,
+num_samples, version[, params]})` — not raw tensor
 bytes, so every committee member configured identically derives the same
 pinned hash; the chain's first-report-pins rule then rejects verifiers
 running a different validation set. Loss reporting is best-effort: any

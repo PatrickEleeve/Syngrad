@@ -48,10 +48,11 @@ __all__ = [
 
 VALIDATION_SET_DOMAIN = b"flchain-validation-set-v1"
 
-#: Model families the evaluator can rebuild deterministically. The lora
-#: family needs transformers/peft plus the base-model download — out of
-#: scope for the sidecar until the adapter checkpoint format lands.
-SUPPORTED_EVAL_MODELS = ("demo", "mnist-cnn")
+#: Model families the evaluator can rebuild deterministically. ``lora``
+#: additionally needs transformers/peft and the (pinned) base model; its
+#: committed vector is the ADAPTER-only flatten
+#: (``flatten_trainable_state``), mirroring the worker's M6 adapter path.
+SUPPORTED_EVAL_MODELS = ("demo", "mnist-cnn", "lora")
 
 _EVAL_BATCH_SIZE = 64
 
@@ -62,23 +63,30 @@ _MAX_REPORT_MILLI = 1_000_000_000
 
 @dataclass(frozen=True, slots=True)
 class ValidationSetSpec:
-    """Canonical identity of a fixed validation set."""
+    """Canonical identity of a fixed validation set.
+
+    ``params`` are extra family-specific identity pairs (sorted
+    ``(key, value)`` string tuples) — for ``lora`` they pin the base model
+    and adapter shape, so verifiers with different configurations derive
+    DIFFERENT hashes and the chain's first-report-pins rule separates
+    them. Empty for demo/mnist-cnn (hashes unchanged from before the
+    field existed)."""
 
     model: str
     seed: int
     num_samples: int
+    params: tuple[tuple[str, str], ...] = ()
 
     def canonical_bytes(self) -> bytes:
-        return json.dumps(
-            {
-                "family": str(self.model),
-                "num_samples": int(self.num_samples),
-                "seed": int(self.seed),
-                "version": 1,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        obj: dict[str, Any] = {
+            "family": str(self.model),
+            "num_samples": int(self.num_samples),
+            "seed": int(self.seed),
+            "version": 1,
+        }
+        if self.params:
+            obj["params"] = {str(k): str(v) for k, v in self.params}
+        return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     def hash(self) -> bytes:
         """The 32-byte ``validation_set_hash`` pinned by the first
@@ -96,6 +104,9 @@ class _EvalTask:
     #: (inputs, targets) validation batches, fixed for the process lifetime.
     batches: list[tuple[Any, Any]]
     loss_fn: Any
+    #: False when the committed vector covers only a SUBSET of the model's
+    #: parameters (lora: the adapter flatten) — load_state_dict is partial.
+    strict: bool = True
 
 
 def _require_torch() -> Any:
@@ -189,9 +200,80 @@ def _build_mnist_eval_task(spec: ValidationSetSpec) -> _EvalTask:
     )
 
 
+def _build_lora_eval_task(spec: ValidationSetSpec) -> _EvalTask:
+    """Rebuild the PEFT LoRA-wrapped causal LM exactly as
+    ``model_zoo.build_lora_trainer`` does (``torch.manual_seed(0)`` →
+    ``from_pretrained`` (no RNG) → ``get_peft_model`` (LoRA-A init draws
+    the global RNG)), with the base model + adapter shape pinned by
+    ``spec.params``. The committed vector is the ADAPTER-only flatten
+    (``flatten_trainable_state``). The validation set replays
+    ``synthetic_lm_batches``' class prototypes (its generator's first
+    draw, seed 0) and holds out samples from a dedicated generator."""
+    torch = _require_torch()
+    import torch.nn as nn
+
+    from .model_vector import flatten_trainable_state
+    from .model_zoo import _require_lora_deps
+
+    transformers, peft = _require_lora_deps()
+    params = dict(spec.params)
+    base = params["base"]
+    lora_r = int(params["lora_r"])
+    lora_alpha = int(params["lora_alpha"])
+
+    torch.manual_seed(0)
+    model = transformers.AutoModelForCausalLM.from_pretrained(base)
+    lora_config = peft.LoraConfig(
+        task_type=peft.TaskType.CAUSAL_LM,
+        r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=0.0,
+    )
+    model = peft.get_peft_model(model, lora_config)
+    base_vector, manifest = flatten_trainable_state(model)
+
+    # Same prototypes as model_zoo.synthetic_lm_batches(seed=0) — its
+    # generator's first draw; then held-out samples from spec.seed.
+    vocab_size = int(model.config.vocab_size)
+    seq_len = 16
+    proto_generator = torch.Generator().manual_seed(0)
+    prototypes = torch.randint(0, vocab_size, (8, seq_len), generator=proto_generator)
+    generator = torch.Generator().manual_seed(int(spec.seed))
+    samples = []
+    for _ in range(int(spec.num_samples)):
+        label = int(torch.randint(0, 8, (1,), generator=generator).item())
+        ids = prototypes[label].clone()
+        flip = torch.rand(seq_len, generator=generator) < 0.1
+        noise = torch.randint(0, vocab_size, (seq_len,), generator=generator)
+        ids[flip] = noise[flip]
+        samples.append(ids)
+    stacked = torch.stack(samples)
+    batches = [
+        (stacked[i : i + _EVAL_BATCH_SIZE], stacked[i : i + _EVAL_BATCH_SIZE])
+        for i in range(0, int(spec.num_samples), _EVAL_BATCH_SIZE)
+    ]
+
+    def causal_lm_loss(output: Any, targets: Any) -> Any:
+        logits = output.logits if hasattr(output, "logits") else output
+        return nn.functional.cross_entropy(
+            logits[:, :-1].reshape(-1, logits.size(-1)),
+            targets[:, 1:].reshape(-1),
+        )
+
+    return _EvalTask(
+        model=model,
+        base_vector=base_vector,
+        manifest=manifest,
+        batches=batches,
+        loss_fn=causal_lm_loss,
+        strict=False,  # the vector covers only the adapter parameters
+    )
+
+
 _EVAL_TASK_BUILDERS = {
     "demo": _build_demo_eval_task,
     "mnist-cnn": _build_mnist_eval_task,
+    "lora": _build_lora_eval_task,
 }
 
 
@@ -213,26 +295,54 @@ class CheckpointLossEvaluator:
             )
         if int(spec.num_samples) <= 0:
             raise ValueError("validation num_samples must be positive")
+        params = {str(k): str(v) for k, v in (spec.params or ())}
+        if family == "lora":
+            # Pin the EFFECTIVE adapter configuration into the hashed spec,
+            # so a verifier relying on defaults and one passing them
+            # explicitly derive the SAME validation_set_hash.
+            from .model_zoo import DEFAULT_LORA_BASE
+
+            merged = {"base": DEFAULT_LORA_BASE, "lora_r": "4", "lora_alpha": "8"}
+            merged.update(params)
+            params = merged
         self.spec = ValidationSetSpec(
-            model=family, seed=int(spec.seed), num_samples=int(spec.num_samples)
+            model=family,
+            seed=int(spec.seed),
+            num_samples=int(spec.num_samples),
+            params=tuple(sorted(params.items())),
         )
         _require_torch()  # fail loudly at construction, not mid-round
         self._task: _EvalTask | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "CheckpointLossEvaluator | None":
-        """Build from ``VERIFIER_EVAL_MODEL`` (demo|mnist-cnn; unset =
+        """Build from ``VERIFIER_EVAL_MODEL`` (demo|mnist-cnn|lora; unset =
         evaluation disabled), ``VERIFIER_EVAL_SEED`` (default 1337) and
-        ``VERIFIER_EVAL_SAMPLES`` (default 256)."""
+        ``VERIFIER_EVAL_SAMPLES`` (default 256). The lora family
+        additionally reads ``VERIFIER_EVAL_LORA_BASE`` /
+        ``VERIFIER_EVAL_LORA_R`` / ``VERIFIER_EVAL_LORA_ALPHA`` (defaults:
+        the model-zoo tiny base, 4, 8) — these become part of the hashed
+        validation-set identity."""
         environ = env if env is not None else dict(os.environ)
         model = environ.get("VERIFIER_EVAL_MODEL", "").strip().lower()
         if not model:
             return None
+        params: dict[str, str] = {}
+        if model == "lora":
+            for key, env_name in (
+                ("base", "VERIFIER_EVAL_LORA_BASE"),
+                ("lora_r", "VERIFIER_EVAL_LORA_R"),
+                ("lora_alpha", "VERIFIER_EVAL_LORA_ALPHA"),
+            ):
+                value = environ.get(env_name, "").strip()
+                if value:
+                    params[key] = value
         return cls(
             ValidationSetSpec(
                 model=model,
                 seed=int(environ.get("VERIFIER_EVAL_SEED", "1337")),
                 num_samples=int(environ.get("VERIFIER_EVAL_SAMPLES", "256")),
+                params=tuple(sorted(params.items())),
             )
         )
 
@@ -245,7 +355,8 @@ class CheckpointLossEvaluator:
         torch = _require_torch()
         state = unflatten(vector, task.manifest)
         task.model.load_state_dict(
-            {key: torch.tensor(value) for key, value in state.items()}
+            {key: torch.tensor(value) for key, value in state.items()},
+            strict=task.strict,
         )
         task.model.eval()
         total_loss = 0.0

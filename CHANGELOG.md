@@ -6,6 +6,31 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### lora family checkpoint loss evaluation
+
+Closes the "lora deferred" gap in the verifier's loss evaluator
+(`flchain_fl/loss_eval.py`):
+
+- **`ValidationSetSpec.params`**: family-specific identity pairs folded
+  into the hashed canonical descriptor. For `lora` the EFFECTIVE base
+  model + adapter shape (`base`, `lora_r`, `lora_alpha`, defaults merged
+  at construction) are pinned, so verifiers with different configurations
+  derive DIFFERENT `validation_set_hash`es and the chain's
+  first-report-pins rule separates them. demo/mnist-cnn hashes are
+  unchanged (the field is omitted when empty).
+- **`lora` eval task**: rebuilds the PEFT-wrapped causal LM exactly as
+  `model_zoo.build_lora_trainer` (same `manual_seed(0)` → `from_pretrained`
+  → `get_peft_model` draw order; parity-tested), evaluates over the
+  ADAPTER-only flatten (`flatten_trainable_state`, partial
+  `load_state_dict(strict=False)`) — matching the worker's M6
+  adapter-only committed vector. The validation set replays
+  `synthetic_lm_batches`' class prototypes (generator seed 0) with
+  held-out samples from the spec seed. Env:
+  `VERIFIER_EVAL_MODEL=lora` + `VERIFIER_EVAL_LORA_BASE/R/ALPHA`.
+- Tests build a LOCAL deterministic tiny GPT-2 (no network): hash
+  pinning, worker-trainer parity, zero-delta = 0 milli, and a genuinely
+  trained adapter reporting a positive delta (+23 milli locally).
+
 ### In-memory spec-12 fidelity + full-dependency test sweep
 
 - **`InMemoryChainClient.get_round_context_hash`**: the in-memory client

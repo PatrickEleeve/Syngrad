@@ -125,7 +125,100 @@ def test_from_env_gating():
 
 def test_unsupported_family_rejected():
     with pytest.raises(ValueError, match="unsupported eval model family"):
-        CheckpointLossEvaluator(ValidationSetSpec("lora", 0, 16))
+        CheckpointLossEvaluator(ValidationSetSpec("resnet", 0, 16))
+
+
+# --- lora family (transformers + peft, optional heavy deps) -----------------
+
+
+@pytest.fixture(scope="module")
+def tiny_base(tmp_path_factory):
+    """A LOCAL deterministic tiny GPT-2 base (no network dependency)."""
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("peft")
+    torch.manual_seed(1234)
+    config = transformers.GPT2Config(
+        n_layer=1, n_head=2, n_embd=8, vocab_size=64, n_positions=32
+    )
+    model = transformers.GPT2LMHeadModel(config)
+    path = tmp_path_factory.mktemp("lora") / "tiny-gpt2"
+    model.save_pretrained(path)
+    return str(path)
+
+
+def _lora_spec(base: str, *, seed: int = 7, num_samples: int = 32, **params):
+    merged = {"base": base, **{k: str(v) for k, v in params.items()}}
+    return ValidationSetSpec(
+        model="lora",
+        seed=seed,
+        num_samples=num_samples,
+        params=tuple(sorted(merged.items())),
+    )
+
+
+def test_lora_hash_pins_the_effective_adapter_config(tiny_base):
+    explicit = CheckpointLossEvaluator(
+        _lora_spec(tiny_base, lora_r=4, lora_alpha=8)
+    )
+    defaulted = CheckpointLossEvaluator(_lora_spec(tiny_base))
+    # Defaults are merged into the hashed identity: explicit == defaulted.
+    assert explicit.spec.hash() == defaulted.spec.hash()
+    different = CheckpointLossEvaluator(_lora_spec(tiny_base, lora_r=8))
+    assert different.spec.hash() != explicit.spec.hash()
+
+
+def test_lora_eval_base_matches_worker_trainer(tiny_base):
+    from flchain_fl.model_vector import flatten_trainable_state
+    from flchain_fl.model_zoo import build_lora_trainer
+
+    trainer = build_lora_trainer(
+        batch_size=4, max_grad_norm=1.0, base_model=tiny_base, lora_r=4, lora_alpha=8
+    )
+    worker_flat, worker_manifest = flatten_trainable_state(trainer.model)
+    task = CheckpointLossEvaluator(_lora_spec(tiny_base))._eval_task()
+    assert task.manifest == worker_manifest
+    assert task.base_vector == worker_flat
+
+
+def test_lora_zero_delta_evaluates_to_zero_milli(tiny_base):
+    spec = _lora_spec(tiny_base)
+    evaluator = CheckpointLossEvaluator(spec)
+    total = evaluator._eval_task().manifest.total
+    zeros = [0.0] * total
+    assert evaluator.evaluate(_checkpoint(zeros, zeros, model="lora")) == (
+        0,
+        evaluator.spec.hash(),
+    )
+
+
+def test_lora_trained_adapter_reports_positive_delta(tiny_base):
+    from flchain_fl.model_vector import flatten_trainable_state
+    from flchain_fl.model_zoo import build_lora_trainer
+
+    evaluator = CheckpointLossEvaluator(_lora_spec(tiny_base, num_samples=64))
+    task = evaluator._eval_task()
+    # The tiny random base starts at ~ln(vocab) loss; the default 5e-4 lr
+    # moves it by <1 milli, so train hard enough for a robust signal.
+    trainer = build_lora_trainer(
+        batch_size=8,
+        max_grad_norm=5.0,
+        base_model=tiny_base,
+        lora_r=4,
+        lora_alpha=8,
+        learning_rate=0.05,
+    )
+    trainer.train_steps(150)  # genuinely reduces loss on the synthetic task
+    trained_flat, _ = flatten_trainable_state(trainer.model)
+    accumulated = [
+        trained_flat[i] - task.base_vector[i] for i in range(task.manifest.total)
+    ]
+    result = evaluator.evaluate(
+        _checkpoint(accumulated, list(accumulated), model="lora")
+    )
+    assert result is not None
+    milli, vset = result
+    assert milli > 0
+    assert vset == evaluator.spec.hash()
 
 
 def test_end_to_end_verifier_reports_real_loss(tmp_path):
