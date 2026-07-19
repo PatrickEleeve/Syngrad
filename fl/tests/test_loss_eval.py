@@ -1,0 +1,207 @@
+"""Checkpoint loss evaluation (spec 14 data plane). Torch-gated."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from flchain_fl.da_checkpoint import RoundCheckpoint
+from flchain_fl.loss_eval import (
+    CheckpointLossEvaluator,
+    ValidationSetSpec,
+)
+from flchain_fl.model_vector import flatten_state
+
+
+def _demo_spec(num_samples: int = 128, seed: int = 1337) -> ValidationSetSpec:
+    return ValidationSetSpec(model="demo", seed=seed, num_samples=num_samples)
+
+
+def _checkpoint(accumulated, round_delta, model="demo") -> RoundCheckpoint:
+    return RoundCheckpoint(
+        task_id=0,
+        epoch=1,
+        checkpoint_cid="cid",
+        rounds_aggregated=1,
+        vector_length=len(accumulated),
+        model=model,
+        accumulated_delta=accumulated,
+        round_delta=round_delta,
+    )
+
+
+def test_validation_set_hash_pins_the_canonical_descriptor():
+    digest = _demo_spec().hash()
+    assert len(digest) == 32
+    assert digest == _demo_spec().hash()  # deterministic
+    assert digest != ValidationSetSpec("demo", 1338, 128).hash()
+    assert digest != ValidationSetSpec("mnist-cnn", 1337, 128).hash()
+    assert digest != ValidationSetSpec("demo", 1337, 129).hash()
+
+
+def test_demo_eval_base_matches_worker_initial_model():
+    # The evaluator's deterministic init must be byte-for-byte the worker's
+    # (same manual_seed(0) draw sequence, same parameter names/layout) —
+    # otherwise the base+delta reconstruction evaluates the wrong model.
+    from flchain_fl.worker import build_demo_trainer
+
+    trainer = build_demo_trainer(batch_size=16, max_grad_norm=1.0)
+    worker_flat, worker_manifest = flatten_state(trainer.model.state_dict())
+
+    task = CheckpointLossEvaluator(_demo_spec())._eval_task()
+    assert task.manifest == worker_manifest
+    assert task.base_vector == worker_flat
+
+
+def test_zero_delta_evaluates_to_zero_milli():
+    spec = _demo_spec()
+    evaluator = CheckpointLossEvaluator(spec)
+    total = evaluator._eval_task().manifest.total
+    result = evaluator.evaluate(_checkpoint([0.0] * total, [0.0] * total))
+    assert result == (0, spec.hash())
+
+
+def test_improving_round_reports_positive_delta():
+    evaluator = CheckpointLossEvaluator(_demo_spec())
+    task = evaluator._eval_task()
+    # Reconstruct the demo ground truth (same draw sequence as the worker),
+    # then propose the exact solution: previous = random init, proposed =
+    # true weights -> validation loss must drop.
+    torch.manual_seed(0)
+    _ = torch.randn(128, 8)
+    true_weight = torch.randn(8, 1)
+    target_flat, target_manifest = flatten_state(
+        {"linear.weight": true_weight.T.contiguous(), "linear.bias": torch.zeros(1)}
+    )
+    assert target_manifest == task.manifest
+    accumulated = [
+        target_flat[i] - task.base_vector[i] for i in range(task.manifest.total)
+    ]
+    result = evaluator.evaluate(_checkpoint(accumulated, list(accumulated)))
+    assert result is not None
+    milli, vset = result
+    assert milli > 0
+    assert vset == evaluator.spec.hash()
+
+
+def test_family_mismatch_and_v1_checkpoints_return_none():
+    evaluator = CheckpointLossEvaluator(_demo_spec())
+    total = evaluator._eval_task().manifest.total
+    zeros = [0.0] * total
+    assert evaluator.evaluate(_checkpoint(zeros, zeros, model="mnist-cnn")) is None
+    v1 = RoundCheckpoint(
+        task_id=0, epoch=1, checkpoint_cid="cid", rounds_aggregated=1, vector_length=0
+    )
+    assert evaluator.evaluate(v1) is None
+
+
+def test_vector_shorter_than_model_returns_none():
+    evaluator = CheckpointLossEvaluator(_demo_spec())
+    assert evaluator.evaluate(_checkpoint([0.0], [0.0])) is None
+
+
+def test_mnist_eval_zero_delta_is_zero():
+    spec = ValidationSetSpec(model="mnist-cnn", seed=7, num_samples=64)
+    evaluator = CheckpointLossEvaluator(spec)
+    total = evaluator._eval_task().manifest.total
+    zeros = [0.0] * total
+    assert evaluator.evaluate(_checkpoint(zeros, zeros, model="mnist-cnn")) == (
+        0,
+        spec.hash(),
+    )
+
+
+def test_from_env_gating():
+    assert CheckpointLossEvaluator.from_env({}) is None
+    evaluator = CheckpointLossEvaluator.from_env(
+        {
+            "VERIFIER_EVAL_MODEL": "demo",
+            "VERIFIER_EVAL_SEED": "5",
+            "VERIFIER_EVAL_SAMPLES": "32",
+        }
+    )
+    assert evaluator is not None
+    assert evaluator.spec == ValidationSetSpec("demo", 5, 32)
+
+
+def test_unsupported_family_rejected():
+    with pytest.raises(ValueError, match="unsupported eval model family"):
+        CheckpointLossEvaluator(ValidationSetSpec("lora", 0, 16))
+
+
+def test_end_to_end_verifier_reports_real_loss(tmp_path):
+    """Full slice: v2 DA checkpoint published -> verifier fetches through the
+    manifest hash chain -> real evaluator -> report_round_loss on-chain."""
+    from flchain_fl.chain_client import InMemoryChainClient
+    from flchain_fl.da_manifest import build_round_manifest
+    from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
+    from flchain_fl.verifier import (
+        DAFetcher,
+        RoundVerifier,
+        participant_root_from_accounts,
+    )
+
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32)
+    client.bond_aggregator()
+    client.crank_round(0)
+    client.close_commits(0)
+    client.finalize_seed(0)
+    client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
+    client.close_openings(0)
+    sketch_hash = aggregate_sketch_hash([wrap_i128(3), wrap_i128(-2)])
+
+    spec = ValidationSetSpec(model="demo", seed=99, num_samples=64)
+    evaluator = CheckpointLossEvaluator(spec)
+    task = evaluator._eval_task()
+    torch.manual_seed(0)
+    _ = torch.randn(128, 8)
+    true_weight = torch.randn(8, 1)
+    target_flat, _manifest = flatten_state(
+        {"linear.weight": true_weight.T.contiguous(), "linear.bias": torch.zeros(1)}
+    )
+    accumulated = [
+        target_flat[i] - task.base_vector[i] for i in range(task.manifest.total)
+    ]
+    state = client.get_round(0)
+    checkpoint = RoundCheckpoint(
+        task_id=0,
+        epoch=1,
+        checkpoint_cid="bafy-checkpoint",
+        rounds_aggregated=1,
+        vector_length=len(accumulated),
+        model="demo",
+        accumulated_delta=accumulated,
+        round_delta=list(accumulated),
+    )
+    manifest, objects = build_round_manifest(
+        task_id=0,
+        round_id=int(state["round_id"]),
+        attempt=int(state["attempt"]),
+        epoch=1,
+        transcript_bytes=b'{"transcript":1}',
+        checkpoint_bytes=checkpoint.to_canonical_json(),
+        checkpoint_cid="bafy-checkpoint",
+        replicas=["ipfs"],
+    )
+    for key, payload in objects.items():
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=manifest.manifest_hash(),
+    )
+
+    verifier = RoundVerifier(
+        client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)), loss_evaluator=evaluator
+    )
+    verdict = verifier.run_once()
+    assert verdict.approve is True
+    round_id = int(verdict.round_id)
+    (reported,) = client.round_loss_reports[(0, round_id)].values()
+    assert reported > 0  # loss went down: positive milli delta
+    assert client.round_loss_validation[(0, round_id)] == spec.hash()

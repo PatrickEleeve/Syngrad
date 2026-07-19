@@ -281,10 +281,33 @@ Spec 14 (M5) additions: `report_round_loss(task_id, round_id,
 loss_delta_milli, validation_set_hash)` on `SubstrateRPCClient` (committee
 signer), mirrored by `InMemoryChainClient` (dedup / window / pinned
 validation set / median into `round_outcomes[...]["loss_report"]`);
-`RoundVerifier.evaluate_loss_delta()` hook (STUB returning `None` — real
-evaluation needs the Phase 6 data plane; when overridden, an approving
+`RoundVerifier.evaluate_loss_delta()` hook (a stub returning `None` until
+the data plane landed — see below; when it yields a value, an approving
 `run_once` submits `report_round_loss` alongside its vote).
 `MIN_SUPPORTED_SPEC_VERSION` 13 → 14.
+
+Spec 14 data plane (post-M7, Python-only — no chain change): the DA
+checkpoint payload is now version 2 (`flchain_fl/da_checkpoint.py`,
+`RoundCheckpoint`): on top of the v1 metadata it carries the aggregator's
+`accumulated_delta` (global mean-delta AFTER the round; global model =
+deterministic init + accumulated delta, the pipeline-wide contract) and
+`round_delta` (post − pre), so one object pins both the proposed and the
+previous model. v1 metadata-only payloads still parse (delta fields
+`None`) and are skipped by evaluation. `RoundVerifier.evaluate_loss_delta`
+is real: it fetches `checkpoint.json` from the INDEPENDENT verifier store
+through the manifest hash chain (proposal `da_manifest_hash` → manifest
+blake2b → entry sha256/size) and delegates to the torch-optional
+`flchain_fl/loss_eval.py` evaluator (`CheckpointLossEvaluator`), enabled
+via `VERIFIER_EVAL_MODEL` (`demo`|`mnist-cnn`; unset = old stub
+behaviour), `VERIFIER_EVAL_SEED` (default 1337), `VERIFIER_EVAL_SAMPLES`
+(default 256). The reported `validation_set_hash` commits to the canonical
+validation-set DESCRIPTOR — `sha256("flchain-validation-set-v1" ‖
+canonical-JSON{family, seed, num_samples, version})` — not raw tensor
+bytes, so every committee member configured identically derives the same
+pinned hash; the chain's first-report-pins rule then rejects verifiers
+running a different validation set. Loss reporting is best-effort: any
+fetch/verify/eval failure logs `verifier_loss_eval_error` and never blocks
+the attestation vote.
 
 Spec 16 (M7) additions — crypto-parameter ceremony binding + DP hardening:
 - **Ceremony binding (Python)**: NEW module `flchain_fl/ceremony.py`
