@@ -162,6 +162,11 @@ class _FakeEvent:
         self.value = value
 
 
+class _FakeExtrinsic:
+    def __init__(self, extrinsic_hash):
+        self.extrinsic_hash = extrinsic_hash
+
+
 class _FakeKeypair:
     def __init__(self, address: str) -> None:
         self.ss58_address = address
@@ -202,6 +207,10 @@ class _FlakySubstrate:
         assert method == "engine_createBlock"
         assert params == [False, True, None]
         return {"result": {"created": True}}
+
+    def get_block(self, block_hash):
+        assert block_hash == "0xabc"
+        return {"extrinsics": [_FakeExtrinsic("0xdeadbeef")]}
 
     def get_events(self, block_hash):
         assert block_hash == "0xabc"
@@ -276,6 +285,68 @@ def test_submit_call_retries_same_extrinsic_after_transport_failure():
     assert result == "0xdeadbeef"
     assert len(substrate.submitted_extrinsics) == 2
     assert substrate.submitted_extrinsics[0] is substrate.submitted_extrinsics[1]
+
+
+class _MultiExtrinsicSubstrate:
+    """A block carrying OUR successful extrinsic (idx 0) plus a FOREIGN
+    failing one (idx 1) — the concurrent-daemon layout that used to be
+    misattributed."""
+
+    OURS = "0x" + "aa" * 32
+    FOREIGN = "0x" + "bb" * 32
+
+    def get_block(self, block_hash):
+        return {
+            "extrinsics": [
+                _FakeExtrinsic(bytes.fromhex("aa" * 32)),  # bytes form
+                _FakeExtrinsic(self.FOREIGN),  # str form
+            ]
+        }
+
+    def get_events(self, block_hash):
+        return [
+            _FakeEvent(
+                {
+                    "phase": "ApplyExtrinsic",
+                    "extrinsic_idx": 0,
+                    "module_id": "System",
+                    "event_id": "ExtrinsicSuccess",
+                    "attributes": {},
+                }
+            ),
+            _FakeEvent(
+                {
+                    "phase": "ApplyExtrinsic",
+                    "extrinsic_idx": 1,
+                    "module_id": "System",
+                    "event_id": "ExtrinsicFailed",
+                    "attributes": {
+                        "dispatch_error": {"Module": {"index": 15, "error": "0x01000000"}}
+                    },
+                }
+            ),
+        ]
+
+
+def test_assert_block_success_checks_only_our_extrinsic():
+    # Regression (found live by the three-daemon smoke): the old code took
+    # the NEWEST extrinsic in the block instead of locating ours by hash,
+    # so a foreign deterministic rejection (the operator's crank_round)
+    # landing later in the same block failed OUR successful submission.
+    client = _make_test_client(_MultiExtrinsicSubstrate())
+    client._assert_block_success("0xhead", _MultiExtrinsicSubstrate.OURS)  # no raise
+
+
+def test_assert_block_success_still_fails_our_own_failed_extrinsic():
+    client = _make_test_client(_MultiExtrinsicSubstrate())
+    with pytest.raises(ConnectionError, match="failed in block"):
+        client._assert_block_success("0xhead", _MultiExtrinsicSubstrate.FOREIGN)
+
+
+def test_assert_block_success_absent_extrinsic_keeps_scanning():
+    client = _make_test_client(_MultiExtrinsicSubstrate())
+    with pytest.raises(LookupError, match="not observed"):
+        client._assert_block_success("0xhead", "0x" + "cc" * 32)
 
 
 # === Socket-layer resilience: wedged websocket detection + reconnect ===

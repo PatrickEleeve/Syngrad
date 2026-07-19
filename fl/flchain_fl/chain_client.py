@@ -1960,6 +1960,25 @@ class SubstrateRPCClient:
             raise ConnectionError(f"Extrinsic submission failed: {exc}") from exc
 
     def _assert_block_success(self, block_hash: str, extrinsic_hash: str) -> None:
+        """Assert OUR extrinsic dispatched successfully in ``block_hash``.
+
+        The extrinsic is located BY HASH in the block body and only ITS
+        events are checked. The previous implementation assumed the newest
+        extrinsic in the block was ours (fine for a single sequential
+        driver) — with several daemons submitting concurrently, a foreign
+        failing extrinsic later in the same block (e.g. the operator's
+        deterministic ``crank_round`` rejection) was misattributed to our
+        successful call. Raises ``LookupError`` when the extrinsic is not
+        in this block (callers keep scanning subsequent blocks)."""
+        block = self._retry_rpc(
+            "get_block", lambda: self._substrate.get_block(block_hash)
+        )
+        extrinsic_idx = _find_extrinsic_index(block, extrinsic_hash)
+        if extrinsic_idx is None:
+            raise LookupError(
+                f"Extrinsic {extrinsic_hash} not observed in block {block_hash} yet"
+            )
+
         events = [
             event.value
             for event in self._retry_rpc(
@@ -1967,20 +1986,19 @@ class SubstrateRPCClient:
                 lambda: self._substrate.get_events(block_hash),
             )
         ]
-        apply_events = [
+        block_events = [
             event
             for event in events
             if event.get("phase") == "ApplyExtrinsic"
+            and int(event.get("extrinsic_idx", -1)) == extrinsic_idx
         ]
-        if not apply_events:
+        if not block_events:
+            # The extrinsic is in the block but its events are not readable
+            # yet — treat as not-observed so the caller retries.
             raise LookupError(
-                f"Extrinsic {extrinsic_hash} not observed in block {block_hash} yet"
+                f"Events for extrinsic {extrinsic_hash} not observed in "
+                f"block {block_hash} yet"
             )
-
-        extrinsic_idx = max(int(event.get("extrinsic_idx", -1)) for event in apply_events)
-        block_events = [
-            event for event in apply_events if int(event.get("extrinsic_idx", -1)) == extrinsic_idx
-        ]
 
         for event in block_events:
             if event.get("module_id") == "System" and event.get("event_id") == "ExtrinsicFailed":
@@ -2299,6 +2317,35 @@ def _verification_profile_value(value: Any) -> str:
     if normalized in {"V2", "V2_SKETCH", "V2SKETCH"}:
         return "V2Sketch"
     raise ValueError(f"unknown verification profile: {value}")
+
+
+def _normalize_extrinsic_hash(value: Any) -> str:
+    """Lowercase 0x-prefixed hex of an extrinsic hash (str or bytes form)."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "0x" + bytes(value).hex()
+    text = str(value).lower()
+    return text if text.startswith("0x") else "0x" + text
+
+
+def _find_extrinsic_index(block: Any, extrinsic_hash: str) -> int | None:
+    """Index of ``extrinsic_hash`` within a ``get_block`` result, or None.
+
+    substrate-interface exposes the hash either as an attribute on the
+    decoded extrinsic object or inside its ``.value`` dict, depending on
+    version — probe both."""
+    target = _normalize_extrinsic_hash(extrinsic_hash)
+    extrinsics = (block or {}).get("extrinsics") or []
+    for index, extrinsic in enumerate(extrinsics):
+        candidate = getattr(extrinsic, "extrinsic_hash", None)
+        if candidate is None and isinstance(extrinsic, dict):
+            candidate = extrinsic.get("extrinsic_hash")
+        if candidate is None:
+            value = getattr(extrinsic, "value", None)
+            if isinstance(value, dict):
+                candidate = value.get("extrinsic_hash")
+        if candidate is not None and _normalize_extrinsic_hash(candidate) == target:
+            return index
+    return None
 
 
 def _normalize_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:
