@@ -6,6 +6,24 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Committee-posture hardening + leader observability
+
+- **Operator dev bridge is now gated** (`scripts/auditor_settle_loop.py`):
+  `OPERATOR_UNATTESTED_FINALIZE` controls the `finalize_unattested` call —
+  with verifier sidecars attesting for real, the bridge would race the
+  committee and finalize rounds before any vote lands. Default stays ON in
+  local/dev mode (legacy single-daemon behaviour) and is OFF in
+  `FLCHAIN_DEPLOYMENT_MODE=production` (where the chain's genesis
+  `allow_unattested_finalize=false` rejects it anyway). The startup line
+  logs the effective mode; `settle_round` bookkeeping is unaffected.
+- **Leader ops metrics** (`flchain_fl/leader.py`): `RoundLeader` writes
+  `leader_rounds_proposed` (per successful `propose_aggregate`) and
+  `leader_dropped_openers` (per worker dropped at `close_openings`) to the
+  shared ops report; `scripts/monitor.py` exports them as
+  `flchain_leader_rounds_proposed_total` /
+  `flchain_leader_dropped_openers_total`. The compose `leader` service now
+  mounts the ops-report volume so the metrics actually flow.
+
 ### Round-leader daemon closes the production V2 loop
 
 Second half of removing the demo driver from the round path (the first
