@@ -2206,6 +2206,22 @@ def main() -> int:
     if hasattr(chain_client, "get_task_verification_profile"):
         task_profile = chain_client.get_task_verification_profile(config.chain.task_id)
 
+    # Spec 12 chain openings: V2.1 commitments opt into on-chain coordinate
+    # opening verification, and the round leader can only reach
+    # OpeningsVerified once workers actually submit them. The submitter
+    # retains each committed epoch's vector and opens the chain-derived
+    # coordinates when the round seed is finalized. Best-effort (the chain
+    # re-verifies everything); opt out with FLCHAIN_CHAIN_OPENINGS=0.
+    chain_openings = None
+    if task_profile == "V2Sketch" and _env_flag("FLCHAIN_CHAIN_OPENINGS", True):
+        from .chain_openings import ChainOpeningsSubmitter
+
+        chain_openings = ChainOpeningsSubmitter.for_chain(
+            chain_client,
+            config.chain.task_id,
+            sketch_dim=config.verification.sketch_dim,
+        )
+
     # Closed federated loop (docs/SOAK_M1_RESULTS.md §7.6): before each epoch,
     # pull the aggregator's accumulated global mean-delta and load
     # init + delta into the local model — the same base+delta scheme as
@@ -2330,6 +2346,22 @@ def main() -> int:
                         ),
                         flush=True,
                     )
+            if chain_openings is not None:
+                try:
+                    openings_event = chain_openings.poll()
+                    if openings_event is not None:
+                        print(json.dumps(openings_event), flush=True)
+                except Exception as exc:  # noqa: BLE001 - never fail the loop
+                    print(
+                        json.dumps(
+                            {
+                                "event": "chain_openings_error",
+                                "error": str(exc)[:200],
+                            }
+                        ),
+                        flush=True,
+                    )
+
             epoch = _resolve_round_epoch(
                 chain_client, config.chain.task_id, initial_epoch + round_index
             )
@@ -2476,6 +2508,13 @@ def main() -> int:
                         shard_index=shard_index,
                         epoch=epoch,
                     )
+
+                # Retain the committed vector BEFORE the aggregator upload:
+                # the on-chain commitment already landed inside the round
+                # processor, so the openings must be submittable even when
+                # the gRPC leg fails and this iteration aborts.
+                if chain_openings is not None and result.v2_update is not None:
+                    chain_openings.retain(epoch, result.v2_update)
 
                 if aggregator_client is not None:
                     aggregator_client.heartbeat(

@@ -253,6 +253,16 @@ hash) and `flchain_fl.sketch` helpers `derive_opening_seed` /
 `fl/tests/test_cross_lang_vectors.py` and the aggregation pallet's
 `v21_golden_vectors_match_python`.
 
+Spec 12 daemon path (post-M8, Python-only): the WORKER DAEMON now submits
+the chain openings too — `flchain_fl/chain_openings.py`
+(`ChainOpeningsSubmitter`) retains each committed epoch's vector + salts
+and opens the chain-derived coordinates once the round is
+`SeedFinalized`, once per round attempt (`DuplicateOpening` = done).
+Enabled by default for V2Sketch tasks; opt out with
+`FLCHAIN_CHAIN_OPENINGS=0`. Previously only `run_experiment.py --v2-loop`
+submitted openings, so daemon deployments could never reach
+`OpeningsVerified`.
+
 Spec 13 (M4) additions: `attest_round(task_id, proposal_hash, approve)`,
 `submit_round_challenge(task_id, evidence)`, `get_round_participants`,
 `get_round_openings`, `get_proposal_binding_hash(task_id)` (client-side
