@@ -112,6 +112,21 @@ try:  # back-to-back rounds for the smoke cadence
     print("set_round_interval:", chain.set_round_interval(task_id, 1))
 except Exception as exc:
     print(f"set_round_interval: {exc}")
+# Pre-create the worker's FlPow record NOW, while //Alice has no
+# competing daemons: the worker bootstrap only issues its (sudo-signed)
+# update_worker_record when the record is absent, so pre-creating it
+# removes the worker's ONLY //Alice-signed call — otherwise it races the
+# operator/leader/verifier nonce stream and can starve at boot.
+from substrateinterface import Keypair
+
+worker_account = Keypair.create_from_uri("//Bob").ss58_address
+try:
+    print(
+        "update_worker_record:",
+        chain.update_worker_record(worker_account=worker_account),
+    )
+except Exception as exc:
+    print(f"update_worker_record: {exc}")
 PY
 
 # 5. The three daemons + one worker.
