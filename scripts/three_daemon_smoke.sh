@@ -84,9 +84,14 @@ bash "$ROOT_DIR/scripts/local_testnet.sh" up
 
 # 3. Create the V2Sketch task (idempotent: an existing identical task is
 #    validated and accepted by deploy_task's read-back).
+# --min-steps 8: the on-chain minimum overrides the worker's LOCAL_STEPS,
+# and the default 50 steps at the default DP_SIGMA=0.8 projects a
+# per-round epsilon (~167) beyond DP_TARGET_EPSILON=100 — the worker's DP
+# policy then (correctly) refuses to train at all.
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI=//Alice \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/deploy_task.py" \
-  --rpc "$WS_URL" --task-id "$TASK_ID" --params-file "$PARAMS_FILE"
+  --rpc "$WS_URL" --task-id "$TASK_ID" --params-file "$PARAMS_FILE" \
+  --min-steps 8
 
 # 4. Bond the aggregator (leader identity) + tight round cadence.
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
