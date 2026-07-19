@@ -442,6 +442,7 @@ _M8_COUNTER_FIELDS: tuple[tuple[str, str], ...] = (
     ("flchain_aggregator_failovers_total", "aggregator_failovers"),
     ("flchain_aggregator_slashes_total", "aggregator_slashes"),
     ("flchain_sketch_mismatches_total", "sketch_mismatches"),
+    ("flchain_loss_reports_total", "loss_reports_submitted"),
     ("flchain_reward_accounting_total", "reward_accounting_total"),
     ("flchain_slash_accounting_total", "slash_accounting_total"),
 )

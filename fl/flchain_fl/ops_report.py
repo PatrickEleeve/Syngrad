@@ -30,6 +30,7 @@ COUNTER_FIELDS = frozenset(
         "aggregator_failovers",
         "aggregator_slashes",
         "sketch_mismatches",
+        "loss_reports_submitted",
         "reward_accounting_total",
         "slash_accounting_total",
     }

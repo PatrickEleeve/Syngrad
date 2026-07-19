@@ -307,7 +307,11 @@ bytes, so every committee member configured identically derives the same
 pinned hash; the chain's first-report-pins rule then rejects verifiers
 running a different validation set. Loss reporting is best-effort: any
 fetch/verify/eval failure logs `verifier_loss_eval_error` and never blocks
-the attestation vote.
+the attestation vote. The publish side is the shared
+`flchain_fl/da_publisher.py` (`publish_round_da` / `build_round_checkpoint`
+— used by `run_experiment.py`, reusable by a leader daemon), and a
+successful report increments the `loss_reports_submitted` ops counter
+(exported by `scripts/monitor.py` as `flchain_loss_reports_total`).
 
 Spec 16 (M7) additions — crypto-parameter ceremony binding + DP hardening:
 - **Ceremony binding (Python)**: NEW module `flchain_fl/ceremony.py`

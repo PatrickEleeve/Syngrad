@@ -192,6 +192,7 @@ def test_render_exports_m8_ops_report_metrics(tmp_path):
                     "aggregator_failovers": 3,
                     "aggregator_slashes": 1,
                     "sketch_mismatches": 0,
+                    "loss_reports_submitted": 6,
                     "reward_accounting_total": 987,
                     "slash_accounting_total": 12,
                     "attestation_participation_ratio": 0.83,
@@ -218,6 +219,7 @@ def test_render_exports_m8_ops_report_metrics(tmp_path):
     assert "flchain_round_challenges_total 1" in rendered
     assert "flchain_aggregator_failovers_total 3" in rendered
     assert "flchain_aggregator_slashes_total 1" in rendered
+    assert "flchain_loss_reports_total 6" in rendered
     assert "flchain_reward_accounting_total 987" in rendered
     assert "flchain_slash_accounting_total 12" in rendered
     # Gauges.

@@ -423,6 +423,13 @@ services:
       VERIFIER_DA_BACKEND: ${VERIFIER_DA_BACKEND:-}
       VERIFIER_DA_URL: ${VERIFIER_DA_URL:-}
       VERIFIER_DA_DIR: ${VERIFIER_DA_DIR:-}
+      # --- Spec 14 loss reporting (OPTIONAL; needs the independent DA store
+      # above). The worker image ships CPU torch, so setting the model family
+      # is enough: an approving pass evaluates the round's v2 DA checkpoint
+      # on the fixed validation set and submits report_round_loss.
+      VERIFIER_EVAL_MODEL: ${VERIFIER_EVAL_MODEL:-}
+      VERIFIER_EVAL_SEED: ${VERIFIER_EVAL_SEED:-1337}
+      VERIFIER_EVAL_SAMPLES: ${VERIFIER_EVAL_SAMPLES:-256}
       FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
       # --- M6 DA verification (INDEPENDENT store — never the aggregator's
       # own copy). When set, an unverifiable DA layer makes the verifier
