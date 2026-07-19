@@ -6,6 +6,49 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Three-daemon smoke PASSED on a real local chain — live-found fixes
+
+`scripts/three_daemon_smoke.sh` (release node, real gRPC aggregator,
+worker + leader + verifier + operator daemons, unattested dev bridge
+OFF) drives a full production V2 round with zero `run_experiment`
+involvement: worker trains (DP-SGD, VSS proof, on-chain commit, chunked
+vector upload, spec-12 chain openings — 9 coordinates), leader closes
+commits/seed/openings, publishes the DA object set and proposes with the
+real manifest hash, the verifier approves with `sketch`/`participant_root`/
+`da` all ok and reports **+7136 milli** committee loss on-chain, the
+round Finalizes via attestation and round 2 starts by itself (epoch
+advanced through round finalization; worker round-2 loss 3.97 → 0.21 —
+the closed-loop global pull genuinely learns).
+
+Reaching PASS surfaced and fixed real product bugs the in-memory tests
+could not see:
+
+- **`_assert_block_success` misattribution** (`chain_client.py`): the
+  block-success check took the NEWEST extrinsic in the block instead of
+  locating ours by hash — under concurrent daemons a foreign
+  deterministic rejection killed our successful submission. Now located
+  by raw `chain_getBlock` + local blake2b-256 (all wire shapes:
+  int-list / bytes / hex), events checked for OUR index only.
+- **Fresh-nonce resubmission**: shared-signer daemons can replace each
+  other's transactions in the pool; `_submit_call` now rebuilds with a
+  fresh nonce on never-executed failures (inclusion timeout, temporary
+  ban, outdated/priority) and never retries executed dispatch failures.
+- **scale-info BoundedVec wrapping** (`submit_openings`): the runtime
+  metadata renders the openings/salt/siblings BoundedVecs as 1-field
+  composites scalecodec doesn't special-case — each needs an extra list
+  nesting (plain-encoding fallback kept for older metadata).
+- **Worker epoch crank gated to V1** (`worker.py`): the daemon cranked
+  `FlPow.advance_task_epoch` after every round; for V2Sketch tasks this
+  ran the task epoch ahead of the live round and stranded rounds in
+  Open (previously masked by the operator dev bridge).
+- **Worker V2 data plane completed** (`worker.py`): the daemon never
+  uploaded the chunked vector nor the delayed-seed sketch opening
+  (only `run_experiment` did), so no aggregator round ever finalized;
+  new `_submit_v2_data_plane` runs phases 2-3 after the masked gradient.
+- **Leader identity across ss58 prefixes** (`leader.py`): the round
+  leader is rendered in the runtime's ss58 prefix, the client in its
+  default — `_same_account` now compares decoded public keys.
+
 ### lora family checkpoint loss evaluation
 
 Closes the "lora deferred" gap in the verifier's loss evaluator
