@@ -6,6 +6,35 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Worker daemon submits spec-12 chain openings
+
+First half of closing the production V2 round loop (the demo driver was
+the only thing submitting on-chain coordinate openings, so daemon
+deployments could never reach `OpeningsVerified` — a round leader had
+nothing to close over).
+
+- **`flchain_fl/chain_openings.py`** (new): `ChainOpeningsSubmitter`
+  retains each committed epoch's quantized vector + salts (the exact
+  leaves under the on-chain `update_root`) and, whenever the task's
+  aggregation round sits in `SeedFinalized` for a retained epoch, derives
+  the chain-side signed coordinates (`derive_opening_seed(seed,
+  RoundContext::hash)` → `derive_signed_coordinates`) and submits the
+  Merkle-proved openings with the worker's own signer — once per round
+  attempt (a timed-out attempt re-finalizes a NEW seed, so a new attempt
+  resubmits). `DuplicateOpening` (e.g. a restarted worker) marks the
+  attempt done. Import-light; requires the client's spec-12 surface
+  (`get_round_context_hash` etc.), silently disabled otherwise.
+- **Worker daemon wiring**: V2Sketch tasks construct the submitter
+  (opt out with `FLCHAIN_CHAIN_OPENINGS=0`), retain the committed vector
+  right after the round processor (BEFORE the aggregator gRPC leg, so a
+  failed upload never loses the openings), and poll once per loop pass —
+  including idle passes, since the leader finalizes the seed on its own
+  clock. Events: `chain_openings_submitted` / `chain_openings_error`.
+
+The second half — a leader loop driving
+`close_commits`/`finalize_seed`/`close_openings`/`propose_aggregate` with
+the shared DA publisher — is the next slice.
+
 ### Verifier loss evaluation: deployment surface
 
 Follow-up to the spec-14 data plane below — makes the loss-report path
