@@ -134,17 +134,19 @@ start_daemon operator \
   OPERATOR_INTERVAL_SECONDS=5 OPERATOR_UNATTESTED_FINALIZE=0 \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/auditor_settle_loop.py"
 
-# DP_SIGMA=2.0: the fl-pow adaptive difficulty (CurrentDifficultyK,
-# genesis 50) overrides both LOCAL_STEPS and the task min-steps, and 50
-# steps at the default sigma 0.8 projects epsilon ~167 > target 100 (the
-# DP policy then refuses to train). Epsilon scales ~1/sigma^2, so 2.0
-# projects ~27 per round — several rounds fit the budget.
+# DP_TARGET_EPSILON=1000 (dev-only): the fl-pow adaptive difficulty
+# (CurrentDifficultyK, genesis 50) overrides both LOCAL_STEPS and the task
+# min-steps, and 50 steps at the default sigma 0.8 projects epsilon ~167
+# per round — beyond the default 100 budget before the FIRST round. Keep
+# the default sigma (larger sigmas inflate the DP noise past the tiny demo
+# VSS secret range — observed live as "quantized gradient norm exceeds
+# VSS range") and raise the smoke budget to fit a handful of rounds.
 start_daemon worker-smoke \
   CHAIN_BACKEND=substrate CHAIN_RPC_URL="$WS_URL" \
   CHAIN_SIGNER_URI=//Bob CHAIN_SUDO_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
   CHAIN_AUTO_SEAL=0 TASK_ID="$TASK_ID" USE_RUST_VSS=1 \
   AGGREGATOR_URL="$AGGREGATOR_URL" WORKER_ID=smoke-worker \
-  LOCAL_STEPS=8 DP_SIGMA=2.0 MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
+  LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
   "$PYTHON_BIN" -m flchain_fl.worker
 
 # 6. Poll the chain for the success criteria.
