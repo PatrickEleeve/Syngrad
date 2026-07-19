@@ -1970,8 +1970,12 @@ class SubstrateRPCClient:
         deterministic ``crank_round`` rejection) was misattributed to our
         successful call. Raises ``LookupError`` when the extrinsic is not
         in this block (callers keep scanning subsequent blocks)."""
+        # Raw RPC + local blake2b-256 of each raw extrinsic (the Substrate
+        # extrinsic-hash definition): version-proof, no metadata decode of
+        # foreign extrinsics.
         block = self._retry_rpc(
-            "get_block", lambda: self._substrate.get_block(block_hash)
+            "chain_getBlock",
+            lambda: self._substrate.rpc_request("chain_getBlock", [block_hash]),
         )
         extrinsic_idx = _find_extrinsic_index(block, extrinsic_hash)
         if extrinsic_idx is None:
@@ -2327,23 +2331,24 @@ def _normalize_extrinsic_hash(value: Any) -> str:
     return text if text.startswith("0x") else "0x" + text
 
 
-def _find_extrinsic_index(block: Any, extrinsic_hash: str) -> int | None:
-    """Index of ``extrinsic_hash`` within a ``get_block`` result, or None.
+def _find_extrinsic_index(block_rpc: Any, extrinsic_hash: str) -> int | None:
+    """Index of ``extrinsic_hash`` within a raw ``chain_getBlock`` result.
 
-    substrate-interface exposes the hash either as an attribute on the
-    decoded extrinsic object or inside its ``.value`` dict, depending on
-    version — probe both."""
+    Each raw extrinsic hex is hashed locally (blake2b-256 over the encoded
+    bytes — the Substrate extrinsic-hash definition, the same value
+    ``submit_extrinsic`` receipts report) and compared; ``None`` when the
+    hash is not in the block."""
     target = _normalize_extrinsic_hash(extrinsic_hash)
-    extrinsics = (block or {}).get("extrinsics") or []
-    for index, extrinsic in enumerate(extrinsics):
-        candidate = getattr(extrinsic, "extrinsic_hash", None)
-        if candidate is None and isinstance(extrinsic, dict):
-            candidate = extrinsic.get("extrinsic_hash")
-        if candidate is None:
-            value = getattr(extrinsic, "value", None)
-            if isinstance(value, dict):
-                candidate = value.get("extrinsic_hash")
-        if candidate is not None and _normalize_extrinsic_hash(candidate) == target:
+    result = (block_rpc or {}).get("result") or {}
+    extrinsics = ((result.get("block") or {}).get("extrinsics")) or []
+    for index, raw in enumerate(extrinsics):
+        text = str(raw)
+        try:
+            data = bytes.fromhex(text[2:] if text.startswith("0x") else text)
+        except ValueError:
+            continue
+        digest = "0x" + hashlib.blake2b(data, digest_size=32).hexdigest()
+        if digest == target:
             return index
     return None
 

@@ -162,9 +162,13 @@ class _FakeEvent:
         self.value = value
 
 
-class _FakeExtrinsic:
-    def __init__(self, extrinsic_hash):
-        self.extrinsic_hash = extrinsic_hash
+def _extrinsic_hash_of(raw_hex: str) -> str:
+    """blake2b-256 of the raw encoded extrinsic — the receipt hash."""
+    import hashlib
+
+    return "0x" + hashlib.blake2b(
+        bytes.fromhex(raw_hex.removeprefix("0x")), digest_size=32
+    ).hexdigest()
 
 
 class _FakeKeypair:
@@ -196,21 +200,22 @@ class _FlakySubstrate:
     def create_signed_extrinsic(self, *, call, keypair, nonce):
         return {"call": call, "keypair": keypair.ss58_address, "nonce": nonce}
 
+    RAW_EXTRINSIC = "0xdeadbeef"
+
     def submit_extrinsic(self, extrinsic, wait_for_inclusion=False):
         self.submitted_extrinsics.append(extrinsic)
         if self.submit_failures > 0:
             self.submit_failures -= 1
             raise RuntimeError("temporary submit failure")
-        return _FakeReceipt("0xdeadbeef")
+        return _FakeReceipt(_extrinsic_hash_of(self.RAW_EXTRINSIC))
 
     def rpc_request(self, method, params):
+        if method == "chain_getBlock":
+            assert params == ["0xabc"]
+            return {"result": {"block": {"extrinsics": [self.RAW_EXTRINSIC]}}}
         assert method == "engine_createBlock"
         assert params == [False, True, None]
         return {"result": {"created": True}}
-
-    def get_block(self, block_hash):
-        assert block_hash == "0xabc"
-        return {"extrinsics": [_FakeExtrinsic("0xdeadbeef")]}
 
     def get_events(self, block_hash):
         assert block_hash == "0xabc"
@@ -282,7 +287,7 @@ def test_submit_call_retries_same_extrinsic_after_transport_failure():
 
     result = client._submit_call({"module": "FlPow"}, keypair=client._signer)
 
-    assert result == "0xdeadbeef"
+    assert result == _extrinsic_hash_of(_FlakySubstrate.RAW_EXTRINSIC)
     assert len(substrate.submitted_extrinsics) == 2
     assert substrate.submitted_extrinsics[0] is substrate.submitted_extrinsics[1]
 
@@ -292,15 +297,15 @@ class _MultiExtrinsicSubstrate:
     failing one (idx 1) — the concurrent-daemon layout that used to be
     misattributed."""
 
-    OURS = "0x" + "aa" * 32
-    FOREIGN = "0x" + "bb" * 32
+    RAW_OURS = "0xaaaa"
+    RAW_FOREIGN = "0xbbbb"
+    OURS = _extrinsic_hash_of(RAW_OURS)
+    FOREIGN = _extrinsic_hash_of(RAW_FOREIGN)
 
-    def get_block(self, block_hash):
+    def rpc_request(self, method, params):
+        assert method == "chain_getBlock"
         return {
-            "extrinsics": [
-                _FakeExtrinsic(bytes.fromhex("aa" * 32)),  # bytes form
-                _FakeExtrinsic(self.FOREIGN),  # str form
-            ]
+            "result": {"block": {"extrinsics": [self.RAW_OURS, self.RAW_FOREIGN]}}
         }
 
     def get_events(self, block_hash):
