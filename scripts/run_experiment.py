@@ -467,14 +467,15 @@ def _publish_round_da(
     it carries the accumulated global delta after this round plus this
     round's contribution (post − ``previous_delta``), so a verifier can
     rebuild both models and evaluate the round's validation-loss delta from
-    this one object.
+    this one object. The publish itself is the shared
+    ``da_publisher.publish_round_da`` routine (same byte layout as any
+    future leader daemon).
 
     Returns 32 zero bytes when no object store is configured (the proposal
     then commits to no manifest, pre-M6 semantics)."""
     import json as _json
 
-    from flchain_fl.da_checkpoint import RoundCheckpoint
-    from flchain_fl.da_manifest import build_round_manifest
+    from flchain_fl.da_publisher import build_round_checkpoint, publish_round_da
     from flchain_fl.object_store import build_object_store
 
     try:
@@ -497,36 +498,24 @@ def _publish_round_da(
         "aggregate_sketch_hash": bytes(anchor.aggregate_sketch_hash).hex(),
         "num_workers": int(anchor.num_workers),
     }
-    accumulated = [float(x) for x in snapshot.accumulated_delta]
-    prev = [float(x) for x in (previous_delta or [])]
-    if len(prev) < len(accumulated):
-        prev.extend([0.0] * (len(accumulated) - len(prev)))
-    checkpoint = RoundCheckpoint(
+    checkpoint = build_round_checkpoint(
         task_id=int(task_id),
         epoch=int(epoch),
         checkpoint_cid=checkpoint_cid,
         rounds_aggregated=int(snapshot.rounds_aggregated),
-        vector_length=len(accumulated),
         model="demo",
-        accumulated_delta=accumulated,
-        round_delta=[accumulated[i] - prev[i] for i in range(len(accumulated))],
+        accumulated_delta=list(snapshot.accumulated_delta),
+        previous_delta=previous_delta,
     )
-    encode = lambda obj: _json.dumps(  # noqa: E731 - canonical JSON bytes
-        obj, sort_keys=True, separators=(",", ":")
-    ).encode()
-    manifest, objects = build_round_manifest(
+    _manifest, digest = publish_round_da(
+        store,
         task_id=int(task_id),
         round_id=round_id,
         attempt=attempt,
         epoch=int(epoch),
-        transcript_bytes=encode(transcript),
-        checkpoint_bytes=checkpoint.to_canonical_json(),
-        checkpoint_cid=checkpoint_cid,
-        replicas=[getattr(store, "label", "localdir")],
+        transcript=transcript,
+        checkpoint=checkpoint,
     )
-    for key, payload in objects.items():
-        store.put(key, payload)
-    digest = manifest.manifest_hash()
     print(
         _json.dumps(
             {"da_published": round_id, "manifest_hash": digest.hex()}

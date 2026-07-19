@@ -452,6 +452,8 @@ class RoundVerifier:
                     # Deterministic rejections (duplicate report, window
                     # closed after a race) are expected and non-fatal.
                     pass
+                else:
+                    self._ops_report.increment("loss_reports_submitted")
         self._voted.add(key)
         # Bounded memory across long runs.
         if len(self._voted) > 1024:

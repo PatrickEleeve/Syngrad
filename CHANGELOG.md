@@ -6,6 +6,29 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Verifier loss evaluation: deployment surface
+
+Follow-up to the spec-14 data plane below — makes the loss-report path
+deployable and observable outside the demo driver.
+
+- **Shared DA round publisher** (`flchain_fl/da_publisher.py`): the round
+  DA publish routine (transcript + v2 checkpoint + manifest, canonical
+  bytes, replica label from the store) is extracted out of
+  `run_experiment.py` into `publish_round_da` /
+  `build_round_checkpoint` (zero-pads a grown tracked vector, rejects a
+  shrunk one), so any future aggregator-leader daemon publishes the
+  byte-identical object set the verifier sidecar fetches. The experiment
+  script now delegates. Cross-module contract test: published objects →
+  verifier DA dimension "ok" → evaluator → `report_round_loss`.
+- **Loss-report ops metric**: the verifier increments
+  `loss_reports_submitted` in its ops report after a successful
+  `report_round_loss`; `scripts/monitor.py` exports it as the
+  `flchain_loss_reports_total` counter (M8 metric set).
+- **Compose wiring**: the `verifier` service passes
+  `VERIFIER_EVAL_MODEL` / `VERIFIER_EVAL_SEED` / `VERIFIER_EVAL_SAMPLES`
+  through (worker image already ships CPU torch), so enabling committee
+  loss reporting is a one-variable deployment change.
+
 ### Verifier real loss evaluation (spec 14 data plane)
 
 Fills the `RoundVerifier.evaluate_loss_delta()` stub — the last unwired

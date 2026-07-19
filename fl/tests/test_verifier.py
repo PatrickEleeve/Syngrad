@@ -450,6 +450,40 @@ def test_verifier_eval_skips_v1_metadata_checkpoint(tmp_path):
     assert seen.accumulated_delta is None
 
 
+def test_verifier_loss_report_writes_ops_metric(tmp_path):
+    from flchain_fl.verifier import DAFetcher
+
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    manifest = _publish_da_with_checkpoint(
+        tmp_path,
+        0,
+        int(state["round_id"]),
+        int(state["attempt"]),
+        _v2_checkpoint_bytes([1.0], [1.0]),
+    )
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=manifest.manifest_hash(),
+    )
+    report_path = tmp_path / "ops.json"
+    verifier = RoundVerifier(
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        ops_report=OpsReportWriter(report_path, "verifier"),
+        loss_evaluator=_RecordingEvaluator(),
+    )
+    assert verifier.run_once().approve is True
+    summary = json.loads(report_path.read_text(encoding="utf-8"))["summary"]
+    assert summary["loss_reports_submitted"] == 1
+
+
 def test_verifier_eval_without_da_store_returns_none():
     client = InMemoryChainClient()
     sketch_hash = _drive_to_openings_verified(client)
