@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Three-daemon V2 round smoke — the production round path with NO
+# run_experiment involvement:
+#
+#   node + aggregator          (scripts/local_testnet.sh up)
+#   worker daemon              commits, uploads, submits spec-12 openings
+#   leader daemon              close_commits/finalize_seed/close_openings,
+#                              publishes the round DA objects, proposes
+#   verifier daemon            attests (committee of 1 on the dev chain),
+#                              evaluates the v2 DA checkpoint, reports loss
+#   operator daemon            cranks rounds + settles; the unattested dev
+#                              bridge is OFF, so any finalization observed
+#                              MUST have come from committee attestation
+#
+# Success criteria (polled from chain storage):
+#   1. Aggregation.CanonicalCheckpoint(task) is set (a round Finalized —
+#      by construction via attest_round, the bridge is disabled), and
+#   2. Aggregation.RoundLossReports(task, round) is non-empty (the
+#      verifier's checkpoint loss evaluation landed on-chain).
+#
+# Local-only helper: dev keys, --alice, one machine. Not for production.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+RUN_DIR="${FLCHAIN_RUN_DIR:-$ROOT_DIR/.run/flchain}"
+PID_DIR="$RUN_DIR/pids"
+LOG_DIR="$RUN_DIR/logs"
+DA_DIR="$RUN_DIR/da"
+mkdir -p "$PID_DIR" "$LOG_DIR" "$DA_DIR"
+export PYTHONPATH="$ROOT_DIR/fl${PYTHONPATH:+:$PYTHONPATH}"
+
+PYTHON_BIN="${FLCHAIN_PYTHON:-python3}"
+WS_URL="${NODE_RPC_WS_URL:-ws://127.0.0.1:9944}"
+AGGREGATOR_URL="${AGGREGATOR_URL:-127.0.0.1:8080}"
+TASK_ID="${TASK_ID:-0}"
+TIMEOUT_SECONDS="${SMOKE_TIMEOUT_SECONDS:-420}"
+
+# start_daemon <name> [VAR=value…] <command…> — VAR=value pairs first, then
+# the command (env(1) semantics: the first non-assignment token is the
+# program to run).
+start_daemon() {
+  local name="$1"
+  shift
+  if [[ -f "$PID_DIR/$name.pid" ]] && kill -0 "$(cat "$PID_DIR/$name.pid")" 2>/dev/null; then
+    echo "$name already running (pid $(cat "$PID_DIR/$name.pid"))"
+    return 0
+  fi
+  (
+    cd "$ROOT_DIR"
+    nohup env "$@" >"$LOG_DIR/$name.log" 2>&1 &
+    echo $! >"$PID_DIR/$name.pid"
+  )
+  echo "$name started (pid $(cat "$PID_DIR/$name.pid"))"
+}
+
+stop_all() {
+  for name in leader verifier operator worker-smoke; do
+    if [[ -f "$PID_DIR/$name.pid" ]]; then
+      kill "$(cat "$PID_DIR/$name.pid")" 2>/dev/null || true
+      rm -f "$PID_DIR/$name.pid"
+    fi
+  done
+  bash "$ROOT_DIR/scripts/local_testnet.sh" down || true
+}
+
+if [[ "${1:-}" == "down" ]]; then
+  stop_all
+  exit 0
+fi
+
+# 1. Node + aggregator via the existing harness.
+bash "$ROOT_DIR/scripts/local_testnet.sh" up
+
+# 2. Create the V2Sketch task (idempotent: an existing identical task is
+#    validated and accepted by deploy_task's read-back).
+env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI=//Alice \
+  "$PYTHON_BIN" "$ROOT_DIR/scripts/deploy_task.py" \
+  --rpc "$WS_URL" --task-id "$TASK_ID" --insecure-demo
+
+# 3. Bond the aggregator (leader identity) + tight round cadence.
+env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
+  "$PYTHON_BIN" - <<'PY'
+import os
+from flchain_fl.chain_client import SubstrateRPCClient
+
+chain = SubstrateRPCClient(
+    os.environ["CHAIN_RPC_URL"], signer_uri="//Alice", sudo_uri="//Alice", auto_seal=False
+)
+chain.wait_until_ready()
+task_id = int(os.environ["TASK_ID"])
+try:  # already bonded on reruns
+    print("bond_aggregator:", chain.bond_aggregator())
+except Exception as exc:
+    print(f"bond_aggregator: {exc}")
+try:  # back-to-back rounds for the smoke cadence
+    print("set_round_interval:", chain.set_round_interval(task_id, 1))
+except Exception as exc:
+    print(f"set_round_interval: {exc}")
+PY
+
+# 4. The three daemons + one worker.
+start_daemon leader \
+  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
+  TASK_ID="$TASK_ID" AGGREGATOR_URL="$AGGREGATOR_URL" \
+  FLCHAIN_OBJECT_STORE=local FLCHAIN_DA_DIR="$DA_DIR" \
+  LEADER_INTERVAL_SECONDS=3 LEADER_OPENINGS_GRACE_SECONDS=30 \
+  "$PYTHON_BIN" "$ROOT_DIR/scripts/leader_loop.py"
+
+start_daemon verifier \
+  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
+  TASK_ID="$TASK_ID" VERIFIER_INTERVAL_SECONDS=3 \
+  VERIFIER_DA_DIR="$DA_DIR" VERIFIER_EVAL_MODEL=demo \
+  "$PYTHON_BIN" "$ROOT_DIR/scripts/verifier_loop.py"
+
+start_daemon operator \
+  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI=//Alice \
+  CHAIN_ALLOW_DEV_KEYS=1 TASK_ID="$TASK_ID" \
+  OPERATOR_INTERVAL_SECONDS=5 OPERATOR_UNATTESTED_FINALIZE=0 \
+  "$PYTHON_BIN" "$ROOT_DIR/scripts/auditor_settle_loop.py"
+
+start_daemon worker-smoke \
+  CHAIN_BACKEND=substrate CHAIN_RPC_URL="$WS_URL" \
+  CHAIN_SIGNER_URI=//Bob CHAIN_SUDO_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
+  CHAIN_AUTO_SEAL=0 TASK_ID="$TASK_ID" USE_RUST_VSS=1 \
+  AGGREGATOR_URL="$AGGREGATOR_URL" WORKER_ID=smoke-worker \
+  LOCAL_STEPS=8 MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
+  "$PYTHON_BIN" -m flchain_fl.worker
+
+# 5. Poll the chain for the success criteria.
+POLL_STATUS=0
+env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
+  SMOKE_TIMEOUT_SECONDS="$TIMEOUT_SECONDS" "$PYTHON_BIN" - <<'PY' || POLL_STATUS=$?
+import json
+import os
+import time
+
+from flchain_fl.chain_client import SubstrateRPCClient
+
+chain = SubstrateRPCClient(
+    os.environ["CHAIN_RPC_URL"], signer_uri="//Alice", auto_seal=False
+)
+chain.wait_until_ready()
+task_id = int(os.environ["TASK_ID"])
+deadline = time.time() + float(os.environ["SMOKE_TIMEOUT_SECONDS"])
+last = ""
+while time.time() < deadline:
+    checkpoint = chain.get_canonical_checkpoint(task_id)
+    state = chain.get_round(task_id) or {}
+    status = f"round={state.get('round_id')} phase={state.get('phase')} checkpoint={checkpoint}"
+    if status != last:
+        print(status, flush=True)
+        last = status
+    if checkpoint is not None:
+        round_id = int(checkpoint["round_id"])
+        reports = chain._query_value(
+            "Aggregation", "RoundLossReports", [task_id, round_id]
+        )
+        if reports:
+            print(
+                json.dumps(
+                    {
+                        "smoke": "PASS",
+                        "finalized_round": round_id,
+                        "loss_reports": [
+                            [str(who), int(delta)] for who, delta in list(reports)
+                        ],
+                    }
+                ),
+                flush=True,
+            )
+            raise SystemExit(0)
+    time.sleep(3)
+raise SystemExit("smoke FAILED: no attested finalization with a loss report in time")
+PY
+if [[ "$POLL_STATUS" != 0 ]]; then
+  echo "--- recent daemon logs ---"
+  for name in leader verifier operator worker-smoke aggregator node; do
+    echo "== $name =="
+    tail -n 20 "$LOG_DIR/$name.log" 2>/dev/null || true
+  done
+  exit "$POLL_STATUS"
+fi
+echo "three-daemon smoke PASSED (logs in $LOG_DIR; 'bash scripts/three_daemon_smoke.sh down' to stop)"
