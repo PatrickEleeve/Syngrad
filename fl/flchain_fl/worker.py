@@ -1944,6 +1944,54 @@ def _resolve_round_epoch(chain_client, task_id: int, fallback_epoch: int) -> int
     return fallback_epoch
 
 
+def _submit_v2_data_plane(
+    aggregator_client,
+    *,
+    worker_id: str,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    v2_update: dict[str, Any],
+    sketch_dim: int,
+    seed_timeout: float = 60.0,
+) -> None:
+    """Complete the aggregator-side V2 vector data plane for one round.
+
+    ``submit_masked_gradient`` only carries the masked NORM + commitment;
+    the vector itself travels in phases 2-3 of the round (previously only
+    driven by ``run_experiment --v2-loop``, so daemon deployments never
+    finalized an aggregator round and the leader's anchor was never
+    ready): chunked masked-vector upload, wait for the delayed shared
+    sketch seed (fixed once every registered worker's chunks landed), and
+    submit the seed-bound Merkle sketch opening. The aggregator finalizes
+    its round on the last verified opening."""
+    aggregator_client.submit_v2_vector(
+        worker_id=worker_id,
+        task_id=task_id,
+        epoch=epoch,
+        shard_index=shard_index,
+        quantized_values=v2_update["quantized_values"],
+        commitment_ref=v2_update["update_root"],
+    )
+    seed = aggregator_client.wait_for_round_sketch_seed(
+        worker_id=worker_id, task_id=task_id, epoch=epoch, timeout=seed_timeout
+    )
+    opening = build_sketch_opening(
+        worker_id=worker_id,
+        task_id=task_id,
+        epoch=epoch,
+        shard_index=shard_index,
+        quantized_values=v2_update["quantized_values"],
+        salts=v2_update["salts"],
+        update_root=v2_update["update_root"],
+        sketch_seed=seed,
+        sketch_dim=sketch_dim,
+    )
+    aggregator_client.submit_sketch_opening(
+        worker_id=worker_id, task_id=task_id, epoch=epoch, opening=opening
+    )
+
+
 def _resolve_min_local_steps(chain_client, configured_steps: int) -> int:
     """At least the chain's adaptive-difficulty minimum step count k.
 
@@ -2534,6 +2582,16 @@ def main() -> int:
                         model_hash=config.chain.model_hash,
                         v2_update=result.v2_update,
                     )
+                    if task_profile == "V2Sketch" and result.v2_update is not None:
+                        _submit_v2_data_plane(
+                            aggregator_client,
+                            worker_id=config.worker.worker_id,
+                            task_id=config.chain.task_id,
+                            epoch=epoch,
+                            shard_index=shard_index,
+                            v2_update=result.v2_update,
+                            sketch_dim=config.verification.sketch_dim,
+                        )
             except Exception as exc:  # noqa: BLE001
                 # A single round's failure must not crash the process: exiting
                 # drops the worker until docker restarts it, and the restarted

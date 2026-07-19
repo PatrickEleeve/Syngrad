@@ -172,6 +172,21 @@ def test_leader_drops_laggards_only_after_the_grace_window(tmp_path):
     assert client.get_round_participants(0) == [WORKER]
 
 
+def test_same_account_matches_across_ss58_prefixes():
+    import pytest
+
+    ss58 = pytest.importorskip("substrateinterface.utils.ss58")
+    from flchain_fl.leader import _same_account
+
+    pubkey = "d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"
+    generic = ss58.ss58_encode("0x" + pubkey, 42)  # //Alice, substrate prefix
+    polkadot = ss58.ss58_encode("0x" + pubkey, 0)  # same key, runtime prefix
+    assert generic != polkadot  # different strings...
+    assert _same_account(generic, polkadot)  # ...same account
+    other = ss58.ss58_encode("0x" + "11" * 32, 42)
+    assert not _same_account(generic, other)
+
+
 def test_leader_skips_rounds_led_by_another_aggregator(tmp_path):
     client, anchor, store, leader = _setup(tmp_path)
     _commit(client, WORKER, client.get_task_epoch(0))
