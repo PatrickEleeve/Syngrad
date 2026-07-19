@@ -304,8 +304,13 @@ class _MultiExtrinsicSubstrate:
 
     def rpc_request(self, method, params):
         assert method == "chain_getBlock"
+        # substrate-interface post-processes chain_getBlock: raw extrinsics
+        # arrive as int-byte lists on current versions (hex on older ones)
+        # — serve one of each to pin both shapes.
         return {
-            "result": {"block": {"extrinsics": [self.RAW_OURS, self.RAW_FOREIGN]}}
+            "result": {
+                "block": {"extrinsics": [[0xAA, 0xAA], self.RAW_FOREIGN]}
+            }
         }
 
     def get_events(self, block_hash):

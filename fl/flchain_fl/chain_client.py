@@ -2342,11 +2342,22 @@ def _find_extrinsic_index(block_rpc: Any, extrinsic_hash: str) -> int | None:
     result = (block_rpc or {}).get("result") or {}
     extrinsics = ((result.get("block") or {}).get("extrinsics")) or []
     for index, raw in enumerate(extrinsics):
-        text = str(raw)
-        try:
-            data = bytes.fromhex(text[2:] if text.startswith("0x") else text)
-        except ValueError:
-            continue
+        # substrate-interface post-processes chain_getBlock: depending on
+        # version the raw extrinsic arrives as a list of byte ints, bytes,
+        # or the wire-format hex string.
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            data = bytes(raw)
+        elif isinstance(raw, (list, tuple)):
+            try:
+                data = bytes(int(b) & 0xFF for b in raw)
+            except (TypeError, ValueError):
+                continue
+        else:
+            text = str(raw)
+            try:
+                data = bytes.fromhex(text[2:] if text.startswith("0x") else text)
+            except ValueError:
+                continue
         digest = "0x" + hashlib.blake2b(data, digest_size=32).hexdigest()
         if digest == target:
             return index
