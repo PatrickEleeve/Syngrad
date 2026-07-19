@@ -1433,23 +1433,46 @@ class SubstrateRPCClient:
         ``sha256(OPENING_SEED_DOMAIN ‖ round_seed ‖ RoundContext.hash(shard 0))``
         (see ``flchain_fl.sketch.derive_opening_seed``), so the indices are
         never submitted."""
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="submit_openings",
-            call_params={
+
+        def _params(wrap_bounded: bool) -> dict[str, Any]:
+            # The runtime's scale-info renders the openings BoundedVec (and
+            # the per-entry salt/siblings BoundedVecs) as 1-field composite
+            # wrappers that scalecodec does NOT special-case — each needs
+            # one extra list nesting (found live against the dev runtime).
+            # Older metadata accepts the plain form, hence the fallback.
+            entries = [
+                {
+                    "value": int(entry["value"]),
+                    "salt": (
+                        [list(bytes(entry["salt"]))]
+                        if wrap_bounded
+                        else list(bytes(entry["salt"]))
+                    ),
+                    "siblings": (
+                        [[list(_normalize_hash32(n)) for n in entry["siblings"]]]
+                        if wrap_bounded
+                        else [list(_normalize_hash32(n)) for n in entry["siblings"]]
+                    ),
+                }
+                for entry in openings
+            ]
+            return {
                 "task_id": task_id,
-                "openings": [
-                    {
-                        "value": int(entry["value"]),
-                        "salt": list(bytes(entry["salt"])),
-                        "siblings": [
-                            list(_normalize_hash32(node)) for node in entry["siblings"]
-                        ],
-                    }
-                    for entry in openings
-                ],
-            },
-        )
+                "openings": [entries] if wrap_bounded else entries,
+            }
+
+        try:
+            call = self._substrate.compose_call(
+                call_module="Aggregation",
+                call_function="submit_openings",
+                call_params=_params(True),
+            )
+        except Exception:  # noqa: BLE001 - older metadata: plain encoding
+            call = self._substrate.compose_call(
+                call_module="Aggregation",
+                call_function="submit_openings",
+                call_params=_params(False),
+            )
         return self._submit_call(call, keypair=self._signer)
 
     def close_openings(self, task_id: int, dropped: list[str] | None = None) -> str:
