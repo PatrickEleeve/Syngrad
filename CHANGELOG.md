@@ -6,6 +6,41 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Scale hardening: preflight, aggregator recovery, gzip DA checkpoints, multi-worker smoke
+
+Four deployment-readiness gaps closed in one batch:
+
+* **DP/VSS range preflight** (`FLWorker._check_dp_vss_coherence`). The
+  committed value is `min(clip(privatized_norm), C) * 2^bits` against the
+  group's `p_min`; when `C * 2^bits >= p_min` a DP noise draw —
+  deterministic per (worker, task, epoch) — overflows the range and every
+  retry of that epoch fails identically while burning DP budget (found
+  live by the three-daemon smoke). The worker now checks the triangle at
+  startup AND whenever it adopts aggregator-served params: production
+  refuses to start; dev prints a `dp_vss_range_incoherent` event with the
+  exact `max_safe_clip` so the operator can size `C` or the group.
+* **Aggregator global-model persistence** (`AGGREGATOR_STATE_FILE`,
+  default `$CHECKPOINT_PATH/v2_global_model.json`). The accumulated V2
+  global model (rounds / vector_length / delta) is atomically persisted
+  after every fold and restored on startup — previously an aggregator
+  restart silently reset the federation's model to zero, a single point
+  of failure. Corrupt or inconsistent state files are loud
+  (`aggregator_state_load_error`) but never brick startup; compose mounts
+  the file on the durable `checkpoint-data` volume.
+* **Gzip DA checkpoints.** `publish_round_da` compresses `checkpoint.json`
+  payloads above 64 KiB (`compress_threshold` arg; `mtime=0` keeps the
+  bytes — and therefore the manifest sha256 — deterministic).
+  `RoundCheckpoint.from_json` sniffs the gzip magic transparently, so
+  verifiers need no configuration and the manifest hash chain covers the
+  compressed bytes as stored. JSON delta vectors compress ~4-6x, which is
+  what keeps million-parameter dense checkpoints tractable in the DA
+  store.
+* **Multi-worker smoke.** `scripts/three_daemon_smoke.sh` now runs
+  `SMOKE_WORKERS` (default 2, up to 4) workers on distinct dev signers
+  (`//Bob`..`//Eve`), pre-creating each worker record, and the run is
+  hermetic (a stale global-model state file from a previous run is
+  removed before launch).
+
 ### transcript_root is now verifiable — all four verdict dimensions close
 
 The last unverifiable verifier dimension is real: the leader now binds

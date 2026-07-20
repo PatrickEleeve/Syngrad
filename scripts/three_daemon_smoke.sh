@@ -34,6 +34,13 @@ WS_URL="${NODE_RPC_WS_URL:-ws://127.0.0.1:9944}"
 AGGREGATOR_URL="${AGGREGATOR_URL:-127.0.0.1:8080}"
 TASK_ID="${TASK_ID:-0}"
 TIMEOUT_SECONDS="${SMOKE_TIMEOUT_SECONDS:-420}"
+# Multi-worker: distinct dev signers per worker (all endowed at genesis).
+WORKERS="${SMOKE_WORKERS:-2}"
+WORKER_SIGNERS=("//Bob" "//Charlie" "//Dave" "//Eve")
+if (( WORKERS < 1 || WORKERS > ${#WORKER_SIGNERS[@]} )); then
+  echo "SMOKE_WORKERS must be 1..${#WORKER_SIGNERS[@]}" >&2
+  exit 1
+fi
 
 # start_daemon <name> [VAR=value…] <command…> — VAR=value pairs first, then
 # the command (env(1) semantics: the first non-assignment token is the
@@ -54,7 +61,7 @@ start_daemon() {
 }
 
 stop_all() {
-  for name in leader verifier operator worker-smoke; do
+  for name in leader verifier operator worker-smoke worker-smoke-1 worker-smoke-2 worker-smoke-3 worker-smoke-4; do
     if [[ -f "$PID_DIR/$name.pid" ]]; then
       kill "$(cat "$PID_DIR/$name.pid")" 2>/dev/null || true
       rm -f "$PID_DIR/$name.pid"
@@ -79,7 +86,11 @@ if [[ ! -f "$PARAMS_FILE" ]]; then
 fi
 export FLCHAIN_PARAMS_FILE="$PARAMS_FILE"  # picked up by the aggregator
 
-# 2. Node + aggregator via the existing harness.
+# 2. Node + aggregator via the existing harness. Drop any global-model
+#    state file left by a previous run (AGGREGATOR_STATE_FILE default):
+#    the fresh chain restarts rounds from zero, and restoring a stale
+#    model would make the smoke non-hermetic.
+rm -f "${CHECKPOINT_PATH:-/tmp/flchain_checkpoints}/v2_global_model.json"
 bash "$ROOT_DIR/scripts/local_testnet.sh" up
 
 # 3. Create the V2Sketch task (idempotent: an existing identical task is
@@ -94,7 +105,10 @@ env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI=//Alice \
   --min-steps 8
 
 # 4. Bond the aggregator (leader identity) + tight round cadence.
+ACTIVE_SIGNERS=("${WORKER_SIGNERS[@]:0:$WORKERS}")
+SIGNER_LIST=$(IFS=,; echo "${ACTIVE_SIGNERS[*]}")
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
+  SMOKE_WORKER_SIGNERS="$SIGNER_LIST" \
   "$PYTHON_BIN" - <<'PY'
 import os
 from flchain_fl.chain_client import SubstrateRPCClient
@@ -112,21 +126,22 @@ try:  # back-to-back rounds for the smoke cadence
     print("set_round_interval:", chain.set_round_interval(task_id, 1))
 except Exception as exc:
     print(f"set_round_interval: {exc}")
-# Pre-create the worker's FlPow record NOW, while //Alice has no
-# competing daemons: the worker bootstrap only issues its (sudo-signed)
-# update_worker_record when the record is absent, so pre-creating it
-# removes the worker's ONLY //Alice-signed call — otherwise it races the
+# Pre-create every worker's FlPow record NOW, while //Alice has no
+# competing daemons: worker bootstrap only issues its (sudo-signed)
+# update_worker_record when the record is absent, so pre-creating them
+# removes the workers' shared-signer calls — otherwise they race the
 # operator/leader/verifier nonce stream and can starve at boot.
 from substrateinterface import Keypair
 
-worker_account = Keypair.create_from_uri("//Bob").ss58_address
-try:
-    print(
-        "update_worker_record:",
-        chain.update_worker_record(worker_account=worker_account),
-    )
-except Exception as exc:
-    print(f"update_worker_record: {exc}")
+for signer in os.environ["SMOKE_WORKER_SIGNERS"].split(","):
+    account = Keypair.create_from_uri(signer.strip()).ss58_address
+    try:
+        print(
+            f"update_worker_record[{signer}]:",
+            chain.update_worker_record(worker_account=account),
+        )
+    except Exception as exc:
+        print(f"update_worker_record[{signer}]: {exc}")
 PY
 
 # 5. The three daemons + one worker.
@@ -166,14 +181,17 @@ start_daemon operator \
 # itself is below the range threshold: overflow is STRUCTURALLY
 # impossible, no dice. Epsilon depends only on sigma, so the budget
 # math is unchanged.
-start_daemon worker-smoke \
-  CHAIN_BACKEND=substrate CHAIN_RPC_URL="$WS_URL" \
-  CHAIN_SIGNER_URI=//Bob CHAIN_SUDO_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
-  CHAIN_AUTO_SEAL=0 TASK_ID="$TASK_ID" USE_RUST_VSS=1 \
-  AGGREGATOR_URL="$AGGREGATOR_URL" WORKER_ID=smoke-worker \
-  LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_GRADIENT_NORM=0.04 \
-  MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
-  "$PYTHON_BIN" -m flchain_fl.worker
+for ((i = 1; i <= WORKERS; i++)); do
+  start_daemon "worker-smoke-$i" \
+    CHAIN_BACKEND=substrate CHAIN_RPC_URL="$WS_URL" \
+    CHAIN_SIGNER_URI="${WORKER_SIGNERS[$((i - 1))]}" \
+    CHAIN_SUDO_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
+    CHAIN_AUTO_SEAL=0 TASK_ID="$TASK_ID" USE_RUST_VSS=1 \
+    AGGREGATOR_URL="$AGGREGATOR_URL" WORKER_ID="smoke-worker-$i" \
+    LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_GRADIENT_NORM=0.04 \
+    MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
+    "$PYTHON_BIN" -m flchain_fl.worker
+done
 
 # 6. Poll the chain for the success criteria.
 POLL_STATUS=0
@@ -223,7 +241,7 @@ raise SystemExit("smoke FAILED: no attested finalization with a loss report in t
 PY
 if [[ "$POLL_STATUS" != 0 ]]; then
   echo "--- recent daemon logs ---"
-  for name in leader verifier operator worker-smoke aggregator node; do
+  for name in leader verifier operator worker-smoke-1 worker-smoke-2 aggregator node; do
     echo "== $name =="
     tail -n 20 "$LOG_DIR/$name.log" 2>/dev/null || true
   done

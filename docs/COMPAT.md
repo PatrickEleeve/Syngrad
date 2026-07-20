@@ -342,6 +342,23 @@ the attestation vote. The publish side is the shared
 successful report increments the `loss_reports_submitted` ops counter
 (exported by `scripts/monitor.py` as `flchain_loss_reports_total`).
 
+DA checkpoint encoding (Python-only, no chain change): the stored
+`checkpoint.json` object MAY be gzip bytes — `publish_round_da`
+compresses payloads above its `compress_threshold` (default 64 KiB) with
+`mtime=0` so the stored bytes are deterministic, and the manifest
+entry's sha256/size commit to the COMPRESSED bytes as stored.
+`RoundCheckpoint.from_json` sniffs the `\x1f\x8b` magic transparently,
+so any spec-14 data-plane consumer parses both encodings with no
+configuration; producers that never compress remain byte-identical to
+before. Aggregator durability: `AGGREGATOR_STATE_FILE` (default
+`$CHECKPOINT_PATH/v2_global_model.json`) persists the accumulated V2
+global model after every fold and restores it on startup; unset-able by
+setting it to an empty string. Worker preflight: startup and every
+adopted params update check `MAX_GRADIENT_NORM * 2^quantization_bits <
+p_min`; production (`FLCHAIN_DEPLOYMENT_MODE=production`) refuses to
+start on violation, dev emits a `dp_vss_range_incoherent` event carrying
+`max_safe_clip`.
+
 Spec 16 (M7) additions — crypto-parameter ceremony binding + DP hardening:
 - **Ceremony binding (Python)**: NEW module `flchain_fl/ceremony.py`
   (`build_ceremony_transcript` / `verify_ceremony_transcript` /

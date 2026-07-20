@@ -16,6 +16,7 @@ injected by the caller (``flchain_fl.object_store.build_object_store``).
 
 from __future__ import annotations
 
+import gzip
 import json
 from typing import Any
 
@@ -96,20 +97,32 @@ def publish_round_da(
     epoch: int,
     transcript: dict[str, Any],
     checkpoint: RoundCheckpoint,
+    compress_threshold: int = 65536,
 ) -> tuple[DataAvailabilityManifest, bytes]:
     """Publish one round attempt's DA object set and return
     ``(manifest, manifest_hash)`` — the hash is the value the leader binds
     on-chain via ``propose_aggregate(da_manifest_hash=...)``.
 
+    Checkpoint payloads larger than ``compress_threshold`` bytes are
+    gzip-compressed (``mtime=0`` so the bytes — and therefore the manifest
+    sha256 — stay deterministic); ``RoundCheckpoint.from_json`` sniffs the
+    gzip magic transparently, so verifiers need no configuration. JSON
+    delta vectors compress ~4-6x, which is what keeps million-parameter
+    dense checkpoints tractable in the DA store. Set the threshold
+    negative to disable.
+
     ``store`` needs ``put(key, bytes)`` and (optionally) a ``label``
     attribute used as the manifest replica label."""
+    checkpoint_bytes = checkpoint.to_canonical_json()
+    if 0 <= int(compress_threshold) < len(checkpoint_bytes):
+        checkpoint_bytes = gzip.compress(checkpoint_bytes, mtime=0)
     manifest, objects = build_round_manifest(
         task_id=int(task_id),
         round_id=int(round_id),
         attempt=int(attempt),
         epoch=int(epoch),
         transcript_bytes=canonical_json_bytes(transcript),
-        checkpoint_bytes=checkpoint.to_canonical_json(),
+        checkpoint_bytes=checkpoint_bytes,
         checkpoint_cid=checkpoint.checkpoint_cid,
         replicas=[str(getattr(store, "label", "localdir"))],
     )

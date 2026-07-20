@@ -29,6 +29,7 @@ without torch/grpc.
 
 from __future__ import annotations
 
+import gzip
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -93,6 +94,10 @@ class RoundCheckpoint:
 
     @classmethod
     def from_json(cls, data: bytes | str) -> "RoundCheckpoint":
+        # Large checkpoints are stored gzip-compressed in the DA layer
+        # (deterministic mtime=0 bytes); sniff the magic transparently.
+        if isinstance(data, (bytes, bytearray)) and bytes(data[:2]) == b"\x1f\x8b":
+            data = gzip.decompress(bytes(data))
         obj = json.loads(
             data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else data
         )
