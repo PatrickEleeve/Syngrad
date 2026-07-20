@@ -55,6 +55,13 @@ Four deployment-readiness gaps closed in one batch:
   routine `DeadlineNotReached` cranks) and humans can read the logs.
   Decoding is best-effort and never masks the underlying error.
 
+Verified live: the 2-worker smoke PASSED on the real local testnet —
+both workers on distinct chain-assigned shards (0 and 1) with zero
+round errors, round 1 finalized via committee attestation, loss report
++84 milli on-chain, the verifier verdict carrying all four dimensions
+(`da` / `participant_root` / `sketch` / `transcript_root`) `ok`, and
+the aggregator's new state file live with two folded rounds.
+
 ### transcript_root is now verifiable — all four verdict dimensions close
 
 The last unverifiable verifier dimension is real: the leader now binds
