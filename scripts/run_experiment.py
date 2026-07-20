@@ -438,9 +438,15 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
 
         # A Finalized round already advanced the training epoch; otherwise
         # fall back to the fl-pow crank (gated on this epoch's verified
-        # commitments, which the phase-1 submissions produced).
+        # commitments, which the phase-1 submissions produced). Spec 18
+        # chains REJECT the crank for V2Sketch tasks
+        # (EpochAdvanceProfileMismatch — the epoch advances only via round
+        # finalization), so the fallback is best-effort.
         if not epoch_advanced_by_round:
-            chain.advance_task_epoch(task_id)
+            try:
+                chain.advance_task_epoch(task_id)
+            except Exception as exc:
+                print(f"advance_task_epoch fallback rejected: {exc}", flush=True)
 
         previous_accumulated = [float(x) for x in snapshot.accumulated_delta]
 

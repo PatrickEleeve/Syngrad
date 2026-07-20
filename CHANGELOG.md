@@ -6,6 +6,21 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Chain hardening: advance_task_epoch profile gate — spec_version 18
+
+`FlPow.advance_task_epoch` now rejects V2Sketch tasks with the new
+(appended) `EpochAdvanceProfileMismatch` error: V2 epochs advance ONLY
+through Aggregation round finalization. The ungated crank let any signed
+origin with a current-epoch verified commitment run the task epoch ahead
+of the live round and strand it in `Open` — found live by the
+three-daemon smoke and until now only mitigated client-side (the worker
+stopped calling it for V2 tasks). The chain must not rely on client
+behaviour. No layout/index change (error appended) → spec-17/18 clients
+interoperate. `run_experiment`'s fallback crank is now best-effort
+(prints the rejection instead of dying). Pallet test: a V2Sketch task is
+rejected before the epoch-completeness check; V1 behaviour unchanged.
+Runtime `spec_version` 17 → 18.
+
 ### Three-daemon smoke PASSED on a real local chain — live-found fixes
 
 `scripts/three_daemon_smoke.sh` (release node, real gRPC aggregator,

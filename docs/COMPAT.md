@@ -3,7 +3,7 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **17** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **18** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -21,7 +21,16 @@ changes an interface listed here must update this file in the same commit.**
   `Paused` storage flag, the `set_paused(bool)` Root extrinsic (call index 13),
   the `PausedSet` event and the `Paused` error. Purely additive — new call at a
   new index, all existing calls/layouts unchanged; spec-16 clients interoperate
-  with a spec-17 chain and vice versa)
+  with a spec-17 chain and vice versa,
+  18 = advance_task_epoch profile gate: `FlPow.advance_task_epoch` rejects
+  V2Sketch tasks with the new appended `EpochAdvanceProfileMismatch` error —
+  V2 epochs advance only via Aggregation round finalization (the ungated
+  crank ran the task epoch ahead of the live round and stranded it in
+  `Open`; found live by the three-daemon smoke). No layout/index change:
+  the error is appended, so spec-17 clients interoperate — a V2Sketch
+  caller of the crank now receives a deterministic module error instead of
+  success, which the daemons no longer trigger and `run_experiment`
+  tolerates as a best-effort fallback)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
@@ -137,7 +146,7 @@ reimplementations must match byte-for-byte.
 | 3 | `register_vrf_key(key)` | signed. Spec 16 hardening: first registration records `VrfKeyRegisteredAt`; retrying the same key is idempotent, changing it is rejected (`VrfKeyAlreadyRegistered`) so a future delayed DP beacon cannot be key-ground |
 | 4 | `vote_audit(task, worker, epoch, shard, passed, score_bps)` | audit-committee member (active DPoS delegates); resolves at ceil(2c/3) |
 | 5 | `prune_verified_commitments(task, before_epoch)` | Root, or any signed after `PruneRetentionEpochs` |
-| 6 | `advance_task_epoch(task)` | any signed (gated on current-epoch verified commitment) |
+| 6 | `advance_task_epoch(task)` | any signed (gated on current-epoch verified commitment). **Spec 18**: V1Norm tasks ONLY — V2Sketch tasks reject with `EpochAdvanceProfileMismatch` (their epoch advances via Aggregation round finalization; the ungated crank ran the epoch ahead of the live round and stranded it — found live by the three-daemon smoke) |
 | 7 | `prune_audit_results(task, before_epoch)` | Root, or any signed after retention |
 
 ### Rewards (index 7)
