@@ -156,12 +156,20 @@ start_daemon operator \
 # the default sigma (larger sigmas inflate the DP noise past the tiny demo
 # VSS secret range — observed live as "quantized gradient norm exceeds
 # VSS range") and raise the smoke budget to fit a handful of rounds.
+# MAX_GRADIENT_NORM=1.0: the DP noise seed is deterministic per
+# (worker, task, epoch), so a process whose epoch-1 noise overflows the
+# tiny demo VSS range overflows on EVERY retry and burns the whole budget
+# ("quantized gradient norm exceeds VSS range", high-variance across
+# runs). Clipping at 1.0 shrinks the quantized norm an order of magnitude
+# below the demo range (epsilon depends only on sigma, so the DP budget
+# is unaffected) — deterministic headroom instead of a dice roll.
 start_daemon worker-smoke \
   CHAIN_BACKEND=substrate CHAIN_RPC_URL="$WS_URL" \
   CHAIN_SIGNER_URI=//Bob CHAIN_SUDO_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
   CHAIN_AUTO_SEAL=0 TASK_ID="$TASK_ID" USE_RUST_VSS=1 \
   AGGREGATOR_URL="$AGGREGATOR_URL" WORKER_ID=smoke-worker \
-  LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
+  LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_GRADIENT_NORM=1.0 \
+  MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
   "$PYTHON_BIN" -m flchain_fl.worker
 
 # 6. Poll the chain for the success criteria.
