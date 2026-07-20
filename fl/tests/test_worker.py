@@ -1,3 +1,5 @@
+import dataclasses
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -343,3 +345,73 @@ def test_privacy_environment_overrides_are_validated(monkeypatch):
     monkeypatch.setenv("DP_SAMPLING_RATE", "0")
     with pytest.raises(ValueError, match="DP_SAMPLING_RATE"):
         _apply_privacy_env(FLConfig())
+
+
+# === DP/VSS range-coherence preflight ====================================
+
+
+def test_dp_vss_preflight_warns_on_incoherent_config(capsys):
+    # Clip 10.0 at 32-bit quantization -> ceiling ~4.3e10 >= the default demo
+    # group's p_min (17,120,443). Dev mode constructs fine but emits the
+    # preflight event with the exact safe clip so the operator can size C
+    # before burning DP budget on doomed epochs.
+    config = FLConfig()
+    config.privacy.quantization_bits = 32
+    worker = FLWorker(config, InMemoryChainClient())
+
+    events = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{")
+    ]
+    incoherent = [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
+    assert incoherent, "expected a dp_vss_range_incoherent preflight event"
+    detail = incoherent[0]
+    assert detail["quantizer_ceiling"] >= detail["p_min"]
+    p_min = worker.params.p_min
+    assert detail["max_safe_clip"] == pytest.approx((p_min - 1) / 2**32)
+
+
+def test_dp_vss_preflight_silent_on_coherent_clip(capsys):
+    config = FLConfig()
+    config.privacy.max_gradient_norm = 0.04  # 2621 < p_min 3599
+    FLWorker(config, InMemoryChainClient())
+
+    events = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{")
+    ]
+    assert not [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
+
+
+def test_dp_vss_preflight_refuses_production_start(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    monkeypatch.setenv("FLCHAIN_DP_STATE_FILE", str(tmp_path / "dp.json"))
+    monkeypatch.setenv("FLCHAIN_VRF_SEED_FILE", str(tmp_path / "vrf-seed.bin"))
+    config = FLConfig()
+    config.privacy.quantization_bits = 32
+
+    # The coherence gate fires before the prover build, so the (also
+    # production-only) Rust-backend requirement is never reached.
+    with pytest.raises(RuntimeError, match="DP/VSS range incoherent"):
+        FLWorker(config, InMemoryChainClient())
+
+
+def test_dp_vss_preflight_reruns_on_params_update(capsys):
+    config = FLConfig()
+    config.privacy.max_gradient_norm = 0.04
+    worker = FLWorker(config, InMemoryChainClient())
+    capsys.readouterr()
+
+    # Adopting a group whose p_min is below the quantizer ceiling must
+    # re-trigger the preflight (params can arrive from the aggregator).
+    small = dataclasses.replace(PublicParams.demo((59, 61, 67, 71)), p_min=100)
+    worker.update_public_params(small)
+
+    events = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{")
+    ]
+    assert [e for e in events if e.get("event") == "dp_vss_range_incoherent"]

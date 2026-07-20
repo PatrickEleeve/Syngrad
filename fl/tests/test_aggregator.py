@@ -347,3 +347,58 @@ def test_share_key_rejects_rekey_after_masked_submission_exists():
     assert excinfo.value.code == grpc.StatusCode.ALREADY_EXISTS
     # The old key stays authoritative.
     assert service._public_keys_by_epoch[5]["worker-a"] == b"\x01" * 32
+
+
+# === Global-model state persistence (AGGREGATOR_STATE_FILE) ==============
+
+
+def test_global_model_state_persists_and_restores_across_restart(tmp_path):
+    state_file = str(tmp_path / "v2_global_model.json")
+    service = AggregatorWorkerService(state_file=state_file)
+    assert service._global_model is None  # no file yet
+
+    service._global_model = {
+        "rounds": 3,
+        "vector_length": 4,
+        "delta": [0.5, -0.25, 0.0, 1.5],
+    }
+    with service._lock:
+        service._persist_global_model_locked()
+
+    restarted = AggregatorWorkerService(state_file=state_file)
+    assert restarted._global_model == {
+        "rounds": 3,
+        "vector_length": 4,
+        "delta": [0.5, -0.25, 0.0, 1.5],
+    }
+
+
+def test_global_model_state_load_survives_corrupt_file(tmp_path):
+    state_file = tmp_path / "v2_global_model.json"
+    state_file.write_text("{not json", encoding="utf-8")
+
+    service = AggregatorWorkerService(state_file=str(state_file))
+
+    # Corrupt state is loud (aggregator_state_load_error) but never bricks
+    # startup — the aggregator starts fresh instead.
+    assert service._global_model is None
+
+
+def test_global_model_state_load_rejects_inconsistent_vector(tmp_path):
+    state_file = tmp_path / "v2_global_model.json"
+    state_file.write_text(
+        json.dumps({"rounds": 2, "vector_length": 3, "delta": [1.0]}),
+        encoding="utf-8",
+    )
+
+    service = AggregatorWorkerService(state_file=str(state_file))
+
+    assert service._global_model is None
+
+
+def test_global_model_state_disabled_without_state_file():
+    service = AggregatorWorkerService()
+    service._global_model = {"rounds": 1, "vector_length": 1, "delta": [1.0]}
+    # No state_file configured: persist is a no-op and must not raise.
+    with service._lock:
+        service._persist_global_model_locked()

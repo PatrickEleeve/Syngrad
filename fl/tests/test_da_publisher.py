@@ -127,3 +127,109 @@ def test_published_round_verifies_end_to_end_through_the_verifier(tmp_path):
     assert verdict.approve is True
     round_id = int(verdict.round_id)
     assert client.round_loss_reports[(0, round_id)] == {"in-memory-verifier": 10}
+
+
+def test_publish_round_da_gzips_large_checkpoints_transparently(tmp_path):
+    import gzip
+
+    from flchain_fl.da_checkpoint import RoundCheckpoint
+
+    store = LocalDirObjectStore(tmp_path)
+    checkpoint = _checkpoint([0.125 * i for i in range(64)])
+    manifest, _digest = publish_round_da(
+        store,
+        task_id=0,
+        round_id=3,
+        attempt=1,
+        epoch=2,
+        transcript={"round_id": 3},
+        checkpoint=checkpoint,
+        compress_threshold=0,  # force compression regardless of size
+    )
+    stored = store.get(entry_key(0, 3, 1, "checkpoint", "checkpoint.json"))
+    assert stored[:2] == b"\x1f\x8b"  # gzip magic
+    # The manifest sha256 commits to the COMPRESSED bytes the store serves.
+    entry = next(e for e in manifest.entries if e.kind == "checkpoint")
+    assert hashlib.sha256(stored).hexdigest() == entry.sha256
+    assert entry.size == len(stored)
+    # Deterministic bytes (mtime=0): republish produces the identical object.
+    assert gzip.compress(checkpoint.to_canonical_json(), mtime=0) == stored
+    # from_json sniffs the magic; the round-trip is lossless.
+    parsed = RoundCheckpoint.from_json(stored)
+    assert parsed.accumulated_delta == checkpoint.accumulated_delta
+    assert parsed.round_delta == checkpoint.round_delta
+
+
+def test_publish_round_da_negative_threshold_disables_compression(tmp_path):
+    store = LocalDirObjectStore(tmp_path)
+    checkpoint = _checkpoint([1.0, 2.0])
+    publish_round_da(
+        store,
+        task_id=0,
+        round_id=3,
+        attempt=1,
+        epoch=2,
+        transcript={"round_id": 3},
+        checkpoint=checkpoint,
+        compress_threshold=-1,
+    )
+    stored = store.get(entry_key(0, 3, 1, "checkpoint", "checkpoint.json"))
+    assert stored == checkpoint.to_canonical_json()
+
+
+def test_compressed_checkpoint_verifies_end_to_end_through_the_verifier(tmp_path):
+    """The verifier needs no configuration for gzip DA checkpoints: the
+    manifest hash chain covers the compressed bytes and from_json sniffs
+    the magic before evaluation."""
+    from flchain_fl.chain_client import InMemoryChainClient
+    from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
+    from flchain_fl.verifier import (
+        DAFetcher,
+        RoundVerifier,
+        participant_root_from_accounts,
+    )
+
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32)
+    client.bond_aggregator()
+    client.crank_round(0)
+    client.close_commits(0)
+    client.finalize_seed(0)
+    client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
+    client.close_openings(0)
+    state = client.get_round(0)
+
+    store = LocalDirObjectStore(tmp_path)
+    _manifest, digest = publish_round_da(
+        store,
+        task_id=0,
+        round_id=int(state["round_id"]),
+        attempt=int(state["attempt"]),
+        epoch=1,
+        transcript={"round_id": int(state["round_id"])},
+        checkpoint=_checkpoint([0.5, -0.25]),
+        compress_threshold=0,
+    )
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=aggregate_sketch_hash([wrap_i128(3), wrap_i128(-2)]),
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=digest,
+    )
+
+    class _Evaluator:
+        def evaluate(self, checkpoint):
+            assert checkpoint.accumulated_delta == [0.5, -0.25]
+            return (10, b"\x11" * 32)
+
+    verifier = RoundVerifier(
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=_Evaluator(),
+    )
+    verdict = verifier.run_once()
+    assert verdict.dimensions["da"] == "ok"
+    assert verdict.approve is True

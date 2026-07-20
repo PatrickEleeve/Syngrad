@@ -428,8 +428,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         receipt_signer: Any | None = None,
         max_chunks_per_worker: int = DEFAULT_MAX_CHUNKS_PER_WORKER,
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+        state_file: str | None = None,
     ) -> None:
         self.public_params = public_params or PublicParams.demo((59, 61, 67, 71))
+        #: Path the accumulated V2 global model is persisted to after every
+        #: fold (AGGREGATOR_STATE_FILE). Without it a restarted aggregator
+        #: silently resets rounds_aggregated to 0 and loses the tracked
+        #: mean delta — a single point of failure for the whole federation.
+        self._state_file = str(state_file) if state_file else None
         self.min_steps = _validate_uint_range(min_steps, "min_steps", 1, MAX_TRAIN_STEPS)
         self._secure_agg_protocol = _select_secure_agg_protocol(secure_agg_protocol)
         self._secure_aggregator = secure_aggregator or SecureAggregator(
@@ -502,8 +508,81 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._v2_unmask_streams_by_round: dict[tuple[int, int], dict[tuple[str, str], bytes]] = {}
         # One aggregator instance serves one model architecture (model_cid is
         # fixed at construction), so the accumulated global state is a single
-        # record even when on-chain tasks rotate per round.
-        self._global_model: dict[str, Any] | None = None
+        # record even when on-chain tasks rotate per round. Restored from the
+        # state file (if any) so restarts do not lose the federation's model.
+        self._global_model: dict[str, Any] | None = self._load_global_model_state()
+
+    def _load_global_model_state(self) -> dict[str, Any] | None:
+        """Best-effort reload of the accumulated V2 global model."""
+        if not self._state_file:
+            return None
+        try:
+            with open(self._state_file, encoding="utf-8") as handle:
+                raw = json.load(handle)
+            state = {
+                "rounds": int(raw["rounds"]),
+                "vector_length": int(raw["vector_length"]),
+                "delta": [float(x) for x in raw["delta"]],
+            }
+            if state["rounds"] < 0 or len(state["delta"]) != state["vector_length"]:
+                raise ValueError("inconsistent global-model state")
+        except FileNotFoundError:
+            return None
+        except Exception as exc:  # noqa: BLE001 - corrupt state must not brick startup
+            print(
+                json.dumps(
+                    {
+                        "event": "aggregator_state_load_error",
+                        "state_file": self._state_file,
+                        "error": str(exc)[:200],
+                    }
+                ),
+                flush=True,
+            )
+            return None
+        print(
+            json.dumps(
+                {
+                    "event": "aggregator_global_model_restored",
+                    "rounds": state["rounds"],
+                    "vector_length": state["vector_length"],
+                }
+            ),
+            flush=True,
+        )
+        return state
+
+    def _persist_global_model_locked(self) -> None:
+        """Atomically persist the accumulated global model (call under
+        ``self._lock`` right after a fold). Best-effort: a failed write is
+        loud but never fails the round."""
+        if not self._state_file or self._global_model is None:
+            return
+        try:
+            parent = os.path.dirname(os.path.abspath(self._state_file))
+            os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{self._state_file}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "rounds": int(self._global_model["rounds"]),
+                        "vector_length": int(self._global_model["vector_length"]),
+                        "delta": [float(x) for x in self._global_model["delta"]],
+                    },
+                    handle,
+                )
+            os.replace(tmp_path, self._state_file)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                json.dumps(
+                    {
+                        "event": "aggregator_state_persist_error",
+                        "state_file": self._state_file,
+                        "error": str(exc)[:200],
+                    }
+                ),
+                flush=True,
+            )
 
     # === M4 signed receipts ================================================
 
@@ -1457,6 +1536,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 break  # zero-padding of the last shard's window
             delta[index] += step
         self._global_model["rounds"] += 1
+        self._persist_global_model_locked()
 
         # Anchor material for the on-chain RoundRecord (Phase A of
         # docs/AGGREGATOR_DECENTRALIZATION.md) — computed before the round
@@ -2104,6 +2184,7 @@ class AggregatorGrpcServer:
         max_chunks_per_worker: int = DEFAULT_MAX_CHUNKS_PER_WORKER,
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
         object_store: Any | None = None,
+        state_file: str | None = None,
     ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to start the aggregator server")
@@ -2143,6 +2224,7 @@ class AggregatorGrpcServer:
             receipt_signer=receipt_signer,
             max_chunks_per_worker=max_chunks_per_worker,
             max_chunk_bytes=max_chunk_bytes,
+            state_file=state_file,
         )
         max_message_bytes = max(1024, int(max_message_bytes))
         self._server = grpc.server(
@@ -2786,6 +2868,13 @@ def main() -> int:
 
     checkpoint_store = _build_checkpoint_store()
 
+    # Accumulated-global-model persistence across restarts. Defaults into
+    # the checkpoint volume; AGGREGATOR_STATE_FILE="" disables.
+    checkpoint_path = os.getenv("CHECKPOINT_PATH", "/tmp/flchain_checkpoints")
+    state_file: str | None = os.getenv(
+        "AGGREGATOR_STATE_FILE", os.path.join(checkpoint_path, "v2_global_model.json")
+    ).strip() or None
+
     # M6 dual-layer DA: optional S3-compatible / local-dir mirror of every
     # persisted checkpoint (FLCHAIN_OBJECT_STORE=s3|local; credentials come
     # only from the environment — see flchain_fl.object_store).
@@ -2816,6 +2905,7 @@ def main() -> int:
         public_params=public_params,
         v2_round_deadline_seconds=v2_round_deadline_seconds,
         object_store=object_store,
+        state_file=state_file,
     )
     bound_port = server.start()
     print(f"FLChain aggregator listening on {host}:{bound_port}", flush=True)

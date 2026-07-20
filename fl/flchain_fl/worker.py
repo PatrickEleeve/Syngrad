@@ -966,6 +966,7 @@ class FLWorker:
         # authoritative ceremony-bound id stored with the task.  V2
         # commitments must carry the latter.
         self.params_id = _params_id_from_public_params(self.params)
+        self._check_dp_vss_coherence()
         self._vrf_seed_file = os.getenv("FLCHAIN_VRF_SEED_FILE") or None
         if deployment_mode == "production" and not self._vrf_seed_file:
             raise RuntimeError(
@@ -1080,7 +1081,43 @@ class FLWorker:
             self.params_id = bytes(params_id)
         if len(self.params_id) != 32:
             raise ValueError("params_id must be exactly 32 bytes")
+        self._check_dp_vss_coherence()
         self.prover = self._build_prover()
+
+    def _check_dp_vss_coherence(self) -> None:
+        """Preflight the (clip, quantization, group-range) triangle.
+
+        The committed value is ``min(clip(privatized_norm), C) * 2^bits``
+        against the group's reconstruction bound ``p_min``. When
+        ``C * 2^bits >= p_min`` a DP noise draw — deterministic per
+        (worker, task, epoch) — can push the commit past the range, and
+        every retry of that epoch fails identically while burning DP
+        budget (found live by the three-daemon smoke). Production refuses
+        to start on an incoherent configuration; dev warns loudly with the
+        exact numbers so the operator can size C or the group."""
+        bits = int(self.config.privacy.quantization_bits)
+        clip = float(self.config.privacy.max_gradient_norm)
+        ceiling = int(round(clip * (1 << bits)))
+        p_min = int(self.params.p_min)
+        if ceiling < p_min:
+            return
+        detail = {
+            "event": "dp_vss_range_incoherent",
+            "max_gradient_norm": clip,
+            "quantization_bits": bits,
+            "quantizer_ceiling": ceiling,
+            "p_min": p_min,
+            "max_safe_clip": (p_min - 1) / (1 << bits),
+        }
+        if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+            raise RuntimeError(
+                "DP/VSS range incoherent: MAX_GRADIENT_NORM * 2^quantization_bits "
+                f"= {ceiling} >= p_min {p_min}; noisy norm commits can overflow "
+                "the group range deterministically per epoch. Lower "
+                f"MAX_GRADIENT_NORM below {detail['max_safe_clip']:.6f} or use a "
+                "larger parameter group."
+            )
+        print(json.dumps(detail), flush=True)
 
     def _record_privacy_spend(self, num_steps: int) -> float:
         num_steps = int(num_steps)

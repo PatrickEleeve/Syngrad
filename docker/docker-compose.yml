@@ -302,6 +302,10 @@ services:
       # M4 signed receipts: the aggregator signs chunk/opening receipts with
       # its bonded key when CHAIN_SIGNER_URI is set (empty = no receipts).
       CHAIN_SIGNER_URI: ${AGGREGATOR_SIGNER_URI:-}
+      # Accumulated V2 global-model state, persisted after every fold so an
+      # aggregator restart does not reset the federation's model. Defaults
+      # onto the checkpoint-data volume (survives container recreation).
+      AGGREGATOR_STATE_FILE: ${AGGREGATOR_STATE_FILE:-/var/lib/flchain-checkpoints/v2_global_model.json}
       FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
       FLCHAIN_OPS_REPORT_INTERVAL_SECONDS: ${FLCHAIN_OPS_REPORT_INTERVAL_SECONDS:-5}
       HOME: /tmp/flchain
