@@ -21,6 +21,20 @@ interoperate. `run_experiment`'s fallback crank is now best-effort
 rejected before the epoch-completeness check; V1 behaviour unchanged.
 Runtime `spec_version` 17 → 18.
 
+Verified live: the three-daemon smoke PASSED against the spec-18 node
+(round 1 finalized via committee attestation, loss report on-chain) —
+the gate does not disturb the daemons. Re-running to green surfaced one
+more REAL product bug: `FLWorker._build_prover` dropped
+`max_gradient_norm` when constructing `VSSConfig`, so the quantizer
+silently used its 10.0 dataclass default — `MAX_GRADIENT_NORM` tightened
+the DP policy clip and noise scale but never the VSS range check, making
+the committed privatized norm overflow the group range as a
+per-(worker, task, epoch)-deterministic coin flip that burned the whole
+DP budget on unlucky seeds. The clip is now passed through, so an
+operator can size `C * 2^quantization_bits` under the group's `p_min`
+for structural (dice-free) safety; the smoke pins `C=0.04` (2621 < 3599
+on the demo group).
+
 ### Three-daemon smoke PASSED on a real local chain — live-found fixes
 
 `scripts/three_daemon_smoke.sh` (release node, real gRPC aggregator,
