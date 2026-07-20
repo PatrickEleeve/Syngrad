@@ -39,7 +39,21 @@ Four deployment-readiness gaps closed in one batch:
   `SMOKE_WORKERS` (default 2, up to 4) workers on distinct dev signers
   (`//Bob`..`//Eve`), pre-creating each worker record, and the run is
   hermetic (a stale global-model state file from a previous run is
-  removed before launch).
+  removed before launch). The first 2-worker run found a real
+  coordination bug: the aggregator's registration-order shard assignment
+  disagreed with the on-chain scheduler's, so BOTH workers were rejected
+  with `shard_index mismatch` and their epoch retries died on
+  `DuplicateCommitment`. The smoke now runs with the documented
+  `FLCHAIN_TRUST_WORKER_SHARD=1` posture (the chain's
+  `verify_commitment` remains the binding shard check); unifying the two
+  assignment sources is follow-up work.
+* **Decoded dispatch errors.** `_assert_block_success` now appends the
+  metadata-decoded pallet error name to extrinsic failures
+  (`{'Module': {'index': 15, 'error': '0x08000000'}}` →
+  `... (DeadlineNotReached)`), so daemon marker matching recognises
+  expected outcomes (the operator loop was printing full tracebacks for
+  routine `DeadlineNotReached` cranks) and humans can read the logs.
+  Decoding is best-effort and never masks the underlying error.
 
 ### transcript_root is now verifiable — all four verdict dimensions close
 

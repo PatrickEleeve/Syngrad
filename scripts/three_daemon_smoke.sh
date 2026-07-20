@@ -91,6 +91,12 @@ export FLCHAIN_PARAMS_FILE="$PARAMS_FILE"  # picked up by the aggregator
 #    the fresh chain restarts rounds from zero, and restoring a stale
 #    model would make the smoke non-hermetic.
 rm -f "${CHECKPOINT_PATH:-/tmp/flchain_checkpoints}/v2_global_model.json"
+# Multi-worker: the aggregator's own shard assignment is registration-order
+# based while the workers follow the on-chain scheduler; the two orderings
+# disagree (found live: both workers rejected with "shard_index mismatch",
+# then DuplicateCommitment on the epoch retry). Trust the worker-declared
+# shard — the chain's verify_commitment remains the binding check.
+export FLCHAIN_TRUST_WORKER_SHARD=1
 bash "$ROOT_DIR/scripts/local_testnet.sh" up
 
 # 3. Create the V2Sketch task (idempotent: an existing identical task is

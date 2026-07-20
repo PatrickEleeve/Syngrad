@@ -560,3 +560,45 @@ def test_in_memory_task_profile_defaults_and_normalization():
 
     with pytest.raises(ValueError):
         _task_profile_value("bogus")
+
+
+def test_describe_dispatch_error_decodes_module_error_name():
+    from types import SimpleNamespace
+
+    from flchain_fl.chain_client import _describe_dispatch_error
+
+    class _Metadata:
+        def get_module_error(self, module_index, error_index):
+            assert module_index == 15
+            assert error_index == 8
+            return SimpleNamespace(name="DeadlineNotReached", docs=[])
+
+    substrate = SimpleNamespace(metadata=_Metadata())
+    # Post-V14 shape: 4 LE bytes, first byte = variant index.
+    raw = {"Module": {"index": 15, "error": "0x08000000"}}
+    message = _describe_dispatch_error(substrate, raw)
+    # Both the raw form AND the decoded name survive, so daemon marker
+    # matching (e.g. the operator's expected-crank-outcome list) works.
+    assert "DeadlineNotReached" in message
+    assert "0x08000000" in message
+
+    # Legacy tuple shape decodes too.
+    assert "DeadlineNotReached" in _describe_dispatch_error(
+        substrate, {"Module": (15, b"\x08\x00\x00\x00")}
+    )
+
+
+def test_describe_dispatch_error_falls_back_on_decode_surprises():
+    from types import SimpleNamespace
+
+    from flchain_fl.chain_client import _describe_dispatch_error
+
+    class _BrokenMetadata:
+        def get_module_error(self, module_index, error_index):
+            raise KeyError("no such module")
+
+    substrate = SimpleNamespace(metadata=_BrokenMetadata())
+    raw = {"Module": {"index": 99, "error": "0x00000000"}}
+    assert _describe_dispatch_error(substrate, raw) == str(raw)
+    # Non-module errors (BadOrigin etc.) pass through untouched.
+    assert _describe_dispatch_error(substrate, "BadOrigin") == "BadOrigin"

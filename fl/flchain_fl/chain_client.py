@@ -2050,9 +2050,10 @@ class SubstrateRPCClient:
 
         for event in block_events:
             if event.get("module_id") == "System" and event.get("event_id") == "ExtrinsicFailed":
+                dispatch_error = event.get("attributes", {}).get("dispatch_error")
                 raise ConnectionError(
                     f"Extrinsic {extrinsic_hash} failed in block {block_hash}: "
-                    f"{event.get('attributes', {}).get('dispatch_error')}"
+                    f"{_describe_dispatch_error(self._substrate, dispatch_error)}"
                 )
 
             if event.get("module_id") == "Sudo" and event.get("event_id") in {"Sudid", "SudoAsDone"}:
@@ -2060,7 +2061,7 @@ class SubstrateRPCClient:
                 if isinstance(sudo_result, dict) and "Err" in sudo_result:
                     raise ConnectionError(
                         f"Sudo call for extrinsic {extrinsic_hash} failed in block {block_hash}: "
-                        f"{sudo_result['Err']}"
+                        f"{_describe_dispatch_error(self._substrate, sudo_result['Err'])}"
                     )
 
     def _wait_for_block_inclusion(
@@ -2378,6 +2379,43 @@ def _submission_retryable(exc: Exception) -> bool:
     if "failed in block" in text or "sudo call for extrinsic" in text:
         return False
     return any(marker in text for marker in _RETRYABLE_SUBMISSION_MARKERS)
+
+
+def _describe_dispatch_error(substrate: Any, dispatch_error: Any) -> str:
+    """Render a raw dispatch error with the metadata-decoded pallet error
+    name appended when possible.
+
+    Raw ``ExtrinsicFailed`` events carry ``{'Module': {'index': N, 'error':
+    '0x08000000'}}`` — useless for humans AND for daemons that
+    marker-match expected outcomes (the operator loop treats
+    ``DeadlineNotReached`` / ``IntervalNotElapsed`` cranks as no-ops but
+    printed full tracebacks for the undecoded form). Decoding is
+    best-effort: any metadata/shape surprise falls back to the raw repr."""
+    detail = ""
+    try:
+        module = dispatch_error.get("Module") if isinstance(dispatch_error, dict) else None
+        if module is not None:
+            if isinstance(module, (list, tuple)):
+                module_index, raw_error = module[0], module[1]
+            else:
+                module_index, raw_error = module["index"], module["error"]
+            # Post-V14 runtimes encode the error as 4 LE bytes; the first
+            # byte is the variant index.
+            if isinstance(raw_error, str):
+                error_index = int(raw_error[2:4] or "0", 16)
+            elif isinstance(raw_error, (bytes, bytearray)):
+                error_index = raw_error[0]
+            else:
+                error_index = int(raw_error)
+            meta = substrate.metadata.get_module_error(
+                module_index=int(module_index), error_index=error_index
+            )
+            name = getattr(meta, "name", None)
+            if name:
+                detail = f" ({name})"
+    except Exception:  # noqa: BLE001 - decoding must never mask the error
+        pass
+    return f"{dispatch_error}{detail}"
 
 
 def _normalize_extrinsic_hash(value: Any) -> str:
