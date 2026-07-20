@@ -25,6 +25,12 @@ chain's `verify_commitment` remains the binding shard check.
 `FLCHAIN_TRUST_WORKER_SHARD=1` still exists for legacy clients; the
 smoke no longer needs it.
 
+Verified live: the 2-worker smoke PASSED on the declared-shard path
+with no trust flag — workers on chain-assigned shards 0 and 1, zero
+shard mismatches or round errors, round 1 finalized via committee
+attestation with the loss report on-chain and all four verifier
+dimensions `ok`.
+
 ### Scale hardening: preflight, aggregator recovery, gzip DA checkpoints, multi-worker smoke
 
 Four deployment-readiness gaps closed in one batch:
