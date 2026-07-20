@@ -22,12 +22,34 @@ from typing import Any
 from .da_checkpoint import RoundCheckpoint
 from .da_manifest import DataAvailabilityManifest, build_round_manifest
 
-__all__ = ["build_round_checkpoint", "canonical_json_bytes", "publish_round_da"]
+__all__ = [
+    "TRANSCRIPT_BINDING",
+    "build_round_checkpoint",
+    "canonical_json_bytes",
+    "publish_round_da",
+    "transcript_root_of",
+]
+
+#: Value of the transcript's ``binding`` field declaring that the round
+#: proposal's ``transcript_root`` is the blake2b-256 of THIS payload's
+#: canonical bytes. Verifiers strongly check the dimension only when the
+#: (manifest-sha256-bound) payload declares the binding, so legacy
+#: proposals whose transcript_root is the aggregator's internal anchor
+#: hash keep reporting "unverified" instead of a false mismatch.
+TRANSCRIPT_BINDING = "flchain-transcript-root-v1"
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
     """The DA layer's canonical JSON encoding (sorted keys, no spaces)."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+
+
+def transcript_root_of(transcript: dict[str, Any]) -> bytes:
+    """The chain-bound transcript root: blake2b-256 over the transcript's
+    canonical DA bytes (what ``publish_round_da`` writes)."""
+    import hashlib
+
+    return hashlib.blake2b(canonical_json_bytes(transcript), digest_size=32).digest()
 
 
 def build_round_checkpoint(

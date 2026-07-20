@@ -6,6 +6,23 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### transcript_root is now verifiable — all four verdict dimensions close
+
+The last unverifiable verifier dimension is real: the leader now binds
+the proposal's `transcript_root` to the blake2b-256 of the EXACT
+canonical bytes of the `transcript.json` it publishes to the DA store
+(declared in-payload via `"binding": "flchain-transcript-root-v1"`; the
+aggregator's internal anchor hash stays committed as the
+`aggregator_transcript_hash` field). The verifier — which already
+fetches and manifest-sha256-verifies the transcript payload — recomputes
+the root over those bytes: match → `transcript_root: ok`, mismatch from
+a binding-declaring leader → rejection, legacy transcripts (no binding)
+→ `unverified` as before, so old proposals are never falsely challenged.
+`run_experiment`'s DA publish binds identically. With this, an approving
+verdict can carry `sketch` / `participant_root` / `da` /
+`transcript_root` ALL verified. No chain change (`transcript_root` was
+always an opaque leader-chosen commitment).
+
 ### Chain hardening: advance_task_epoch profile gate — spec_version 18
 
 `FlPow.advance_task_epoch` now rejects V2Sketch tasks with the new
