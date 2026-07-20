@@ -6,6 +6,35 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Chain hardening: advance_task_epoch profile gate — spec_version 18
+
+`FlPow.advance_task_epoch` now rejects V2Sketch tasks with the new
+(appended) `EpochAdvanceProfileMismatch` error: V2 epochs advance ONLY
+through Aggregation round finalization. The ungated crank let any signed
+origin with a current-epoch verified commitment run the task epoch ahead
+of the live round and strand it in `Open` — found live by the
+three-daemon smoke and until now only mitigated client-side (the worker
+stopped calling it for V2 tasks). The chain must not rely on client
+behaviour. No layout/index change (error appended) → spec-17/18 clients
+interoperate. `run_experiment`'s fallback crank is now best-effort
+(prints the rejection instead of dying). Pallet test: a V2Sketch task is
+rejected before the epoch-completeness check; V1 behaviour unchanged.
+Runtime `spec_version` 17 → 18.
+
+Verified live: the three-daemon smoke PASSED against the spec-18 node
+(round 1 finalized via committee attestation, loss report on-chain) —
+the gate does not disturb the daemons. Re-running to green surfaced one
+more REAL product bug: `FLWorker._build_prover` dropped
+`max_gradient_norm` when constructing `VSSConfig`, so the quantizer
+silently used its 10.0 dataclass default — `MAX_GRADIENT_NORM` tightened
+the DP policy clip and noise scale but never the VSS range check, making
+the committed privatized norm overflow the group range as a
+per-(worker, task, epoch)-deterministic coin flip that burned the whole
+DP budget on unlucky seeds. The clip is now passed through, so an
+operator can size `C * 2^quantization_bits` under the group's `p_min`
+for structural (dice-free) safety; the smoke pins `C=0.04` (2621 < 3599
+on the demo group).
+
 ### Three-daemon smoke PASSED on a real local chain — live-found fixes
 
 `scripts/three_daemon_smoke.sh` (release node, real gRPC aggregator,

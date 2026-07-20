@@ -1003,6 +1003,14 @@ class FLWorker:
                 quantization_bits=self.config.privacy.quantization_bits,
                 crt_primes=self.params.crt_primes,
                 use_rust_backend=self.config.privacy.use_rust_vss,
+                # Keep the quantizer's clip in lockstep with the DP policy
+                # clip. Dropping this (the old behaviour) left the quantizer
+                # at its 10.0 dataclass default, so MAX_GRADIENT_NORM never
+                # reached the VSS range check and the committed privatized
+                # norm could overflow the group range no matter how tightly
+                # the operator clipped (found live by the three-daemon
+                # smoke: per-epoch-deterministic overflow coin flips).
+                max_gradient_norm=self.config.privacy.max_gradient_norm,
             ),
         )
 

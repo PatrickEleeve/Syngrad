@@ -156,12 +156,23 @@ start_daemon operator \
 # the default sigma (larger sigmas inflate the DP noise past the tiny demo
 # VSS secret range — observed live as "quantized gradient norm exceeds
 # VSS range") and raise the smoke budget to fit a handful of rounds.
+# MAX_GRADIENT_NORM=0.04: the committed value is the PRIVATIZED norm
+# (scalar + sigma*C gaussian noise) clipped to C, quantized at
+# 2^16/unit against the demo group's p_min = 3599 — so a round passes
+# iff min(clip(privatized), C) * 65536 < 3599, i.e. the noise draw is a
+# per-(worker, task, epoch)-deterministic ~coin-flip whenever
+# C >= 0.055 (observed live: one run all-pass, the next all-fail, every
+# retry burning DP budget). With C * 65536 = 2621 < 3599 the clip bound
+# itself is below the range threshold: overflow is STRUCTURALLY
+# impossible, no dice. Epsilon depends only on sigma, so the budget
+# math is unchanged.
 start_daemon worker-smoke \
   CHAIN_BACKEND=substrate CHAIN_RPC_URL="$WS_URL" \
   CHAIN_SIGNER_URI=//Bob CHAIN_SUDO_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
   CHAIN_AUTO_SEAL=0 TASK_ID="$TASK_ID" USE_RUST_VSS=1 \
   AGGREGATOR_URL="$AGGREGATOR_URL" WORKER_ID=smoke-worker \
-  LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
+  LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_GRADIENT_NORM=0.04 \
+  MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
   "$PYTHON_BIN" -m flchain_fl.worker
 
 # 6. Poll the chain for the success criteria.
