@@ -94,6 +94,11 @@ class RegisteredWorker:
     # non-empty this is the expected `proof_worker` for this worker_id; empty
     # falls back to deriving it from worker_id (in-memory backend).
     chain_pubkey: bytes = b""
+    # The shard the worker declared at registration (its ON-CHAIN scheduler
+    # assignment). When set, coordination checks expect THIS shard instead of
+    # the aggregator's registration-order guess — the two orderings disagree
+    # on multi-worker deployments. None = legacy registration-order mode.
+    declared_shard: int | None = None
 
 
 class SecureAggregator:
@@ -647,6 +652,15 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if cap.max_concurrent_shards < 1 or cap.max_concurrent_shards > 256:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "max_concurrent_shards out of range [1, 256]")
 
+        declared_shard: int | None = None
+        if request.HasField("chain_shard_index"):
+            declared_shard = int(request.chain_shard_index)
+            if declared_shard >= max(1, len(self.public_params.crt_primes)):
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "chain_shard_index is out of range for the parameter group",
+                )
+
         with self._lock:
             self._prepare_epoch_locked(request.epoch, context)
             workers = self._workers_by_epoch.setdefault(request.epoch, {})
@@ -663,6 +677,20 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     )
                 if new_pubkey and not existing.chain_pubkey:
                     existing.chain_pubkey = new_pubkey
+                if declared_shard is not None and declared_shard != existing.declared_shard:
+                    # Mirror the rekey rule: earlier submissions were validated
+                    # against the old expectation, so a changed declaration is
+                    # only safe while the epoch has no masked payloads yet.
+                    if (
+                        existing.declared_shard is not None
+                        and self._epoch_has_masked_payloads_locked(request.epoch)
+                    ):
+                        context.abort(
+                            grpc.StatusCode.ALREADY_EXISTS,
+                            "chain_shard_index changed after masked payloads exist",
+                        )
+                    existing.declared_shard = declared_shard
+                declared_shard = existing.declared_shard
             else:
                 if len(workers) >= MAX_WORKERS_PER_EPOCH:
                     context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "epoch worker limit reached")
@@ -672,6 +700,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     epoch=request.epoch,
                     assignment_index=assignment_index,
                     chain_pubkey=bytes(request.chain_pubkey),
+                    declared_shard=declared_shard,
                     capability={
                         "gpu_memory_gb": request.capability.gpu_memory_gb,
                         "bandwidth_mbps": request.capability.bandwidth_mbps,
@@ -681,12 +710,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     },
                 )
             peer_ids = [worker_id for worker_id in workers if worker_id != request.worker_id]
-            shard = self._shard_for_assignment(assignment_index)
+            shard = self._shard_for_assignment(
+                declared_shard if declared_shard is not None else assignment_index
+            )
 
         return worker_pb2.WorkerRegisterResponse(
             accepted=True,
             assignment=flchain_pb2.ShardAssignment(
-                shard_index=shard.shard_index if shard is not None else assignment_index % max(1, len(self.public_params.crt_primes)),
+                shard_index=shard.shard_index if shard is not None else (
+                    declared_shard
+                    if declared_shard is not None
+                    else assignment_index % max(1, len(self.public_params.crt_primes))
+                ),
                 worker_id=request.worker_id,
                 start_layer=shard.start_layer if shard is not None else 0,
                 end_layer=shard.end_layer if shard is not None else 0,
@@ -775,7 +810,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         grpc.StatusCode.INVALID_ARGUMENT,
                         "proof_worker does not match the registered worker identity",
                     )
-            expected_shard = self._expected_shard_index(worker_record.assignment_index)
+            expected_shard = self._expected_shard_for(worker_record)
             if not self._shard_index_acceptable(request.commitment.shard_index, worker_record):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
@@ -901,7 +936,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             worker_record = workers.get(request.worker_id)
             if worker_record is None:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
-            expected_shard = self._expected_shard_index(worker_record.assignment_index)
+            expected_shard = self._expected_shard_for(worker_record)
             if not self._shard_index_acceptable(request.shard_index, worker_record):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
@@ -1333,7 +1368,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             worker_record = workers.get(request.worker_id)
             if worker_record is None:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
-            expected_shard = self._expected_shard_index(worker_record.assignment_index)
+            expected_shard = self._expected_shard_for(worker_record)
             if not self._shard_index_acceptable(opening.shard_index, worker_record):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
@@ -1940,19 +1975,31 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             return int(shard.shard_index)
         return assignment_index % max(1, len(self.public_params.crt_primes))
 
+    def _expected_shard_for(self, worker_record) -> int:
+        """The shard this worker's submissions must carry: its registration-
+        declared on-chain assignment when present, otherwise the aggregator's
+        legacy registration-order assignment."""
+        declared = getattr(worker_record, "declared_shard", None)
+        if declared is not None:
+            return int(declared)
+        return self._expected_shard_index(worker_record.assignment_index)
+
     def _shard_index_acceptable(self, claimed: int, worker_record) -> bool:
         """Whether a worker-declared shard index passes coordination checks.
 
         The aggregator's own assignment is registration-order based, while the
         on-chain scheduler assigns by capability/reputation — on a multi-machine
-        devnet the two orderings disagree. With FLCHAIN_TRUST_WORKER_SHARD=1
-        the aggregator accepts any valid shard the worker declares; the chain's
-        verify_commitment remains the binding check for shard membership.
+        devnet the two orderings disagree. Workers therefore declare their
+        chain-resolved shard at registration (WorkerRegisterRequest.
+        chain_shard_index) and the aggregator expects THAT. With
+        FLCHAIN_TRUST_WORKER_SHARD=1 the aggregator accepts any valid shard on
+        every submission; either way the chain's verify_commitment remains the
+        binding check for shard membership.
         """
         num_shards = max(1, len(self.public_params.crt_primes))
         if os.getenv("FLCHAIN_TRUST_WORKER_SHARD", "0") == "1":
             return 0 <= int(claimed) < num_shards
-        return int(claimed) == self._expected_shard_index(worker_record.assignment_index)
+        return int(claimed) == self._expected_shard_for(worker_record)
 
     def _epoch_has_masked_payloads_locked(self, epoch: int) -> bool:
         """Whether any masked submission or chunk exists for this epoch (any task)."""

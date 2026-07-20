@@ -170,6 +170,7 @@ class AggregatorClient:
         epoch: int,
         *,
         chain_pubkey: bytes = b"",
+        chain_shard_index: int | None = None,
         gpu_memory_gb: int = 16,
         bandwidth_mbps: int = 1_000,
         reliability_bps: int = 9_500,
@@ -189,6 +190,11 @@ class AggregatorClient:
                 active=True,
             ),
         )
+        if chain_shard_index is not None:
+            # Declare the shard the worker will ACTUALLY use (on-chain
+            # scheduler's assignment), so the aggregator's coordination
+            # checks expect it instead of its own registration-order guess.
+            request.chain_shard_index = int(chain_shard_index)
         response = self._call_with_retry(
             "register_worker",
             lambda: self._stub.Register(
@@ -2485,6 +2491,11 @@ def main() -> int:
                         # identity the on-chain commitment uses (sr25519 pubkey for
                         # the substrate backend, ascii worker_id for in-memory).
                         chain_pubkey=chain_client.proof_worker_bytes(config.worker.worker_id),
+                        # Declare the shard this daemon resolved (on-chain
+                        # assignment or SHARD_INDEX override) — the
+                        # aggregator's registration-order assignment can
+                        # disagree with the chain scheduler's ordering.
+                        chain_shard_index=shard_index,
                     )
                 except Exception as exc:  # noqa: BLE001
                     if _is_dh_rekey_rejection(exc):

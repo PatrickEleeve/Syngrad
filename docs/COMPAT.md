@@ -342,6 +342,19 @@ the attestation vote. The publish side is the shared
 successful report increments the `loss_reports_submitted` ops counter
 (exported by `scripts/monitor.py` as `flchain_loss_reports_total`).
 
+Worker↔aggregator registration (proto, wire-compatible):
+`WorkerRegisterRequest.chain_shard_index` (field 5, proto3 `optional`)
+declares the worker's chain-resolved shard. When present the aggregator
+adopts it as the worker's expected shard for every coordination check
+(commitment/chunk/opening `shard_index`) and echoes it in the response's
+`ShardAssignment`; when absent the legacy registration-order assignment
+applies unchanged. Out-of-range declarations are `INVALID_ARGUMENT`; a
+changed declaration on re-register is `ALREADY_EXISTS` once the epoch
+has masked payloads (same rule as DH re-key). Old aggregators ignore
+the field (workers then still need `FLCHAIN_TRUST_WORKER_SHARD=1` on
+multi-worker deployments); old workers interoperate untouched. The
+chain's `verify_commitment` remains the binding shard check.
+
 DA checkpoint encoding (Python-only, no chain change): the stored
 `checkpoint.json` object MAY be gzip bytes — `publish_round_da`
 compresses payloads above its `compress_threshold` (default 64 KiB) with

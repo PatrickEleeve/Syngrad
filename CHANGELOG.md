@@ -6,6 +6,25 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Shard assignment unified: workers declare their chain shard at registration
+
+Root-cause fix for the multi-worker coordination bug the 2-worker smoke
+found (previously worked around with `FLCHAIN_TRUST_WORKER_SHARD=1`):
+the aggregator assigned shards by registration order while workers
+follow the on-chain scheduler, and the two orderings disagree. The
+registration request now carries the worker's chain-resolved shard
+(`WorkerRegisterRequest.chain_shard_index`, proto3 `optional` — fully
+wire-compatible: old aggregators ignore it, old workers omit it and
+keep the legacy registration-order behaviour). The aggregator adopts
+the declaration as the worker's expected shard for all coordination
+checks (commitments, chunks, openings) and echoes it in the register
+response's `ShardAssignment`; out-of-range declarations are rejected,
+and a CHANGED declaration on re-register follows the DH rekey rule
+(allowed only before any masked payload exists for the epoch). The
+chain's `verify_commitment` remains the binding shard check.
+`FLCHAIN_TRUST_WORKER_SHARD=1` still exists for legacy clients; the
+smoke no longer needs it.
+
 ### Scale hardening: preflight, aggregator recovery, gzip DA checkpoints, multi-worker smoke
 
 Four deployment-readiness gaps closed in one batch:
