@@ -98,11 +98,24 @@ def test_leader_closes_the_full_round_without_the_experiment_driver(tmp_path):
     assert proposal["aggregate_sketch_hash"] == aggregate_sketch_hash(
         openings[WORKER]["sketch"]
     )
-    assert proposal["transcript_root"] == b"\x07" * 32
+    # The transcript root is byte-bound to the PUBLISHED transcript (the
+    # aggregator's anchor hash is committed as a field inside it).
+    import hashlib
+    import json as _json
+
+    round_id, attempt = int(state["round_id"]), int(state["attempt"])
+    transcript_bytes = store.get(
+        f"da/task-0/round-{round_id}/attempt-{attempt}/transcript.json"
+    )
+    assert proposal["transcript_root"] == hashlib.blake2b(
+        transcript_bytes, digest_size=32
+    ).digest()
+    transcript_obj = _json.loads(transcript_bytes)
+    assert transcript_obj["binding"] == "flchain-transcript-root-v1"
+    assert transcript_obj["aggregator_transcript_hash"] == ("07" * 32)
     assert proposal["da_manifest_hash"] != b"\x00" * 32
 
     # First round: the published checkpoint's round_delta IS the accumulated.
-    round_id, attempt = int(state["round_id"]), int(state["attempt"])
     checkpoint = RoundCheckpoint.from_json(
         store.get(
             f"da/task-0/round-{round_id}/attempt-{attempt}/checkpoint.json"
@@ -126,10 +139,11 @@ def test_leader_closes_the_full_round_without_the_experiment_driver(tmp_path):
     )
     verdict = verifier.run_once()
     assert verdict.approve is True
+    # ALL FOUR dimensions verify: the transcript root is now byte-bound.
     assert verdict.dimensions == {
         "sketch": "ok",
         "participant_root": "ok",
-        "transcript_root": "unverified",
+        "transcript_root": "ok",
         "da": "ok",
     }
     assert client.get_round(0)["phase"] == "Finalized"

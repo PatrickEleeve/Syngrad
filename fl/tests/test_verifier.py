@@ -316,6 +316,117 @@ def test_verifier_without_da_store_keeps_legacy_behaviour():
     assert verdict.approve is True
 
 
+# --- transcript_root byte-binding (flchain-transcript-root-v1) --------------
+
+
+def _bound_transcript_bytes():
+    from flchain_fl.da_publisher import TRANSCRIPT_BINDING, canonical_json_bytes
+
+    return canonical_json_bytes(
+        {"binding": TRANSCRIPT_BINDING, "task_id": 0, "round_id": 1, "attempt": 1}
+    )
+
+
+def test_verifier_verifies_bound_transcript_root(tmp_path):
+    import hashlib
+
+    from flchain_fl.da_manifest import build_round_manifest
+    from flchain_fl.verifier import DAFetcher
+
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    transcript_bytes = _bound_transcript_bytes()
+    manifest, objects = build_round_manifest(
+        task_id=0,
+        round_id=int(state["round_id"]),
+        attempt=int(state["attempt"]),
+        epoch=1,
+        transcript_bytes=transcript_bytes,
+        checkpoint_bytes=b'{"checkpoint":2}',
+        checkpoint_cid="bafy-checkpoint",
+        replicas=["ipfs"],
+    )
+    for key, payload in objects.items():
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=hashlib.blake2b(transcript_bytes, digest_size=32).digest(),
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=manifest.manifest_hash(),
+    )
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    verdict = verifier.check_round()
+    assert verdict.dimensions["transcript_root"] == "ok"
+    assert verdict.approve is True
+
+
+def test_verifier_rejects_mismatched_bound_transcript_root(tmp_path):
+    from flchain_fl.da_manifest import build_round_manifest
+    from flchain_fl.verifier import DAFetcher
+
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    transcript_bytes = _bound_transcript_bytes()
+    manifest, objects = build_round_manifest(
+        task_id=0,
+        round_id=int(state["round_id"]),
+        attempt=int(state["attempt"]),
+        epoch=1,
+        transcript_bytes=transcript_bytes,
+        checkpoint_bytes=b'{"checkpoint":2}',
+        checkpoint_cid="bafy-checkpoint",
+        replicas=["ipfs"],
+    )
+    for key, payload in objects.items():
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+    # The transcript DECLARES the binding but the proposal carries a
+    # different root — a binding-declaring leader must match, so reject.
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x66" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=manifest.manifest_hash(),
+    )
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    verdict = verifier.run_once()
+    assert verdict.dimensions["transcript_root"] == "mismatch"
+    assert verdict.approve is False
+    assert client.get_round(0)["phase"] == "Challenged"
+
+
+def test_verifier_legacy_transcript_stays_unverified(tmp_path):
+    # _publish_da writes a transcript WITHOUT the binding field: the root
+    # (aggregator anchor hash) is not byte-checkable — never a mismatch.
+    from flchain_fl.verifier import DAFetcher
+
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    manifest = _publish_da(tmp_path, 0, int(state["round_id"]), int(state["attempt"]))
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=manifest.manifest_hash(),
+    )
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    verdict = verifier.check_round()
+    assert verdict.dimensions["transcript_root"] == "unverified"
+    assert verdict.approve is True
+
+
 # --- Spec 14 data plane: DA-backed checkpoint loss evaluation ---------------
 
 

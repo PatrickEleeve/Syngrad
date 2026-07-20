@@ -37,7 +37,12 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from .da_publisher import build_round_checkpoint, publish_round_da
+from .da_publisher import (
+    TRANSCRIPT_BINDING,
+    build_round_checkpoint,
+    publish_round_da,
+    transcript_root_of,
+)
 from .ops_report import OpsReportWriter
 from .sketch import aggregate_sketch_hash, wrap_i128
 from .verifier import participant_root_from_accounts
@@ -208,11 +213,12 @@ class RoundLeader:
         sketch_hash = aggregate_sketch_hash(total)
 
         anchor = self._anchor.get_round_anchor(self._task_id, epoch)
-        transcript_root = (
+        aggregator_transcript_hash = (
             _as_hash32(_field(anchor, "transcript_hash"))
             if anchor is not None and _field(anchor, "ready", False)
             else _ZERO32
         )
+        transcript_root = aggregator_transcript_hash
         checkpoint_cid = f"round-{round_id}-attempt-{attempt}"
 
         da_manifest_hash = _ZERO32
@@ -234,14 +240,22 @@ class RoundLeader:
                 previous_delta=previous,
             )
             transcript = {
+                # Declares that the proposal's transcript_root is the
+                # blake2b-256 of THIS payload's canonical bytes, so the
+                # verifier can recompute the dimension instead of taking
+                # the aggregator's internal hash on faith. The anchor hash
+                # stays committed as a field.
+                "binding": TRANSCRIPT_BINDING,
                 "task_id": self._task_id,
                 "epoch": epoch,
                 "round_id": round_id,
                 "attempt": attempt,
                 "participant_root": participant_root_from_accounts(participants).hex(),
                 "aggregate_sketch_hash": sketch_hash.hex(),
+                "aggregator_transcript_hash": aggregator_transcript_hash.hex(),
                 "num_workers": len(participants),
             }
+            transcript_root = transcript_root_of(transcript)
             _manifest, da_manifest_hash = publish_round_da(
                 self._store,
                 task_id=self._task_id,

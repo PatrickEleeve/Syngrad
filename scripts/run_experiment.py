@@ -399,7 +399,7 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
             # bind the REAL manifest hash on-chain; zeros when no store is
             # configured (legacy dev behaviour).
             checkpoint_cid = f"local-round-{round_index}"
-            da_manifest_hash = _publish_round_da(
+            da_manifest_hash, bound_transcript_root = _publish_round_da(
                 chain,
                 task_id,
                 round_state,
@@ -412,7 +412,14 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
             chain.propose_aggregate(
                 task_id,
                 participant_root=bytes(anchor.participant_set_hash),
-                transcript_root=bytes(anchor.transcript_hash),
+                # DA published: bind the byte-verifiable transcript root;
+                # storeless runs keep the aggregator's anchor hash (legacy,
+                # verifier reports the dimension unverified).
+                transcript_root=(
+                    bound_transcript_root
+                    if bound_transcript_root is not None
+                    else bytes(anchor.transcript_hash)
+                ),
                 aggregate_sketch_hash=chain_sketch_hash,
                 checkpoint_cid=checkpoint_cid,
                 da_manifest_hash=da_manifest_hash,
@@ -466,8 +473,10 @@ def _publish_round_da(
     checkpoint_cid: str,
     snapshot,
     previous_delta: list[float] | None = None,
-) -> bytes:
-    """M6: publish the round's DA objects and return the manifest hash.
+) -> tuple[bytes, bytes | None]:
+    """M6: publish the round's DA objects; returns ``(manifest_hash,
+    transcript_root)`` — the byte-bound transcript root to propose with, or
+    ``None`` when no store is configured.
 
     The checkpoint payload is version 2 (``da_checkpoint.RoundCheckpoint``):
     it carries the accumulated global delta after this round plus this
@@ -481,26 +490,32 @@ def _publish_round_da(
     then commits to no manifest, pre-M6 semantics)."""
     import json as _json
 
-    from flchain_fl.da_publisher import build_round_checkpoint, publish_round_da
+    from flchain_fl.da_publisher import (
+        TRANSCRIPT_BINDING,
+        build_round_checkpoint,
+        publish_round_da,
+        transcript_root_of,
+    )
     from flchain_fl.object_store import build_object_store
 
     try:
         store = build_object_store()
     except Exception as exc:  # noqa: BLE001 - misconfigured DA is loud but non-fatal here
         print(f"da: object store disabled: {exc}", flush=True)
-        return b"\x00" * 32
+        return b"\x00" * 32, None
     if store is None:
-        return b"\x00" * 32
+        return b"\x00" * 32, None
 
     round_id = int(round_state["round_id"])
     attempt = int(round_state.get("attempt", 1))
     transcript = {
+        "binding": TRANSCRIPT_BINDING,
         "task_id": int(task_id),
         "epoch": int(epoch),
         "round_id": round_id,
         "attempt": attempt,
         "participant_set_hash": bytes(anchor.participant_set_hash).hex(),
-        "transcript_root": bytes(anchor.transcript_hash).hex(),
+        "aggregator_transcript_hash": bytes(anchor.transcript_hash).hex(),
         "aggregate_sketch_hash": bytes(anchor.aggregate_sketch_hash).hex(),
         "num_workers": int(anchor.num_workers),
     }
@@ -528,7 +543,7 @@ def _publish_round_da(
         ),
         flush=True,
     )
-    return digest
+    return digest, transcript_root_of(transcript)
 
 
 def _submit_chain_openings(chain, task_id: int, v2_update, *, sketch_dim: int) -> bytes:

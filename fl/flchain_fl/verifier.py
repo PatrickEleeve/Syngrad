@@ -22,8 +22,12 @@ recompute today):
   derive their ``participant_root`` from gRPC worker-id strings, so a
   mismatch alone is NOT proof of misbehaviour and never triggers a
   rejection by itself.
-* ``transcript_root``  — NOT CHECKABLE from chain data (requires the
-  off-chain transcript / DA layer — Phase 6); always reported unverified.
+* ``transcript_root``  — VERIFIABLE when the round's DA transcript payload
+  declares the ``flchain-transcript-root-v1`` binding (leaders since the
+  binding landed): the proposal's ``transcript_root`` must equal the
+  blake2b-256 of the manifest-sha256-bound transcript bytes. Legacy
+  proposals (root = the aggregator's internal anchor hash, no binding
+  declared) stay unverified.
 
 Voting policy: approve iff every VERIFIABLE dimension passed; reject iff a
 verifiable dimension FAILED; abstain (no vote) when nothing was verifiable
@@ -179,31 +183,40 @@ class RoundVerifier:
 
     def _check_da(
         self, round_id: int, attempt: int, proposal: dict[str, Any]
-    ) -> str:
+    ) -> tuple[str, str]:
         """M6 DA dimension: fetch the manifest from the INDEPENDENT store,
         recompute its blake2b-256 against the proposal's
         ``da_manifest_hash``, then verify the sha256 of every transcript/
-        checkpoint payload it lists. Returns "ok"/"mismatch"/"unverified"."""
+        checkpoint payload it lists. Returns ``(da_status,
+        transcript_root_status)``, each "ok"/"mismatch"/"unverified".
+
+        The transcript_root dimension is verifiable when the
+        (manifest-sha256-bound) transcript payload declares the
+        ``flchain-transcript-root-v1`` binding: the proposal's
+        ``transcript_root`` must then equal blake2b-256 of the payload's
+        exact bytes. Legacy transcripts (no binding — the root was the
+        aggregator's internal anchor hash) stay "unverified"."""
         from .da_manifest import DataAvailabilityManifest, entry_key, manifest_key
 
+        transcript_status = "unverified"
         declared = _as_bytes32(proposal.get("da_manifest_hash"))
         if declared == b"\x00" * 32:
             # Pre-M6 proposals commit to no manifest; nothing to verify.
-            return "unverified"
+            return "unverified", transcript_status
         try:
             raw = self._da_fetcher.fetch(manifest_key(self._task_id, round_id, attempt))
         except Exception:
             self._record_da_availability(False)
-            return "unverified"
+            return "unverified", transcript_status
         actual = hashlib.blake2b(raw, digest_size=32).digest()
         if actual != declared:
             self._record_da_availability(True)
-            return "mismatch"
+            return "mismatch", transcript_status
         try:
             manifest = DataAvailabilityManifest.from_json(raw)
         except Exception:
             self._record_da_availability(True)
-            return "mismatch"
+            return "mismatch", transcript_status
         name_by_kind = {"transcript": "transcript.json", "checkpoint": "checkpoint.json"}
         for entry in manifest.entries:
             name = name_by_kind.get(entry.kind)
@@ -215,15 +228,35 @@ class RoundVerifier:
                 )
             except Exception:
                 self._record_da_availability(False)
-                return "unverified"
+                return "unverified", transcript_status
             if hashlib.sha256(payload).hexdigest() != entry.sha256:
                 self._record_da_availability(True)
-                return "mismatch"
+                return "mismatch", transcript_status
             if len(payload) != int(entry.size):
                 self._record_da_availability(True)
-                return "mismatch"
+                return "mismatch", transcript_status
+            if entry.kind == "transcript":
+                transcript_status = self._check_transcript_root(payload, proposal)
         self._record_da_availability(True)
-        return "ok"
+        return "ok", transcript_status
+
+    def _check_transcript_root(
+        self, payload: bytes, proposal: dict[str, Any]
+    ) -> str:
+        """Transcript-root binding check over the VERIFIED payload bytes."""
+        from .da_publisher import TRANSCRIPT_BINDING
+
+        try:
+            transcript = json.loads(payload.decode("utf-8"))
+        except Exception:
+            return "unverified"
+        if not isinstance(transcript, dict):
+            return "unverified"
+        if transcript.get("binding") != TRANSCRIPT_BINDING:
+            return "unverified"  # legacy transcript: root is not byte-bound
+        declared_root = _as_bytes32(proposal.get("transcript_root"))
+        actual_root = hashlib.blake2b(payload, digest_size=32).digest()
+        return "ok" if actual_root == declared_root else "mismatch"
 
     def _record_da_availability(self, available: bool) -> None:
         backend = str(getattr(self._da_fetcher, "backend_name", "verifier-da"))
@@ -288,8 +321,13 @@ class RoundVerifier:
             dimensions["participant_root"] = "unverified"
 
         # --- DA dimension (M6: dual-layer data availability) ----------------
+        # The transcript_root dimension rides along: verifiable when the
+        # manifest-bound transcript payload declares the byte-binding.
         if self._da_fetcher is not None:
-            dimensions["da"] = self._check_da(round_id, attempt, proposal)
+            da_status, transcript_status = self._check_da(round_id, attempt, proposal)
+            dimensions["da"] = da_status
+            if transcript_status != "unverified":
+                dimensions["transcript_root"] = transcript_status
         else:
             dimensions["da"] = "unverified"
 
