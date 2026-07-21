@@ -342,6 +342,19 @@ the attestation vote. The publish side is the shared
 successful report increments the `loss_reports_submitted` ops counter
 (exported by `scripts/monitor.py` as `flchain_loss_reports_total`).
 
+Chunk-level DA (manifest-format use, no schema change): large checkpoint
+payloads may be stored as `checkpoint.json.part-NNNN` objects under the
+existing manifest kind `"chunks"` (per-part sha256/size entries, cid
+lexicographic order = reassembly order, ≤ 10,000 parts) with NO single
+`checkpoint.json` object; the `"checkpoint"` entry commits to the full
+concatenation. New verifiers reassemble transparently (corrupt part →
+`mismatch`/reject, missing part → `unverified`/abstain). OLD verifiers
+encountering a chunked round fail the checkpoint fetch and report the da
+dimension `unverified` (abstain) — safe but non-participating; upgrade
+verifiers before enabling chunked publishing in a mixed committee, or
+publish with `chunk_size<=0`. Producers that never exceed `chunk_size`
+(default 8 MiB post-gzip) emit byte-identical manifests to before.
+
 lora revision pinning (Python-only): `FLCHAIN_LORA_REVISION` (trainer)
 and `VERIFIER_EVAL_LORA_REVISION` (verifier evaluator) pin the hub base
 snapshot; the verifier folds a set revision into the hashed

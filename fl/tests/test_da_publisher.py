@@ -233,3 +233,172 @@ def test_compressed_checkpoint_verifies_end_to_end_through_the_verifier(tmp_path
     verdict = verifier.run_once()
     assert verdict.dimensions["da"] == "ok"
     assert verdict.approve is True
+
+
+# === Chunk-level DA =======================================================
+
+
+def _publish_chunked(tmp_path, *, chunk_size, delta_len=64, compress=-1):
+    """Publish a round whose checkpoint is split into chunk objects."""
+    store = LocalDirObjectStore(tmp_path)
+    checkpoint = _checkpoint([0.125 * i for i in range(delta_len)])
+    manifest, digest = publish_round_da(
+        store,
+        task_id=0,
+        round_id=3,
+        attempt=1,
+        epoch=2,
+        transcript={"round_id": 3},
+        checkpoint=checkpoint,
+        compress_threshold=compress,
+        chunk_size=chunk_size,
+    )
+    return store, checkpoint, manifest, digest
+
+
+def test_publish_round_da_chunks_large_checkpoints(tmp_path):
+    store, checkpoint, manifest, _digest = _publish_chunked(tmp_path, chunk_size=100)
+    payload = checkpoint.to_canonical_json()
+    chunk_entries = sorted(
+        (e for e in manifest.entries if e.kind == "chunks"), key=lambda e: e.cid
+    )
+    assert len(chunk_entries) == (len(payload) + 99) // 100
+    # No single checkpoint.json object is stored...
+    with pytest.raises(Exception):
+        store.get(entry_key(0, 3, 1, "checkpoint", "checkpoint.json"))
+    # ...but the "checkpoint" entry still commits to the FULL payload.
+    entry = manifest.entry("checkpoint")
+    assert entry.size == len(payload)
+    assert hashlib.sha256(payload).hexdigest() == entry.sha256
+    # Each part's stored bytes match its manifest entry, and cid-order
+    # concatenation reproduces the payload byte-for-byte.
+    parts = []
+    for chunk in chunk_entries:
+        part = store.get(entry_key(0, 3, 1, "chunks", chunk.cid))
+        assert hashlib.sha256(part).hexdigest() == chunk.sha256
+        assert len(part) == chunk.size
+        parts.append(part)
+    assert b"".join(parts) == payload
+
+
+def test_publish_round_da_small_checkpoint_stays_single_object(tmp_path):
+    store, checkpoint, manifest, _digest = _publish_chunked(
+        tmp_path, chunk_size=10_000_000, delta_len=4
+    )
+    assert not [e for e in manifest.entries if e.kind == "chunks"]
+    assert store.get(entry_key(0, 3, 1, "checkpoint", "checkpoint.json")) == (
+        checkpoint.to_canonical_json()
+    )
+
+
+def _verifier_for(tmp_path, digest_setup):
+    from flchain_fl.chain_client import InMemoryChainClient
+    from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
+    from flchain_fl.verifier import (
+        DAFetcher,
+        RoundVerifier,
+        participant_root_from_accounts,
+    )
+
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32)
+    client.bond_aggregator()
+    client.crank_round(0)
+    client.close_commits(0)
+    client.finalize_seed(0)
+    client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
+    client.close_openings(0)
+    state = client.get_round(0)
+    digest = digest_setup(int(state["round_id"]), int(state["attempt"]))
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=aggregate_sketch_hash([wrap_i128(3), wrap_i128(-2)]),
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=digest,
+    )
+
+    class _Evaluator:
+        def evaluate(self, checkpoint):
+            return (10, b"\x11" * 32)
+
+    return RoundVerifier(
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=_Evaluator(),
+    )
+
+
+def test_chunked_gzip_checkpoint_verifies_end_to_end(tmp_path):
+    store = LocalDirObjectStore(tmp_path)
+
+    def _setup(round_id, attempt):
+        _manifest, digest = publish_round_da(
+            store,
+            task_id=0,
+            round_id=round_id,
+            attempt=attempt,
+            epoch=1,
+            transcript={"round_id": round_id},
+            checkpoint=_checkpoint([0.5] * 200),
+            compress_threshold=0,  # gzip THEN chunk — both stack
+            chunk_size=64,
+        )
+        return digest
+
+    verdict = _verifier_for(tmp_path, _setup).run_once()
+    assert verdict.dimensions["da"] == "ok"
+    assert verdict.approve is True
+
+
+def test_corrupted_chunk_is_a_da_mismatch(tmp_path):
+    store = LocalDirObjectStore(tmp_path)
+    holder = {}
+
+    def _setup(round_id, attempt):
+        _manifest, digest = publish_round_da(
+            store,
+            task_id=0,
+            round_id=round_id,
+            attempt=attempt,
+            epoch=1,
+            transcript={"round_id": round_id},
+            checkpoint=_checkpoint([0.5] * 200),
+            chunk_size=64,
+        )
+        holder["key"] = entry_key(0, round_id, attempt, "chunks", "checkpoint.json.part-0001")
+        return digest
+
+    verifier = _verifier_for(tmp_path, _setup)
+    (tmp_path / holder["key"]).write_bytes(b"tampered bytes")
+    verdict = verifier.run_once()
+    assert verdict.dimensions["da"] == "mismatch"
+    assert verdict.approve is False
+
+
+def test_missing_chunk_makes_da_unverified_abstain(tmp_path):
+    store = LocalDirObjectStore(tmp_path)
+    holder = {}
+
+    def _setup(round_id, attempt):
+        _manifest, digest = publish_round_da(
+            store,
+            task_id=0,
+            round_id=round_id,
+            attempt=attempt,
+            epoch=1,
+            transcript={"round_id": round_id},
+            checkpoint=_checkpoint([0.5] * 200),
+            chunk_size=64,
+        )
+        holder["key"] = entry_key(0, round_id, attempt, "chunks", "checkpoint.json.part-0000")
+        return digest
+
+    verifier = _verifier_for(tmp_path, _setup)
+    (tmp_path / holder["key"]).unlink()
+    verdict = verifier.run_once()
+    # A syncing/incomplete store is NOT proof of a DA fault: abstain.
+    assert verdict.dimensions["da"] == "unverified"
+    assert verdict.approve is None
