@@ -1976,6 +1976,22 @@ def _select_secure_agg_protocol(protocol: str | None) -> str:
     return "dh"
 
 
+def _resume_round_result(
+    pending_round: tuple[int, Any] | None, epoch: int
+) -> Any | None:
+    """The cached round result to replay for ``epoch``, or ``None``.
+
+    The daemon caches ``(epoch, result)`` the moment the on-chain commitment
+    lands; a same-epoch retry after an aggregator-leg failure must replay
+    those exact materials (every aggregator leg accepts byte-identical
+    re-submissions idempotently) instead of re-training — which would waste
+    DP budget — and re-committing — which the chain rejects with
+    ``DuplicateCommitment``, previously deadlocking the epoch."""
+    if pending_round is not None and int(pending_round[0]) == int(epoch):
+        return pending_round[1]
+    return None
+
+
 def _resolve_round_epoch(chain_client, task_id: int, fallback_epoch: int) -> int:
     """The on-chain task epoch when the backend exposes it, else the local counter.
 
@@ -2418,6 +2434,15 @@ def main() -> int:
     round_index = 0
     registered_epoch: int | None = None
     last_processed_epoch: int | None = None
+    # Round-resume cache: (epoch, result) captured right after the ON-CHAIN
+    # commitment lands. If a later aggregator leg fails, the retry of the
+    # same epoch must NOT re-train (wasting DP budget) or re-commit (the
+    # chain rejects DuplicateCommitment) — it replays the aggregator legs
+    # with these exact materials, which every leg accepts idempotently.
+    # Without this, a mid-round gRPC failure deadlocked the epoch live: the
+    # retry died on DuplicateCommitment and marked the epoch done without
+    # ever delivering the data plane.
+    pending_round: tuple[int, Any] | None = None
     base_local_steps = config.worker.local_steps
 
     try:
@@ -2600,25 +2625,42 @@ def main() -> int:
                         )
 
             try:
-                if task_profile == "V2Sketch":
-                    result = worker.process_v2_training_round(
-                        trainer=trainer,
-                        shard_index=shard_index,
-                        epoch=epoch,
+                resumed = _resume_round_result(pending_round, epoch)
+                if resumed is not None:
+                    # A previous iteration already committed this epoch
+                    # on-chain but died in an aggregator leg — replay the
+                    # legs with the SAME materials (no re-train, no
+                    # re-commit, no extra DP spend).
+                    result = resumed
+                    print(
+                        json.dumps({"event": "round_resumed", "epoch": epoch}),
+                        flush=True,
                     )
                 else:
-                    result = worker.process_training_round(
-                        trainer=trainer,
-                        shard_index=shard_index,
-                        epoch=epoch,
-                    )
+                    pending_round = None  # drop stale state from older epochs
+                    if task_profile == "V2Sketch":
+                        result = worker.process_v2_training_round(
+                            trainer=trainer,
+                            shard_index=shard_index,
+                            epoch=epoch,
+                        )
+                    else:
+                        result = worker.process_training_round(
+                            trainer=trainer,
+                            shard_index=shard_index,
+                            epoch=epoch,
+                        )
 
-                # Retain the committed vector BEFORE the aggregator upload:
-                # the on-chain commitment already landed inside the round
-                # processor, so the openings must be submittable even when
-                # the gRPC leg fails and this iteration aborts.
-                if chain_openings is not None and result.v2_update is not None:
-                    chain_openings.retain(epoch, result.v2_update)
+                    # Retain the committed vector BEFORE the aggregator
+                    # upload: the on-chain commitment already landed inside
+                    # the round processor, so the openings must be
+                    # submittable even when the gRPC leg fails and this
+                    # iteration aborts.
+                    if chain_openings is not None and result.v2_update is not None:
+                        chain_openings.retain(epoch, result.v2_update)
+                    # From here on, retries of this epoch replay the
+                    # aggregator legs instead of re-processing the round.
+                    pending_round = (epoch, result)
 
                 if aggregator_client is not None:
                     aggregator_client.heartbeat(
@@ -2648,17 +2690,25 @@ def main() -> int:
                             v2_update=result.v2_update,
                             sketch_dim=config.verification.sketch_dim,
                         )
+                # Every leg delivered — nothing left to resume for this epoch.
+                pending_round = None
             except Exception as exc:  # noqa: BLE001
                 # A single round's failure must not crash the process: exiting
                 # drops the worker until docker restarts it, and the restarted
                 # process — not knowing what it already submitted — re-submits
                 # and hits DuplicateCommitment, cascading into a restart burst
                 # (observed live on the devnet). Two cases:
-                #   * DuplicateCommitment (spec-16 fl-pow error 0x22): this worker
-                #     already submitted for ``epoch`` (e.g. just before a
-                #     restart); mark the epoch done and wait for it to advance.
+                #   * DuplicateCommitment (spec-16 fl-pow error 0x22): this
+                #     worker already submitted for ``epoch`` from a PREVIOUS
+                #     process (a live restart lost the round-resume cache and
+                #     the original materials with it); mark the epoch done and
+                #     wait for it to advance. In-process retries never land
+                #     here — ``pending_round`` replays the aggregator legs
+                #     without re-committing.
                 #   * anything else (submit timeout, aggregator hiccup): log
-                #     and retry the next iteration at the live chain epoch.
+                #     and retry the next iteration at the live chain epoch —
+                #     resuming from ``pending_round`` when the on-chain
+                #     commitment already landed.
                 msg = str(exc)
                 if "0x22000000" in msg.lower() or "duplicatecommitment" in msg.lower():
                     last_processed_epoch = epoch

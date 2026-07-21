@@ -143,6 +143,24 @@ class InMemoryChainClient:
                 raise ValueError("proof context worker does not match worker_id")
             if bundle.proof_context.model_hash != bytes(_normalize_hash32(payload["model_hash"])):
                 raise ValueError("proof context model_hash does not match submission model_hash")
+        # Mirror the pallet's SubmittedCommitments uniqueness key
+        # (who, task, epoch, shard): fl-pow rejects a second commitment with
+        # DuplicateCommitment (0x22), and in-memory runs must surface the
+        # same failure so daemon logic (round-resume cache, epoch parking)
+        # is exercised without a live chain.
+        worker_id = str(payload.get("worker_id", ""))
+        epoch = int(payload.get("epoch", -1))
+        shard_index = int(payload.get("shard_index", 0))
+        for existing in self.tasks[task_id].submissions:
+            if (
+                str(existing.get("worker_id", "")) == worker_id
+                and int(existing.get("epoch", -1)) == epoch
+                and int(existing.get("shard_index", 0)) == shard_index
+            ):
+                raise ValueError(
+                    "DuplicateCommitment: worker already submitted for this "
+                    "(task, epoch, shard)"
+                )
         self.tasks[task_id].submissions.append(payload)
         return len(self.tasks[task_id].submissions) - 1
 

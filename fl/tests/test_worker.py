@@ -415,3 +415,35 @@ def test_dp_vss_preflight_reruns_on_params_update(capsys):
         if line.startswith("{")
     ]
     assert [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
+
+
+# === Round-resume cache ===================================================
+
+
+def test_resume_round_result_matches_only_same_epoch():
+    from flchain_fl.worker import _resume_round_result
+
+    result = object()
+    assert _resume_round_result((7, result), 7) is result
+    assert _resume_round_result((7, result), 8) is None
+    assert _resume_round_result(None, 7) is None
+
+
+def test_in_memory_chain_rejects_duplicate_commitment():
+    # Fidelity with fl-pow's SubmittedCommitments key (who, task, epoch,
+    # shard): the second submission for the same key must fail with a
+    # DuplicateCommitment-marked error, as the live chain does (0x22) —
+    # this is the failure the daemon's round-resume cache exists to avoid.
+    client = InMemoryChainClient()
+    config = FLConfig()
+    # Enough DP budget for four rounds — this test is about the chain check.
+    config.privacy.dp_target_epsilon = 1000.0
+    worker = FLWorker(config, client)
+
+    worker.process_round(gradient_norm=1.2, shard_index=0, num_samples=32, epoch=1)
+    with pytest.raises(ValueError, match="DuplicateCommitment"):
+        worker.process_round(gradient_norm=1.2, shard_index=0, num_samples=32, epoch=1)
+
+    # A different epoch or shard is NOT a duplicate.
+    worker.process_round(gradient_norm=1.2, shard_index=1, num_samples=32, epoch=1)
+    worker.process_round(gradient_norm=1.2, shard_index=0, num_samples=32, epoch=2)

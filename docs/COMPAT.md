@@ -342,6 +342,18 @@ the attestation vote. The publish side is the shared
 successful report increments the `loss_reports_submitted` ops counter
 (exported by `scripts/monitor.py` as `flchain_loss_reports_total`).
 
+Worker daemon round-resume (Python-only): after the on-chain commitment
+lands the daemon caches the round materials for the current epoch; a
+same-epoch retry after an aggregator-leg failure emits `round_resumed`
+and replays the legs with identical bytes (all three legs accept
+byte-identical re-submissions idempotently) instead of re-training and
+re-committing. `DuplicateCommitment` still parks the epoch — that path
+now only fires after a process restart. `InMemoryChainClient.
+submit_commitment` enforces the pallet's (who, task, epoch, shard)
+uniqueness with a `DuplicateCommitment`-marked `ValueError`; in-memory
+drivers that re-submit for the same key must handle it like the live
+chain's 0x22.
+
 Worker↔aggregator registration (proto, wire-compatible):
 `WorkerRegisterRequest.chain_shard_index` (field 5, proto3 `optional`)
 declares the worker's chain-resolved shard. When present the aggregator
