@@ -488,3 +488,47 @@ def test_reregister_may_change_declared_shard_only_before_payloads():
     # Re-registering with the SAME declaration stays idempotent.
     response = _register(service, "worker-a", 1, shard=2)
     assert response.accepted
+
+
+# === Shard-range fold resolution (per-shard rounds phase 1) ===============
+
+
+def test_resolve_shard_fold_scatters_single_window():
+    from flchain_fl.aggregator import _resolve_shard_fold
+
+    scatter, tracked, offset = _resolve_shard_fold(
+        {2}, 4, 10, shard_ranges=True, declared_full=0
+    )
+    assert (scatter, tracked, offset) == (2, 40, 20)
+    # An explicitly declared full length wins over the num_shards estimate.
+    _, tracked, _ = _resolve_shard_fold(
+        {2}, 4, 10, shard_ranges=True, declared_full=37
+    )
+    assert tracked == 37
+
+
+def test_resolve_shard_fold_rejects_mixed_windows():
+    from flchain_fl.aggregator import MixedShardRoundError, _resolve_shard_fold
+
+    # Pairwise masks only cancel over the FULL survivor sum: mixed windows
+    # cannot be separated, and folding them corrupted the global model
+    # silently before phase 1 of docs/PER_SHARD_ROUNDS.md.
+    with pytest.raises(MixedShardRoundError):
+        _resolve_shard_fold({0, 1}, 4, 10, shard_ranges=True, declared_full=0)
+
+
+def test_resolve_shard_fold_legacy_whole_vector_paths():
+    from flchain_fl.aggregator import _resolve_shard_fold
+
+    # Shard-range mode off: whole-vector fold even when shards differ.
+    assert _resolve_shard_fold({0, 1}, 4, 10, shard_ranges=False, declared_full=0) == (
+        None,
+        10,
+        0,
+    )
+    # Single-shard groups (num_shards == 1) never scatter.
+    assert _resolve_shard_fold({0}, 1, 10, shard_ranges=True, declared_full=0) == (
+        None,
+        10,
+        0,
+    )

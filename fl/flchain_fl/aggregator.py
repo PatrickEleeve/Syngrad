@@ -84,6 +84,39 @@ class AggregatedResult:
     aggregate_sketch: list[int] | None = None
 
 
+class MixedShardRoundError(ValueError):
+    """A shard-range round's survivors span multiple shard windows —
+    pairwise masks only cancel over the full survivor sum, so the windows
+    cannot be separated and folding would corrupt the global model."""
+
+
+def _resolve_shard_fold(
+    shard_indices: set[int],
+    num_shards: int,
+    vector_length: int,
+    *,
+    shard_ranges: bool,
+    declared_full: int,
+) -> tuple[int | None, int, int]:
+    """How a V2 round's mean delta folds into the tracked global vector.
+
+    Returns ``(scatter_shard, tracked_length, fold_offset)``. Shard-range
+    mode with a single shard window scatters into the full-length vector;
+    a MIXED window set in shard-range mode raises
+    :class:`MixedShardRoundError` (previously it silently fell back to a
+    semantically wrong whole-vector fold). Without shard-range mode the
+    legacy whole-vector fold applies."""
+    if shard_ranges and num_shards > 1 and len(shard_indices) > 1:
+        raise MixedShardRoundError(
+            f"survivors span shard windows {sorted(shard_indices)}"
+        )
+    if shard_ranges and num_shards > 1 and len(shard_indices) == 1:
+        scatter_shard = int(next(iter(shard_indices)))
+        tracked_length = declared_full or vector_length * num_shards
+        return scatter_shard, tracked_length, scatter_shard * vector_length
+    return None, vector_length, 0
+
+
 @dataclass(slots=True)
 class RegisteredWorker:
     worker_id: str
@@ -1539,19 +1572,37 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             if chunks_by_worker.get(worker_id)
         }
         num_shards = max(1, len(self.public_params.crt_primes))
-        scatter_shard: int | None = None
-        tracked_length = vector_length
         fold_delta = mean_delta
-        fold_offset = 0
-        if (
-            os.getenv("FLCHAIN_SHARD_RANGES", "0") == "1"
-            and num_shards > 1
-            and len(shard_indices) == 1
-        ):
-            scatter_shard = int(next(iter(shard_indices)))
-            declared_full = int(os.getenv("AGGREGATOR_FULL_VECTOR_LENGTH", "0"))
-            tracked_length = declared_full or vector_length * num_shards
-            fold_offset = scatter_shard * vector_length
+        try:
+            scatter_shard, tracked_length, fold_offset = _resolve_shard_fold(
+                shard_indices,
+                num_shards,
+                vector_length,
+                shard_ranges=os.getenv("FLCHAIN_SHARD_RANGES", "0") == "1",
+                declared_full=int(os.getenv("AGGREGATOR_FULL_VECTOR_LENGTH", "0")),
+            )
+        except MixedShardRoundError:
+            # Folding different shard windows under ONE masking group would
+            # scatter garbage into the global model (masks only cancel over
+            # the full survivor sum). Refuse loudly; the round times out and
+            # rotates. Per-shard rounds (docs/PER_SHARD_ROUNDS.md) are the
+            # real fix.
+            print(
+                json.dumps(
+                    {
+                        "event": "shard_mixed_round_rejected",
+                        "task_id": key[0],
+                        "epoch": key[1],
+                        "shard_indices": sorted(int(s) for s in shard_indices),
+                    }
+                ),
+                flush=True,
+            )
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "round mixes shard windows; per-shard rounds are required "
+                "(see docs/PER_SHARD_ROUNDS.md)",
+            )
 
         if self._global_model is None:
             self._global_model = {

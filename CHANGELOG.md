@@ -6,6 +6,22 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Per-shard rounds: design accepted, phase 1 landed
+
+`docs/PER_SHARD_ROUNDS.md` specifies the M6 follow-up that unlocks
+concurrent multi-shard training: rounds keyed `(task, shard)` with
+`ShardRoundRecord`, per-shard leader election and masking committees,
+an all-shards epoch barrier, a shard-segmented DA layout, and a
+5-phase migration plan (additive spec bump; single-shard tasks stay
+bit-identical). Phase 1 ships now: a shard-range round whose survivors
+span MULTIPLE shard windows is rejected loudly
+(`shard_mixed_round_rejected` event + `FAILED_PRECONDITION`; the round
+times out and rotates) instead of silently mis-folding — pairwise
+masks only cancel over the full survivor sum, so mixed windows
+previously scattered mask-polluted garbage into the global model. The
+fold decision is the new pure `_resolve_shard_fold`
+(`MixedShardRoundError`); non-shard-range behaviour is unchanged.
+
 ### Worker aggregator failover: multi-endpoint + leader re-discovery
 
 A dead aggregator endpoint no longer takes the worker down with it:
