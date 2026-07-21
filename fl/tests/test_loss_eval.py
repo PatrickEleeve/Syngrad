@@ -298,3 +298,37 @@ def test_end_to_end_verifier_reports_real_loss(tmp_path):
     (reported,) = client.round_loss_reports[(0, round_id)].values()
     assert reported > 0  # loss went down: positive milli delta
     assert client.round_loss_validation[(0, round_id)] == spec.hash()
+
+
+def test_lora_revision_pins_the_hashed_identity(tiny_base):
+    # An unpinned spec keeps the pre-revision hash (back-compat); a pinned
+    # revision changes the identity so mixed committees fail loudly at the
+    # chain's first-report-pins check instead of comparing losses across
+    # different base weights.
+    unpinned = CheckpointLossEvaluator(_lora_spec(tiny_base))
+    pinned = CheckpointLossEvaluator(_lora_spec(tiny_base, revision="abc123"))
+    assert pinned.spec.hash() != unpinned.spec.hash()
+    assert ("revision", "abc123") in pinned.spec.params
+    assert not any(k == "revision" for k, _ in unpinned.spec.params)
+
+
+def test_from_env_reads_lora_revision(tiny_base):
+    env = {
+        "VERIFIER_EVAL_MODEL": "lora",
+        "VERIFIER_EVAL_LORA_BASE": tiny_base,
+        "VERIFIER_EVAL_LORA_REVISION": "deadbeef",
+    }
+    pinned = CheckpointLossEvaluator.from_env(env)
+    assert ("revision", "deadbeef") in pinned.spec.params
+    env.pop("VERIFIER_EVAL_LORA_REVISION")
+    assert not any(
+        k == "revision" for k, _ in CheckpointLossEvaluator.from_env(env).spec.params
+    )
+
+
+def test_lora_local_base_loads_with_revision_set(tiny_base):
+    # Local-path bases ignore the revision (it only selects hub snapshots);
+    # a pinned spec must still build and evaluate against a local base.
+    evaluator = CheckpointLossEvaluator(_lora_spec(tiny_base, revision="v1.0"))
+    task = evaluator._eval_task()
+    assert task.manifest.total > 0

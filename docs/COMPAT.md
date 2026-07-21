@@ -342,6 +342,15 @@ the attestation vote. The publish side is the shared
 successful report increments the `loss_reports_submitted` ops counter
 (exported by `scripts/monitor.py` as `flchain_loss_reports_total`).
 
+lora revision pinning (Python-only): `FLCHAIN_LORA_REVISION` (trainer)
+and `VERIFIER_EVAL_LORA_REVISION` (verifier evaluator) pin the hub base
+snapshot; the verifier folds a set revision into the hashed
+validation-set descriptor as params key `revision`, so pinned and
+unpinned committees derive DIFFERENT `validation_set_hash` values and
+the chain's first-report-pins rule rejects the mismatch instead of
+mixing losses across different base weights. Unset preserves existing
+hashes byte-for-byte.
+
 Worker daemon round-resume (Python-only): after the on-chain commitment
 lands the daemon caches the round materials for the current epoch; a
 same-epoch retry after an aggregator-leg failure emits `round_resumed`

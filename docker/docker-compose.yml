@@ -78,6 +78,10 @@ x-worker-env: &worker-env
   AGGREGATOR_URL: ${AGGREGATOR_URL:-aggregator:8080}
   WORKER_ID: ${WORKER_ID:-worker-0}
   WORKER_MODEL: ${WORKER_MODEL:-demo}
+  # lora family: base model + optional pinned hub revision (tag / branch /
+  # commit hash) so every worker trains against identical base weights.
+  FLCHAIN_LORA_BASE: ${FLCHAIN_LORA_BASE:-}
+  FLCHAIN_LORA_REVISION: ${FLCHAIN_LORA_REVISION:-}
   MNIST_DATA_DIR: ${MNIST_DATA_DIR:-}
   LOCAL_STEPS: ${LOCAL_STEPS:-50}
   MAX_GRADIENT_NORM: ${MAX_GRADIENT_NORM:-10.0}
@@ -490,6 +494,12 @@ services:
       VERIFIER_EVAL_MODEL: ${VERIFIER_EVAL_MODEL:-}
       VERIFIER_EVAL_SEED: ${VERIFIER_EVAL_SEED:-1337}
       VERIFIER_EVAL_SAMPLES: ${VERIFIER_EVAL_SAMPLES:-256}
+      # lora family: base + adapter shape + optional pinned hub revision
+      # (all folded into the hashed validation-set identity when set).
+      VERIFIER_EVAL_LORA_BASE: ${VERIFIER_EVAL_LORA_BASE:-}
+      VERIFIER_EVAL_LORA_R: ${VERIFIER_EVAL_LORA_R:-}
+      VERIFIER_EVAL_LORA_ALPHA: ${VERIFIER_EVAL_LORA_ALPHA:-}
+      VERIFIER_EVAL_LORA_REVISION: ${VERIFIER_EVAL_LORA_REVISION:-}
       FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
       # --- M6 DA verification (INDEPENDENT store — never the aggregator's
       # own copy). When set, an unverifiable DA layer makes the verifier

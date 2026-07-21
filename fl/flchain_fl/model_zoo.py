@@ -261,7 +261,12 @@ def build_lora_trainer(
     transformers, peft = _require_lora_deps()
     torch.manual_seed(seed)
     name = base_model or os.getenv("FLCHAIN_LORA_BASE", DEFAULT_LORA_BASE)
-    model = transformers.AutoModelForCausalLM.from_pretrained(name)
+    # Pin the hub snapshot (FLCHAIN_LORA_REVISION: tag / branch / commit
+    # hash). A floating "main" base can silently change between workers,
+    # breaking the deterministic-adapter contract; local-path bases ignore
+    # the revision. Unset keeps the hub default.
+    revision = os.getenv("FLCHAIN_LORA_REVISION", "").strip() or None
+    model = transformers.AutoModelForCausalLM.from_pretrained(name, revision=revision)
     lora_config = peft.LoraConfig(
         task_type=peft.TaskType.CAUSAL_LM,
         r=int(lora_r if lora_r is not None else os.getenv("FLCHAIN_LORA_R", "4")),

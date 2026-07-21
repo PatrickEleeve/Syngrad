@@ -220,9 +220,13 @@ def _build_lora_eval_task(spec: ValidationSetSpec) -> _EvalTask:
     base = params["base"]
     lora_r = int(params["lora_r"])
     lora_alpha = int(params["lora_alpha"])
+    # Optional pinned hub snapshot (tag / branch / commit hash). Part of the
+    # hashed validation-set identity when present, so every committee member
+    # evaluates against the exact same base weights.
+    revision = params.get("revision") or None
 
     torch.manual_seed(0)
-    model = transformers.AutoModelForCausalLM.from_pretrained(base)
+    model = transformers.AutoModelForCausalLM.from_pretrained(base, revision=revision)
     lora_config = peft.LoraConfig(
         task_type=peft.TaskType.CAUSAL_LM,
         r=lora_r,
@@ -321,8 +325,10 @@ class CheckpointLossEvaluator:
         ``VERIFIER_EVAL_SAMPLES`` (default 256). The lora family
         additionally reads ``VERIFIER_EVAL_LORA_BASE`` /
         ``VERIFIER_EVAL_LORA_R`` / ``VERIFIER_EVAL_LORA_ALPHA`` (defaults:
-        the model-zoo tiny base, 4, 8) — these become part of the hashed
-        validation-set identity."""
+        the model-zoo tiny base, 4, 8) and the optional
+        ``VERIFIER_EVAL_LORA_REVISION`` (exact hub snapshot: tag / branch /
+        commit hash; unset = unpinned, preserving pre-revision hashes) —
+        these become part of the hashed validation-set identity."""
         environ = env if env is not None else dict(os.environ)
         model = environ.get("VERIFIER_EVAL_MODEL", "").strip().lower()
         if not model:
@@ -333,6 +339,7 @@ class CheckpointLossEvaluator:
                 ("base", "VERIFIER_EVAL_LORA_BASE"),
                 ("lora_r", "VERIFIER_EVAL_LORA_R"),
                 ("lora_alpha", "VERIFIER_EVAL_LORA_ALPHA"),
+                ("revision", "VERIFIER_EVAL_LORA_REVISION"),
             ):
                 value = environ.get(env_name, "").strip()
                 if value:
