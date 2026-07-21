@@ -217,14 +217,12 @@ class RoundVerifier:
         except Exception:
             self._record_da_availability(True)
             return "mismatch", transcript_status
-        name_by_kind = {"transcript": "transcript.json", "checkpoint": "checkpoint.json"}
         for entry in manifest.entries:
-            name = name_by_kind.get(entry.kind)
-            if name is None:
-                continue  # chunk payloads are spot-checked off-line, not here
+            if entry.kind != "transcript":
+                continue
             try:
                 payload = self._da_fetcher.fetch(
-                    entry_key(self._task_id, round_id, attempt, entry.kind, name)
+                    entry_key(self._task_id, round_id, attempt, "transcript", "transcript.json")
                 )
             except Exception:
                 self._record_da_availability(False)
@@ -235,10 +233,70 @@ class RoundVerifier:
             if len(payload) != int(entry.size):
                 self._record_da_availability(True)
                 return "mismatch", transcript_status
-            if entry.kind == "transcript":
-                transcript_status = self._check_transcript_root(payload, proposal)
+            transcript_status = self._check_transcript_root(payload, proposal)
+        # Checkpoint (single object OR chunked): every stored byte is
+        # hash-verified — per-part sha256 for chunked payloads, then the
+        # reassembled whole against the "checkpoint" entry.
+        if manifest.entry("checkpoint") is not None:
+            _payload, checkpoint_status = self._fetch_manifest_checkpoint(
+                manifest, round_id, attempt
+            )
+            if checkpoint_status == "unavailable":
+                self._record_da_availability(False)
+                return "unverified", transcript_status
+            if checkpoint_status == "mismatch":
+                self._record_da_availability(True)
+                return "mismatch", transcript_status
         self._record_da_availability(True)
         return "ok", transcript_status
+
+    def _fetch_manifest_checkpoint(
+        self, manifest: Any, round_id: int, attempt: int
+    ) -> tuple[bytes | None, str]:
+        """Fetch + hash-verify the manifest's checkpoint payload.
+
+        Returns ``(payload, "ok")``, ``(None, "unavailable")`` (fetch
+        failure — the store may be syncing) or ``(None, "mismatch")``
+        (bytes present but hashes disagree — a DA fault). Chunked payloads
+        (kind ``"chunks"``, cids in lexicographic reassembly order) are
+        verified part-by-part before the whole is checked against the
+        ``"checkpoint"`` entry."""
+        from .da_manifest import entry_key
+
+        entry = manifest.entry("checkpoint")
+        if entry is None:
+            return None, "unavailable"
+        chunk_entries = sorted(
+            (e for e in manifest.entries if e.kind == "chunks"),
+            key=lambda e: e.cid,
+        )
+        if chunk_entries:
+            parts: list[bytes] = []
+            for chunk in chunk_entries:
+                try:
+                    part = self._da_fetcher.fetch(
+                        entry_key(self._task_id, round_id, attempt, "chunks", chunk.cid)
+                    )
+                except Exception:
+                    return None, "unavailable"
+                if hashlib.sha256(part).hexdigest() != chunk.sha256:
+                    return None, "mismatch"
+                if len(part) != int(chunk.size):
+                    return None, "mismatch"
+                parts.append(part)
+            payload = b"".join(parts)
+        else:
+            try:
+                payload = self._da_fetcher.fetch(
+                    entry_key(self._task_id, round_id, attempt, "checkpoint", "checkpoint.json")
+                )
+            except Exception:
+                return None, "unavailable"
+        if hashlib.sha256(payload).hexdigest() != entry.sha256:
+            return None, "mismatch"
+        if len(payload) != int(entry.size):
+            return None, "mismatch"
+        return payload, "ok"
 
     def _check_transcript_root(
         self, payload: bytes, proposal: dict[str, Any]
@@ -423,7 +481,7 @@ class RoundVerifier:
         manifest blake2b must match the proposal, the payload sha256/size
         must match the manifest entry. Returns ``None`` on any failure."""
         from .da_checkpoint import RoundCheckpoint
-        from .da_manifest import DataAvailabilityManifest, entry_key, manifest_key
+        from .da_manifest import DataAvailabilityManifest, manifest_key
 
         try:
             raw = self._da_fetcher.fetch(manifest_key(self._task_id, round_id, attempt))
@@ -435,18 +493,9 @@ class RoundVerifier:
             manifest = DataAvailabilityManifest.from_json(raw)
         except Exception:
             return None
-        entry = manifest.entry("checkpoint")
-        if entry is None:
-            return None
-        try:
-            payload = self._da_fetcher.fetch(
-                entry_key(self._task_id, round_id, attempt, "checkpoint", "checkpoint.json")
-            )
-        except Exception:
-            return None
-        if hashlib.sha256(payload).hexdigest() != entry.sha256:
-            return None
-        if len(payload) != int(entry.size):
+        # Single object or chunked — the helper verifies every stored byte.
+        payload, status = self._fetch_manifest_checkpoint(manifest, round_id, attempt)
+        if status != "ok" or payload is None:
             return None
         try:
             return RoundCheckpoint.from_json(payload)

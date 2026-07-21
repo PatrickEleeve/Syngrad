@@ -98,6 +98,7 @@ def publish_round_da(
     transcript: dict[str, Any],
     checkpoint: RoundCheckpoint,
     compress_threshold: int = 65536,
+    chunk_size: int = 8 * 1024 * 1024,
 ) -> tuple[DataAvailabilityManifest, bytes]:
     """Publish one round attempt's DA object set and return
     ``(manifest, manifest_hash)`` — the hash is the value the leader binds
@@ -110,6 +111,13 @@ def publish_round_da(
     delta vectors compress ~4-6x, which is what keeps million-parameter
     dense checkpoints tractable in the DA store. Set the threshold
     negative to disable.
+
+    Payloads still exceeding ``chunk_size`` after compression are stored
+    as ``checkpoint.json.part-NNNN`` chunk objects (manifest kind
+    ``"chunks"``, per-part sha256) with the ``"checkpoint"`` entry
+    committing to the full concatenation — bounded object sizes for
+    gigabyte-scale checkpoints. Verifiers reassemble transparently. Set
+    ``chunk_size`` to 0/negative to disable chunking.
 
     ``store`` needs ``put(key, bytes)`` and (optionally) a ``label``
     attribute used as the manifest replica label."""
@@ -125,6 +133,7 @@ def publish_round_da(
         checkpoint_bytes=checkpoint_bytes,
         checkpoint_cid=checkpoint.checkpoint_cid,
         replicas=[str(getattr(store, "label", "localdir"))],
+        chunk_size=int(chunk_size) if int(chunk_size) > 0 else None,
     )
     for key, payload in objects.items():
         store.put(key, payload)

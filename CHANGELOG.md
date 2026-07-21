@@ -6,6 +6,23 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Chunk-level DA: bounded object sizes for gigabyte-scale checkpoints
+
+Checkpoint payloads exceeding `publish_round_da`'s `chunk_size` (default
+8 MiB, applied AFTER gzip) are now stored as `checkpoint.json.part-NNNN`
+objects — the long-declared-but-unused manifest kind `"chunks"`, one
+entry per part committing to that part's sha256/size — and no single
+`checkpoint.json` object is written. The `"checkpoint"` entry still
+commits to the full concatenation, so the hash chain is unweakened: the
+verifier hash-verifies every part, reassembles in cid order (cids are
+zero-padded so lexicographic order IS reassembly order, capped at
+10,000 parts), and checks the whole against the checkpoint entry before
+gzip-sniffing and evaluating. A corrupted part is a DA `mismatch`
+(reject); a missing part is `unverified` (abstain — a syncing store is
+not proof of a fault). Small checkpoints keep the single-object layout
+byte-identically; the `_check_da` dimension now fully verifies chunked
+payloads instead of skipping the `chunks` kind.
+
 ### lora base revision pinning + nightly live-smoke CI
 
 * **lora revision pinning.** A floating hub base ("main") can silently

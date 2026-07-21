@@ -165,6 +165,11 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+#: Hard cap on checkpoint chunk objects per round (cids are zero-padded to
+#: four digits so lexicographic cid order IS reassembly order).
+MAX_CHECKPOINT_CHUNKS = 10_000
+
+
 def build_round_manifest(
     *,
     task_id: int,
@@ -175,10 +180,20 @@ def build_round_manifest(
     checkpoint_bytes: bytes | None,
     checkpoint_cid: str | None,
     replicas: list[str],
+    chunk_size: int | None = None,
 ) -> tuple[DataAvailabilityManifest, dict[str, bytes]]:
     """Build the manifest plus the ``{storage_key: payload}`` objects to
     publish alongside it. The transcript is always present; the checkpoint
-    entry is included when checkpoint bytes are available."""
+    entry is included when checkpoint bytes are available.
+
+    Chunk-level DA: when ``chunk_size`` is set and the checkpoint payload
+    exceeds it, the payload is stored as ``checkpoint.json.part-NNNN``
+    objects (kind ``"chunks"``, one manifest entry per part committing to
+    that part's bytes) and NO single ``checkpoint.json`` object is written.
+    The ``"checkpoint"`` entry still commits to the FULL payload (size +
+    sha256 of the concatenation), so verifiers hash-verify each part,
+    reassemble in cid order, and check the whole — bounded object sizes
+    for gigabyte-scale checkpoints without weakening the hash chain."""
     transcript_key = entry_key(task_id, round_id, attempt, "transcript", "transcript.json")
     objects: dict[str, bytes] = {transcript_key: bytes(transcript_bytes)}
     entries = [
@@ -191,17 +206,40 @@ def build_round_manifest(
         )
     ]
     if checkpoint_bytes is not None:
+        payload = bytes(checkpoint_bytes)
         checkpoint_key = entry_key(task_id, round_id, attempt, "checkpoint", "checkpoint.json")
-        objects[checkpoint_key] = bytes(checkpoint_bytes)
         entries.append(
             DAEntry(
                 kind="checkpoint",
                 cid=str(checkpoint_cid or checkpoint_key.rsplit("/", 1)[-1]),
-                size=len(checkpoint_bytes),
-                sha256=sha256_hex(bytes(checkpoint_bytes)),
+                size=len(payload),
+                sha256=sha256_hex(payload),
                 replicas=list(replicas),
             )
         )
+        if chunk_size is not None and 0 < int(chunk_size) < len(payload):
+            step = int(chunk_size)
+            num_parts = (len(payload) + step - 1) // step
+            if num_parts > MAX_CHECKPOINT_CHUNKS:
+                raise ValueError(
+                    f"checkpoint needs {num_parts} chunks; cap is "
+                    f"{MAX_CHECKPOINT_CHUNKS} — raise chunk_size"
+                )
+            for index in range(num_parts):
+                part = payload[index * step : (index + 1) * step]
+                name = f"checkpoint.json.part-{index:04d}"
+                objects[entry_key(task_id, round_id, attempt, "chunks", name)] = part
+                entries.append(
+                    DAEntry(
+                        kind="chunks",
+                        cid=name,
+                        size=len(part),
+                        sha256=sha256_hex(part),
+                        replicas=list(replicas),
+                    )
+                )
+        else:
+            objects[checkpoint_key] = payload
     manifest = DataAvailabilityManifest(
         task_id=task_id, round_id=round_id, attempt=attempt, epoch=epoch, entries=entries
     )
