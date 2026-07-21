@@ -69,7 +69,7 @@ parameter_types! {
 pub struct TestCommittee;
 impl pallet_fl_pow::AuditCommitteeProvider<u64> for TestCommittee {
     fn is_member(who: &u64) -> bool {
-        matches!(who, 90 | 91 | 92)
+        matches!(who, 90..=92)
     }
     fn member_count() -> u32 {
         3
@@ -101,7 +101,7 @@ std::thread_local! {
     /// `Finalized` (what flchain-aggregation's `FinalizedEpochRounds` index
     /// answers in the real runtime).
     static FINALIZED_ROUNDS: std::cell::RefCell<std::collections::BTreeSet<(u64, u32)>> =
-        std::cell::RefCell::new(std::collections::BTreeSet::new());
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
 }
 
 /// Mock of the aggregation pallet's round-finalized settlement gate.
@@ -123,7 +123,7 @@ std::thread_local! {
     /// (task_id, epoch) -> committee-median loss delta (what the aggregation
     /// pallet's `epoch_round_loss_delta` answers in the real runtime).
     static ROUND_LOSS: std::cell::RefCell<std::collections::BTreeMap<(u64, u32), i32>> =
-        std::cell::RefCell::new(std::collections::BTreeMap::new());
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 /// Mock of the aggregation pallet's committee loss-delta source (spec 14).

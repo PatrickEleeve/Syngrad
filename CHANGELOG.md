@@ -6,6 +6,29 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Streaming receipts + gRPC fuzz hardening (cross-phase leftovers)
+
+- **Streaming receipts (closes the M6 gap)**: the streaming data plane now
+  returns M4 signed per-chunk receipts. `proto/worker.proto` gains a
+  `ChunkReceipt` message and trailing `repeated ChunkReceipt receipts`
+  fields on `UploadAck`/`UploadStatus` (wire-additive). The ack carries
+  re-signed receipts for EVERY stored chunk of the worker's round vector —
+  an aborted stream never returns its ack, so receipts from before the
+  abort are recovered by the resume stream's ack, and a fully-uploaded
+  restarted worker recovers them from `QueryUpload`.
+  `AggregatorClient._stream_v2_chunks` persists them to
+  `FLCHAIN_RECEIPT_DIR` like the unary path.
+- **gRPC surface fuzzing (closes the M8 deferral)**: new
+  `fl/tests/test_grpc_fuzz.py` — seeded, reproducible descriptor-driven
+  fuzz pass over every `WorkerService`/`WorkerDataPlaneV2` RPC (boundary
+  ints, NaN/inf floats, weird strings, random bytes/maps/nested messages),
+  random streaming frame bursts, and raw non-protobuf wire bytes. The
+  invariant is that the server only ever answers with deliberate status
+  codes (never `UNKNOWN`/`INTERNAL` = unhandled exception) and keeps
+  serving well-formed requests afterwards. The fuzz pass found no
+  validation gaps; the stale "fuzzing deferred" notes in
+  `aggregator.py`/`THREAT_MODEL.md` are updated.
+
 ### Per-shard rounds: design accepted, phase 1 landed
 
 `docs/PER_SHARD_ROUNDS.md` specifies the M6 follow-up that unlocks
