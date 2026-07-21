@@ -1976,6 +1976,74 @@ def _select_secure_agg_protocol(protocol: str | None) -> str:
     return "dh"
 
 
+def _split_aggregator_urls(raw: str | None) -> list[str]:
+    """``AGGREGATOR_URL`` as an ordered failover list (comma-separated)."""
+    return [part.strip() for part in (raw or "").split(",") if part.strip()]
+
+
+def _aggregator_unavailable(exc: Exception) -> bool:
+    """Whether an aggregator-leg failure looks like the ENDPOINT being down
+    (connect failure / timeout) rather than a protocol-level rejection.
+
+    Only these trigger failover: an INVALID_ARGUMENT or FAILED_PRECONDITION
+    from a healthy aggregator must never be answered by hopping endpoints."""
+    try:
+        import grpc
+    except ImportError:
+        return isinstance(exc, TimeoutError)
+    if isinstance(exc, grpc.RpcError):
+        code = exc.code() if callable(getattr(exc, "code", None)) else None
+        return code in (
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.StatusCode.DEADLINE_EXCEEDED,
+        )
+    return isinstance(exc, TimeoutError)
+
+
+def _resolve_chain_leader_endpoint(chain_client: Any, task_id: int) -> str | None:
+    """The current round leader's advertised endpoint, or ``None``."""
+    if not hasattr(chain_client, "get_aggregator_endpoint"):
+        return None
+    try:
+        leader = None
+        if hasattr(chain_client, "get_round"):
+            round_state = chain_client.get_round(task_id) or {}
+            leader = round_state.get("leader")
+        endpoint = chain_client.get_aggregator_endpoint(leader)
+        return str(endpoint) if endpoint else None
+    except Exception:  # noqa: BLE001 - discovery is best-effort
+        return None
+
+
+def _next_aggregator_url(
+    current: str,
+    fallbacks: list[str],
+    chain_client: Any,
+    task_id: int,
+    *,
+    endpoint_from_chain: bool,
+) -> str | None:
+    """The endpoint to fail over to after ``current`` became unreachable.
+
+    Preference order: the chain-advertised endpoint of the CURRENT round
+    leader (the leader may have rotated to a different bonded aggregator),
+    then the next entry of the static failover list. ``None`` when no
+    alternative differs from ``current``."""
+    if endpoint_from_chain:
+        chain_endpoint = _resolve_chain_leader_endpoint(chain_client, task_id)
+        if chain_endpoint and chain_endpoint != current:
+            return chain_endpoint
+    if current in fallbacks:
+        start = fallbacks.index(current) + 1
+        rotated = fallbacks[start:] + fallbacks[:start]
+    else:
+        rotated = list(fallbacks)
+    for candidate in rotated:
+        if candidate != current:
+            return candidate
+    return None
+
+
 def _resume_round_result(
     pending_round: tuple[int, Any] | None, epoch: int
 ) -> Any | None:
@@ -2385,37 +2453,35 @@ def main() -> int:
 
     aggregator_client = None
     peer_worker_ids: list[str] = []
-    aggregator_url = os.getenv("AGGREGATOR_URL")
-    # M4 endpoint discovery (opt-in: FLCHAIN_ENDPOINT_FROM_CHAIN=1): resolve
-    # the current round leader's advertised endpoint from the chain
-    # (TaskRegistry.AggregatorEndpoints), keeping AGGREGATOR_URL as the
-    # devnet fallback when the round/leader/endpoint is not resolvable yet.
-    if os.getenv("FLCHAIN_ENDPOINT_FROM_CHAIN", "0") == "1" and hasattr(
-        chain_client, "get_aggregator_endpoint"
-    ):
-        try:
-            leader = None
-            if hasattr(chain_client, "get_round"):
-                round_state = chain_client.get_round(config.chain.task_id) or {}
-                leader = round_state.get("leader")
-            chain_endpoint = chain_client.get_aggregator_endpoint(leader)
-            if chain_endpoint:
-                aggregator_url = chain_endpoint
-                print(
-                    json.dumps(
-                        {
-                            "worker_id": config.worker.worker_id,
-                            "aggregator_endpoint_from_chain": chain_endpoint,
-                            "round_leader": str(leader) if leader else None,
-                        }
-                    ),
-                    flush=True,
-                )
-        except Exception:  # noqa: BLE001 - fall back to AGGREGATOR_URL
-            pass
-    if aggregator_url:
-        aggregator_client = AggregatorClient(
-            aggregator_url,
+    # AGGREGATOR_URL is an ordered failover list (comma-separated); the
+    # chain-advertised leader endpoint (FLCHAIN_ENDPOINT_FROM_CHAIN=1) is
+    # preferred over every static entry.
+    aggregator_fallback_urls = _split_aggregator_urls(os.getenv("AGGREGATOR_URL"))
+    endpoint_from_chain = os.getenv("FLCHAIN_ENDPOINT_FROM_CHAIN", "0") == "1"
+    aggregator_url = aggregator_fallback_urls[0] if aggregator_fallback_urls else None
+    # M4 endpoint discovery: resolve the current round leader's advertised
+    # endpoint from the chain (TaskRegistry.AggregatorEndpoints), keeping
+    # AGGREGATOR_URL as the devnet fallback when the round/leader/endpoint
+    # is not resolvable yet.
+    if endpoint_from_chain:
+        chain_endpoint = _resolve_chain_leader_endpoint(
+            chain_client, config.chain.task_id
+        )
+        if chain_endpoint:
+            aggregator_url = chain_endpoint
+            print(
+                json.dumps(
+                    {
+                        "worker_id": config.worker.worker_id,
+                        "aggregator_endpoint_from_chain": chain_endpoint,
+                    }
+                ),
+                flush=True,
+            )
+
+    def _build_aggregator_client(url: str) -> AggregatorClient:
+        return AggregatorClient(
+            url,
             tls_ca_cert_path=os.getenv("AGGREGATOR_CA_CERT_PATH"),
             secure_agg_protocol=os.getenv("SECURE_AGG_PROTOCOL"),
             rpc_timeout_seconds=float(os.getenv("AGGREGATOR_RPC_TIMEOUT_SECONDS", "10")),
@@ -2429,7 +2495,41 @@ def main() -> int:
             auth_token=os.getenv("AGGREGATOR_AUTH_TOKEN"),
             max_message_bytes=int(os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(4 * 1024 * 1024))),
         )
-        aggregator_client.wait_until_ready(timeout=aggregator_ready_timeout)
+
+    if aggregator_url:
+        # Startup failover: try the resolved endpoint first, then each
+        # remaining static candidate, so one dead aggregator does not keep
+        # the whole worker down.
+        candidates = [aggregator_url] + [
+            url for url in aggregator_fallback_urls if url != aggregator_url
+        ]
+        per_candidate_timeout = max(
+            5.0, aggregator_ready_timeout / max(1, len(candidates))
+        )
+        last_error: Exception | None = None
+        for index, candidate in enumerate(candidates):
+            client = _build_aggregator_client(candidate)
+            try:
+                client.wait_until_ready(timeout=per_candidate_timeout)
+            except TimeoutError as exc:
+                last_error = exc
+                client.close()
+                print(
+                    json.dumps(
+                        {
+                            "event": "aggregator_unreachable",
+                            "endpoint": candidate,
+                            "remaining_candidates": len(candidates) - index - 1,
+                        }
+                    ),
+                    flush=True,
+                )
+                continue
+            aggregator_client = client
+            aggregator_url = candidate
+            break
+        if aggregator_client is None:
+            raise last_error or TimeoutError("no aggregator endpoint reachable")
 
     round_index = 0
     registered_epoch: int | None = None
@@ -2718,6 +2818,38 @@ def main() -> int:
                     ),
                     flush=True,
                 )
+                # Aggregator failover: when the ENDPOINT looks down (connect
+                # failure / deadline, never a protocol rejection), hop to the
+                # chain-advertised current-leader endpoint or the next static
+                # candidate and force re-registration. The round-resume cache
+                # keeps this epoch's materials for replay on the new target.
+                if aggregator_client is not None and _aggregator_unavailable(exc):
+                    next_url = _next_aggregator_url(
+                        aggregator_url or "",
+                        aggregator_fallback_urls,
+                        chain_client,
+                        config.chain.task_id,
+                        endpoint_from_chain=endpoint_from_chain,
+                    )
+                    if next_url:
+                        try:
+                            aggregator_client.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        aggregator_client = _build_aggregator_client(next_url)
+                        print(
+                            json.dumps(
+                                {
+                                    "event": "aggregator_failover",
+                                    "from": aggregator_url,
+                                    "to": next_url,
+                                    "epoch": epoch,
+                                }
+                            ),
+                            flush=True,
+                        )
+                        aggregator_url = next_url
+                        registered_epoch = None  # re-register on the new target
                 round_watchdog.disarm()
                 time.sleep(max(round_interval_seconds, 3.0))
                 continue

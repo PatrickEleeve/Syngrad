@@ -6,6 +6,27 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Worker aggregator failover: multi-endpoint + leader re-discovery
+
+A dead aggregator endpoint no longer takes the worker down with it:
+
+* `AGGREGATOR_URL` is now an ordered failover list (comma-separated).
+  At startup the worker tries the chain-advertised leader endpoint
+  (when `FLCHAIN_ENDPOINT_FROM_CHAIN=1`) first, then each static
+  candidate in turn (`aggregator_unreachable` events), instead of
+  blocking on one dead target.
+* Mid-run, a CONNECTIVITY failure (gRPC `UNAVAILABLE` /
+  `DEADLINE_EXCEEDED` / ready-timeout — never a protocol rejection from
+  a healthy aggregator) triggers failover: the worker re-resolves the
+  current round leader's advertised endpoint from the chain (the leader
+  may have rotated to a different bonded aggregator), falls back to the
+  next static candidate, rebuilds the client (`aggregator_failover`
+  event) and forces re-registration on the new target. The round-resume
+  cache keeps the epoch's materials for replay, so an already-committed
+  epoch continues on the successor without re-training or
+  re-committing.
+* Single-endpoint deployments behave exactly as before.
+
 ### Aggregation pallet weights — spec_version 19
 
 Every aggregation extrinsic moved off its placeholder inline weight
