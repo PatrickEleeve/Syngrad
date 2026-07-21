@@ -1,0 +1,310 @@
+"""Round-leader daemon logic (import-light: no torch/grpc)."""
+
+from flchain_fl.chain_client import InMemoryChainClient
+from flchain_fl.chain_openings import ChainOpeningsSubmitter
+from flchain_fl.da_checkpoint import RoundCheckpoint
+from flchain_fl.leader import RoundLeader
+from flchain_fl.object_store import LocalDirObjectStore
+from flchain_fl.sketch import aggregate_sketch_hash
+from flchain_fl.verifier import (
+    DAFetcher,
+    RoundVerifier,
+    participant_root_from_accounts,
+)
+
+SKETCH_DIM = 4
+WORKER = "in-memory-worker"  # in-memory submit_openings default identity
+
+_CtxChain = InMemoryChainClient  # carries the spec-12 surface natively now
+
+
+class _Anchor:
+    """Stub of the aggregator's anchor/snapshot surface."""
+
+    def __init__(self) -> None:
+        self.ready = False
+        self.transcript_hash = b"\x07" * 32
+        self.rounds_aggregated = 1
+        self.accumulated_delta = [0.5, -0.25]
+
+    def get_round_anchor(self, task_id: int, epoch: int):
+        return {"ready": self.ready, "transcript_hash": self.transcript_hash}
+
+    def get_global_model(self, task_id: int):
+        return self.rounds_aggregated, list(self.accumulated_delta)
+
+
+def _v2_update(length: int = 8) -> dict:
+    return {
+        "quantized_values": [(-1) ** i * (i + 1) for i in range(length)],
+        "salts": [bytes([i]) * 16 for i in range(length)],
+    }
+
+
+def _commit(client: InMemoryChainClient, worker_id: str, epoch: int) -> None:
+    client.submit_commitment(
+        0,
+        {
+            "worker_id": worker_id,
+            "epoch": epoch,
+            "vector_meta": {"vector_len": 8, "chunk_count": 1},
+        },
+    )
+
+
+def _setup(tmp_path):
+    client = _CtxChain()
+    client.create_task(0, "aa" * 32)
+    client.bond_aggregator()
+    anchor = _Anchor()
+    store = LocalDirObjectStore(tmp_path)
+    leader = RoundLeader(
+        client, 0, anchor=anchor, store=store, checkpoint_model="demo"
+    )
+    return client, anchor, store, leader
+
+
+def test_leader_closes_the_full_round_without_the_experiment_driver(tmp_path):
+    """The crown-jewel loop: worker daemon commits + opens (chain_openings),
+    the leader daemon drives every leader-only transition + DA publish, the
+    verifier sidecar approves the result — no run_experiment involved."""
+    client, anchor, store, leader = _setup(tmp_path)
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    client.crank_round(0)
+
+    assert leader.run_once() is None  # aggregation not finished yet
+    anchor.ready = True
+    assert leader.run_once()["event"] == "leader_commits_closed"
+    assert leader.run_once()["event"] == "leader_seed_finalized"
+    assert leader.run_once() is None  # nobody opened: never close empty
+
+    submitter = ChainOpeningsSubmitter(client, 0, sketch_dim=SKETCH_DIM)
+    submitter.retain(epoch, _v2_update())
+    assert submitter.poll() is not None
+
+    closed = leader.run_once()
+    assert closed["event"] == "leader_openings_closed"
+    assert closed["dropped"] == []  # everyone expected has opened: no grace
+
+    proposed = leader.run_once()
+    assert proposed["event"] == "leader_proposed"
+    state = client.get_round(0)
+    assert state["phase"] == "Attesting"
+    proposal = state["proposal"]
+    # Canonical, chain-verifiable roots and the chain-recomputed sketch.
+    assert proposal["participant_root"] == participant_root_from_accounts([WORKER])
+    openings = client.get_round_openings(0)
+    assert proposal["aggregate_sketch_hash"] == aggregate_sketch_hash(
+        openings[WORKER]["sketch"]
+    )
+    # The transcript root is byte-bound to the PUBLISHED transcript (the
+    # aggregator's anchor hash is committed as a field inside it).
+    import hashlib
+    import json as _json
+
+    round_id, attempt = int(state["round_id"]), int(state["attempt"])
+    transcript_bytes = store.get(
+        f"da/task-0/round-{round_id}/attempt-{attempt}/transcript.json"
+    )
+    assert proposal["transcript_root"] == hashlib.blake2b(
+        transcript_bytes, digest_size=32
+    ).digest()
+    transcript_obj = _json.loads(transcript_bytes)
+    assert transcript_obj["binding"] == "flchain-transcript-root-v1"
+    assert transcript_obj["aggregator_transcript_hash"] == ("07" * 32)
+    assert proposal["da_manifest_hash"] != b"\x00" * 32
+
+    # First round: the published checkpoint's round_delta IS the accumulated.
+    checkpoint = RoundCheckpoint.from_json(
+        store.get(
+            f"da/task-0/round-{round_id}/attempt-{attempt}/checkpoint.json"
+        )
+    )
+    assert checkpoint.accumulated_delta == [0.5, -0.25]
+    assert checkpoint.round_delta == [0.5, -0.25]
+    assert checkpoint.model == "demo"
+
+    # The verifier fetches the leader's DA objects and approves.
+    class _Evaluator:
+        def evaluate(self, cp):
+            assert cp.accumulated_delta == [0.5, -0.25]
+            return (42, b"\x33" * 32)
+
+    verifier = RoundVerifier(
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=_Evaluator(),
+    )
+    verdict = verifier.run_once()
+    assert verdict.approve is True
+    # ALL FOUR dimensions verify: the transcript root is now byte-bound.
+    assert verdict.dimensions == {
+        "sketch": "ok",
+        "participant_root": "ok",
+        "transcript_root": "ok",
+        "da": "ok",
+    }
+    assert client.get_round(0)["phase"] == "Finalized"
+    assert client.round_loss_reports[(0, round_id)] == {"in-memory-verifier": 42}
+
+    # The leader has nothing left to do for this round.
+    assert leader.run_once() is None
+
+
+def test_leader_drops_laggards_only_after_the_grace_window(tmp_path):
+    client, anchor, store, _ = _setup(tmp_path)
+    now = [1000.0]
+    leader = RoundLeader(
+        client,
+        0,
+        anchor=anchor,
+        store=store,
+        openings_grace_seconds=60.0,
+        clock=lambda: now[0],
+    )
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    _commit(client, "w-laggard", epoch)
+    client.crank_round(0)
+    anchor.ready = True
+    leader.run_once()  # close commits
+    leader.run_once()  # finalize seed
+
+    submitter = ChainOpeningsSubmitter(client, 0, sketch_dim=SKETCH_DIM)
+    submitter.retain(epoch, _v2_update())
+    submitter.poll()  # only WORKER opens; w-laggard never does
+
+    assert leader.run_once() is None  # grace armed, still waiting
+    now[0] += 59.0
+    assert leader.run_once() is None  # inside the window
+    now[0] += 2.0
+    closed = leader.run_once()
+    assert closed["event"] == "leader_openings_closed"
+    assert closed["dropped"] == ["w-laggard"]
+    assert client.get_round_participants(0) == [WORKER]
+
+
+def test_same_account_matches_across_ss58_prefixes():
+    import pytest
+
+    ss58 = pytest.importorskip("substrateinterface.utils.ss58")
+    from flchain_fl.leader import _same_account
+
+    pubkey = "d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"
+    generic = ss58.ss58_encode("0x" + pubkey, 42)  # //Alice, substrate prefix
+    polkadot = ss58.ss58_encode("0x" + pubkey, 0)  # same key, runtime prefix
+    assert generic != polkadot  # different strings...
+    assert _same_account(generic, polkadot)  # ...same account
+    other = ss58.ss58_encode("0x" + "11" * 32, 42)
+    assert not _same_account(generic, other)
+
+
+def test_leader_skips_rounds_led_by_another_aggregator(tmp_path):
+    client, anchor, store, leader = _setup(tmp_path)
+    _commit(client, WORKER, client.get_task_epoch(0))
+    client.crank_round(0)
+    anchor.ready = True
+    client.account_id = "another-aggregator"  # not the round's leader
+    assert leader.run_once() is None
+    assert client.get_round(0)["phase"] == "Open"
+    client.account_id = InMemoryChainClient.IN_MEMORY_LEADER
+    assert leader.run_once()["event"] == "leader_commits_closed"
+
+
+def test_restarted_leader_recovers_previous_delta_from_its_store(tmp_path):
+    client, anchor, store, leader = _setup(tmp_path)
+
+    def drive_round(leader, epoch):
+        client.crank_round(0)
+        leader.run_once()  # close commits
+        leader.run_once()  # finalize seed
+        submitter = ChainOpeningsSubmitter(client, 0, sketch_dim=SKETCH_DIM)
+        submitter.retain(epoch, _v2_update())
+        submitter.poll()
+        leader.run_once()  # close openings
+        assert leader.run_once()["event"] == "leader_proposed"
+        client.finalize_unattested(0)
+
+    anchor.ready = True
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    drive_round(leader, epoch)
+
+    # Restart: a FRESH leader with the same store must derive round 2's
+    # delta as post − round-1 accumulated, not post − zero.
+    anchor.rounds_aggregated = 2
+    anchor.accumulated_delta = [0.75, -0.25]
+    restarted = RoundLeader(
+        client, 0, anchor=anchor, store=store, checkpoint_model="demo"
+    )
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    drive_round(restarted, epoch)
+
+    state = client.get_round(0)
+    checkpoint = RoundCheckpoint.from_json(
+        store.get(
+            f"da/task-0/round-{state['round_id']}/attempt-{state['attempt']}/checkpoint.json"
+        )
+    )
+    assert checkpoint.accumulated_delta == [0.75, -0.25]
+    assert checkpoint.round_delta == [0.25, 0.0]
+
+
+def test_leader_writes_ops_metrics(tmp_path):
+    import json
+
+    from flchain_fl.ops_report import OpsReportWriter
+
+    client, anchor, store, _ = _setup(tmp_path)
+    now = [0.0]
+    report_path = tmp_path / "ops.json"
+    leader = RoundLeader(
+        client,
+        0,
+        anchor=anchor,
+        store=store,
+        openings_grace_seconds=30.0,
+        clock=lambda: now[0],
+        ops_report=OpsReportWriter(report_path, "leader"),
+    )
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    _commit(client, "w-laggard", epoch)
+    client.crank_round(0)
+    anchor.ready = True
+    leader.run_once()  # close commits
+    leader.run_once()  # finalize seed
+    submitter = ChainOpeningsSubmitter(client, 0, sketch_dim=SKETCH_DIM)
+    submitter.retain(epoch, _v2_update())
+    submitter.poll()
+    leader.run_once()  # grace armed
+    now[0] += 31.0
+    assert leader.run_once()["dropped"] == ["w-laggard"]
+    assert leader.run_once()["event"] == "leader_proposed"
+
+    summary = json.loads(report_path.read_text(encoding="utf-8"))["summary"]
+    assert summary["leader_rounds_proposed"] == 1
+    assert summary["leader_dropped_openers"] == 1
+
+
+def test_leader_without_store_proposes_with_zero_manifest(tmp_path):
+    client = _CtxChain()
+    client.create_task(0, "aa" * 32)
+    client.bond_aggregator()
+    anchor = _Anchor()
+    anchor.ready = True
+    leader = RoundLeader(client, 0, anchor=anchor, store=None)
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    client.crank_round(0)
+    leader.run_once()
+    leader.run_once()
+    submitter = ChainOpeningsSubmitter(client, 0, sketch_dim=SKETCH_DIM)
+    submitter.retain(epoch, _v2_update())
+    submitter.poll()
+    leader.run_once()
+    assert leader.run_once()["event"] == "leader_proposed"
+    assert client.get_round(0)["proposal"]["da_manifest_hash"] == b"\x00" * 32

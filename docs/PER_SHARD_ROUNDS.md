@@ -1,0 +1,125 @@
+# Per-Shard Rounds — Design (M6 follow-up)
+
+Status: **design accepted, phase 1 landed** (mixed-window rejection).
+Phases 2+ are unimplemented; this document is the reference for them.
+
+## Problem
+
+Today one Aggregation-pallet round exists per `(task)` and one masking
+group per `(task, epoch)`. With `FLCHAIN_SHARD_RANGES=1` each worker
+trains and commits only its shard's coordinate window (window =
+`shard_index * slice_width`), but ALL workers of the epoch still share
+ONE pairwise-masking group. Pairwise masks cancel only over the **full
+survivor sum**, so:
+
+* a round whose survivors all hold the SAME window can be unmasked and
+  scattered into the full-length global vector (works today);
+* a round mixing DIFFERENT windows cannot be separated — the per-window
+  sums are each polluted by the other windows' uncancelled masks.
+  Until phase 1 the aggregator silently fell back to a whole-vector
+  fold (semantically wrong); it now refuses such rounds loudly
+  (`shard_mixed_round_rejected` + `FAILED_PRECONDITION`, the round
+  times out and rotates).
+
+Sequential consequence: with `n` shards only one shard window can make
+progress per round, so full-model coverage costs `n` rounds even with
+enough workers to run all shards concurrently. For the 7B/4-shard and
+70B/8-shard targets (CLAUDE.md) this serializes the pipeline.
+
+## Design
+
+### Round identity
+
+Rounds become per-shard: the Aggregation state machine keys change from
+`task_id` to `(task_id, shard_index)`:
+
+* `Rounds: (TaskId, ShardIndex) -> RoundState` (today `TaskId -> ...`)
+* `AttemptHistory`, `RoundOutcomes`, `RoundOpenings`, votes, loss
+  reports: gain the same `ShardIndex` key component
+  (`ShardRoundRecord` = today's outcome record + `shard_index`).
+* Extrinsics gain a `shard_index: u16` argument (`crank_round`,
+  `close_commits`, …, `report_round_loss`). New call variants at NEW
+  call indices; the old task-scoped calls remain for
+  single-shard/legacy tasks (shard 0), so old clients interoperate.
+
+### Leadership & committees
+
+* Leader election stays hash-based but over `(task, shard, round)`, so
+  different shards elect (usually) different bonded aggregators —
+  natural horizontal scaling of the leader role.
+* The masking group becomes per `(task, epoch, shard)`: at registration
+  the aggregator returns only SAME-shard peers (`peer_worker_ids`), and
+  every DH bookkeeping structure (`_public_keys_by_epoch`,
+  unmask commitments, survivor sets, stream reveals, round seeds) is
+  keyed by `(task, epoch, shard)`. Masks then cancel within a shard
+  group, which is exactly the per-window sum the scatter fold needs.
+* The attestation committee is unchanged (chain-level delegates); each
+  shard round is attested independently.
+
+### Epoch semantics
+
+`task.epoch` advances when **every shard** of the task has a
+`Finalized` round for that epoch (an all-shards barrier), recorded via
+a per-task bitmap `EpochShardProgress: TaskId -> BoundedVec<bool>`.
+A shard whose round exhausts `MaxAttemptsPerRound` marks the epoch
+`Closed` for that shard; governance/task policy decides whether the
+epoch advances degraded (quorum of shards) or stalls — initial
+implementation: strict barrier, degraded mode behind a task flag.
+
+### Data plane / DA
+
+* The DA key layout gains a shard segment:
+  `da/task-{t}/shard-{s}/round-{r}/attempt-{a}/...`; shard 0 keeps the
+  legacy layout for single-shard tasks so existing verifiers work
+  unchanged.
+* `RoundCheckpoint` gains `shard_index` + the window's
+  `(offset, length)`; the verifier evaluates per-shard deltas against
+  the same global-model contract (deterministic init + accumulated
+  delta; scatter by window).
+* Chunk-level DA (already landed) keeps per-shard checkpoint objects
+  bounded.
+
+### Rewards / verifier
+
+* `report_round_loss` becomes per shard-round; contribution weights are
+  already per-worker so no schema change beyond the key.
+* The verifier sidecar loops over `(task, shard)` pairs (env
+  `VERIFIER_SHARDS`, default all).
+
+## Compatibility & migration
+
+* Chain: new storage + new call indices, old calls retained → additive
+  spec bump; single-shard tasks are bit-identical to today.
+* Python: `InMemoryChainClient` mirrors the keyed rounds first (it is
+  the executable spec for the daemons); the gRPC aggregator's
+  per-shard masking groups can land independently of the chain change
+  (groups are an aggregator-local concern — the chain only sees
+  commitments and openings).
+
+## Phasing
+
+1. **Fail loudly on mixed windows** (landed): shard-range rounds whose
+   survivors span windows are rejected instead of mis-folded
+   (`_resolve_shard_fold` / `MixedShardRoundError`).
+2. Aggregator per-shard masking groups: shard-scoped peer sets +
+   DH bookkeeping keyed `(task, epoch, shard)`; verifiable with the
+   local 2-worker smoke on a 2-shard task.
+3. `InMemoryChainClient` per-shard rounds + daemon loops over
+   `(task, shard)`.
+4. Chain pallet keyed rounds + `ShardRoundRecord` + epoch barrier
+   (spec bump).
+5. DA layout + verifier + rewards follow-through; multi-shard smoke.
+
+## Interactions & risks
+
+* **Dropout**: per-shard groups shrink the dropout-recovery quorum to
+  the shard population — `min_workers` checks become per-shard.
+* **Small shards**: a shard group of 1 worker has NO masking privacy
+  (its "sum" is its own vector). Enforce `min_workers_per_shard >= 2`
+  at scheduling time; degraded-privacy override only for devnets.
+* **Cross-shard consistency**: the VSS mod-proofs already bind each
+  worker's committed norm to its shard prime; per-shard rounds do not
+  weaken the R_mod story.
+* **Leader monopolies**: per-shard election reuses the bonded set; one
+  aggregator may lead several shards concurrently — the gRPC service
+  is already multi-task/epoch keyed, so this is load, not correctness.

@@ -143,6 +143,24 @@ class InMemoryChainClient:
                 raise ValueError("proof context worker does not match worker_id")
             if bundle.proof_context.model_hash != bytes(_normalize_hash32(payload["model_hash"])):
                 raise ValueError("proof context model_hash does not match submission model_hash")
+        # Mirror the pallet's SubmittedCommitments uniqueness key
+        # (who, task, epoch, shard): fl-pow rejects a second commitment with
+        # DuplicateCommitment (0x22), and in-memory runs must surface the
+        # same failure so daemon logic (round-resume cache, epoch parking)
+        # is exercised without a live chain.
+        worker_id = str(payload.get("worker_id", ""))
+        epoch = int(payload.get("epoch", -1))
+        shard_index = int(payload.get("shard_index", 0))
+        for existing in self.tasks[task_id].submissions:
+            if (
+                str(existing.get("worker_id", "")) == worker_id
+                and int(existing.get("epoch", -1)) == epoch
+                and int(existing.get("shard_index", 0)) == shard_index
+            ):
+                raise ValueError(
+                    "DuplicateCommitment: worker already submitted for this "
+                    "(task, epoch, shard)"
+                )
         self.tasks[task_id].submissions.append(payload)
         return len(self.tasks[task_id].submissions) - 1
 
@@ -379,6 +397,20 @@ class InMemoryChainClient:
             }
             for worker_id, entries in openings.items()
         }
+
+    def get_round_context_hash(self, task_id: int, shard_id: int = 0) -> bytes:
+        """Synthetic (deterministic) analogue of the aggregation pallet's
+        `RoundContext::hash` — same role, NOT byte-compatible with the real
+        chain (the in-memory client has no task/model context to bind).
+        Present so the spec-12 opening path (`ChainOpeningsSubmitter`,
+        `run_experiment` dry-run) exercises against the in-memory client."""
+        state = self.rounds.get(int(task_id))
+        if state is None:
+            raise LookupError(f"no aggregation round exists for task {task_id}")
+        return hashlib.sha256(
+            f"in-memory-round-ctx:{int(task_id)}:{int(shard_id)}:"
+            f"{state['round_id']}:{state['attempt']}".encode()
+        ).digest()
 
     def get_proposal_binding_hash(self, task_id: int, shard_id: int = 0) -> bytes:
         """In-memory analogue of the chain's canonical proposal binding
@@ -1419,23 +1451,46 @@ class SubstrateRPCClient:
         ``sha256(OPENING_SEED_DOMAIN ‖ round_seed ‖ RoundContext.hash(shard 0))``
         (see ``flchain_fl.sketch.derive_opening_seed``), so the indices are
         never submitted."""
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="submit_openings",
-            call_params={
+
+        def _params(wrap_bounded: bool) -> dict[str, Any]:
+            # The runtime's scale-info renders the openings BoundedVec (and
+            # the per-entry salt/siblings BoundedVecs) as 1-field composite
+            # wrappers that scalecodec does NOT special-case — each needs
+            # one extra list nesting (found live against the dev runtime).
+            # Older metadata accepts the plain form, hence the fallback.
+            entries = [
+                {
+                    "value": int(entry["value"]),
+                    "salt": (
+                        [list(bytes(entry["salt"]))]
+                        if wrap_bounded
+                        else list(bytes(entry["salt"]))
+                    ),
+                    "siblings": (
+                        [[list(_normalize_hash32(n)) for n in entry["siblings"]]]
+                        if wrap_bounded
+                        else [list(_normalize_hash32(n)) for n in entry["siblings"]]
+                    ),
+                }
+                for entry in openings
+            ]
+            return {
                 "task_id": task_id,
-                "openings": [
-                    {
-                        "value": int(entry["value"]),
-                        "salt": list(bytes(entry["salt"])),
-                        "siblings": [
-                            list(_normalize_hash32(node)) for node in entry["siblings"]
-                        ],
-                    }
-                    for entry in openings
-                ],
-            },
-        )
+                "openings": [entries] if wrap_bounded else entries,
+            }
+
+        try:
+            call = self._substrate.compose_call(
+                call_module="Aggregation",
+                call_function="submit_openings",
+                call_params=_params(True),
+            )
+        except Exception:  # noqa: BLE001 - older metadata: plain encoding
+            call = self._substrate.compose_call(
+                call_module="Aggregation",
+                call_function="submit_openings",
+                call_params=_params(False),
+            )
         return self._submit_call(call, keypair=self._signer)
 
     def close_openings(self, task_id: int, dropped: list[str] | None = None) -> str:
@@ -1890,6 +1945,27 @@ class SubstrateRPCClient:
         }
 
     def _submit_call(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
+        """Submit a call, retrying WITH A FRESH NONCE on failures where the
+        extrinsic never executed (inclusion timeout, temporary ban, stale
+        nonce). With several daemons sharing a signer (dev chains sign
+        operator/leader/verifier with one key), a same-nonce competitor can
+        replace our transaction in the pool — the locally cached nonce is
+        then stale and only a rebuilt extrinsic can land. Deterministic
+        dispatch failures (the extrinsic EXECUTED and was rejected) are
+        never retried."""
+        attempts = max(1, int(self._max_retries) + 1)
+        last_exc: Exception | None = None
+        for _ in range(attempts):
+            try:
+                return self._submit_call_once(call, keypair=keypair, sudo=sudo)
+            except ConnectionError as exc:
+                last_exc = exc
+                if not _submission_retryable(exc):
+                    raise
+        assert last_exc is not None  # attempts >= 1
+        raise last_exc
+
+    def _submit_call_once(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
         signing_keypair = keypair
         try:
             previous_head = self._retry_rpc(
@@ -1946,6 +2022,29 @@ class SubstrateRPCClient:
             raise ConnectionError(f"Extrinsic submission failed: {exc}") from exc
 
     def _assert_block_success(self, block_hash: str, extrinsic_hash: str) -> None:
+        """Assert OUR extrinsic dispatched successfully in ``block_hash``.
+
+        The extrinsic is located BY HASH in the block body and only ITS
+        events are checked. The previous implementation assumed the newest
+        extrinsic in the block was ours (fine for a single sequential
+        driver) — with several daemons submitting concurrently, a foreign
+        failing extrinsic later in the same block (e.g. the operator's
+        deterministic ``crank_round`` rejection) was misattributed to our
+        successful call. Raises ``LookupError`` when the extrinsic is not
+        in this block (callers keep scanning subsequent blocks)."""
+        # Raw RPC + local blake2b-256 of each raw extrinsic (the Substrate
+        # extrinsic-hash definition): version-proof, no metadata decode of
+        # foreign extrinsics.
+        block = self._retry_rpc(
+            "chain_getBlock",
+            lambda: self._substrate.rpc_request("chain_getBlock", [block_hash]),
+        )
+        extrinsic_idx = _find_extrinsic_index(block, extrinsic_hash)
+        if extrinsic_idx is None:
+            raise LookupError(
+                f"Extrinsic {extrinsic_hash} not observed in block {block_hash} yet"
+            )
+
         events = [
             event.value
             for event in self._retry_rpc(
@@ -1953,26 +2052,26 @@ class SubstrateRPCClient:
                 lambda: self._substrate.get_events(block_hash),
             )
         ]
-        apply_events = [
+        block_events = [
             event
             for event in events
             if event.get("phase") == "ApplyExtrinsic"
+            and int(event.get("extrinsic_idx", -1)) == extrinsic_idx
         ]
-        if not apply_events:
+        if not block_events:
+            # The extrinsic is in the block but its events are not readable
+            # yet — treat as not-observed so the caller retries.
             raise LookupError(
-                f"Extrinsic {extrinsic_hash} not observed in block {block_hash} yet"
+                f"Events for extrinsic {extrinsic_hash} not observed in "
+                f"block {block_hash} yet"
             )
-
-        extrinsic_idx = max(int(event.get("extrinsic_idx", -1)) for event in apply_events)
-        block_events = [
-            event for event in apply_events if int(event.get("extrinsic_idx", -1)) == extrinsic_idx
-        ]
 
         for event in block_events:
             if event.get("module_id") == "System" and event.get("event_id") == "ExtrinsicFailed":
+                dispatch_error = event.get("attributes", {}).get("dispatch_error")
                 raise ConnectionError(
                     f"Extrinsic {extrinsic_hash} failed in block {block_hash}: "
-                    f"{event.get('attributes', {}).get('dispatch_error')}"
+                    f"{_describe_dispatch_error(self._substrate, dispatch_error)}"
                 )
 
             if event.get("module_id") == "Sudo" and event.get("event_id") in {"Sudid", "SudoAsDone"}:
@@ -1980,7 +2079,7 @@ class SubstrateRPCClient:
                 if isinstance(sudo_result, dict) and "Err" in sudo_result:
                     raise ConnectionError(
                         f"Sudo call for extrinsic {extrinsic_hash} failed in block {block_hash}: "
-                        f"{sudo_result['Err']}"
+                        f"{_describe_dispatch_error(self._substrate, sudo_result['Err'])}"
                     )
 
     def _wait_for_block_inclusion(
@@ -1992,30 +2091,23 @@ class SubstrateRPCClient:
         interval: float = 0.5,
     ) -> None:
         deadline = time.monotonic() + timeout
-        seen = {previous_head}
-        last_error: Exception | None = None
 
         while time.monotonic() < deadline:
             block_hash = self._retry_rpc(
                 "get_chain_head",
                 lambda: self._substrate.get_chain_head(),
             )
-            if block_hash not in seen:
-                seen.add(block_hash)
+            # Deliberately RE-scan the current head each poll (no seen-set):
+            # a block whose events were not yet readable on the first look
+            # must be checked again, and re-checking is two cheap RPCs.
+            if block_hash != previous_head:
                 try:
                     self._assert_block_success(block_hash, extrinsic_hash)
                     return
                 except LookupError:
-                    pass
-                except Exception as exc:
-                    last_error = exc
-                    raise
+                    pass  # not (yet) in this block — keep scanning
             time.sleep(interval)
 
-        if last_error is not None:
-            raise TimeoutError(
-                f"Timed out waiting for extrinsic {extrinsic_hash} inclusion after error: {last_error}"
-            )
         raise TimeoutError(f"Timed out waiting for extrinsic {extrinsic_hash} inclusion")
 
     def _query_value(
@@ -2285,6 +2377,104 @@ def _verification_profile_value(value: Any) -> str:
     if normalized in {"V2", "V2_SKETCH", "V2SKETCH"}:
         return "V2Sketch"
     raise ValueError(f"unknown verification profile: {value}")
+
+
+#: Failure signatures where the extrinsic NEVER EXECUTED, so rebuilding it
+#: with a fresh nonce is safe: pool replacement / stale local nonce cache
+#: (inclusion timeout, outdated, priority) and identical-bytes resubmission
+#: bans. A dispatch failure ("failed in block", sudo Err) means the call
+#: RAN and was rejected — retrying would re-execute it.
+_RETRYABLE_SUBMISSION_MARKERS = (
+    "timed out waiting for extrinsic",
+    "temporarily banned",
+    "priority is too low",
+    "transaction is outdated",
+)
+
+
+def _submission_retryable(exc: Exception) -> bool:
+    text = str(exc).lower()
+    if "failed in block" in text or "sudo call for extrinsic" in text:
+        return False
+    return any(marker in text for marker in _RETRYABLE_SUBMISSION_MARKERS)
+
+
+def _describe_dispatch_error(substrate: Any, dispatch_error: Any) -> str:
+    """Render a raw dispatch error with the metadata-decoded pallet error
+    name appended when possible.
+
+    Raw ``ExtrinsicFailed`` events carry ``{'Module': {'index': N, 'error':
+    '0x08000000'}}`` — useless for humans AND for daemons that
+    marker-match expected outcomes (the operator loop treats
+    ``DeadlineNotReached`` / ``IntervalNotElapsed`` cranks as no-ops but
+    printed full tracebacks for the undecoded form). Decoding is
+    best-effort: any metadata/shape surprise falls back to the raw repr."""
+    detail = ""
+    try:
+        module = dispatch_error.get("Module") if isinstance(dispatch_error, dict) else None
+        if module is not None:
+            if isinstance(module, (list, tuple)):
+                module_index, raw_error = module[0], module[1]
+            else:
+                module_index, raw_error = module["index"], module["error"]
+            # Post-V14 runtimes encode the error as 4 LE bytes; the first
+            # byte is the variant index.
+            if isinstance(raw_error, str):
+                error_index = int(raw_error[2:4] or "0", 16)
+            elif isinstance(raw_error, (bytes, bytearray)):
+                error_index = raw_error[0]
+            else:
+                error_index = int(raw_error)
+            meta = substrate.metadata.get_module_error(
+                module_index=int(module_index), error_index=error_index
+            )
+            name = getattr(meta, "name", None)
+            if name:
+                detail = f" ({name})"
+    except Exception:  # noqa: BLE001 - decoding must never mask the error
+        pass
+    return f"{dispatch_error}{detail}"
+
+
+def _normalize_extrinsic_hash(value: Any) -> str:
+    """Lowercase 0x-prefixed hex of an extrinsic hash (str or bytes form)."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "0x" + bytes(value).hex()
+    text = str(value).lower()
+    return text if text.startswith("0x") else "0x" + text
+
+
+def _find_extrinsic_index(block_rpc: Any, extrinsic_hash: str) -> int | None:
+    """Index of ``extrinsic_hash`` within a raw ``chain_getBlock`` result.
+
+    Each raw extrinsic hex is hashed locally (blake2b-256 over the encoded
+    bytes — the Substrate extrinsic-hash definition, the same value
+    ``submit_extrinsic`` receipts report) and compared; ``None`` when the
+    hash is not in the block."""
+    target = _normalize_extrinsic_hash(extrinsic_hash)
+    result = (block_rpc or {}).get("result") or {}
+    extrinsics = ((result.get("block") or {}).get("extrinsics")) or []
+    for index, raw in enumerate(extrinsics):
+        # substrate-interface post-processes chain_getBlock: depending on
+        # version the raw extrinsic arrives as a list of byte ints, bytes,
+        # or the wire-format hex string.
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            data = bytes(raw)
+        elif isinstance(raw, (list, tuple)):
+            try:
+                data = bytes(int(b) & 0xFF for b in raw)
+            except (TypeError, ValueError):
+                continue
+        else:
+            text = str(raw)
+            try:
+                data = bytes.fromhex(text[2:] if text.startswith("0x") else text)
+            except ValueError:
+                continue
+        digest = "0x" + hashlib.blake2b(data, digest_size=32).hexdigest()
+        if digest == target:
+            return index
+    return None
 
 
 def _normalize_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:

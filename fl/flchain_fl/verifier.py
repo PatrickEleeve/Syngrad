@@ -22,8 +22,12 @@ recompute today):
   derive their ``participant_root`` from gRPC worker-id strings, so a
   mismatch alone is NOT proof of misbehaviour and never triggers a
   rejection by itself.
-* ``transcript_root``  — NOT CHECKABLE from chain data (requires the
-  off-chain transcript / DA layer — Phase 6); always reported unverified.
+* ``transcript_root``  — VERIFIABLE when the round's DA transcript payload
+  declares the ``flchain-transcript-root-v1`` binding (leaders since the
+  binding landed): the proposal's ``transcript_root`` must equal the
+  blake2b-256 of the manifest-sha256-bound transcript bytes. Legacy
+  proposals (root = the aggregator's internal anchor hash, no binding
+  declared) stay unverified.
 
 Voting policy: approve iff every VERIFIABLE dimension passed; reject iff a
 verifiable dimension FAILED; abstain (no vote) when nothing was verifiable
@@ -31,9 +35,11 @@ verifiable dimension FAILED; abstain (no vote) when nothing was verifiable
 dev bridge or a Phase 6 DA-backed verifier).
 
 Import policy: standard library + the dependency-light ``sketch`` /
-``receipts`` modules only (same rule as ``round_watchdog.py``), so the
-module unit-tests on hosts without torch / grpc / substrate-interface. The
-chain client is injected by the caller.
+``receipts`` / ``da_manifest`` / ``da_checkpoint`` / ``loss_eval`` modules
+only (same rule as ``round_watchdog.py``), so the module unit-tests on
+hosts without torch / grpc / substrate-interface. Torch is only imported
+when checkpoint loss evaluation is explicitly enabled
+(``VERIFIER_EVAL_MODEL``). The chain client is injected by the caller.
 """
 
 from __future__ import annotations
@@ -156,6 +162,7 @@ class RoundVerifier:
         task_id: int,
         da_fetcher: Any | None = None,
         ops_report: OpsReportWriter | None = None,
+        loss_evaluator: Any | None = None,
     ) -> None:
         self._chain = chain
         self._task_id = int(task_id)
@@ -163,56 +170,151 @@ class RoundVerifier:
         # When configured, an unverifiable DA layer forces an abstention.
         self._da_fetcher = da_fetcher if da_fetcher is not None else DAFetcher.from_env()
         self._ops_report = ops_report or OpsReportWriter.from_env("verifier")
+        # Spec 14: checkpoint loss evaluation (VERIFIER_EVAL_MODEL). The
+        # torch-optional evaluator is env-gated; unset keeps the pre-data-
+        # plane behaviour (evaluate_loss_delta -> None, no loss report).
+        if loss_evaluator is None:
+            from .loss_eval import CheckpointLossEvaluator
+
+            loss_evaluator = CheckpointLossEvaluator.from_env()
+        self._loss_evaluator = loss_evaluator
         # (round_id, attempt) already voted on — idempotent across passes.
         self._voted: set[tuple[int, int]] = set()
 
     def _check_da(
         self, round_id: int, attempt: int, proposal: dict[str, Any]
-    ) -> str:
+    ) -> tuple[str, str]:
         """M6 DA dimension: fetch the manifest from the INDEPENDENT store,
         recompute its blake2b-256 against the proposal's
         ``da_manifest_hash``, then verify the sha256 of every transcript/
-        checkpoint payload it lists. Returns "ok"/"mismatch"/"unverified"."""
+        checkpoint payload it lists. Returns ``(da_status,
+        transcript_root_status)``, each "ok"/"mismatch"/"unverified".
+
+        The transcript_root dimension is verifiable when the
+        (manifest-sha256-bound) transcript payload declares the
+        ``flchain-transcript-root-v1`` binding: the proposal's
+        ``transcript_root`` must then equal blake2b-256 of the payload's
+        exact bytes. Legacy transcripts (no binding — the root was the
+        aggregator's internal anchor hash) stay "unverified"."""
         from .da_manifest import DataAvailabilityManifest, entry_key, manifest_key
 
+        transcript_status = "unverified"
         declared = _as_bytes32(proposal.get("da_manifest_hash"))
         if declared == b"\x00" * 32:
             # Pre-M6 proposals commit to no manifest; nothing to verify.
-            return "unverified"
+            return "unverified", transcript_status
         try:
             raw = self._da_fetcher.fetch(manifest_key(self._task_id, round_id, attempt))
         except Exception:
             self._record_da_availability(False)
-            return "unverified"
+            return "unverified", transcript_status
         actual = hashlib.blake2b(raw, digest_size=32).digest()
         if actual != declared:
             self._record_da_availability(True)
-            return "mismatch"
+            return "mismatch", transcript_status
         try:
             manifest = DataAvailabilityManifest.from_json(raw)
         except Exception:
             self._record_da_availability(True)
-            return "mismatch"
-        name_by_kind = {"transcript": "transcript.json", "checkpoint": "checkpoint.json"}
+            return "mismatch", transcript_status
         for entry in manifest.entries:
-            name = name_by_kind.get(entry.kind)
-            if name is None:
-                continue  # chunk payloads are spot-checked off-line, not here
+            if entry.kind != "transcript":
+                continue
             try:
                 payload = self._da_fetcher.fetch(
-                    entry_key(self._task_id, round_id, attempt, entry.kind, name)
+                    entry_key(self._task_id, round_id, attempt, "transcript", "transcript.json")
                 )
             except Exception:
                 self._record_da_availability(False)
-                return "unverified"
+                return "unverified", transcript_status
             if hashlib.sha256(payload).hexdigest() != entry.sha256:
                 self._record_da_availability(True)
-                return "mismatch"
+                return "mismatch", transcript_status
             if len(payload) != int(entry.size):
                 self._record_da_availability(True)
-                return "mismatch"
+                return "mismatch", transcript_status
+            transcript_status = self._check_transcript_root(payload, proposal)
+        # Checkpoint (single object OR chunked): every stored byte is
+        # hash-verified — per-part sha256 for chunked payloads, then the
+        # reassembled whole against the "checkpoint" entry.
+        if manifest.entry("checkpoint") is not None:
+            _payload, checkpoint_status = self._fetch_manifest_checkpoint(
+                manifest, round_id, attempt
+            )
+            if checkpoint_status == "unavailable":
+                self._record_da_availability(False)
+                return "unverified", transcript_status
+            if checkpoint_status == "mismatch":
+                self._record_da_availability(True)
+                return "mismatch", transcript_status
         self._record_da_availability(True)
-        return "ok"
+        return "ok", transcript_status
+
+    def _fetch_manifest_checkpoint(
+        self, manifest: Any, round_id: int, attempt: int
+    ) -> tuple[bytes | None, str]:
+        """Fetch + hash-verify the manifest's checkpoint payload.
+
+        Returns ``(payload, "ok")``, ``(None, "unavailable")`` (fetch
+        failure — the store may be syncing) or ``(None, "mismatch")``
+        (bytes present but hashes disagree — a DA fault). Chunked payloads
+        (kind ``"chunks"``, cids in lexicographic reassembly order) are
+        verified part-by-part before the whole is checked against the
+        ``"checkpoint"`` entry."""
+        from .da_manifest import entry_key
+
+        entry = manifest.entry("checkpoint")
+        if entry is None:
+            return None, "unavailable"
+        chunk_entries = sorted(
+            (e for e in manifest.entries if e.kind == "chunks"),
+            key=lambda e: e.cid,
+        )
+        if chunk_entries:
+            parts: list[bytes] = []
+            for chunk in chunk_entries:
+                try:
+                    part = self._da_fetcher.fetch(
+                        entry_key(self._task_id, round_id, attempt, "chunks", chunk.cid)
+                    )
+                except Exception:
+                    return None, "unavailable"
+                if hashlib.sha256(part).hexdigest() != chunk.sha256:
+                    return None, "mismatch"
+                if len(part) != int(chunk.size):
+                    return None, "mismatch"
+                parts.append(part)
+            payload = b"".join(parts)
+        else:
+            try:
+                payload = self._da_fetcher.fetch(
+                    entry_key(self._task_id, round_id, attempt, "checkpoint", "checkpoint.json")
+                )
+            except Exception:
+                return None, "unavailable"
+        if hashlib.sha256(payload).hexdigest() != entry.sha256:
+            return None, "mismatch"
+        if len(payload) != int(entry.size):
+            return None, "mismatch"
+        return payload, "ok"
+
+    def _check_transcript_root(
+        self, payload: bytes, proposal: dict[str, Any]
+    ) -> str:
+        """Transcript-root binding check over the VERIFIED payload bytes."""
+        from .da_publisher import TRANSCRIPT_BINDING
+
+        try:
+            transcript = json.loads(payload.decode("utf-8"))
+        except Exception:
+            return "unverified"
+        if not isinstance(transcript, dict):
+            return "unverified"
+        if transcript.get("binding") != TRANSCRIPT_BINDING:
+            return "unverified"  # legacy transcript: root is not byte-bound
+        declared_root = _as_bytes32(proposal.get("transcript_root"))
+        actual_root = hashlib.blake2b(payload, digest_size=32).digest()
+        return "ok" if actual_root == declared_root else "mismatch"
 
     def _record_da_availability(self, available: bool) -> None:
         backend = str(getattr(self._da_fetcher, "backend_name", "verifier-da"))
@@ -277,8 +379,13 @@ class RoundVerifier:
             dimensions["participant_root"] = "unverified"
 
         # --- DA dimension (M6: dual-layer data availability) ----------------
+        # The transcript_root dimension rides along: verifiable when the
+        # manifest-bound transcript payload declares the byte-binding.
         if self._da_fetcher is not None:
-            dimensions["da"] = self._check_da(round_id, attempt, proposal)
+            da_status, transcript_status = self._check_da(round_id, attempt, proposal)
+            dimensions["da"] = da_status
+            if transcript_status != "unverified":
+                dimensions["transcript_root"] = transcript_status
         else:
             dimensions["da"] = "unverified"
 
@@ -317,23 +424,90 @@ class RoundVerifier:
         )
 
     def evaluate_loss_delta(self) -> tuple[int, bytes] | None:
-        """Spec 14 stub: evaluate the proposed checkpoint's validation-loss
-        delta (milli-units, positive = loss went down) against the canonical
-        checkpoint and a pinned validation set, returning
-        ``(loss_delta_milli, validation_set_hash)``.
+        """Spec 14: evaluate the proposed checkpoint's validation-loss delta
+        (milli-units, positive = loss went down) on the pinned validation
+        set, returning ``(loss_delta_milli, validation_set_hash)``.
 
-        TODO(Phase 6): real evaluation needs the data plane — fetch the
-        proposed checkpoint from the DA layer (S3/IPFS manifest), load the
-        pinned validation set, and run the model forward pass. Until then
-        this returns ``None`` and no ``report_round_loss`` is submitted; the
-        chain surface and the scoring math are what land in spec 14."""
-        return None
+        Data plane: the v2 DA checkpoint (``da_checkpoint.RoundCheckpoint``)
+        carries the accumulated + per-round delta vectors; the payload is
+        fetched from the INDEPENDENT store and hash-verified against the
+        proposal's ``da_manifest_hash`` chain before it is trusted. Returns
+        ``None`` (no report) when no evaluator is configured
+        (``VERIFIER_EVAL_MODEL`` unset), no DA store is configured, the
+        checkpoint is v1 metadata-only, or anything fails to fetch/verify —
+        the loss report is best-effort and never blocks the vote path."""
+        if self._loss_evaluator is None or self._da_fetcher is None:
+            return None
+        state = self._chain.get_round(self._task_id)
+        # run_once evaluates AFTER the vote, which may already have
+        # finalized the round via quorum; the report window matches
+        # (Attesting or Finalized) and the proposal is retained.
+        if (
+            not state
+            or state.get("phase") not in ("Attesting", "Finalized")
+            or not state.get("proposal")
+        ):
+            return None
+        proposal = dict(state["proposal"])
+        declared = _as_bytes32(proposal.get("da_manifest_hash"))
+        if declared == b"\x00" * 32:
+            return None
+        checkpoint = self._fetch_verified_checkpoint(
+            int(state["round_id"]), int(state["attempt"]), declared
+        )
+        if checkpoint is None:
+            return None
+        try:
+            return self._loss_evaluator.evaluate(checkpoint)
+        except Exception as exc:  # noqa: BLE001 - never block the vote path
+            print(
+                json.dumps(
+                    {
+                        "event": "verifier_loss_eval_error",
+                        "task_id": self._task_id,
+                        "round_id": int(state["round_id"]),
+                        "attempt": int(state["attempt"]),
+                        "error": str(exc),
+                    }
+                ),
+                flush=True,
+            )
+            return None
+
+    def _fetch_verified_checkpoint(
+        self, round_id: int, attempt: int, declared_manifest_hash: bytes
+    ) -> Any | None:
+        """Fetch the round's DA checkpoint through the manifest hash chain:
+        manifest blake2b must match the proposal, the payload sha256/size
+        must match the manifest entry. Returns ``None`` on any failure."""
+        from .da_checkpoint import RoundCheckpoint
+        from .da_manifest import DataAvailabilityManifest, manifest_key
+
+        try:
+            raw = self._da_fetcher.fetch(manifest_key(self._task_id, round_id, attempt))
+        except Exception:
+            return None
+        if hashlib.blake2b(raw, digest_size=32).digest() != declared_manifest_hash:
+            return None
+        try:
+            manifest = DataAvailabilityManifest.from_json(raw)
+        except Exception:
+            return None
+        # Single object or chunked — the helper verifies every stored byte.
+        payload, status = self._fetch_manifest_checkpoint(manifest, round_id, attempt)
+        if status != "ok" or payload is None:
+            return None
+        try:
+            return RoundCheckpoint.from_json(payload)
+        except Exception:
+            return None
 
     def run_once(self) -> VerifierVerdict | None:
         """One idempotent pass: check the round and submit the vote (at most
         once per round attempt; abstentions submit nothing). When the
-        loss-delta evaluation hook yields a value (Phase 6), an approving
-        verifier also submits a ``report_round_loss`` alongside its vote."""
+        loss-delta evaluation yields a value (checkpoint loss evaluation
+        enabled and a v2 DA checkpoint is fetchable), an approving verifier
+        also submits a ``report_round_loss`` alongside its vote."""
         verdict = self.check_round()
         if verdict is None or verdict.approve is None:
             return verdict
@@ -365,6 +539,8 @@ class RoundVerifier:
                     # Deterministic rejections (duplicate report, window
                     # closed after a race) are expected and non-fatal.
                     pass
+                else:
+                    self._ops_report.increment("loss_reports_submitted")
         self._voted.add(key)
         # Bounded memory across long runs.
         if len(self._voted) > 1024:

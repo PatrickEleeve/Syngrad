@@ -1,0 +1,404 @@
+"""Shared round DA publisher (import-light: no torch/grpc)."""
+
+import hashlib
+
+import pytest
+
+from flchain_fl.da_manifest import DataAvailabilityManifest, entry_key, manifest_key
+from flchain_fl.da_publisher import (
+    build_round_checkpoint,
+    canonical_json_bytes,
+    publish_round_da,
+)
+from flchain_fl.object_store import LocalDirObjectStore
+
+
+def _checkpoint(accumulated, previous=None):
+    return build_round_checkpoint(
+        task_id=0,
+        epoch=1,
+        checkpoint_cid="bafy-checkpoint",
+        rounds_aggregated=1,
+        model="demo",
+        accumulated_delta=accumulated,
+        previous_delta=previous,
+    )
+
+
+def test_build_round_checkpoint_first_round_delta_equals_accumulated():
+    checkpoint = _checkpoint([0.5, -1.0])
+    assert checkpoint.round_delta == [0.5, -1.0]
+    assert checkpoint.vector_length == 2
+
+
+def test_build_round_checkpoint_pads_grown_vector_with_zeros():
+    # Shard-range scatter can grow the tracked vector between rounds.
+    checkpoint = _checkpoint([1.0, 2.0, 3.0], previous=[1.0])
+    assert checkpoint.round_delta == [0.0, 2.0, 3.0]
+
+
+def test_build_round_checkpoint_rejects_shrunk_vector():
+    with pytest.raises(ValueError, match="exceeds current"):
+        _checkpoint([1.0], previous=[1.0, 2.0])
+
+
+def test_publish_round_da_writes_hash_consistent_objects(tmp_path):
+    store = LocalDirObjectStore(tmp_path, label="s3://test-replica")
+    transcript = {"task_id": 0, "round_id": 3, "attempt": 1}
+    manifest, digest = publish_round_da(
+        store,
+        task_id=0,
+        round_id=3,
+        attempt=1,
+        epoch=2,
+        transcript=transcript,
+        checkpoint=_checkpoint([0.25, 0.75]),
+    )
+    # The manifest object's blake2b IS the returned on-chain hash.
+    raw = store.get(manifest_key(0, 3, 1))
+    assert hashlib.blake2b(raw, digest_size=32).digest() == digest
+    parsed = DataAvailabilityManifest.from_json(raw)
+    assert [e.kind for e in parsed.entries] == ["checkpoint", "transcript"]
+    assert parsed.entries[0].replicas == ["s3://test-replica"]
+    # Every entry's sha256/size matches the stored payload.
+    names = {"transcript": "transcript.json", "checkpoint": "checkpoint.json"}
+    for entry in parsed.entries:
+        payload = store.get(entry_key(0, 3, 1, entry.kind, names[entry.kind]))
+        assert hashlib.sha256(payload).hexdigest() == entry.sha256
+        assert len(payload) == entry.size
+    assert store.get(entry_key(0, 3, 1, "transcript", "transcript.json")) == (
+        canonical_json_bytes(transcript)
+    )
+
+
+def test_published_round_verifies_end_to_end_through_the_verifier(tmp_path):
+    """Cross-module contract: what publish_round_da writes, the verifier
+    sidecar fetches, hash-verifies (da dimension "ok") and evaluates."""
+    from flchain_fl.chain_client import InMemoryChainClient
+    from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
+    from flchain_fl.verifier import (
+        DAFetcher,
+        RoundVerifier,
+        participant_root_from_accounts,
+    )
+
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32)
+    client.bond_aggregator()
+    client.crank_round(0)
+    client.close_commits(0)
+    client.finalize_seed(0)
+    client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
+    client.close_openings(0)
+    state = client.get_round(0)
+
+    store = LocalDirObjectStore(tmp_path)
+    _manifest, digest = publish_round_da(
+        store,
+        task_id=0,
+        round_id=int(state["round_id"]),
+        attempt=int(state["attempt"]),
+        epoch=1,
+        transcript={"round_id": int(state["round_id"])},
+        checkpoint=_checkpoint([0.5, -0.25]),
+    )
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=aggregate_sketch_hash([wrap_i128(3), wrap_i128(-2)]),
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=digest,
+    )
+
+    class _Evaluator:
+        def evaluate(self, checkpoint):
+            assert checkpoint.accumulated_delta == [0.5, -0.25]
+            return (10, b"\x11" * 32)
+
+    verifier = RoundVerifier(
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=_Evaluator(),
+    )
+    verdict = verifier.run_once()
+    assert verdict.dimensions["da"] == "ok"
+    assert verdict.approve is True
+    round_id = int(verdict.round_id)
+    assert client.round_loss_reports[(0, round_id)] == {"in-memory-verifier": 10}
+
+
+def test_publish_round_da_gzips_large_checkpoints_transparently(tmp_path):
+    import gzip
+
+    from flchain_fl.da_checkpoint import RoundCheckpoint
+
+    store = LocalDirObjectStore(tmp_path)
+    checkpoint = _checkpoint([0.125 * i for i in range(64)])
+    manifest, _digest = publish_round_da(
+        store,
+        task_id=0,
+        round_id=3,
+        attempt=1,
+        epoch=2,
+        transcript={"round_id": 3},
+        checkpoint=checkpoint,
+        compress_threshold=0,  # force compression regardless of size
+    )
+    stored = store.get(entry_key(0, 3, 1, "checkpoint", "checkpoint.json"))
+    assert stored[:2] == b"\x1f\x8b"  # gzip magic
+    # The manifest sha256 commits to the COMPRESSED bytes the store serves.
+    entry = next(e for e in manifest.entries if e.kind == "checkpoint")
+    assert hashlib.sha256(stored).hexdigest() == entry.sha256
+    assert entry.size == len(stored)
+    # Deterministic bytes (mtime=0): republish produces the identical object.
+    assert gzip.compress(checkpoint.to_canonical_json(), mtime=0) == stored
+    # from_json sniffs the magic; the round-trip is lossless.
+    parsed = RoundCheckpoint.from_json(stored)
+    assert parsed.accumulated_delta == checkpoint.accumulated_delta
+    assert parsed.round_delta == checkpoint.round_delta
+
+
+def test_publish_round_da_negative_threshold_disables_compression(tmp_path):
+    store = LocalDirObjectStore(tmp_path)
+    checkpoint = _checkpoint([1.0, 2.0])
+    publish_round_da(
+        store,
+        task_id=0,
+        round_id=3,
+        attempt=1,
+        epoch=2,
+        transcript={"round_id": 3},
+        checkpoint=checkpoint,
+        compress_threshold=-1,
+    )
+    stored = store.get(entry_key(0, 3, 1, "checkpoint", "checkpoint.json"))
+    assert stored == checkpoint.to_canonical_json()
+
+
+def test_compressed_checkpoint_verifies_end_to_end_through_the_verifier(tmp_path):
+    """The verifier needs no configuration for gzip DA checkpoints: the
+    manifest hash chain covers the compressed bytes and from_json sniffs
+    the magic before evaluation."""
+    from flchain_fl.chain_client import InMemoryChainClient
+    from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
+    from flchain_fl.verifier import (
+        DAFetcher,
+        RoundVerifier,
+        participant_root_from_accounts,
+    )
+
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32)
+    client.bond_aggregator()
+    client.crank_round(0)
+    client.close_commits(0)
+    client.finalize_seed(0)
+    client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
+    client.close_openings(0)
+    state = client.get_round(0)
+
+    store = LocalDirObjectStore(tmp_path)
+    _manifest, digest = publish_round_da(
+        store,
+        task_id=0,
+        round_id=int(state["round_id"]),
+        attempt=int(state["attempt"]),
+        epoch=1,
+        transcript={"round_id": int(state["round_id"])},
+        checkpoint=_checkpoint([0.5, -0.25]),
+        compress_threshold=0,
+    )
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=aggregate_sketch_hash([wrap_i128(3), wrap_i128(-2)]),
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=digest,
+    )
+
+    class _Evaluator:
+        def evaluate(self, checkpoint):
+            assert checkpoint.accumulated_delta == [0.5, -0.25]
+            return (10, b"\x11" * 32)
+
+    verifier = RoundVerifier(
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=_Evaluator(),
+    )
+    verdict = verifier.run_once()
+    assert verdict.dimensions["da"] == "ok"
+    assert verdict.approve is True
+
+
+# === Chunk-level DA =======================================================
+
+
+def _publish_chunked(tmp_path, *, chunk_size, delta_len=64, compress=-1):
+    """Publish a round whose checkpoint is split into chunk objects."""
+    store = LocalDirObjectStore(tmp_path)
+    checkpoint = _checkpoint([0.125 * i for i in range(delta_len)])
+    manifest, digest = publish_round_da(
+        store,
+        task_id=0,
+        round_id=3,
+        attempt=1,
+        epoch=2,
+        transcript={"round_id": 3},
+        checkpoint=checkpoint,
+        compress_threshold=compress,
+        chunk_size=chunk_size,
+    )
+    return store, checkpoint, manifest, digest
+
+
+def test_publish_round_da_chunks_large_checkpoints(tmp_path):
+    store, checkpoint, manifest, _digest = _publish_chunked(tmp_path, chunk_size=100)
+    payload = checkpoint.to_canonical_json()
+    chunk_entries = sorted(
+        (e for e in manifest.entries if e.kind == "chunks"), key=lambda e: e.cid
+    )
+    assert len(chunk_entries) == (len(payload) + 99) // 100
+    # No single checkpoint.json object is stored...
+    with pytest.raises(Exception):
+        store.get(entry_key(0, 3, 1, "checkpoint", "checkpoint.json"))
+    # ...but the "checkpoint" entry still commits to the FULL payload.
+    entry = manifest.entry("checkpoint")
+    assert entry.size == len(payload)
+    assert hashlib.sha256(payload).hexdigest() == entry.sha256
+    # Each part's stored bytes match its manifest entry, and cid-order
+    # concatenation reproduces the payload byte-for-byte.
+    parts = []
+    for chunk in chunk_entries:
+        part = store.get(entry_key(0, 3, 1, "chunks", chunk.cid))
+        assert hashlib.sha256(part).hexdigest() == chunk.sha256
+        assert len(part) == chunk.size
+        parts.append(part)
+    assert b"".join(parts) == payload
+
+
+def test_publish_round_da_small_checkpoint_stays_single_object(tmp_path):
+    store, checkpoint, manifest, _digest = _publish_chunked(
+        tmp_path, chunk_size=10_000_000, delta_len=4
+    )
+    assert not [e for e in manifest.entries if e.kind == "chunks"]
+    assert store.get(entry_key(0, 3, 1, "checkpoint", "checkpoint.json")) == (
+        checkpoint.to_canonical_json()
+    )
+
+
+def _verifier_for(tmp_path, digest_setup):
+    from flchain_fl.chain_client import InMemoryChainClient
+    from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
+    from flchain_fl.verifier import (
+        DAFetcher,
+        RoundVerifier,
+        participant_root_from_accounts,
+    )
+
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32)
+    client.bond_aggregator()
+    client.crank_round(0)
+    client.close_commits(0)
+    client.finalize_seed(0)
+    client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
+    client.close_openings(0)
+    state = client.get_round(0)
+    digest = digest_setup(int(state["round_id"]), int(state["attempt"]))
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=aggregate_sketch_hash([wrap_i128(3), wrap_i128(-2)]),
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=digest,
+    )
+
+    class _Evaluator:
+        def evaluate(self, checkpoint):
+            return (10, b"\x11" * 32)
+
+    return RoundVerifier(
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=_Evaluator(),
+    )
+
+
+def test_chunked_gzip_checkpoint_verifies_end_to_end(tmp_path):
+    store = LocalDirObjectStore(tmp_path)
+
+    def _setup(round_id, attempt):
+        _manifest, digest = publish_round_da(
+            store,
+            task_id=0,
+            round_id=round_id,
+            attempt=attempt,
+            epoch=1,
+            transcript={"round_id": round_id},
+            checkpoint=_checkpoint([0.5] * 200),
+            compress_threshold=0,  # gzip THEN chunk — both stack
+            chunk_size=64,
+        )
+        return digest
+
+    verdict = _verifier_for(tmp_path, _setup).run_once()
+    assert verdict.dimensions["da"] == "ok"
+    assert verdict.approve is True
+
+
+def test_corrupted_chunk_is_a_da_mismatch(tmp_path):
+    store = LocalDirObjectStore(tmp_path)
+    holder = {}
+
+    def _setup(round_id, attempt):
+        _manifest, digest = publish_round_da(
+            store,
+            task_id=0,
+            round_id=round_id,
+            attempt=attempt,
+            epoch=1,
+            transcript={"round_id": round_id},
+            checkpoint=_checkpoint([0.5] * 200),
+            chunk_size=64,
+        )
+        holder["key"] = entry_key(0, round_id, attempt, "chunks", "checkpoint.json.part-0001")
+        return digest
+
+    verifier = _verifier_for(tmp_path, _setup)
+    (tmp_path / holder["key"]).write_bytes(b"tampered bytes")
+    verdict = verifier.run_once()
+    assert verdict.dimensions["da"] == "mismatch"
+    assert verdict.approve is False
+
+
+def test_missing_chunk_makes_da_unverified_abstain(tmp_path):
+    store = LocalDirObjectStore(tmp_path)
+    holder = {}
+
+    def _setup(round_id, attempt):
+        _manifest, digest = publish_round_da(
+            store,
+            task_id=0,
+            round_id=round_id,
+            attempt=attempt,
+            epoch=1,
+            transcript={"round_id": round_id},
+            checkpoint=_checkpoint([0.5] * 200),
+            chunk_size=64,
+        )
+        holder["key"] = entry_key(0, round_id, attempt, "chunks", "checkpoint.json.part-0000")
+        return digest
+
+    verifier = _verifier_for(tmp_path, _setup)
+    (tmp_path / holder["key"]).unlink()
+    verdict = verifier.run_once()
+    # A syncing/incomplete store is NOT proof of a DA fault: abstain.
+    assert verdict.dimensions["da"] == "unverified"
+    assert verdict.approve is None

@@ -1,3 +1,5 @@
+import dataclasses
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -343,3 +345,196 @@ def test_privacy_environment_overrides_are_validated(monkeypatch):
     monkeypatch.setenv("DP_SAMPLING_RATE", "0")
     with pytest.raises(ValueError, match="DP_SAMPLING_RATE"):
         _apply_privacy_env(FLConfig())
+
+
+# === DP/VSS range-coherence preflight ====================================
+
+
+def test_dp_vss_preflight_warns_on_incoherent_config(capsys):
+    # Clip 10.0 at 32-bit quantization -> ceiling ~4.3e10 >= the default demo
+    # group's p_min (17,120,443). Dev mode constructs fine but emits the
+    # preflight event with the exact safe clip so the operator can size C
+    # before burning DP budget on doomed epochs.
+    config = FLConfig()
+    config.privacy.quantization_bits = 32
+    worker = FLWorker(config, InMemoryChainClient())
+
+    events = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{")
+    ]
+    incoherent = [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
+    assert incoherent, "expected a dp_vss_range_incoherent preflight event"
+    detail = incoherent[0]
+    assert detail["quantizer_ceiling"] >= detail["p_min"]
+    p_min = worker.params.p_min
+    assert detail["max_safe_clip"] == pytest.approx((p_min - 1) / 2**32)
+
+
+def test_dp_vss_preflight_silent_on_coherent_clip(capsys):
+    config = FLConfig()
+    config.privacy.max_gradient_norm = 0.04  # 2621 < p_min 3599
+    FLWorker(config, InMemoryChainClient())
+
+    events = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{")
+    ]
+    assert not [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
+
+
+def test_dp_vss_preflight_refuses_production_start(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    monkeypatch.setenv("FLCHAIN_DP_STATE_FILE", str(tmp_path / "dp.json"))
+    monkeypatch.setenv("FLCHAIN_VRF_SEED_FILE", str(tmp_path / "vrf-seed.bin"))
+    config = FLConfig()
+    config.privacy.quantization_bits = 32
+
+    # The coherence gate fires before the prover build, so the (also
+    # production-only) Rust-backend requirement is never reached.
+    with pytest.raises(RuntimeError, match="DP/VSS range incoherent"):
+        FLWorker(config, InMemoryChainClient())
+
+
+def test_dp_vss_preflight_reruns_on_params_update(capsys):
+    config = FLConfig()
+    config.privacy.max_gradient_norm = 0.04
+    worker = FLWorker(config, InMemoryChainClient())
+    capsys.readouterr()
+
+    # Adopting a group whose p_min is below the quantizer ceiling must
+    # re-trigger the preflight (params can arrive from the aggregator).
+    small = dataclasses.replace(PublicParams.demo((59, 61, 67, 71)), p_min=100)
+    worker.update_public_params(small)
+
+    events = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{")
+    ]
+    assert [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
+
+
+# === Round-resume cache ===================================================
+
+
+def test_resume_round_result_matches_only_same_epoch():
+    from flchain_fl.worker import _resume_round_result
+
+    result = object()
+    assert _resume_round_result((7, result), 7) is result
+    assert _resume_round_result((7, result), 8) is None
+    assert _resume_round_result(None, 7) is None
+
+
+def test_in_memory_chain_rejects_duplicate_commitment():
+    # Fidelity with fl-pow's SubmittedCommitments key (who, task, epoch,
+    # shard): the second submission for the same key must fail with a
+    # DuplicateCommitment-marked error, as the live chain does (0x22) —
+    # this is the failure the daemon's round-resume cache exists to avoid.
+    client = InMemoryChainClient()
+    config = FLConfig()
+    # Enough DP budget for four rounds — this test is about the chain check.
+    config.privacy.dp_target_epsilon = 1000.0
+    worker = FLWorker(config, client)
+
+    worker.process_round(gradient_norm=1.2, shard_index=0, num_samples=32, epoch=1)
+    with pytest.raises(ValueError, match="DuplicateCommitment"):
+        worker.process_round(gradient_norm=1.2, shard_index=0, num_samples=32, epoch=1)
+
+    # A different epoch or shard is NOT a duplicate.
+    worker.process_round(gradient_norm=1.2, shard_index=1, num_samples=32, epoch=1)
+    worker.process_round(gradient_norm=1.2, shard_index=0, num_samples=32, epoch=2)
+
+
+# === Aggregator failover ==================================================
+
+
+def test_split_aggregator_urls_parses_failover_list():
+    from flchain_fl.worker import _split_aggregator_urls
+
+    assert _split_aggregator_urls("a:8080, b:8080 ,,c:8080") == [
+        "a:8080",
+        "b:8080",
+        "c:8080",
+    ]
+    assert _split_aggregator_urls(None) == []
+    assert _split_aggregator_urls("  ") == []
+
+
+def test_aggregator_unavailable_classifies_connectivity_only():
+    grpc = pytest.importorskip("grpc")
+
+    from flchain_fl.worker import _aggregator_unavailable
+
+    class _Rpc(grpc.RpcError):
+        def __init__(self, code):
+            self._code = code
+
+        def code(self):
+            return self._code
+
+    assert _aggregator_unavailable(_Rpc(grpc.StatusCode.UNAVAILABLE))
+    assert _aggregator_unavailable(_Rpc(grpc.StatusCode.DEADLINE_EXCEEDED))
+    assert _aggregator_unavailable(TimeoutError("wait_until_ready"))
+    # Protocol-level rejections from a HEALTHY aggregator never trigger
+    # endpoint hopping.
+    assert not _aggregator_unavailable(_Rpc(grpc.StatusCode.INVALID_ARGUMENT))
+    assert not _aggregator_unavailable(_Rpc(grpc.StatusCode.FAILED_PRECONDITION))
+    assert not _aggregator_unavailable(ValueError("bad payload"))
+
+
+class _EndpointChain:
+    def __init__(self, leader=None, endpoint=None):
+        self._leader = leader
+        self._endpoint = endpoint
+
+    def get_round(self, task_id):
+        return {"leader": self._leader} if self._leader else {}
+
+    def get_aggregator_endpoint(self, leader):
+        return self._endpoint
+
+
+def test_next_aggregator_url_prefers_chain_leader_endpoint():
+    from flchain_fl.worker import _next_aggregator_url
+
+    chain = _EndpointChain(leader="alice", endpoint="leader:9000")
+    assert (
+        _next_aggregator_url(
+            "dead:8080",
+            ["dead:8080", "backup:8080"],
+            chain,
+            0,
+            endpoint_from_chain=True,
+        )
+        == "leader:9000"
+    )
+    # The chain pointing at the SAME dead endpoint falls through to the
+    # static list.
+    chain = _EndpointChain(leader="alice", endpoint="dead:8080")
+    assert (
+        _next_aggregator_url(
+            "dead:8080",
+            ["dead:8080", "backup:8080"],
+            chain,
+            0,
+            endpoint_from_chain=True,
+        )
+        == "backup:8080"
+    )
+
+
+def test_next_aggregator_url_rotates_static_list():
+    from flchain_fl.worker import _next_aggregator_url
+
+    chain = _EndpointChain()
+    urls = ["a:1", "b:2", "c:3"]
+    assert _next_aggregator_url("b:2", urls, chain, 0, endpoint_from_chain=False) == "c:3"
+    # Wraps around past the end.
+    assert _next_aggregator_url("c:3", urls, chain, 0, endpoint_from_chain=False) == "a:1"
+    # Single-endpoint deployments have nowhere to go.
+    assert _next_aggregator_url("a:1", ["a:1"], chain, 0, endpoint_from_chain=False) is None
+    assert _next_aggregator_url("a:1", [], chain, 0, endpoint_from_chain=False) is None

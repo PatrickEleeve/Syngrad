@@ -270,6 +270,9 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
 
     task_id = config.chain.task_id
     chain = worker.chain_client
+    # Accumulated global delta BEFORE the current round — the v2 DA
+    # checkpoint derives its per-round delta from it (post − pre).
+    previous_accumulated: list[float] = []
     for round_index in range(1, args.rounds + 1):
         epoch = chain.get_task_epoch(task_id)
 
@@ -396,7 +399,7 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
             # bind the REAL manifest hash on-chain; zeros when no store is
             # configured (legacy dev behaviour).
             checkpoint_cid = f"local-round-{round_index}"
-            da_manifest_hash = _publish_round_da(
+            da_manifest_hash, bound_transcript_root = _publish_round_da(
                 chain,
                 task_id,
                 round_state,
@@ -404,11 +407,19 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
                 anchor=anchor,
                 checkpoint_cid=checkpoint_cid,
                 snapshot=snapshot,
+                previous_delta=previous_accumulated,
             )
             chain.propose_aggregate(
                 task_id,
                 participant_root=bytes(anchor.participant_set_hash),
-                transcript_root=bytes(anchor.transcript_hash),
+                # DA published: bind the byte-verifiable transcript root;
+                # storeless runs keep the aggregator's anchor hash (legacy,
+                # verifier reports the dimension unverified).
+                transcript_root=(
+                    bound_transcript_root
+                    if bound_transcript_root is not None
+                    else bytes(anchor.transcript_hash)
+                ),
                 aggregate_sketch_hash=chain_sketch_hash,
                 checkpoint_cid=checkpoint_cid,
                 da_manifest_hash=da_manifest_hash,
@@ -434,9 +445,17 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
 
         # A Finalized round already advanced the training epoch; otherwise
         # fall back to the fl-pow crank (gated on this epoch's verified
-        # commitments, which the phase-1 submissions produced).
+        # commitments, which the phase-1 submissions produced). Spec 18
+        # chains REJECT the crank for V2Sketch tasks
+        # (EpochAdvanceProfileMismatch — the epoch advances only via round
+        # finalization), so the fallback is best-effort.
         if not epoch_advanced_by_round:
-            chain.advance_task_epoch(task_id)
+            try:
+                chain.advance_task_epoch(task_id)
+            except Exception as exc:
+                print(f"advance_task_epoch fallback rejected: {exc}", flush=True)
+
+        previous_accumulated = [float(x) for x in snapshot.accumulated_delta]
 
         if args.settle:
             _settle_round(args, worker, chain, task_id, epoch)
@@ -453,66 +472,78 @@ def _publish_round_da(
     anchor,
     checkpoint_cid: str,
     snapshot,
-) -> bytes:
-    """M6: publish the round's DA objects and return the manifest hash.
+    previous_delta: list[float] | None = None,
+) -> tuple[bytes, bytes | None]:
+    """M6: publish the round's DA objects; returns ``(manifest_hash,
+    transcript_root)`` — the byte-bound transcript root to propose with, or
+    ``None`` when no store is configured.
+
+    The checkpoint payload is version 2 (``da_checkpoint.RoundCheckpoint``):
+    it carries the accumulated global delta after this round plus this
+    round's contribution (post − ``previous_delta``), so a verifier can
+    rebuild both models and evaluate the round's validation-loss delta from
+    this one object. The publish itself is the shared
+    ``da_publisher.publish_round_da`` routine (same byte layout as any
+    future leader daemon).
 
     Returns 32 zero bytes when no object store is configured (the proposal
     then commits to no manifest, pre-M6 semantics)."""
     import json as _json
 
-    from flchain_fl.da_manifest import build_round_manifest
+    from flchain_fl.da_publisher import (
+        TRANSCRIPT_BINDING,
+        build_round_checkpoint,
+        publish_round_da,
+        transcript_root_of,
+    )
     from flchain_fl.object_store import build_object_store
 
     try:
         store = build_object_store()
     except Exception as exc:  # noqa: BLE001 - misconfigured DA is loud but non-fatal here
         print(f"da: object store disabled: {exc}", flush=True)
-        return b"\x00" * 32
+        return b"\x00" * 32, None
     if store is None:
-        return b"\x00" * 32
+        return b"\x00" * 32, None
 
     round_id = int(round_state["round_id"])
     attempt = int(round_state.get("attempt", 1))
     transcript = {
+        "binding": TRANSCRIPT_BINDING,
         "task_id": int(task_id),
         "epoch": int(epoch),
         "round_id": round_id,
         "attempt": attempt,
         "participant_set_hash": bytes(anchor.participant_set_hash).hex(),
-        "transcript_root": bytes(anchor.transcript_hash).hex(),
+        "aggregator_transcript_hash": bytes(anchor.transcript_hash).hex(),
         "aggregate_sketch_hash": bytes(anchor.aggregate_sketch_hash).hex(),
         "num_workers": int(anchor.num_workers),
     }
-    checkpoint = {
-        "task_id": int(task_id),
-        "epoch": int(epoch),
-        "checkpoint_cid": checkpoint_cid,
-        "rounds_aggregated": int(snapshot.rounds_aggregated),
-        "vector_length": int(snapshot.vector_length),
-    }
-    encode = lambda obj: _json.dumps(  # noqa: E731 - canonical JSON bytes
-        obj, sort_keys=True, separators=(",", ":")
-    ).encode()
-    manifest, objects = build_round_manifest(
+    checkpoint = build_round_checkpoint(
+        task_id=int(task_id),
+        epoch=int(epoch),
+        checkpoint_cid=checkpoint_cid,
+        rounds_aggregated=int(snapshot.rounds_aggregated),
+        model="demo",
+        accumulated_delta=list(snapshot.accumulated_delta),
+        previous_delta=previous_delta,
+    )
+    _manifest, digest = publish_round_da(
+        store,
         task_id=int(task_id),
         round_id=round_id,
         attempt=attempt,
         epoch=int(epoch),
-        transcript_bytes=encode(transcript),
-        checkpoint_bytes=encode(checkpoint),
-        checkpoint_cid=checkpoint_cid,
-        replicas=[getattr(store, "label", "localdir")],
+        transcript=transcript,
+        checkpoint=checkpoint,
     )
-    for key, payload in objects.items():
-        store.put(key, payload)
-    digest = manifest.manifest_hash()
     print(
         _json.dumps(
             {"da_published": round_id, "manifest_hash": digest.hex()}
         ),
         flush=True,
     )
-    return digest
+    return digest, transcript_root_of(transcript)
 
 
 def _submit_chain_openings(chain, task_id: int, v2_update, *, sketch_dim: int) -> bytes:

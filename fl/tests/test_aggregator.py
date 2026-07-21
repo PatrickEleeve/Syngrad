@@ -347,3 +347,188 @@ def test_share_key_rejects_rekey_after_masked_submission_exists():
     assert excinfo.value.code == grpc.StatusCode.ALREADY_EXISTS
     # The old key stays authoritative.
     assert service._public_keys_by_epoch[5]["worker-a"] == b"\x01" * 32
+
+
+# === Global-model state persistence (AGGREGATOR_STATE_FILE) ==============
+
+
+def test_global_model_state_persists_and_restores_across_restart(tmp_path):
+    state_file = str(tmp_path / "v2_global_model.json")
+    service = AggregatorWorkerService(state_file=state_file)
+    assert service._global_model is None  # no file yet
+
+    service._global_model = {
+        "rounds": 3,
+        "vector_length": 4,
+        "delta": [0.5, -0.25, 0.0, 1.5],
+    }
+    with service._lock:
+        service._persist_global_model_locked()
+
+    restarted = AggregatorWorkerService(state_file=state_file)
+    assert restarted._global_model == {
+        "rounds": 3,
+        "vector_length": 4,
+        "delta": [0.5, -0.25, 0.0, 1.5],
+    }
+
+
+def test_global_model_state_load_survives_corrupt_file(tmp_path):
+    state_file = tmp_path / "v2_global_model.json"
+    state_file.write_text("{not json", encoding="utf-8")
+
+    service = AggregatorWorkerService(state_file=str(state_file))
+
+    # Corrupt state is loud (aggregator_state_load_error) but never bricks
+    # startup — the aggregator starts fresh instead.
+    assert service._global_model is None
+
+
+def test_global_model_state_load_rejects_inconsistent_vector(tmp_path):
+    state_file = tmp_path / "v2_global_model.json"
+    state_file.write_text(
+        json.dumps({"rounds": 2, "vector_length": 3, "delta": [1.0]}),
+        encoding="utf-8",
+    )
+
+    service = AggregatorWorkerService(state_file=str(state_file))
+
+    assert service._global_model is None
+
+
+def test_global_model_state_disabled_without_state_file():
+    service = AggregatorWorkerService()
+    service._global_model = {"rounds": 1, "vector_length": 1, "delta": [1.0]}
+    # No state_file configured: persist is a no-op and must not raise.
+    with service._lock:
+        service._persist_global_model_locked()
+
+
+# === Chain-declared shard at registration ================================
+
+
+def _register(service, worker_id, epoch, shard=None):
+    from flchain_fl.proto import flchain_pb2, worker_pb2
+
+    request = worker_pb2.WorkerRegisterRequest(
+        worker_id=worker_id,
+        epoch=epoch,
+        capability=flchain_pb2.WorkerCapability(
+            worker_id=worker_id, max_concurrent_shards=1, active=True
+        ),
+    )
+    if shard is not None:
+        request.chain_shard_index = shard
+    return service.Register(request, _FakeContext())
+
+
+def test_register_adopts_chain_declared_shard():
+    # Live-found on the 2-worker smoke: the chain scheduler assigned
+    # worker-1 -> shard 0 and worker-2 -> shard 1, while the aggregator's
+    # registration-order assignment expected the reverse — both workers'
+    # submissions were rejected. The worker now declares its chain shard.
+    pytest.importorskip("grpc")
+    service = AggregatorWorkerService()
+
+    # Registration order is the OPPOSITE of the declared shards.
+    first = _register(service, "worker-b", 1, shard=1)
+    second = _register(service, "worker-a", 1, shard=0)
+
+    assert first.assignment.shard_index == 1
+    assert second.assignment.shard_index == 0
+    records = service._workers_by_epoch[1]
+    assert service._expected_shard_for(records["worker-b"]) == 1
+    assert service._expected_shard_for(records["worker-a"]) == 0
+    assert service._shard_index_acceptable(1, records["worker-b"])
+    assert not service._shard_index_acceptable(0, records["worker-b"])
+
+
+def test_register_without_declared_shard_keeps_registration_order():
+    pytest.importorskip("grpc")
+    service = AggregatorWorkerService()
+
+    first = _register(service, "worker-a", 1)
+    second = _register(service, "worker-b", 1)
+
+    records = service._workers_by_epoch[1]
+    assert records["worker-a"].declared_shard is None
+    assert service._expected_shard_for(records["worker-a"]) == first.assignment.shard_index
+    assert service._expected_shard_for(records["worker-b"]) == second.assignment.shard_index
+
+
+def test_register_rejects_out_of_range_declared_shard():
+    pytest.importorskip("grpc")
+    import grpc
+
+    service = AggregatorWorkerService()
+
+    with pytest.raises(_ShareKeyAbort) as excinfo:
+        _register(service, "worker-a", 1, shard=4)  # demo group has 4 shards
+
+    assert excinfo.value.code == grpc.StatusCode.INVALID_ARGUMENT
+
+
+def test_reregister_may_change_declared_shard_only_before_payloads():
+    pytest.importorskip("grpc")
+    import grpc
+
+    service = AggregatorWorkerService()
+    _register(service, "worker-a", 1, shard=0)
+
+    # Before any masked payload: the changed declaration is adopted.
+    _register(service, "worker-a", 1, shard=2)
+    assert service._workers_by_epoch[1]["worker-a"].declared_shard == 2
+
+    # After a masked payload exists, earlier submissions were validated
+    # against the old expectation — a change is rejected.
+    service._submissions_by_round[(1, 1)] = {"worker-a": {"masked_norm": 7}}
+    with pytest.raises(_ShareKeyAbort) as excinfo:
+        _register(service, "worker-a", 1, shard=3)
+    assert excinfo.value.code == grpc.StatusCode.ALREADY_EXISTS
+    # Re-registering with the SAME declaration stays idempotent.
+    response = _register(service, "worker-a", 1, shard=2)
+    assert response.accepted
+
+
+# === Shard-range fold resolution (per-shard rounds phase 1) ===============
+
+
+def test_resolve_shard_fold_scatters_single_window():
+    from flchain_fl.aggregator import _resolve_shard_fold
+
+    scatter, tracked, offset = _resolve_shard_fold(
+        {2}, 4, 10, shard_ranges=True, declared_full=0
+    )
+    assert (scatter, tracked, offset) == (2, 40, 20)
+    # An explicitly declared full length wins over the num_shards estimate.
+    _, tracked, _ = _resolve_shard_fold(
+        {2}, 4, 10, shard_ranges=True, declared_full=37
+    )
+    assert tracked == 37
+
+
+def test_resolve_shard_fold_rejects_mixed_windows():
+    from flchain_fl.aggregator import MixedShardRoundError, _resolve_shard_fold
+
+    # Pairwise masks only cancel over the FULL survivor sum: mixed windows
+    # cannot be separated, and folding them corrupted the global model
+    # silently before phase 1 of docs/PER_SHARD_ROUNDS.md.
+    with pytest.raises(MixedShardRoundError):
+        _resolve_shard_fold({0, 1}, 4, 10, shard_ranges=True, declared_full=0)
+
+
+def test_resolve_shard_fold_legacy_whole_vector_paths():
+    from flchain_fl.aggregator import _resolve_shard_fold
+
+    # Shard-range mode off: whole-vector fold even when shards differ.
+    assert _resolve_shard_fold({0, 1}, 4, 10, shard_ranges=False, declared_full=0) == (
+        None,
+        10,
+        0,
+    )
+    # Single-shard groups (num_shards == 1) never scatter.
+    assert _resolve_shard_fold({0}, 1, 10, shard_ranges=True, declared_full=0) == (
+        None,
+        10,
+        0,
+    )

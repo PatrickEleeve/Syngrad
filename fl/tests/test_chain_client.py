@@ -162,6 +162,15 @@ class _FakeEvent:
         self.value = value
 
 
+def _extrinsic_hash_of(raw_hex: str) -> str:
+    """blake2b-256 of the raw encoded extrinsic — the receipt hash."""
+    import hashlib
+
+    return "0x" + hashlib.blake2b(
+        bytes.fromhex(raw_hex.removeprefix("0x")), digest_size=32
+    ).hexdigest()
+
+
 class _FakeKeypair:
     def __init__(self, address: str) -> None:
         self.ss58_address = address
@@ -191,14 +200,19 @@ class _FlakySubstrate:
     def create_signed_extrinsic(self, *, call, keypair, nonce):
         return {"call": call, "keypair": keypair.ss58_address, "nonce": nonce}
 
+    RAW_EXTRINSIC = "0xdeadbeef"
+
     def submit_extrinsic(self, extrinsic, wait_for_inclusion=False):
         self.submitted_extrinsics.append(extrinsic)
         if self.submit_failures > 0:
             self.submit_failures -= 1
             raise RuntimeError("temporary submit failure")
-        return _FakeReceipt("0xdeadbeef")
+        return _FakeReceipt(_extrinsic_hash_of(self.RAW_EXTRINSIC))
 
     def rpc_request(self, method, params):
+        if method == "chain_getBlock":
+            assert params == ["0xabc"]
+            return {"result": {"block": {"extrinsics": [self.RAW_EXTRINSIC]}}}
         assert method == "engine_createBlock"
         assert params == [False, True, None]
         return {"result": {"created": True}}
@@ -273,9 +287,119 @@ def test_submit_call_retries_same_extrinsic_after_transport_failure():
 
     result = client._submit_call({"module": "FlPow"}, keypair=client._signer)
 
-    assert result == "0xdeadbeef"
+    assert result == _extrinsic_hash_of(_FlakySubstrate.RAW_EXTRINSIC)
     assert len(substrate.submitted_extrinsics) == 2
     assert substrate.submitted_extrinsics[0] is substrate.submitted_extrinsics[1]
+
+
+class _MultiExtrinsicSubstrate:
+    """A block carrying OUR successful extrinsic (idx 0) plus a FOREIGN
+    failing one (idx 1) — the concurrent-daemon layout that used to be
+    misattributed."""
+
+    RAW_OURS = "0xaaaa"
+    RAW_FOREIGN = "0xbbbb"
+    OURS = _extrinsic_hash_of(RAW_OURS)
+    FOREIGN = _extrinsic_hash_of(RAW_FOREIGN)
+
+    def rpc_request(self, method, params):
+        assert method == "chain_getBlock"
+        # substrate-interface post-processes chain_getBlock: raw extrinsics
+        # arrive as int-byte lists on current versions (hex on older ones)
+        # — serve one of each to pin both shapes.
+        return {
+            "result": {
+                "block": {"extrinsics": [[0xAA, 0xAA], self.RAW_FOREIGN]}
+            }
+        }
+
+    def get_events(self, block_hash):
+        return [
+            _FakeEvent(
+                {
+                    "phase": "ApplyExtrinsic",
+                    "extrinsic_idx": 0,
+                    "module_id": "System",
+                    "event_id": "ExtrinsicSuccess",
+                    "attributes": {},
+                }
+            ),
+            _FakeEvent(
+                {
+                    "phase": "ApplyExtrinsic",
+                    "extrinsic_idx": 1,
+                    "module_id": "System",
+                    "event_id": "ExtrinsicFailed",
+                    "attributes": {
+                        "dispatch_error": {"Module": {"index": 15, "error": "0x01000000"}}
+                    },
+                }
+            ),
+        ]
+
+
+def test_assert_block_success_checks_only_our_extrinsic():
+    # Regression (found live by the three-daemon smoke): the old code took
+    # the NEWEST extrinsic in the block instead of locating ours by hash,
+    # so a foreign deterministic rejection (the operator's crank_round)
+    # landing later in the same block failed OUR successful submission.
+    client = _make_test_client(_MultiExtrinsicSubstrate())
+    client._assert_block_success("0xhead", _MultiExtrinsicSubstrate.OURS)  # no raise
+
+
+def test_assert_block_success_still_fails_our_own_failed_extrinsic():
+    client = _make_test_client(_MultiExtrinsicSubstrate())
+    with pytest.raises(ConnectionError, match="failed in block"):
+        client._assert_block_success("0xhead", _MultiExtrinsicSubstrate.FOREIGN)
+
+
+def test_assert_block_success_absent_extrinsic_keeps_scanning():
+    client = _make_test_client(_MultiExtrinsicSubstrate())
+    with pytest.raises(LookupError, match="not observed"):
+        client._assert_block_success("0xhead", "0x" + "cc" * 32)
+
+
+def test_submit_call_rebuilds_with_fresh_nonce_after_inclusion_timeout():
+    # Shared-signer regression (found live): a same-nonce competitor from
+    # another daemon replaces our transaction in the pool; the inclusion
+    # wait times out and only a REBUILT extrinsic with a fresh nonce can
+    # land. Deterministic dispatch failures must NOT be retried.
+    client = _make_test_client(_FlakySubstrate())
+    outcomes = [
+        ConnectionError(
+            "Extrinsic submission failed: Timed out waiting for extrinsic 0xaa inclusion"
+        ),
+        "0x" + "aa" * 32,
+    ]
+    calls = []
+
+    def fake_once(call, *, keypair, sudo=False):
+        calls.append(call)
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    client._submit_call_once = fake_once
+    assert client._submit_call({"module": "X"}, keypair=client._signer) == "0x" + "aa" * 32
+    assert len(calls) == 2  # first attempt timed out, second landed
+
+
+def test_submit_call_never_retries_executed_dispatch_failures():
+    client = _make_test_client(_FlakySubstrate())
+    calls = []
+
+    def fake_once(call, *, keypair, sudo=False):
+        calls.append(call)
+        raise ConnectionError(
+            "Extrinsic submission failed: Extrinsic 0xaa failed in block 0xbb: "
+            "{'Module': {'index': 15, 'error': '0x01000000'}}"
+        )
+
+    client._submit_call_once = fake_once
+    with pytest.raises(ConnectionError, match="failed in block"):
+        client._submit_call({"module": "X"}, keypair=client._signer)
+    assert len(calls) == 1  # executed-and-rejected: retry would re-execute
 
 
 # === Socket-layer resilience: wedged websocket detection + reconnect ===
@@ -436,3 +560,45 @@ def test_in_memory_task_profile_defaults_and_normalization():
 
     with pytest.raises(ValueError):
         _task_profile_value("bogus")
+
+
+def test_describe_dispatch_error_decodes_module_error_name():
+    from types import SimpleNamespace
+
+    from flchain_fl.chain_client import _describe_dispatch_error
+
+    class _Metadata:
+        def get_module_error(self, module_index, error_index):
+            assert module_index == 15
+            assert error_index == 8
+            return SimpleNamespace(name="DeadlineNotReached", docs=[])
+
+    substrate = SimpleNamespace(metadata=_Metadata())
+    # Post-V14 shape: 4 LE bytes, first byte = variant index.
+    raw = {"Module": {"index": 15, "error": "0x08000000"}}
+    message = _describe_dispatch_error(substrate, raw)
+    # Both the raw form AND the decoded name survive, so daemon marker
+    # matching (e.g. the operator's expected-crank-outcome list) works.
+    assert "DeadlineNotReached" in message
+    assert "0x08000000" in message
+
+    # Legacy tuple shape decodes too.
+    assert "DeadlineNotReached" in _describe_dispatch_error(
+        substrate, {"Module": (15, b"\x08\x00\x00\x00")}
+    )
+
+
+def test_describe_dispatch_error_falls_back_on_decode_surprises():
+    from types import SimpleNamespace
+
+    from flchain_fl.chain_client import _describe_dispatch_error
+
+    class _BrokenMetadata:
+        def get_module_error(self, module_index, error_index):
+            raise KeyError("no such module")
+
+    substrate = SimpleNamespace(metadata=_BrokenMetadata())
+    raw = {"Module": {"index": 99, "error": "0x00000000"}}
+    assert _describe_dispatch_error(substrate, raw) == str(raw)
+    # Non-module errors (BadOrigin etc.) pass through untouched.
+    assert _describe_dispatch_error(substrate, "BadOrigin") == "BadOrigin"

@@ -74,6 +74,7 @@ impl crate::Config for Test {
     type ConflictingProposalSlashBps = ConstU32<3_000>;
     type SelectiveOmissionSlashBps = ConstU32<2_000>;
     type WithholdingSlashBps = ConstU32<200>;
+    type WeightInfo = ();
 }
 
 // --- M4 mocks: attestation committee + deterministic signature verifier ----

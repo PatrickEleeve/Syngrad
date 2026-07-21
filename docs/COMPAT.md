@@ -3,7 +3,7 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **17** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **19** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -21,7 +21,22 @@ changes an interface listed here must update this file in the same commit.**
   `Paused` storage flag, the `set_paused(bool)` Root extrinsic (call index 13),
   the `PausedSet` event and the `Paused` error. Purely additive — new call at a
   new index, all existing calls/layouts unchanged; spec-16 clients interoperate
-  with a spec-17 chain and vice versa)
+  with a spec-17 chain and vice versa,
+  18 = advance_task_epoch profile gate: `FlPow.advance_task_epoch` rejects
+  V2Sketch tasks with the new appended `EpochAdvanceProfileMismatch` error —
+  V2 epochs advance only via Aggregation round finalization (the ungated
+  crank ran the task epoch ahead of the live round and stranded it in
+  `Open`; found live by the three-daemon smoke). No layout/index change:
+  the error is appended, so spec-17 clients interoperate — a V2Sketch
+  caller of the crank now receives a deterministic module error instead of
+  success, which the daemons no longer trigger and `run_experiment`
+  tolerates as a best-effort fallback,
+  19 = aggregation extrinsic weights: every aggregation call moved from
+  placeholder nanosecond-scale inline weights to the new
+  `pallet_aggregation::weights::WeightInfo` (hand-tuned conservative
+  bounds with real ref_time + proof-size; `submit_openings` scales per
+  opening). No call-index or layout change — only dispatch weights/fees
+  differ, so spec-18 clients interoperate)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
@@ -137,7 +152,7 @@ reimplementations must match byte-for-byte.
 | 3 | `register_vrf_key(key)` | signed. Spec 16 hardening: first registration records `VrfKeyRegisteredAt`; retrying the same key is idempotent, changing it is rejected (`VrfKeyAlreadyRegistered`) so a future delayed DP beacon cannot be key-ground |
 | 4 | `vote_audit(task, worker, epoch, shard, passed, score_bps)` | audit-committee member (active DPoS delegates); resolves at ceil(2c/3) |
 | 5 | `prune_verified_commitments(task, before_epoch)` | Root, or any signed after `PruneRetentionEpochs` |
-| 6 | `advance_task_epoch(task)` | any signed (gated on current-epoch verified commitment) |
+| 6 | `advance_task_epoch(task)` | any signed (gated on current-epoch verified commitment). **Spec 18**: V1Norm tasks ONLY — V2Sketch tasks reject with `EpochAdvanceProfileMismatch` (their epoch advances via Aggregation round finalization; the ungated crank ran the epoch ahead of the live round and stranded it — found live by the three-daemon smoke) |
 | 7 | `prune_audit_results(task, before_epoch)` | Root, or any signed after retention |
 
 ### Rewards (index 7)
@@ -253,6 +268,23 @@ hash) and `flchain_fl.sketch` helpers `derive_opening_seed` /
 `fl/tests/test_cross_lang_vectors.py` and the aggregation pallet's
 `v21_golden_vectors_match_python`.
 
+Spec 12 daemon path (post-M8, Python-only): the WORKER DAEMON now submits
+the chain openings too — `flchain_fl/chain_openings.py`
+(`ChainOpeningsSubmitter`) retains each committed epoch's vector + salts
+and opens the chain-derived coordinates once the round is
+`SeedFinalized`, once per round attempt (`DuplicateOpening` = done).
+Enabled by default for V2Sketch tasks; opt out with
+`FLCHAIN_CHAIN_OPENINGS=0`. Previously only `run_experiment.py --v2-loop`
+submitted openings, so daemon deployments could never reach
+`OpeningsVerified`. The LEADER-ONLY transitions have a daemon too:
+`flchain_fl/leader.py` (`RoundLeader`) + `scripts/leader_loop.py` (compose
+profile `leader`, bonded aggregator signer) drive
+`close_commits`/`finalize_seed`/`close_openings`/`propose_aggregate`,
+recompute the chain-side aggregate sketch hash, emit the CANONICAL
+participant root and publish the round DA objects (shared
+`da_publisher`), so operator + leader + verifier daemons close the V2
+loop without the experiment driver.
+
 Spec 13 (M4) additions: `attest_round(task_id, proposal_hash, approve)`,
 `submit_round_challenge(task_id, evidence)`, `get_round_participants`,
 `get_round_openings`, `get_proposal_binding_hash(task_id)` (client-side
@@ -281,8 +313,8 @@ Spec 14 (M5) additions: `report_round_loss(task_id, round_id,
 loss_delta_milli, validation_set_hash)` on `SubstrateRPCClient` (committee
 signer), mirrored by `InMemoryChainClient` (dedup / window / pinned
 validation set / median into `round_outcomes[...]["loss_report"]`);
-`RoundVerifier.evaluate_loss_delta()` hook (STUB returning `None` — real
-evaluation needs the Phase 6 data plane; when overridden, an approving
+`RoundVerifier.evaluate_loss_delta()` hook (a stub returning `None` until
+the data plane landed — see below; when it yields a value, an approving
 `run_once` submits `report_round_loss` alongside its vote).
 `MIN_SUPPORTED_SPEC_VERSION` 13 → 14.
 
@@ -306,6 +338,109 @@ receipts:
   receipts to `FLCHAIN_RECEIPT_DIR` (from the ack after streaming; from
   `QueryUpload` when the vector already completed), closing the M6
   "streaming receipts are follow-up work" gap.
+
+Spec 14 data plane (post-M7, Python-only — no chain change): the DA
+checkpoint payload is now version 2 (`flchain_fl/da_checkpoint.py`,
+`RoundCheckpoint`): on top of the v1 metadata it carries the aggregator's
+`accumulated_delta` (global mean-delta AFTER the round; global model =
+deterministic init + accumulated delta, the pipeline-wide contract) and
+`round_delta` (post − pre), so one object pins both the proposed and the
+previous model. v1 metadata-only payloads still parse (delta fields
+`None`) and are skipped by evaluation. `RoundVerifier.evaluate_loss_delta`
+is real: it fetches `checkpoint.json` from the INDEPENDENT verifier store
+through the manifest hash chain (proposal `da_manifest_hash` → manifest
+blake2b → entry sha256/size) and delegates to the torch-optional
+`flchain_fl/loss_eval.py` evaluator (`CheckpointLossEvaluator`), enabled
+via `VERIFIER_EVAL_MODEL` (`demo`|`mnist-cnn`|`lora`; unset = old stub
+behaviour), `VERIFIER_EVAL_SEED` (default 1337), `VERIFIER_EVAL_SAMPLES`
+(default 256); the lora family additionally pins
+`VERIFIER_EVAL_LORA_BASE/R/ALPHA` into the hashed identity and evaluates
+over the ADAPTER-only flatten. The reported `validation_set_hash` commits
+to the canonical validation-set DESCRIPTOR —
+`sha256("flchain-validation-set-v1" ‖ canonical-JSON{family, seed,
+num_samples, version[, params]})` — not raw tensor
+bytes, so every committee member configured identically derives the same
+pinned hash; the chain's first-report-pins rule then rejects verifiers
+running a different validation set. Loss reporting is best-effort: any
+fetch/verify/eval failure logs `verifier_loss_eval_error` and never blocks
+the attestation vote. The publish side is the shared
+`flchain_fl/da_publisher.py` (`publish_round_da` / `build_round_checkpoint`
+— used by `run_experiment.py`, reusable by a leader daemon), and a
+successful report increments the `loss_reports_submitted` ops counter
+(exported by `scripts/monitor.py` as `flchain_loss_reports_total`).
+
+Worker aggregator failover (Python-only): `AGGREGATOR_URL` accepts a
+comma-separated ordered failover list (single URLs unchanged). Startup
+tries the chain-advertised leader endpoint (`FLCHAIN_ENDPOINT_FROM_
+CHAIN=1`) then each candidate; mid-run connectivity failures (gRPC
+`UNAVAILABLE`/`DEADLINE_EXCEEDED`/ready-timeout only) re-resolve the
+leader endpoint or rotate to the next candidate, rebuild the client and
+re-register (`aggregator_failover` event). Protocol-level rejections
+never trigger endpoint hopping.
+
+Chunk-level DA (manifest-format use, no schema change): large checkpoint
+payloads may be stored as `checkpoint.json.part-NNNN` objects under the
+existing manifest kind `"chunks"` (per-part sha256/size entries, cid
+lexicographic order = reassembly order, ≤ 10,000 parts) with NO single
+`checkpoint.json` object; the `"checkpoint"` entry commits to the full
+concatenation. New verifiers reassemble transparently (corrupt part →
+`mismatch`/reject, missing part → `unverified`/abstain). OLD verifiers
+encountering a chunked round fail the checkpoint fetch and report the da
+dimension `unverified` (abstain) — safe but non-participating; upgrade
+verifiers before enabling chunked publishing in a mixed committee, or
+publish with `chunk_size<=0`. Producers that never exceed `chunk_size`
+(default 8 MiB post-gzip) emit byte-identical manifests to before.
+
+lora revision pinning (Python-only): `FLCHAIN_LORA_REVISION` (trainer)
+and `VERIFIER_EVAL_LORA_REVISION` (verifier evaluator) pin the hub base
+snapshot; the verifier folds a set revision into the hashed
+validation-set descriptor as params key `revision`, so pinned and
+unpinned committees derive DIFFERENT `validation_set_hash` values and
+the chain's first-report-pins rule rejects the mismatch instead of
+mixing losses across different base weights. Unset preserves existing
+hashes byte-for-byte.
+
+Worker daemon round-resume (Python-only): after the on-chain commitment
+lands the daemon caches the round materials for the current epoch; a
+same-epoch retry after an aggregator-leg failure emits `round_resumed`
+and replays the legs with identical bytes (all three legs accept
+byte-identical re-submissions idempotently) instead of re-training and
+re-committing. `DuplicateCommitment` still parks the epoch — that path
+now only fires after a process restart. `InMemoryChainClient.
+submit_commitment` enforces the pallet's (who, task, epoch, shard)
+uniqueness with a `DuplicateCommitment`-marked `ValueError`; in-memory
+drivers that re-submit for the same key must handle it like the live
+chain's 0x22.
+
+Worker↔aggregator registration (proto, wire-compatible):
+`WorkerRegisterRequest.chain_shard_index` (field 5, proto3 `optional`)
+declares the worker's chain-resolved shard. When present the aggregator
+adopts it as the worker's expected shard for every coordination check
+(commitment/chunk/opening `shard_index`) and echoes it in the response's
+`ShardAssignment`; when absent the legacy registration-order assignment
+applies unchanged. Out-of-range declarations are `INVALID_ARGUMENT`; a
+changed declaration on re-register is `ALREADY_EXISTS` once the epoch
+has masked payloads (same rule as DH re-key). Old aggregators ignore
+the field (workers then still need `FLCHAIN_TRUST_WORKER_SHARD=1` on
+multi-worker deployments); old workers interoperate untouched. The
+chain's `verify_commitment` remains the binding shard check.
+
+DA checkpoint encoding (Python-only, no chain change): the stored
+`checkpoint.json` object MAY be gzip bytes — `publish_round_da`
+compresses payloads above its `compress_threshold` (default 64 KiB) with
+`mtime=0` so the stored bytes are deterministic, and the manifest
+entry's sha256/size commit to the COMPRESSED bytes as stored.
+`RoundCheckpoint.from_json` sniffs the `\x1f\x8b` magic transparently,
+so any spec-14 data-plane consumer parses both encodings with no
+configuration; producers that never compress remain byte-identical to
+before. Aggregator durability: `AGGREGATOR_STATE_FILE` (default
+`$CHECKPOINT_PATH/v2_global_model.json`) persists the accumulated V2
+global model after every fold and restores it on startup; unset-able by
+setting it to an empty string. Worker preflight: startup and every
+adopted params update check `MAX_GRADIENT_NORM * 2^quantization_bits <
+p_min`; production (`FLCHAIN_DEPLOYMENT_MODE=production`) refuses to
+start on violation, dev emits a `dp_vss_range_incoherent` event carrying
+`max_safe_clip`.
 
 Spec 16 (M7) additions — crypto-parameter ceremony binding + DP hardening:
 - **Ceremony binding (Python)**: NEW module `flchain_fl/ceremony.py`

@@ -163,6 +163,15 @@ message WorkerRegisterRequest {
   // is accepted without the FLCHAIN_ALLOW_EXTERNAL_PROOF_WORKER escape hatch.
   // Empty for the in-memory backend, where proof_worker == worker_id bytes.
   bytes chain_pubkey = 4;
+  // The shard the worker will actually use, as resolved from the ON-CHAIN
+  // scheduler (fl-pow rejects commitments for unassigned shards). The
+  // aggregator's own registration-order assignment can disagree with the
+  // chain's ordering on a multi-worker devnet — when this field is set the
+  // aggregator adopts it as the worker's expected shard instead of its own
+  // guess (bounded by num_shards; the chain's verify_commitment remains the
+  // binding shard check). Unset preserves the legacy registration-order
+  // behaviour.
+  optional uint32 chain_shard_index = 5;
 }
 
 message WorkerRegisterResponse {

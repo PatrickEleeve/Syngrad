@@ -170,6 +170,7 @@ class AggregatorClient:
         epoch: int,
         *,
         chain_pubkey: bytes = b"",
+        chain_shard_index: int | None = None,
         gpu_memory_gb: int = 16,
         bandwidth_mbps: int = 1_000,
         reliability_bps: int = 9_500,
@@ -189,6 +190,11 @@ class AggregatorClient:
                 active=True,
             ),
         )
+        if chain_shard_index is not None:
+            # Declare the shard the worker will ACTUALLY use (on-chain
+            # scheduler's assignment), so the aggregator's coordination
+            # checks expect it instead of its own registration-order guess.
+            request.chain_shard_index = int(chain_shard_index)
         response = self._call_with_retry(
             "register_worker",
             lambda: self._stub.Register(
@@ -1020,6 +1026,7 @@ class FLWorker:
         # authoritative ceremony-bound id stored with the task.  V2
         # commitments must carry the latter.
         self.params_id = _params_id_from_public_params(self.params)
+        self._check_dp_vss_coherence()
         self._vrf_seed_file = os.getenv("FLCHAIN_VRF_SEED_FILE") or None
         if deployment_mode == "production" and not self._vrf_seed_file:
             raise RuntimeError(
@@ -1057,6 +1064,14 @@ class FLWorker:
                 quantization_bits=self.config.privacy.quantization_bits,
                 crt_primes=self.params.crt_primes,
                 use_rust_backend=self.config.privacy.use_rust_vss,
+                # Keep the quantizer's clip in lockstep with the DP policy
+                # clip. Dropping this (the old behaviour) left the quantizer
+                # at its 10.0 dataclass default, so MAX_GRADIENT_NORM never
+                # reached the VSS range check and the committed privatized
+                # norm could overflow the group range no matter how tightly
+                # the operator clipped (found live by the three-daemon
+                # smoke: per-epoch-deterministic overflow coin flips).
+                max_gradient_norm=self.config.privacy.max_gradient_norm,
             ),
         )
 
@@ -1126,7 +1141,43 @@ class FLWorker:
             self.params_id = bytes(params_id)
         if len(self.params_id) != 32:
             raise ValueError("params_id must be exactly 32 bytes")
+        self._check_dp_vss_coherence()
         self.prover = self._build_prover()
+
+    def _check_dp_vss_coherence(self) -> None:
+        """Preflight the (clip, quantization, group-range) triangle.
+
+        The committed value is ``min(clip(privatized_norm), C) * 2^bits``
+        against the group's reconstruction bound ``p_min``. When
+        ``C * 2^bits >= p_min`` a DP noise draw — deterministic per
+        (worker, task, epoch) — can push the commit past the range, and
+        every retry of that epoch fails identically while burning DP
+        budget (found live by the three-daemon smoke). Production refuses
+        to start on an incoherent configuration; dev warns loudly with the
+        exact numbers so the operator can size C or the group."""
+        bits = int(self.config.privacy.quantization_bits)
+        clip = float(self.config.privacy.max_gradient_norm)
+        ceiling = int(round(clip * (1 << bits)))
+        p_min = int(self.params.p_min)
+        if ceiling < p_min:
+            return
+        detail = {
+            "event": "dp_vss_range_incoherent",
+            "max_gradient_norm": clip,
+            "quantization_bits": bits,
+            "quantizer_ceiling": ceiling,
+            "p_min": p_min,
+            "max_safe_clip": (p_min - 1) / (1 << bits),
+        }
+        if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+            raise RuntimeError(
+                "DP/VSS range incoherent: MAX_GRADIENT_NORM * 2^quantization_bits "
+                f"= {ceiling} >= p_min {p_min}; noisy norm commits can overflow "
+                "the group range deterministically per epoch. Lower "
+                f"MAX_GRADIENT_NORM below {detail['max_safe_clip']:.6f} or use a "
+                "larger parameter group."
+            )
+        print(json.dumps(detail), flush=True)
 
     def _record_privacy_spend(self, num_steps: int) -> float:
         num_steps = int(num_steps)
@@ -1979,6 +2030,90 @@ def _select_secure_agg_protocol(protocol: str | None) -> str:
     return "dh"
 
 
+def _split_aggregator_urls(raw: str | None) -> list[str]:
+    """``AGGREGATOR_URL`` as an ordered failover list (comma-separated)."""
+    return [part.strip() for part in (raw or "").split(",") if part.strip()]
+
+
+def _aggregator_unavailable(exc: Exception) -> bool:
+    """Whether an aggregator-leg failure looks like the ENDPOINT being down
+    (connect failure / timeout) rather than a protocol-level rejection.
+
+    Only these trigger failover: an INVALID_ARGUMENT or FAILED_PRECONDITION
+    from a healthy aggregator must never be answered by hopping endpoints."""
+    try:
+        import grpc
+    except ImportError:
+        return isinstance(exc, TimeoutError)
+    if isinstance(exc, grpc.RpcError):
+        code = exc.code() if callable(getattr(exc, "code", None)) else None
+        return code in (
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.StatusCode.DEADLINE_EXCEEDED,
+        )
+    return isinstance(exc, TimeoutError)
+
+
+def _resolve_chain_leader_endpoint(chain_client: Any, task_id: int) -> str | None:
+    """The current round leader's advertised endpoint, or ``None``."""
+    if not hasattr(chain_client, "get_aggregator_endpoint"):
+        return None
+    try:
+        leader = None
+        if hasattr(chain_client, "get_round"):
+            round_state = chain_client.get_round(task_id) or {}
+            leader = round_state.get("leader")
+        endpoint = chain_client.get_aggregator_endpoint(leader)
+        return str(endpoint) if endpoint else None
+    except Exception:  # noqa: BLE001 - discovery is best-effort
+        return None
+
+
+def _next_aggregator_url(
+    current: str,
+    fallbacks: list[str],
+    chain_client: Any,
+    task_id: int,
+    *,
+    endpoint_from_chain: bool,
+) -> str | None:
+    """The endpoint to fail over to after ``current`` became unreachable.
+
+    Preference order: the chain-advertised endpoint of the CURRENT round
+    leader (the leader may have rotated to a different bonded aggregator),
+    then the next entry of the static failover list. ``None`` when no
+    alternative differs from ``current``."""
+    if endpoint_from_chain:
+        chain_endpoint = _resolve_chain_leader_endpoint(chain_client, task_id)
+        if chain_endpoint and chain_endpoint != current:
+            return chain_endpoint
+    if current in fallbacks:
+        start = fallbacks.index(current) + 1
+        rotated = fallbacks[start:] + fallbacks[:start]
+    else:
+        rotated = list(fallbacks)
+    for candidate in rotated:
+        if candidate != current:
+            return candidate
+    return None
+
+
+def _resume_round_result(
+    pending_round: tuple[int, Any] | None, epoch: int
+) -> Any | None:
+    """The cached round result to replay for ``epoch``, or ``None``.
+
+    The daemon caches ``(epoch, result)`` the moment the on-chain commitment
+    lands; a same-epoch retry after an aggregator-leg failure must replay
+    those exact materials (every aggregator leg accepts byte-identical
+    re-submissions idempotently) instead of re-training — which would waste
+    DP budget — and re-committing — which the chain rejects with
+    ``DuplicateCommitment``, previously deadlocking the epoch."""
+    if pending_round is not None and int(pending_round[0]) == int(epoch):
+        return pending_round[1]
+    return None
+
+
 def _resolve_round_epoch(chain_client, task_id: int, fallback_epoch: int) -> int:
     """The on-chain task epoch when the backend exposes it, else the local counter.
 
@@ -1996,6 +2131,54 @@ def _resolve_round_epoch(chain_client, task_id: int, fallback_epoch: int) -> int
         if chain_epoch >= 1:
             return chain_epoch
     return fallback_epoch
+
+
+def _submit_v2_data_plane(
+    aggregator_client,
+    *,
+    worker_id: str,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    v2_update: dict[str, Any],
+    sketch_dim: int,
+    seed_timeout: float = 60.0,
+) -> None:
+    """Complete the aggregator-side V2 vector data plane for one round.
+
+    ``submit_masked_gradient`` only carries the masked NORM + commitment;
+    the vector itself travels in phases 2-3 of the round (previously only
+    driven by ``run_experiment --v2-loop``, so daemon deployments never
+    finalized an aggregator round and the leader's anchor was never
+    ready): chunked masked-vector upload, wait for the delayed shared
+    sketch seed (fixed once every registered worker's chunks landed), and
+    submit the seed-bound Merkle sketch opening. The aggregator finalizes
+    its round on the last verified opening."""
+    aggregator_client.submit_v2_vector(
+        worker_id=worker_id,
+        task_id=task_id,
+        epoch=epoch,
+        shard_index=shard_index,
+        quantized_values=v2_update["quantized_values"],
+        commitment_ref=v2_update["update_root"],
+    )
+    seed = aggregator_client.wait_for_round_sketch_seed(
+        worker_id=worker_id, task_id=task_id, epoch=epoch, timeout=seed_timeout
+    )
+    opening = build_sketch_opening(
+        worker_id=worker_id,
+        task_id=task_id,
+        epoch=epoch,
+        shard_index=shard_index,
+        quantized_values=v2_update["quantized_values"],
+        salts=v2_update["salts"],
+        update_root=v2_update["update_root"],
+        sketch_seed=seed,
+        sketch_dim=sketch_dim,
+    )
+    aggregator_client.submit_sketch_opening(
+        worker_id=worker_id, task_id=task_id, epoch=epoch, opening=opening
+    )
 
 
 def _resolve_min_local_steps(chain_client, configured_steps: int) -> int:
@@ -2260,6 +2443,22 @@ def main() -> int:
     if hasattr(chain_client, "get_task_verification_profile"):
         task_profile = chain_client.get_task_verification_profile(config.chain.task_id)
 
+    # Spec 12 chain openings: V2.1 commitments opt into on-chain coordinate
+    # opening verification, and the round leader can only reach
+    # OpeningsVerified once workers actually submit them. The submitter
+    # retains each committed epoch's vector and opens the chain-derived
+    # coordinates when the round seed is finalized. Best-effort (the chain
+    # re-verifies everything); opt out with FLCHAIN_CHAIN_OPENINGS=0.
+    chain_openings = None
+    if task_profile == "V2Sketch" and _env_flag("FLCHAIN_CHAIN_OPENINGS", True):
+        from .chain_openings import ChainOpeningsSubmitter
+
+        chain_openings = ChainOpeningsSubmitter.for_chain(
+            chain_client,
+            config.chain.task_id,
+            sketch_dim=config.verification.sketch_dim,
+        )
+
     # Closed federated loop (docs/SOAK_M1_RESULTS.md §7.6): before each epoch,
     # pull the aggregator's accumulated global mean-delta and load
     # init + delta into the local model — the same base+delta scheme as
@@ -2308,37 +2507,35 @@ def main() -> int:
 
     aggregator_client = None
     peer_worker_ids: list[str] = []
-    aggregator_url = os.getenv("AGGREGATOR_URL")
-    # M4 endpoint discovery (opt-in: FLCHAIN_ENDPOINT_FROM_CHAIN=1): resolve
-    # the current round leader's advertised endpoint from the chain
-    # (TaskRegistry.AggregatorEndpoints), keeping AGGREGATOR_URL as the
-    # devnet fallback when the round/leader/endpoint is not resolvable yet.
-    if os.getenv("FLCHAIN_ENDPOINT_FROM_CHAIN", "0") == "1" and hasattr(
-        chain_client, "get_aggregator_endpoint"
-    ):
-        try:
-            leader = None
-            if hasattr(chain_client, "get_round"):
-                round_state = chain_client.get_round(config.chain.task_id) or {}
-                leader = round_state.get("leader")
-            chain_endpoint = chain_client.get_aggregator_endpoint(leader)
-            if chain_endpoint:
-                aggregator_url = chain_endpoint
-                print(
-                    json.dumps(
-                        {
-                            "worker_id": config.worker.worker_id,
-                            "aggregator_endpoint_from_chain": chain_endpoint,
-                            "round_leader": str(leader) if leader else None,
-                        }
-                    ),
-                    flush=True,
-                )
-        except Exception:  # noqa: BLE001 - fall back to AGGREGATOR_URL
-            pass
-    if aggregator_url:
-        aggregator_client = AggregatorClient(
-            aggregator_url,
+    # AGGREGATOR_URL is an ordered failover list (comma-separated); the
+    # chain-advertised leader endpoint (FLCHAIN_ENDPOINT_FROM_CHAIN=1) is
+    # preferred over every static entry.
+    aggregator_fallback_urls = _split_aggregator_urls(os.getenv("AGGREGATOR_URL"))
+    endpoint_from_chain = os.getenv("FLCHAIN_ENDPOINT_FROM_CHAIN", "0") == "1"
+    aggregator_url = aggregator_fallback_urls[0] if aggregator_fallback_urls else None
+    # M4 endpoint discovery: resolve the current round leader's advertised
+    # endpoint from the chain (TaskRegistry.AggregatorEndpoints), keeping
+    # AGGREGATOR_URL as the devnet fallback when the round/leader/endpoint
+    # is not resolvable yet.
+    if endpoint_from_chain:
+        chain_endpoint = _resolve_chain_leader_endpoint(
+            chain_client, config.chain.task_id
+        )
+        if chain_endpoint:
+            aggregator_url = chain_endpoint
+            print(
+                json.dumps(
+                    {
+                        "worker_id": config.worker.worker_id,
+                        "aggregator_endpoint_from_chain": chain_endpoint,
+                    }
+                ),
+                flush=True,
+            )
+
+    def _build_aggregator_client(url: str) -> AggregatorClient:
+        return AggregatorClient(
+            url,
             tls_ca_cert_path=os.getenv("AGGREGATOR_CA_CERT_PATH"),
             secure_agg_protocol=os.getenv("SECURE_AGG_PROTOCOL"),
             rpc_timeout_seconds=float(os.getenv("AGGREGATOR_RPC_TIMEOUT_SECONDS", "10")),
@@ -2352,11 +2549,54 @@ def main() -> int:
             auth_token=os.getenv("AGGREGATOR_AUTH_TOKEN"),
             max_message_bytes=int(os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(4 * 1024 * 1024))),
         )
-        aggregator_client.wait_until_ready(timeout=aggregator_ready_timeout)
+
+    if aggregator_url:
+        # Startup failover: try the resolved endpoint first, then each
+        # remaining static candidate, so one dead aggregator does not keep
+        # the whole worker down.
+        candidates = [aggregator_url] + [
+            url for url in aggregator_fallback_urls if url != aggregator_url
+        ]
+        per_candidate_timeout = max(
+            5.0, aggregator_ready_timeout / max(1, len(candidates))
+        )
+        last_error: Exception | None = None
+        for index, candidate in enumerate(candidates):
+            client = _build_aggregator_client(candidate)
+            try:
+                client.wait_until_ready(timeout=per_candidate_timeout)
+            except TimeoutError as exc:
+                last_error = exc
+                client.close()
+                print(
+                    json.dumps(
+                        {
+                            "event": "aggregator_unreachable",
+                            "endpoint": candidate,
+                            "remaining_candidates": len(candidates) - index - 1,
+                        }
+                    ),
+                    flush=True,
+                )
+                continue
+            aggregator_client = client
+            aggregator_url = candidate
+            break
+        if aggregator_client is None:
+            raise last_error or TimeoutError("no aggregator endpoint reachable")
 
     round_index = 0
     registered_epoch: int | None = None
     last_processed_epoch: int | None = None
+    # Round-resume cache: (epoch, result) captured right after the ON-CHAIN
+    # commitment lands. If a later aggregator leg fails, the retry of the
+    # same epoch must NOT re-train (wasting DP budget) or re-commit (the
+    # chain rejects DuplicateCommitment) — it replays the aggregator legs
+    # with these exact materials, which every leg accepts idempotently.
+    # Without this, a mid-round gRPC failure deadlocked the epoch live: the
+    # retry died on DuplicateCommitment and marked the epoch done without
+    # ever delivering the data plane.
+    pending_round: tuple[int, Any] | None = None
     base_local_steps = config.worker.local_steps
 
     try:
@@ -2384,6 +2624,22 @@ def main() -> int:
                         ),
                         flush=True,
                     )
+            if chain_openings is not None:
+                try:
+                    openings_event = chain_openings.poll()
+                    if openings_event is not None:
+                        print(json.dumps(openings_event), flush=True)
+                except Exception as exc:  # noqa: BLE001 - never fail the loop
+                    print(
+                        json.dumps(
+                            {
+                                "event": "chain_openings_error",
+                                "error": str(exc)[:200],
+                            }
+                        ),
+                        flush=True,
+                    )
+
             epoch = _resolve_round_epoch(
                 chain_client, config.chain.task_id, initial_epoch + round_index
             )
@@ -2414,6 +2670,11 @@ def main() -> int:
                         # identity the on-chain commitment uses (sr25519 pubkey for
                         # the substrate backend, ascii worker_id for in-memory).
                         chain_pubkey=chain_client.proof_worker_bytes(config.worker.worker_id),
+                        # Declare the shard this daemon resolved (on-chain
+                        # assignment or SHARD_INDEX override) — the
+                        # aggregator's registration-order assignment can
+                        # disagree with the chain scheduler's ordering.
+                        chain_shard_index=shard_index,
                     )
                 except Exception as exc:  # noqa: BLE001
                     if _is_dh_rekey_rejection(exc):
@@ -2518,18 +2779,42 @@ def main() -> int:
                         )
 
             try:
-                if task_profile == "V2Sketch":
-                    result = worker.process_v2_training_round(
-                        trainer=trainer,
-                        shard_index=shard_index,
-                        epoch=epoch,
+                resumed = _resume_round_result(pending_round, epoch)
+                if resumed is not None:
+                    # A previous iteration already committed this epoch
+                    # on-chain but died in an aggregator leg — replay the
+                    # legs with the SAME materials (no re-train, no
+                    # re-commit, no extra DP spend).
+                    result = resumed
+                    print(
+                        json.dumps({"event": "round_resumed", "epoch": epoch}),
+                        flush=True,
                     )
                 else:
-                    result = worker.process_training_round(
-                        trainer=trainer,
-                        shard_index=shard_index,
-                        epoch=epoch,
-                    )
+                    pending_round = None  # drop stale state from older epochs
+                    if task_profile == "V2Sketch":
+                        result = worker.process_v2_training_round(
+                            trainer=trainer,
+                            shard_index=shard_index,
+                            epoch=epoch,
+                        )
+                    else:
+                        result = worker.process_training_round(
+                            trainer=trainer,
+                            shard_index=shard_index,
+                            epoch=epoch,
+                        )
+
+                    # Retain the committed vector BEFORE the aggregator
+                    # upload: the on-chain commitment already landed inside
+                    # the round processor, so the openings must be
+                    # submittable even when the gRPC leg fails and this
+                    # iteration aborts.
+                    if chain_openings is not None and result.v2_update is not None:
+                        chain_openings.retain(epoch, result.v2_update)
+                    # From here on, retries of this epoch replay the
+                    # aggregator legs instead of re-processing the round.
+                    pending_round = (epoch, result)
 
                 if aggregator_client is not None:
                     aggregator_client.heartbeat(
@@ -2549,17 +2834,35 @@ def main() -> int:
                         model_hash=config.chain.model_hash,
                         v2_update=result.v2_update,
                     )
+                    if task_profile == "V2Sketch" and result.v2_update is not None:
+                        _submit_v2_data_plane(
+                            aggregator_client,
+                            worker_id=config.worker.worker_id,
+                            task_id=config.chain.task_id,
+                            epoch=epoch,
+                            shard_index=shard_index,
+                            v2_update=result.v2_update,
+                            sketch_dim=config.verification.sketch_dim,
+                        )
+                # Every leg delivered — nothing left to resume for this epoch.
+                pending_round = None
             except Exception as exc:  # noqa: BLE001
                 # A single round's failure must not crash the process: exiting
                 # drops the worker until docker restarts it, and the restarted
                 # process — not knowing what it already submitted — re-submits
                 # and hits DuplicateCommitment, cascading into a restart burst
                 # (observed live on the devnet). Two cases:
-                #   * DuplicateCommitment (spec-16 fl-pow error 0x22): this worker
-                #     already submitted for ``epoch`` (e.g. just before a
-                #     restart); mark the epoch done and wait for it to advance.
+                #   * DuplicateCommitment (spec-16 fl-pow error 0x22): this
+                #     worker already submitted for ``epoch`` from a PREVIOUS
+                #     process (a live restart lost the round-resume cache and
+                #     the original materials with it); mark the epoch done and
+                #     wait for it to advance. In-process retries never land
+                #     here — ``pending_round`` replays the aggregator legs
+                #     without re-committing.
                 #   * anything else (submit timeout, aggregator hiccup): log
-                #     and retry the next iteration at the live chain epoch.
+                #     and retry the next iteration at the live chain epoch —
+                #     resuming from ``pending_round`` when the on-chain
+                #     commitment already landed.
                 msg = str(exc)
                 if "0x22000000" in msg.lower() or "duplicatecommitment" in msg.lower():
                     last_processed_epoch = epoch
@@ -2569,6 +2872,38 @@ def main() -> int:
                     ),
                     flush=True,
                 )
+                # Aggregator failover: when the ENDPOINT looks down (connect
+                # failure / deadline, never a protocol rejection), hop to the
+                # chain-advertised current-leader endpoint or the next static
+                # candidate and force re-registration. The round-resume cache
+                # keeps this epoch's materials for replay on the new target.
+                if aggregator_client is not None and _aggregator_unavailable(exc):
+                    next_url = _next_aggregator_url(
+                        aggregator_url or "",
+                        aggregator_fallback_urls,
+                        chain_client,
+                        config.chain.task_id,
+                        endpoint_from_chain=endpoint_from_chain,
+                    )
+                    if next_url:
+                        try:
+                            aggregator_client.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        aggregator_client = _build_aggregator_client(next_url)
+                        print(
+                            json.dumps(
+                                {
+                                    "event": "aggregator_failover",
+                                    "from": aggregator_url,
+                                    "to": next_url,
+                                    "epoch": epoch,
+                                }
+                            ),
+                            flush=True,
+                        )
+                        aggregator_url = next_url
+                        registered_epoch = None  # re-register on the new target
                 round_watchdog.disarm()
                 time.sleep(max(round_interval_seconds, 3.0))
                 continue
@@ -2594,7 +2929,14 @@ def main() -> int:
             # Opportunistically crank the permissionless epoch advance (gated
             # on-chain on the current epoch having a verified commitment).
             # Racing workers are fine: one wins, the rest fail harmlessly.
-            if hasattr(chain_client, "advance_task_epoch"):
+            # V1 tasks ONLY: V2Sketch epochs advance via Aggregation round
+            # finalization — cranking the fl-pow path here runs the task
+            # epoch ahead of the live round, so the leader (which anchors on
+            # the CURRENT task epoch) never sees the aggregated round and
+            # the round strands in Open. (Found live by the three-daemon
+            # smoke; the fl-pow pallet has no verification-profile gate on
+            # advance_task_epoch yet, so the client must not call it.)
+            if task_profile != "V2Sketch" and hasattr(chain_client, "advance_task_epoch"):
                 try:
                     chain_client.advance_task_epoch(config.chain.task_id)
                 except Exception:  # noqa: BLE001

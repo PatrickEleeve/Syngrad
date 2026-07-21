@@ -85,6 +85,39 @@ class AggregatedResult:
     aggregate_sketch: list[int] | None = None
 
 
+class MixedShardRoundError(ValueError):
+    """A shard-range round's survivors span multiple shard windows —
+    pairwise masks only cancel over the full survivor sum, so the windows
+    cannot be separated and folding would corrupt the global model."""
+
+
+def _resolve_shard_fold(
+    shard_indices: set[int],
+    num_shards: int,
+    vector_length: int,
+    *,
+    shard_ranges: bool,
+    declared_full: int,
+) -> tuple[int | None, int, int]:
+    """How a V2 round's mean delta folds into the tracked global vector.
+
+    Returns ``(scatter_shard, tracked_length, fold_offset)``. Shard-range
+    mode with a single shard window scatters into the full-length vector;
+    a MIXED window set in shard-range mode raises
+    :class:`MixedShardRoundError` (previously it silently fell back to a
+    semantically wrong whole-vector fold). Without shard-range mode the
+    legacy whole-vector fold applies."""
+    if shard_ranges and num_shards > 1 and len(shard_indices) > 1:
+        raise MixedShardRoundError(
+            f"survivors span shard windows {sorted(shard_indices)}"
+        )
+    if shard_ranges and num_shards > 1 and len(shard_indices) == 1:
+        scatter_shard = int(next(iter(shard_indices)))
+        tracked_length = declared_full or vector_length * num_shards
+        return scatter_shard, tracked_length, scatter_shard * vector_length
+    return None, vector_length, 0
+
+
 @dataclass(slots=True)
 class RegisteredWorker:
     worker_id: str
@@ -95,6 +128,11 @@ class RegisteredWorker:
     # non-empty this is the expected `proof_worker` for this worker_id; empty
     # falls back to deriving it from worker_id (in-memory backend).
     chain_pubkey: bytes = b""
+    # The shard the worker declared at registration (its ON-CHAIN scheduler
+    # assignment). When set, coordination checks expect THIS shard instead of
+    # the aggregator's registration-order guess — the two orderings disagree
+    # on multi-worker deployments. None = legacy registration-order mode.
+    declared_shard: int | None = None
 
 
 class SecureAggregator:
@@ -429,8 +467,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         receipt_signer: Any | None = None,
         max_chunks_per_worker: int = DEFAULT_MAX_CHUNKS_PER_WORKER,
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+        state_file: str | None = None,
     ) -> None:
         self.public_params = public_params or PublicParams.demo((59, 61, 67, 71))
+        #: Path the accumulated V2 global model is persisted to after every
+        #: fold (AGGREGATOR_STATE_FILE). Without it a restarted aggregator
+        #: silently resets rounds_aggregated to 0 and loses the tracked
+        #: mean delta — a single point of failure for the whole federation.
+        self._state_file = str(state_file) if state_file else None
         self.min_steps = _validate_uint_range(min_steps, "min_steps", 1, MAX_TRAIN_STEPS)
         self._secure_agg_protocol = _select_secure_agg_protocol(secure_agg_protocol)
         self._secure_aggregator = secure_aggregator or SecureAggregator(
@@ -503,8 +547,81 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._v2_unmask_streams_by_round: dict[tuple[int, int], dict[tuple[str, str], bytes]] = {}
         # One aggregator instance serves one model architecture (model_cid is
         # fixed at construction), so the accumulated global state is a single
-        # record even when on-chain tasks rotate per round.
-        self._global_model: dict[str, Any] | None = None
+        # record even when on-chain tasks rotate per round. Restored from the
+        # state file (if any) so restarts do not lose the federation's model.
+        self._global_model: dict[str, Any] | None = self._load_global_model_state()
+
+    def _load_global_model_state(self) -> dict[str, Any] | None:
+        """Best-effort reload of the accumulated V2 global model."""
+        if not self._state_file:
+            return None
+        try:
+            with open(self._state_file, encoding="utf-8") as handle:
+                raw = json.load(handle)
+            state = {
+                "rounds": int(raw["rounds"]),
+                "vector_length": int(raw["vector_length"]),
+                "delta": [float(x) for x in raw["delta"]],
+            }
+            if state["rounds"] < 0 or len(state["delta"]) != state["vector_length"]:
+                raise ValueError("inconsistent global-model state")
+        except FileNotFoundError:
+            return None
+        except Exception as exc:  # noqa: BLE001 - corrupt state must not brick startup
+            print(
+                json.dumps(
+                    {
+                        "event": "aggregator_state_load_error",
+                        "state_file": self._state_file,
+                        "error": str(exc)[:200],
+                    }
+                ),
+                flush=True,
+            )
+            return None
+        print(
+            json.dumps(
+                {
+                    "event": "aggregator_global_model_restored",
+                    "rounds": state["rounds"],
+                    "vector_length": state["vector_length"],
+                }
+            ),
+            flush=True,
+        )
+        return state
+
+    def _persist_global_model_locked(self) -> None:
+        """Atomically persist the accumulated global model (call under
+        ``self._lock`` right after a fold). Best-effort: a failed write is
+        loud but never fails the round."""
+        if not self._state_file or self._global_model is None:
+            return
+        try:
+            parent = os.path.dirname(os.path.abspath(self._state_file))
+            os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{self._state_file}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "rounds": int(self._global_model["rounds"]),
+                        "vector_length": int(self._global_model["vector_length"]),
+                        "delta": [float(x) for x in self._global_model["delta"]],
+                    },
+                    handle,
+                )
+            os.replace(tmp_path, self._state_file)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                json.dumps(
+                    {
+                        "event": "aggregator_state_persist_error",
+                        "state_file": self._state_file,
+                        "error": str(exc)[:200],
+                    }
+                ),
+                flush=True,
+            )
 
     # === M4 signed receipts ================================================
 
@@ -611,6 +728,15 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if cap.max_concurrent_shards < 1 or cap.max_concurrent_shards > 256:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "max_concurrent_shards out of range [1, 256]")
 
+        declared_shard: int | None = None
+        if request.HasField("chain_shard_index"):
+            declared_shard = int(request.chain_shard_index)
+            if declared_shard >= max(1, len(self.public_params.crt_primes)):
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "chain_shard_index is out of range for the parameter group",
+                )
+
         with self._lock:
             self._prepare_epoch_locked(request.epoch, context)
             workers = self._workers_by_epoch.setdefault(request.epoch, {})
@@ -627,6 +753,20 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     )
                 if new_pubkey and not existing.chain_pubkey:
                     existing.chain_pubkey = new_pubkey
+                if declared_shard is not None and declared_shard != existing.declared_shard:
+                    # Mirror the rekey rule: earlier submissions were validated
+                    # against the old expectation, so a changed declaration is
+                    # only safe while the epoch has no masked payloads yet.
+                    if (
+                        existing.declared_shard is not None
+                        and self._epoch_has_masked_payloads_locked(request.epoch)
+                    ):
+                        context.abort(
+                            grpc.StatusCode.ALREADY_EXISTS,
+                            "chain_shard_index changed after masked payloads exist",
+                        )
+                    existing.declared_shard = declared_shard
+                declared_shard = existing.declared_shard
             else:
                 if len(workers) >= MAX_WORKERS_PER_EPOCH:
                     context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "epoch worker limit reached")
@@ -636,6 +776,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     epoch=request.epoch,
                     assignment_index=assignment_index,
                     chain_pubkey=bytes(request.chain_pubkey),
+                    declared_shard=declared_shard,
                     capability={
                         "gpu_memory_gb": request.capability.gpu_memory_gb,
                         "bandwidth_mbps": request.capability.bandwidth_mbps,
@@ -645,12 +786,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     },
                 )
             peer_ids = [worker_id for worker_id in workers if worker_id != request.worker_id]
-            shard = self._shard_for_assignment(assignment_index)
+            shard = self._shard_for_assignment(
+                declared_shard if declared_shard is not None else assignment_index
+            )
 
         return worker_pb2.WorkerRegisterResponse(
             accepted=True,
             assignment=flchain_pb2.ShardAssignment(
-                shard_index=shard.shard_index if shard is not None else assignment_index % max(1, len(self.public_params.crt_primes)),
+                shard_index=shard.shard_index if shard is not None else (
+                    declared_shard
+                    if declared_shard is not None
+                    else assignment_index % max(1, len(self.public_params.crt_primes))
+                ),
                 worker_id=request.worker_id,
                 start_layer=shard.start_layer if shard is not None else 0,
                 end_layer=shard.end_layer if shard is not None else 0,
@@ -739,7 +886,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         grpc.StatusCode.INVALID_ARGUMENT,
                         "proof_worker does not match the registered worker identity",
                     )
-            expected_shard = self._expected_shard_index(worker_record.assignment_index)
+            expected_shard = self._expected_shard_for(worker_record)
             if not self._shard_index_acceptable(request.commitment.shard_index, worker_record):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
@@ -865,7 +1012,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             worker_record = workers.get(request.worker_id)
             if worker_record is None:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
-            expected_shard = self._expected_shard_index(worker_record.assignment_index)
+            expected_shard = self._expected_shard_for(worker_record)
             if not self._shard_index_acceptable(request.shard_index, worker_record):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
@@ -1297,7 +1444,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             worker_record = workers.get(request.worker_id)
             if worker_record is None:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
-            expected_shard = self._expected_shard_index(worker_record.assignment_index)
+            expected_shard = self._expected_shard_for(worker_record)
             if not self._shard_index_acceptable(opening.shard_index, worker_record):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
@@ -1468,19 +1615,37 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             if chunks_by_worker.get(worker_id)
         }
         num_shards = max(1, len(self.public_params.crt_primes))
-        scatter_shard: int | None = None
-        tracked_length = vector_length
         fold_delta = mean_delta
-        fold_offset = 0
-        if (
-            os.getenv("FLCHAIN_SHARD_RANGES", "0") == "1"
-            and num_shards > 1
-            and len(shard_indices) == 1
-        ):
-            scatter_shard = int(next(iter(shard_indices)))
-            declared_full = int(os.getenv("AGGREGATOR_FULL_VECTOR_LENGTH", "0"))
-            tracked_length = declared_full or vector_length * num_shards
-            fold_offset = scatter_shard * vector_length
+        try:
+            scatter_shard, tracked_length, fold_offset = _resolve_shard_fold(
+                shard_indices,
+                num_shards,
+                vector_length,
+                shard_ranges=os.getenv("FLCHAIN_SHARD_RANGES", "0") == "1",
+                declared_full=int(os.getenv("AGGREGATOR_FULL_VECTOR_LENGTH", "0")),
+            )
+        except MixedShardRoundError:
+            # Folding different shard windows under ONE masking group would
+            # scatter garbage into the global model (masks only cancel over
+            # the full survivor sum). Refuse loudly; the round times out and
+            # rotates. Per-shard rounds (docs/PER_SHARD_ROUNDS.md) are the
+            # real fix.
+            print(
+                json.dumps(
+                    {
+                        "event": "shard_mixed_round_rejected",
+                        "task_id": key[0],
+                        "epoch": key[1],
+                        "shard_indices": sorted(int(s) for s in shard_indices),
+                    }
+                ),
+                flush=True,
+            )
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "round mixes shard windows; per-shard rounds are required "
+                "(see docs/PER_SHARD_ROUNDS.md)",
+            )
 
         if self._global_model is None:
             self._global_model = {
@@ -1500,6 +1665,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 break  # zero-padding of the last shard's window
             delta[index] += step
         self._global_model["rounds"] += 1
+        self._persist_global_model_locked()
 
         # Anchor material for the on-chain RoundRecord (Phase A of
         # docs/AGGREGATOR_DECENTRALIZATION.md) — computed before the round
@@ -1903,19 +2069,31 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             return int(shard.shard_index)
         return assignment_index % max(1, len(self.public_params.crt_primes))
 
+    def _expected_shard_for(self, worker_record) -> int:
+        """The shard this worker's submissions must carry: its registration-
+        declared on-chain assignment when present, otherwise the aggregator's
+        legacy registration-order assignment."""
+        declared = getattr(worker_record, "declared_shard", None)
+        if declared is not None:
+            return int(declared)
+        return self._expected_shard_index(worker_record.assignment_index)
+
     def _shard_index_acceptable(self, claimed: int, worker_record) -> bool:
         """Whether a worker-declared shard index passes coordination checks.
 
         The aggregator's own assignment is registration-order based, while the
         on-chain scheduler assigns by capability/reputation — on a multi-machine
-        devnet the two orderings disagree. With FLCHAIN_TRUST_WORKER_SHARD=1
-        the aggregator accepts any valid shard the worker declares; the chain's
-        verify_commitment remains the binding check for shard membership.
+        devnet the two orderings disagree. Workers therefore declare their
+        chain-resolved shard at registration (WorkerRegisterRequest.
+        chain_shard_index) and the aggregator expects THAT. With
+        FLCHAIN_TRUST_WORKER_SHARD=1 the aggregator accepts any valid shard on
+        every submission; either way the chain's verify_commitment remains the
+        binding check for shard membership.
         """
         num_shards = max(1, len(self.public_params.crt_primes))
         if os.getenv("FLCHAIN_TRUST_WORKER_SHARD", "0") == "1":
             return 0 <= int(claimed) < num_shards
-        return int(claimed) == self._expected_shard_index(worker_record.assignment_index)
+        return int(claimed) == self._expected_shard_for(worker_record)
 
     def _epoch_has_masked_payloads_locked(self, epoch: int) -> bool:
         """Whether any masked submission or chunk exists for this epoch (any task)."""
@@ -2163,6 +2341,7 @@ class AggregatorGrpcServer:
         max_chunks_per_worker: int = DEFAULT_MAX_CHUNKS_PER_WORKER,
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
         object_store: Any | None = None,
+        state_file: str | None = None,
     ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to start the aggregator server")
@@ -2202,6 +2381,7 @@ class AggregatorGrpcServer:
             receipt_signer=receipt_signer,
             max_chunks_per_worker=max_chunks_per_worker,
             max_chunk_bytes=max_chunk_bytes,
+            state_file=state_file,
         )
         max_message_bytes = max(1024, int(max_message_bytes))
         self._server = grpc.server(
@@ -2845,6 +3025,13 @@ def main() -> int:
 
     checkpoint_store = _build_checkpoint_store()
 
+    # Accumulated-global-model persistence across restarts. Defaults into
+    # the checkpoint volume; AGGREGATOR_STATE_FILE="" disables.
+    checkpoint_path = os.getenv("CHECKPOINT_PATH", "/tmp/flchain_checkpoints")
+    state_file: str | None = os.getenv(
+        "AGGREGATOR_STATE_FILE", os.path.join(checkpoint_path, "v2_global_model.json")
+    ).strip() or None
+
     # M6 dual-layer DA: optional S3-compatible / local-dir mirror of every
     # persisted checkpoint (FLCHAIN_OBJECT_STORE=s3|local; credentials come
     # only from the environment — see flchain_fl.object_store).
@@ -2875,6 +3062,7 @@ def main() -> int:
         public_params=public_params,
         v2_round_deadline_seconds=v2_round_deadline_seconds,
         object_store=object_store,
+        state_file=state_file,
     )
     bound_port = server.start()
     print(f"FLChain aggregator listening on {host}:{bound_port}", flush=True)

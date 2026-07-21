@@ -29,6 +29,465 @@ Version tags use the `vX.Y.Z` format.
   validation gaps; the stale "fuzzing deferred" notes in
   `aggregator.py`/`THREAT_MODEL.md` are updated.
 
+### Per-shard rounds: design accepted, phase 1 landed
+
+`docs/PER_SHARD_ROUNDS.md` specifies the M6 follow-up that unlocks
+concurrent multi-shard training: rounds keyed `(task, shard)` with
+`ShardRoundRecord`, per-shard leader election and masking committees,
+an all-shards epoch barrier, a shard-segmented DA layout, and a
+5-phase migration plan (additive spec bump; single-shard tasks stay
+bit-identical). Phase 1 ships now: a shard-range round whose survivors
+span MULTIPLE shard windows is rejected loudly
+(`shard_mixed_round_rejected` event + `FAILED_PRECONDITION`; the round
+times out and rotates) instead of silently mis-folding — pairwise
+masks only cancel over the full survivor sum, so mixed windows
+previously scattered mask-polluted garbage into the global model. The
+fold decision is the new pure `_resolve_shard_fold`
+(`MixedShardRoundError`); non-shard-range behaviour is unchanged.
+
+### Worker aggregator failover: multi-endpoint + leader re-discovery
+
+A dead aggregator endpoint no longer takes the worker down with it:
+
+* `AGGREGATOR_URL` is now an ordered failover list (comma-separated).
+  At startup the worker tries the chain-advertised leader endpoint
+  (when `FLCHAIN_ENDPOINT_FROM_CHAIN=1`) first, then each static
+  candidate in turn (`aggregator_unreachable` events), instead of
+  blocking on one dead target.
+* Mid-run, a CONNECTIVITY failure (gRPC `UNAVAILABLE` /
+  `DEADLINE_EXCEEDED` / ready-timeout — never a protocol rejection from
+  a healthy aggregator) triggers failover: the worker re-resolves the
+  current round leader's advertised endpoint from the chain (the leader
+  may have rotated to a different bonded aggregator), falls back to the
+  next static candidate, rebuilds the client (`aggregator_failover`
+  event) and forces re-registration on the new target. The round-resume
+  cache keeps the epoch's materials for replay, so an already-committed
+  epoch continues on the successor without re-training or
+  re-committing.
+* Single-endpoint deployments behave exactly as before.
+
+### Aggregation pallet weights — spec_version 19
+
+Every aggregation extrinsic moved off its placeholder inline weight
+(nanosecond-scale ref_time, zero proof size — `submit_openings`' per-
+opening Merkle verification was under-counted by ~3 orders of magnitude,
+letting a caller stuff blocks with expensive verification) onto the new
+`pallet_aggregation::weights::WeightInfo` trait, mirroring fl-pow/DPoS:
+hand-tuned conservative `DbWeight`-scaled bounds with real ref_time and
+proof-size components, `submit_openings(n)` scaling per opening
+(~200 µs each) and `close_openings` carrying a flat 256-opener bound.
+Pluggable for `frame-benchmarking`-generated constants once benchmarks
+run on target hardware (docs/BENCHMARKING.md). Runtime wires
+`SubstrateWeight<Runtime>`; tests use `()`. No call-index or layout
+change — spec-18 clients interoperate. Runtime `spec_version` 18 → 19.
+
+### Chunk-level DA: bounded object sizes for gigabyte-scale checkpoints
+
+Checkpoint payloads exceeding `publish_round_da`'s `chunk_size` (default
+8 MiB, applied AFTER gzip) are now stored as `checkpoint.json.part-NNNN`
+objects — the long-declared-but-unused manifest kind `"chunks"`, one
+entry per part committing to that part's sha256/size — and no single
+`checkpoint.json` object is written. The `"checkpoint"` entry still
+commits to the full concatenation, so the hash chain is unweakened: the
+verifier hash-verifies every part, reassembles in cid order (cids are
+zero-padded so lexicographic order IS reassembly order, capped at
+10,000 parts), and checks the whole against the checkpoint entry before
+gzip-sniffing and evaluating. A corrupted part is a DA `mismatch`
+(reject); a missing part is `unverified` (abstain — a syncing store is
+not proof of a fault). Small checkpoints keep the single-object layout
+byte-identically; the `_check_da` dimension now fully verifies chunked
+payloads instead of skipping the `chunks` kind.
+
+### lora base revision pinning + nightly live-smoke CI
+
+* **lora revision pinning.** A floating hub base ("main") can silently
+  change between workers/verifiers, breaking the deterministic-adapter
+  contract and making committee loss reports incomparable. The trainer
+  now honours `FLCHAIN_LORA_REVISION` and the verifier evaluator
+  `VERIFIER_EVAL_LORA_REVISION` (tag / branch / commit hash), passed to
+  `from_pretrained(revision=...)` and — verifier-side — folded into the
+  hashed validation-set identity so mixed committees fail loudly at the
+  chain's first-report-pins check. Unset keeps pre-revision hashes
+  byte-identical (full back-compat); local-path bases ignore the
+  revision. Compose passes both through (worker + verifier services).
+* **Nightly live smoke in CI** (`.github/workflows/smoke.yml`): the
+  three-daemon 2-worker smoke — release node, real gRPC aggregator,
+  committee attestation ON — runs nightly and on demand with
+  release-profile cargo caching, CPU torch, and the PyO3 privacy wheel;
+  daemon logs are uploaded on failure. Per-push CI (unit suites, wheel,
+  chaos, compose, audit) is unchanged.
+
+### Worker round-resume cache: mid-round failures no longer deadlock the epoch
+
+Liveness fix for the failure chain the 2-worker smoke exposed: after the
+on-chain commitment lands, a failure in any aggregator leg (masked
+gradient, chunks, sketch opening) used to make the next iteration
+re-train and re-commit — the chain rejects the re-commit with
+`DuplicateCommitment` and the daemon then marked the epoch done WITHOUT
+ever delivering its data plane. With every worker in that state the
+round could never complete and the epoch never advanced. The daemon now
+caches `(epoch, result)` the moment the chain commitment lands and a
+same-epoch retry replays the aggregator legs with those exact materials
+(`round_resumed` event) — every leg accepts byte-identical
+re-submissions idempotently. This also stops retries from re-charging
+the DP accountant (previously each retry burned another full round of
+epsilon). The `DuplicateCommitment` → park-epoch fallback remains for
+process restarts, where the cache (and the original materials) are
+genuinely lost. Fidelity: `InMemoryChainClient.submit_commitment` now
+enforces the pallet's `SubmittedCommitments` uniqueness key
+(who, task, epoch, shard) with a `DuplicateCommitment`-marked error, so
+in-memory runs exercise the same failure surface as the live chain.
+
+### Shard assignment unified: workers declare their chain shard at registration
+
+Root-cause fix for the multi-worker coordination bug the 2-worker smoke
+found (previously worked around with `FLCHAIN_TRUST_WORKER_SHARD=1`):
+the aggregator assigned shards by registration order while workers
+follow the on-chain scheduler, and the two orderings disagree. The
+registration request now carries the worker's chain-resolved shard
+(`WorkerRegisterRequest.chain_shard_index`, proto3 `optional` — fully
+wire-compatible: old aggregators ignore it, old workers omit it and
+keep the legacy registration-order behaviour). The aggregator adopts
+the declaration as the worker's expected shard for all coordination
+checks (commitments, chunks, openings) and echoes it in the register
+response's `ShardAssignment`; out-of-range declarations are rejected,
+and a CHANGED declaration on re-register follows the DH rekey rule
+(allowed only before any masked payload exists for the epoch). The
+chain's `verify_commitment` remains the binding shard check.
+`FLCHAIN_TRUST_WORKER_SHARD=1` still exists for legacy clients; the
+smoke no longer needs it.
+
+Verified live: the 2-worker smoke PASSED on the declared-shard path
+with no trust flag — workers on chain-assigned shards 0 and 1, zero
+shard mismatches or round errors, round 1 finalized via committee
+attestation with the loss report on-chain and all four verifier
+dimensions `ok`.
+
+### Scale hardening: preflight, aggregator recovery, gzip DA checkpoints, multi-worker smoke
+
+Four deployment-readiness gaps closed in one batch:
+
+* **DP/VSS range preflight** (`FLWorker._check_dp_vss_coherence`). The
+  committed value is `min(clip(privatized_norm), C) * 2^bits` against the
+  group's `p_min`; when `C * 2^bits >= p_min` a DP noise draw —
+  deterministic per (worker, task, epoch) — overflows the range and every
+  retry of that epoch fails identically while burning DP budget (found
+  live by the three-daemon smoke). The worker now checks the triangle at
+  startup AND whenever it adopts aggregator-served params: production
+  refuses to start; dev prints a `dp_vss_range_incoherent` event with the
+  exact `max_safe_clip` so the operator can size `C` or the group.
+* **Aggregator global-model persistence** (`AGGREGATOR_STATE_FILE`,
+  default `$CHECKPOINT_PATH/v2_global_model.json`). The accumulated V2
+  global model (rounds / vector_length / delta) is atomically persisted
+  after every fold and restored on startup — previously an aggregator
+  restart silently reset the federation's model to zero, a single point
+  of failure. Corrupt or inconsistent state files are loud
+  (`aggregator_state_load_error`) but never brick startup; compose mounts
+  the file on the durable `checkpoint-data` volume.
+* **Gzip DA checkpoints.** `publish_round_da` compresses `checkpoint.json`
+  payloads above 64 KiB (`compress_threshold` arg; `mtime=0` keeps the
+  bytes — and therefore the manifest sha256 — deterministic).
+  `RoundCheckpoint.from_json` sniffs the gzip magic transparently, so
+  verifiers need no configuration and the manifest hash chain covers the
+  compressed bytes as stored. JSON delta vectors compress ~4-6x, which is
+  what keeps million-parameter dense checkpoints tractable in the DA
+  store.
+* **Multi-worker smoke.** `scripts/three_daemon_smoke.sh` now runs
+  `SMOKE_WORKERS` (default 2, up to 4) workers on distinct dev signers
+  (`//Bob`..`//Eve`), pre-creating each worker record, and the run is
+  hermetic (a stale global-model state file from a previous run is
+  removed before launch). The first 2-worker run found a real
+  coordination bug: the aggregator's registration-order shard assignment
+  disagreed with the on-chain scheduler's, so BOTH workers were rejected
+  with `shard_index mismatch` and their epoch retries died on
+  `DuplicateCommitment`. The smoke now runs with the documented
+  `FLCHAIN_TRUST_WORKER_SHARD=1` posture (the chain's
+  `verify_commitment` remains the binding shard check); unifying the two
+  assignment sources is follow-up work.
+* **Decoded dispatch errors.** `_assert_block_success` now appends the
+  metadata-decoded pallet error name to extrinsic failures
+  (`{'Module': {'index': 15, 'error': '0x08000000'}}` →
+  `... (DeadlineNotReached)`), so daemon marker matching recognises
+  expected outcomes (the operator loop was printing full tracebacks for
+  routine `DeadlineNotReached` cranks) and humans can read the logs.
+  Decoding is best-effort and never masks the underlying error.
+
+Verified live: the 2-worker smoke PASSED on the real local testnet —
+both workers on distinct chain-assigned shards (0 and 1) with zero
+round errors, round 1 finalized via committee attestation, loss report
++84 milli on-chain, the verifier verdict carrying all four dimensions
+(`da` / `participant_root` / `sketch` / `transcript_root`) `ok`, and
+the aggregator's new state file live with two folded rounds.
+
+### transcript_root is now verifiable — all four verdict dimensions close
+
+The last unverifiable verifier dimension is real: the leader now binds
+the proposal's `transcript_root` to the blake2b-256 of the EXACT
+canonical bytes of the `transcript.json` it publishes to the DA store
+(declared in-payload via `"binding": "flchain-transcript-root-v1"`; the
+aggregator's internal anchor hash stays committed as the
+`aggregator_transcript_hash` field). The verifier — which already
+fetches and manifest-sha256-verifies the transcript payload — recomputes
+the root over those bytes: match → `transcript_root: ok`, mismatch from
+a binding-declaring leader → rejection, legacy transcripts (no binding)
+→ `unverified` as before, so old proposals are never falsely challenged.
+`run_experiment`'s DA publish binds identically. With this, an approving
+verdict can carry `sketch` / `participant_root` / `da` /
+`transcript_root` ALL verified. No chain change (`transcript_root` was
+always an opaque leader-chosen commitment).
+
+### Chain hardening: advance_task_epoch profile gate — spec_version 18
+
+`FlPow.advance_task_epoch` now rejects V2Sketch tasks with the new
+(appended) `EpochAdvanceProfileMismatch` error: V2 epochs advance ONLY
+through Aggregation round finalization. The ungated crank let any signed
+origin with a current-epoch verified commitment run the task epoch ahead
+of the live round and strand it in `Open` — found live by the
+three-daemon smoke and until now only mitigated client-side (the worker
+stopped calling it for V2 tasks). The chain must not rely on client
+behaviour. No layout/index change (error appended) → spec-17/18 clients
+interoperate. `run_experiment`'s fallback crank is now best-effort
+(prints the rejection instead of dying). Pallet test: a V2Sketch task is
+rejected before the epoch-completeness check; V1 behaviour unchanged.
+Runtime `spec_version` 17 → 18.
+
+Verified live: the three-daemon smoke PASSED against the spec-18 node
+(round 1 finalized via committee attestation, loss report on-chain) —
+the gate does not disturb the daemons. Re-running to green surfaced one
+more REAL product bug: `FLWorker._build_prover` dropped
+`max_gradient_norm` when constructing `VSSConfig`, so the quantizer
+silently used its 10.0 dataclass default — `MAX_GRADIENT_NORM` tightened
+the DP policy clip and noise scale but never the VSS range check, making
+the committed privatized norm overflow the group range as a
+per-(worker, task, epoch)-deterministic coin flip that burned the whole
+DP budget on unlucky seeds. The clip is now passed through, so an
+operator can size `C * 2^quantization_bits` under the group's `p_min`
+for structural (dice-free) safety; the smoke pins `C=0.04` (2621 < 3599
+on the demo group).
+
+### Three-daemon smoke PASSED on a real local chain — live-found fixes
+
+`scripts/three_daemon_smoke.sh` (release node, real gRPC aggregator,
+worker + leader + verifier + operator daemons, unattested dev bridge
+OFF) drives a full production V2 round with zero `run_experiment`
+involvement: worker trains (DP-SGD, VSS proof, on-chain commit, chunked
+vector upload, spec-12 chain openings — 9 coordinates), leader closes
+commits/seed/openings, publishes the DA object set and proposes with the
+real manifest hash, the verifier approves with `sketch`/`participant_root`/
+`da` all ok and reports **+7136 milli** committee loss on-chain, the
+round Finalizes via attestation and round 2 starts by itself (epoch
+advanced through round finalization; worker round-2 loss 3.97 → 0.21 —
+the closed-loop global pull genuinely learns).
+
+Reaching PASS surfaced and fixed real product bugs the in-memory tests
+could not see:
+
+- **`_assert_block_success` misattribution** (`chain_client.py`): the
+  block-success check took the NEWEST extrinsic in the block instead of
+  locating ours by hash — under concurrent daemons a foreign
+  deterministic rejection killed our successful submission. Now located
+  by raw `chain_getBlock` + local blake2b-256 (all wire shapes:
+  int-list / bytes / hex), events checked for OUR index only.
+- **Fresh-nonce resubmission**: shared-signer daemons can replace each
+  other's transactions in the pool; `_submit_call` now rebuilds with a
+  fresh nonce on never-executed failures (inclusion timeout, temporary
+  ban, outdated/priority) and never retries executed dispatch failures.
+- **scale-info BoundedVec wrapping** (`submit_openings`): the runtime
+  metadata renders the openings/salt/siblings BoundedVecs as 1-field
+  composites scalecodec doesn't special-case — each needs an extra list
+  nesting (plain-encoding fallback kept for older metadata).
+- **Worker epoch crank gated to V1** (`worker.py`): the daemon cranked
+  `FlPow.advance_task_epoch` after every round; for V2Sketch tasks this
+  ran the task epoch ahead of the live round and stranded rounds in
+  Open (previously masked by the operator dev bridge).
+- **Worker V2 data plane completed** (`worker.py`): the daemon never
+  uploaded the chunked vector nor the delayed-seed sketch opening
+  (only `run_experiment` did), so no aggregator round ever finalized;
+  new `_submit_v2_data_plane` runs phases 2-3 after the masked gradient.
+- **Leader identity across ss58 prefixes** (`leader.py`): the round
+  leader is rendered in the runtime's ss58 prefix, the client in its
+  default — `_same_account` now compares decoded public keys.
+
+### lora family checkpoint loss evaluation
+
+Closes the "lora deferred" gap in the verifier's loss evaluator
+(`flchain_fl/loss_eval.py`):
+
+- **`ValidationSetSpec.params`**: family-specific identity pairs folded
+  into the hashed canonical descriptor. For `lora` the EFFECTIVE base
+  model + adapter shape (`base`, `lora_r`, `lora_alpha`, defaults merged
+  at construction) are pinned, so verifiers with different configurations
+  derive DIFFERENT `validation_set_hash`es and the chain's
+  first-report-pins rule separates them. demo/mnist-cnn hashes are
+  unchanged (the field is omitted when empty).
+- **`lora` eval task**: rebuilds the PEFT-wrapped causal LM exactly as
+  `model_zoo.build_lora_trainer` (same `manual_seed(0)` → `from_pretrained`
+  → `get_peft_model` draw order; parity-tested), evaluates over the
+  ADAPTER-only flatten (`flatten_trainable_state`, partial
+  `load_state_dict(strict=False)`) — matching the worker's M6
+  adapter-only committed vector. The validation set replays
+  `synthetic_lm_batches`' class prototypes (generator seed 0) with
+  held-out samples from the spec seed. Env:
+  `VERIFIER_EVAL_MODEL=lora` + `VERIFIER_EVAL_LORA_BASE/R/ALPHA`.
+- Tests build a LOCAL deterministic tiny GPT-2 (no network): hash
+  pinning, worker-trainer parity, zero-delta = 0 milli, and a genuinely
+  trained adapter reporting a positive delta (+23 milli locally).
+
+### In-memory spec-12 fidelity + full-dependency test sweep
+
+- **`InMemoryChainClient.get_round_context_hash`**: the in-memory client
+  now carries the spec-12 round-context surface (synthetic, deterministic
+  — same role as its synthetic proposal binding hash, NOT byte-compatible
+  with the pallet). `ChainOpeningsSubmitter.for_chain` and
+  `run_experiment`'s dry-run therefore exercise the on-chain openings
+  path against the in-memory client too; the test-local `_CtxChain`
+  subclasses are gone.
+- Verified the daemon slices under the REAL data plane: with grpcio,
+  cryptography, opacus, substrate-interface and a locally built
+  `flchain_privacy` wheel installed, the previously-skipped gRPC / secure
+  aggregation / VSS / deployment suites all run — 443 passed (was 367
+  with the heavy deps skipped).
+
+### Committee-posture hardening + leader observability
+
+- **Operator dev bridge is now gated** (`scripts/auditor_settle_loop.py`):
+  `OPERATOR_UNATTESTED_FINALIZE` controls the `finalize_unattested` call —
+  with verifier sidecars attesting for real, the bridge would race the
+  committee and finalize rounds before any vote lands. Default stays ON in
+  local/dev mode (legacy single-daemon behaviour) and is OFF in
+  `FLCHAIN_DEPLOYMENT_MODE=production` (where the chain's genesis
+  `allow_unattested_finalize=false` rejects it anyway). The startup line
+  logs the effective mode; `settle_round` bookkeeping is unaffected.
+- **Leader ops metrics** (`flchain_fl/leader.py`): `RoundLeader` writes
+  `leader_rounds_proposed` (per successful `propose_aggregate`) and
+  `leader_dropped_openers` (per worker dropped at `close_openings`) to the
+  shared ops report; `scripts/monitor.py` exports them as
+  `flchain_leader_rounds_proposed_total` /
+  `flchain_leader_dropped_openers_total`. The compose `leader` service now
+  mounts the ops-report volume so the metrics actually flow.
+
+### Round-leader daemon closes the production V2 loop
+
+Second half of removing the demo driver from the round path (the first
+half — worker-daemon chain openings — is below). The bonded aggregator
+now has a leader sidecar, so the three daemons together (operator:
+crank/settle; leader: leader-only transitions; verifiers: attest) run V2
+rounds end-to-end without `run_experiment.py`.
+
+- **`flchain_fl/leader.py`** (new): `RoundLeader` drives one idempotent
+  pass per call: `Open` → `close_commits` once the aggregator's gRPC
+  round anchor is ready; `CommitClosed` → `finalize_seed`;
+  `SeedFinalized` → wait for the workers' spec-12 openings, closing as
+  soon as every verified V2.1 committer opened, or after a grace window
+  (default 60 s) with the laggards in `dropped` — never before at least
+  one opening; `OpeningsVerified` → recompute the chain-side aggregate
+  sketch hash (wrapping-i128 sum over the frozen participants'
+  `RoundOpenings` — the exact computation the chain and verifier
+  perform), derive the CANONICAL participant root
+  (`participant_root_from_accounts`, so the verifier's advisory dimension
+  now verifies), publish the round DA objects (v2 checkpoint via the
+  shared `da_publisher`) and `propose_aggregate` binding the real
+  `da_manifest_hash`. Skips rounds led by another aggregator. On restart
+  the previous accumulated delta is recovered from the leader's own DA
+  store so `round_delta` stays post − pre across restarts.
+- **`scripts/leader_loop.py`** (new): the runner — bonded aggregator
+  signer (`CHAIN_SIGNER_URI`), its own aggregator's gRPC endpoint
+  (`AGGREGATOR_URL`), optional object store; reconnect-on-death,
+  deterministic chain rejections tolerated. Compose service `leader`
+  (profile `leader`).
+- Closed-loop test: worker commits + opens (`chain_openings`), leader
+  drives every transition + DA publish, verifier fetches the leader's DA
+  objects and approves with ALL dimensions ok (`sketch`,
+  `participant_root`, `da`) and the loss report landing — zero
+  `run_experiment` involvement.
+
+### Worker daemon submits spec-12 chain openings
+
+First half of closing the production V2 round loop (the demo driver was
+the only thing submitting on-chain coordinate openings, so daemon
+deployments could never reach `OpeningsVerified` — a round leader had
+nothing to close over).
+
+- **`flchain_fl/chain_openings.py`** (new): `ChainOpeningsSubmitter`
+  retains each committed epoch's quantized vector + salts (the exact
+  leaves under the on-chain `update_root`) and, whenever the task's
+  aggregation round sits in `SeedFinalized` for a retained epoch, derives
+  the chain-side signed coordinates (`derive_opening_seed(seed,
+  RoundContext::hash)` → `derive_signed_coordinates`) and submits the
+  Merkle-proved openings with the worker's own signer — once per round
+  attempt (a timed-out attempt re-finalizes a NEW seed, so a new attempt
+  resubmits). `DuplicateOpening` (e.g. a restarted worker) marks the
+  attempt done. Import-light; requires the client's spec-12 surface
+  (`get_round_context_hash` etc.), silently disabled otherwise.
+- **Worker daemon wiring**: V2Sketch tasks construct the submitter
+  (opt out with `FLCHAIN_CHAIN_OPENINGS=0`), retain the committed vector
+  right after the round processor (BEFORE the aggregator gRPC leg, so a
+  failed upload never loses the openings), and poll once per loop pass —
+  including idle passes, since the leader finalizes the seed on its own
+  clock. Events: `chain_openings_submitted` / `chain_openings_error`.
+
+The second half — a leader loop driving
+`close_commits`/`finalize_seed`/`close_openings`/`propose_aggregate` with
+the shared DA publisher — is the next slice.
+
+### Verifier loss evaluation: deployment surface
+
+Follow-up to the spec-14 data plane below — makes the loss-report path
+deployable and observable outside the demo driver.
+
+- **Shared DA round publisher** (`flchain_fl/da_publisher.py`): the round
+  DA publish routine (transcript + v2 checkpoint + manifest, canonical
+  bytes, replica label from the store) is extracted out of
+  `run_experiment.py` into `publish_round_da` /
+  `build_round_checkpoint` (zero-pads a grown tracked vector, rejects a
+  shrunk one), so any future aggregator-leader daemon publishes the
+  byte-identical object set the verifier sidecar fetches. The experiment
+  script now delegates. Cross-module contract test: published objects →
+  verifier DA dimension "ok" → evaluator → `report_round_loss`.
+- **Loss-report ops metric**: the verifier increments
+  `loss_reports_submitted` in its ops report after a successful
+  `report_round_loss`; `scripts/monitor.py` exports it as the
+  `flchain_loss_reports_total` counter (M8 metric set).
+- **Compose wiring**: the `verifier` service passes
+  `VERIFIER_EVAL_MODEL` / `VERIFIER_EVAL_SEED` / `VERIFIER_EVAL_SAMPLES`
+  through (worker image already ships CPU torch), so enabling committee
+  loss reporting is a one-variable deployment change.
+
+### Verifier real loss evaluation (spec 14 data plane)
+
+Fills the `RoundVerifier.evaluate_loss_delta()` stub — the last unwired
+piece of the spec-14 committee loss-report surface. Python-only; no chain
+change.
+
+- **DA checkpoint format v2** (`flchain_fl/da_checkpoint.py`): the round's
+  `checkpoint.json` DA object now carries the model-delta vectors on top of
+  the v1 metadata — `accumulated_delta` (the aggregator's tracked global
+  mean-delta AFTER the round; the pipeline-wide contract is global model =
+  deterministic init + accumulated delta) and `round_delta` (post − pre),
+  plus the `model` registry family. One object therefore pins both the
+  proposed and the previous model — no cross-round DA fetches. v1
+  metadata-only payloads still parse (delta fields `None`) and are skipped.
+  `run_experiment.py --v2-loop` publishes the v2 payload (tracks the
+  previous accumulated delta across rounds).
+- **Torch-optional evaluator** (`flchain_fl/loss_eval.py`):
+  `CheckpointLossEvaluator` rebuilds the deterministic initial model
+  (byte-for-byte the worker's init draw sequence; parity-tested), applies
+  the checkpoint deltas, and measures the validation-loss delta on a fixed
+  held-out set. `validation_set_hash` commits to the canonical validation
+  SET DESCRIPTOR (`sha256(domain ‖ {family, seed, num_samples, version})`),
+  not raw tensor bytes — identically configured committee members derive
+  the same pinned hash, and the chain's first-report-pins rule rejects
+  divergent configurations. Families: `demo`, `mnist-cnn` (lora deferred).
+- **Verifier wiring** (`flchain_fl/verifier.py`):
+  `evaluate_loss_delta()` fetches the checkpoint from the INDEPENDENT
+  verifier store through the manifest hash chain (proposal
+  `da_manifest_hash` → manifest blake2b → entry sha256/size) before
+  trusting it; an approving `run_once` then submits `report_round_loss`
+  alongside its vote. Env-gated via `VERIFIER_EVAL_MODEL` /
+  `VERIFIER_EVAL_SEED` / `VERIFIER_EVAL_SAMPLES` (unset keeps the old
+  stub behaviour). Best-effort: any fetch/verify/eval failure logs
+  `verifier_loss_eval_error` and never blocks the attestation vote.
+
 ### M1-soak follow-ups + faucet hardening
 
 Closes the remaining open items from docs/SOAK_M1_RESULTS.md (merged onto

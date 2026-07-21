@@ -12,6 +12,13 @@ Phase 6 DA layer) and submits a hash-bound ``attest_round`` vote. With
 challenged) without the ``finalize_unattested`` dev bridge — the
 production-spec posture is ``aggregation.allow_unattested_finalize=false``.
 
+Spec 14 loss reporting (optional): set ``VERIFIER_EVAL_MODEL``
+(``demo``/``mnist-cnn``; requires torch and the independent DA store
+``VERIFIER_DA_URL``/``VERIFIER_DA_DIR``) and an approving pass also
+evaluates the round's v2 DA checkpoint on the fixed validation set
+(``VERIFIER_EVAL_SEED``/``VERIFIER_EVAL_SAMPLES``) and submits
+``report_round_loss`` alongside the vote.
+
 Deploy (docker compose profile ``verifier``, one per validator machine):
 
   CHAIN_RPC_URL=ws://node:9944 CHAIN_SIGNER_URI=<validator-suri> \

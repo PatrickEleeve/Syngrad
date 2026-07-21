@@ -42,6 +42,8 @@
 mod tests;
 
 pub mod binding;
+pub mod weights;
+pub use weights::WeightInfo;
 mod types;
 
 pub use binding::{
@@ -169,8 +171,10 @@ pub type OpeningRecordOf<T> =
 pub mod pallet {
     use codec::Encode;
     use flchain_task_registry::{TaskId, TaskStatus, VerificationProfile};
-    use frame_support::{pallet_prelude::*, weights::Weight};
+    use frame_support::pallet_prelude::*;
     use frame_system::pallet_prelude::*;
+
+    use crate::weights::WeightInfo;
     use sp_runtime::traits::{SaturatedConversion, Saturating, Zero};
     use sp_std::vec::Vec;
 
@@ -309,6 +313,11 @@ pub mod pallet {
         /// accumulation).
         #[pallet::constant]
         type WithholdingSlashBps: Get<u32>;
+
+        /// Extrinsic weights (hand-tuned conservative bounds today;
+        /// benchmark-generated on target hardware later — see
+        /// `weights.rs` and `docs/BENCHMARKING.md`).
+        type WeightInfo: crate::weights::WeightInfo;
     }
 
     #[pallet::pallet]
@@ -812,7 +821,7 @@ pub mod pallet {
         /// required; duplicate cranks fail deterministically
         /// (`DeadlineNotReached` / `IntervalNotElapsed`).
         #[pallet::call_index(0)]
-        #[pallet::weight(Weight::from_parts(40_000, 0))]
+        #[pallet::weight(T::WeightInfo::crank_round())]
         pub fn crank_round(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             ensure_signed(origin)?;
             // M8 emergency pause: freeze the round cadence. Every `crank_round`
@@ -874,7 +883,7 @@ pub mod pallet {
 
         /// Leader-only: close the commitment window (`Open` → `CommitClosed`).
         #[pallet::call_index(1)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::close_commits())]
         pub fn close_commits(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             let (_, mut state) = Self::ensure_leader_in_phase(origin, task_id, RoundPhase::Open)?;
             Self::advance_phase(&mut state, RoundPhase::CommitClosed);
@@ -899,7 +908,7 @@ pub mod pallet {
         /// finality depth, not an on-chain finality proof (see the
         /// `SeedFinalityLagBlocks` docs and docs/CONSENSUS.md).
         #[pallet::call_index(2)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::finalize_seed())]
         pub fn finalize_seed(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             let (_, mut state) =
                 Self::ensure_leader_in_phase(origin, task_id, RoundPhase::CommitClosed)?;
@@ -940,7 +949,7 @@ pub mod pallet {
         /// This supersedes task-registry's `record_round`. `AggregateProposed`
         /// stays reserved for Phase 4's proposal/attestation split.
         #[pallet::call_index(3)]
-        #[pallet::weight(Weight::from_parts(80_000, 0))]
+        #[pallet::weight(T::WeightInfo::propose_aggregate())]
         #[allow(clippy::too_many_arguments)]
         pub fn propose_aggregate(
             origin: OriginFor<T>,
@@ -1046,7 +1055,7 @@ pub mod pallet {
         /// false` (viable since spec 13: the verifier sidecar +
         /// `attest_round` are the real finalization path).
         #[pallet::call_index(4)]
-        #[pallet::weight(Weight::from_parts(40_000, 0))]
+        #[pallet::weight(T::WeightInfo::finalize_unattested())]
         pub fn finalize_unattested(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             ensure_signed(origin)?;
             ensure!(
@@ -1066,7 +1075,7 @@ pub mod pallet {
         /// retention clock for pruning starts from round distance, not from
         /// settlement time).
         #[pallet::call_index(5)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::settle_round())]
         pub fn settle_round(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1106,7 +1115,7 @@ pub mod pallet {
         /// current round. The canonical checkpoint pointer holds its own CID
         /// copy and is unaffected.
         #[pallet::call_index(6)]
-        #[pallet::weight(Weight::from_parts(40_000, 0))]
+        #[pallet::weight(T::WeightInfo::prune_round())]
         pub fn prune_round(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1144,7 +1153,7 @@ pub mod pallet {
         /// Set the task's round cadence (`target_round_interval_blocks`).
         /// Task creator or Root only.
         #[pallet::call_index(7)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(T::WeightInfo::set_round_interval())]
         pub fn set_round_interval(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1186,7 +1195,7 @@ pub mod pallet {
         /// `max_l2_norm_quantized`. Only fully-verified opening sets are
         /// stored (as the worker's sketch contribution `sign_k * value_k`).
         #[pallet::call_index(8)]
-        #[pallet::weight(Weight::from_parts(200_000, 0))]
+        #[pallet::weight(T::WeightInfo::submit_openings(openings.len() as u32))]
         pub fn submit_openings(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1304,7 +1313,7 @@ pub mod pallet {
         /// commitment to be V2.1 (legacy V2.0 rounds skip this phase and
         /// propose directly from `SeedFinalized`).
         #[pallet::call_index(9)]
-        #[pallet::weight(Weight::from_parts(60_000, 0))]
+        #[pallet::weight(T::WeightInfo::close_openings())]
         pub fn close_openings(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1392,7 +1401,7 @@ pub mod pallet {
         /// * A deadline passing without quorum is handled by `crank_round`
         ///   (archived as `Challenged`, withholding slash).
         #[pallet::call_index(10)]
-        #[pallet::weight(Weight::from_parts(60_000, 0))]
+        #[pallet::weight(T::WeightInfo::attest_round())]
         pub fn attest_round(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1482,7 +1491,7 @@ pub mod pallet {
         ///   [`crate::RECEIPT_DOMAIN`]) for a worker absent from the frozen
         ///   `RoundParticipants` set. 20% slash.
         #[pallet::call_index(11)]
-        #[pallet::weight(Weight::from_parts(80_000, 0))]
+        #[pallet::weight(T::WeightInfo::submit_round_challenge())]
         pub fn submit_round_challenge(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1615,7 +1624,7 @@ pub mod pallet {
         ///   wiring), which clips it to `±MaxLossDeltaMilli` and folds it
         ///   into the ContributionWeight performance term.
         #[pallet::call_index(12)]
-        #[pallet::weight(Weight::from_parts(60_000, 0))]
+        #[pallet::weight(T::WeightInfo::report_round_loss())]
         pub fn report_round_loss(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1689,7 +1698,7 @@ pub mod pallet {
         /// control — pause, roll the runtime back (or resolve an incident), then
         /// unpause. Idempotent (setting the current value re-emits the event).
         #[pallet::call_index(13)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(T::WeightInfo::set_paused())]
         pub fn set_paused(origin: OriginFor<T>, paused: bool) -> DispatchResult {
             ensure_root(origin)?;
             Paused::<T>::put(paused);

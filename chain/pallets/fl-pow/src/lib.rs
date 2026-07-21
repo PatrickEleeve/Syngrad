@@ -548,6 +548,11 @@ pub mod pallet {
         /// A registered VRF key is immutable. Rotating it after observing the
         /// delayed DP beacon would enable key/beacon grinding.
         VrfKeyAlreadyRegistered,
+        /// `advance_task_epoch` is the LEGACY V1 epoch path. V2Sketch task
+        /// epochs advance only through Aggregation round finalization —
+        /// cranking them here would run the task epoch ahead of the live
+        /// round and strand it (spec 18; observed live before the gate).
+        EpochAdvanceProfileMismatch,
     }
 
     #[pallet::genesis_config]
@@ -998,6 +1003,16 @@ pub mod pallet {
             ensure_signed(origin)?;
             let task =
                 flchain_task_registry::Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            // Spec 18: V2Sketch epochs advance ONLY via Aggregation round
+            // finalization. Without this gate any signed origin with a
+            // current-epoch verified commitment could crank the epoch ahead
+            // of the live round, permanently stranding it in `Open` (found
+            // live by the three-daemon smoke before the client stopped
+            // calling it; the chain must not rely on client behaviour).
+            ensure!(
+                task.verification_profile == flchain_task_registry::VerificationProfile::V1Norm,
+                Error::<T>::EpochAdvanceProfileMismatch
+            );
             let has_current_epoch_commitment = VerifiedCommitments::<T>::get(task_id)
                 .iter()
                 .any(|commitment| commitment.epoch == task.epoch);

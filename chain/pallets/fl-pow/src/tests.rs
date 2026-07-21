@@ -1972,3 +1972,45 @@ fn vrf_key_is_immutable_and_registration_block_is_stable() {
         );
     });
 }
+
+#[test]
+fn advance_task_epoch_rejects_v2_sketch_tasks() {
+    // Spec 18: V2Sketch epochs advance only via Aggregation round
+    // finalization. The legacy fl-pow crank stranded live rounds in `Open`
+    // by running the task epoch ahead of the round state machine, so the
+    // chain now rejects it regardless of client behaviour.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_900,
+            4,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(1),
+            CreateTaskParams {
+                task_profile: Default::default(),
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                parameter_count: 7_000_000_000,
+                num_shards: 4,
+                model_hash: [3u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V2Sketch,
+                sketch_config: Some(v2_sketch_config()),
+            },
+            10_000,
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+
+        // Even with the profile gate FIRST, no commitment state matters:
+        // the crank is rejected before the epoch-completeness check.
+        assert_noop!(
+            FlPow::advance_task_epoch(RuntimeOrigin::signed(1), 0),
+            crate::Error::<Test>::EpochAdvanceProfileMismatch,
+        );
+        assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 1);
+    });
+}
