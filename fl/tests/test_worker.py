@@ -447,3 +447,94 @@ def test_in_memory_chain_rejects_duplicate_commitment():
     # A different epoch or shard is NOT a duplicate.
     worker.process_round(gradient_norm=1.2, shard_index=1, num_samples=32, epoch=1)
     worker.process_round(gradient_norm=1.2, shard_index=0, num_samples=32, epoch=2)
+
+
+# === Aggregator failover ==================================================
+
+
+def test_split_aggregator_urls_parses_failover_list():
+    from flchain_fl.worker import _split_aggregator_urls
+
+    assert _split_aggregator_urls("a:8080, b:8080 ,,c:8080") == [
+        "a:8080",
+        "b:8080",
+        "c:8080",
+    ]
+    assert _split_aggregator_urls(None) == []
+    assert _split_aggregator_urls("  ") == []
+
+
+def test_aggregator_unavailable_classifies_connectivity_only():
+    grpc = pytest.importorskip("grpc")
+
+    from flchain_fl.worker import _aggregator_unavailable
+
+    class _Rpc(grpc.RpcError):
+        def __init__(self, code):
+            self._code = code
+
+        def code(self):
+            return self._code
+
+    assert _aggregator_unavailable(_Rpc(grpc.StatusCode.UNAVAILABLE))
+    assert _aggregator_unavailable(_Rpc(grpc.StatusCode.DEADLINE_EXCEEDED))
+    assert _aggregator_unavailable(TimeoutError("wait_until_ready"))
+    # Protocol-level rejections from a HEALTHY aggregator never trigger
+    # endpoint hopping.
+    assert not _aggregator_unavailable(_Rpc(grpc.StatusCode.INVALID_ARGUMENT))
+    assert not _aggregator_unavailable(_Rpc(grpc.StatusCode.FAILED_PRECONDITION))
+    assert not _aggregator_unavailable(ValueError("bad payload"))
+
+
+class _EndpointChain:
+    def __init__(self, leader=None, endpoint=None):
+        self._leader = leader
+        self._endpoint = endpoint
+
+    def get_round(self, task_id):
+        return {"leader": self._leader} if self._leader else {}
+
+    def get_aggregator_endpoint(self, leader):
+        return self._endpoint
+
+
+def test_next_aggregator_url_prefers_chain_leader_endpoint():
+    from flchain_fl.worker import _next_aggregator_url
+
+    chain = _EndpointChain(leader="alice", endpoint="leader:9000")
+    assert (
+        _next_aggregator_url(
+            "dead:8080",
+            ["dead:8080", "backup:8080"],
+            chain,
+            0,
+            endpoint_from_chain=True,
+        )
+        == "leader:9000"
+    )
+    # The chain pointing at the SAME dead endpoint falls through to the
+    # static list.
+    chain = _EndpointChain(leader="alice", endpoint="dead:8080")
+    assert (
+        _next_aggregator_url(
+            "dead:8080",
+            ["dead:8080", "backup:8080"],
+            chain,
+            0,
+            endpoint_from_chain=True,
+        )
+        == "backup:8080"
+    )
+
+
+def test_next_aggregator_url_rotates_static_list():
+    from flchain_fl.worker import _next_aggregator_url
+
+    chain = _EndpointChain()
+    urls = ["a:1", "b:2", "c:3"]
+    assert _next_aggregator_url("b:2", urls, chain, 0, endpoint_from_chain=False) == "c:3"
+    # Wraps around past the end.
+    assert _next_aggregator_url("c:3", urls, chain, 0, endpoint_from_chain=False) == "a:1"
+    # Single-endpoint deployments have nowhere to go.
+    assert _next_aggregator_url("a:1", ["a:1"], chain, 0, endpoint_from_chain=False) is None
+    assert _next_aggregator_url("a:1", [], chain, 0, endpoint_from_chain=False) is None

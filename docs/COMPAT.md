@@ -348,6 +348,15 @@ the attestation vote. The publish side is the shared
 successful report increments the `loss_reports_submitted` ops counter
 (exported by `scripts/monitor.py` as `flchain_loss_reports_total`).
 
+Worker aggregator failover (Python-only): `AGGREGATOR_URL` accepts a
+comma-separated ordered failover list (single URLs unchanged). Startup
+tries the chain-advertised leader endpoint (`FLCHAIN_ENDPOINT_FROM_
+CHAIN=1`) then each candidate; mid-run connectivity failures (gRPC
+`UNAVAILABLE`/`DEADLINE_EXCEEDED`/ready-timeout only) re-resolve the
+leader endpoint or rotate to the next candidate, rebuild the client and
+re-register (`aggregator_failover` event). Protocol-level rejections
+never trigger endpoint hopping.
+
 Chunk-level DA (manifest-format use, no schema change): large checkpoint
 payloads may be stored as `checkpoint.json.part-NNNN` objects under the
 existing manifest kind `"chunks"` (per-part sha256/size entries, cid
