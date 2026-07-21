@@ -6,6 +6,27 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Worker round-resume cache: mid-round failures no longer deadlock the epoch
+
+Liveness fix for the failure chain the 2-worker smoke exposed: after the
+on-chain commitment lands, a failure in any aggregator leg (masked
+gradient, chunks, sketch opening) used to make the next iteration
+re-train and re-commit — the chain rejects the re-commit with
+`DuplicateCommitment` and the daemon then marked the epoch done WITHOUT
+ever delivering its data plane. With every worker in that state the
+round could never complete and the epoch never advanced. The daemon now
+caches `(epoch, result)` the moment the chain commitment lands and a
+same-epoch retry replays the aggregator legs with those exact materials
+(`round_resumed` event) — every leg accepts byte-identical
+re-submissions idempotently. This also stops retries from re-charging
+the DP accountant (previously each retry burned another full round of
+epsilon). The `DuplicateCommitment` → park-epoch fallback remains for
+process restarts, where the cache (and the original materials) are
+genuinely lost. Fidelity: `InMemoryChainClient.submit_commitment` now
+enforces the pallet's `SubmittedCommitments` uniqueness key
+(who, task, epoch, shard) with a `DuplicateCommitment`-marked error, so
+in-memory runs exercise the same failure surface as the live chain.
+
 ### Shard assignment unified: workers declare their chain shard at registration
 
 Root-cause fix for the multi-worker coordination bug the 2-worker smoke
