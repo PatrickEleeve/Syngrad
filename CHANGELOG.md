@@ -6,6 +6,21 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Aggregation pallet weights — spec_version 19
+
+Every aggregation extrinsic moved off its placeholder inline weight
+(nanosecond-scale ref_time, zero proof size — `submit_openings`' per-
+opening Merkle verification was under-counted by ~3 orders of magnitude,
+letting a caller stuff blocks with expensive verification) onto the new
+`pallet_aggregation::weights::WeightInfo` trait, mirroring fl-pow/DPoS:
+hand-tuned conservative `DbWeight`-scaled bounds with real ref_time and
+proof-size components, `submit_openings(n)` scaling per opening
+(~200 µs each) and `close_openings` carrying a flat 256-opener bound.
+Pluggable for `frame-benchmarking`-generated constants once benchmarks
+run on target hardware (docs/BENCHMARKING.md). Runtime wires
+`SubstrateWeight<Runtime>`; tests use `()`. No call-index or layout
+change — spec-18 clients interoperate. Runtime `spec_version` 18 → 19.
+
 ### Chunk-level DA: bounded object sizes for gigabyte-scale checkpoints
 
 Checkpoint payloads exceeding `publish_round_da`'s `chunk_size` (default

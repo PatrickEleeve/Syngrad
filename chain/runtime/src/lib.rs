@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 18,
+    spec_version: 19,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -426,6 +426,7 @@ impl pallet_aggregation::Config for Runtime {
     type ConflictingProposalSlashBps = ConstU32<3_000>;
     type SelectiveOmissionSlashBps = ConstU32<2_000>;
     type WithholdingSlashBps = ConstU32<200>;
+    type WeightInfo = pallet_aggregation::weights::SubstrateWeight<Runtime>;
 }
 
 /// The audit committee is the active DPoS delegate set: validators double as
