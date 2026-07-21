@@ -1,0 +1,204 @@
+//! Weight definitions for the Aggregation pallet.
+//!
+//! Weights are expressed behind the [`WeightInfo`] trait so they are pluggable
+//! and benchmark-ready, mirroring the fl-pow and DPoS pallets.
+//! [`SubstrateWeight`] derives conservative `DbWeight`-scaled bounds; the
+//! trait can be swapped for `frame-benchmarking`-generated constants once
+//! benchmarks run on target hardware (see `docs/BENCHMARKING.md`). Tests use
+//! the `()` implementation.
+//!
+//! The previous inline `Weight::from_parts(N, 0)` constants were placeholder
+//! nanosecond-scale ref_times with zero proof size — `submit_openings`
+//! (per-opening Merkle-proof verification, WASM hashing) and
+//! `propose_aggregate` / `submit_round_challenge` (bounded-payload hashing)
+//! were under-counted by ~3 orders of magnitude, letting a caller stuff
+//! blocks with expensive verification. The bounds below are conservative
+//! over-estimates pending on-hardware benchmarking.
+
+use core::marker::PhantomData;
+use frame_support::traits::Get;
+use frame_support::weights::Weight;
+
+/// Conservative `ref_time` (ps) for verifying ONE coordinate opening:
+/// a Merkle inclusion proof (~log2(vector_len) WASM hashes) plus the
+/// signed-coordinate derivation. ~200 µs upper bound each.
+const OPENING_VERIFY_REF_TIME: u64 = 200_000_000;
+
+/// Worst-case opening participants folded into the flat `close_openings`
+/// bound (participant-root + aggregate-sketch recompute per opener).
+const MAX_ASSUMED_OPENERS: u64 = 256;
+
+pub trait WeightInfo {
+    fn crank_round() -> Weight;
+    fn close_commits() -> Weight;
+    fn finalize_seed() -> Weight;
+    fn propose_aggregate() -> Weight;
+    fn finalize_unattested() -> Weight;
+    fn settle_round() -> Weight;
+    fn prune_round() -> Weight;
+    fn set_round_interval() -> Weight;
+    /// `openings` = number of coordinate openings in the call (bounded by
+    /// `MaxOpenedCoords`); each one costs a Merkle-proof verification.
+    fn submit_openings(openings: u32) -> Weight;
+    fn close_openings() -> Weight;
+    fn attest_round() -> Weight;
+    fn submit_round_challenge() -> Weight;
+    fn report_round_loss() -> Weight;
+    fn set_paused() -> Weight;
+}
+
+/// `DbWeight`-derived conservative weights.
+pub struct SubstrateWeight<T>(PhantomData<T>);
+
+impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
+    fn crank_round() -> Weight {
+        // Reads: round, task, bonded aggregators, interval, block number;
+        // writes: round state (+ outcome on timeout close).
+        T::DbWeight::get()
+            .reads_writes(5, 2)
+            .saturating_add(Weight::from_parts(50_000_000, 0))
+    }
+
+    fn close_commits() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(3, 1)
+            .saturating_add(Weight::from_parts(20_000_000, 0))
+    }
+
+    fn finalize_seed() -> Weight {
+        // Reads the lagged block hash and commitment set to fix the seed.
+        T::DbWeight::get()
+            .reads_writes(4, 1)
+            .saturating_add(Weight::from_parts(30_000_000, 0))
+    }
+
+    fn propose_aggregate() -> Weight {
+        // Hashes the bounded proposal payload into the round context.
+        T::DbWeight::get()
+            .reads_writes(4, 2)
+            .saturating_add(Weight::from_parts(100_000_000, 8 * 1024))
+    }
+
+    fn finalize_unattested() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(3, 2)
+            .saturating_add(Weight::from_parts(30_000_000, 0))
+    }
+
+    fn settle_round() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(3, 2)
+            .saturating_add(Weight::from_parts(30_000_000, 0))
+    }
+
+    fn prune_round() -> Weight {
+        // Removes the outcome, attempt history and per-round bookkeeping.
+        T::DbWeight::get()
+            .reads_writes(2, 3)
+            .saturating_add(Weight::from_parts(30_000_000, 0))
+    }
+
+    fn set_round_interval() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(1, 1)
+            .saturating_add(Weight::from_parts(10_000_000, 0))
+    }
+
+    fn submit_openings(openings: u32) -> Weight {
+        let n = openings as u64;
+        // Reads: round, commitment info, dedup key; writes: openings, dedup.
+        // Per opening: Merkle inclusion proof + signed-coordinate check.
+        T::DbWeight::get()
+            .reads_writes(4, 2)
+            .saturating_add(Weight::from_parts(
+                n.saturating_mul(OPENING_VERIFY_REF_TIME),
+                32 * 1024,
+            ))
+    }
+
+    fn close_openings() -> Weight {
+        // Participant-root + aggregate-sketch recompute over every opener
+        // (flat conservative bound of MAX_ASSUMED_OPENERS pending real
+        // benchmarks), plus survivor/dropped set reconciliation.
+        T::DbWeight::get()
+            .reads_writes(6, 3)
+            .saturating_add(Weight::from_parts(
+                MAX_ASSUMED_OPENERS.saturating_mul(100_000_000),
+                16 * 1024,
+            ))
+    }
+
+    fn attest_round() -> Weight {
+        // Committee membership read + vote write + quorum evaluation.
+        T::DbWeight::get()
+            .reads_writes(4, 2)
+            .saturating_add(Weight::from_parts(50_000_000, 0))
+    }
+
+    fn submit_round_challenge() -> Weight {
+        // Challenge evidence re-verification (hashing over bounded payload).
+        T::DbWeight::get()
+            .reads_writes(4, 2)
+            .saturating_add(Weight::from_parts(200_000_000, 16 * 1024))
+    }
+
+    fn report_round_loss() -> Weight {
+        // Dedup + median recompute over the bounded committee report set.
+        T::DbWeight::get()
+            .reads_writes(3, 1)
+            .saturating_add(Weight::from_parts(50_000_000, 0))
+    }
+
+    fn set_paused() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(0, 1)
+            .saturating_add(Weight::from_parts(10_000_000, 0))
+    }
+}
+
+/// Unit weights for mocks/tests (fixed, non-zero).
+impl WeightInfo for () {
+    fn crank_round() -> Weight {
+        Weight::from_parts(50_000_000, 0)
+    }
+    fn close_commits() -> Weight {
+        Weight::from_parts(20_000_000, 0)
+    }
+    fn finalize_seed() -> Weight {
+        Weight::from_parts(30_000_000, 0)
+    }
+    fn propose_aggregate() -> Weight {
+        Weight::from_parts(100_000_000, 0)
+    }
+    fn finalize_unattested() -> Weight {
+        Weight::from_parts(30_000_000, 0)
+    }
+    fn settle_round() -> Weight {
+        Weight::from_parts(30_000_000, 0)
+    }
+    fn prune_round() -> Weight {
+        Weight::from_parts(30_000_000, 0)
+    }
+    fn set_round_interval() -> Weight {
+        Weight::from_parts(10_000_000, 0)
+    }
+    fn submit_openings(openings: u32) -> Weight {
+        Weight::from_parts((openings as u64).saturating_mul(OPENING_VERIFY_REF_TIME), 0)
+            .saturating_add(Weight::from_parts(10_000_000, 0))
+    }
+    fn close_openings() -> Weight {
+        Weight::from_parts(100_000_000, 0)
+    }
+    fn attest_round() -> Weight {
+        Weight::from_parts(50_000_000, 0)
+    }
+    fn submit_round_challenge() -> Weight {
+        Weight::from_parts(200_000_000, 0)
+    }
+    fn report_round_loss() -> Weight {
+        Weight::from_parts(50_000_000, 0)
+    }
+    fn set_paused() -> Weight {
+        Weight::from_parts(10_000_000, 0)
+    }
+}

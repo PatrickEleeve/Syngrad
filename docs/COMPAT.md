@@ -3,7 +3,7 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **18** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **19** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -30,7 +30,13 @@ changes an interface listed here must update this file in the same commit.**
   the error is appended, so spec-17 clients interoperate — a V2Sketch
   caller of the crank now receives a deterministic module error instead of
   success, which the daemons no longer trigger and `run_experiment`
-  tolerates as a best-effort fallback)
+  tolerates as a best-effort fallback,
+  19 = aggregation extrinsic weights: every aggregation call moved from
+  placeholder nanosecond-scale inline weights to the new
+  `pallet_aggregation::weights::WeightInfo` (hand-tuned conservative
+  bounds with real ref_time + proof-size; `submit_openings` scales per
+  opening). No call-index or layout change — only dispatch weights/fees
+  differ, so spec-18 clients interoperate)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
