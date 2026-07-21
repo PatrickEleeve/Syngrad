@@ -6,6 +6,25 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### lora base revision pinning + nightly live-smoke CI
+
+* **lora revision pinning.** A floating hub base ("main") can silently
+  change between workers/verifiers, breaking the deterministic-adapter
+  contract and making committee loss reports incomparable. The trainer
+  now honours `FLCHAIN_LORA_REVISION` and the verifier evaluator
+  `VERIFIER_EVAL_LORA_REVISION` (tag / branch / commit hash), passed to
+  `from_pretrained(revision=...)` and — verifier-side — folded into the
+  hashed validation-set identity so mixed committees fail loudly at the
+  chain's first-report-pins check. Unset keeps pre-revision hashes
+  byte-identical (full back-compat); local-path bases ignore the
+  revision. Compose passes both through (worker + verifier services).
+* **Nightly live smoke in CI** (`.github/workflows/smoke.yml`): the
+  three-daemon 2-worker smoke — release node, real gRPC aggregator,
+  committee attestation ON — runs nightly and on demand with
+  release-profile cargo caching, CPU torch, and the PyO3 privacy wheel;
+  daemon logs are uploaded on failure. Per-push CI (unit suites, wheel,
+  chaos, compose, audit) is unchanged.
+
 ### Worker round-resume cache: mid-round failures no longer deadlock the epoch
 
 Liveness fix for the failure chain the 2-worker smoke exposed: after the

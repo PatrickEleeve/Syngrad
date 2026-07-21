@@ -1,0 +1,104 @@
+name: Live smoke
+
+# The three-daemon smoke drives a FULL production V2 round on a real local
+# chain: release node + gRPC aggregator + 2 worker daemons (distinct dev
+# signers, chain-declared shards) + leader + verifier + operator, committee
+# attestation ON (no unattested dev bridge), loss report on-chain, and the
+# verifier's four verdict dimensions (da / participant_root / sketch /
+# transcript_root) all verified. It is the closest thing to an end-to-end
+# deployment test the repo has — but it needs a release node build (~40+ min
+# cold), so it runs nightly and on demand rather than per-push.
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # nightly, off the :00 rush
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  three-daemon-smoke:
+    name: Three-daemon smoke (2 workers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
+
+      - name: Install system dependencies
+        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-
+
+      # Separate release-profile cache key: the CI workflow caches debug
+      # artifacts, and mixing profiles doubles the tree without reuse.
+      - name: Cache cargo build (release)
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-release-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+            cargo-release-${{ runner.os }}-
+
+      - name: Build release node
+        run: cargo build -p flchain-node --release
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Build and install flchain_privacy wheel (USE_RUST_VSS path)
+        run: |
+          pip install maturin
+          maturin build -m privacy/python/Cargo.toml --release -o dist/
+          pip install dist/flchain_privacy_python-*.whl
+
+      - name: Install FL stack (CPU torch)
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e "fl[substrate,privacy,dev]"
+
+      - name: Run three-daemon smoke
+        run: |
+          FLCHAIN_SKIP_NODE_BUILD=1 \
+          FLCHAIN_NODE_BIN="$PWD/target/release/flchain-node" \
+          FLCHAIN_PYTHON="$(which python)" \
+          SMOKE_TIMEOUT_SECONDS=600 \
+          bash scripts/three_daemon_smoke.sh
+
+      - name: Tear down
+        if: always()
+        run: bash scripts/three_daemon_smoke.sh down || true
+
+      - name: Upload daemon logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs
+          path: .run/flchain/logs/
+          if-no-files-found: ignore
