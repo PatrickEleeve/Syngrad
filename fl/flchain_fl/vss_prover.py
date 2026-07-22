@@ -376,11 +376,23 @@ def load_public_params_with_ceremony(
         from .ceremony import load_ceremony_transcript
 
         resolved = Path(path).resolve().parent / str(transcript_path)
-        _transcript, verified_hash, verified_id = load_ceremony_transcript(str(resolved))
+        transcript, verified_hash, verified_id = load_ceremony_transcript(str(resolved))
         if verified_hash != transcript_hash or verified_id != expected_id:
             raise ValueError(
                 "embedded ceremony binding does not match the referenced transcript"
             )
+        # A3 strict cryptographic checks (canonical generators + modulus
+        # structure). Demo-scale moduli report a skip notice rather than
+        # violations; production-scale moduli must pass outright.
+        from .ceremony import STRICT_CRYPTO_MIN_MODULUS_BITS, verify_ceremony_crypto
+
+        if params.rsa_modulus.bit_length() >= STRICT_CRYPTO_MIN_MODULUS_BITS:
+            crypto_violations = verify_ceremony_crypto(transcript)
+            if crypto_violations:
+                raise ValueError(
+                    "ceremony transcript failed cryptographic verification: "
+                    + "; ".join(crypto_violations)
+                )
     return params, dict(ceremony)
 
 

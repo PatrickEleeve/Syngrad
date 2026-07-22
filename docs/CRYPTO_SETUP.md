@@ -146,3 +146,37 @@ replacement for eliminating the RSA setup assumption entirely.
 The independent review hand-off, required questions and evidence checklist are
 maintained in `docs/CRYPTO_AUDIT_SCOPE.md`. No repository test result should be
 represented as completion of that external audit.
+
+## Cryptographic transcript verification (A3)
+
+`scripts/verify_ceremony.py` is the one command a validator runs before
+voting to accept `set_public_params`:
+
+```bash
+python scripts/verify_ceremony.py path/to/transcript.json
+python scripts/verify_ceremony.py --params-file path/to/params.json
+```
+
+It checks, in order: the transcript binding (`transcript_hash` +
+`params_id` recompute from canonical bytes), the cryptography — g and h
+must equal the canonical hash-to-QR_N derivation from N (labels
+`flchain-g-v1` / `flchain-h-v1`; a substituted pair may hide a known
+discrete-log relation, breaking commitment binding) and N must be odd,
+composite, not a perfect power, free of factors below 100,000 and at
+least the declared bits — and the policy (multi-party
+`generation_method`, at least two distinct `participants`, non-empty
+`attestations` for MPC methods). The same generator + modulus checks
+are enforced at production admission in Rust
+(`PublicParams::validate_with_policy`) and in the Python production
+load path (`load_public_params_with_ceremony`); demo-scale moduli
+(< 2048 bits) skip them with a loud notice and are rejected by
+production chains at admission regardless.
+
+The residual, deliberately out-of-scope trust: that no party knows the
+factorization of N. That assurance comes from the EXTERNAL multi-party
+generation procedure (Boneh-Franklin style MPC run with vetted tooling);
+its evidence trail — per-participant identities and per-round
+attestation hashes — is recorded in the transcript's `participants` and
+`attestations` and audited off-chain. This repository intentionally
+does not reimplement the MPC: unreviewed hand-rolled MPC cryptography
+would weaken the ceremony, not strengthen it.
