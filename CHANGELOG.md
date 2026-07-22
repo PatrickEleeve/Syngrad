@@ -6,6 +6,33 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Per-shard rounds phase 3: keyed in-memory rounds + shard-scoped daemons
+
+The executable spec for the phase-4 pallet keying:
+
+* `InMemoryChainClient` round state is keyed `(task, shard)` end to end —
+  `rounds`, `round_outcomes`/`round_loss_reports`/`round_loss_validation`
+  (`(task, shard, round)`), `canonical_checkpoints`, attestation votes —
+  and every round method takes `shard_index` (keyword, default 0, so all
+  existing single-shard flows are unchanged).
+* **All-shards epoch barrier**: `crank_round` registers its shard as
+  active for the current task epoch; the task epoch advances only once
+  every active shard's round finalized. Single-shard flows (only shard 0
+  active) advance immediately — the pre-phase-3 behaviour, byte-for-byte.
+* `ShardScopedChain` proxy scopes a chain client to one shard by
+  injecting the shard keyword into every round-scoped call — daemon call
+  sites stay unchanged, and shard 0 passes the RAW client so the
+  pre-phase-4 `SubstrateRPCClient` surface is untouched.
+* `RoundLeader` / `RoundVerifier` gain `shard_index`;
+  `leader_loop`/`verifier_loop` build one instance per (task, shard)
+  from `LEADER_SHARDS` / `VERIFIER_SHARDS` (default "0").
+* Closed-loop tests: two shards' rounds progress CONCURRENTLY with
+  independent state machines, contexts, proposals and attestation; the
+  epoch advances exactly once at the barrier; the full leader+verifier
+  daemon loop closes a round on shard 1 while shard 0 has no round at
+  all. (`ChainOpeningsSubmitter` dropped its hardcoded positional
+  shard 0 so the proxy supplies the shard.)
+
 ### Ceremony cryptographic verification (A3 of the production plan)
 
 The parameter-ceremony trust surface now reduces to exactly one

@@ -178,8 +178,8 @@ def test_verifier_loss_delta_stub_returns_none_and_reports_when_overridden():
     verifier2 = EvaluatingVerifier(client2, 0)
     assert verifier2.run_once().approve is True
     round_id = client2.get_round(0)["round_id"]
-    assert client2.round_loss_reports[(0, round_id)] == {"in-memory-verifier": 750}
-    assert client2.round_loss_validation[(0, round_id)] == b"\x77" * 32
+    assert client2.round_loss_reports[(0, 0, round_id)] == {"in-memory-verifier": 750}
+    assert client2.round_loss_validation[(0, 0, round_id)] == b"\x77" * 32
 
 
 def test_verifier_vote_binds_to_proposal_hash():
@@ -510,9 +510,9 @@ def test_verifier_reports_loss_from_v2_da_checkpoint(tmp_path):
     # committee_size=1: the vote finalized the round, so the report used the
     # post-finalize window and folded straight into the outcome.
     round_id = int(verdict.round_id)
-    assert client.round_loss_reports[(0, round_id)] == {"in-memory-verifier": 321}
-    assert client.round_loss_validation[(0, round_id)] == b"\x55" * 32
-    assert client.round_outcomes[(0, round_id)]["loss_report"] == (321, b"\x55" * 32)
+    assert client.round_loss_reports[(0, 0, round_id)] == {"in-memory-verifier": 321}
+    assert client.round_loss_validation[(0, 0, round_id)] == b"\x55" * 32
+    assert client.round_outcomes[(0, 0, round_id)]["loss_report"] == (321, b"\x55" * 32)
     # The evaluator received the hash-verified, parsed checkpoint.
     (seen,) = evaluator.seen
     assert seen.accumulated_delta == [0.5, -0.25]

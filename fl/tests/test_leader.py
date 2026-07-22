@@ -147,7 +147,7 @@ def test_leader_closes_the_full_round_without_the_experiment_driver(tmp_path):
         "da": "ok",
     }
     assert client.get_round(0)["phase"] == "Finalized"
-    assert client.round_loss_reports[(0, round_id)] == {"in-memory-verifier": 42}
+    assert client.round_loss_reports[(0, 0, round_id)] == {"in-memory-verifier": 42}
 
     # The leader has nothing left to do for this round.
     assert leader.run_once() is None
@@ -308,3 +308,47 @@ def test_leader_without_store_proposes_with_zero_manifest(tmp_path):
     leader.run_once()
     assert leader.run_once()["event"] == "leader_proposed"
     assert client.get_round(0)["proposal"]["da_manifest_hash"] == b"\x00" * 32
+
+
+def test_leader_and_verifier_close_a_round_on_a_nonzero_shard(tmp_path):
+    # Per-shard rounds phase 3: the SAME daemon classes drive shard 1's
+    # round via ShardScopedChain, leaving shard 0 untouched — the executable
+    # spec for the phase-4 chain keying.
+    from flchain_fl.chain_client import ShardScopedChain
+
+    client, anchor, store, _leader = _setup(tmp_path)
+    leader = RoundLeader(
+        client,
+        0,
+        anchor=anchor,
+        store=store,
+        checkpoint_model="demo",
+        openings_grace_seconds=0.0,
+        shard_index=1,
+    )
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    client.crank_round(0, shard_index=1)
+    anchor.ready = True
+
+    assert leader.run_once()["event"] == "leader_commits_closed"
+    assert leader.run_once()["event"] == "leader_seed_finalized"
+    submitter = ChainOpeningsSubmitter(
+        ShardScopedChain(client, 1), 0, sketch_dim=SKETCH_DIM
+    )
+    submitter.retain(epoch, _v2_update())
+    assert submitter.poll() is not None
+    assert leader.run_once()["event"] == "leader_openings_closed"
+    assert leader.run_once()["event"] == "leader_proposed"
+
+    # Shard 1 is Attesting; shard 0 has no round at all.
+    assert client.get_round(0, shard_index=1)["phase"] == "Attesting"
+    assert client.get_round(0) is None
+
+    verifier = RoundVerifier(client, 0, shard_index=1)
+    verdict = verifier.run_once()
+    assert verdict.approve is True
+    assert client.get_round(0, shard_index=1)["phase"] == "Finalized"
+    round_id = int(verdict.round_id)
+    assert client.round_outcomes[(0, 1, round_id)]["phase"] == "Finalized"
+    assert (0, 0, round_id) not in client.round_outcomes

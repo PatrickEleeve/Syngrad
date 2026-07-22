@@ -163,7 +163,16 @@ class RoundVerifier:
         da_fetcher: Any | None = None,
         ops_report: OpsReportWriter | None = None,
         loss_evaluator: Any | None = None,
+        shard_index: int = 0,
     ) -> None:
+        # Per-shard rounds phase 3: a non-zero shard scopes every round
+        # call through ShardScopedChain; shard 0 stays the raw client so
+        # the pre-phase-4 Substrate surface is untouched.
+        if int(shard_index):
+            from .chain_client import ShardScopedChain
+
+            chain = ShardScopedChain(chain, int(shard_index))
+        self._shard_index = int(shard_index)
         self._chain = chain
         self._task_id = int(task_id)
         # M6: independent DA store (VERIFIER_DA_URL / VERIFIER_DA_DIR).

@@ -88,7 +88,7 @@ def test_happy_path_finalizes_checkpoint_and_advances_epoch():
     assert client.get_task_epoch(TASK) == epoch_before + 1
 
     # The archived outcome records which epoch the round aggregated.
-    outcome = client.round_outcomes[(TASK, 1)]
+    outcome = client.round_outcomes[(TASK, 0, 1)]
     assert outcome["task_epoch"] == epoch_before
     assert outcome["proposal"]["participant_root"] == b"\x01" * 32
     assert outcome["proposal"]["transcript_root"] == b"\x02" * 32
@@ -179,13 +179,109 @@ def test_report_round_loss_median_window_and_dedup():
 
     # Finalize folds the median (lower median of [300, 500] = 300).
     client.finalize_unattested(TASK)
-    assert client.round_outcomes[(TASK, 1)]["loss_report"] == (300, b"\x77" * 32)
+    assert client.round_outcomes[(TASK, 0, 1)]["loss_report"] == (300, b"\x77" * 32)
 
     # Post-finalize report recomputes the median: [300, 500, 900] -> 500.
     assert client.report_round_loss(TASK, 1, 900, b"\x77" * 32, reporter="v3") == "reported"
-    assert client.round_outcomes[(TASK, 1)]["loss_report"] == (500, b"\x77" * 32)
+    assert client.round_outcomes[(TASK, 0, 1)]["loss_report"] == (500, b"\x77" * 32)
 
     # Settled closes the window (settlement consumed the value).
     client.settle_round(TASK, 1)
     with pytest.raises(ValueError, match="window closed"):
         client.report_round_loss(TASK, 1, 100, b"\x77" * 32, reporter="v4")
+
+
+# === Per-shard rounds phase 3: keyed rounds + epoch barrier ===============
+
+
+def _drive_shard_to_attesting(client, task, shard):
+    from flchain_fl.verifier import participant_root_from_accounts
+    from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
+
+    client.crank_round(task, shard_index=shard)
+    client.close_commits(task, shard_index=shard)
+    client.finalize_seed(task, shard_index=shard)
+    client.submit_openings(
+        task, [{"value": 5 + shard}], worker_id=f"w{shard}", shard_index=shard
+    )
+    client.close_openings(task, shard_index=shard)
+    client.propose_aggregate(
+        task,
+        participant_root=participant_root_from_accounts([f"w{shard}"]),
+        transcript_root=bytes([shard]) * 32,
+        aggregate_sketch_hash=aggregate_sketch_hash([wrap_i128(5 + shard)]),
+        checkpoint_cid=f"cid-shard-{shard}".encode(),
+        da_manifest_hash=b"\x00" * 32,
+        shard_index=shard,
+    )
+
+
+def test_parallel_shard_rounds_advance_epoch_only_at_the_barrier():
+    from flchain_fl.chain_client import InMemoryChainClient
+
+    client = InMemoryChainClient()
+    client.create_task(3, "ab" * 32)
+    client.bond_aggregator()
+    epoch_before = client.get_task_epoch(3)
+
+    # Both shards' rounds run CONCURRENTLY with independent state machines.
+    _drive_shard_to_attesting(client, 3, 0)
+    _drive_shard_to_attesting(client, 3, 1)
+    assert client.get_round(3, shard_index=0)["phase"] == "Attesting"
+    assert client.get_round(3, shard_index=1)["phase"] == "Attesting"
+
+    # Shard 0 finalizes first: NO epoch advance (shard 1 still open) —
+    # the all-shards barrier of docs/PER_SHARD_ROUNDS.md.
+    client.finalize_unattested(3, shard_index=0)
+    assert client.get_round(3, shard_index=0)["phase"] == "Finalized"
+    assert client.get_task_epoch(3) == epoch_before
+    # Per-shard canonical checkpoints are independent.
+    assert client.get_canonical_checkpoint(3, shard_index=0)["checkpoint_cid"] == (
+        b"cid-shard-0"
+    )
+    assert client.get_canonical_checkpoint(3, shard_index=1) is None
+
+    # Shard 1 finalizes: the barrier clears and the epoch advances ONCE.
+    client.finalize_unattested(3, shard_index=1)
+    assert client.get_task_epoch(3) == epoch_before + 1
+    assert client.round_outcomes[(3, 0, 1)]["phase"] == "Finalized"
+    assert client.round_outcomes[(3, 1, 1)]["phase"] == "Finalized"
+
+    # Per-shard settle and per-shard loss reports stay isolated.
+    client.settle_round(3, 1, shard_index=0)
+    assert client.round_outcomes[(3, 0, 1)]["phase"] == "Settled"
+    assert client.round_outcomes[(3, 1, 1)]["phase"] == "Finalized"
+
+
+def test_single_shard_flow_advances_epoch_immediately():
+    # Legacy behaviour: only shard 0 active -> finalize advances at once.
+    from flchain_fl.chain_client import InMemoryChainClient
+
+    client = InMemoryChainClient()
+    client.create_task(4, "cd" * 32)
+    client.bond_aggregator()
+    before = client.get_task_epoch(4)
+    _drive_shard_to_attesting(client, 4, 0)
+    client.finalize_unattested(4)
+    assert client.get_task_epoch(4) == before + 1
+
+
+def test_shard_rounds_have_independent_attestation_and_context():
+    from flchain_fl.chain_client import InMemoryChainClient
+
+    client = InMemoryChainClient()
+    client.create_task(5, "ef" * 32)
+    client.bond_aggregator()
+    _drive_shard_to_attesting(client, 5, 0)
+    _drive_shard_to_attesting(client, 5, 2)
+
+    # Distinct round contexts and proposal binding hashes per shard.
+    assert client.get_round_context_hash(5, 0) != client.get_round_context_hash(5, 2)
+    h0 = client.get_proposal_binding_hash(5, shard_id=0)
+    h2 = client.get_proposal_binding_hash(5, shard_id=2)
+    assert h0 != h2
+
+    # A vote for shard 0 does not touch shard 2's round.
+    assert client.attest_round(5, h0, True, shard_index=0) == "finalized"
+    assert client.get_round(5, shard_index=0)["phase"] == "Finalized"
+    assert client.get_round(5, shard_index=2)["phase"] == "Attesting"

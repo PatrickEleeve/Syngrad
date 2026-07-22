@@ -126,7 +126,7 @@ def test_published_round_verifies_end_to_end_through_the_verifier(tmp_path):
     assert verdict.dimensions["da"] == "ok"
     assert verdict.approve is True
     round_id = int(verdict.round_id)
-    assert client.round_loss_reports[(0, round_id)] == {"in-memory-verifier": 10}
+    assert client.round_loss_reports[(0, 0, round_id)] == {"in-memory-verifier": 10}
 
 
 def test_publish_round_da_gzips_large_checkpoints_transparently(tmp_path):

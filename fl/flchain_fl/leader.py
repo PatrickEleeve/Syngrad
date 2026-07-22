@@ -107,7 +107,13 @@ class RoundLeader:
         openings_grace_seconds: float = 60.0,
         clock: Any = time.monotonic,
         ops_report: OpsReportWriter | None = None,
+        shard_index: int = 0,
     ) -> None:
+        if int(shard_index):
+            from .chain_client import ShardScopedChain
+
+            chain = ShardScopedChain(chain, int(shard_index))
+        self._shard_index = int(shard_index)
         self._chain = chain
         self._task_id = int(task_id)
         self._anchor = anchor

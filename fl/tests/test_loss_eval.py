@@ -295,9 +295,9 @@ def test_end_to_end_verifier_reports_real_loss(tmp_path):
     verdict = verifier.run_once()
     assert verdict.approve is True
     round_id = int(verdict.round_id)
-    (reported,) = client.round_loss_reports[(0, round_id)].values()
+    (reported,) = client.round_loss_reports[(0, 0, round_id)].values()
     assert reported > 0  # loss went down: positive milli delta
-    assert client.round_loss_validation[(0, round_id)] == spec.hash()
+    assert client.round_loss_validation[(0, 0, round_id)] == spec.hash()
 
 
 def test_lora_revision_pins_the_hashed_identity(tiny_base):
