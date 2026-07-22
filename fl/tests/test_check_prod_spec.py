@@ -40,10 +40,22 @@ def test_twox128_matches_known_substrate_prefixes():
 # --- patch-style specs ------------------------------------------------------
 
 
-def _patch_spec(fl_pow: dict, aggregation: dict) -> dict:
+def _patch_spec(
+    fl_pow: dict, aggregation: dict, task_registry: dict | None = None
+) -> dict:
+    if task_registry is None:
+        task_registry = {"unbondingDelayBlocks": 201_600}
     return {
         "name": "FLChain",
-        "genesis": {"runtimeGenesis": {"patch": {"flPow": fl_pow, "aggregation": aggregation}}},
+        "genesis": {
+            "runtimeGenesis": {
+                "patch": {
+                    "flPow": fl_pow,
+                    "aggregation": aggregation,
+                    "taskRegistry": task_registry,
+                }
+            }
+        },
     }
 
 
@@ -61,12 +73,14 @@ def test_patch_spec_dev_flags_flagged():
     spec = _patch_spec(
         {"allowInsecureDemoParams": True, "dpBudgetLimitMilli": 0},
         {"allowUnattestedFinalize": True},
+        task_registry={},  # absent delay = instant unbonding = violation
     )
     violations, warnings = check_spec(spec)
-    assert len(violations) == 3
+    assert len(violations) == 4
     assert any("allowInsecureDemoParams" in v for v in violations)
     assert any("allowUnattestedFinalize" in v for v in violations)
     assert any("dpBudgetLimitMilli" in v for v in violations)
+    assert any("unbondingDelayBlocks" in v for v in violations)
     assert warnings == []
 
 
@@ -80,7 +94,12 @@ def test_patch_spec_missing_aggregation_flag_fails():
 # --- raw specs ---------------------------------------------------------------
 
 
-def _raw_spec(demo: str | None, unattested: str | None, budget: str | None = None) -> dict:
+def _raw_spec(
+    demo: str | None,
+    unattested: str | None,
+    budget: str | None = None,
+    delay: str | None = "0x8013030000000000",  # SCALE u64 LE: 201_600
+) -> dict:
     top: dict[str, str] = {"0xdeadbeef": "0x00"}
     if demo is not None:
         top["0x" + storage_key("FlPow", "AllowDemoParams")] = demo
@@ -88,6 +107,8 @@ def _raw_spec(demo: str | None, unattested: str | None, budget: str | None = Non
         top["0x" + storage_key("Aggregation", "AllowUnattested")] = unattested
     if budget is not None:
         top["0x" + storage_key("FlPow", "DpBudgetLimit")] = budget
+    if delay is not None:
+        top["0x" + storage_key("TaskRegistry", "UnbondingDelay")] = delay
     return {"genesis": {"raw": {"top": top}}}
 
 
@@ -102,18 +123,21 @@ def test_raw_spec_production_ok():
 
 def test_raw_spec_dev_flags_flagged():
     violations, warnings = check_spec(
-        _raw_spec("0x01", "0x01", budget="0x0000000000000000")
+        _raw_spec(
+            "0x01", "0x01", budget="0x0000000000000000", delay="0x0000000000000000"
+        )
     )
-    assert len(violations) == 3
+    assert len(violations) == 4
     assert any("AllowDemoParams" in v for v in violations)
     assert any("AllowUnattested" in v for v in violations)
     assert any("DpBudgetLimit" in v for v in violations)
+    assert any("UnbondingDelay" in v for v in violations)
     assert warnings == []
 
 
 def test_raw_spec_missing_keys_fail():
-    violations, _ = check_spec(_raw_spec(None, None))
-    assert len(violations) == 3
+    violations, _ = check_spec(_raw_spec(None, None, delay=None))
+    assert len(violations) == 4
 
 
 def test_unrecognized_spec_raises():

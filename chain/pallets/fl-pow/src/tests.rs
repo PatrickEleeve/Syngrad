@@ -68,6 +68,7 @@ impl flchain_task_registry::Config for Test {
     type Currency = Balances;
     type MinWorkerBond = frame_support::traits::ConstU128<1_000>;
     type MinAggregatorBond = frame_support::traits::ConstU128<5_000>;
+    type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
     type MaxCheckpointCidLen = frame_support::traits::ConstU32<96>;
     type MinTaskRewardBudget = frame_support::traits::ConstU128<10_000>;
     type MaxAggregators = ConstU32<8>;

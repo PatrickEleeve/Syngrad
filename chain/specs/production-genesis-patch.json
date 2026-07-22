@@ -5,5 +5,8 @@
   },
   "aggregation": {
     "allowUnattestedFinalize": false
+  },
+  "taskRegistry": {
+    "unbondingDelayBlocks": 201600
   }
 }

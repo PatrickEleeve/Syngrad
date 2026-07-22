@@ -127,6 +127,7 @@ def storage_key(pallet: str, item: str) -> str:
 ALLOW_DEMO_KEY = ("FlPow", "AllowDemoParams")
 ALLOW_UNATTESTED_KEY = ("Aggregation", "AllowUnattested")
 DP_BUDGET_KEY = ("FlPow", "DpBudgetLimit")
+UNBONDING_DELAY_KEY = ("TaskRegistry", "UnbondingDelay")
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +207,24 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
                 violations.append("FlPow.DpBudgetLimit is not a SCALE u64")
             elif int.from_bytes(budget_bytes, "little") == 0:
                 violations.append("FlPow.DpBudgetLimit is 0 (on-chain DP budget disabled)")
+
+        delay = raw_top.get("0x" + storage_key(*UNBONDING_DELAY_KEY))
+        if delay is None:
+            violations.append(
+                "raw spec is missing TaskRegistry.UnbondingDelay (genesis build always writes it)"
+            )
+        else:
+            try:
+                delay_bytes = bytes.fromhex(delay.removeprefix("0x"))
+            except ValueError:
+                delay_bytes = b""
+            if len(delay_bytes) != 8:
+                violations.append("TaskRegistry.UnbondingDelay is not a SCALE u64")
+            elif int.from_bytes(delay_bytes, "little") == 0:
+                violations.append(
+                    "TaskRegistry.UnbondingDelay is 0 (instant unbonding lets "
+                    "cheaters escape audit slashing)"
+                )
         return violations, warnings
 
     patch = _find_patch(spec)
@@ -225,6 +244,15 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
         )
     elif bool(aggregation.get("allowUnattestedFinalize")):
         violations.append("aggregation.allowUnattestedFinalize is true (must be false)")
+    task_registry = patch.get("taskRegistry") or {}
+    # A2 (docs/PRODUCTION_READINESS.md): without a delay, a cheating worker
+    # exits with its full bond before the probabilistic audit lands.
+    if int(task_registry.get("unbondingDelayBlocks", 0) or 0) <= 0:
+        violations.append(
+            "taskRegistry.unbondingDelayBlocks is absent or 0 (instant unbonding "
+            "lets cheaters escape audit slashing; set a delay exceeding the "
+            "audit horizon)"
+        )
     if "dpBudgetLimitMilli" not in fl_pow:
         violations.append(
             "flPow.dpBudgetLimitMilli is absent (production budget must be explicit)"

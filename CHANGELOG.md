@@ -6,6 +6,27 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Unbonding delay — spec_version 20 (A2 of the production plan)
+
+`docs/PRODUCTION_READINESS.md` records the production-necessity
+classification (A: security gaps, B: measurement/validation, C:
+launch-shape dependent, D: explicitly not required). A2 lands now:
+instant unreserve let a cheating worker exit with its full bond before
+the probabilistic audit resolved, and aggregators had NO unbond path at
+all. With the genesis-configurable `UnbondingDelay` (dev 0 = legacy
+instant; production patch 201,600 blocks ≈ 7 days, enforced by
+`check_prod_spec.py`), deregistration/unbond removes the account from
+service and leader election immediately but parks the named reserve —
+still fully slashable — until `claim_unbonded_worker` /
+`claim_unbonded_aggregator` after the delay. Re-registration/re-bonding
+cancels a pending unbond without double-reserving (post-slash
+shortfalls are topped up). Seven new pallet tests cover instant/delayed
+paths, early/double claims, mid-window slashes reducing the claim, and
+cancel-by-rebond. A1 (GRANDPA rotation by DPoS) was verified ALREADY
+IMPLEMENTED via pallet-session (`NoteHistoricalRoot<Runtime, Dpos>` +
+atomic `SessionKeys{aura, grandpa}`) — the stale "fixed devnet voter
+set" claims in CLAUDE.md are corrected.
+
 ### Streaming receipts + gRPC fuzz hardening (cross-phase leftovers)
 
 - **Streaming receipts (closes the M6 gap)**: the streaming data plane now
