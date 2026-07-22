@@ -45,6 +45,12 @@ TASK_IDS = [
     if raw.strip()
 ]
 INTERVAL = float(os.getenv("VERIFIER_INTERVAL_SECONDS", "15"))
+# Per-shard rounds phase 3: one verifier instance per (task, shard).
+SHARDS = [
+    int(raw)
+    for raw in os.getenv("VERIFIER_SHARDS", "0").split(",")
+    if raw.strip()
+]
 
 
 def build_chain() -> SubstrateRPCClient:
@@ -57,7 +63,11 @@ def build_chain() -> SubstrateRPCClient:
 
 def main() -> None:
     chain = build_chain()
-    verifiers = {task_id: RoundVerifier(chain, task_id) for task_id in TASK_IDS}
+    verifiers = {
+        (task_id, shard): RoundVerifier(chain, task_id, shard_index=shard)
+        for task_id in TASK_IDS
+        for shard in SHARDS
+    }
 
     print(
         f"verifier loop: rpc={RPC_URL} tasks={TASK_IDS} interval={INTERVAL}s",
@@ -65,7 +75,7 @@ def main() -> None:
     )
     while True:
         try:
-            for task_id, verifier in verifiers.items():
+            for (task_id, _shard), verifier in verifiers.items():
                 try:
                     verdict = verifier.run_once()
                     if verdict is not None:
@@ -91,7 +101,9 @@ def main() -> None:
             try:
                 chain = build_chain()
                 verifiers = {
-                    task_id: RoundVerifier(chain, task_id) for task_id in TASK_IDS
+                    (task_id, shard): RoundVerifier(chain, task_id, shard_index=shard)
+                    for task_id in TASK_IDS
+                    for shard in SHARDS
                 }
                 print("rpc client reconnected", flush=True)
             except Exception:

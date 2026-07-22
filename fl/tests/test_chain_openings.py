@@ -93,7 +93,7 @@ def test_poll_is_idempotent_per_round_attempt():
 
     # A timed-out attempt re-finalizes a NEW seed — the openings must be
     # resubmitted for the new attempt.
-    state = client.rounds[0]
+    state = client.rounds[(0, 0)]
     state["attempt"] += 1
     state["openings"] = {}
     state["seed"] = hashlib.sha256(b"attempt-2-seed").digest()

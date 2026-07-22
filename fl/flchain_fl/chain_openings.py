@@ -121,7 +121,7 @@ class ChainOpeningsSubmitter:
             return None  # seed not readable yet — retry next pass
 
         values, salts = retained
-        ctx_hash = bytes(self._chain.get_round_context_hash(self._task_id, 0))
+        ctx_hash = bytes(self._chain.get_round_context_hash(self._task_id))
         opening_seed = derive_opening_seed(seed, ctx_hash)
         count = min(self._sketch_dim, len(values))
         coords = derive_signed_coordinates(opening_seed, len(values), count)

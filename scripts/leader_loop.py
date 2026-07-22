@@ -46,6 +46,12 @@ TASK_IDS = [
 ]
 INTERVAL = float(os.getenv("LEADER_INTERVAL_SECONDS", "5"))
 OPENINGS_GRACE = float(os.getenv("LEADER_OPENINGS_GRACE_SECONDS", "60"))
+# Per-shard rounds phase 3: one leader instance per (task, shard).
+SHARDS = [
+    int(raw)
+    for raw in os.getenv("LEADER_SHARDS", "0").split(",")
+    if raw.strip()
+]
 CHECKPOINT_MODEL = (
     os.getenv("LEADER_CHECKPOINT_MODEL", "").strip()
     or os.getenv("WORKER_MODEL", "").strip()
@@ -105,15 +111,17 @@ def build_leaders() -> dict[int, RoundLeader]:
     except Exception as exc:  # noqa: BLE001 - loud but non-fatal (zeros manifest)
         print(f"leader: object store disabled: {exc}", flush=True)
     return {
-        task_id: RoundLeader(
+        (task_id, shard): RoundLeader(
             chain,
             task_id,
             anchor=anchor,
             store=store,
             checkpoint_model=CHECKPOINT_MODEL,
             openings_grace_seconds=OPENINGS_GRACE,
+            shard_index=shard,
         )
         for task_id in TASK_IDS
+        for shard in SHARDS
     }
 
 
@@ -126,7 +134,7 @@ def main() -> None:
     )
     while True:
         try:
-            for task_id, leader in leaders.items():
+            for (task_id, _shard), leader in leaders.items():
                 try:
                     event = leader.run_once()
                     if event is not None:

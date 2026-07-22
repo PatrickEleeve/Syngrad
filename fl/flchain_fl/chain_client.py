@@ -55,20 +55,28 @@ class InMemoryChainClient:
         # legacy hash of the group fields alone).
         self.task_params_ids: dict[int, bytes] = {}
         self.aggregator_bonded = False
-        # Aggregation pallet mirror: live round state per task, terminal
-        # outcomes per (task, round), canonical checkpoint per task.
-        self.rounds: dict[int, dict[str, Any]] = {}
-        self.round_outcomes: dict[tuple[int, int], dict[str, Any]] = {}
-        self.canonical_checkpoints: dict[int, dict[str, Any]] = {}
+        # Aggregation pallet mirror, keyed PER SHARD (per-shard rounds
+        # phase 3, docs/PER_SHARD_ROUNDS.md — the executable spec for the
+        # phase-4 pallet keying): live round state per (task, shard),
+        # terminal outcomes per (task, shard, round), canonical checkpoint
+        # per (task, shard). Legacy single-shard flows are shard 0.
+        self.rounds: dict[tuple[int, int], dict[str, Any]] = {}
+        self.round_outcomes: dict[tuple[int, int, int], dict[str, Any]] = {}
+        self.canonical_checkpoints: dict[tuple[int, int], dict[str, Any]] = {}
+        # Epoch barrier: shards that OPENED a round this task epoch, and
+        # shards whose round has FINALIZED; the task epoch advances only
+        # when every active shard finalized (all-shards barrier).
+        self.epoch_active_shards: dict[int, set[int]] = {}
+        self.epoch_shard_progress: dict[int, set[int]] = {}
         # M4 mirror: aggregator endpoint registry and attestation votes.
         self.aggregator_endpoints: dict[str, str] = {}
         #: Size of the mirrored attestation committee (quorum = ceil(2c/3)).
         self.committee_size = 1
-        self.attestation_votes: dict[int, dict[str, bool]] = {}
-        # (task_id, round_id) -> {reporter: loss_delta_milli} (spec 14).
-        self.round_loss_reports: dict[tuple[int, int], dict[str, int]] = {}
-        # (task_id, round_id) -> pinned validation_set_hash (spec 14).
-        self.round_loss_validation: dict[tuple[int, int], bytes] = {}
+        self.attestation_votes: dict[tuple[int, int], dict[str, bool]] = {}
+        # (task, shard, round) -> {reporter: loss_delta_milli} (spec 14).
+        self.round_loss_reports: dict[tuple[int, int, int], dict[str, int]] = {}
+        # (task, shard, round) -> pinned validation_set_hash (spec 14).
+        self.round_loss_validation: dict[tuple[int, int, int], bytes] = {}
         # Local mirror of the immutable VRF registry used by the DP audit
         # beacon/proof path. Production stores these in FlPow.
         self.vrf_public_keys: dict[str, bytes] = {}
@@ -211,14 +219,14 @@ class InMemoryChainClient:
             raise KeyError(f"task {task_id} is not registered")
         return self.tasks[task_id]
 
-    def _round_in_phase(self, task_id: int, expected: str) -> dict[str, Any]:
+    def _round_in_phase(self, task_id: int, expected: str, *, shard_index: int = 0) -> dict[str, Any]:
         """Leader-transition gate: bonded aggregator + exact current phase."""
         if not self.aggregator_bonded:
             raise PermissionError("aggregator is not bonded")
         self._require_task(task_id)
-        state = self.rounds.get(int(task_id))
+        state = self.rounds.get((int(task_id), int(shard_index)))
         if state is None:
-            raise ValueError(f"no round exists for task {task_id}")
+            raise ValueError(f"no round exists for task {task_id} shard {shard_index}")
         if state["phase"] != expected:
             raise ValueError(
                 f"phase mismatch for task {task_id}: expected {expected}, "
@@ -226,7 +234,7 @@ class InMemoryChainClient:
             )
         return state
 
-    def crank_round(self, task_id: int) -> str:
+    def crank_round(self, task_id: int, *, shard_index: int = 0) -> str:
         """Permissionless crank: open round 1 or the next round.
 
         The in-memory client has no block clock, so the timeout branch does
@@ -235,15 +243,19 @@ class InMemoryChainClient:
         self._require_task(task_id)
         if not self.aggregator_bonded:
             raise PermissionError("no bonded aggregators")
-        state = self.rounds.get(int(task_id))
+        key = (int(task_id), int(shard_index))
+        state = self.rounds.get(key)
         if state is None:
             round_id = 1
         elif state["phase"] in _LIVE_ROUND_PHASES:
             raise ValueError("deadline not reached: round is still live")
         else:
             round_id = int(state["round_id"]) + 1
-        self.attestation_votes.pop(int(task_id), None)
-        self.rounds[int(task_id)] = {
+        self.attestation_votes.pop(key, None)
+        # Register this shard as ACTIVE for the current task epoch — the
+        # epoch barrier waits for every active shard to finalize.
+        self.epoch_active_shards.setdefault(int(task_id), set()).add(int(shard_index))
+        self.rounds[key] = {
             "round_id": round_id,
             "attempt": 1,
             "phase": "Open",
@@ -253,15 +265,16 @@ class InMemoryChainClient:
         }
         return "opened"
 
-    def close_commits(self, task_id: int) -> str:
-        state = self._round_in_phase(task_id, "Open")
+    def close_commits(self, task_id: int, *, shard_index: int = 0) -> str:
+        state = self._round_in_phase(task_id, "Open", shard_index=shard_index)
         state["phase"] = "CommitClosed"
         return "commits_closed"
 
-    def finalize_seed(self, task_id: int) -> str:
-        state = self._round_in_phase(task_id, "CommitClosed")
+    def finalize_seed(self, task_id: int, *, shard_index: int = 0) -> str:
+        state = self._round_in_phase(task_id, "CommitClosed", shard_index=shard_index)
         state["seed"] = hashlib.sha256(
-            f"in-memory-seed:{task_id}:{state['round_id']}:{state['attempt']}".encode()
+            f"in-memory-seed:{task_id}:{shard_index}:"
+            f"{state['round_id']}:{state['attempt']}".encode()
         ).digest()
         state["phase"] = "SeedFinalized"
         return "seed_finalized"
@@ -272,23 +285,26 @@ class InMemoryChainClient:
         openings: list[dict[str, Any]],
         *,
         worker_id: str = "in-memory-worker",
+        shard_index: int = 0,
     ) -> str:
         """In-memory mirror of the spec-12 V2.1 `submit_openings` extrinsic.
 
         The in-memory client has no fl-pow commitment registry, so Merkle
         verification is not replayed here; it records the opening set while
         the round is `SeedFinalized` (phase gating mirrors the chain)."""
-        state = self._round_in_phase(task_id, "SeedFinalized")
+        state = self._round_in_phase(task_id, "SeedFinalized", shard_index=shard_index)
         recorded = state.setdefault("openings", {})
         if worker_id in recorded:
             raise ValueError(f"duplicate opening for worker {worker_id}")
         recorded[worker_id] = [dict(entry) for entry in openings]
         return "openings_submitted"
 
-    def close_openings(self, task_id: int, dropped: list[str] | None = None) -> str:
+    def close_openings(
+        self, task_id: int, dropped: list[str] | None = None, *, shard_index: int = 0
+    ) -> str:
         """In-memory mirror of `close_openings`:
         `SeedFinalized -> OpeningsVerified` with a frozen participant set."""
-        state = self._round_in_phase(task_id, "SeedFinalized")
+        state = self._round_in_phase(task_id, "SeedFinalized", shard_index=shard_index)
         openings = state.get("openings", {})
         dropped = list(dropped or [])
         for worker_id in dropped:
@@ -307,6 +323,7 @@ class InMemoryChainClient:
         aggregate_sketch_hash: bytes,
         checkpoint_cid: bytes | str = b"",
         da_manifest_hash: bytes = b"\x00" * 32,
+        shard_index: int = 0,
     ) -> str:
         # V2.1 rounds propose from OpeningsVerified; the legacy V2.0 skip
         # proposes straight from SeedFinalized (mirrors the chain, which
@@ -314,7 +331,7 @@ class InMemoryChainClient:
         if not self.aggregator_bonded:
             raise PermissionError("aggregator is not bonded")
         self._require_task(task_id)
-        state = self.rounds.get(int(task_id))
+        state = self.rounds.get((int(task_id), int(shard_index)))
         if state is None:
             raise ValueError(f"no round exists for task {task_id}")
         if state["phase"] not in ("SeedFinalized", "OpeningsVerified"):
@@ -333,17 +350,17 @@ class InMemoryChainClient:
         state["phase"] = "Attesting"
         return "proposed"
 
-    def finalize_unattested(self, task_id: int) -> str:
+    def finalize_unattested(self, task_id: int, *, shard_index: int = 0) -> str:
         """LEGACY dev bridge: Attesting -> Finalized (permissionless on dev
         chains; M4 committee attestation is the real path).
 
         Sets the canonical checkpoint pointer (its ONLY writer), archives the
         round outcome, and advances the task training epoch (V2 path)."""
-        return self._finalize_current_round(task_id)
+        return self._finalize_current_round(task_id, shard_index=shard_index)
 
-    def _finalize_current_round(self, task_id: int) -> str:
+    def _finalize_current_round(self, task_id: int, *, shard_index: int = 0) -> str:
         task = self._require_task(task_id)
-        state = self.rounds.get(int(task_id))
+        state = self.rounds.get((int(task_id), int(shard_index)))
         if state is None:
             raise ValueError(f"no round exists for task {task_id}")
         if state["phase"] != "Attesting" or state["proposal"] is None:
@@ -355,7 +372,7 @@ class InMemoryChainClient:
         # rewards round-finalized settlement gate reads on-chain.
         task_epoch = task.epoch
         state["phase"] = "Finalized"
-        self.canonical_checkpoints[int(task_id)] = {
+        self.canonical_checkpoints[(int(task_id), int(shard_index))] = {
             "round_id": int(state["round_id"]),
             "checkpoint_cid": state["proposal"]["checkpoint_cid"],
         }
@@ -368,7 +385,7 @@ class InMemoryChainClient:
             "task_epoch": task_epoch,
         }
         # Spec 14: fold any loss reports cast during Attesting (median).
-        key = (int(task_id), int(state["round_id"]))
+        key = (int(task_id), int(shard_index), int(state["round_id"]))
         reports = self.round_loss_reports.get(key)
         if reports:
             values = sorted(reports.values())
@@ -377,17 +394,29 @@ class InMemoryChainClient:
                 self.round_loss_validation.get(key, b"\x00" * 32),
             )
         self.round_outcomes[key] = outcome
-        task.epoch += 1
+        # Epoch barrier (per-shard rounds phase 3): the task epoch advances
+        # only once EVERY shard that opened a round this epoch has
+        # finalized. Single-shard flows (only shard 0 active) advance
+        # immediately — the pre-phase-3 behaviour.
+        active = self.epoch_active_shards.get(int(task_id), {int(shard_index)})
+        progress = self.epoch_shard_progress.setdefault(int(task_id), set())
+        progress.add(int(shard_index))
+        if active <= progress:
+            task.epoch += 1
+            self.epoch_active_shards.pop(int(task_id), None)
+            self.epoch_shard_progress.pop(int(task_id), None)
         return "finalized"
 
     # === M4 mirror: attestation, participants, endpoint discovery =========
 
-    def get_round_participants(self, task_id: int) -> list[str]:
-        state = self.rounds.get(int(task_id)) or {}
+    def get_round_participants(self, task_id: int, *, shard_index: int = 0) -> list[str]:
+        state = self.rounds.get((int(task_id), int(shard_index))) or {}
         return list(state.get("participants") or [])
 
-    def get_round_openings(self, task_id: int) -> dict[str, dict[str, Any]]:
-        state = self.rounds.get(int(task_id)) or {}
+    def get_round_openings(
+        self, task_id: int, *, shard_index: int = 0
+    ) -> dict[str, dict[str, Any]]:
+        state = self.rounds.get((int(task_id), int(shard_index))) or {}
         openings = state.get("openings") or {}
         return {
             worker_id: {
@@ -404,7 +433,7 @@ class InMemoryChainClient:
         chain (the in-memory client has no task/model context to bind).
         Present so the spec-12 opening path (`ChainOpeningsSubmitter`,
         `run_experiment` dry-run) exercises against the in-memory client."""
-        state = self.rounds.get(int(task_id))
+        state = self.rounds.get((int(task_id), int(shard_id)))
         if state is None:
             raise LookupError(f"no aggregation round exists for task {task_id}")
         return hashlib.sha256(
@@ -417,8 +446,7 @@ class InMemoryChainClient:
         hash (same domain + layout, with a synthetic round-context hash)."""
         from .receipts import blake2_256, proposal_binding_hash
 
-        del shard_id
-        state = self.rounds.get(int(task_id))
+        state = self.rounds.get((int(task_id), int(shard_id)))
         if state is None or not state.get("proposal"):
             raise LookupError(f"no proposal stored for task {task_id}")
         proposal = state["proposal"]
@@ -441,19 +469,20 @@ class InMemoryChainClient:
         approve: bool,
         *,
         voter: str = "in-memory-verifier",
+        shard_index: int = 0,
     ) -> str:
         """Mirror of `Aggregation.attest_round`: votes bind to the current
         proposal hash; ceil(2 * committee_size / 3) approvals finalize,
         the same quorum of rejections challenges the attempt."""
-        state = self.rounds.get(int(task_id))
+        state = self.rounds.get((int(task_id), int(shard_index)))
         if state is None:
             raise ValueError(f"no round exists for task {task_id}")
         if state["phase"] != "Attesting":
             raise ValueError(f"phase mismatch: round is {state['phase']}")
-        expected = self.get_proposal_binding_hash(task_id)
+        expected = self.get_proposal_binding_hash(task_id, shard_id=shard_index)
         if bytes(proposal_hash) != expected:
             raise ValueError("proposal hash mismatch (stale or swapped proposal)")
-        votes = self.attestation_votes.setdefault(int(task_id), {})
+        votes = self.attestation_votes.setdefault((int(task_id), int(shard_index)), {})
         if voter in votes:
             raise ValueError(f"duplicate attestation vote from {voter}")
         votes[voter] = bool(approve)
@@ -462,10 +491,10 @@ class InMemoryChainClient:
         approvals = sum(1 for vote in votes.values() if vote)
         rejections = len(votes) - approvals
         if approvals >= threshold:
-            self.attestation_votes.pop(int(task_id), None)
-            return self._finalize_current_round(task_id)
+            self.attestation_votes.pop((int(task_id), int(shard_index)), None)
+            return self._finalize_current_round(task_id, shard_index=shard_index)
         if rejections >= threshold:
-            self.attestation_votes.pop(int(task_id), None)
+            self.attestation_votes.pop((int(task_id), int(shard_index)), None)
             state["phase"] = "Challenged"
             return "challenged"
         return "voted"
@@ -478,13 +507,14 @@ class InMemoryChainClient:
         validation_set_hash: bytes,
         *,
         reporter: str = "in-memory-verifier",
+        shard_index: int = 0,
     ) -> str:
         """Mirror of `Aggregation.report_round_loss` (spec 14): accepted
         while the round is Attesting or its outcome Finalized; one report
         per reporter; the first report pins the validation-set hash; the
         median lands in the outcome's ``loss_report``."""
-        key = (int(task_id), int(round_id))
-        state = self.rounds.get(int(task_id))
+        key = (int(task_id), int(shard_index), int(round_id))
+        state = self.rounds.get((int(task_id), int(shard_index)))
         outcome = self.round_outcomes.get(key)
         live_attesting = (
             state is not None
@@ -512,26 +542,26 @@ class InMemoryChainClient:
             outcome["loss_report"] = (median, vset)
         return "reported"
 
-    def settle_round(self, task_id: int, round_id: int) -> str:
+    def settle_round(self, task_id: int, round_id: int, *, shard_index: int = 0) -> str:
         self._require_task(task_id)
-        outcome = self.round_outcomes.get((int(task_id), int(round_id)))
+        outcome = self.round_outcomes.get((int(task_id), int(shard_index), int(round_id)))
         if outcome is None:
             raise KeyError(f"no round outcome for task {task_id} round {round_id}")
         if outcome["phase"] != "Finalized":
             raise ValueError(f"round {round_id} is not Finalized (got {outcome['phase']})")
         outcome["phase"] = "Settled"
-        state = self.rounds.get(int(task_id))
+        state = self.rounds.get((int(task_id), int(shard_index)))
         if state is not None and int(state["round_id"]) == int(round_id):
             state["phase"] = "Settled"
         return "settled"
 
-    def get_round(self, task_id: int) -> dict[str, Any] | None:
-        state = self.rounds.get(int(task_id))
+    def get_round(self, task_id: int, *, shard_index: int = 0) -> dict[str, Any] | None:
+        state = self.rounds.get((int(task_id), int(shard_index)))
         return dict(state) if state is not None else None
 
     def get_dp_noise_beacon(self, task_id: int) -> tuple[int, bytes]:
         """Synthetic non-zero chain beacon for in-memory worker tests."""
-        state = self.rounds.get(int(task_id)) or {}
+        state = self.rounds.get((int(task_id), 0)) or {}
         task = self._require_task(task_id)
         material = (
             f"in-memory-dp-beacon:{task_id}:{task.epoch}:"
@@ -586,8 +616,10 @@ class InMemoryChainClient:
             and bytes(expected_output) == output
         )
 
-    def get_canonical_checkpoint(self, task_id: int) -> dict[str, Any] | None:
-        checkpoint = self.canonical_checkpoints.get(int(task_id))
+    def get_canonical_checkpoint(
+        self, task_id: int, *, shard_index: int = 0
+    ) -> dict[str, Any] | None:
+        checkpoint = self.canonical_checkpoints.get((int(task_id), int(shard_index)))
         return dict(checkpoint) if checkpoint is not None else None
 
     def wait_until_ready(self, timeout: float = 0.0, interval: float = 0.0) -> bool:
@@ -2627,3 +2659,49 @@ def _runtime_mod_proof(mod_proof: Any, quantized_norm: int) -> dict[str, Any]:
         "response_zk": _blob(_mapping_get(mod_proof, "response_zk")),
         "response_zr": _blob(_mapping_get(mod_proof, "response_zr")),
     }
+
+
+class ShardScopedChain:
+    """Proxy that scopes round calls to one shard (per-shard rounds phase 3).
+
+    Daemons (RoundLeader / RoundVerifier / operator loops) construct one
+    instance per ``(task, shard)`` and keep their call sites unchanged: the
+    proxy injects the shard keyword into every round-scoped method. Shard 0
+    should NOT be wrapped (pass the raw client) so the pre-phase-4
+    ``SubstrateRPCClient`` — whose extrinsics have no shard argument yet —
+    keeps working unchanged.
+    """
+
+    #: method name -> keyword the shard is passed as.
+    _SHARD_KWARG = {
+        "crank_round": "shard_index",
+        "close_commits": "shard_index",
+        "finalize_seed": "shard_index",
+        "submit_openings": "shard_index",
+        "close_openings": "shard_index",
+        "propose_aggregate": "shard_index",
+        "finalize_unattested": "shard_index",
+        "settle_round": "shard_index",
+        "attest_round": "shard_index",
+        "report_round_loss": "shard_index",
+        "get_round": "shard_index",
+        "get_round_participants": "shard_index",
+        "get_round_openings": "shard_index",
+        "get_canonical_checkpoint": "shard_index",
+        "get_round_context_hash": "shard_id",
+        "get_proposal_binding_hash": "shard_id",
+    }
+
+    def __init__(self, chain: Any, shard_index: int) -> None:
+        self._chain = chain
+        self._shard_index = int(shard_index)
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._chain, name)
+        kwarg = self._SHARD_KWARG.get(name)
+        if kwarg is None or not callable(attr):
+            return attr
+
+        import functools
+
+        return functools.partial(attr, **{kwarg: self._shard_index})

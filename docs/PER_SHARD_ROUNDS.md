@@ -101,11 +101,15 @@ implementation: strict barrier, degraded mode behind a task flag.
 1. **Fail loudly on mixed windows** (landed): shard-range rounds whose
    survivors span windows are rejected instead of mis-folded
    (`_resolve_shard_fold` / `MixedShardRoundError`).
-2. Aggregator per-shard masking groups: shard-scoped peer sets +
-   DH bookkeeping keyed `(task, epoch, shard)`; verifiable with the
-   local 2-worker smoke on a 2-shard task.
-3. `InMemoryChainClient` per-shard rounds + daemon loops over
-   `(task, shard)`.
+2. **Aggregator per-shard masking groups** (landed, superseding the
+   phase-1 rejection): shard-scoped peer sets via Register/ShareKey,
+   per-group unmasking + per-window scatter; live-verified by the
+   2-shard `SMOKE_SHARD_RANGES=1` smoke.
+3. **`InMemoryChainClient` per-shard rounds + daemon loops** (landed):
+   round state keyed `(task, shard)` with the all-shards epoch barrier;
+   `ShardScopedChain` proxy + `LEADER_SHARDS`/`VERIFIER_SHARDS`
+   daemon instances; closed-loop tests drive concurrent shard rounds
+   and a full daemon round on a non-zero shard.
 4. Chain pallet keyed rounds + `ShardRoundRecord` + epoch barrier
    (spec bump).
 5. DA layout + verifier + rewards follow-through; multi-shard smoke.
