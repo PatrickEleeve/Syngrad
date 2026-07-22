@@ -104,9 +104,15 @@ shard windows progressing concurrently). The repository's default task
 profile is `HorizontalAdapterFL` (LoRA adapters, few-MB single-window
 vectors) — a LoRA-first production launch does not need per-shard
 rounds at all, and phase 1 (mixed-window rejection) already fails the
-unsupported case loudly instead of corrupting state. **Decision
-needed from the operator: LoRA-first launch (defer C1 to v2) or dense
-pipeline-parallel launch (C1 joins group A in priority).**
+unsupported case loudly instead of corrupting state.
+
+**DECIDED (operator, 2026-07): dense 7B pipeline-parallel launch.**
+C1 is elevated to top priority: phases 2-5 of
+docs/PER_SHARD_ROUNDS.md are the active track — phase 2 (aggregator
+per-shard masking groups), phase 3 (in-memory per-shard rounds +
+daemon loops), phase 4 (chain-keyed rounds + epoch barrier, spec
+bump), phase 5 (DA layout + verifier/rewards follow-through +
+multi-shard smoke).
 
 ## D. Explicitly NOT production-required (research / alternatives exist)
 
