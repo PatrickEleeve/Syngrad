@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
 
 from flchain_fl.ceremony import (
     PARAMS_BINDING_DOMAIN,
@@ -196,3 +199,170 @@ def test_load_public_params_verifies_referenced_transcript(tmp_path):
     transcript_path.write_text(json.dumps(transcript), encoding="utf-8")
     with pytest.raises(ValueError, match="transcript_hash"):
         load_public_params_with_ceremony(str(params_path))
+
+
+# === A3: canonical generators + modulus structure (cross-language) ========
+
+#: The deterministic production-width test modulus — byte-identical to
+#: Rust's ``PublicParams::insecure_wide_for_tests`` (goldens asserted on
+#: both sides prove the Python hash-to-QR_N port matches
+#: ``select_generators`` exactly).
+WIDE_N_HEX = (
+    "9000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000016699764"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "00000000000000000000000000000000000000000000000000d49b57eb1a681f"
+)
+WIDE_N = int(WIDE_N_HEX, 16)
+
+
+def _sha(value: int) -> str:
+    import hashlib
+
+    return hashlib.sha256(format(value, "x").encode()).hexdigest()
+
+
+def test_canonical_generators_match_rust_goldens():
+    from flchain_fl.ceremony import derive_canonical_generators
+
+    assert _sha(WIDE_N) == (
+        "c6b1cf49ca3583ae6847dafd92eb7e8588ac36cabcd49d35fd08ce65c915f353"
+    )
+    g, h = derive_canonical_generators(WIDE_N)
+    assert _sha(g) == "411a9fa4595e495d04259673411064ad98a1fcfc70117ef30daa3b0c94203746"
+    assert _sha(h) == "bf70d56a1298c53c2c95685d187f42922ab044169f2c165f23107e9e43133562"
+
+
+def test_modulus_structure_rejections():
+    from flchain_fl.ceremony import validate_modulus_structure
+
+    assert validate_modulus_structure(WIDE_N) == []
+    assert any("even" in v for v in validate_modulus_structure(WIDE_N - 1))
+    # A prime is not a two-prime composite.
+    assert any("prime" in v for v in validate_modulus_structure(2**2203 - 1))
+    # Perfect power.
+    assert any("perfect power" in v for v in validate_modulus_structure(3**1300))
+    # Small factor.
+    assert any("small factor" in v for v in validate_modulus_structure(WIDE_N * 3))
+    # Declared-bits floor.
+    assert any(
+        "below the declared" in v
+        for v in validate_modulus_structure(WIDE_N, declared_bits=4096)
+    )
+
+
+def _wide_transcript(g: int | None = None, h: int | None = None) -> dict:
+    from types import SimpleNamespace
+
+    from flchain_fl.ceremony import build_ceremony_transcript, derive_canonical_generators
+
+    canonical_g, canonical_h = derive_canonical_generators(WIDE_N)
+    params = SimpleNamespace(
+        rsa_modulus=WIDE_N,
+        generator_g=g if g is not None else canonical_g,
+        generator_h=h if h is not None else canonical_h,
+        lift_prime=3593,
+        crt_primes=(59, 61, 67, 71),
+        threshold=2,
+        randomness_bound_l=1,
+    )
+    return build_ceremony_transcript(
+        params,
+        participants=["op-a", "op-b"],
+        generation_method="boneh-franklin-mpc",
+        attestations=["aa" * 32],
+    )
+
+
+def test_verify_ceremony_crypto_accepts_canonical_and_rejects_substitution():
+    from flchain_fl.ceremony import verify_ceremony_crypto
+
+    assert verify_ceremony_crypto(_wide_transcript()) == []
+    # A substituted generator pair (possibly with a KNOWN dlog relation,
+    # e.g. h = g^2) passes every legacy structural check but is rejected.
+    from flchain_fl.ceremony import derive_canonical_generators
+
+    g, _ = derive_canonical_generators(WIDE_N)
+    violations = verify_ceremony_crypto(_wide_transcript(g=g, h=pow(g, 2, WIDE_N)))
+    assert any("canonical" in v for v in violations)
+
+
+def test_verify_ceremony_crypto_skips_demo_scale_with_notice():
+    from types import SimpleNamespace
+
+    from flchain_fl.ceremony import build_ceremony_transcript, verify_ceremony_crypto
+
+    demo = SimpleNamespace(
+        rsa_modulus=9516311845790656153499716760847001433441357,
+        generator_g=5,
+        generator_h=7,
+        lift_prime=3593,
+        crt_primes=(59, 61, 67, 71),
+        threshold=2,
+        randomness_bound_l=1,
+    )
+    transcript = build_ceremony_transcript(
+        demo, participants=["dev"], generation_method="single-party-rust-osrng"
+    )
+    notices = verify_ceremony_crypto(transcript)
+    assert len(notices) == 1 and "SKIPPED" in notices[0]
+
+
+def test_verify_ceremony_cli_policy(tmp_path):
+    import subprocess
+    import sys as _sys
+
+    script = ROOT / "scripts" / "verify_ceremony.py"
+
+    good = tmp_path / "mpc.json"
+    good.write_text(json.dumps(_wide_transcript()))
+    ok = subprocess.run(
+        [_sys.executable, str(script), str(good)], capture_output=True, text=True
+    )
+    assert ok.returncode == 0, ok.stderr
+
+    # Single-party method: rejected without the dev escape hatch.
+    from types import SimpleNamespace
+
+    from flchain_fl.ceremony import build_ceremony_transcript, derive_canonical_generators
+
+    g, h = derive_canonical_generators(WIDE_N)
+    single = build_ceremony_transcript(
+        SimpleNamespace(
+            rsa_modulus=WIDE_N,
+            generator_g=g,
+            generator_h=h,
+            lift_prime=3593,
+            crt_primes=(59, 61, 67, 71),
+            threshold=2,
+            randomness_bound_l=1,
+        ),
+        participants=["solo-op"],
+        generation_method="single-party-rust-osrng",
+    )
+    bad = tmp_path / "solo.json"
+    bad.write_text(json.dumps(single))
+    fail = subprocess.run(
+        [_sys.executable, str(script), str(bad)], capture_output=True, text=True
+    )
+    assert fail.returncode == 1
+    assert "single-party" in fail.stderr or "multi-party" in fail.stderr
+    # ...but accepted for dev with the explicit flag AND enough participants
+    # waived down.
+    dev = subprocess.run(
+        [
+            _sys.executable,
+            str(script),
+            str(bad),
+            "--allow-single-party",
+            "--min-participants",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert dev.returncode == 0, dev.stderr

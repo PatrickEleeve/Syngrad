@@ -46,6 +46,18 @@ pub enum ParamError {
     InvalidThreshold,
     /// The number of available shard primes is insufficient.
     InsufficientPrimes { requested: usize, available: usize },
+    /// The RSA modulus is even (cannot be a two-prime composite of odd primes).
+    ModulusEven,
+    /// The RSA modulus is (probably) prime — not a composite at all.
+    ModulusPrime,
+    /// The RSA modulus is a perfect power b^k, k >= 2.
+    ModulusPerfectPower,
+    /// The RSA modulus has a small prime factor.
+    ModulusSmallFactor { prime: u64 },
+    /// The generators are not the canonical hash-to-QR_N derivation from N.
+    /// A substituted pair may carry a known discrete-log relation, letting
+    /// the ceremony operator equivocate commitment openings.
+    NonCanonicalGenerators,
 }
 
 #[cfg(feature = "std")]
@@ -78,6 +90,16 @@ impl std::fmt::Display for ParamError {
                     "need {requested} shard primes but only {available} available"
                 )
             }
+            Self::ModulusEven => write!(f, "RSA modulus is even"),
+            Self::ModulusPrime => write!(f, "RSA modulus is prime, not a composite"),
+            Self::ModulusPerfectPower => write!(f, "RSA modulus is a perfect power"),
+            Self::ModulusSmallFactor { prime } => {
+                write!(f, "RSA modulus has small factor {prime}")
+            }
+            Self::NonCanonicalGenerators => write!(
+                f,
+                "generators are not the canonical hash-to-QR_N derivation from N"
+            ),
         }
     }
 }
@@ -197,6 +219,45 @@ impl PublicParams {
                 minimum: Self::MIN_PRODUCTION_MODULUS_BITS,
             });
         }
+        // A3 (docs/PRODUCTION_READINESS.md) strict admission checks for
+        // externally generated production parameters. std-only: the wasm
+        // runtime keeps the structural + ceremony-binding checks; these
+        // deep checks run in validator tooling and the PyO3 wheel.
+        #[cfg(feature = "std")]
+        if !allow_insecure_demo {
+            self.validate_external_modulus()?;
+        }
+        Ok(())
+    }
+
+    /// Deep structural checks on an externally generated modulus plus the
+    /// canonical-generator requirement (A3). The ONLY property left to the
+    /// off-chain multi-party ceremony evidence is that nobody knows the
+    /// factorization of N.
+    #[cfg(feature = "std")]
+    pub fn validate_external_modulus(&self) -> Result<(), ParamError> {
+        use num_traits::Zero;
+
+        use super::rsa_group::{miller_rabin, select_generators};
+
+        if (&self.rsa_modulus % 2u32).is_zero() {
+            return Err(ParamError::ModulusEven);
+        }
+        for prime in small_primes_below(100_000) {
+            if (&self.rsa_modulus % prime).is_zero() {
+                return Err(ParamError::ModulusSmallFactor { prime });
+            }
+        }
+        if miller_rabin(&self.rsa_modulus, 64) {
+            return Err(ParamError::ModulusPrime);
+        }
+        if is_perfect_power(&self.rsa_modulus) {
+            return Err(ParamError::ModulusPerfectPower);
+        }
+        let (canonical_g, canonical_h) = select_generators(&self.rsa_modulus);
+        if self.generator_g != canonical_g || self.generator_h != canonical_h {
+            return Err(ParamError::NonCanonicalGenerators);
+        }
         Ok(())
     }
 
@@ -305,27 +366,41 @@ impl PublicParams {
     /// demo parameters yet accepts ceremony-bound production-width payloads.
     /// NEVER deploy these parameters.
     pub fn insecure_wide_for_tests(num_shards: usize, threshold: usize) -> Self {
+        use std::sync::OnceLock;
+
+        use super::rsa_group::{miller_rabin, select_generators};
+
         let demo = Self::demo(num_shards, threshold);
-        // Deterministic >= 2048-bit odd candidate; bump by 2 until coprime
-        // with both generators and every CRT / lift prime so the structural
-        // validation's gcd checks pass.
-        let mut modulus = (BigUint::one() << 2047u32) + BigUint::one();
-        let mut required: Vec<u64> = Vec::with_capacity(demo.crt_primes.len() + 3);
-        required.push(u64::try_from(&demo.generator_g).expect("small demo generator"));
-        required.push(u64::try_from(&demo.generator_h).expect("small demo generator"));
-        required.push(demo.lift_prime);
-        required.extend(demo.crt_primes.iter().copied());
-        loop {
-            let coprime = required
-                .iter()
-                .all(|prime| (&modulus % BigUint::from(*prime)) != BigUint::zero());
-            if coprime {
-                break;
+        // A production-WIDTH modulus that passes the A3 strict admission
+        // checks (odd two-prime composite, no small factors, canonical
+        // hash-derived generators) while remaining INSECURE: the factors
+        // are deterministic public next-primes from fixed seeds, so the
+        // factorization is known to everyone. Test-only by construction.
+        static WIDE: OnceLock<(BigUint, BigUint, BigUint)> = OnceLock::new();
+        let (modulus, g, h) = WIDE.get_or_init(|| {
+            fn next_prime(mut candidate: BigUint) -> BigUint {
+                if (&candidate % 2u32) == BigUint::zero() {
+                    candidate += BigUint::one();
+                }
+                loop {
+                    if miller_rabin(&candidate, 32) {
+                        return candidate;
+                    }
+                    candidate += BigUint::from(2u8);
+                }
             }
-            modulus += BigUint::from(2u8);
-        }
+            // Seeds at 3 * 2^1022 so the product clears 2^2047 (full
+            // 2048-bit width, above the is_demo() floor).
+            let p = next_prime((BigUint::from(3u8) << 1022u32) + BigUint::from(0x1234_5679u32));
+            let q = next_prime((BigUint::from(3u8) << 1022u32) + BigUint::from(0x0bad_c0dfu32));
+            let n = &p * &q;
+            let (g, h) = select_generators(&n);
+            (n, g, h)
+        });
         Self {
-            rsa_modulus: modulus,
+            rsa_modulus: modulus.clone(),
+            generator_g: g.clone(),
+            generator_h: h.clone(),
             ..demo
         }
     }
@@ -365,6 +440,59 @@ impl PublicParams {
 }
 
 /// Euclidean GCD for BigUint.
+/// Odd primes below `bound` (trial-division screen for external moduli).
+#[cfg(feature = "std")]
+fn small_primes_below(bound: u64) -> Vec<u64> {
+    let bound = bound as usize;
+    let mut sieve = vec![true; bound];
+    sieve[0] = false;
+    if bound > 1 {
+        sieve[1] = false;
+    }
+    let mut i = 2usize;
+    while i * i < bound {
+        if sieve[i] {
+            let mut j = i * i;
+            while j < bound {
+                sieve[j] = false;
+                j += i;
+            }
+        }
+        i += 1;
+    }
+    (3..bound).filter(|&i| sieve[i]).map(|i| i as u64).collect()
+}
+
+/// Whether `n == b^k` for some `k >= 2` (binary search per exponent).
+#[cfg(feature = "std")]
+fn is_perfect_power(n: &BigUint) -> bool {
+    use num_traits::One;
+
+    if n.bits() < 2 {
+        return false;
+    }
+    let max_k = n.bits() as u32;
+    for k in 2..=max_k {
+        let mut low = BigUint::one();
+        let mut high = BigUint::one() << (n.bits() as u32 / k + 1);
+        while low <= high {
+            let mid: BigUint = (&low + &high) >> 1;
+            let power = mid.pow(k);
+            match power.cmp(n) {
+                core::cmp::Ordering::Equal => return true,
+                core::cmp::Ordering::Less => low = &mid + 1u32,
+                core::cmp::Ordering::Greater => {
+                    if mid.is_zero() {
+                        break;
+                    }
+                    high = &mid - 1u32;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn gcd_biguint(a: &BigUint, b: &BigUint) -> BigUint {
     let mut a = a.clone();
     let mut b = b.clone();
@@ -547,6 +675,36 @@ mod tests {
         // lift_prime too
         let lp = BigUint::from(pp.lift_prime);
         assert_eq!(gcd_biguint(&lp, &pp.rsa_modulus), BigUint::one());
+    }
+
+    #[test]
+    fn wide_params_match_cross_language_goldens() {
+        // sha256 over the lowercase-hex encodings — the same goldens are
+        // asserted by fl/tests/test_ceremony.py, proving the Python
+        // hash-to-QR_N port is byte-identical to select_generators.
+        use sha2::{Digest, Sha256};
+        let pp = PublicParams::insecure_wide_for_tests(1, 1);
+        let sha = |v: &BigUint| {
+            let mut hasher = Sha256::new();
+            hasher.update(format!("{v:x}").as_bytes());
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            sha(&pp.rsa_modulus),
+            "c6b1cf49ca3583ae6847dafd92eb7e8588ac36cabcd49d35fd08ce65c915f353"
+        );
+        assert_eq!(
+            sha(&pp.generator_g),
+            "411a9fa4595e495d04259673411064ad98a1fcfc70117ef30daa3b0c94203746"
+        );
+        assert_eq!(
+            sha(&pp.generator_h),
+            "bf70d56a1298c53c2c95685d187f42922ab044169f2c165f23107e9e43133562"
+        );
     }
 
     #[test]

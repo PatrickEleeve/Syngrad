@@ -218,3 +218,162 @@ def load_ceremony_transcript(path: str) -> tuple[dict[str, Any], bytes, bytes]:
         transcript = json.load(handle)
     digest, params_id = verify_ceremony_transcript(transcript)
     return transcript, digest, params_id
+
+
+# ---------------------------------------------------------------------------
+# A3 (docs/PRODUCTION_READINESS.md): cryptographic transcript verification.
+#
+# The trust surface of the parameter ceremony reduces to ONE fact nobody can
+# machine-check: that no party knows the factorization of N (that evidence
+# comes from the external multi-party generation and its recorded
+# attestations). EVERYTHING else is checked here:
+#   * g and h must be the canonical nothing-up-my-sleeve derivation from N
+#     (hash-to-QR_N with fixed domain labels — byte-exact twin of
+#     privacy/src/commitment/rsa_group.rs::select_generators). A ceremony
+#     operator who substituted a (g, h) pair with a KNOWN discrete-log
+#     relation could equivocate Pedersen commitment openings; deriving the
+#     generators from N removes that trust entirely.
+#   * N must be structurally plausible: odd, composite, not a perfect
+#     power, no small factors, and at least the declared bit length.
+# ---------------------------------------------------------------------------
+
+#: Domain labels of the canonical generator derivation — must equal the Rust
+#: constants in ``rsa_group::select_generators``.
+GENERATOR_LABEL_G = b"flchain-g-v1"
+GENERATOR_LABEL_H = b"flchain-h-v1"
+
+#: Moduli below this are demo-scale: the hardcoded demo generators are not
+#: hash-derived and the modulus is deliberately insecure, so the strict
+#: cryptographic checks apply only from the production floor upward (the
+#: same floor `validate_with_policy` enforces on-chain admission).
+STRICT_CRYPTO_MIN_MODULUS_BITS = 2048
+
+#: Trial-division screen bound for the modulus small-factor check.
+_SMALL_FACTOR_BOUND = 100_000
+
+
+def _hash_to_qr_n(label: bytes, n: int) -> int:
+    """Byte-exact port of ``rsa_group::hash_to_qr_n``: SHA-256 over
+    ``label || counter_be_u32`` accumulated to ``ceil(bits/8)`` bytes,
+    big-endian reduced mod N, then squared into QR_N."""
+    n_bytes = (n.bit_length() + 7) // 8
+    accumulated = b""
+    counter = 0
+    while len(accumulated) < n_bytes:
+        accumulated += hashlib.sha256(label + counter.to_bytes(4, "big")).digest()
+        counter += 1
+    base = int.from_bytes(accumulated[:n_bytes], "big") % n
+    return pow(base, 2, n)
+
+
+def derive_canonical_generators(n: int) -> tuple[int, int]:
+    """The canonical (g, h) for modulus ``n`` — nobody knows log_g(h)
+    because both are independent hash-to-QR_N outputs."""
+    return _hash_to_qr_n(GENERATOR_LABEL_G, n), _hash_to_qr_n(GENERATOR_LABEL_H, n)
+
+
+def _small_primes(bound: int) -> list[int]:
+    sieve = bytearray([1]) * bound
+    sieve[0:2] = b"\x00\x00"
+    for i in range(2, int(bound**0.5) + 1):
+        if sieve[i]:
+            sieve[i * i :: i] = b"\x00" * len(sieve[i * i :: i])
+    return [i for i in range(bound) if sieve[i]]
+
+
+def _is_probable_prime(n: int, rounds: int = 64) -> bool:
+    if n < 2:
+        return False
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n % p == 0:
+            return n == p
+    d, r = n - 1, 0
+    while d % 2 == 0:
+        d //= 2
+        r += 1
+    import random
+
+    rng = random.Random(0xF1C4A17)  # deterministic witnesses: reproducible verdicts
+    for _ in range(rounds):
+        a = rng.randrange(2, n - 1)
+        x = pow(a, d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(r - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _is_perfect_power(n: int) -> bool:
+    """Whether ``n == b**k`` for some ``k >= 2`` (an RSA modulus must not be)."""
+    if n < 4:
+        return False
+    max_k = n.bit_length()
+    for k in range(2, max_k + 1):
+        low, high = 1, 1 << (n.bit_length() // k + 1)
+        while low <= high:
+            mid = (low + high) // 2
+            power = mid**k
+            if power == n:
+                return True
+            if power < n:
+                low = mid + 1
+            else:
+                high = mid - 1
+    return False
+
+
+def validate_modulus_structure(n: int, declared_bits: int | None = None) -> list[str]:
+    """Machine-checkable structural requirements on an externally generated
+    RSA modulus. Returns a list of violation strings (empty = pass)."""
+    violations: list[str] = []
+    if n % 2 == 0:
+        violations.append("modulus is even")
+    if declared_bits is not None and n.bit_length() < int(declared_bits):
+        violations.append(
+            f"modulus is {n.bit_length()} bits, below the declared {declared_bits}"
+        )
+    for p in _small_primes(_SMALL_FACTOR_BOUND):
+        if n % p == 0:
+            violations.append(f"modulus has small factor {p}")
+            break
+    if _is_probable_prime(n):
+        violations.append("modulus is prime (must be a two-prime composite)")
+    if _is_perfect_power(n):
+        violations.append("modulus is a perfect power")
+    return violations
+
+
+def verify_ceremony_crypto(transcript: dict[str, Any]) -> list[str]:
+    """Strict cryptographic checks over a (binding-verified) transcript.
+
+    Returns violation strings; empty = pass. Demo-scale moduli (below
+    :data:`STRICT_CRYPTO_MIN_MODULUS_BITS`) are skipped with a notice —
+    production chains reject them at admission anyway."""
+    public_params = transcript.get("public_params")
+    if not isinstance(public_params, dict):
+        return ["transcript is missing public_params"]
+    n = int(str(public_params["rsa_modulus"]), 16)
+    if n.bit_length() < STRICT_CRYPTO_MIN_MODULUS_BITS:
+        return [
+            f"modulus is demo-scale ({n.bit_length()} bits < "
+            f"{STRICT_CRYPTO_MIN_MODULUS_BITS}): strict cryptographic checks "
+            "SKIPPED — not acceptable for production"
+        ]
+    violations = validate_modulus_structure(
+        n, declared_bits=int(transcript.get("modulus_bits", 0)) or None
+    )
+    g = int(str(public_params["generator_g"]), 16)
+    h = int(str(public_params["generator_h"]), 16)
+    canonical_g, canonical_h = derive_canonical_generators(n)
+    if (g, h) != (canonical_g, canonical_h):
+        violations.append(
+            "generators are not the canonical hash-to-QR_N derivation from N "
+            "(a substituted pair may have a known discrete-log relation, "
+            "breaking commitment binding)"
+        )
+    return violations

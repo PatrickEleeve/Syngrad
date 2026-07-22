@@ -91,7 +91,7 @@ impl RsaModulus {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "std")]
-fn miller_rabin(n: &BigUint, rounds: u32) -> bool {
+pub(crate) fn miller_rabin(n: &BigUint, rounds: u32) -> bool {
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 

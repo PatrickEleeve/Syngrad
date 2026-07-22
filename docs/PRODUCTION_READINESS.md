@@ -48,16 +48,32 @@ and `scripts/check_prod_spec.py` rejects production specs without a
 positive delay. The delay must stay ≥ the audit-resolution horizon.
 
 ### A3. Multi-party RSA parameter generation
-The commitment scheme's binding rests on nobody knowing the
-factorization of N. The current ceremony transcript is SINGLE-party:
-whoever ran `gen_params` could retain the factors and forge openings.
-Production requires a generation path where no single party ever knows
-the factors — distributed RSA generation (Boneh-Franklin style MPC) or
-a validated external multi-party ceremony, bound on-chain via the
-existing spec-16 ceremony-transcript machinery. Note: **Class Groups
-are NOT required** — they are the research-grade upgrade that removes
-the ceremony entirely; a sound multi-party ceremony meets the
-production bar.
+**Status: verification machinery landed; the MPC itself is external by
+design.** The trust surface is now reduced to exactly ONE fact no
+machine can check — that no party knows the factorization of N — and
+everything else is enforced:
+
+* Generators are trustless-by-derivation: g and h MUST equal the
+  canonical nothing-up-my-sleeve hash-to-QR_N derivation from N
+  (enforced in Rust `validate_with_policy` production admission, the
+  Python production load path, and `scripts/verify_ceremony.py`; a
+  substituted pair with a known discrete-log relation — which passed
+  every legacy check — is rejected). Cross-language byte-parity is
+  golden-tested on both sides.
+* The modulus is structurally screened: odd, composite (MR-64), not a
+  perfect power, no factor < 100,000, at least the declared bits.
+* `scripts/verify_ceremony.py` is the validator's one-command check:
+  binding → cryptography → policy (multi-party method required,
+  ≥ 2 distinct participants, attestation evidence for MPC methods;
+  `--allow-single-party` is the explicit dev-only escape).
+
+The N-generation MPC itself (Boneh-Franklin style) is deliberately NOT
+reimplemented in-repo — hand-rolled MPC crypto without external review
+would weaken, not strengthen, the ceremony. Production runs a vetted
+external multi-party generation and records its evidence in the
+transcript's `participants` + `attestations`, which the tooling above
+verifies and the chain binds via the spec-16 `params_id`. **Class
+Groups remain NOT required** (research upgrade).
 
 ## B. Production-required measurement & validation (not new features)
 

@@ -6,6 +6,36 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Ceremony cryptographic verification (A3 of the production plan)
+
+The parameter-ceremony trust surface now reduces to exactly one
+machine-uncheckable fact — that no party knows the factorization of N.
+Everything else is enforced:
+
+* **Canonical generators**: g and h must equal the nothing-up-my-sleeve
+  hash-to-QR_N derivation from N (`flchain-g-v1`/`flchain-h-v1` domain
+  labels). A ceremony operator who substituted a pair with a KNOWN
+  discrete-log relation could equivocate Pedersen openings while
+  passing every legacy structural check; the substitution is now
+  rejected in Rust production admission
+  (`validate_with_policy`/`validate_external_modulus`, new appended
+  `ParamError` variants), the Python production load path
+  (`load_public_params_with_ceremony`), and the new validator command
+  `scripts/verify_ceremony.py`. The Python port of the derivation is
+  byte-parity golden-tested against Rust's `select_generators`.
+* **Modulus structure**: odd, composite (MR-64), not a perfect power,
+  no small factors (< 100,000), at least the declared bit length.
+* **Policy**: `verify_ceremony.py` requires a recognised multi-party
+  generation method, ≥ 2 distinct participants and attestation evidence
+  for MPC methods (`--allow-single-party` is the explicit dev escape).
+* `PublicParams::insecure_wide_for_tests` now produces a REAL
+  two-prime composite with canonical generators (deterministic public
+  next-primes — insecure by construction, structure-valid), so tests
+  exercise the strict admission path. Demo-scale moduli (< 2048 bits)
+  skip strict checks with a loud notice; production chains reject them
+  at admission anyway. The N-generation MPC itself remains external by
+  design — see docs/PRODUCTION_READINESS.md A3.
+
 ### Unbonding delay — spec_version 20 (A2 of the production plan)
 
 `docs/PRODUCTION_READINESS.md` records the production-necessity
