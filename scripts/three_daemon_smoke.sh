@@ -98,6 +98,12 @@ rm -f "${CHECKPOINT_PATH:-/tmp/flchain_checkpoints}/v2_global_model.json"
 # declare their chain-resolved shard at registration
 # (WorkerRegisterRequest.chain_shard_index) and the aggregator adopts it,
 # so no FLCHAIN_TRUST_WORKER_SHARD escape hatch is needed here.
+# SMOKE_SHARD_RANGES=1 (per-shard phase 2): workers commit only their
+# shard's coordinate window and the aggregator partitions masking groups
+# by shard, scattering each group's mean into the full-length vector.
+if [[ "${SMOKE_SHARD_RANGES:-0}" == "1" ]]; then
+  export FLCHAIN_SHARD_RANGES=1
+fi
 bash "$ROOT_DIR/scripts/local_testnet.sh" up
 
 # 3. Create the V2Sketch task (idempotent: an existing identical task is
@@ -196,6 +202,7 @@ for ((i = 1; i <= WORKERS; i++)); do
     CHAIN_AUTO_SEAL=0 TASK_ID="$TASK_ID" USE_RUST_VSS=1 \
     AGGREGATOR_URL="$AGGREGATOR_URL" WORKER_ID="smoke-worker-$i" \
     LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_GRADIENT_NORM=0.04 \
+    FLCHAIN_SHARD_RANGES="${FLCHAIN_SHARD_RANGES:-0}" \
     MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
     "$PYTHON_BIN" -m flchain_fl.worker
 done

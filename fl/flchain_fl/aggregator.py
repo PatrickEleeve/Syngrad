@@ -785,7 +785,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         "active": request.capability.active,
                     },
                 )
-            peer_ids = [worker_id for worker_id in workers if worker_id != request.worker_id]
+            peer_ids = self._group_peers_locked(workers, request.worker_id)
             shard = self._shard_for_assignment(
                 declared_shard if declared_shard is not None else assignment_index
             )
@@ -896,17 +896,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 keys = self._public_keys_by_epoch.get(request.epoch, {})
                 if request.worker_id not in keys:
                     context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker DH key share is missing")
+                group = set(self._group_peers_locked(workers, request.worker_id))
                 missing_peer_keys = sorted(
-                    worker_id
-                    for worker_id in workers
-                    if worker_id != request.worker_id and worker_id not in keys
+                    worker_id for worker_id in group if worker_id not in keys
                 )
                 if missing_peer_keys:
                     context.abort(
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"peer DH key shares are missing: {', '.join(missing_peer_keys)}",
                     )
-                expected_commitment_peers = {worker_id for worker_id in workers if worker_id != request.worker_id}
+                expected_commitment_peers = set(group)
                 submitted_commitment_peers = set(request.unmask_commitments)
                 missing_commitments = sorted(expected_commitment_peers - submitted_commitment_peers)
                 unexpected_commitments = sorted(submitted_commitment_peers - expected_commitment_peers)
@@ -1555,27 +1554,56 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # the hash it precommitted with chunk 0) before reducing. The whole
         # step runs on uint64 residues (numpy when available) — this is the
         # streaming path that keeps ~10M-coordinate rounds practical.
-        reveal_streams: list[bytes] = []
-        for survivor in sorted(survivors):
-            for dropped_id in sorted(dropped):
-                stream = reveals.get((survivor, dropped_id))
-                if stream is None:
-                    context.abort(
-                        grpc.StatusCode.FAILED_PRECONDITION,
-                        f"missing unmask stream reveal: {survivor} vs {dropped_id}",
-                    )
-                if len(stream) != vector_length * self._v2_int_bytes:
-                    context.abort(
-                        grpc.StatusCode.INVALID_ARGUMENT,
-                        f"unmask stream length mismatch: {survivor} vs {dropped_id}",
-                    )
-                reveal_streams.append(stream)
-        aggregate = aggregate_masked_vectors(
-            list(masked_vectors.values()),
-            reveal_streams,
-            vector_length=vector_length,
-            int_bytes=self._v2_int_bytes,
-        )
+        # Per-shard masking groups (phase 2): masks cancel WITHIN a shard
+        # group, so unmasking runs per group; workers never masked (and never
+        # reveal) across groups. Legacy single-group rounds keep one group.
+        if self._shard_partitioned():
+            group_of = {
+                worker_id: int(chunks_by_worker[worker_id][0]["shard_index"])
+                for worker_id in sorted(survivors) + sorted(dropped)
+                if chunks_by_worker.get(worker_id)
+            }
+        else:
+            group_of = {
+                worker_id: 0 for worker_id in sorted(survivors) + sorted(dropped)
+            }
+        groups: dict[int, list[str]] = {}
+        for worker_id in sorted(survivors):
+            groups.setdefault(group_of.get(worker_id, 0), []).append(worker_id)
+
+        group_aggregates: dict[int, list[int]] = {}
+        for shard, members in sorted(groups.items()):
+            reveal_streams: list[bytes] = []
+            for survivor in members:
+                for dropped_id in sorted(dropped):
+                    if group_of.get(dropped_id, 0) != shard:
+                        continue  # never masked across groups: nothing to reveal
+                    stream = reveals.get((survivor, dropped_id))
+                    if stream is None:
+                        context.abort(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"missing unmask stream reveal: {survivor} vs {dropped_id}",
+                        )
+                    if len(stream) != vector_length * self._v2_int_bytes:
+                        context.abort(
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            f"unmask stream length mismatch: {survivor} vs {dropped_id}",
+                        )
+                    reveal_streams.append(stream)
+            group_aggregates[shard] = aggregate_masked_vectors(
+                [masked_vectors[worker_id] for worker_id in members],
+                reveal_streams,
+                vector_length=vector_length,
+                int_bytes=self._v2_int_bytes,
+            )
+        # The whole-round aggregate (for the sketch audit and the on-chain
+        # anchor) is the elementwise sum of the group aggregates — each
+        # group's masks cancelled internally, so each group aggregate is
+        # that group's TRUE sum.
+        aggregate = [
+            sum(group_aggregates[shard][i] for shard in group_aggregates)
+            for i in range(vector_length)
+        ]
 
         # 3. Sketch audit: at the shared-seed coordinates, the sum of the
         # workers' Merkle-verified opened values must equal the unmasked
@@ -1595,57 +1623,37 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "with the committed vectors",
             )
 
-        # 4. FedAvg: dequantized mean delta, folded into the global model.
+        # 4. FedAvg: dequantized mean delta(s), folded into the global model.
         n = len(masked_vectors)
         scale = float(n * (1 << self._v2_quantization_bits))
         mean_delta = [v / scale for v in aggregate]
 
-        # M6 shard coordinate ranges (FLCHAIN_SHARD_RANGES=1): when every
-        # survivor of this round committed the SAME shard's fixed coordinate
-        # window, the mean delta is scattered into that window of the
-        # full-length global vector (window start = shard_index * slice
-        # width; slice width = ceil(full_len / num_shards)). Rounds mixing
-        # different shard windows under one masking group cannot be
-        # separated (pairwise masks only cancel over the full survivor sum)
-        # — per-shard masking groups / per-shard rounds are the M6
-        # follow-up; such rounds keep the legacy whole-vector fold.
-        shard_indices = {
-            chunks_by_worker[worker_id][0]["shard_index"]
-            for worker_id in sorted(survivors)
-            if chunks_by_worker.get(worker_id)
-        }
+        # M6 shard coordinate ranges (FLCHAIN_SHARD_RANGES=1). With
+        # per-shard masking groups (phase 2 of docs/PER_SHARD_ROUNDS.md),
+        # EACH group's aggregate is that shard window's true sum, so a round
+        # may carry SEVERAL windows: each group's own FedAvg mean (over that
+        # group's member count) scatters into its window of the full-length
+        # global vector. The phase-1 mixed-window rejection is superseded —
+        # cross-group mask pollution can no longer happen (groups never
+        # masked against each other), and any residual inconsistency is
+        # caught by the sketch audit above.
         num_shards = max(1, len(self.public_params.crt_primes))
-        fold_delta = mean_delta
-        try:
-            scatter_shard, tracked_length, fold_offset = _resolve_shard_fold(
-                shard_indices,
-                num_shards,
-                vector_length,
-                shard_ranges=os.getenv("FLCHAIN_SHARD_RANGES", "0") == "1",
-                declared_full=int(os.getenv("AGGREGATOR_FULL_VECTOR_LENGTH", "0")),
-            )
-        except MixedShardRoundError:
-            # Folding different shard windows under ONE masking group would
-            # scatter garbage into the global model (masks only cancel over
-            # the full survivor sum). Refuse loudly; the round times out and
-            # rotates. Per-shard rounds (docs/PER_SHARD_ROUNDS.md) are the
-            # real fix.
-            print(
-                json.dumps(
-                    {
-                        "event": "shard_mixed_round_rejected",
-                        "task_id": key[0],
-                        "epoch": key[1],
-                        "shard_indices": sorted(int(s) for s in shard_indices),
-                    }
-                ),
-                flush=True,
-            )
-            context.abort(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                "round mixes shard windows; per-shard rounds are required "
-                "(see docs/PER_SHARD_ROUNDS.md)",
-            )
+        if self._shard_partitioned():
+            declared_full = int(os.getenv("AGGREGATOR_FULL_VECTOR_LENGTH", "0"))
+            tracked_length = declared_full or vector_length * num_shards
+            folds = [
+                (
+                    shard * vector_length,
+                    [
+                        v / float(len(members) * (1 << self._v2_quantization_bits))
+                        for v in group_aggregates[shard]
+                    ],
+                )
+                for shard, members in sorted(groups.items())
+            ]
+        else:
+            tracked_length = vector_length
+            folds = [(0, mean_delta)]
 
         if self._global_model is None:
             self._global_model = {
@@ -1659,11 +1667,12 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "vector length does not match the tracked global model",
             )
         delta = self._global_model["delta"]
-        for offset, step in enumerate(fold_delta):
-            index = fold_offset + offset
-            if index >= tracked_length:
-                break  # zero-padding of the last shard's window
-            delta[index] += step
+        for fold_offset, fold_delta in folds:
+            for offset, step in enumerate(fold_delta):
+                index = fold_offset + offset
+                if index >= tracked_length:
+                    break  # zero-padding of the last shard's window
+                delta[index] += step
         self._global_model["rounds"] += 1
         self._persist_global_model_locked()
 
@@ -1776,10 +1785,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     flush=True,
                 )
             keys[request.worker_id] = request.dh_public_key
+            # Per-shard masking groups (phase 2): a worker only ever sees —
+            # and therefore only ever masks against — its own shard group's
+            # keys, so each group's pairwise masks cancel independently.
+            group = set(self._group_peers_locked(workers, request.worker_id))
             peer_keys = {
                 worker_id: public_key
                 for worker_id, public_key in keys.items()
-                if worker_id != request.worker_id
+                if worker_id != request.worker_id and worker_id in group
             }
 
         return worker_pb2.KeyShareResponse(
@@ -2077,6 +2090,30 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if declared is not None:
             return int(declared)
         return self._expected_shard_index(worker_record.assignment_index)
+
+    def _shard_partitioned(self) -> bool:
+        """Whether masking groups are partitioned by shard (per-shard rounds
+        phase 2, docs/PER_SHARD_ROUNDS.md): shard-range mode with more than
+        one shard. Masks then cancel WITHIN a shard group, which is exactly
+        the per-window sum the scatter fold needs — and what makes rounds
+        with several shard windows aggregatable at all."""
+        return (
+            os.getenv("FLCHAIN_SHARD_RANGES", "0") == "1"
+            and len(self.public_params.crt_primes) > 1
+        )
+
+    def _group_peers_locked(self, workers: dict, worker_id: str) -> list[str]:
+        """The worker ids this worker exchanges keys / masks with: everyone
+        in the epoch (legacy), or only SAME-shard workers when partitioned."""
+        record = workers.get(worker_id)
+        if record is None or not self._shard_partitioned():
+            return [w for w in workers if w != worker_id]
+        own = self._expected_shard_for(record)
+        return [
+            w
+            for w, r in workers.items()
+            if w != worker_id and self._expected_shard_for(r) == own
+        ]
 
     def _shard_index_acceptable(self, claimed: int, worker_record) -> bool:
         """Whether a worker-declared shard index passes coordination checks.

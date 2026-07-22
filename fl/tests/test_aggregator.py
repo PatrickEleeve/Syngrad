@@ -532,3 +532,41 @@ def test_resolve_shard_fold_legacy_whole_vector_paths():
         10,
         0,
     )
+
+
+def test_masking_peers_scoped_to_shard_group(monkeypatch):
+    # Per-shard phase 2 (docs/PER_SHARD_ROUNDS.md): with shard ranges on,
+    # a worker only ever SEES its own shard group's peers/keys, so pairwise
+    # masks cancel within each group and multi-window rounds aggregate.
+    pytest.importorskip("grpc")
+    from flchain_fl.proto import worker_pb2
+
+    monkeypatch.setenv("FLCHAIN_SHARD_RANGES", "1")
+    service = AggregatorWorkerService()
+    for worker_id, shard in (("w-a0", 0), ("w-b0", 0), ("w-c1", 1), ("w-d1", 1)):
+        _register(service, worker_id, 1, shard=shard)
+
+    # Register response peer lists: same-group only.
+    response = _register(service, "w-a0", 1, shard=0)
+    assert list(response.peer_worker_ids) == ["w-b0"]
+
+    # ShareKey responses: only same-group keys are ever visible.
+    for worker_id in ("w-a0", "w-b0", "w-c1", "w-d1"):
+        service.ShareKey(
+            worker_pb2.KeyShareRequest(
+                worker_id=worker_id, epoch=1, dh_public_key=worker_id.encode() * 8
+            ),
+            _FakeContext(),
+        )
+    keys = service.ShareKey(
+        worker_pb2.KeyShareRequest(
+            worker_id="w-a0", epoch=1, dh_public_key=b"w-a0" * 8
+        ),
+        _FakeContext(),
+    )
+    assert set(keys.peer_public_keys) == {"w-b0"}
+
+    # Without shard ranges the legacy full-epoch peer set is unchanged.
+    monkeypatch.setenv("FLCHAIN_SHARD_RANGES", "0")
+    legacy = _register(service, "w-a0", 1, shard=0)
+    assert set(legacy.peer_worker_ids) == {"w-b0", "w-c1", "w-d1"}
