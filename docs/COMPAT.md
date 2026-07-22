@@ -3,7 +3,7 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **19** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **20** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -36,7 +36,22 @@ changes an interface listed here must update this file in the same commit.**
   `pallet_aggregation::weights::WeightInfo` (hand-tuned conservative
   bounds with real ref_time + proof-size; `submit_openings` scales per
   opening). No call-index or layout change — only dispatch weights/fees
-  differ, so spec-18 clients interoperate)
+  differ, so spec-18 clients interoperate,
+  20 = unbonding delay (A2 of docs/PRODUCTION_READINESS.md):
+  task-registry gained the genesis-configurable `UnbondingDelay` storage
+  (default `DefaultUnbondingDelayBlocks` = 0 → instant unreserve, the
+  pre-spec-20 behaviour), `PendingWorkerUnbonds`/`PendingAggregatorUnbonds`
+  maps, NEW calls `claim_unbonded_worker` (idx 11), `unbond_aggregator`
+  (idx 12), `claim_unbonded_aggregator` (idx 13), appended
+  `WorkerUnbonding`/`WorkerUnbonded`/`AggregatorUnbonding`/
+  `AggregatorUnbonded` events and `NoPendingUnbond`/`UnbondingDelayActive`/
+  `UnbondAlreadyPending` errors. With a non-zero delay,
+  `deregister_worker` parks the bond (still slashable) instead of
+  unreserving, and re-register/re-bond cancels a pending unbond.
+  Additive (new indices, appended variants) — spec-19 clients
+  interoperate; production genesis must set
+  `taskRegistry.unbondingDelayBlocks > 0` (checked by
+  `scripts/check_prod_spec.py`))
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
@@ -67,10 +82,13 @@ changes an interface listed here must update this file in the same commit.**
 | 3 | `assign_task(task_id)` | task creator or Root |
 | 4 | `complete_task(task_id)` | task creator or Root |
 | 5 | `auto_assign_epoch_tasks(epoch, max_tasks)` | any signed / Root (bounded crank) |
-| 6 | `deregister_worker()` | signed (no unbonding delay yet — M1 adds one for validators; worker delay is future work) |
+| 6 | `deregister_worker()` | signed. **Spec 20**: with a non-zero `UnbondingDelay` the bond stays reserved (slashable) until `claim_unbonded_worker`; delay 0 keeps the legacy instant unreserve |
 | 7 | `bond_aggregator(endpoint: Option<Vec<u8>>)` | signed (reserves `MinAggregatorBond` under `AGGREGATOR_RESERVE_ID = b"flaggreg"`, joins ordered `AggregatorList`). **Spec 13**: gained the optional advertised endpoint (≤ `MAX_AGGREGATOR_ENDPOINT_LEN = 128` bytes; SCALE layout change — old encoders must append `0x00`) |
 | 8–9 | **removed in spec 11** (`record_round`, `rotate_aggregator` → Aggregation pallet; indices retired, not reused) |
 | 10 | `set_aggregator_endpoint(endpoint)` | **new in spec 13** — bonded aggregator; writes `AggregatorEndpoints` (M4 endpoint discovery: workers resolve the round leader's gRPC endpoint from chain, `AGGREGATOR_URL` becomes the fallback) |
+| 11 | `claim_unbonded_worker()` | **new in spec 20** — releases a matured worker unbond (whatever slashing left of the reserve) |
+| 12 | `unbond_aggregator()` | **new in spec 20** — leaves `AggregatorList` + endpoint discovery immediately; bond parks (slashable) for the delay, or releases instantly at delay 0 |
+| 13 | `claim_unbonded_aggregator()` | **new in spec 20** — releases a matured aggregator unbond and removes the bond record |
 
 Spec 13 storage/helpers: `AggregatorEndpoints: AccountId -> BoundedVec<u8, 128>`;
 `Pallet::slash_aggregator_bond(who, bps)` (slashes the `AGGREGATOR_RESERVE_ID`

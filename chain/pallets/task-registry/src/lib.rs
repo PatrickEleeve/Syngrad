@@ -134,6 +134,16 @@ pub mod pallet {
         #[pallet::constant]
         type MinAggregatorBond: Get<super::BalanceOf<Self>>;
 
+        /// Default unbonding delay (blocks) between deregistration/unbond
+        /// and the bond becoming claimable. Genesis-overridable via
+        /// [`UnbondingDelay`]. MUST exceed the probabilistic-audit
+        /// resolution horizon on production chains — otherwise a cheating
+        /// worker exits with its full bond before the audit that would
+        /// slash it lands. Zero (dev default) preserves the legacy
+        /// instant-unreserve behaviour.
+        #[pallet::constant]
+        type DefaultUnbondingDelayBlocks: Get<BlockNumberFor<Self>>;
+
         /// Maximum length of a checkpoint content id. Consumed by the
         /// flchain-aggregation pallet (its `Config` supertraits this one)
         /// for the aggregate-proposal / canonical-checkpoint CID bound.
@@ -243,6 +253,66 @@ pub mod pallet {
         BoundedVec<u8, ConstU32<{ super::MAX_AGGREGATOR_ENDPOINT_LEN }>>,
     >;
 
+    #[pallet::type_value]
+    pub fn DefaultUnbondingDelay<T: Config>() -> BlockNumberFor<T> {
+        T::DefaultUnbondingDelayBlocks::get()
+    }
+
+    /// Unbonding delay in blocks (A2 of docs/PRODUCTION_READINESS.md).
+    /// Genesis-configurable so one runtime serves both a permissive devnet
+    /// (0 = instant unreserve, the pre-spec-20 behaviour) and a strict
+    /// production chain (days-scale delay covering the audit horizon) —
+    /// the same pattern as aggregation's `AllowUnattested`.
+    #[pallet::storage]
+    #[pallet::getter(fn unbonding_delay_blocks)]
+    pub type UnbondingDelay<T: Config> =
+        StorageValue<_, BlockNumberFor<T>, ValueQuery, DefaultUnbondingDelay<T>>;
+
+    /// Deregistered workers waiting out the unbonding delay: account ->
+    /// first block at which `claim_unbonded_worker` may release the
+    /// remaining `WORKER_RESERVE_ID` reserve. The reserve stays slashable
+    /// for the whole window.
+    #[pallet::storage]
+    #[pallet::getter(fn pending_worker_unbonds)]
+    pub type PendingWorkerUnbonds<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>, OptionQuery>;
+
+    /// Unbonding aggregators: account -> first block at which
+    /// `claim_unbonded_aggregator` may release the remaining
+    /// `AGGREGATOR_RESERVE_ID` reserve. The `AggregatorBonds` record stays
+    /// until the claim so aggregation-pallet slashes still land.
+    #[pallet::storage]
+    #[pallet::getter(fn pending_aggregator_unbonds)]
+    pub type PendingAggregatorUnbonds<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>, OptionQuery>;
+
+    #[pallet::genesis_config]
+    pub struct GenesisConfig<T: Config> {
+        /// Unbonding delay in blocks. Dev/local chain specs may set 0
+        /// (instant unreserve); production genesis MUST set a delay
+        /// exceeding the audit horizon (validated by
+        /// `scripts/check_prod_spec.py`).
+        pub unbonding_delay_blocks: BlockNumberFor<T>,
+        #[serde(skip)]
+        pub _config: core::marker::PhantomData<T>,
+    }
+
+    impl<T: Config> Default for GenesisConfig<T> {
+        fn default() -> Self {
+            Self {
+                unbonding_delay_blocks: T::DefaultUnbondingDelayBlocks::get(),
+                _config: Default::default(),
+            }
+        }
+    }
+
+    #[pallet::genesis_build]
+    impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
+        fn build(&self) {
+            UnbondingDelay::<T>::put(self.unbonding_delay_blocks);
+        }
+    }
+
     /// Account that created (and funded) each task. Task-lifecycle calls
     /// (`assign_task`, `complete_task`) accept this account or Root.
     #[pallet::storage]
@@ -327,6 +397,28 @@ pub mod pallet {
         ExperimentalTaskProfile {
             task_id: TaskId,
         },
+        /// A worker deregistered on a delayed chain: the bond stays
+        /// reserved (and slashable) until `release_at`.
+        WorkerUnbonding {
+            account: T::AccountId,
+            release_at: BlockNumberFor<T>,
+        },
+        /// A matured worker unbond released the remaining reserve.
+        WorkerUnbonded {
+            account: T::AccountId,
+            amount: super::BalanceOf<T>,
+        },
+        /// An aggregator started unbonding (leaves leader election now,
+        /// bond claimable at `release_at`).
+        AggregatorUnbonding {
+            account: T::AccountId,
+            release_at: BlockNumberFor<T>,
+        },
+        /// A matured aggregator unbond released the remaining reserve.
+        AggregatorUnbonded {
+            account: T::AccountId,
+            amount: super::BalanceOf<T>,
+        },
     }
 
     #[pallet::error]
@@ -365,6 +457,12 @@ pub mod pallet {
         EndpointTooLong,
         /// The caller holds no aggregator bond.
         NotBondedAggregator,
+        /// No matured or pending unbond exists for the caller.
+        NoPendingUnbond,
+        /// The unbonding delay has not elapsed yet.
+        UnbondingDelayActive,
+        /// The aggregator is already waiting out the unbonding delay.
+        UnbondAlreadyPending,
     }
 
     #[pallet::call]
@@ -383,14 +481,25 @@ pub mod pallet {
             ensure!(max_concurrent_shards > 0, Error::<T>::InvalidShardCapacity);
 
             // Reserve the registration bond (idempotent: only on first
-            // registration, when no capabilities record exists yet).
+            // registration, when no capabilities record exists yet). A
+            // re-registration during a pending unbond CANCELS the unbond —
+            // the reserve never left, so only a shortfall (post-slash) is
+            // topped up.
             if !WorkerCapabilities::<T>::contains_key(&who) {
-                <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
-                    &WORKER_RESERVE_ID,
-                    &who,
-                    T::MinWorkerBond::get(),
-                )
-                .map_err(|_| Error::<T>::InsufficientBond)?;
+                let pending = PendingWorkerUnbonds::<T>::take(&who).is_some();
+                let held = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                    T::AccountId,
+                >>::reserved_balance_named(&WORKER_RESERVE_ID, &who);
+                let target = T::MinWorkerBond::get();
+                if held < target {
+                    <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
+                        &WORKER_RESERVE_ID,
+                        &who,
+                        target.saturating_sub(held),
+                    )
+                    .map_err(|_| Error::<T>::InsufficientBond)?;
+                }
+                let _ = pending; // cancelled above; nothing else to restore
             }
 
             ActiveWorkers::<T>::try_mutate(|workers| -> DispatchResult {
@@ -607,13 +716,14 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Deregister the caller and return any remaining registration bond.
-        ///
-        /// NOTE: this unreserves immediately. Production deployments should gate
-        /// deregistration behind an unbonding delay and a "no pending audits"
-        /// check so a worker cannot dodge a pending slash by unbonding first;
-        /// that cooldown is future operational work. The bond that remains here
-        /// is whatever the rewards pallet has not already slashed.
+        /// Deregister the caller. With a zero [`UnbondingDelay`] (dev
+        /// chains) the remaining bond unreserves immediately (pre-spec-20
+        /// behaviour). With a non-zero delay (production) the worker leaves
+        /// active service NOW but the bond stays reserved — and slashable
+        /// by late-landing audits — until `claim_unbonded_worker` after the
+        /// delay. This closes the "cheat, then exit before the
+        /// probabilistic audit resolves" escape (A2 of
+        /// docs/PRODUCTION_READINESS.md).
         #[pallet::call_index(6)]
         #[pallet::weight(Weight::from_parts(40_000, 0))]
         pub fn deregister_worker(origin: OriginFor<T>) -> DispatchResult {
@@ -629,14 +739,128 @@ pub mod pallet {
                 }
             });
             WorkerCapabilities::<T>::remove(&who);
+
+            let delay = UnbondingDelay::<T>::get();
+            if delay.is_zero() {
+                let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                    T::AccountId,
+                >>::reserved_balance_named(&WORKER_RESERVE_ID, &who);
+                let _ = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                    T::AccountId,
+                >>::unreserve_named(&WORKER_RESERVE_ID, &who, reserved);
+                Self::deposit_event(Event::WorkerDeregistered { account: who });
+            } else {
+                let release_at = frame_system::Pallet::<T>::block_number().saturating_add(delay);
+                PendingWorkerUnbonds::<T>::insert(&who, release_at);
+                Self::deposit_event(Event::WorkerUnbonding {
+                    account: who,
+                    release_at,
+                });
+            }
+            Ok(())
+        }
+
+        /// Release a matured worker unbond: unreserves whatever the audit /
+        /// slashing paths left of the `WORKER_RESERVE_ID` reserve.
+        #[pallet::call_index(11)]
+        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        pub fn claim_unbonded_worker(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let release_at =
+                PendingWorkerUnbonds::<T>::get(&who).ok_or(Error::<T>::NoPendingUnbond)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= release_at,
+                Error::<T>::UnbondingDelayActive
+            );
+            PendingWorkerUnbonds::<T>::remove(&who);
             let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
                 T::AccountId,
             >>::reserved_balance_named(&WORKER_RESERVE_ID, &who);
             let _ = <T::Currency as frame_support::traits::NamedReservableCurrency<
                 T::AccountId,
             >>::unreserve_named(&WORKER_RESERVE_ID, &who, reserved);
+            Self::deposit_event(Event::WorkerUnbonded {
+                account: who,
+                amount: reserved,
+            });
+            Ok(())
+        }
 
-            Self::deposit_event(Event::WorkerDeregistered { account: who });
+        /// Start unbonding the caller's aggregator bond: leaves the
+        /// leader-election registry (and endpoint discovery) immediately;
+        /// the bond stays reserved — and slashable by the aggregation
+        /// pallet — until `claim_unbonded_aggregator` after the delay.
+        /// With a zero delay (dev chains) the bond releases immediately.
+        #[pallet::call_index(12)]
+        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        pub fn unbond_aggregator(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(
+                AggregatorBonds::<T>::contains_key(&who),
+                Error::<T>::NotBondedAggregator
+            );
+            ensure!(
+                !PendingAggregatorUnbonds::<T>::contains_key(&who),
+                Error::<T>::UnbondAlreadyPending
+            );
+
+            AggregatorList::<T>::mutate(|list| {
+                if let Some(index) = list.iter().position(|entry| entry == &who) {
+                    list.remove(index);
+                }
+            });
+            AggregatorEndpoints::<T>::remove(&who);
+
+            let delay = UnbondingDelay::<T>::get();
+            if delay.is_zero() {
+                AggregatorBonds::<T>::remove(&who);
+                let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                    T::AccountId,
+                >>::reserved_balance_named(
+                    &AGGREGATOR_RESERVE_ID, &who
+                );
+                let _ = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                    T::AccountId,
+                >>::unreserve_named(&AGGREGATOR_RESERVE_ID, &who, reserved);
+                Self::deposit_event(Event::AggregatorUnbonded {
+                    account: who,
+                    amount: reserved,
+                });
+            } else {
+                let release_at = frame_system::Pallet::<T>::block_number().saturating_add(delay);
+                PendingAggregatorUnbonds::<T>::insert(&who, release_at);
+                Self::deposit_event(Event::AggregatorUnbonding {
+                    account: who,
+                    release_at,
+                });
+            }
+            Ok(())
+        }
+
+        /// Release a matured aggregator unbond: removes the bond record and
+        /// unreserves whatever slashing left of the reserve.
+        #[pallet::call_index(13)]
+        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        pub fn claim_unbonded_aggregator(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let release_at =
+                PendingAggregatorUnbonds::<T>::get(&who).ok_or(Error::<T>::NoPendingUnbond)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= release_at,
+                Error::<T>::UnbondingDelayActive
+            );
+            PendingAggregatorUnbonds::<T>::remove(&who);
+            AggregatorBonds::<T>::remove(&who);
+            let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&AGGREGATOR_RESERVE_ID, &who);
+            let _ = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::unreserve_named(&AGGREGATOR_RESERVE_ID, &who, reserved);
+            Self::deposit_event(Event::AggregatorUnbonded {
+                account: who,
+                amount: reserved,
+            });
             Ok(())
         }
 
@@ -651,8 +875,13 @@ pub mod pallet {
         #[pallet::weight(Weight::from_parts(20_000, 0))]
         pub fn bond_aggregator(origin: OriginFor<T>, endpoint: Option<Vec<u8>>) -> DispatchResult {
             let who = ensure_signed(origin)?;
+            // A bonded aggregator may not double-bond — EXCEPT one waiting
+            // out the unbonding delay, whose re-bond cancels the unbond
+            // (the reserve never left; only a post-slash shortfall is
+            // topped up below).
+            let rebonding = PendingAggregatorUnbonds::<T>::take(&who).is_some();
             ensure!(
-                !AggregatorBonds::<T>::contains_key(&who),
+                rebonding || !AggregatorBonds::<T>::contains_key(&who),
                 Error::<T>::AggregatorAlreadyBonded
             );
             let bounded_endpoint = endpoint
@@ -664,12 +893,17 @@ pub mod pallet {
                 })
                 .transpose()?;
             let bond = T::MinAggregatorBond::get();
-            <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
-                &AGGREGATOR_RESERVE_ID,
-                &who,
-                bond,
-            )
-            .map_err(|_| Error::<T>::InsufficientBond)?;
+            let held = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&AGGREGATOR_RESERVE_ID, &who);
+            if held < bond {
+                <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
+                    &AGGREGATOR_RESERVE_ID,
+                    &who,
+                    bond.saturating_sub(held),
+                )
+                .map_err(|_| Error::<T>::InsufficientBond)?;
+            }
             AggregatorList::<T>::try_mutate(|list| -> DispatchResult {
                 list.try_push(who.clone())
                     .map_err(|_| Error::<T>::TooManyAggregators)?;

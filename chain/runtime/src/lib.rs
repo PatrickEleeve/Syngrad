@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 19,
+    spec_version: 20,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -309,6 +309,7 @@ impl pallet_task_registry::Config for Runtime {
     type MinWorkerBond = ConstU128<1_000>;
     // Aggregator bond backing on-chain round records (AGGREGATOR_RESERVE_ID).
     type MinAggregatorBond = ConstU128<5_000>;
+    type DefaultUnbondingDelayBlocks = ConstU64<0>;
     type MaxCheckpointCidLen = ConstU32<96>;
     // Task creators must escrow at least this reward budget (TASK_RESERVE_ID);
     // worker rewards are drawn from it, so tasks fund the rewards they emit.

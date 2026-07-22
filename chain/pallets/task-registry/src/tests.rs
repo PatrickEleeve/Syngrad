@@ -46,6 +46,7 @@ impl crate::Config for Test {
     type Currency = Balances;
     type MinWorkerBond = ConstU128<1_000>;
     type MinAggregatorBond = ConstU128<5_000>;
+    type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
     type MaxCheckpointCidLen = ConstU32<96>;
     type MinTaskRewardBudget = ConstU128<10_000>;
     type MaxAggregators = ConstU32<8>;
@@ -988,5 +989,229 @@ fn task_profile_defaults_and_experimental_profile_is_stored_and_flagged() {
                     })
                 ))
         );
+    });
+}
+
+// === Unbonding delay (A2 of docs/PRODUCTION_READINESS.md) =================
+
+fn named_worker_reserve(who: u64) -> u128 {
+    <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<u64>>::reserved_balance_named(
+        &crate::WORKER_RESERVE_ID,
+        &who,
+    )
+}
+
+fn named_aggregator_reserve(who: u64) -> u128 {
+    <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<u64>>::reserved_balance_named(
+        &crate::AGGREGATOR_RESERVE_ID,
+        &who,
+    )
+}
+
+#[test]
+fn zero_delay_deregistration_unreserves_immediately() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        assert!(named_worker_reserve(1) > 0);
+        // UnbondingDelay defaults to DefaultUnbondingDelayBlocks = 0.
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        assert_eq!(named_worker_reserve(1), 0);
+        assert!(crate::PendingWorkerUnbonds::<Test>::get(1).is_none());
+    });
+}
+
+#[test]
+fn delayed_deregistration_keeps_bond_reserved_until_claim() {
+    new_test_ext().execute_with(|| {
+        frame_system::Pallet::<Test>::set_block_number(10);
+        crate::UnbondingDelay::<Test>::put(100u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(1);
+        assert!(bond > 0);
+
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        // Out of active service immediately...
+        assert!(!crate::WorkerCapabilities::<Test>::contains_key(1));
+        // ...but the bond is STILL reserved (and thus still slashable).
+        assert_eq!(named_worker_reserve(1), bond);
+        assert_eq!(crate::PendingWorkerUnbonds::<Test>::get(1), Some(110));
+
+        // Early claim is rejected.
+        frame_system::Pallet::<Test>::set_block_number(109);
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(1)),
+            crate::Error::<Test>::UnbondingDelayActive
+        );
+
+        // Matured claim releases whatever slashing left.
+        frame_system::Pallet::<Test>::set_block_number(110);
+        assert_ok!(TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(
+            1
+        )));
+        assert_eq!(named_worker_reserve(1), 0);
+        assert!(crate::PendingWorkerUnbonds::<Test>::get(1).is_none());
+        // No double-claim.
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(1)),
+            crate::Error::<Test>::NoPendingUnbond
+        );
+    });
+}
+
+#[test]
+fn slash_during_unbonding_window_reduces_the_claim() {
+    new_test_ext().execute_with(|| {
+        crate::UnbondingDelay::<Test>::put(50u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(2),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(2);
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(2)));
+
+        // A late-landing audit slashes the still-reserved bond mid-window —
+        // the exact scenario instant unreserve made impossible to enforce.
+        let slashed = bond / 2;
+        let (_imbalance, _remainder) =
+            <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+                u64,
+            >>::slash_reserved_named(&crate::WORKER_RESERVE_ID, &2, slashed);
+        assert_eq!(named_worker_reserve(2), bond - slashed);
+
+        frame_system::Pallet::<Test>::set_block_number(51);
+        let free_before = pallet_balances::Pallet::<Test>::free_balance(2);
+        assert_ok!(TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(
+            2
+        )));
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::free_balance(2),
+            free_before + (bond - slashed)
+        );
+    });
+}
+
+#[test]
+fn reregistration_during_unbonding_cancels_the_pending_unbond() {
+    new_test_ext().execute_with(|| {
+        crate::UnbondingDelay::<Test>::put(50u64);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(3),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        let bond = named_worker_reserve(3);
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(3)));
+        assert!(crate::PendingWorkerUnbonds::<Test>::get(3).is_some());
+
+        // Re-register: the pending unbond is cancelled, the SAME reserve is
+        // kept (no double-reserve).
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(3),
+            80,
+            5_000,
+            9_000,
+            2
+        ));
+        assert!(crate::PendingWorkerUnbonds::<Test>::get(3).is_none());
+        assert_eq!(named_worker_reserve(3), bond);
+        assert_noop!(
+            TaskRegistry::claim_unbonded_worker(RuntimeOrigin::signed(3)),
+            crate::Error::<Test>::NoPendingUnbond
+        );
+    });
+}
+
+#[test]
+fn aggregator_unbond_leaves_election_now_and_releases_after_delay() {
+    new_test_ext().execute_with(|| {
+        crate::UnbondingDelay::<Test>::put(40u64);
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(9),
+            Some(b"agg:8080".to_vec())
+        ));
+        let bond = named_aggregator_reserve(9);
+        assert!(bond > 0);
+        assert!(crate::AggregatorList::<Test>::get().contains(&9));
+
+        assert_ok!(TaskRegistry::unbond_aggregator(RuntimeOrigin::signed(9)));
+        // Out of leader election and endpoint discovery immediately...
+        assert!(!crate::AggregatorList::<Test>::get().contains(&9));
+        assert!(crate::AggregatorEndpoints::<Test>::get(9).is_none());
+        // ...bond record + reserve stay slashable through the window.
+        assert!(crate::AggregatorBonds::<Test>::contains_key(9));
+        assert_eq!(named_aggregator_reserve(9), bond);
+        assert_noop!(
+            TaskRegistry::unbond_aggregator(RuntimeOrigin::signed(9)),
+            crate::Error::<Test>::UnbondAlreadyPending
+        );
+
+        assert_noop!(
+            TaskRegistry::claim_unbonded_aggregator(RuntimeOrigin::signed(9)),
+            crate::Error::<Test>::UnbondingDelayActive
+        );
+        frame_system::Pallet::<Test>::set_block_number(40);
+        assert_ok!(TaskRegistry::claim_unbonded_aggregator(
+            RuntimeOrigin::signed(9)
+        ));
+        assert_eq!(named_aggregator_reserve(9), 0);
+        assert!(!crate::AggregatorBonds::<Test>::contains_key(9));
+    });
+}
+
+#[test]
+fn aggregator_rebond_during_unbonding_cancels_and_rejoins() {
+    new_test_ext().execute_with(|| {
+        crate::UnbondingDelay::<Test>::put(40u64);
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(9),
+            None
+        ));
+        let bond = named_aggregator_reserve(9);
+        assert_ok!(TaskRegistry::unbond_aggregator(RuntimeOrigin::signed(9)));
+
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(9),
+            None
+        ));
+        assert!(crate::AggregatorList::<Test>::get().contains(&9));
+        assert!(crate::PendingAggregatorUnbonds::<Test>::get(9).is_none());
+        // Reserve unchanged — no double-bond.
+        assert_eq!(named_aggregator_reserve(9), bond);
+        // A bonded (non-unbonding) aggregator still cannot double-bond.
+        assert_noop!(
+            TaskRegistry::bond_aggregator(RuntimeOrigin::signed(9), None),
+            crate::Error::<Test>::AggregatorAlreadyBonded
+        );
+    });
+}
+
+#[test]
+fn zero_delay_aggregator_unbond_releases_immediately() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(9),
+            None
+        ));
+        assert_ok!(TaskRegistry::unbond_aggregator(RuntimeOrigin::signed(9)));
+        assert_eq!(named_aggregator_reserve(9), 0);
+        assert!(!crate::AggregatorBonds::<Test>::contains_key(9));
+        assert!(crate::PendingAggregatorUnbonds::<Test>::get(9).is_none());
     });
 }

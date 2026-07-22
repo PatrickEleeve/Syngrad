@@ -53,6 +53,7 @@ impl pallet_task_registry::Config for Test {
     type Currency = Balances;
     type MinWorkerBond = ConstU128<1_000>;
     type MinAggregatorBond = ConstU128<5_000>;
+    type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
     type MaxCheckpointCidLen = ConstU32<96>;
     // Low floor so the reward-conservation tests can under-fund a task.
     type MinTaskRewardBudget = ConstU128<100>;

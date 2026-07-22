@@ -1,0 +1,123 @@
+# Production Readiness Plan
+
+Status: **accepted plan** (2026-07). This document is the authoritative
+classification of remaining work against the bar of a FINAL
+production-grade network — a public chain carrying real value, real
+stake and real training workloads. Items are classified by necessity,
+not by interest. Every future "what should we build next" discussion
+starts here.
+
+Context: the engineering program through spec 19 delivered the full
+V2Sketch round pipeline (commit → seed → openings → propose → attest →
+finalize → settle), the four-dimension verifier
+(`da`/`participant_root`/`sketch`/`transcript_root`), DP budget
+enforcement, ceremony-bound parameters, DA layer with gzip + chunking,
+worker resilience (round-resume, aggregator failover, DP/VSS preflight)
+and WeightInfo-backed dispatch weights — all live-verified by the
+2-worker three-daemon smoke on a real local chain.
+
+## A. Production-blocking security gaps (code, do first)
+
+These are exploitable or trust-breaking on a value-bearing network.
+
+### A1. GRANDPA voter set must follow the DPoS election
+**Status: already implemented in code** — this item was opened against
+a stale CLAUDE.md claim. Verified in `chain/runtime/src/lib.rs`:
+`SessionKeys { aura, grandpa }` rotate atomically per session,
+`pallet_session::Config::SessionManager =
+historical::NoteHistoricalRoot<Runtime, Dpos>` sources every session's
+validator set from the DPoS election, and the session handler
+(`<SessionKeys as OpaqueKeys>::KeyTypeIdProviders`) feeds the GRANDPA
+authority set; `Historical` + `Offences` + `ReportLongevity` back
+equivocation proofs. What REMAINS for production is verification, not
+development: a live multi-validator run demonstrating that an election
+change rotates the GRANDPA voter set and finality continues (part of
+the B2 multi-machine campaign).
+
+### A2. Unbonding delay for workers and aggregators
+**Status: landed (spec 20).** `deregister_worker` /
+`unbond_aggregator` now start a pending unbond when the
+genesis-configurable `UnbondingDelay` is non-zero: the account leaves
+active service (and leader election) immediately, but the named
+reserve stays reserved — and slashable — until
+`claim_unbonded_worker` / `claim_unbonded_aggregator` after the delay.
+Re-registration/re-bonding cancels a pending unbond without
+double-reserving. Dev chains keep delay 0 (instant, pre-spec-20
+behaviour); the production genesis patch sets 201,600 blocks (~7 days)
+and `scripts/check_prod_spec.py` rejects production specs without a
+positive delay. The delay must stay ≥ the audit-resolution horizon.
+
+### A3. Multi-party RSA parameter generation
+The commitment scheme's binding rests on nobody knowing the
+factorization of N. The current ceremony transcript is SINGLE-party:
+whoever ran `gen_params` could retain the factors and forge openings.
+Production requires a generation path where no single party ever knows
+the factors — distributed RSA generation (Boneh-Franklin style MPC) or
+a validated external multi-party ceremony, bound on-chain via the
+existing spec-16 ceremony-transcript machinery. Note: **Class Groups
+are NOT required** — they are the research-grade upgrade that removes
+the ceremony entirely; a sound multi-party ceremony meets the
+production bar.
+
+## B. Production-required measurement & validation (not new features)
+
+### B1. On-hardware weight benchmarks
+fl-pow and aggregation dispatch weights are hand-tuned conservative
+over-estimates (safe direction, throughput-costing). Before mainnet,
+run `frame-benchmarking` on target hardware and swap the generated
+constants in (the `WeightInfo` traits are already pluggable; dpos is
+already benchmark-generated). See `docs/BENCHMARKING.md`.
+
+### B2. Multi-machine validation campaign
+Every smoke PASS so far is single-host loopback. Production needs the
+same round pipeline validated across real machines: WAN latency, NAT,
+TLS on every gRPC/RPC hop, clock skew, node restarts mid-round.
+This is a deployment/validation campaign, not a code slice.
+
+### B3. Test-coverage closure
+`test_e2e.py` into the nightly live-smoke workflow; a
+`FLCHAIN_STREAMING=1` smoke variant (streaming receipts currently have
+unit coverage only); CI re-enabled once the Actions billing block is
+lifted (see below).
+
+## C. Launch-shape dependent
+
+### C1. Per-shard rounds (phases 2–5 of docs/PER_SHARD_ROUNDS.md)
+Required ONLY for the 7B+ dense pipeline-parallel scenario (multiple
+shard windows progressing concurrently). The repository's default task
+profile is `HorizontalAdapterFL` (LoRA adapters, few-MB single-window
+vectors) — a LoRA-first production launch does not need per-shard
+rounds at all, and phase 1 (mixed-window rejection) already fails the
+unsupported case loudly instead of corrupting state. **Decision
+needed from the operator: LoRA-first launch (defer C1 to v2) or dense
+pipeline-parallel launch (C1 joins group A in priority).**
+
+## D. Explicitly NOT production-required (research / alternatives exist)
+
+* **Full-gradient-vector VSS commitments** — the architecture is
+  coherent with norm-scalar VSS: vector privacy is Layer-2 secure
+  aggregation, integrity is sketch openings + probabilistic audit.
+  Research upside only.
+* **Class Groups migration** — superseded as a requirement by A3
+  (multi-party ceremony); remains the long-term transparency upgrade.
+* **IPFS/Filecoin-specific integration** — the DA layer's
+  S3-compatible object store (with retention + replica labels) is a
+  production-viable transport; IPFS remains an optional backend, and
+  what remains there is deployment configuration, not development.
+
+## Operational prerequisites (no development)
+
+* GitHub Actions billing/quota restored and the red run history
+  re-validated (the wall of failures since 2026-07-19 is a platform
+  execution block — 3-second no-runner no-log failures — not code).
+* Public testnet genesis + bootnode infrastructure, external security
+  review, key-management runbooks (`docs/RELEASE.md` checklist).
+
+## Execution order
+
+1. A2 (clearest scope: pallet-local, testable) →
+2. A1 (runtime consensus wiring) →
+3. A3 (ceremony path; scope decided after a capability audit of
+   `flchain_fl/ceremony.py` + `docs/CRYPTO_SETUP.md`) →
+4. B1/B3 as they unblock; B2 scheduled with the operator; C1 upon the
+   launch-shape decision.
