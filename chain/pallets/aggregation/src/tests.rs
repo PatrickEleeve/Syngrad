@@ -75,6 +75,7 @@ impl crate::Config for Test {
     type ConflictingProposalSlashBps = ConstU32<3_000>;
     type SelectiveOmissionSlashBps = ConstU32<2_000>;
     type WithholdingSlashBps = ConstU32<200>;
+    type MaxTaskShards = ConstU32<8>;
     type WeightInfo = ();
 }
 
@@ -257,7 +258,9 @@ fn setup_v2_task() -> u64 {
 }
 
 fn current_leader(task_id: u64) -> u64 {
-    Aggregation::rounds(task_id).expect("round exists").leader
+    Aggregation::rounds(task_id, 0)
+        .expect("round exists")
+        .leader
 }
 
 fn other_aggregator(leader: u64) -> u64 {
@@ -303,7 +306,7 @@ fn crank_opens_round_one_for_assigned_v2_task() {
             task
         ));
 
-        let state = Aggregation::rounds(task).expect("round opened");
+        let state = Aggregation::rounds(task, 0).expect("round opened");
         assert_eq!(state.round_id, 1);
         assert_eq!(state.attempt, 1);
         assert_eq!(state.phase, RoundPhase::Open);
@@ -406,7 +409,7 @@ fn next_round_opens_only_after_interval() {
             RuntimeOrigin::signed(ANYONE),
             task
         ));
-        let state = Aggregation::rounds(task).expect("round 2");
+        let state = Aggregation::rounds(task, 0).expect("round 2");
         assert_eq!(state.round_id, 2);
         assert_eq!(state.attempt, 1);
         assert_eq!(state.phase, RoundPhase::Open);
@@ -484,7 +487,7 @@ fn full_happy_path_finalizes_checkpoint_and_advances_epoch() {
             task
         ));
         assert_eq!(
-            Aggregation::rounds(task).expect("state").phase,
+            Aggregation::rounds(task, 0).expect("state").phase,
             RoundPhase::CommitClosed
         );
 
@@ -492,7 +495,7 @@ fn full_happy_path_finalizes_checkpoint_and_advances_epoch() {
             RuntimeOrigin::signed(leader),
             task
         ));
-        let state = Aggregation::rounds(task).expect("state");
+        let state = Aggregation::rounds(task, 0).expect("state");
         assert_eq!(state.phase, RoundPhase::SeedFinalized);
         assert!(state.seed.is_some());
 
@@ -507,26 +510,26 @@ fn full_happy_path_finalizes_checkpoint_and_advances_epoch() {
             [4u8; 32],
         ));
         assert_eq!(
-            Aggregation::rounds(task).expect("state").phase,
+            Aggregation::rounds(task, 0).expect("state").phase,
             RoundPhase::Attesting
         );
-        assert!(Aggregation::canonical_checkpoint(task).is_none());
+        assert!(Aggregation::canonical_checkpoint(task, 0).is_none());
 
         assert_ok!(Aggregation::finalize_unattested(
             RuntimeOrigin::signed(ANYONE),
             task
         ));
-        let state = Aggregation::rounds(task).expect("state");
+        let state = Aggregation::rounds(task, 0).expect("state");
         assert_eq!(state.phase, RoundPhase::Finalized);
         assert_eq!(state.ended_at, Some(1));
 
         // Checkpoint pointer set exactly on Finalized.
-        let (round_id, cid) = Aggregation::canonical_checkpoint(task).expect("checkpoint");
+        let (round_id, cid) = Aggregation::canonical_checkpoint(task, 0).expect("checkpoint");
         assert_eq!(round_id, 1);
         assert_eq!(cid.to_vec(), b"bafy-checkpoint".to_vec());
 
         // Outcome archived with the proposal.
-        let outcome = Aggregation::round_outcomes(task, 1).expect("outcome");
+        let outcome = Aggregation::round_outcomes((task, 0, 1)).expect("outcome");
         assert_eq!(outcome.phase, RoundPhase::Finalized);
         assert_eq!(outcome.attempt, 1);
         let proposal = outcome.proposal.expect("proposal");
@@ -547,7 +550,7 @@ fn full_happy_path_finalizes_checkpoint_and_advances_epoch() {
         assert_eq!(outcome.task_epoch, Some(epoch_before));
         assert_eq!(
             Aggregation::finalized_epoch_rounds(task, epoch_before),
-            Some(1)
+            Some((0, 1))
         );
         assert!(Aggregation::is_epoch_round_finalized(task, epoch_before));
         assert!(!Aggregation::is_epoch_round_finalized(
@@ -816,7 +819,7 @@ fn timeout_archives_attempt_and_rotates_leader_mid_round() {
         ));
 
         // The failed attempt is archived exactly as it was, phase included.
-        let history = Aggregation::attempt_history(task, 1);
+        let history = Aggregation::attempt_history((task, 0, 1));
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].attempt, 1);
         assert_eq!(history[0].leader, first_leader);
@@ -826,7 +829,7 @@ fn timeout_archives_attempt_and_rotates_leader_mid_round() {
 
         // A NEW attempt with a rotated leader starts from Open — no state
         // of the previous attempt is resumed.
-        let state = Aggregation::rounds(task).expect("state");
+        let state = Aggregation::rounds(task, 0).expect("state");
         assert_eq!(state.round_id, 1);
         assert_eq!(state.attempt, 2);
         assert_eq!(state.phase, RoundPhase::Open);
@@ -842,11 +845,11 @@ fn timeout_archives_attempt_and_rotates_leader_mid_round() {
 
         // The takeover leader completes the round on the new attempt.
         run_round_to_finalized(task);
-        let outcome = Aggregation::round_outcomes(task, 1).expect("outcome");
+        let outcome = Aggregation::round_outcomes((task, 0, 1)).expect("outcome");
         assert_eq!(outcome.attempt, 2);
         assert_eq!(outcome.phase, RoundPhase::Finalized);
         // History still holds the failed attempt (not overwritten).
-        assert_eq!(Aggregation::attempt_history(task, 1).len(), 1);
+        assert_eq!(Aggregation::attempt_history((task, 0, 1)).len(), 1);
     });
 }
 
@@ -863,7 +866,7 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
         let mut now = 1u64;
         for expected_attempt in 1..=3u32 {
             assert_eq!(
-                Aggregation::rounds(task).expect("state").attempt,
+                Aggregation::rounds(task, 0).expect("state").attempt,
                 expected_attempt
             );
             now += 11;
@@ -874,17 +877,17 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
             ));
         }
 
-        let state = Aggregation::rounds(task).expect("state");
+        let state = Aggregation::rounds(task, 0).expect("state");
         assert_eq!(state.phase, RoundPhase::Closed);
         assert_eq!(state.ended_at, Some(now));
-        assert_eq!(Aggregation::attempt_history(task, 1).len(), 3);
-        let outcome = Aggregation::round_outcomes(task, 1).expect("outcome");
+        assert_eq!(Aggregation::attempt_history((task, 0, 1)).len(), 3);
+        let outcome = Aggregation::round_outcomes((task, 0, 1)).expect("outcome");
         assert_eq!(outcome.phase, RoundPhase::Closed);
         assert!(outcome.proposal.is_none());
 
         // A Closed round never touches the checkpoint, the epoch, or the
         // epoch->round settlement index.
-        assert!(Aggregation::canonical_checkpoint(task).is_none());
+        assert!(Aggregation::canonical_checkpoint(task, 0).is_none());
         assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, 1);
         assert!(outcome.task_epoch.is_none());
         assert!(!Aggregation::is_epoch_round_finalized(task, 1));
@@ -895,7 +898,7 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
             RuntimeOrigin::signed(ANYONE),
             task
         ));
-        let state = Aggregation::rounds(task).expect("state");
+        let state = Aggregation::rounds(task, 0).expect("state");
         assert_eq!(state.round_id, 2);
         assert_eq!(state.attempt, 1);
         assert_eq!(state.phase, RoundPhase::Open);
@@ -926,9 +929,18 @@ fn round_context_binds_round_attempt_shard_and_task() {
         assert_eq!(ctx.params_id, [7u8; 32]);
         assert_eq!(ctx.verification_profile, VerificationProfile::V2Sketch);
 
-        // Deterministic hash; shard separation.
+        // Deterministic hash; shard separation. Since spec 21 the shard_id
+        // selects that shard's OWN round: absent until the shard round
+        // opens, then bound into the domain.
         assert_eq!(ctx.hash(), ctx.clone().hash());
+        assert!(Aggregation::round_context(task, 1).is_none());
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
         let ctx_shard1 = Aggregation::round_context(task, 1).expect("context");
+        assert_eq!(ctx_shard1.shard_id, 1);
         assert_ne!(ctx.hash(), ctx_shard1.hash());
 
         // Attempt bump (retry) changes the domain: a proof for attempt 1
@@ -999,15 +1011,15 @@ fn one_stuck_task_does_not_block_another() {
         // Task A stalls in Open forever; task B finalizes normally.
         run_round_to_finalized(task_b);
         assert_eq!(
-            Aggregation::rounds(task_b).expect("state").phase,
+            Aggregation::rounds(task_b, 0).expect("state").phase,
             RoundPhase::Finalized
         );
-        assert!(Aggregation::canonical_checkpoint(task_b).is_some());
+        assert!(Aggregation::canonical_checkpoint(task_b, 0).is_some());
         assert_eq!(
-            Aggregation::rounds(task_a).expect("state").phase,
+            Aggregation::rounds(task_a, 0).expect("state").phase,
             RoundPhase::Open
         );
-        assert!(Aggregation::canonical_checkpoint(task_a).is_none());
+        assert!(Aggregation::canonical_checkpoint(task_a, 0).is_none());
 
         // And task B's next round opens on schedule regardless of task A.
         System::set_block_number(6);
@@ -1015,7 +1027,7 @@ fn one_stuck_task_does_not_block_another() {
             RuntimeOrigin::signed(ANYONE),
             task_b
         ));
-        assert_eq!(Aggregation::rounds(task_b).expect("state").round_id, 2);
+        assert_eq!(Aggregation::rounds(task_b, 0).expect("state").round_id, 2);
     });
 }
 
@@ -1044,11 +1056,11 @@ fn settle_requires_finalized_outcome_and_is_idempotent_rejecting() {
             task,
             1
         ));
-        let outcome = Aggregation::round_outcomes(task, 1).expect("outcome");
+        let outcome = Aggregation::round_outcomes((task, 0, 1)).expect("outcome");
         assert_eq!(outcome.phase, RoundPhase::Settled);
         assert!(outcome.settled_at.is_some());
         assert_eq!(
-            Aggregation::rounds(task).expect("state").phase,
+            Aggregation::rounds(task, 0).expect("state").phase,
             RoundPhase::Settled
         );
 
@@ -1127,12 +1139,12 @@ fn settled_closed_rounds_prune_only_after_retention() {
             task,
             1
         ));
-        assert!(Aggregation::round_outcomes(task, 1).is_none());
-        assert!(Aggregation::attempt_history(task, 1).is_empty());
+        assert!(Aggregation::round_outcomes((task, 0, 1)).is_none());
+        assert!(Aggregation::attempt_history((task, 0, 1)).is_empty());
         // The pruned round's epoch->round settlement index entry goes too.
         assert!(!Aggregation::is_epoch_round_finalized(task, 1));
         // Checkpoint pointer untouched by pruning (holds its own CID copy).
-        assert!(Aggregation::canonical_checkpoint(task).is_some());
+        assert!(Aggregation::canonical_checkpoint(task, 0).is_some());
 
         // Root may bypass retention (but not the settled/closed gate).
         assert_ok!(Aggregation::settle_round(
@@ -1141,7 +1153,7 @@ fn settled_closed_rounds_prune_only_after_retention() {
             3
         ));
         assert_ok!(Aggregation::prune_round(RuntimeOrigin::root(), task, 3));
-        assert!(Aggregation::round_outcomes(task, 3).is_none());
+        assert!(Aggregation::round_outcomes((task, 0, 3)).is_none());
     });
 }
 
@@ -1170,7 +1182,7 @@ fn set_paused_is_root_only_and_blocks_first_crank() {
             Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task),
             crate::Error::<Test>::Paused,
         );
-        assert!(Aggregation::rounds(task).is_none());
+        assert!(Aggregation::rounds(task, 0).is_none());
 
         // Unpausing restores the cadence: the next crank opens Round 1.
         assert_ok!(Aggregation::set_paused(RuntimeOrigin::root(), false));
@@ -1179,7 +1191,10 @@ fn set_paused_is_root_only_and_blocks_first_crank() {
             RuntimeOrigin::signed(ANYONE),
             task
         ));
-        assert_eq!(Aggregation::rounds(task).expect("round opened").round_id, 1);
+        assert_eq!(
+            Aggregation::rounds(task, 0).expect("round opened").round_id,
+            1
+        );
     });
 }
 
@@ -1227,14 +1242,16 @@ fn pause_freezes_cadence_but_settle_and_prune_still_drain_inflight_rounds() {
             2
         ));
         assert_eq!(
-            Aggregation::round_outcomes(task, 2).expect("outcome").phase,
+            Aggregation::round_outcomes((task, 0, 2))
+                .expect("outcome")
+                .phase,
             RoundPhase::Settled,
         );
 
         // prune_round still works while paused (root bypasses retention). Round 1
         // is settled and non-current, so it prunes.
         assert_ok!(Aggregation::prune_round(RuntimeOrigin::root(), task, 1));
-        assert!(Aggregation::round_outcomes(task, 1).is_none());
+        assert!(Aggregation::round_outcomes((task, 0, 1)).is_none());
 
         // Unpause: the cadence resumes and Round 3 opens.
         assert_ok!(Aggregation::set_paused(RuntimeOrigin::root(), false));
@@ -1242,7 +1259,10 @@ fn pause_freezes_cadence_but_settle_and_prune_still_drain_inflight_rounds() {
             RuntimeOrigin::signed(ANYONE),
             task
         ));
-        assert_eq!(Aggregation::rounds(task).expect("round opened").round_id, 3);
+        assert_eq!(
+            Aggregation::rounds(task, 0).expect("round opened").round_id,
+            3
+        );
     });
 }
 
@@ -1335,7 +1355,7 @@ fn info_for(worker: u64, wv: &WorkerVector) -> V2CommitmentInfo<u64> {
 
 /// Derive the round's opening coordinates the same way the pallet does.
 fn round_coords(task_id: u64, vector_len: u64) -> Vec<binding::SignedCoordinate> {
-    let state = Aggregation::rounds(task_id).expect("round");
+    let state = Aggregation::rounds(task_id, 0).expect("round");
     let seed = state.seed.expect("seed finalized");
     let ctx = Aggregation::round_context(task_id, 0).expect("ctx");
     let opening_seed = binding::derive_opening_seed(&seed, &ctx.hash());
@@ -1584,10 +1604,10 @@ fn v21_openings_flow_verifies_and_reports_status() {
             task,
             vec![],
         ));
-        let state = Aggregation::rounds(task).unwrap();
+        let state = Aggregation::rounds(task, 0).unwrap();
         assert_eq!(state.phase, RoundPhase::OpeningsVerified);
         assert_eq!(
-            Aggregation::round_participants(task).unwrap().to_vec(),
+            Aggregation::round_participants(task, 0).unwrap().to_vec(),
             vec![1, 2],
         );
 
@@ -1602,7 +1622,7 @@ fn v21_openings_flow_verifies_and_reports_status() {
             [4u8; 32],
         ));
         assert_eq!(
-            Aggregation::rounds(task).unwrap().phase,
+            Aggregation::rounds(task, 0).unwrap().phase,
             RoundPhase::Attesting
         );
         // On-chain sketch verification reported Verified for both workers.
@@ -1808,7 +1828,7 @@ fn v21_close_openings_enforces_participant_coverage() {
             vec![2],
         ));
         assert_eq!(
-            Aggregation::round_participants(task).unwrap().to_vec(),
+            Aggregation::round_participants(task, 0).unwrap().to_vec(),
             vec![1],
         );
 
@@ -1927,19 +1947,19 @@ fn v21_sketch_mismatch_challenges_attempt_and_recovers() {
             b"bafy-checkpoint".to_vec(),
             [4u8; 32],
         ));
-        let state = Aggregation::rounds(task).unwrap();
+        let state = Aggregation::rounds(task, 0).unwrap();
         assert_eq!(state.round_id, 1);
         assert_eq!(state.attempt, 2);
         assert_eq!(state.phase, RoundPhase::Open);
-        let history = Aggregation::attempt_history(task, 1);
+        let history = Aggregation::attempt_history((task, 0, 1));
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].final_phase, RoundPhase::Challenged);
         assert_eq!(history[0].reached_phase, RoundPhase::OpeningsVerified);
         // No sketch status was reported for the challenged attempt.
         assert!(sketch_verified_log().is_empty());
         // The challenged attempt's openings were cleared with the retry.
-        assert!(Aggregation::round_participants(task).is_none());
-        assert!(Aggregation::round_openings(task, 1).is_none());
+        assert!(Aggregation::round_participants(task, 0).is_none());
+        assert!(Aggregation::round_openings((task, 0, 1)).is_none());
 
         // Recovery: the new attempt reruns the full pipeline with a fresh
         // seed and fresh openings.
@@ -1973,7 +1993,7 @@ fn v21_sketch_mismatch_challenges_attempt_and_recovers() {
             [4u8; 32],
         ));
         assert_eq!(
-            Aggregation::rounds(task).unwrap().phase,
+            Aggregation::rounds(task, 0).unwrap().phase,
             RoundPhase::Attesting
         );
         assert_eq!(sketch_verified_log(), vec![(epoch, 1)]);
@@ -2005,8 +2025,8 @@ fn run_round_to_attesting(task_id: u64) -> (u64, [u8; 32]) {
         b"bafy-checkpoint".to_vec(),
         [4u8; 32],
     ));
-    let state = Aggregation::rounds(task_id).expect("state");
-    let hash = Aggregation::proposal_binding_hash(task_id, &state).expect("proposal hash");
+    let state = Aggregation::rounds(task_id, 0).expect("state");
+    let hash = Aggregation::proposal_binding_hash(task_id, 0, &state).expect("proposal hash");
     (leader, hash)
 }
 
@@ -2036,7 +2056,7 @@ fn attest_quorum_approve_finalizes_round() {
             true
         ));
         assert_eq!(
-            Aggregation::rounds(task).unwrap().phase,
+            Aggregation::rounds(task, 0).unwrap().phase,
             RoundPhase::Attesting
         );
 
@@ -2048,16 +2068,16 @@ fn attest_quorum_approve_finalizes_round() {
             hash,
             true
         ));
-        let state = Aggregation::rounds(task).unwrap();
+        let state = Aggregation::rounds(task, 0).unwrap();
         assert_eq!(state.phase, RoundPhase::Finalized);
-        let (round_id, cid) = Aggregation::canonical_checkpoint(task).expect("checkpoint");
+        let (round_id, cid) = Aggregation::canonical_checkpoint(task, 0).expect("checkpoint");
         assert_eq!(round_id, 1);
         assert_eq!(cid.to_vec(), b"bafy-checkpoint".to_vec());
         // Task epoch advanced (was 1), and the epoch->round gate is set.
         assert_eq!(TaskRegistry::tasks(task).unwrap().epoch, 2);
         assert!(Aggregation::is_epoch_round_finalized(task, 1));
         // Votes are cleaned on resolution.
-        assert!(Aggregation::attestation_votes(task).is_empty());
+        assert!(Aggregation::attestation_votes(task, 0).is_empty());
         // No slash occurred.
         assert_eq!(aggregator_bond(AGG_A), 5_000);
         assert_eq!(aggregator_bond(AGG_B), 5_000);
@@ -2089,11 +2109,11 @@ fn attest_quorum_reject_challenges_slashes_and_evicts_leader() {
 
         // The attempt is archived as Challenged and a new attempt opened
         // with a rotated leader.
-        let history = Aggregation::attempt_history(task, 1);
+        let history = Aggregation::attempt_history((task, 0, 1));
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].final_phase, RoundPhase::Challenged);
         assert_eq!(history[0].reached_phase, RoundPhase::Attesting);
-        let state = Aggregation::rounds(task).unwrap();
+        let state = Aggregation::rounds(task, 0).unwrap();
         assert_eq!(state.attempt, 2);
         assert_eq!(state.phase, RoundPhase::Open);
         assert_eq!(state.leader, other_aggregator(leader));
@@ -2102,7 +2122,7 @@ fn attest_quorum_reject_challenges_slashes_and_evicts_leader() {
         assert_eq!(aggregator_bond(leader), 3_500);
         assert!(!aggregator_listed(leader));
         assert!(aggregator_listed(other_aggregator(leader)));
-        assert!(Aggregation::attestation_votes(task).is_empty());
+        assert!(Aggregation::attestation_votes(task, 0).is_empty());
     });
 }
 
@@ -2131,7 +2151,7 @@ fn attestation_deadline_without_quorum_challenges_with_withholding_slash() {
             RuntimeOrigin::signed(ANYONE),
             task
         ));
-        let history = Aggregation::attempt_history(task, 1);
+        let history = Aggregation::attempt_history((task, 0, 1));
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].final_phase, RoundPhase::Challenged);
         assert_eq!(history[0].reached_phase, RoundPhase::Attesting);
@@ -2140,7 +2160,7 @@ fn attestation_deadline_without_quorum_challenges_with_withholding_slash() {
         // Withholding does not evict.
         assert!(aggregator_listed(leader));
         // Votes cleared for the new attempt.
-        assert!(Aggregation::attestation_votes(task).is_empty());
+        assert!(Aggregation::attestation_votes(task, 0).is_empty());
     });
 }
 
@@ -2273,10 +2293,10 @@ fn conflicting_proposal_challenge_slashes_and_evicts() {
         ));
         assert_eq!(aggregator_bond(leader), 3_500);
         assert!(!aggregator_listed(leader));
-        let history = Aggregation::attempt_history(task, 1);
+        let history = Aggregation::attempt_history((task, 0, 1));
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].final_phase, RoundPhase::Challenged);
-        let state = Aggregation::rounds(task).unwrap();
+        let state = Aggregation::rounds(task, 0).unwrap();
         assert_eq!(state.attempt, 2);
         assert_eq!(state.phase, RoundPhase::Open);
     });
@@ -2335,11 +2355,12 @@ fn omission_challenge_verifies_receipt_and_slashes() {
             task
         ));
         let (leader, _hash) = run_round_to_attesting(task);
-        let state = Aggregation::rounds(task).unwrap();
+        let state = Aggregation::rounds(task, 0).unwrap();
 
         // Freeze a participant set that omits worker 2 (worker 1 included).
         crate::pallet::RoundParticipants::<Test>::insert(
             task,
+            0,
             BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64]).unwrap(),
         );
 
@@ -2347,6 +2368,7 @@ fn omission_challenge_verifies_receipt_and_slashes() {
         let digest = Aggregation::receipt_digest(
             &2u64,
             task,
+            0,
             state.round_id,
             state.attempt,
             crate::RECEIPT_SCOPE_CHUNK,
@@ -2495,12 +2517,13 @@ fn m4_digest_layouts_match_python_golden_vectors() {
     use codec::Encode;
     use sp_io::hashing::blake2_256;
 
-    // --- receipt digest ---------------------------------------------------
+    // --- receipt digest (V2 layout: shard_index after task_id, spec 21) ---
     let worker32: [u8; 32] = core::array::from_fn(|i| i as u8);
     let mut preimage = Vec::new();
     preimage.extend_from_slice(crate::RECEIPT_DOMAIN);
     preimage.extend_from_slice(&worker32); // AccountId32.encode() == raw bytes
     preimage.extend_from_slice(&7u64.encode());
+    preimage.extend_from_slice(&1u16.encode()); // shard_index
     preimage.extend_from_slice(&3u32.encode());
     preimage.extend_from_slice(&2u32.encode());
     preimage.push(crate::RECEIPT_SCOPE_CHUNK);
@@ -2508,20 +2531,45 @@ fn m4_digest_layouts_match_python_golden_vectors() {
     preimage.extend_from_slice(&[0xAAu8; 32]);
     assert_eq!(
         hex_string(&blake2_256(&preimage)),
-        "2a07e144eb135f69e03a47d18e4d82930b81045a31a9dc7dc4a08461326e2acf",
+        "bcc14ff18214924ec497fe7a22726e3020adfe353e6ed25d2560aaec91427bd6",
     );
     // The pallet fn follows the identical layout for the mock u64 account.
     let mut mock_preimage = Vec::new();
     mock_preimage.extend_from_slice(crate::RECEIPT_DOMAIN);
     mock_preimage.extend_from_slice(&9u64.encode());
     mock_preimage.extend_from_slice(&7u64.encode());
+    mock_preimage.extend_from_slice(&1u16.encode());
     mock_preimage.extend_from_slice(&3u32.encode());
     mock_preimage.extend_from_slice(&2u32.encode());
     mock_preimage.push(crate::RECEIPT_SCOPE_CHUNK);
     mock_preimage.extend_from_slice(&5u32.encode());
     mock_preimage.extend_from_slice(&[0xAAu8; 32]);
     assert_eq!(
-        Aggregation::receipt_digest(&9u64, 7, 3, 2, crate::RECEIPT_SCOPE_CHUNK, 5, &[0xAAu8; 32]),
+        Aggregation::receipt_digest(
+            &9u64,
+            7,
+            1,
+            3,
+            2,
+            crate::RECEIPT_SCOPE_CHUNK,
+            5,
+            &[0xAAu8; 32]
+        ),
+        blake2_256(&mock_preimage),
+    );
+    // A different shard produces a different digest (replay separation
+    // between concurrent shard rounds).
+    assert_ne!(
+        Aggregation::receipt_digest(
+            &9u64,
+            7,
+            0,
+            3,
+            2,
+            crate::RECEIPT_SCOPE_CHUNK,
+            5,
+            &[0xAAu8; 32]
+        ),
         blake2_256(&mock_preimage),
     );
 
@@ -2590,7 +2638,7 @@ fn round_loss_median_flows_into_outcome_and_epoch_delta() {
             hash,
             true
         ));
-        let outcome = Aggregation::round_outcomes(task, 1).expect("outcome");
+        let outcome = Aggregation::round_outcomes((task, 0, 1)).expect("outcome");
         assert_eq!(outcome.loss_report, Some((300, VSET)));
         assert_eq!(Aggregation::epoch_round_loss_delta(task, 1), Some(300));
 
@@ -2604,7 +2652,9 @@ fn round_loss_median_flows_into_outcome_and_epoch_delta() {
             VSET
         ));
         assert_eq!(
-            Aggregation::round_outcomes(task, 1).unwrap().loss_report,
+            Aggregation::round_outcomes((task, 0, 1))
+                .unwrap()
+                .loss_report,
             Some((500, VSET))
         );
         assert_eq!(Aggregation::epoch_round_loss_delta(task, 1), Some(500));
@@ -2671,7 +2721,9 @@ fn round_loss_window_is_attesting_or_finalized_only() {
             VSET
         ));
         assert_eq!(
-            Aggregation::round_outcomes(task, 1).unwrap().loss_report,
+            Aggregation::round_outcomes((task, 0, 1))
+                .unwrap()
+                .loss_report,
             Some((250, VSET))
         );
 
@@ -2704,18 +2756,18 @@ fn round_loss_reports_cleared_on_new_attempt() {
             100,
             VSET
         ));
-        assert_eq!(Aggregation::round_loss_reports(task, 1).len(), 1);
+        assert_eq!(Aggregation::round_loss_reports((task, 0, 1)).len(), 1);
 
         // Time the attempt out: the retry opens attempt 2 and drops the
         // stale reports (they bound attempt 1's proposed checkpoint).
-        let deadline = Aggregation::rounds(task).unwrap().phase_deadline;
+        let deadline = Aggregation::rounds(task, 0).unwrap().phase_deadline;
         System::set_block_number(deadline + 1);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
         ));
-        assert_eq!(Aggregation::rounds(task).unwrap().attempt, 2);
-        assert!(Aggregation::round_loss_reports(task, 1).is_empty());
+        assert_eq!(Aggregation::rounds(task, 0).unwrap().attempt, 2);
+        assert!(Aggregation::round_loss_reports((task, 0, 1)).is_empty());
 
         // The reporter may report again for the new attempt's proposal —
         // with a fresh validation-set pin.
@@ -2754,7 +2806,7 @@ fn seed_with_block_hash(now: u64, hash_at: u64, hash: [u8; 32]) -> [u8; 32] {
             RuntimeOrigin::signed(leader),
             task
         ));
-        Aggregation::rounds(task)
+        Aggregation::rounds(task, 0)
             .expect("round exists")
             .seed
             .expect("seed finalized")
@@ -2798,7 +2850,7 @@ fn round_seed_binds_the_round_context() {
             RuntimeOrigin::signed(ANYONE),
             task
         ));
-        let state = Aggregation::rounds(task).expect("round");
+        let state = Aggregation::rounds(task, 0).expect("round");
         assert_eq!(state.attempt, 2);
         let leader = state.leader;
         assert_ok!(Aggregation::close_commits(
@@ -2814,10 +2866,293 @@ fn round_seed_binds_the_round_context() {
             RuntimeOrigin::signed(leader),
             task
         ));
-        Aggregation::rounds(task)
+        Aggregation::rounds(task, 0)
             .expect("round exists")
             .seed
             .expect("seed finalized")
     });
     assert_ne!(seed_attempt_1, seed_attempt_2);
+}
+
+// ---------------------------------------------------------------------------
+// Per-shard rounds + epoch barrier (spec 21)
+// ---------------------------------------------------------------------------
+
+fn shard_leader(task_id: u64, shard: u16) -> u64 {
+    Aggregation::rounds(task_id, shard)
+        .expect("shard round exists")
+        .leader
+}
+
+/// Drive shard `shard`'s current attempt from Open to Attesting via the
+/// legacy V2.0 skip (no commitments registered for the shard).
+fn run_shard_round_to_attesting(task_id: u64, shard: u16) {
+    let leader = shard_leader(task_id, shard);
+    assert_ok!(Aggregation::close_commits_shard(
+        RuntimeOrigin::signed(leader),
+        task_id,
+        shard
+    ));
+    assert_ok!(Aggregation::finalize_seed_shard(
+        RuntimeOrigin::signed(leader),
+        task_id,
+        shard
+    ));
+    assert_ok!(Aggregation::propose_aggregate_shard(
+        RuntimeOrigin::signed(leader),
+        task_id,
+        shard,
+        [1u8; 32],
+        [2u8; 32],
+        [3u8; 32],
+        b"bafy-shard-checkpoint".to_vec(),
+        [4u8; 32],
+    ));
+}
+
+#[test]
+fn legacy_calls_alias_shard_zero() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        // The shard-explicit crank sees the SAME live round (one state
+        // machine, two call encodings).
+        assert_noop!(
+            Aggregation::crank_round_shard(RuntimeOrigin::signed(ANYONE), task, 0),
+            crate::Error::<Test>::DeadlineNotReached,
+        );
+        // Legacy and shard-explicit transitions interleave on shard 0.
+        let leader = current_leader(task);
+        assert_ok!(Aggregation::close_commits(
+            RuntimeOrigin::signed(leader),
+            task
+        ));
+        assert_ok!(Aggregation::finalize_seed_shard(
+            RuntimeOrigin::signed(leader),
+            task,
+            0
+        ));
+        assert_eq!(
+            Aggregation::rounds(task, 0).expect("state").phase,
+            RoundPhase::SeedFinalized
+        );
+    });
+}
+
+#[test]
+fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        assert_eq!(Aggregation::epoch_active_shards(task).to_vec(), vec![0, 1]);
+
+        // Shard 1 finalizes first: the barrier holds the epoch back.
+        run_shard_round_to_attesting(task, 1);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, epoch0);
+        assert_eq!(Aggregation::epoch_shard_progress(task).to_vec(), vec![1]);
+        assert!(!Aggregation::is_epoch_round_finalized(task, epoch0));
+
+        // Shard 0 completes the barrier: the epoch advances exactly once,
+        // the barrier resets, and the epoch->round index records the
+        // completing shard round.
+        run_shard_round_to_attesting(task, 0);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, epoch0 + 1);
+        assert!(Aggregation::epoch_active_shards(task).is_empty());
+        assert!(Aggregation::epoch_shard_progress(task).is_empty());
+        assert_eq!(
+            Aggregation::finalized_epoch_rounds(task, epoch0),
+            Some((0, 1))
+        );
+        assert!(Aggregation::is_epoch_round_finalized(task, epoch0));
+
+        // Each shard archived its own outcome and canonical checkpoint.
+        assert_eq!(
+            Aggregation::round_outcomes((task, 0, 1))
+                .expect("outcome")
+                .shard_index,
+            0
+        );
+        assert_eq!(
+            Aggregation::round_outcomes((task, 1, 1))
+                .expect("outcome")
+                .shard_index,
+            1
+        );
+        assert!(Aggregation::canonical_checkpoint(task, 0).is_some());
+        assert!(Aggregation::canonical_checkpoint(task, 1).is_some());
+    });
+}
+
+#[test]
+fn shard_rounds_have_independent_state_and_seeds() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+
+        // Driving shard 1 leaves shard 0 untouched.
+        let leader1 = shard_leader(task, 1);
+        assert_ok!(Aggregation::close_commits_shard(
+            RuntimeOrigin::signed(leader1),
+            task,
+            1
+        ));
+        assert_eq!(
+            Aggregation::rounds(task, 1).expect("state").phase,
+            RoundPhase::CommitClosed
+        );
+        assert_eq!(
+            Aggregation::rounds(task, 0).expect("state").phase,
+            RoundPhase::Open
+        );
+
+        // Concurrent seeds differ: the derivation folds the shard-bound
+        // RoundContext hash.
+        let leader0 = shard_leader(task, 0);
+        assert_ok!(Aggregation::close_commits_shard(
+            RuntimeOrigin::signed(leader0),
+            task,
+            0
+        ));
+        assert_ok!(Aggregation::finalize_seed_shard(
+            RuntimeOrigin::signed(leader0),
+            task,
+            0
+        ));
+        assert_ok!(Aggregation::finalize_seed_shard(
+            RuntimeOrigin::signed(leader1),
+            task,
+            1
+        ));
+        let seed0 = Aggregation::rounds(task, 0).expect("state").seed;
+        let seed1 = Aggregation::rounds(task, 1).expect("state").seed;
+        assert!(seed0.is_some() && seed1.is_some());
+        assert_ne!(seed0, seed1);
+    });
+}
+
+#[test]
+fn shard_rounds_scope_participants_to_their_shard() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).expect("task").epoch;
+        // One V2.1 commitment, on shard 1 only.
+        register_v2_commitment(
+            task,
+            epoch,
+            crate::V2CommitmentInfo {
+                worker: 1,
+                shard_index: 1,
+                update_root: [9u8; 32],
+                vector_len: Some(4),
+            },
+        );
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+
+        let leader0 = shard_leader(task, 0);
+        assert_ok!(Aggregation::close_commits_shard(
+            RuntimeOrigin::signed(leader0),
+            task,
+            0
+        ));
+        assert_ok!(Aggregation::finalize_seed_shard(
+            RuntimeOrigin::signed(leader0),
+            task,
+            0
+        ));
+        // The worker's commitment is for shard 1: it is not a participant
+        // of shard 0's round …
+        assert_noop!(
+            Aggregation::submit_openings_shard(
+                RuntimeOrigin::signed(1),
+                task,
+                0,
+                BoundedVec::default()
+            ),
+            crate::Error::<Test>::NotRoundParticipant,
+        );
+        // … and shard 0 has no expected openers at all.
+        assert_noop!(
+            Aggregation::close_openings_shard(RuntimeOrigin::signed(leader0), task, 0, vec![]),
+            crate::Error::<Test>::NoOpeningParticipants,
+        );
+
+        // Shard 1 (which owns the V2.1 commitment) must run the openings
+        // pipeline — the legacy skip is rejected there …
+        let leader1 = shard_leader(task, 1);
+        assert_ok!(Aggregation::close_commits_shard(
+            RuntimeOrigin::signed(leader1),
+            task,
+            1
+        ));
+        assert_ok!(Aggregation::finalize_seed_shard(
+            RuntimeOrigin::signed(leader1),
+            task,
+            1
+        ));
+        assert_noop!(
+            Aggregation::propose_aggregate_shard(
+                RuntimeOrigin::signed(leader1),
+                task,
+                1,
+                [1u8; 32],
+                [2u8; 32],
+                [3u8; 32],
+                b"bafy".to_vec(),
+                [4u8; 32],
+            ),
+            crate::Error::<Test>::OpeningsRequired,
+        );
+        // … while shard 0 (no shard-0 commitments) may still use it.
+        assert_ok!(Aggregation::propose_aggregate_shard(
+            RuntimeOrigin::signed(leader0),
+            task,
+            0,
+            [1u8; 32],
+            [2u8; 32],
+            [3u8; 32],
+            b"bafy".to_vec(),
+            [4u8; 32],
+        ));
+    });
 }

@@ -17,9 +17,15 @@ from flchain_fl.receipts import (
 
 def test_receipt_digest_matches_rust_golden_vector():
     # Locked against chain/pallets/aggregation tests
-    # (m4_digest_layouts_match_python_golden_vectors).
-    digest = receipt_digest(bytes(range(32)), 7, 3, 2, SCOPE_CHUNK, 5, bytes([0xAA]) * 32)
-    assert digest.hex() == "2a07e144eb135f69e03a47d18e4d82930b81045a31a9dc7dc4a08461326e2acf"
+    # (m4_digest_layouts_match_python_golden_vectors). V2 layout since
+    # spec 21: shard_index (u16 LE) sits between task_id and round_id.
+    digest = receipt_digest(
+        bytes(range(32)), 7, 3, 2, SCOPE_CHUNK, 5, bytes([0xAA]) * 32, shard_index=1
+    )
+    assert digest.hex() == "bcc14ff18214924ec497fe7a22726e3020adfe353e6ed25d2560aaec91427bd6"
+    # The shard defaults to 0 (legacy single-shard rounds) and separates
+    # digests across concurrent shard rounds.
+    assert digest != receipt_digest(bytes(range(32)), 7, 3, 2, SCOPE_CHUNK, 5, bytes([0xAA]) * 32)
 
 
 def test_proposal_binding_hash_matches_rust_golden_vector():
@@ -43,6 +49,7 @@ def test_receipt_digest_is_domain_separated_and_field_sensitive():
     assert base != receipt_digest(b"\x01" * 32, 1, 2, 3, SCOPE_OPENING, 4, b"\x05" * 32)
     assert base != receipt_digest(b"\x01" * 32, 1, 2, 3, SCOPE_CHUNK, 9, b"\x05" * 32)
     assert base != receipt_digest(b"\x01" * 32, 1, 2, 3, SCOPE_CHUNK, 4, b"\x06" * 32)
+    assert base != receipt_digest(b"\x01" * 32, 1, 2, 3, SCOPE_CHUNK, 4, b"\x05" * 32, shard_index=1)
     # Distinct domains never collide by construction.
     assert RECEIPT_DOMAIN != PROPOSAL_BINDING_DOMAIN
     # Deterministic.

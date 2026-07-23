@@ -3,7 +3,7 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **20** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **21** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -51,7 +51,28 @@ changes an interface listed here must update this file in the same commit.**
   Additive (new indices, appended variants) — spec-19 clients
   interoperate; production genesis must set
   `taskRegistry.unbondingDelayBlocks > 0` (checked by
-  `scripts/check_prod_spec.py`))
+  `scripts/check_prod_spec.py`),
+  21 = per-shard rounds phase 4 (docs/PER_SHARD_ROUNDS.md): the whole
+  Aggregation round state is keyed `(task_id, shard_index: u16)` — `Rounds`
+  became a DoubleMap, `AttemptHistory`/`RoundOutcomes`/`RoundOpenings`/
+  `RoundLossReports`/`RoundLossValidationSet`/`OmissionClaims` NMaps with a
+  shard component, `CanonicalCheckpoint`/`RoundParticipants`/
+  `AttestationVotes`/`ConflictClaims` DoubleMaps. NEW `*_shard` call
+  variants at indices 14–25 (legacy task-scoped calls remain = shard 0,
+  the SAME code path). `task.epoch` now advances behind an all-shards
+  barrier (`EpochActiveShards`/`EpochShardProgress` + appended
+  `EpochBarrierCompleted` event and `TooManyActiveShards` error);
+  `FinalizedEpochRounds` value became `(shard_index, round_id)` and is
+  written only when the barrier completes (single-shard: every finalize,
+  as before). `RoundOutcomeData` gained a `shard_index` field after
+  `round_id` (SCALE layout change); every round event gained a
+  `shard_index` field. Shard rounds scope participants to commitments with
+  the matching `shard_index`; `round_context(task, shard)` now reads THAT
+  shard's round; the receipt digest moved to `FLCHAIN-AGG-RECEIPT-V2` with
+  `shard_index: u16` after `task_id` (cross-shard replay separation).
+  NOT wire-compatible for round consumers (storage keying + outcome/event
+  layouts) — testnet reset, no migration; Python client minimum raised to
+  spec 21)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
@@ -59,16 +80,19 @@ changes an interface listed here must update this file in the same commit.**
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).
 - Python client minimum supported runtime:
-  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 16`
+  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 21`
   (`fl/flchain_fl/chain_client.py`; override `CHAIN_MIN_SPEC_VERSION`). The
-  client speaks the spec-16 surface: `set_public_params(...,
-  transcript_hash=...)` (spec-15 runtimes cannot decode the extra
-  argument), the optional `dp_policy` commitment field, and everything
-  below — it ALWAYS encodes the trailing
-  `task_profile` field of `CreateTaskParams` (spec-14 runtimes cannot
-  decode it), plus the V2.1 openings extrinsics, the
-  `bond_aggregator(endpoint: Option<Vec<u8>>)` SCALE layout, the M4
-  attestation/challenge/endpoint calls and the spec-14
+  client always queries the spec-21 shard-keyed round storage
+  (`Rounds`/`CanonicalCheckpoint`/`RoundParticipants`/`RoundOpenings` take
+  `[task_id, shard_index]`) and computes the RECEIPT-V2 digest, so it
+  cannot read pre-21 round state; round-scoped methods take
+  `shard_index=0` keywords, with shard 0 dispatched to the legacy call
+  names and non-zero shards to the `*_shard` variants. It also speaks the
+  spec-16 surface: `set_public_params(..., transcript_hash=...)`, the
+  optional `dp_policy` commitment field, the always-encoded trailing
+  `task_profile` field of `CreateTaskParams`, the V2.1 openings
+  extrinsics, the `bond_aggregator(endpoint: Option<Vec<u8>>)` SCALE
+  layout, the M4 attestation/challenge/endpoint calls and the spec-14
   `report_round_loss` committee call.
 
 ## Pallet extrinsics (call indices are consensus-relevant)
@@ -98,8 +122,13 @@ record + remaining reserve stay), both called by the aggregation pallet.
 
 ### Aggregation (appended in construct_runtime, spec 11 — M2 round state machine)
 Rounds exist only for `V2Sketch` tasks while `Assigned`; V1 tasks keep the
-fl-pow `advance_task_epoch` path. Leader = hash of (task, round) over
-`AggregatorList`, rotated by the attempt counter.
+fl-pow `advance_task_epoch` path. **Spec 21 (per-shard rounds)**: every
+round below is keyed `(task, shard_index)` — the task-scoped calls at
+indices 0–13 operate on shard 0, the `*_shard` variants at 14–25 take an
+explicit `shard_index: u16` into the SAME code paths. Leader = hash of
+(task, round) over `AggregatorList` for shard 0 (`FLCHAIN-AGG-LEADER-V2`,
+bit-identical to pre-21) and of (task, shard, round) under
+`FLCHAIN-AGG-LEADER-V3` for other shards, rotated by the attempt counter.
 | idx | call | origin |
 |---|---|---|
 | 0 | `crank_round(task)` | any signed (opens Round 1 / times out stalled attempts after `PhaseTimeoutBlocks` = 40, rotating the leader via a new attempt, max 4/round / opens the next round after the per-task interval, default 10 blocks) |
@@ -110,12 +139,24 @@ fl-pow `advance_task_epoch` path. Leader = hash of (task, round) over
 | 5 | `settle_round(task, round)` | any signed (`Finalized → Settled` bookkeeping) |
 | 6 | `prune_round(task, round)` | Root, or any signed once `round + RetentionRounds(2) <= current round`; only `Settled`/`Closed`, never the current round |
 | 7 | `set_round_interval(task, blocks)` | task creator or Root |
-| 8 | `submit_openings(task, openings)` | **new in spec 12** — signed worker with a verified V2.1 commitment for the round's epoch, while `SeedFinalized`. `openings` = BoundedVec (≤ `MaxOpenedCoords` = 256) of `{value: i128, salt: BoundedVec<u8,64>, siblings: BoundedVec<[u8;32],40>}` in derivation order; the chain derives the coordinate indices from `sha256("flchain-v2.1-opening-seed" ‖ round_seed ‖ RoundContext::hash(shard 0))` and verifies every Merkle path against the commitment's `update_root` plus the `max_l2_norm_quantized` value bound. Full byte spec: docs/V2_DESIGN.md "V2.1 On-Chain Vector Binding" + golden vectors `fl/tests/vectors/v21_golden.json` |
-| 9 | `close_openings(task, dropped)` | **new in spec 12** — round leader (`SeedFinalized → OpeningsVerified`): freezes the participant set; every epoch V2.1 commitment must have a verified opening or be in `dropped`; openers cannot be dropped (`CannotDropOpened`); accounts are deduplicated (one opening per account — multi-shard accounts bind their first commitment until M6 per-shard rounds) |
-| 10 | `attest_round(task, proposal_hash, approve)` | **new in spec 13** — attestation-committee member (active DPoS delegates, `Config::AttestationCommittee`). `proposal_hash` must equal the attempt's canonical binding hash `blake2_256("FLCHAIN-AGG-PROPOSAL-V1" ‖ RoundContext::hash(shard 0) ‖ participant_root ‖ transcript_root ‖ aggregate_sketch_hash ‖ blake2_256(checkpoint_cid) ‖ da_manifest_hash)` — a swapped proposal or rotated attempt invalidates votes (`ProposalHashMismatch`). ceil(2c/3) approvals → `Finalized` (full finalize effects, `unattested: false`); ceil(2c/3) rejections → attempt archived `Challenged`, leader slashed `WrongAggregateSlashBps` (30%) + evicted. Duplicate votes `DuplicateAttestation`; votes cleared on resolution and on every new attempt |
-| 11 | `submit_round_challenge(task, evidence)` | **new in spec 13** — any signed. Evidence enum: `ConflictingProposal { alternative_proposal_hash, signature(64B sr25519 by the leader) }` → 30% slash + eviction (+ a live `Attesting` attempt is archived `Challenged`); `SelectiveOmission { worker, scope (0=chunk/1=opening), index, payload_hash, signature }` — receipt digest `blake2_256("FLCHAIN-AGG-RECEIPT-V1" ‖ SCALE(worker) ‖ SCALE(task u64) ‖ SCALE(round u32) ‖ SCALE(attempt u32) ‖ scope ‖ SCALE(index u32) ‖ payload_hash)` must verify under the leader key and `worker` must be absent from the frozen `RoundParticipants` → 20% slash. One accepted claim per (attempt[, worker]) (`ChallengeAlreadyClaimed`) |
+| 8 | `submit_openings(task, openings)` | **new in spec 12** — signed worker with a verified V2.1 commitment for the round's epoch (**spec 21**: for the round's SHARD — a commitment on another shard is `NotRoundParticipant`), while `SeedFinalized`. `openings` = BoundedVec (≤ `MaxOpenedCoords` = 256) of `{value: i128, salt: BoundedVec<u8,64>, siblings: BoundedVec<[u8;32],40>}` in derivation order; the chain derives the coordinate indices from `sha256("flchain-v2.1-opening-seed" ‖ round_seed ‖ RoundContext::hash(round's shard))` and verifies every Merkle path against the commitment's `update_root` plus the `max_l2_norm_quantized` value bound. Full byte spec: docs/V2_DESIGN.md "V2.1 On-Chain Vector Binding" + golden vectors `fl/tests/vectors/v21_golden.json` |
+| 9 | `close_openings(task, dropped)` | **new in spec 12** — round leader (`SeedFinalized → OpeningsVerified`): freezes the participant set; every epoch V2.1 commitment **of the round's shard (spec 21)** must have a verified opening or be in `dropped`; openers cannot be dropped (`CannotDropOpened`); accounts are deduplicated (one opening per account per shard round) |
+| 10 | `attest_round(task, proposal_hash, approve)` | **new in spec 13** — attestation-committee member (active DPoS delegates, `Config::AttestationCommittee`). `proposal_hash` must equal the attempt's canonical binding hash `blake2_256("FLCHAIN-AGG-PROPOSAL-V1" ‖ RoundContext::hash(round's shard) ‖ participant_root ‖ transcript_root ‖ aggregate_sketch_hash ‖ blake2_256(checkpoint_cid) ‖ da_manifest_hash)` — a swapped proposal or rotated attempt invalidates votes (`ProposalHashMismatch`). ceil(2c/3) approvals → `Finalized` (full finalize effects, `unattested: false`); ceil(2c/3) rejections → attempt archived `Challenged`, leader slashed `WrongAggregateSlashBps` (30%) + evicted. Duplicate votes `DuplicateAttestation`; votes cleared on resolution and on every new attempt |
+| 11 | `submit_round_challenge(task, evidence)` | **new in spec 13** — any signed. Evidence enum: `ConflictingProposal { alternative_proposal_hash, signature(64B sr25519 by the leader) }` → 30% slash + eviction (+ a live `Attesting` attempt is archived `Challenged`); `SelectiveOmission { worker, scope (0=chunk/1=opening), index, payload_hash, signature }` — receipt digest (**spec 21 layout**) `blake2_256("FLCHAIN-AGG-RECEIPT-V2" ‖ SCALE(worker) ‖ SCALE(task u64) ‖ SCALE(shard u16) ‖ SCALE(round u32) ‖ SCALE(attempt u32) ‖ scope ‖ SCALE(index u32) ‖ payload_hash)` must verify under the leader key and `worker` must be absent from the frozen `RoundParticipants` → 20% slash. One accepted claim per (attempt[, worker]) (`ChallengeAlreadyClaimed`) |
 | 13 | `set_paused(paused: bool)` | **new in spec 17** — Root/governance. M8 emergency pause: sets the `Paused` storage flag. While `true`, `crank_round` opens no new round and no new attempt (returns `Error::Paused`) — the round cadence is frozen — but already-live rounds still `settle_round` / `prune_round`, and the leader/committee phase calls still run, so an in-flight round drains to `Finalized`/`Settled`. Emits `PausedSet { paused }`. Idempotent. The rollback-safety control: pause → roll runtime back / resolve incident → unpause |
 | 12 | `report_round_loss(task, round, loss_delta_milli: i32, validation_set_hash: [u8;32])` | **new in spec 14** — attestation-committee member. Accepted while the round is the task's current `Attesting` attempt OR its outcome is `Finalized` (pre-`Settled`, i.e. before settlement consumes it). One report per member per round (`DuplicateLossReport`, bounded by `MaxAttestationVotes`); the FIRST report pins `validation_set_hash` (`ValidationSetMismatch` otherwise); the committee MEDIAN (lower median for even counts) lands in `RoundOutcomes.loss_report: Option<(i32, [u8;32])>` (SCALE layout change of `RoundOutcomeData`) — reports during `Attesting` fold at finalize, later ones update the outcome in place; reports and the pinned hash are cleared on every new attempt (they bind the attempt's proposed checkpoint) and by `prune_round`. Positive delta = validation loss went DOWN. Exposed to Rewards via `Pallet::epoch_round_loss_delta(task, epoch)` (new storage `RoundLossReports` / `RoundLossValidationSet`); the verifier sidecar's `evaluate_loss_delta()` hook is a stub returning `None` until the Phase 6 data plane |
+| 14 | `crank_round_shard(task, shard: u16)` | **new in spec 21** — `crank_round` for an explicit shard (any signed) |
+| 15 | `close_commits_shard(task, shard)` | **new in spec 21** — shard round leader |
+| 16 | `finalize_seed_shard(task, shard)` | **new in spec 21** — shard round leader |
+| 17 | `propose_aggregate_shard(task, shard, participant_root, transcript_root, aggregate_sketch_hash, checkpoint_cid, da_manifest_hash)` | **new in spec 21** — shard round leader |
+| 18 | `finalize_unattested_shard(task, shard)` | **new in spec 21** — any signed, dev bridge gate as idx 4 |
+| 19 | `settle_round_shard(task, shard, round)` | **new in spec 21** — any signed |
+| 20 | `prune_round_shard(task, shard, round)` | **new in spec 21** — Root / retention rule as idx 6 |
+| 21 | `submit_openings_shard(task, shard, openings)` | **new in spec 21** — signed worker holding a verified V2.1 commitment for THIS shard |
+| 22 | `close_openings_shard(task, shard, dropped)` | **new in spec 21** — shard round leader |
+| 23 | `attest_round_shard(task, shard, proposal_hash, approve)` | **new in spec 21** — committee member |
+| 24 | `submit_round_challenge_shard(task, shard, evidence)` | **new in spec 21** — any signed |
+| 25 | `report_round_loss_shard(task, shard, round, loss_delta_milli, validation_set_hash)` | **new in spec 21** — committee member |
 
 Spec 13 slashing (runtime constants, bps of the REMAINING bond; table from
 docs/AGGREGATOR_DECENTRALIZATION.md §3.3): `WrongAggregateSlashBps = 3000`
@@ -128,31 +169,48 @@ timed-out attempt (chain-detected via `crank_round`; accumulates). An
 retry (e.g. all aggregators evicted), the round `Closed`s instead of
 wedging.
 
-Key storage: `Rounds` (live state: round_id, attempt, phase, leader,
+Key storage (**spec 21**: everything round-scoped below is keyed by
+`(task, shard_index)` — shard 0 is the legacy task-scoped round):
+`Rounds` (live state per shard: round_id, attempt, phase, leader,
 phase_deadline, seed, proposal), `RoundOpenings` (**spec 12**: per (task,
-worker) verified V2.1 opening record — round_id, attempt, shard_index,
-vector_len, sketch contribution i128-vec; cleared when a new attempt/round
-opens), `RoundParticipants` (**spec 12**: frozen participant set per task,
-written by `close_openings`), `AttestationVotes` (**spec 13**: per-task
-bounded `(voter, approve)` list for the current attempt, cleared on
-resolution/new attempt), `ConflictClaims` / `OmissionClaims` (**spec 13**:
-double-jeopardy guards for accepted challenges), `AttemptHistory` (bounded, append-only
-failed attempts; **spec 12** adds `Challenged` as a recorded failure
-classification for on-chain sketch mismatches; **spec 13** also uses it for
-attestation rejections/timeouts and accepted conflicting-proposal
-challenges), `RoundOutcomes` (terminal record per round; carries
-`task_epoch: Option<u32>` — the training epoch the round aggregated, `None`
-for `Closed` rounds), `CanonicalCheckpoint` (round_id, cid — updated only on
-`Finalized`), `FinalizedEpochRounds` (`(task, task_epoch) -> round_id`,
-written only on `Finalized`, removed by `prune_round`; backs the rewards
-settlement gate via `Pallet::is_epoch_round_finalized`), `RoundInterval`,
-`AllowUnattested` (genesis flag), `Paused` (**spec 17**: genesis-configurable
-`bool` cadence pause, default `false`; set by `set_paused`).
+shard, worker) verified V2.1 opening record — round_id, attempt,
+shard_index, vector_len, sketch contribution i128-vec; cleared when a new
+attempt/round opens), `RoundParticipants` (**spec 12**: frozen participant
+set per shard round, written by `close_openings`), `AttestationVotes`
+(**spec 13**: per shard-round bounded `(voter, approve)` list for the
+current attempt, cleared on resolution/new attempt), `ConflictClaims` /
+`OmissionClaims` (**spec 13**: double-jeopardy guards for accepted
+challenges), `AttemptHistory` (bounded, append-only failed attempts;
+**spec 12** adds `Challenged` as a recorded failure classification for
+on-chain sketch mismatches; **spec 13** also uses it for attestation
+rejections/timeouts and accepted conflicting-proposal challenges),
+`RoundOutcomes` (terminal record per shard round; **spec 21** adds a
+`shard_index` field after `round_id`; carries `task_epoch: Option<u32>` —
+the training epoch the round aggregated, `None` for `Closed` rounds),
+`CanonicalCheckpoint` (per shard: round_id, cid — updated only on
+`Finalized`), `FinalizedEpochRounds` (**spec 21**: `(task, task_epoch) ->
+(shard_index, round_id)` of the shard round that COMPLETED the epoch
+barrier, removed by `prune_round` of that round; backs the rewards
+settlement gate via `Pallet::is_epoch_round_finalized`),
+`EpochActiveShards` / `EpochShardProgress` (**spec 21**: the all-shards
+epoch barrier — shards that opened / finalized a round in the current
+training epoch; cleared when the barrier completes), `RoundInterval`
+(still per task), `AllowUnattested` (genesis flag), `Paused` (**spec 17**:
+genesis-configurable `bool` cadence pause, default `false`; set by
+`set_paused`).
 
-**Epoch ↔ round mapping**: aggregation is the V2 epoch driver — finalizing a
-round advances `task.epoch` from E to E+1. "The round for epoch E" is the
-round whose finalize observed `task.epoch == E` (i.e. advanced the task INTO
-E+1), recorded at finalize time in `FinalizedEpochRounds(task, E)`.
+**Epoch ↔ round mapping**: aggregation is the V2 epoch driver. **Spec 21**:
+`task.epoch` advances from E to E+1 when EVERY shard registered in
+`EpochActiveShards` (populated by `open_round`) appears in
+`EpochShardProgress` (populated by round finalization) — the all-shards
+barrier, `EpochBarrierCompleted` event. Single-shard tasks (only shard 0
+active) advance on every finalize, exactly the pre-21 behaviour. "The
+round for epoch E" is the shard round whose finalize completed the barrier
+while observing `task.epoch == E`, recorded in
+`FinalizedEpochRounds(task, E) = (shard, round_id)`. A shard whose round
+`Closed`s (attempts exhausted) has NOT finalized — the barrier holds the
+epoch until that shard's next round finalizes (strict barrier; degraded
+modes are future work, see docs/PER_SHARD_ROUNDS.md).
 
 **`RoundContext`** (exported from `flchain-aggregation`): canonical domain
 `(protocol_version, genesis_hash, task_id, round_id, attempt, shard_id,
@@ -235,7 +293,7 @@ election with `pallet_session::SessionManager`.
 - `flchain_aggregation::LeaderSignatureVerifier` — **new in spec 13**; wired in the runtime (`Sr25519LeaderSignature`) to `sp_io::crypto::sr25519_verify` against the `AccountId32` bytes (mocks inject deterministic verifiers).
 - Task-registry admission constants (spec 12): `MIN_V2_SKETCH_DIM = 64`, `MAX_V2_SKETCH_DIM = 256` (≤ aggregation `MaxOpenedCoords`), `MAX_V2_OPENED_COORDS = 4096`, and `opened_coords_per_round >= sketch_dim` (see docs/V2_DESIGN.md "Sketch parameter admission"). Existing weaker configs are rejected at `create_task` (`InvalidSketchConfig`) — the Python client default `opened_coords_per_round` moved 32 → 128.
 - `flchain_task_registry::Pallet::draw_task_reward(task, amount)` — called by Rewards to burn escrow into `EpochRewardPool`.
-- `flchain_task_registry::Pallet::selected_aggregator` — **removed in spec 11**; use `flchain_aggregation::Pallet::round_leader(task, round, attempt)` / the `Rounds` storage (leader snapshot).
+- `flchain_task_registry::Pallet::selected_aggregator` — **removed in spec 11**; use `flchain_aggregation::Pallet::round_leader(task, shard, round, attempt)` (**spec 21**: gained the shard parameter) / the `Rounds` storage (leader snapshot).
 - `flchain-aggregation` `Config` supertraits `flchain_task_registry::Config` (reads `AggregatorBonds`/`AggregatorList`/`Tasks`, reuses `MaxCheckpointCidLen`); bond custody stays in task-registry because Rewards also gates on `AggregatorBonds`. On `Finalized` it calls `advance_task_epoch_unchecked` (V2 epoch driver).
 - `flchain_task_registry::Config::RoundLeaderTimeoutBlocks` — deprecated no-op since spec 11 (kept for source compatibility).
 
@@ -271,6 +329,18 @@ back-compat wrappers; callers — `scripts/run_experiment.py`,
 migrated). `InMemoryChainClient` mirrors the same round surface. The
 operator loop (`auditor_settle_loop.py`) cranks the round machine each pass
 for V2 tasks and keeps `advance_task_epoch` for V1 tasks only.
+**Spec 21 (per-shard rounds phase 4)**: every round-scoped
+`SubstrateRPCClient` method above (plus `submit_openings`,
+`close_openings`, `attest_round`, `submit_round_challenge`,
+`report_round_loss`, `get_round_participants`, `get_round_openings`,
+`get_canonical_checkpoint`) gained a keyword-only `shard_index: int = 0`
+matching the in-memory client, so `ShardScopedChain` now proxies the real
+chain too — shard 0 dispatches to the legacy call names, non-zero shards
+to the `*_shard` variants; storage reads always use the shard-keyed
+layout (hence `MIN_SUPPORTED_SPEC_VERSION = 21`).
+`get_round_context_hash(task, shard_id)` /
+`get_proposal_binding_hash(task, shard_id)` now read the SHARD's own
+round, mirroring the pallet's `round_context` semantics.
 
 Spec 12 (M3) additions: `submit_openings(task_id, openings)` /
 `close_openings(task_id, dropped=[])` /

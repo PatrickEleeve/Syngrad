@@ -6,8 +6,15 @@ use sp_runtime::RuntimeDebug;
 /// Per-task, monotonically increasing aggregation-round counter. Independent
 /// of the chain (session) epoch and of the task-registry `task.epoch` training
 /// counter: a round may be retried (new `attempt`) or abandoned without ever
-/// producing a training epoch advance.
+/// producing a training epoch advance. Per-shard rounds (spec 21): the
+/// counter is per `(task, shard)` — shard 3's round 2 and shard 0's round 2
+/// are unrelated rounds.
 pub type RoundId = u32;
+
+/// Model-shard index a round aggregates (per-shard rounds, spec 21). Shard 0
+/// doubles as the legacy single-shard round: the task-scoped extrinsics
+/// without a `shard_index` argument operate on shard 0.
+pub type ShardIndex = u16;
 
 /// The on-chain round state machine (M2).
 ///
@@ -191,6 +198,10 @@ pub struct AttemptRecordData<AccountId, BlockNumber> {
 )]
 pub struct RoundOutcomeData<AccountId, BlockNumber, Cid> {
     pub round_id: RoundId,
+    /// Model shard this round aggregated (per-shard rounds, spec 21; 0 for
+    /// legacy single-shard tasks). Redundant with the storage key — kept in
+    /// the record so archived outcomes are self-describing.
+    pub shard_index: ShardIndex,
     /// Attempt that produced this outcome.
     pub attempt: u32,
     pub leader: AccountId,
@@ -278,25 +289,32 @@ pub struct OpeningRecordData<Sketch> {
 /// `proposal_hash = blake2_256(FLCHAIN-AGG-PROPOSAL-V1 ‖ round_ctx_hash(32)
 /// ‖ participant_root(32) ‖ transcript_root(32) ‖ aggregate_sketch_hash(32)
 /// ‖ blake2_256(checkpoint_cid)(32) ‖ da_manifest_hash(32))`, where
-/// `round_ctx_hash = RoundContext::hash()` with `shard_id = 0` for the
-/// proposal's round attempt. Attestation votes bind to this hash, so a
+/// `round_ctx_hash = RoundContext::hash()` with `shard_id` = the shard the
+/// round aggregates (0 for legacy single-shard rounds, so those stay
+/// bit-identical) for the proposal's round attempt. Attestation votes bind
+/// to this hash, so a
 /// swapped proposal (or a retried attempt) invalidates prior votes; a
 /// leader-signed alternative hash for the same round attempt is objective
 /// conflicting-proposal evidence. Python twin:
 /// `flchain_fl.receipts.proposal_binding_hash`.
 pub const PROPOSAL_BINDING_DOMAIN: &[u8; 23] = b"FLCHAIN-AGG-PROPOSAL-V1";
 
-/// Domain-separation prefix of aggregator submission receipts (M4).
+/// Domain-separation prefix of aggregator submission receipts (M4; V2
+/// layout since spec 21 — per-shard rounds).
 ///
-/// `receipt_digest = blake2_256(FLCHAIN-AGG-RECEIPT-V1 ‖ SCALE(worker) ‖
-/// SCALE(task_id: u64) ‖ SCALE(round_id: u32) ‖ SCALE(attempt: u32) ‖
-/// scope(1B: 0 = gradient chunk, 1 = sketch opening) ‖ SCALE(index: u32) ‖
-/// payload_hash(32))`. The leader signs this digest (sr25519) in its gRPC
-/// `SubmitGradientChunk`/`SubmitSketchOpening` responses; a receipt for a
-/// worker absent from the frozen participant set is objective
-/// selective-omission evidence. Python twin:
-/// `flchain_fl.receipts.receipt_digest`.
-pub const RECEIPT_DOMAIN: &[u8; 22] = b"FLCHAIN-AGG-RECEIPT-V1";
+/// `receipt_digest = blake2_256(FLCHAIN-AGG-RECEIPT-V2 ‖ SCALE(worker) ‖
+/// SCALE(task_id: u64) ‖ SCALE(shard_index: u16) ‖ SCALE(round_id: u32) ‖
+/// SCALE(attempt: u32) ‖ scope(1B: 0 = gradient chunk, 1 = sketch opening) ‖
+/// SCALE(index: u32) ‖ payload_hash(32))`. The leader signs this digest
+/// (sr25519) in its gRPC `SubmitGradientChunk`/`SubmitSketchOpening`
+/// responses; a receipt for a worker absent from the frozen participant set
+/// is objective selective-omission evidence. `shard_index` entered the
+/// layout (with the V1→V2 domain bump) when rounds became per-shard: two
+/// concurrent shard rounds of one task can share `(round_id, attempt)`, so
+/// without the shard a receipt issued in one shard's data plane could be
+/// replayed as omission evidence against another shard's participant set.
+/// Python twin: `flchain_fl.receipts.receipt_digest`.
+pub const RECEIPT_DOMAIN: &[u8; 22] = b"FLCHAIN-AGG-RECEIPT-V2";
 
 /// Receipt scope discriminants (the `scope` byte of the receipt digest).
 pub const RECEIPT_SCOPE_CHUNK: u8 = 0;

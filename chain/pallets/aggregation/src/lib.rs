@@ -33,6 +33,19 @@
 //! * **V1 tasks keep the old path** (fl-pow `advance_task_epoch`); rounds
 //!   here exist only for `VerificationProfile::V2Sketch` tasks. For V2 tasks
 //!   a `Finalized` round drives `advance_task_epoch_unchecked` directly.
+//! * **Per-shard rounds (spec 21).** Round state is keyed `(task_id,
+//!   shard_index)` so every model shard runs its own concurrent round state
+//!   machine (leader, seed, openings, attestation). The pre-spec-21
+//!   task-scoped extrinsics remain at their original call indices and
+//!   operate on shard 0; `*_shard` variants at new indices take an explicit
+//!   `shard_index`. The task training epoch advances behind an all-shards
+//!   barrier: every shard that opened a round in the current epoch
+//!   ([`EpochActiveShards`]) must finalize ([`EpochShardProgress`]) before
+//!   `advance_task_epoch_unchecked` fires — single-shard tasks (only shard 0
+//!   active) advance immediately, exactly the pre-spec-21 behaviour. The
+//!   executable twin of these semantics is
+//!   `flchain_fl.chain_client.InMemoryChainClient` (per-shard rounds
+//!   phase 3); testnet reset, no storage migration.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 // FRAME generics make some closure return types inherently verbose.
@@ -56,7 +69,7 @@ pub use types::{
     AggregateProposalData, AggregatorSlashReason, AttemptRecordData, CoordinateOpeningData,
     OpeningRecordData, PROPOSAL_BINDING_DOMAIN, RECEIPT_DOMAIN, RECEIPT_SCOPE_CHUNK,
     RECEIPT_SCOPE_OPENING, ROUND_CONTEXT_DOMAIN, RoundChallengeEvidence, RoundContext, RoundId,
-    RoundOutcomeData, RoundPhase, RoundStateData,
+    RoundOutcomeData, RoundPhase, RoundStateData, ShardIndex,
 };
 
 use frame_support::BoundedVec;
@@ -181,7 +194,7 @@ pub mod pallet {
     use super::{
         AggregateProposalOf, AttemptRecordOf, AttestationCommitteeProvider, CidOf,
         CoordinateOpeningOf, LeaderSignatureVerifier, OpeningRecordOf, RoundContext, RoundId,
-        RoundOutcomeOf, RoundPhase, RoundStateData, RoundStateOf, SketchStatusNotifier,
+        RoundOutcomeOf, RoundPhase, RoundStateData, RoundStateOf, ShardIndex, SketchStatusNotifier,
         V2CommitmentInfo, V2CommitmentProvider, binding,
     };
     use crate::types::{
@@ -314,6 +327,15 @@ pub mod pallet {
         #[pallet::constant]
         type WithholdingSlashBps: Get<u32>;
 
+        // === Per-shard rounds (spec 21) ===
+
+        /// Upper bound on distinct shards that may run rounds for one task
+        /// (bounds the epoch-barrier shard vectors [`EpochActiveShards`] /
+        /// [`EpochShardProgress`]). Must cover the largest planned
+        /// `num_shards` (8 for the 70B pipeline target) with headroom.
+        #[pallet::constant]
+        type MaxTaskShards: Get<u32>;
+
         /// Extrinsic weights (hand-tuned conservative bounds today;
         /// benchmark-generated on target hardware later — see
         /// `weights.rs` and `docs/BENCHMARKING.md`).
@@ -323,111 +345,177 @@ pub mod pallet {
     #[pallet::pallet]
     pub struct Pallet<T>(_);
 
-    /// Live (or most recent terminal) round state per task.
+    /// Live (or most recent terminal) round state per `(task, shard)`
+    /// (per-shard rounds, spec 21; shard 0 = legacy task-scoped round).
     #[pallet::storage]
     #[pallet::getter(fn rounds)]
-    pub type Rounds<T: Config> = StorageMap<_, Blake2_128Concat, TaskId, RoundStateOf<T>>;
-
-    /// Failed attempts of each round, preserved (never overwritten) and
-    /// bounded by `MaxAttemptsPerRound`.
-    #[pallet::storage]
-    #[pallet::getter(fn attempt_history)]
-    pub type AttemptHistory<T: Config> = StorageDoubleMap<
+    pub type Rounds<T: Config> = StorageDoubleMap<
         _,
         Blake2_128Concat,
         TaskId,
         Blake2_128Concat,
-        RoundId,
+        ShardIndex,
+        RoundStateOf<T>,
+    >;
+
+    /// Failed attempts of each shard round, preserved (never overwritten)
+    /// and bounded by `MaxAttemptsPerRound`.
+    #[pallet::storage]
+    #[pallet::getter(fn attempt_history)]
+    pub type AttemptHistory<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, TaskId>,
+            NMapKey<Blake2_128Concat, ShardIndex>,
+            NMapKey<Blake2_128Concat, RoundId>,
+        ),
         BoundedVec<AttemptRecordOf<T>, T::MaxAttemptsPerRound>,
         ValueQuery,
     >;
 
-    /// Terminal record per round (`Finalized`/`Settled` with the winning
-    /// proposal, or `Closed`). Pruned permissionlessly after the retention
-    /// window.
+    /// Terminal record per shard round (`Finalized`/`Settled` with the
+    /// winning proposal, or `Closed`). Pruned permissionlessly after the
+    /// retention window.
     #[pallet::storage]
     #[pallet::getter(fn round_outcomes)]
-    pub type RoundOutcomes<T: Config> =
-        StorageDoubleMap<_, Blake2_128Concat, TaskId, Blake2_128Concat, RoundId, RoundOutcomeOf<T>>;
+    pub type RoundOutcomes<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, TaskId>,
+            NMapKey<Blake2_128Concat, ShardIndex>,
+            NMapKey<Blake2_128Concat, RoundId>,
+        ),
+        RoundOutcomeOf<T>,
+    >;
 
-    /// Canonical checkpoint pointer per task: (round that produced it, CID).
-    /// Updated ONLY when a round reaches `Finalized`.
+    /// Canonical checkpoint pointer per `(task, shard)`: (round that
+    /// produced it, CID). Updated ONLY when the shard's round reaches
+    /// `Finalized`.
     #[pallet::storage]
     #[pallet::getter(fn canonical_checkpoint)]
-    pub type CanonicalCheckpoint<T: Config> =
-        StorageMap<_, Blake2_128Concat, TaskId, (RoundId, CidOf<T>)>;
+    pub type CanonicalCheckpoint<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        Blake2_128Concat,
+        ShardIndex,
+        (RoundId, CidOf<T>),
+    >;
 
-    /// Task-epoch → finalized-round index: `(task_id, epoch) -> round_id`
-    /// where `epoch` is the task training epoch the round aggregated (i.e.
-    /// `task.epoch` at finalize time; the finalize advanced the task into
-    /// `epoch + 1`). Written ONLY on `Finalized`; consumed by the rewards
-    /// pallet's `RoundFinalizedProvider` settlement gate; removed when the
-    /// producing round is pruned.
+    /// Task-epoch → finalized-round index: `(task_id, epoch) ->
+    /// (shard_index, round_id)` of the shard round whose finalization
+    /// COMPLETED the all-shards epoch barrier for training epoch `epoch`
+    /// (i.e. `task.epoch` at finalize time; the finalize advanced the task
+    /// into `epoch + 1`). Written ONLY when the barrier completes — for
+    /// single-shard tasks that is every `Finalized` round, exactly the
+    /// pre-spec-21 behaviour. Consumed by the rewards pallet's
+    /// `RoundFinalizedProvider` settlement gate; removed when the producing
+    /// round is pruned.
     #[pallet::storage]
     #[pallet::getter(fn finalized_epoch_rounds)]
     pub type FinalizedEpochRounds<T: Config> =
-        StorageDoubleMap<_, Blake2_128Concat, TaskId, Blake2_128Concat, u32, RoundId>;
+        StorageDoubleMap<_, Blake2_128Concat, TaskId, Blake2_128Concat, u32, (ShardIndex, RoundId)>;
 
-    /// Verified V2.1 coordinate openings for the task's CURRENT round
+    /// Shards that opened a round during the task's CURRENT training epoch
+    /// (per-shard rounds, spec 21). Registered by `open_round`; the epoch
+    /// barrier in `do_finalize_round` waits for every listed shard to
+    /// finalize before advancing `task.epoch`, then clears the list.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_active_shards)]
+    pub type EpochActiveShards<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        BoundedVec<ShardIndex, T::MaxTaskShards>,
+        ValueQuery,
+    >;
+
+    /// Shards that finalized a round during the task's CURRENT training
+    /// epoch (the barrier's progress side; cleared together with
+    /// [`EpochActiveShards`] when the epoch advances).
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_shard_progress)]
+    pub type EpochShardProgress<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        BoundedVec<ShardIndex, T::MaxTaskShards>,
+        ValueQuery,
+    >;
+
+    /// Verified V2.1 coordinate openings for the shard's CURRENT round
     /// attempt, per worker. Written by `submit_openings` (which verifies the
     /// Merkle paths against the worker's committed `update_root` before
     /// storing anything); cleared whenever a new attempt or round opens.
     #[pallet::storage]
     #[pallet::getter(fn round_openings)]
-    pub type RoundOpenings<T: Config> = StorageDoubleMap<
+    pub type RoundOpenings<T: Config> = StorageNMap<
         _,
-        Blake2_128Concat,
-        TaskId,
-        Blake2_128Concat,
-        T::AccountId,
+        (
+            NMapKey<Blake2_128Concat, TaskId>,
+            NMapKey<Blake2_128Concat, ShardIndex>,
+            NMapKey<Blake2_128Concat, T::AccountId>,
+        ),
         OpeningRecordOf<T>,
     >;
 
     /// Participant set frozen at `close_openings` (workers whose openings
-    /// verified; dropped workers excluded) for the task's current round
+    /// verified; dropped workers excluded) for the shard's current round
     /// attempt. The on-chain sketch-consistency check in `propose_aggregate`
     /// sums exactly these workers' contributions.
     #[pallet::storage]
     #[pallet::getter(fn round_participants)]
-    pub type RoundParticipants<T: Config> = StorageMap<
+    pub type RoundParticipants<T: Config> = StorageDoubleMap<
         _,
         Blake2_128Concat,
         TaskId,
+        Blake2_128Concat,
+        ShardIndex,
         BoundedVec<T::AccountId, T::MaxRoundParticipants>,
         OptionQuery,
     >;
 
-    /// Attestation votes for the task's CURRENT round attempt (M4): each
+    /// Attestation votes for the shard's CURRENT round attempt (M4): each
     /// committee member's `(voter, approve)` pair, bound to the attempt's
     /// canonical proposal binding hash at vote time. Cleared whenever a new
     /// attempt or round opens and when the vote resolves.
     #[pallet::storage]
     #[pallet::getter(fn attestation_votes)]
-    pub type AttestationVotes<T: Config> = StorageMap<
+    pub type AttestationVotes<T: Config> = StorageDoubleMap<
         _,
         Blake2_128Concat,
         TaskId,
+        Blake2_128Concat,
+        ShardIndex,
         BoundedVec<(T::AccountId, bool), T::MaxAttestationVotes>,
         ValueQuery,
     >;
 
     /// One accepted conflicting-proposal challenge per round attempt
     /// (double-jeopardy guard): `(round_id, attempt)` of the last accepted
-    /// conflict claim for the task.
+    /// conflict claim for the `(task, shard)`.
     #[pallet::storage]
-    pub type ConflictClaims<T: Config> =
-        StorageMap<_, Blake2_128Concat, TaskId, (RoundId, u32), OptionQuery>;
-
-    /// One accepted selective-omission challenge per (worker, round attempt)
-    /// (double-jeopardy guard): `(round_id, attempt)` of the last accepted
-    /// omission claim for that worker on the task.
-    #[pallet::storage]
-    pub type OmissionClaims<T: Config> = StorageDoubleMap<
+    pub type ConflictClaims<T: Config> = StorageDoubleMap<
         _,
         Blake2_128Concat,
         TaskId,
         Blake2_128Concat,
-        T::AccountId,
+        ShardIndex,
+        (RoundId, u32),
+        OptionQuery,
+    >;
+
+    /// One accepted selective-omission challenge per (worker, round attempt)
+    /// (double-jeopardy guard): `(round_id, attempt)` of the last accepted
+    /// omission claim for that worker on the `(task, shard)`.
+    #[pallet::storage]
+    pub type OmissionClaims<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, TaskId>,
+            NMapKey<Blake2_128Concat, ShardIndex>,
+            NMapKey<Blake2_128Concat, T::AccountId>,
+        ),
         (RoundId, u32),
         OptionQuery,
     >;
@@ -438,19 +526,20 @@ pub mod pallet {
     #[pallet::getter(fn round_interval)]
     pub type RoundInterval<T: Config> = StorageMap<_, Blake2_128Concat, TaskId, u32, OptionQuery>;
 
-    /// Committee loss-delta reports per (task, round) — spec 14: bounded
-    /// `(reporter, loss_delta_milli)` list from `report_round_loss`. The
-    /// MEDIAN of the reports is what lands in the round outcome. Cleared
+    /// Committee loss-delta reports per (task, shard, round) — spec 14:
+    /// bounded `(reporter, loss_delta_milli)` list from `report_round_loss`.
+    /// The MEDIAN of the reports is what lands in the round outcome. Cleared
     /// when a new attempt of the round opens (the reports bind to the
     /// attempt's proposed checkpoint) and by `prune_round`.
     #[pallet::storage]
     #[pallet::getter(fn round_loss_reports)]
-    pub type RoundLossReports<T: Config> = StorageDoubleMap<
+    pub type RoundLossReports<T: Config> = StorageNMap<
         _,
-        Blake2_128Concat,
-        TaskId,
-        Blake2_128Concat,
-        RoundId,
+        (
+            NMapKey<Blake2_128Concat, TaskId>,
+            NMapKey<Blake2_128Concat, ShardIndex>,
+            NMapKey<Blake2_128Concat, RoundId>,
+        ),
         BoundedVec<(T::AccountId, i32), T::MaxAttestationVotes>,
         ValueQuery,
     >;
@@ -460,12 +549,13 @@ pub mod pallet {
     /// match or are rejected (`ValidationSetMismatch`) — the median is only
     /// meaningful over one pinned validation set.
     #[pallet::storage]
-    pub type RoundLossValidationSet<T: Config> = StorageDoubleMap<
+    pub type RoundLossValidationSet<T: Config> = StorageNMap<
         _,
-        Blake2_128Concat,
-        TaskId,
-        Blake2_128Concat,
-        RoundId,
+        (
+            NMapKey<Blake2_128Concat, TaskId>,
+            NMapKey<Blake2_128Concat, ShardIndex>,
+            NMapKey<Blake2_128Concat, RoundId>,
+        ),
         [u8; 32],
         OptionQuery,
     >;
@@ -530,9 +620,12 @@ pub mod pallet {
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
         /// A new round attempt was opened (round 1, a retry, or a follow-up
-        /// round after the cadence interval).
+        /// round after the cadence interval). `shard_index` is the model
+        /// shard the round aggregates (0 for legacy single-shard rounds;
+        /// same for every round event below — spec 21).
         RoundOpened {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             leader: T::AccountId,
@@ -540,17 +633,20 @@ pub mod pallet {
         },
         CommitsClosed {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
         },
         SeedFinalized {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             seed: [u8; 32],
         },
         AggregateProposed {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             leader: T::AccountId,
@@ -558,17 +654,20 @@ pub mod pallet {
         /// The round finalized; the canonical checkpoint pointer was updated.
         RoundFinalized {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             unattested: bool,
         },
         RoundSettled {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
         },
         /// A live attempt missed its phase deadline and was archived.
         RoundTimedOut {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             reached_phase: RoundPhase,
@@ -576,6 +675,7 @@ pub mod pallet {
         /// A new attempt was opened after a timeout (leader rotated).
         RoundRetrying {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             new_attempt: u32,
             new_leader: T::AccountId,
@@ -583,27 +683,38 @@ pub mod pallet {
         /// The round exhausted its attempts and closed without an aggregate.
         RoundClosed {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempts: u32,
         },
         RoundPruned {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
+        },
+        /// The all-shards epoch barrier completed: every shard that opened a
+        /// round in training epoch `epoch` finalized, and the task advanced
+        /// into `epoch + 1` (spec 21).
+        EpochBarrierCompleted {
+            task_id: TaskId,
+            epoch: u32,
+            shards: u32,
         },
         RoundIntervalSet {
             task_id: TaskId,
             interval_blocks: u32,
         },
+        // (`RoundIntervalSet` and `PausedSet` stay shard-agnostic: the
+        // cadence override is per task and the pause is chain-global.)
         /// The M8 governance emergency pause flag was set (`paused`) by
         /// Root/governance. While paused the round cadence is frozen (see
         /// [`Paused`]).
-        PausedSet {
-            paused: bool,
-        },
+        PausedSet { paused: bool },
         /// A worker's V2.1 coordinate openings verified against its
         /// committed `update_root` at the seed-derived coordinates.
         OpeningSubmitted {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             worker: T::AccountId,
@@ -613,6 +724,7 @@ pub mod pallet {
         /// advanced to `OpeningsVerified` with a frozen participant set.
         RoundOpeningsVerified {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             participants: u32,
@@ -624,6 +736,7 @@ pub mod pallet {
         /// the round retried or closed.
         RoundChallenged {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             expected_sketch_hash: [u8; 32],
@@ -632,6 +745,7 @@ pub mod pallet {
         /// A committee member attested the current round proposal (M4).
         RoundAttested {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             voter: T::AccountId,
@@ -641,6 +755,7 @@ pub mod pallet {
         /// attempt was archived as `Challenged` and the leader slashed.
         AttestationRejected {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
         },
@@ -648,6 +763,7 @@ pub mod pallet {
         /// on-chain and the leader was slashed.
         RoundChallengeAccepted {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             challenger: T::AccountId,
@@ -657,6 +773,7 @@ pub mod pallet {
         /// stored round-outcome value is the running MEDIAN of all reports.
         RoundLossReported {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             reporter: T::AccountId,
             loss_delta_milli: i32,
@@ -667,6 +784,7 @@ pub mod pallet {
         /// protocol reason).
         LeaderSlashed {
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             leader: T::AccountId,
@@ -805,6 +923,9 @@ pub mod pallet {
         /// `crank_round` will not open a new round or attempt. In-flight
         /// rounds can still be settled/pruned.
         Paused,
+        /// More distinct shards opened rounds this epoch than
+        /// `MaxTaskShards` can track (spec 21 epoch barrier).
+        TooManyActiveShards,
     }
 
     #[pallet::call]
@@ -820,81 +941,21 @@ pub mod pallet {
         /// All gates are on-chain state, so no trust in the caller is
         /// required; duplicate cranks fail deterministically
         /// (`DeadlineNotReached` / `IntervalNotElapsed`).
+        ///
+        /// Task-scoped legacy form: operates on shard 0. Per-shard rounds
+        /// use [`Call::crank_round_shard`] (same for every task-scoped call
+        /// below and its `*_shard` twin — spec 21).
         #[pallet::call_index(0)]
         #[pallet::weight(T::WeightInfo::crank_round())]
         pub fn crank_round(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
-            ensure_signed(origin)?;
-            // M8 emergency pause: freeze the round cadence. Every `crank_round`
-            // path either opens Round 1, opens the next round, or archives a
-            // timed-out attempt and opens a retry — all of which create a new
-            // round or a new attempt. Refuse the whole crank while paused;
-            // `settle_round` / `prune_round` remain available so an in-flight
-            // round still drains.
-            ensure!(!Paused::<T>::get(), Error::<T>::Paused);
-            let now = <frame_system::Pallet<T>>::block_number();
-
-            let Some(state) = Rounds::<T>::get(task_id) else {
-                // Round cadence entry point: auto-open Round 1 for Assigned
-                // V2 tasks.
-                return Self::open_round(task_id, 1, 1, now);
-            };
-
-            if state.phase.is_live() {
-                ensure!(now > state.phase_deadline, Error::<T>::DeadlineNotReached);
-                Self::deposit_event(Event::RoundTimedOut {
-                    task_id,
-                    round_id: state.round_id,
-                    attempt: state.attempt,
-                    reached_phase: state.phase,
-                });
-                // M4: an attestation deadline passing without quorum is a
-                // failed attestation — archive as `Challenged`; every other
-                // live-phase miss is a plain timeout. Both are objective
-                // withholding (the leader failed to complete the attempt),
-                // slashed at the small escalating per-occurrence rate.
-                let failure = if state.phase == RoundPhase::Attesting {
-                    RoundPhase::Challenged
-                } else {
-                    RoundPhase::TimedOut
-                };
-                Self::slash_leader(
-                    task_id,
-                    &state,
-                    AggregatorSlashReason::Withholding,
-                    T::WithholdingSlashBps::get(),
-                );
-                return Self::fail_attempt(task_id, state, now, failure);
-            }
-
-            // Terminal phase: open the next round once the cadence interval
-            // has elapsed.
-            let ended_at = state.ended_at.unwrap_or(state.phase_deadline);
-            let interval: BlockNumberFor<T> = Self::round_interval_blocks(task_id).saturated_into();
-            ensure!(
-                now >= ended_at.saturating_add(interval),
-                Error::<T>::IntervalNotElapsed
-            );
-            let next_round = state
-                .round_id
-                .checked_add(1)
-                .ok_or(Error::<T>::RoundOverflow)?;
-            Self::open_round(task_id, next_round, 1, now)
+            Self::do_crank_round(origin, task_id, 0)
         }
 
         /// Leader-only: close the commitment window (`Open` → `CommitClosed`).
         #[pallet::call_index(1)]
         #[pallet::weight(T::WeightInfo::close_commits())]
         pub fn close_commits(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
-            let (_, mut state) = Self::ensure_leader_in_phase(origin, task_id, RoundPhase::Open)?;
-            Self::advance_phase(&mut state, RoundPhase::CommitClosed);
-            let (round_id, attempt) = (state.round_id, state.attempt);
-            Rounds::<T>::insert(task_id, state);
-            Self::deposit_event(Event::CommitsClosed {
-                task_id,
-                round_id,
-                attempt,
-            });
-            Ok(())
+            Self::do_close_commits(origin, task_id, 0)
         }
 
         /// Leader-only: fix the round randomness
@@ -910,20 +971,7 @@ pub mod pallet {
         #[pallet::call_index(2)]
         #[pallet::weight(T::WeightInfo::finalize_seed())]
         pub fn finalize_seed(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
-            let (_, mut state) =
-                Self::ensure_leader_in_phase(origin, task_id, RoundPhase::CommitClosed)?;
-            let seed = Self::derive_round_seed(task_id, state.round_id, state.attempt);
-            state.seed = Some(seed);
-            Self::advance_phase(&mut state, RoundPhase::SeedFinalized);
-            let (round_id, attempt) = (state.round_id, state.attempt);
-            Rounds::<T>::insert(task_id, state);
-            Self::deposit_event(Event::SeedFinalized {
-                task_id,
-                round_id,
-                attempt,
-                seed,
-            });
-            Ok(())
+            Self::do_finalize_seed(origin, task_id, 0)
         }
 
         /// Leader-only: anchor the aggregate proposal (→ `Attesting`).
@@ -960,92 +1008,16 @@ pub mod pallet {
             checkpoint_cid: Vec<u8>,
             da_manifest_hash: [u8; 32],
         ) -> DispatchResult {
-            let leader = ensure_signed(origin)?;
-            let mut state = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
-            ensure!(leader == state.leader, Error::<T>::NotRoundLeader);
-            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
-                .ok_or(Error::<T>::TaskNotFound)?;
-
-            let v21 = match state.phase {
-                RoundPhase::OpeningsVerified => true,
-                RoundPhase::SeedFinalized => {
-                    // Legacy V2.0 skip: only while on-chain openings are
-                    // impossible for at least one participant.
-                    let infos = T::CommitmentSource::verified_v2_commitments(task_id, task.epoch);
-                    ensure!(
-                        infos.is_empty() || infos.iter().any(|info| info.vector_len.is_none()),
-                        Error::<T>::OpeningsRequired
-                    );
-                    false
-                }
-                _ => return Err(Error::<T>::PhaseMismatch.into()),
-            };
-
-            if v21 {
-                let participants =
-                    RoundParticipants::<T>::get(task_id).ok_or(Error::<T>::PhaseMismatch)?;
-                let mut total: Vec<i128> = Vec::new();
-                for worker in participants.iter() {
-                    let record = RoundOpenings::<T>::get(task_id, worker)
-                        .ok_or(Error::<T>::MissingOpening)?;
-                    ensure!(
-                        record.round_id == state.round_id && record.attempt == state.attempt,
-                        Error::<T>::MissingOpening
-                    );
-                    binding::sum_sketches(&mut total, &record.sketch)
-                        .ok_or(Error::<T>::VectorLenMismatch)?;
-                }
-                let expected = binding::aggregate_sketch_hash(&total);
-                if expected != aggregate_sketch_hash {
-                    // Objective inconsistency between the leader's claimed
-                    // aggregate and the verified openings: challenge the
-                    // attempt (archived, never overwritten), slash the
-                    // leader at the wrong-aggregate tier (M4, evicts from
-                    // the leader registry) and retry/close.
-                    let now = <frame_system::Pallet<T>>::block_number();
-                    let (round_id, attempt) = (state.round_id, state.attempt);
-                    Self::deposit_event(Event::RoundChallenged {
-                        task_id,
-                        round_id,
-                        attempt,
-                        expected_sketch_hash: expected,
-                        proposed_sketch_hash: aggregate_sketch_hash,
-                    });
-                    Self::slash_leader(
-                        task_id,
-                        &state,
-                        AggregatorSlashReason::WrongAggregate,
-                        T::WrongAggregateSlashBps::get(),
-                    );
-                    return Self::fail_attempt(task_id, state, now, RoundPhase::Challenged);
-                }
-                // On-chain sketch consistency proven: report Verified sketch
-                // status for every frozen participant (idempotent).
-                for worker in participants.iter() {
-                    T::SketchStatus::note_sketch_verified(task.epoch, worker);
-                }
-            }
-
-            let cid: CidOf<T> = checkpoint_cid
-                .try_into()
-                .map_err(|_| Error::<T>::CheckpointCidTooLong)?;
-            state.proposal = Some(AggregateProposalOf::<T> {
+            Self::do_propose_aggregate(
+                origin,
+                task_id,
+                0,
                 participant_root,
                 transcript_root,
                 aggregate_sketch_hash,
-                checkpoint_cid: cid,
+                checkpoint_cid,
                 da_manifest_hash,
-            });
-            Self::advance_phase(&mut state, RoundPhase::Attesting);
-            let (round_id, attempt) = (state.round_id, state.attempt);
-            Rounds::<T>::insert(task_id, state);
-            Self::deposit_event(Event::AggregateProposed {
-                task_id,
-                round_id,
-                attempt,
-                leader,
-            });
-            Ok(())
+            )
         }
 
         /// LEGACY dev bridge (`Attesting` → `Finalized`), superseded by M4
@@ -1057,17 +1029,7 @@ pub mod pallet {
         #[pallet::call_index(4)]
         #[pallet::weight(T::WeightInfo::finalize_unattested())]
         pub fn finalize_unattested(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
-            ensure_signed(origin)?;
-            ensure!(
-                AllowUnattested::<T>::get(),
-                Error::<T>::UnattestedFinalizeDisabled
-            );
-            let state = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
-            ensure!(
-                state.phase == RoundPhase::Attesting,
-                Error::<T>::PhaseMismatch
-            );
-            Self::do_finalize_round(task_id, state, true)
+            Self::do_finalize_unattested(origin, task_id, 0)
         }
 
         /// Permissionless bookkeeping: mark a `Finalized` round outcome as
@@ -1081,31 +1043,7 @@ pub mod pallet {
             task_id: TaskId,
             round_id: RoundId,
         ) -> DispatchResult {
-            ensure_signed(origin)?;
-            let now = <frame_system::Pallet<T>>::block_number();
-            RoundOutcomes::<T>::try_mutate(task_id, round_id, |maybe| -> DispatchResult {
-                let outcome = maybe.as_mut().ok_or(Error::<T>::RoundOutcomeNotFound)?;
-                ensure!(
-                    outcome.phase == RoundPhase::Finalized,
-                    Error::<T>::RoundNotFinalized
-                );
-                ensure!(outcome.settled_at.is_none(), Error::<T>::AlreadySettled);
-                outcome.phase = RoundPhase::Settled;
-                outcome.settled_at = Some(now);
-                Ok(())
-            })?;
-            // Keep the live state's phase in sync when the settled round is
-            // still the task's most recent round.
-            Rounds::<T>::mutate(task_id, |maybe| {
-                if let Some(state) = maybe
-                    && state.round_id == round_id
-                    && state.phase == RoundPhase::Finalized
-                {
-                    state.phase = RoundPhase::Settled;
-                }
-            });
-            Self::deposit_event(Event::RoundSettled { task_id, round_id });
-            Ok(())
+            Self::do_settle_round(origin, task_id, 0, round_id)
         }
 
         /// Prune one old round's outcome + attempt history. Permissionless
@@ -1121,33 +1059,7 @@ pub mod pallet {
             task_id: TaskId,
             round_id: RoundId,
         ) -> DispatchResult {
-            let is_root = ensure_root(origin.clone()).is_ok();
-            if !is_root {
-                ensure_signed(origin)?;
-            }
-            let current = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
-            ensure!(round_id != current.round_id, Error::<T>::RoundStillCurrent);
-            let outcome = RoundOutcomes::<T>::get(task_id, round_id)
-                .ok_or(Error::<T>::RoundOutcomeNotFound)?;
-            ensure!(
-                matches!(outcome.phase, RoundPhase::Settled | RoundPhase::Closed),
-                Error::<T>::RoundNotPrunable
-            );
-            if !is_root {
-                ensure!(
-                    round_id.saturating_add(T::RetentionRounds::get()) <= current.round_id,
-                    Error::<T>::RetentionNotElapsed
-                );
-            }
-            RoundOutcomes::<T>::remove(task_id, round_id);
-            AttemptHistory::<T>::remove(task_id, round_id);
-            RoundLossReports::<T>::remove(task_id, round_id);
-            RoundLossValidationSet::<T>::remove(task_id, round_id);
-            if let Some(epoch) = outcome.task_epoch {
-                FinalizedEpochRounds::<T>::remove(task_id, epoch);
-            }
-            Self::deposit_event(Event::RoundPruned { task_id, round_id });
-            Ok(())
+            Self::do_prune_round(origin, task_id, 0, round_id)
         }
 
         /// Set the task's round cadence (`target_round_interval_blocks`).
@@ -1201,106 +1113,7 @@ pub mod pallet {
             task_id: TaskId,
             openings: BoundedVec<CoordinateOpeningOf<T>, T::MaxOpenedCoords>,
         ) -> DispatchResult {
-            let who = ensure_signed(origin)?;
-            let state = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
-            ensure!(
-                state.phase == RoundPhase::SeedFinalized,
-                Error::<T>::PhaseMismatch
-            );
-            let seed = state.seed.ok_or(Error::<T>::SeedMissing)?;
-            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
-                .ok_or(Error::<T>::TaskNotFound)?;
-            let sketch_config = task.sketch_config.ok_or(Error::<T>::NotSketchTask)?;
-
-            let infos = T::CommitmentSource::verified_v2_commitments(task_id, task.epoch);
-            let info: V2CommitmentInfo<T::AccountId> = infos
-                .into_iter()
-                .find(|info| info.worker == who)
-                .ok_or(Error::<T>::NotRoundParticipant)?;
-            let vector_len = info.vector_len.ok_or(Error::<T>::LegacyCommitment)?;
-            ensure!(vector_len > 0, Error::<T>::LegacyCommitment);
-
-            // One verified opening set per (worker, round, attempt).
-            if let Some(existing) = RoundOpenings::<T>::get(task_id, &who) {
-                ensure!(
-                    existing.round_id != state.round_id || existing.attempt != state.attempt,
-                    Error::<T>::DuplicateOpening
-                );
-            }
-            // Vector-length uniformity across the attempt's openings (the
-            // sketch sum is only meaningful over one coordinate space).
-            for (_, record) in RoundOpenings::<T>::iter_prefix(task_id) {
-                if record.round_id == state.round_id && record.attempt == state.attempt {
-                    ensure!(
-                        record.vector_len == vector_len,
-                        Error::<T>::VectorLenMismatch
-                    );
-                }
-            }
-
-            let count = sketch_config.sketch_dim.min(vector_len);
-            ensure!(
-                count <= T::MaxOpenedCoords::get(),
-                Error::<T>::TooManyOpenedCoords
-            );
-            ensure!(
-                openings.len() as u32 == count,
-                Error::<T>::OpeningCountMismatch
-            );
-
-            // Opening coordinates: derived from the finalized round seed and
-            // the round-attempt domain — the worker cannot choose them.
-            let ctx = Self::round_context(task_id, 0).ok_or(Error::<T>::RoundNotFound)?;
-            let opening_seed = binding::derive_opening_seed(&seed, &ctx.hash());
-            let coords =
-                binding::derive_signed_coordinates(&opening_seed, vector_len as u64, count)
-                    .ok_or(Error::<T>::CoordinateDerivationFailed)?;
-
-            let mut sketch: Vec<i128> = Vec::with_capacity(coords.len());
-            for (coord, opening) in coords.iter().zip(openings.iter()) {
-                ensure!(
-                    opening.value.unsigned_abs() <= sketch_config.max_l2_norm_quantized,
-                    Error::<T>::OpeningValueOutOfRange
-                );
-                ensure!(
-                    binding::verify_coordinate_opening(
-                        &info.update_root,
-                        coord.index,
-                        opening.value,
-                        &opening.salt,
-                        &opening.siblings,
-                    ),
-                    Error::<T>::OpeningProofInvalid
-                );
-                sketch.push(if coord.positive {
-                    opening.value
-                } else {
-                    opening.value.wrapping_neg()
-                });
-            }
-            let sketch: BoundedVec<i128, T::MaxOpenedCoords> = sketch
-                .try_into()
-                .map_err(|_| Error::<T>::TooManyOpenedCoords)?;
-
-            RoundOpenings::<T>::insert(
-                task_id,
-                &who,
-                OpeningRecordOf::<T> {
-                    round_id: state.round_id,
-                    attempt: state.attempt,
-                    shard_index: info.shard_index,
-                    vector_len,
-                    sketch,
-                },
-            );
-            Self::deposit_event(Event::OpeningSubmitted {
-                task_id,
-                round_id: state.round_id,
-                attempt: state.attempt,
-                worker: who,
-                opened_coords: count,
-            });
-            Ok(())
+            Self::do_submit_openings(origin, task_id, 0, openings)
         }
 
         /// Leader-only (M3): freeze the round's participant set and advance
@@ -1319,66 +1132,7 @@ pub mod pallet {
             task_id: TaskId,
             dropped: Vec<T::AccountId>,
         ) -> DispatchResult {
-            let (_, mut state) =
-                Self::ensure_leader_in_phase(origin, task_id, RoundPhase::SeedFinalized)?;
-            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
-                .ok_or(Error::<T>::TaskNotFound)?;
-            let infos = T::CommitmentSource::verified_v2_commitments(task_id, task.epoch);
-            ensure!(!infos.is_empty(), Error::<T>::NoOpeningParticipants);
-            ensure!(
-                dropped.len() <= infos.len(),
-                Error::<T>::UnknownDroppedWorker
-            );
-            for account in dropped.iter() {
-                ensure!(
-                    infos.iter().any(|info| &info.worker == account),
-                    Error::<T>::UnknownDroppedWorker
-                );
-            }
-
-            let mut included: Vec<T::AccountId> = Vec::with_capacity(infos.len());
-            for info in infos.iter() {
-                // Every participant must be V2.1: mixed rounds use the
-                // legacy skip path instead.
-                ensure!(info.vector_len.is_some(), Error::<T>::LegacyCommitment);
-                let has_opening = RoundOpenings::<T>::get(task_id, &info.worker)
-                    .map(|record| {
-                        record.round_id == state.round_id && record.attempt == state.attempt
-                    })
-                    .unwrap_or(false);
-                if dropped.contains(&info.worker) {
-                    ensure!(!has_opening, Error::<T>::CannotDropOpened);
-                } else {
-                    ensure!(has_opening, Error::<T>::MissingOpening);
-                    // One opening (and one sketch contribution) per ACCOUNT:
-                    // an account holding several shard commitments is
-                    // deduplicated — its opening binds its first listed
-                    // commitment this milestone (per-shard round
-                    // instantiation is M6).
-                    if !included.contains(&info.worker) {
-                        included.push(info.worker.clone());
-                    }
-                }
-            }
-            ensure!(!included.is_empty(), Error::<T>::NoOpeningParticipants);
-            let participants: BoundedVec<T::AccountId, T::MaxRoundParticipants> = included
-                .try_into()
-                .map_err(|_| Error::<T>::TooManyParticipants)?;
-            let (participant_count, dropped_count) =
-                (participants.len() as u32, dropped.len() as u32);
-            RoundParticipants::<T>::insert(task_id, participants);
-
-            Self::advance_phase(&mut state, RoundPhase::OpeningsVerified);
-            let (round_id, attempt) = (state.round_id, state.attempt);
-            Rounds::<T>::insert(task_id, state);
-            Self::deposit_event(Event::RoundOpeningsVerified {
-                task_id,
-                round_id,
-                attempt,
-                participants: participant_count,
-                dropped: dropped_count,
-            });
-            Ok(())
+            Self::do_close_openings(origin, task_id, 0, dropped)
         }
 
         /// Committee-signed (M4): cast an attestation vote on the current
@@ -1408,72 +1162,7 @@ pub mod pallet {
             proposal_hash: [u8; 32],
             approve: bool,
         ) -> DispatchResult {
-            let voter = ensure_signed(origin)?;
-            ensure!(
-                T::AttestationCommittee::is_member(&voter),
-                Error::<T>::NotCommitteeMember
-            );
-            let state = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
-            ensure!(
-                state.phase == RoundPhase::Attesting,
-                Error::<T>::PhaseMismatch
-            );
-            let expected =
-                Self::proposal_binding_hash(task_id, &state).ok_or(Error::<T>::NoProposal)?;
-            ensure!(proposal_hash == expected, Error::<T>::ProposalHashMismatch);
-
-            let votes = AttestationVotes::<T>::try_mutate(
-                task_id,
-                |votes| -> Result<
-                    BoundedVec<(T::AccountId, bool), T::MaxAttestationVotes>,
-                    DispatchError,
-                > {
-                    ensure!(
-                        !votes.iter().any(|(existing, _)| existing == &voter),
-                        Error::<T>::DuplicateAttestation
-                    );
-                    votes
-                        .try_push((voter.clone(), approve))
-                        .map_err(|_| Error::<T>::TooManyAttestationVotes)?;
-                    Ok(votes.clone())
-                },
-            )?;
-            Self::deposit_event(Event::RoundAttested {
-                task_id,
-                round_id: state.round_id,
-                attempt: state.attempt,
-                voter,
-                approve,
-            });
-
-            // Threshold: ceil(2c/3) of the current committee (same rule as
-            // fl-pow audit votes).
-            let members = T::AttestationCommittee::member_count().max(1);
-            let threshold = (2 * members).div_ceil(3).max(1);
-            let approvals = votes.iter().filter(|(_, vote)| *vote).count() as u32;
-            let rejections = votes.len() as u32 - approvals;
-
-            if approvals >= threshold {
-                AttestationVotes::<T>::remove(task_id);
-                return Self::do_finalize_round(task_id, state, false);
-            }
-            if rejections >= threshold {
-                AttestationVotes::<T>::remove(task_id);
-                let now = <frame_system::Pallet<T>>::block_number();
-                Self::deposit_event(Event::AttestationRejected {
-                    task_id,
-                    round_id: state.round_id,
-                    attempt: state.attempt,
-                });
-                Self::slash_leader(
-                    task_id,
-                    &state,
-                    AggregatorSlashReason::WrongAggregate,
-                    T::WrongAggregateSlashBps::get(),
-                );
-                return Self::fail_attempt(task_id, state, now, RoundPhase::Challenged);
-            }
-            Ok(())
+            Self::do_attest_round(origin, task_id, 0, proposal_hash, approve)
         }
 
         /// Permissionless (M4): submit objective, on-chain-verifiable
@@ -1497,109 +1186,7 @@ pub mod pallet {
             task_id: TaskId,
             evidence: RoundChallengeEvidence<T::AccountId>,
         ) -> DispatchResult {
-            let challenger = ensure_signed(origin)?;
-            let state = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
-
-            match evidence {
-                RoundChallengeEvidence::ConflictingProposal {
-                    alternative_proposal_hash,
-                    signature,
-                } => {
-                    ensure!(
-                        ConflictClaims::<T>::get(task_id) != Some((state.round_id, state.attempt)),
-                        Error::<T>::ChallengeAlreadyClaimed
-                    );
-                    let stored = Self::proposal_binding_hash(task_id, &state)
-                        .ok_or(Error::<T>::NoProposal)?;
-                    // The alternative must actually conflict …
-                    ensure!(
-                        alternative_proposal_hash != stored,
-                        Error::<T>::ChallengeInvalid
-                    );
-                    // … and carry the leader's signature.
-                    ensure!(
-                        T::LeaderSignature::verify(
-                            &state.leader,
-                            &alternative_proposal_hash,
-                            &signature,
-                        ),
-                        Error::<T>::ChallengeInvalid
-                    );
-                    ConflictClaims::<T>::insert(task_id, (state.round_id, state.attempt));
-                    Self::deposit_event(Event::RoundChallengeAccepted {
-                        task_id,
-                        round_id: state.round_id,
-                        attempt: state.attempt,
-                        challenger,
-                        reason: AggregatorSlashReason::ConflictingProposal,
-                    });
-                    Self::slash_leader(
-                        task_id,
-                        &state,
-                        AggregatorSlashReason::ConflictingProposal,
-                        T::ConflictingProposalSlashBps::get(),
-                    );
-                    if state.phase == RoundPhase::Attesting {
-                        AttestationVotes::<T>::remove(task_id);
-                        let now = <frame_system::Pallet<T>>::block_number();
-                        return Self::fail_attempt(task_id, state, now, RoundPhase::Challenged);
-                    }
-                    Ok(())
-                }
-                RoundChallengeEvidence::SelectiveOmission {
-                    worker,
-                    scope,
-                    index,
-                    payload_hash,
-                    signature,
-                } => {
-                    ensure!(
-                        scope == RECEIPT_SCOPE_CHUNK || scope == RECEIPT_SCOPE_OPENING,
-                        Error::<T>::InvalidReceiptScope
-                    );
-                    ensure!(
-                        OmissionClaims::<T>::get(task_id, &worker)
-                            != Some((state.round_id, state.attempt)),
-                        Error::<T>::ChallengeAlreadyClaimed
-                    );
-                    // Omission is only provable once the participant set is
-                    // frozen for this attempt.
-                    let participants =
-                        RoundParticipants::<T>::get(task_id).ok_or(Error::<T>::PhaseMismatch)?;
-                    ensure!(
-                        !participants.contains(&worker),
-                        Error::<T>::ChallengeInvalid
-                    );
-                    let digest = Self::receipt_digest(
-                        &worker,
-                        task_id,
-                        state.round_id,
-                        state.attempt,
-                        scope,
-                        index,
-                        &payload_hash,
-                    );
-                    ensure!(
-                        T::LeaderSignature::verify(&state.leader, &digest, &signature),
-                        Error::<T>::ChallengeInvalid
-                    );
-                    OmissionClaims::<T>::insert(task_id, &worker, (state.round_id, state.attempt));
-                    Self::deposit_event(Event::RoundChallengeAccepted {
-                        task_id,
-                        round_id: state.round_id,
-                        attempt: state.attempt,
-                        challenger,
-                        reason: AggregatorSlashReason::SelectiveOmission,
-                    });
-                    Self::slash_leader(
-                        task_id,
-                        &state,
-                        AggregatorSlashReason::SelectiveOmission,
-                        T::SelectiveOmissionSlashBps::get(),
-                    );
-                    Ok(())
-                }
-            }
+            Self::do_submit_round_challenge(origin, task_id, 0, evidence)
         }
 
         /// Committee-signed (spec 14 / M5): report the round's validation
@@ -1632,63 +1219,14 @@ pub mod pallet {
             loss_delta_milli: i32,
             validation_set_hash: [u8; 32],
         ) -> DispatchResult {
-            let reporter = ensure_signed(origin)?;
-            ensure!(
-                T::AttestationCommittee::is_member(&reporter),
-                Error::<T>::NotCommitteeMember
-            );
-
-            let state = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
-            let live_attesting = state.round_id == round_id && state.phase == RoundPhase::Attesting;
-            let finalized_outcome = RoundOutcomes::<T>::get(task_id, round_id)
-                .map(|outcome| outcome.phase == RoundPhase::Finalized)
-                .unwrap_or(false);
-            ensure!(
-                live_attesting || finalized_outcome,
-                Error::<T>::LossReportWindowClosed
-            );
-
-            match RoundLossValidationSet::<T>::get(task_id, round_id) {
-                Some(pinned) => ensure!(
-                    pinned == validation_set_hash,
-                    Error::<T>::ValidationSetMismatch
-                ),
-                None => RoundLossValidationSet::<T>::insert(task_id, round_id, validation_set_hash),
-            }
-
-            RoundLossReports::<T>::try_mutate(task_id, round_id, |reports| -> DispatchResult {
-                ensure!(
-                    !reports.iter().any(|(who, _)| who == &reporter),
-                    Error::<T>::DuplicateLossReport
-                );
-                reports
-                    .try_push((reporter.clone(), loss_delta_milli))
-                    .map_err(|_| Error::<T>::TooManyLossReports)?;
-                Ok(())
-            })?;
-
-            // Fold the running median into an already-Finalized outcome
-            // immediately; for a live Attesting round the fold happens in
-            // `do_finalize_round`.
-            // A report was just pushed, so the median exists; the fallback
-            // (this report's own value) keeps the runtime panic-free.
-            let median = Self::round_loss_median(task_id, round_id).unwrap_or(loss_delta_milli);
-            if finalized_outcome {
-                RoundOutcomes::<T>::mutate(task_id, round_id, |maybe| {
-                    if let Some(outcome) = maybe {
-                        outcome.loss_report = Some((median, validation_set_hash));
-                    }
-                });
-            }
-
-            Self::deposit_event(Event::RoundLossReported {
+            Self::do_report_round_loss(
+                origin,
                 task_id,
+                0,
                 round_id,
-                reporter,
                 loss_delta_milli,
-                median_loss_delta_milli: median,
-            });
-            Ok(())
+                validation_set_hash,
+            )
         }
 
         /// M8 governance emergency pause. Root/governance sets the round-cadence
@@ -1705,16 +1243,1019 @@ pub mod pallet {
             Self::deposit_event(Event::PausedSet { paused });
             Ok(())
         }
+
+        // === Per-shard rounds (spec 21): shard-explicit call variants =====
+        //
+        // Same semantics as the task-scoped calls above, with the round
+        // selected by `(task_id, shard_index)` instead of implicitly shard 0.
+        // `*_shard(task, 0, ..)` and the legacy call are the SAME code path.
+
+        /// [`Call::crank_round`] for an explicit shard.
+        #[pallet::call_index(14)]
+        #[pallet::weight(T::WeightInfo::crank_round())]
+        pub fn crank_round_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+        ) -> DispatchResult {
+            Self::do_crank_round(origin, task_id, shard_index)
+        }
+
+        /// [`Call::close_commits`] for an explicit shard.
+        #[pallet::call_index(15)]
+        #[pallet::weight(T::WeightInfo::close_commits())]
+        pub fn close_commits_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+        ) -> DispatchResult {
+            Self::do_close_commits(origin, task_id, shard_index)
+        }
+
+        /// [`Call::finalize_seed`] for an explicit shard.
+        #[pallet::call_index(16)]
+        #[pallet::weight(T::WeightInfo::finalize_seed())]
+        pub fn finalize_seed_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+        ) -> DispatchResult {
+            Self::do_finalize_seed(origin, task_id, shard_index)
+        }
+
+        /// [`Call::propose_aggregate`] for an explicit shard.
+        #[pallet::call_index(17)]
+        #[pallet::weight(T::WeightInfo::propose_aggregate())]
+        #[allow(clippy::too_many_arguments)]
+        pub fn propose_aggregate_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            participant_root: [u8; 32],
+            transcript_root: [u8; 32],
+            aggregate_sketch_hash: [u8; 32],
+            checkpoint_cid: Vec<u8>,
+            da_manifest_hash: [u8; 32],
+        ) -> DispatchResult {
+            Self::do_propose_aggregate(
+                origin,
+                task_id,
+                shard_index,
+                participant_root,
+                transcript_root,
+                aggregate_sketch_hash,
+                checkpoint_cid,
+                da_manifest_hash,
+            )
+        }
+
+        /// [`Call::finalize_unattested`] for an explicit shard.
+        #[pallet::call_index(18)]
+        #[pallet::weight(T::WeightInfo::finalize_unattested())]
+        pub fn finalize_unattested_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+        ) -> DispatchResult {
+            Self::do_finalize_unattested(origin, task_id, shard_index)
+        }
+
+        /// [`Call::settle_round`] for an explicit shard.
+        #[pallet::call_index(19)]
+        #[pallet::weight(T::WeightInfo::settle_round())]
+        pub fn settle_round_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            round_id: RoundId,
+        ) -> DispatchResult {
+            Self::do_settle_round(origin, task_id, shard_index, round_id)
+        }
+
+        /// [`Call::prune_round`] for an explicit shard.
+        #[pallet::call_index(20)]
+        #[pallet::weight(T::WeightInfo::prune_round())]
+        pub fn prune_round_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            round_id: RoundId,
+        ) -> DispatchResult {
+            Self::do_prune_round(origin, task_id, shard_index, round_id)
+        }
+
+        /// [`Call::submit_openings`] for an explicit shard. The caller must
+        /// hold a verified V2.1 commitment for THIS shard (a commitment for
+        /// another shard is `NotRoundParticipant`).
+        #[pallet::call_index(21)]
+        #[pallet::weight(T::WeightInfo::submit_openings(openings.len() as u32))]
+        pub fn submit_openings_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            openings: BoundedVec<CoordinateOpeningOf<T>, T::MaxOpenedCoords>,
+        ) -> DispatchResult {
+            Self::do_submit_openings(origin, task_id, shard_index, openings)
+        }
+
+        /// [`Call::close_openings`] for an explicit shard. Only THIS shard's
+        /// verified commitments must open or be dropped.
+        #[pallet::call_index(22)]
+        #[pallet::weight(T::WeightInfo::close_openings())]
+        pub fn close_openings_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            dropped: Vec<T::AccountId>,
+        ) -> DispatchResult {
+            Self::do_close_openings(origin, task_id, shard_index, dropped)
+        }
+
+        /// [`Call::attest_round`] for an explicit shard.
+        #[pallet::call_index(23)]
+        #[pallet::weight(T::WeightInfo::attest_round())]
+        pub fn attest_round_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            proposal_hash: [u8; 32],
+            approve: bool,
+        ) -> DispatchResult {
+            Self::do_attest_round(origin, task_id, shard_index, proposal_hash, approve)
+        }
+
+        /// [`Call::submit_round_challenge`] for an explicit shard.
+        #[pallet::call_index(24)]
+        #[pallet::weight(T::WeightInfo::submit_round_challenge())]
+        pub fn submit_round_challenge_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            evidence: RoundChallengeEvidence<T::AccountId>,
+        ) -> DispatchResult {
+            Self::do_submit_round_challenge(origin, task_id, shard_index, evidence)
+        }
+
+        /// [`Call::report_round_loss`] for an explicit shard.
+        #[pallet::call_index(25)]
+        #[pallet::weight(T::WeightInfo::report_round_loss())]
+        pub fn report_round_loss_shard(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            round_id: RoundId,
+            loss_delta_milli: i32,
+            validation_set_hash: [u8; 32],
+        ) -> DispatchResult {
+            Self::do_report_round_loss(
+                origin,
+                task_id,
+                shard_index,
+                round_id,
+                loss_delta_milli,
+                validation_set_hash,
+            )
+        }
     }
 
     impl<T: Config> Pallet<T> {
-        /// Deterministic leader for (task, round, attempt): hash-based base
-        /// index over the ordered bonded-aggregator registry, shifted by
+        /// Body of `crank_round` / `crank_round_shard`.
+        fn do_crank_round(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+        ) -> DispatchResult {
+            ensure_signed(origin)?;
+            // M8 emergency pause: freeze the round cadence. Every `crank_round`
+            // path either opens Round 1, opens the next round, or archives a
+            // timed-out attempt and opens a retry — all of which create a new
+            // round or a new attempt. Refuse the whole crank while paused;
+            // `settle_round` / `prune_round` remain available so an in-flight
+            // round still drains.
+            ensure!(!Paused::<T>::get(), Error::<T>::Paused);
+            let now = <frame_system::Pallet<T>>::block_number();
+
+            let Some(state) = Rounds::<T>::get(task_id, shard_index) else {
+                // Round cadence entry point: auto-open Round 1 for Assigned
+                // V2 tasks.
+                return Self::open_round(task_id, shard_index, 1, 1, now);
+            };
+
+            if state.phase.is_live() {
+                ensure!(now > state.phase_deadline, Error::<T>::DeadlineNotReached);
+                Self::deposit_event(Event::RoundTimedOut {
+                    task_id,
+                    shard_index,
+                    round_id: state.round_id,
+                    attempt: state.attempt,
+                    reached_phase: state.phase,
+                });
+                // M4: an attestation deadline passing without quorum is a
+                // failed attestation — archive as `Challenged`; every other
+                // live-phase miss is a plain timeout. Both are objective
+                // withholding (the leader failed to complete the attempt),
+                // slashed at the small escalating per-occurrence rate.
+                let failure = if state.phase == RoundPhase::Attesting {
+                    RoundPhase::Challenged
+                } else {
+                    RoundPhase::TimedOut
+                };
+                Self::slash_leader(
+                    task_id,
+                    shard_index,
+                    &state,
+                    AggregatorSlashReason::Withholding,
+                    T::WithholdingSlashBps::get(),
+                );
+                return Self::fail_attempt(task_id, shard_index, state, now, failure);
+            }
+
+            // Terminal phase: open the next round once the cadence interval
+            // has elapsed.
+            let ended_at = state.ended_at.unwrap_or(state.phase_deadline);
+            let interval: BlockNumberFor<T> = Self::round_interval_blocks(task_id).saturated_into();
+            ensure!(
+                now >= ended_at.saturating_add(interval),
+                Error::<T>::IntervalNotElapsed
+            );
+            let next_round = state
+                .round_id
+                .checked_add(1)
+                .ok_or(Error::<T>::RoundOverflow)?;
+            Self::open_round(task_id, shard_index, next_round, 1, now)
+        }
+
+        /// Body of `close_commits` / `close_commits_shard`.
+        fn do_close_commits(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+        ) -> DispatchResult {
+            let (_, mut state) =
+                Self::ensure_leader_in_phase(origin, task_id, shard_index, RoundPhase::Open)?;
+            Self::advance_phase(&mut state, RoundPhase::CommitClosed);
+            let (round_id, attempt) = (state.round_id, state.attempt);
+            Rounds::<T>::insert(task_id, shard_index, state);
+            Self::deposit_event(Event::CommitsClosed {
+                task_id,
+                shard_index,
+                round_id,
+                attempt,
+            });
+            Ok(())
+        }
+
+        /// Body of `finalize_seed` / `finalize_seed_shard`.
+        fn do_finalize_seed(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+        ) -> DispatchResult {
+            let (_, mut state) = Self::ensure_leader_in_phase(
+                origin,
+                task_id,
+                shard_index,
+                RoundPhase::CommitClosed,
+            )?;
+            let seed = Self::derive_round_seed(task_id, shard_index, state.round_id, state.attempt);
+            state.seed = Some(seed);
+            Self::advance_phase(&mut state, RoundPhase::SeedFinalized);
+            let (round_id, attempt) = (state.round_id, state.attempt);
+            Rounds::<T>::insert(task_id, shard_index, state);
+            Self::deposit_event(Event::SeedFinalized {
+                task_id,
+                shard_index,
+                round_id,
+                attempt,
+                seed,
+            });
+            Ok(())
+        }
+
+        /// Body of `propose_aggregate` / `propose_aggregate_shard`.
+        #[allow(clippy::too_many_arguments)]
+        fn do_propose_aggregate(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            participant_root: [u8; 32],
+            transcript_root: [u8; 32],
+            aggregate_sketch_hash: [u8; 32],
+            checkpoint_cid: Vec<u8>,
+            da_manifest_hash: [u8; 32],
+        ) -> DispatchResult {
+            let leader = ensure_signed(origin)?;
+            let mut state =
+                Rounds::<T>::get(task_id, shard_index).ok_or(Error::<T>::RoundNotFound)?;
+            ensure!(leader == state.leader, Error::<T>::NotRoundLeader);
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+
+            let v21 = match state.phase {
+                RoundPhase::OpeningsVerified => true,
+                RoundPhase::SeedFinalized => {
+                    // Legacy V2.0 skip: only while on-chain openings are
+                    // impossible for at least one of THIS shard's
+                    // participants.
+                    let infos = Self::shard_commitments(task_id, task.epoch, shard_index);
+                    ensure!(
+                        infos.is_empty() || infos.iter().any(|info| info.vector_len.is_none()),
+                        Error::<T>::OpeningsRequired
+                    );
+                    false
+                }
+                _ => return Err(Error::<T>::PhaseMismatch.into()),
+            };
+
+            if v21 {
+                let participants = RoundParticipants::<T>::get(task_id, shard_index)
+                    .ok_or(Error::<T>::PhaseMismatch)?;
+                let mut total: Vec<i128> = Vec::new();
+                for worker in participants.iter() {
+                    let record = RoundOpenings::<T>::get((task_id, shard_index, worker))
+                        .ok_or(Error::<T>::MissingOpening)?;
+                    ensure!(
+                        record.round_id == state.round_id && record.attempt == state.attempt,
+                        Error::<T>::MissingOpening
+                    );
+                    binding::sum_sketches(&mut total, &record.sketch)
+                        .ok_or(Error::<T>::VectorLenMismatch)?;
+                }
+                let expected = binding::aggregate_sketch_hash(&total);
+                if expected != aggregate_sketch_hash {
+                    // Objective inconsistency between the leader's claimed
+                    // aggregate and the verified openings: challenge the
+                    // attempt (archived, never overwritten), slash the
+                    // leader at the wrong-aggregate tier (M4, evicts from
+                    // the leader registry) and retry/close.
+                    let now = <frame_system::Pallet<T>>::block_number();
+                    let (round_id, attempt) = (state.round_id, state.attempt);
+                    Self::deposit_event(Event::RoundChallenged {
+                        task_id,
+                        shard_index,
+                        round_id,
+                        attempt,
+                        expected_sketch_hash: expected,
+                        proposed_sketch_hash: aggregate_sketch_hash,
+                    });
+                    Self::slash_leader(
+                        task_id,
+                        shard_index,
+                        &state,
+                        AggregatorSlashReason::WrongAggregate,
+                        T::WrongAggregateSlashBps::get(),
+                    );
+                    return Self::fail_attempt(
+                        task_id,
+                        shard_index,
+                        state,
+                        now,
+                        RoundPhase::Challenged,
+                    );
+                }
+                // On-chain sketch consistency proven: report Verified sketch
+                // status for every frozen participant (idempotent).
+                for worker in participants.iter() {
+                    T::SketchStatus::note_sketch_verified(task.epoch, worker);
+                }
+            }
+
+            let cid: CidOf<T> = checkpoint_cid
+                .try_into()
+                .map_err(|_| Error::<T>::CheckpointCidTooLong)?;
+            state.proposal = Some(AggregateProposalOf::<T> {
+                participant_root,
+                transcript_root,
+                aggregate_sketch_hash,
+                checkpoint_cid: cid,
+                da_manifest_hash,
+            });
+            Self::advance_phase(&mut state, RoundPhase::Attesting);
+            let (round_id, attempt) = (state.round_id, state.attempt);
+            Rounds::<T>::insert(task_id, shard_index, state);
+            Self::deposit_event(Event::AggregateProposed {
+                task_id,
+                shard_index,
+                round_id,
+                attempt,
+                leader,
+            });
+            Ok(())
+        }
+
+        /// Body of `finalize_unattested` / `finalize_unattested_shard`.
+        fn do_finalize_unattested(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+        ) -> DispatchResult {
+            ensure_signed(origin)?;
+            ensure!(
+                AllowUnattested::<T>::get(),
+                Error::<T>::UnattestedFinalizeDisabled
+            );
+            let state = Rounds::<T>::get(task_id, shard_index).ok_or(Error::<T>::RoundNotFound)?;
+            ensure!(
+                state.phase == RoundPhase::Attesting,
+                Error::<T>::PhaseMismatch
+            );
+            Self::do_finalize_round(task_id, shard_index, state, true)
+        }
+
+        /// Body of `settle_round` / `settle_round_shard`.
+        fn do_settle_round(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            round_id: RoundId,
+        ) -> DispatchResult {
+            ensure_signed(origin)?;
+            let now = <frame_system::Pallet<T>>::block_number();
+            RoundOutcomes::<T>::try_mutate(
+                (task_id, shard_index, round_id),
+                |maybe| -> DispatchResult {
+                    let outcome = maybe.as_mut().ok_or(Error::<T>::RoundOutcomeNotFound)?;
+                    ensure!(
+                        outcome.phase == RoundPhase::Finalized,
+                        Error::<T>::RoundNotFinalized
+                    );
+                    ensure!(outcome.settled_at.is_none(), Error::<T>::AlreadySettled);
+                    outcome.phase = RoundPhase::Settled;
+                    outcome.settled_at = Some(now);
+                    Ok(())
+                },
+            )?;
+            // Keep the live state's phase in sync when the settled round is
+            // still the shard's most recent round.
+            Rounds::<T>::mutate(task_id, shard_index, |maybe| {
+                if let Some(state) = maybe
+                    && state.round_id == round_id
+                    && state.phase == RoundPhase::Finalized
+                {
+                    state.phase = RoundPhase::Settled;
+                }
+            });
+            Self::deposit_event(Event::RoundSettled {
+                task_id,
+                shard_index,
+                round_id,
+            });
+            Ok(())
+        }
+
+        /// Body of `prune_round` / `prune_round_shard`.
+        fn do_prune_round(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            round_id: RoundId,
+        ) -> DispatchResult {
+            let is_root = ensure_root(origin.clone()).is_ok();
+            if !is_root {
+                ensure_signed(origin)?;
+            }
+            let current =
+                Rounds::<T>::get(task_id, shard_index).ok_or(Error::<T>::RoundNotFound)?;
+            ensure!(round_id != current.round_id, Error::<T>::RoundStillCurrent);
+            let outcome = RoundOutcomes::<T>::get((task_id, shard_index, round_id))
+                .ok_or(Error::<T>::RoundOutcomeNotFound)?;
+            ensure!(
+                matches!(outcome.phase, RoundPhase::Settled | RoundPhase::Closed),
+                Error::<T>::RoundNotPrunable
+            );
+            if !is_root {
+                ensure!(
+                    round_id.saturating_add(T::RetentionRounds::get()) <= current.round_id,
+                    Error::<T>::RetentionNotElapsed
+                );
+            }
+            RoundOutcomes::<T>::remove((task_id, shard_index, round_id));
+            AttemptHistory::<T>::remove((task_id, shard_index, round_id));
+            RoundLossReports::<T>::remove((task_id, shard_index, round_id));
+            RoundLossValidationSet::<T>::remove((task_id, shard_index, round_id));
+            // The epoch index entry belongs to this round only if THIS shard
+            // round completed the barrier for that epoch (another shard's
+            // rounds share the task-level index).
+            if let Some(epoch) = outcome.task_epoch
+                && FinalizedEpochRounds::<T>::get(task_id, epoch) == Some((shard_index, round_id))
+            {
+                FinalizedEpochRounds::<T>::remove(task_id, epoch);
+            }
+            Self::deposit_event(Event::RoundPruned {
+                task_id,
+                shard_index,
+                round_id,
+            });
+            Ok(())
+        }
+
+        /// Body of `submit_openings` / `submit_openings_shard`.
+        fn do_submit_openings(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            openings: BoundedVec<CoordinateOpeningOf<T>, T::MaxOpenedCoords>,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let state = Rounds::<T>::get(task_id, shard_index).ok_or(Error::<T>::RoundNotFound)?;
+            ensure!(
+                state.phase == RoundPhase::SeedFinalized,
+                Error::<T>::PhaseMismatch
+            );
+            let seed = state.seed.ok_or(Error::<T>::SeedMissing)?;
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            let sketch_config = task.sketch_config.ok_or(Error::<T>::NotSketchTask)?;
+
+            // Per-shard rounds: the worker's commitment must be for THIS
+            // shard (for single-shard tasks every commitment is shard 0, so
+            // the legacy path is unchanged).
+            let infos = Self::shard_commitments(task_id, task.epoch, shard_index);
+            let info: V2CommitmentInfo<T::AccountId> = infos
+                .into_iter()
+                .find(|info| info.worker == who)
+                .ok_or(Error::<T>::NotRoundParticipant)?;
+            let vector_len = info.vector_len.ok_or(Error::<T>::LegacyCommitment)?;
+            ensure!(vector_len > 0, Error::<T>::LegacyCommitment);
+
+            // One verified opening set per (worker, round, attempt).
+            if let Some(existing) = RoundOpenings::<T>::get((task_id, shard_index, &who)) {
+                ensure!(
+                    existing.round_id != state.round_id || existing.attempt != state.attempt,
+                    Error::<T>::DuplicateOpening
+                );
+            }
+            // Vector-length uniformity across the attempt's openings (the
+            // sketch sum is only meaningful over one coordinate space).
+            for (_, record) in RoundOpenings::<T>::iter_prefix((task_id, shard_index)) {
+                if record.round_id == state.round_id && record.attempt == state.attempt {
+                    ensure!(
+                        record.vector_len == vector_len,
+                        Error::<T>::VectorLenMismatch
+                    );
+                }
+            }
+
+            let count = sketch_config.sketch_dim.min(vector_len);
+            ensure!(
+                count <= T::MaxOpenedCoords::get(),
+                Error::<T>::TooManyOpenedCoords
+            );
+            ensure!(
+                openings.len() as u32 == count,
+                Error::<T>::OpeningCountMismatch
+            );
+
+            // Opening coordinates: derived from the finalized round seed and
+            // the round-attempt domain (the shard's own context since
+            // spec 21) — the worker cannot choose them.
+            let ctx = Self::round_context(task_id, shard_index).ok_or(Error::<T>::RoundNotFound)?;
+            let opening_seed = binding::derive_opening_seed(&seed, &ctx.hash());
+            let coords =
+                binding::derive_signed_coordinates(&opening_seed, vector_len as u64, count)
+                    .ok_or(Error::<T>::CoordinateDerivationFailed)?;
+
+            let mut sketch: Vec<i128> = Vec::with_capacity(coords.len());
+            for (coord, opening) in coords.iter().zip(openings.iter()) {
+                ensure!(
+                    opening.value.unsigned_abs() <= sketch_config.max_l2_norm_quantized,
+                    Error::<T>::OpeningValueOutOfRange
+                );
+                ensure!(
+                    binding::verify_coordinate_opening(
+                        &info.update_root,
+                        coord.index,
+                        opening.value,
+                        &opening.salt,
+                        &opening.siblings,
+                    ),
+                    Error::<T>::OpeningProofInvalid
+                );
+                sketch.push(if coord.positive {
+                    opening.value
+                } else {
+                    opening.value.wrapping_neg()
+                });
+            }
+            let sketch: BoundedVec<i128, T::MaxOpenedCoords> = sketch
+                .try_into()
+                .map_err(|_| Error::<T>::TooManyOpenedCoords)?;
+
+            RoundOpenings::<T>::insert(
+                (task_id, shard_index, &who),
+                OpeningRecordOf::<T> {
+                    round_id: state.round_id,
+                    attempt: state.attempt,
+                    shard_index: info.shard_index,
+                    vector_len,
+                    sketch,
+                },
+            );
+            Self::deposit_event(Event::OpeningSubmitted {
+                task_id,
+                shard_index,
+                round_id: state.round_id,
+                attempt: state.attempt,
+                worker: who,
+                opened_coords: count,
+            });
+            Ok(())
+        }
+
+        /// Body of `close_openings` / `close_openings_shard`.
+        fn do_close_openings(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            dropped: Vec<T::AccountId>,
+        ) -> DispatchResult {
+            let (_, mut state) = Self::ensure_leader_in_phase(
+                origin,
+                task_id,
+                shard_index,
+                RoundPhase::SeedFinalized,
+            )?;
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            // Per-shard rounds: only THIS shard's verified commitments are
+            // the round's expected participants.
+            let infos = Self::shard_commitments(task_id, task.epoch, shard_index);
+            ensure!(!infos.is_empty(), Error::<T>::NoOpeningParticipants);
+            ensure!(
+                dropped.len() <= infos.len(),
+                Error::<T>::UnknownDroppedWorker
+            );
+            for account in dropped.iter() {
+                ensure!(
+                    infos.iter().any(|info| &info.worker == account),
+                    Error::<T>::UnknownDroppedWorker
+                );
+            }
+
+            let mut included: Vec<T::AccountId> = Vec::with_capacity(infos.len());
+            for info in infos.iter() {
+                // Every participant must be V2.1: mixed rounds use the
+                // legacy skip path instead.
+                ensure!(info.vector_len.is_some(), Error::<T>::LegacyCommitment);
+                let has_opening = RoundOpenings::<T>::get((task_id, shard_index, &info.worker))
+                    .map(|record| {
+                        record.round_id == state.round_id && record.attempt == state.attempt
+                    })
+                    .unwrap_or(false);
+                if dropped.contains(&info.worker) {
+                    ensure!(!has_opening, Error::<T>::CannotDropOpened);
+                } else {
+                    ensure!(has_opening, Error::<T>::MissingOpening);
+                    // One opening (and one sketch contribution) per ACCOUNT:
+                    // an account holding several commitments for one shard
+                    // is deduplicated.
+                    if !included.contains(&info.worker) {
+                        included.push(info.worker.clone());
+                    }
+                }
+            }
+            ensure!(!included.is_empty(), Error::<T>::NoOpeningParticipants);
+            let participants: BoundedVec<T::AccountId, T::MaxRoundParticipants> = included
+                .try_into()
+                .map_err(|_| Error::<T>::TooManyParticipants)?;
+            let (participant_count, dropped_count) =
+                (participants.len() as u32, dropped.len() as u32);
+            RoundParticipants::<T>::insert(task_id, shard_index, participants);
+
+            Self::advance_phase(&mut state, RoundPhase::OpeningsVerified);
+            let (round_id, attempt) = (state.round_id, state.attempt);
+            Rounds::<T>::insert(task_id, shard_index, state);
+            Self::deposit_event(Event::RoundOpeningsVerified {
+                task_id,
+                shard_index,
+                round_id,
+                attempt,
+                participants: participant_count,
+                dropped: dropped_count,
+            });
+            Ok(())
+        }
+
+        /// Body of `attest_round` / `attest_round_shard`.
+        fn do_attest_round(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            proposal_hash: [u8; 32],
+            approve: bool,
+        ) -> DispatchResult {
+            let voter = ensure_signed(origin)?;
+            ensure!(
+                T::AttestationCommittee::is_member(&voter),
+                Error::<T>::NotCommitteeMember
+            );
+            let state = Rounds::<T>::get(task_id, shard_index).ok_or(Error::<T>::RoundNotFound)?;
+            ensure!(
+                state.phase == RoundPhase::Attesting,
+                Error::<T>::PhaseMismatch
+            );
+            let expected = Self::proposal_binding_hash(task_id, shard_index, &state)
+                .ok_or(Error::<T>::NoProposal)?;
+            ensure!(proposal_hash == expected, Error::<T>::ProposalHashMismatch);
+
+            let votes = AttestationVotes::<T>::try_mutate(
+                task_id,
+                shard_index,
+                |votes| -> Result<
+                    BoundedVec<(T::AccountId, bool), T::MaxAttestationVotes>,
+                    DispatchError,
+                > {
+                    ensure!(
+                        !votes.iter().any(|(existing, _)| existing == &voter),
+                        Error::<T>::DuplicateAttestation
+                    );
+                    votes
+                        .try_push((voter.clone(), approve))
+                        .map_err(|_| Error::<T>::TooManyAttestationVotes)?;
+                    Ok(votes.clone())
+                },
+            )?;
+            Self::deposit_event(Event::RoundAttested {
+                task_id,
+                shard_index,
+                round_id: state.round_id,
+                attempt: state.attempt,
+                voter,
+                approve,
+            });
+
+            // Threshold: ceil(2c/3) of the current committee (same rule as
+            // fl-pow audit votes).
+            let members = T::AttestationCommittee::member_count().max(1);
+            let threshold = (2 * members).div_ceil(3).max(1);
+            let approvals = votes.iter().filter(|(_, vote)| *vote).count() as u32;
+            let rejections = votes.len() as u32 - approvals;
+
+            if approvals >= threshold {
+                AttestationVotes::<T>::remove(task_id, shard_index);
+                return Self::do_finalize_round(task_id, shard_index, state, false);
+            }
+            if rejections >= threshold {
+                AttestationVotes::<T>::remove(task_id, shard_index);
+                let now = <frame_system::Pallet<T>>::block_number();
+                Self::deposit_event(Event::AttestationRejected {
+                    task_id,
+                    shard_index,
+                    round_id: state.round_id,
+                    attempt: state.attempt,
+                });
+                Self::slash_leader(
+                    task_id,
+                    shard_index,
+                    &state,
+                    AggregatorSlashReason::WrongAggregate,
+                    T::WrongAggregateSlashBps::get(),
+                );
+                return Self::fail_attempt(
+                    task_id,
+                    shard_index,
+                    state,
+                    now,
+                    RoundPhase::Challenged,
+                );
+            }
+            Ok(())
+        }
+
+        /// Body of `submit_round_challenge` / `submit_round_challenge_shard`.
+        fn do_submit_round_challenge(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            evidence: RoundChallengeEvidence<T::AccountId>,
+        ) -> DispatchResult {
+            let challenger = ensure_signed(origin)?;
+            let state = Rounds::<T>::get(task_id, shard_index).ok_or(Error::<T>::RoundNotFound)?;
+
+            match evidence {
+                RoundChallengeEvidence::ConflictingProposal {
+                    alternative_proposal_hash,
+                    signature,
+                } => {
+                    ensure!(
+                        ConflictClaims::<T>::get(task_id, shard_index)
+                            != Some((state.round_id, state.attempt)),
+                        Error::<T>::ChallengeAlreadyClaimed
+                    );
+                    let stored = Self::proposal_binding_hash(task_id, shard_index, &state)
+                        .ok_or(Error::<T>::NoProposal)?;
+                    // The alternative must actually conflict …
+                    ensure!(
+                        alternative_proposal_hash != stored,
+                        Error::<T>::ChallengeInvalid
+                    );
+                    // … and carry the leader's signature.
+                    ensure!(
+                        T::LeaderSignature::verify(
+                            &state.leader,
+                            &alternative_proposal_hash,
+                            &signature,
+                        ),
+                        Error::<T>::ChallengeInvalid
+                    );
+                    ConflictClaims::<T>::insert(
+                        task_id,
+                        shard_index,
+                        (state.round_id, state.attempt),
+                    );
+                    Self::deposit_event(Event::RoundChallengeAccepted {
+                        task_id,
+                        shard_index,
+                        round_id: state.round_id,
+                        attempt: state.attempt,
+                        challenger,
+                        reason: AggregatorSlashReason::ConflictingProposal,
+                    });
+                    Self::slash_leader(
+                        task_id,
+                        shard_index,
+                        &state,
+                        AggregatorSlashReason::ConflictingProposal,
+                        T::ConflictingProposalSlashBps::get(),
+                    );
+                    if state.phase == RoundPhase::Attesting {
+                        AttestationVotes::<T>::remove(task_id, shard_index);
+                        let now = <frame_system::Pallet<T>>::block_number();
+                        return Self::fail_attempt(
+                            task_id,
+                            shard_index,
+                            state,
+                            now,
+                            RoundPhase::Challenged,
+                        );
+                    }
+                    Ok(())
+                }
+                RoundChallengeEvidence::SelectiveOmission {
+                    worker,
+                    scope,
+                    index,
+                    payload_hash,
+                    signature,
+                } => {
+                    ensure!(
+                        scope == RECEIPT_SCOPE_CHUNK || scope == RECEIPT_SCOPE_OPENING,
+                        Error::<T>::InvalidReceiptScope
+                    );
+                    ensure!(
+                        OmissionClaims::<T>::get((task_id, shard_index, &worker))
+                            != Some((state.round_id, state.attempt)),
+                        Error::<T>::ChallengeAlreadyClaimed
+                    );
+                    // Omission is only provable once the participant set is
+                    // frozen for this attempt.
+                    let participants = RoundParticipants::<T>::get(task_id, shard_index)
+                        .ok_or(Error::<T>::PhaseMismatch)?;
+                    ensure!(
+                        !participants.contains(&worker),
+                        Error::<T>::ChallengeInvalid
+                    );
+                    let digest = Self::receipt_digest(
+                        &worker,
+                        task_id,
+                        shard_index,
+                        state.round_id,
+                        state.attempt,
+                        scope,
+                        index,
+                        &payload_hash,
+                    );
+                    ensure!(
+                        T::LeaderSignature::verify(&state.leader, &digest, &signature),
+                        Error::<T>::ChallengeInvalid
+                    );
+                    OmissionClaims::<T>::insert(
+                        (task_id, shard_index, &worker),
+                        (state.round_id, state.attempt),
+                    );
+                    Self::deposit_event(Event::RoundChallengeAccepted {
+                        task_id,
+                        shard_index,
+                        round_id: state.round_id,
+                        attempt: state.attempt,
+                        challenger,
+                        reason: AggregatorSlashReason::SelectiveOmission,
+                    });
+                    Self::slash_leader(
+                        task_id,
+                        shard_index,
+                        &state,
+                        AggregatorSlashReason::SelectiveOmission,
+                        T::SelectiveOmissionSlashBps::get(),
+                    );
+                    Ok(())
+                }
+            }
+        }
+
+        /// Body of `report_round_loss` / `report_round_loss_shard`.
+        fn do_report_round_loss(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            round_id: RoundId,
+            loss_delta_milli: i32,
+            validation_set_hash: [u8; 32],
+        ) -> DispatchResult {
+            let reporter = ensure_signed(origin)?;
+            ensure!(
+                T::AttestationCommittee::is_member(&reporter),
+                Error::<T>::NotCommitteeMember
+            );
+
+            let state = Rounds::<T>::get(task_id, shard_index).ok_or(Error::<T>::RoundNotFound)?;
+            let live_attesting = state.round_id == round_id && state.phase == RoundPhase::Attesting;
+            let finalized_outcome = RoundOutcomes::<T>::get((task_id, shard_index, round_id))
+                .map(|outcome| outcome.phase == RoundPhase::Finalized)
+                .unwrap_or(false);
+            ensure!(
+                live_attesting || finalized_outcome,
+                Error::<T>::LossReportWindowClosed
+            );
+
+            match RoundLossValidationSet::<T>::get((task_id, shard_index, round_id)) {
+                Some(pinned) => ensure!(
+                    pinned == validation_set_hash,
+                    Error::<T>::ValidationSetMismatch
+                ),
+                None => RoundLossValidationSet::<T>::insert(
+                    (task_id, shard_index, round_id),
+                    validation_set_hash,
+                ),
+            }
+
+            RoundLossReports::<T>::try_mutate(
+                (task_id, shard_index, round_id),
+                |reports| -> DispatchResult {
+                    ensure!(
+                        !reports.iter().any(|(who, _)| who == &reporter),
+                        Error::<T>::DuplicateLossReport
+                    );
+                    reports
+                        .try_push((reporter.clone(), loss_delta_milli))
+                        .map_err(|_| Error::<T>::TooManyLossReports)?;
+                    Ok(())
+                },
+            )?;
+
+            // Fold the running median into an already-Finalized outcome
+            // immediately; for a live Attesting round the fold happens in
+            // `do_finalize_round`.
+            // A report was just pushed, so the median exists; the fallback
+            // (this report's own value) keeps the runtime panic-free.
+            let median =
+                Self::round_loss_median(task_id, shard_index, round_id).unwrap_or(loss_delta_milli);
+            if finalized_outcome {
+                RoundOutcomes::<T>::mutate((task_id, shard_index, round_id), |maybe| {
+                    if let Some(outcome) = maybe {
+                        outcome.loss_report = Some((median, validation_set_hash));
+                    }
+                });
+            }
+
+            Self::deposit_event(Event::RoundLossReported {
+                task_id,
+                shard_index,
+                round_id,
+                reporter,
+                loss_delta_milli,
+                median_loss_delta_milli: median,
+            });
+            Ok(())
+        }
+
+        /// This shard's verified V2 commitments for a task epoch: the
+        /// commitment source filtered to `shard_index` (per-shard rounds,
+        /// spec 21 — for single-shard tasks every commitment carries shard 0
+        /// and the filter is a no-op).
+        fn shard_commitments(
+            task_id: TaskId,
+            epoch: u32,
+            shard_index: ShardIndex,
+        ) -> Vec<V2CommitmentInfo<T::AccountId>> {
+            T::CommitmentSource::verified_v2_commitments(task_id, epoch)
+                .into_iter()
+                .filter(|info| info.shard_index == shard_index)
+                .collect()
+        }
+
+        /// Deterministic leader for (task, shard, round, attempt): hash-based
+        /// base index over the ordered bonded-aggregator registry, shifted by
         /// `attempt - 1` so every retry rotates to the next candidate.
         /// Replaces task-registry's `selected_aggregator` +
-        /// `rotate_aggregator` (rotation is now the attempt bump).
+        /// `rotate_aggregator` (rotation is now the attempt bump). Shard 0
+        /// keeps the pre-spec-21 V2 seed domain (bit-identical leader
+        /// schedule for single-shard tasks); other shards fold the shard
+        /// index under a V3 domain, so different shards (usually) elect
+        /// different leaders.
         pub fn round_leader(
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
         ) -> Option<T::AccountId> {
@@ -1722,8 +2263,18 @@ pub mod pallet {
             if list.is_empty() {
                 return None;
             }
-            let seed = (b"FLCHAIN-AGG-LEADER-V2".as_slice(), task_id, round_id)
-                .using_encoded(sp_io::hashing::blake2_256);
+            let seed = if shard_index == 0 {
+                (b"FLCHAIN-AGG-LEADER-V2".as_slice(), task_id, round_id)
+                    .using_encoded(sp_io::hashing::blake2_256)
+            } else {
+                (
+                    b"FLCHAIN-AGG-LEADER-V3".as_slice(),
+                    task_id,
+                    shard_index,
+                    round_id,
+                )
+                    .using_encoded(sp_io::hashing::blake2_256)
+            };
             let base = u32::from_le_bytes([seed[0], seed[1], seed[2], seed[3]]);
             let len = list.len() as u32;
             let index = base
@@ -1733,8 +2284,10 @@ pub mod pallet {
             list.get(index).cloned()
         }
 
-        /// Whether the aggregation round that aggregated training epoch
-        /// `epoch` of `task_id` reached `Finalized` (or later `Settled`).
+        /// Whether training epoch `epoch` of `task_id` completed its
+        /// aggregation: every shard active in that epoch finalized and the
+        /// all-shards barrier fired (for single-shard tasks: the epoch's
+        /// round reached `Finalized`, exactly the pre-spec-21 meaning).
         /// Backs the rewards pallet's `RoundFinalizedProvider` settlement
         /// gate (wired in the runtime; no crate dependency in either
         /// direction).
@@ -1742,21 +2295,27 @@ pub mod pallet {
             FinalizedEpochRounds::<T>::contains_key(task_id, epoch)
         }
 
-        /// Committee-median loss delta (milli-units) of the round that
-        /// aggregated training epoch `epoch`; `None` while unreported or
-        /// unfinalized. Backs the rewards pallet's `RoundLossProvider`
-        /// (runtime wiring; spec 14).
+        /// Committee-median loss delta (milli-units) of the shard round that
+        /// completed training epoch `epoch`'s barrier; `None` while
+        /// unreported or unfinalized. Backs the rewards pallet's
+        /// `RoundLossProvider` (runtime wiring; spec 14). Per-shard loss
+        /// aggregation across shards is the per-shard-rounds phase-5 rewards
+        /// follow-through.
         pub fn epoch_round_loss_delta(task_id: TaskId, epoch: u32) -> Option<i32> {
-            let round_id = FinalizedEpochRounds::<T>::get(task_id, epoch)?;
-            RoundOutcomes::<T>::get(task_id, round_id)?
+            let (shard_index, round_id) = FinalizedEpochRounds::<T>::get(task_id, epoch)?;
+            RoundOutcomes::<T>::get((task_id, shard_index, round_id))?
                 .loss_report
                 .map(|(delta, _)| delta)
         }
 
         /// Median (lower median for even counts — deterministic and
-        /// conservative) of the round's committee loss reports.
-        fn round_loss_median(task_id: TaskId, round_id: RoundId) -> Option<i32> {
-            let reports = RoundLossReports::<T>::get(task_id, round_id);
+        /// conservative) of the shard round's committee loss reports.
+        fn round_loss_median(
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            round_id: RoundId,
+        ) -> Option<i32> {
+            let reports = RoundLossReports::<T>::get((task_id, shard_index, round_id));
             if reports.is_empty() {
                 return None;
             }
@@ -1782,13 +2341,15 @@ pub mod pallet {
             out
         }
 
-        /// Build the canonical [`RoundContext`] for the task's CURRENT round
-        /// attempt and the given shard. `None` when the task or round does
-        /// not exist. Exported for fl-pow / Python reuse (M3 binds worker
-        /// submissions to this domain).
-        pub fn round_context(task_id: TaskId, shard_id: u16) -> Option<RoundContext> {
+        /// Build the canonical [`RoundContext`] for the SHARD's current round
+        /// attempt (per-shard rounds, spec 21: `shard_id` selects which
+        /// shard round the context describes AND is bound into the domain).
+        /// `None` when the task or the shard's round does not exist.
+        /// Exported for fl-pow / Python reuse (M3 binds worker submissions
+        /// to this domain).
+        pub fn round_context(task_id: TaskId, shard_id: ShardIndex) -> Option<RoundContext> {
             let task = flchain_task_registry::Pallet::<T>::tasks(task_id)?;
-            let state = Rounds::<T>::get(task_id)?;
+            let state = Rounds::<T>::get(task_id, shard_id)?;
             Some(RoundContext {
                 protocol_version: T::FlProtocolVersion::get(),
                 genesis_hash: Self::genesis_hash_bytes(),
@@ -1805,16 +2366,21 @@ pub mod pallet {
             })
         }
 
-        /// Canonical binding hash of the CURRENT round attempt's proposal
-        /// (M4): `blake2_256(PROPOSAL_BINDING_DOMAIN ‖ RoundContext::hash
-        /// (shard 0) ‖ participant_root ‖ transcript_root ‖
-        /// aggregate_sketch_hash ‖ blake2_256(checkpoint_cid) ‖
-        /// da_manifest_hash)`. `None` when no proposal is stored. Attestation
-        /// votes and conflicting-proposal evidence bind to this hash; Python
-        /// twin: `flchain_fl.receipts.proposal_binding_hash`.
-        pub fn proposal_binding_hash(task_id: TaskId, state: &RoundStateOf<T>) -> Option<[u8; 32]> {
+        /// Canonical binding hash of the shard's CURRENT round-attempt
+        /// proposal (M4): `blake2_256(PROPOSAL_BINDING_DOMAIN ‖
+        /// RoundContext::hash(round's shard) ‖ participant_root ‖
+        /// transcript_root ‖ aggregate_sketch_hash ‖
+        /// blake2_256(checkpoint_cid) ‖ da_manifest_hash)`. `None` when no
+        /// proposal is stored. Attestation votes and conflicting-proposal
+        /// evidence bind to this hash; Python twin:
+        /// `flchain_fl.receipts.proposal_binding_hash`.
+        pub fn proposal_binding_hash(
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            state: &RoundStateOf<T>,
+        ) -> Option<[u8; 32]> {
             let proposal = state.proposal.as_ref()?;
-            let ctx_hash = Self::round_context(task_id, 0)?.hash();
+            let ctx_hash = Self::round_context(task_id, shard_index)?.hash();
             let cid_hash = sp_io::hashing::blake2_256(proposal.checkpoint_cid.as_slice());
             let mut preimage = Vec::with_capacity(PROPOSAL_BINDING_DOMAIN.len() + 32 * 6);
             preimage.extend_from_slice(PROPOSAL_BINDING_DOMAIN);
@@ -1827,15 +2393,20 @@ pub mod pallet {
             Some(sp_io::hashing::blake2_256(&preimage))
         }
 
-        /// Aggregator submission-receipt digest (M4): the message the leader
-        /// signs in its gRPC responses. Layout (see
-        /// [`crate::RECEIPT_DOMAIN`]): domain bytes raw, then SCALE-encoded
-        /// worker / task / round / attempt / index (fixed-width LE),
-        /// one scope byte, and the raw 32-byte payload hash. Python twin:
+        /// Aggregator submission-receipt digest (M4; V2 layout since
+        /// spec 21): the message the leader signs in its gRPC responses.
+        /// Layout (see [`crate::RECEIPT_DOMAIN`]): domain bytes raw, then
+        /// SCALE-encoded worker / task / shard / round / attempt / index
+        /// (fixed-width LE), one scope byte, and the raw 32-byte payload
+        /// hash. The shard entered the layout with per-shard rounds so a
+        /// receipt from one shard's data plane cannot back an omission
+        /// challenge against another shard's participant set. Python twin:
         /// `flchain_fl.receipts.receipt_digest`.
+        #[allow(clippy::too_many_arguments)]
         pub fn receipt_digest(
             worker: &T::AccountId,
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             scope: u8,
@@ -1843,10 +2414,11 @@ pub mod pallet {
             payload_hash: &[u8; 32],
         ) -> [u8; 32] {
             let mut preimage =
-                Vec::with_capacity(RECEIPT_DOMAIN.len() + 32 + 8 + 4 + 4 + 1 + 4 + 32);
+                Vec::with_capacity(RECEIPT_DOMAIN.len() + 32 + 8 + 2 + 4 + 4 + 1 + 4 + 32);
             preimage.extend_from_slice(RECEIPT_DOMAIN);
             preimage.extend_from_slice(&worker.encode());
             preimage.extend_from_slice(&task_id.encode());
+            preimage.extend_from_slice(&shard_index.encode());
             preimage.extend_from_slice(&round_id.encode());
             preimage.extend_from_slice(&attempt.encode());
             preimage.push(scope);
@@ -1861,6 +2433,7 @@ pub mod pallet {
         /// leader-election registry.
         fn slash_leader(
             task_id: TaskId,
+            shard_index: ShardIndex,
             state: &RoundStateOf<T>,
             reason: AggregatorSlashReason,
             slash_bps: u32,
@@ -1875,6 +2448,7 @@ pub mod pallet {
             }
             Self::deposit_event(Event::LeaderSlashed {
                 task_id,
+                shard_index,
                 round_id: state.round_id,
                 attempt: state.attempt,
                 leader: state.leader.clone(),
@@ -1886,24 +2460,30 @@ pub mod pallet {
         /// Shared finalization effects (`Attesting` → `Finalized`), used by
         /// the M4 attestation quorum and the legacy `finalize_unattested`
         /// dev bridge:
-        /// * the canonical checkpoint pointer is updated (the ONLY place it
-        ///   ever is),
-        /// * the round outcome is archived and the epoch→round index
-        ///   written,
-        /// * the task's training epoch is advanced (best-effort), replacing
-        ///   the fl-pow `advance_task_epoch` path for V2 tasks.
+        /// * the shard's canonical checkpoint pointer is updated (the ONLY
+        ///   place it ever is),
+        /// * the round outcome is archived,
+        /// * the all-shards epoch barrier is advanced (spec 21): this shard
+        ///   is marked finalized for the current training epoch, and once
+        ///   EVERY shard that opened a round this epoch has finalized, the
+        ///   task's training epoch advances (best-effort) and the
+        ///   epoch→round index is written. Single-shard tasks (only shard 0
+        ///   active) complete the barrier immediately — the pre-spec-21
+        ///   behaviour. Executable twin:
+        ///   `InMemoryChainClient._finalize_current_round`.
         fn do_finalize_round(
             task_id: TaskId,
+            shard_index: ShardIndex,
             mut state: RoundStateOf<T>,
             unattested: bool,
         ) -> DispatchResult {
             let now = <frame_system::Pallet<T>>::block_number();
             let proposal = state.proposal.clone().ok_or(Error::<T>::PhaseMismatch)?;
 
-            // The training epoch this round aggregated: task.epoch BEFORE the
+            // The training epoch this round aggregated: task.epoch BEFORE any
             // epoch advance below. Recorded so rewards settlement can gate
-            // epoch E's V2 contributions on "the round for epoch E is
-            // Finalized" (see RoundFinalizedProvider in flchain-rewards).
+            // epoch E's V2 contributions on "the barrier for epoch E
+            // completed" (see RoundFinalizedProvider in flchain-rewards).
             let task_epoch =
                 flchain_task_registry::Pallet::<T>::tasks(task_id).map(|task| task.epoch);
 
@@ -1913,16 +2493,14 @@ pub mod pallet {
             // Canonical checkpoint pointer: updated ONLY on Finalized.
             CanonicalCheckpoint::<T>::insert(
                 task_id,
+                shard_index,
                 (state.round_id, proposal.checkpoint_cid.clone()),
             );
-            if let Some(epoch) = task_epoch {
-                FinalizedEpochRounds::<T>::insert(task_id, epoch, state.round_id);
-            }
             RoundOutcomes::<T>::insert(
-                task_id,
-                state.round_id,
+                (task_id, shard_index, state.round_id),
                 RoundOutcomeOf::<T> {
                     round_id: state.round_id,
+                    shard_index,
                     attempt: state.attempt,
                     leader: state.leader.clone(),
                     phase: RoundPhase::Finalized,
@@ -1933,20 +2511,56 @@ pub mod pallet {
                     task_epoch,
                     // Spec 14: fold any loss reports cast during Attesting
                     // (median, bound to the pinned validation set).
-                    loss_report: Self::round_loss_median(task_id, state.round_id)
-                        .zip(RoundLossValidationSet::<T>::get(task_id, state.round_id)),
+                    loss_report: Self::round_loss_median(task_id, shard_index, state.round_id).zip(
+                        RoundLossValidationSet::<T>::get((task_id, shard_index, state.round_id)),
+                    ),
                 },
             );
             let (round_id, attempt) = (state.round_id, state.attempt);
-            Rounds::<T>::insert(task_id, state);
+            Rounds::<T>::insert(task_id, shard_index, state);
 
-            // Drive the training-epoch counter from the finalized round
-            // (V2 path). Best-effort: a task completed mid-round must not
-            // block finalization of the aggregate that was produced.
-            let _ = flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id);
+            // All-shards epoch barrier (spec 21). A shard that finalized
+            // without a registered active set (defensive; every open_round
+            // registers) counts itself as the only active shard — mirroring
+            // the in-memory `active = epoch_active_shards.get(task, {shard})`.
+            let active = {
+                let registered = EpochActiveShards::<T>::get(task_id);
+                if registered.is_empty() {
+                    sp_std::vec![shard_index]
+                } else {
+                    registered.into_inner()
+                }
+            };
+            let mut progress = EpochShardProgress::<T>::get(task_id);
+            if !progress.contains(&shard_index) {
+                progress
+                    .try_push(shard_index)
+                    .map_err(|_| Error::<T>::TooManyActiveShards)?;
+            }
+            if active.iter().all(|shard| progress.contains(shard)) {
+                // Barrier complete: every active shard finalized. Advance
+                // the training epoch (best-effort: a task completed
+                // mid-round must not block finalization of the aggregate
+                // that was produced) and reset the barrier for the next
+                // epoch.
+                if let Some(epoch) = task_epoch {
+                    FinalizedEpochRounds::<T>::insert(task_id, epoch, (shard_index, round_id));
+                    Self::deposit_event(Event::EpochBarrierCompleted {
+                        task_id,
+                        epoch,
+                        shards: active.len() as u32,
+                    });
+                }
+                EpochActiveShards::<T>::remove(task_id);
+                EpochShardProgress::<T>::remove(task_id);
+                let _ = flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id);
+            } else {
+                EpochShardProgress::<T>::insert(task_id, progress);
+            }
 
             Self::deposit_event(Event::RoundFinalized {
                 task_id,
+                shard_index,
                 round_id,
                 attempt,
                 unattested,
@@ -1971,19 +2585,24 @@ pub mod pallet {
         fn ensure_leader_in_phase(
             origin: OriginFor<T>,
             task_id: TaskId,
+            shard_index: ShardIndex,
             expected: RoundPhase,
         ) -> Result<(T::AccountId, RoundStateOf<T>), sp_runtime::DispatchError> {
             let who = ensure_signed(origin)?;
-            let state = Rounds::<T>::get(task_id).ok_or(Error::<T>::RoundNotFound)?;
+            let state = Rounds::<T>::get(task_id, shard_index).ok_or(Error::<T>::RoundNotFound)?;
             ensure!(state.phase == expected, Error::<T>::PhaseMismatch);
             ensure!(who == state.leader, Error::<T>::NotRoundLeader);
             Ok((who, state))
         }
 
         /// Open a new round attempt with a fresh `Open` state and a leader
-        /// snapshot. Used for round 1, retries and follow-up rounds.
+        /// snapshot. Used for round 1, retries and follow-up rounds. Also
+        /// registers the shard as ACTIVE for the task's current training
+        /// epoch — the epoch barrier waits for every registered shard to
+        /// finalize (spec 21).
         fn open_round(
             task_id: TaskId,
+            shard_index: ShardIndex,
             round_id: RoundId,
             attempt: u32,
             now: BlockNumberFor<T>,
@@ -1998,29 +2617,39 @@ pub mod pallet {
                 task.verification_profile == VerificationProfile::V2Sketch,
                 Error::<T>::NotSketchTask
             );
-            let leader =
-                Self::round_leader(task_id, round_id, attempt).ok_or(Error::<T>::NoAggregators)?;
+            let leader = Self::round_leader(task_id, shard_index, round_id, attempt)
+                .ok_or(Error::<T>::NoAggregators)?;
+            // Epoch barrier registration (spec 21).
+            EpochActiveShards::<T>::try_mutate(task_id, |active| -> DispatchResult {
+                if !active.contains(&shard_index) {
+                    active
+                        .try_push(shard_index)
+                        .map_err(|_| Error::<T>::TooManyActiveShards)?;
+                }
+                Ok(())
+            })?;
             // M3: openings and the frozen participant set are bound to one
             // round attempt; a new attempt/round restarts the pipeline
             // (workers resubmit against the new seed). Bounded by the
             // participant cap, plus slack for stale records.
             let _ = RoundOpenings::<T>::clear_prefix(
-                task_id,
+                (task_id, shard_index),
                 T::MaxRoundParticipants::get().saturating_mul(2),
                 None,
             );
-            RoundParticipants::<T>::remove(task_id);
+            RoundParticipants::<T>::remove(task_id, shard_index);
             // M4: attestation votes bind to one attempt's proposal hash;
             // stale votes are also rejected by the hash check, but clearing
             // keeps the buffer bounded across attempts.
-            AttestationVotes::<T>::remove(task_id);
+            AttestationVotes::<T>::remove(task_id, shard_index);
             // Spec 14: loss reports bind to one attempt's proposed
             // checkpoint; a retried (or fresh) round starts with none.
-            RoundLossReports::<T>::remove(task_id, round_id);
-            RoundLossValidationSet::<T>::remove(task_id, round_id);
+            RoundLossReports::<T>::remove((task_id, shard_index, round_id));
+            RoundLossValidationSet::<T>::remove((task_id, shard_index, round_id));
             let deadline = now.saturating_add(T::PhaseTimeoutBlocks::get().saturated_into());
             Rounds::<T>::insert(
                 task_id,
+                shard_index,
                 RoundStateData {
                     round_id,
                     attempt,
@@ -2035,6 +2664,7 @@ pub mod pallet {
             );
             Self::deposit_event(Event::RoundOpened {
                 task_id,
+                shard_index,
                 round_id,
                 attempt,
                 leader,
@@ -2050,11 +2680,12 @@ pub mod pallet {
         /// bump) or close the round when attempts are exhausted.
         fn fail_attempt(
             task_id: TaskId,
+            shard_index: ShardIndex,
             state: RoundStateOf<T>,
             now: BlockNumberFor<T>,
             failure: RoundPhase,
         ) -> DispatchResult {
-            AttemptHistory::<T>::try_mutate(task_id, state.round_id, |history| {
+            AttemptHistory::<T>::try_mutate((task_id, shard_index, state.round_id), |history| {
                 history
                     .try_push(AttemptRecordOf::<T> {
                         attempt: state.attempt,
@@ -2076,10 +2707,12 @@ pub mod pallet {
             // Assigned state — the round closes instead of wedging.
             if state.attempt < T::MaxAttemptsPerRound::get() {
                 let next_attempt = state.attempt.saturating_add(1);
-                if Self::open_round(task_id, state.round_id, next_attempt, now).is_ok() {
-                    if let Some(new_state) = Rounds::<T>::get(task_id) {
+                if Self::open_round(task_id, shard_index, state.round_id, next_attempt, now).is_ok()
+                {
+                    if let Some(new_state) = Rounds::<T>::get(task_id, shard_index) {
                         Self::deposit_event(Event::RoundRetrying {
                             task_id,
+                            shard_index,
                             round_id: new_state.round_id,
                             new_attempt: new_state.attempt,
                             new_leader: new_state.leader,
@@ -2092,10 +2725,10 @@ pub mod pallet {
             {
                 // No retry possible: the round closes without an aggregate.
                 RoundOutcomes::<T>::insert(
-                    task_id,
-                    state.round_id,
+                    (task_id, shard_index, state.round_id),
                     RoundOutcomeOf::<T> {
                         round_id: state.round_id,
+                        shard_index,
                         attempt: state.attempt,
                         leader: state.leader.clone(),
                         phase: RoundPhase::Closed,
@@ -2114,9 +2747,10 @@ pub mod pallet {
                 closed.phase = RoundPhase::Closed;
                 closed.ended_at = Some(now);
                 let (round_id, attempts) = (closed.round_id, closed.attempt);
-                Rounds::<T>::insert(task_id, closed);
+                Rounds::<T>::insert(task_id, shard_index, closed);
                 Self::deposit_event(Event::RoundClosed {
                     task_id,
+                    shard_index,
                     round_id,
                     attempts,
                 });
@@ -2131,7 +2765,7 @@ pub mod pallet {
         ///     "FLCHAIN-ROUND-SEED-V2",
         ///     FL_PROTOCOL_VERSION,
         ///     task_id, round_id, attempt,
-        ///     RoundContext::hash(shard 0),     // full round domain
+        ///     RoundContext::hash(round's shard),  // full round domain
         ///     block_hash(now - max(SeedFinalityLagBlocks, 1)),
         /// ))
         /// ```
@@ -2140,14 +2774,21 @@ pub mod pallet {
         /// live it is (heuristically) final and cannot be swapped by the
         /// author who includes `finalize_seed`. Folding the `RoundContext`
         /// binds the seed to protocol version, genesis hash, model hash,
-        /// params id and verification profile in addition to the
+        /// params id, verification profile AND the round's shard (spec 21 —
+        /// concurrent shard rounds get distinct seeds; shard 0 is
+        /// bit-identical to the pre-spec-21 derivation) in addition to the
         /// task/round/attempt triple. Deterministic given chain state.
-        fn derive_round_seed(task_id: TaskId, round_id: RoundId, attempt: u32) -> [u8; 32] {
+        fn derive_round_seed(
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            round_id: RoundId,
+            attempt: u32,
+        ) -> [u8; 32] {
             let current = <frame_system::Pallet<T>>::block_number();
             let lag: BlockNumberFor<T> = T::SeedFinalityLagBlocks::get().max(1).into();
             let height = current.saturating_sub(lag);
             let lagged_hash = <frame_system::Pallet<T>>::block_hash(height);
-            let ctx_hash = Self::round_context(task_id, 0)
+            let ctx_hash = Self::round_context(task_id, shard_index)
                 .map(|ctx| ctx.hash())
                 .unwrap_or_default();
             (

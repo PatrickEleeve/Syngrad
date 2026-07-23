@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 20,
+    spec_version: 21,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -427,6 +427,10 @@ impl pallet_aggregation::Config for Runtime {
     type ConflictingProposalSlashBps = ConstU32<3_000>;
     type SelectiveOmissionSlashBps = ConstU32<2_000>;
     type WithholdingSlashBps = ConstU32<200>;
+    // === Per-shard rounds (spec 21) ===
+    // Covers the 70B/8-shard pipeline target with ample headroom; bounds
+    // the epoch-barrier shard vectors.
+    type MaxTaskShards = ConstU32<64>;
     type WeightInfo = pallet_aggregation::weights::SubstrateWeight<Runtime>;
 }
 
@@ -878,7 +882,7 @@ mod tests {
                 0
             ));
 
-            let (round_id, cid) = Aggregation::canonical_checkpoint(0).expect("checkpoint");
+            let (round_id, cid) = Aggregation::canonical_checkpoint(0, 0).expect("checkpoint");
             assert_eq!(round_id, 1);
             assert_eq!(cid.to_vec(), b"bafy-checkpoint".to_vec());
             // The finalized round drove the training epoch forward.

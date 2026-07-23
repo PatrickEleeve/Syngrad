@@ -378,6 +378,7 @@ class InMemoryChainClient:
         }
         outcome: dict[str, Any] = {
             "round_id": int(state["round_id"]),
+            "shard_index": int(shard_index),
             "attempt": int(state["attempt"]),
             "leader": state["leader"],
             "phase": "Finalized",
@@ -752,13 +753,16 @@ class SubstrateRPCClient:
         # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
         self._check_runtime_capability()
 
-    #: Oldest runtime spec_version this client supports (spec 15 appended
+    #: Oldest runtime spec_version this client supports (spec 21 re-keyed
+    #: the Aggregation round storage by `(task_id, shard_index)` — this
+    #: client always queries the shard-keyed shape — and changed the
+    #: receipt-digest layout (RECEIPT-V2 with shard_index); spec 15 appended
     #: the `task_profile` field to `CreateTaskParams`/`TrainingTaskData`
-    #: (M6 data-plane profile) — this client always encodes it; spec 14
-    #: added the `Aggregation.report_round_loss` committee surface; spec 13
-    #: changed the SCALE layout of `TaskRegistry.bond_aggregator` and added
-    #: the M4 attestation/challenge surface).
-    MIN_SUPPORTED_SPEC_VERSION = 16
+    #: (M6 data-plane profile); spec 14 added the
+    #: `Aggregation.report_round_loss` committee surface; spec 13 changed
+    #: the SCALE layout of `TaskRegistry.bond_aggregator` and added the M4
+    #: attestation/challenge surface).
+    MIN_SUPPORTED_SPEC_VERSION = 21
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(os.getenv("CHAIN_MIN_SPEC_VERSION", str(self.MIN_SUPPORTED_SPEC_VERSION)))
@@ -1225,37 +1229,43 @@ class SubstrateRPCClient:
     #     -> close_commits -> finalize_seed -> propose_aggregate (leader-only)
     #     -> finalize_unattested (dev bridge) -> settle_round (bookkeeping).
 
-    def crank_round(self, task_id: int) -> str:
+    def _compose_round_call(
+        self, call_function: str, shard_index: int, call_params: dict[str, Any]
+    ) -> Any:
+        """Compose a round-scoped Aggregation call (per-shard rounds,
+        spec 21): shard 0 uses the legacy task-scoped call (the same
+        on-chain code path), non-zero shards use the ``*_shard`` variant
+        with an explicit ``shard_index`` argument."""
+        if int(shard_index) != 0:
+            call_function = f"{call_function}_shard"
+            call_params = {**call_params, "shard_index": int(shard_index)}
+        return self._substrate.compose_call(
+            call_module="Aggregation",
+            call_function=call_function,
+            call_params=call_params,
+        )
+
+    def crank_round(self, task_id: int, *, shard_index: int = 0) -> str:
         """Permissionless round crank: opens Round 1 for an Assigned V2 task,
         times out a stalled attempt (rotating the leader via a new attempt),
-        or opens the next round after the per-task cadence interval.
+        or opens the next round after the per-task cadence interval. Scoped
+        to one `(task, shard)` round since spec 21 (``shard_index=0`` is the
+        legacy task-scoped round).
 
         Fails deterministically (`DeadlineNotReached` / `IntervalNotElapsed`)
         when there is nothing to do — callers should treat those as no-ops."""
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="crank_round",
-            call_params={"task_id": task_id},
-        )
+        call = self._compose_round_call("crank_round", shard_index, {"task_id": task_id})
         return self._submit_call(call, keypair=self._signer)
 
-    def close_commits(self, task_id: int) -> str:
+    def close_commits(self, task_id: int, *, shard_index: int = 0) -> str:
         """Round-leader transition `Open -> CommitClosed` (signed leader)."""
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="close_commits",
-            call_params={"task_id": task_id},
-        )
+        call = self._compose_round_call("close_commits", shard_index, {"task_id": task_id})
         return self._submit_call(call, keypair=self._signer)
 
-    def finalize_seed(self, task_id: int) -> str:
+    def finalize_seed(self, task_id: int, *, shard_index: int = 0) -> str:
         """Round-leader transition `CommitClosed -> SeedFinalized` (the round
         randomness is derived on-chain; read it back via ``get_round``)."""
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="finalize_seed",
-            call_params={"task_id": task_id},
-        )
+        call = self._compose_round_call("finalize_seed", shard_index, {"task_id": task_id})
         return self._submit_call(call, keypair=self._signer)
 
     def propose_aggregate(
@@ -1267,6 +1277,7 @@ class SubstrateRPCClient:
         aggregate_sketch_hash: bytes,
         checkpoint_cid: bytes | str = b"",
         da_manifest_hash: bytes = b"\x00" * 32,
+        shard_index: int = 0,
     ) -> str:
         """Round-leader transition to `Attesting`: anchor the aggregate
         proposal (supersedes the removed ``record_round``).
@@ -1280,10 +1291,10 @@ class SubstrateRPCClient:
         rounds (commitments without vector metadata) still propose straight
         from ``SeedFinalized``."""
         cid = checkpoint_cid.encode() if isinstance(checkpoint_cid, str) else bytes(checkpoint_cid)
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="propose_aggregate",
-            call_params={
+        call = self._compose_round_call(
+            "propose_aggregate",
+            shard_index,
+            {
                 "task_id": task_id,
                 "participant_root": list(_normalize_hash32(participant_root)),
                 "transcript_root": list(_normalize_hash32(transcript_root)),
@@ -1294,40 +1305,37 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
-    def finalize_unattested(self, task_id: int) -> str:
+    def finalize_unattested(self, task_id: int, *, shard_index: int = 0) -> str:
         """TEMPORARY dev bridge `Attesting -> Finalized` (any signed account;
         only on chains whose genesis sets ``allow_unattested_finalize``).
         Finalization updates the canonical checkpoint pointer and advances
-        the task training epoch (V2 path)."""
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="finalize_unattested",
-            call_params={"task_id": task_id},
-        )
+        the epoch barrier (task epoch advances when EVERY active shard has
+        finalized — immediately for single-shard tasks)."""
+        call = self._compose_round_call("finalize_unattested", shard_index, {"task_id": task_id})
         return self._submit_call(call, keypair=self._signer)
 
-    def settle_round(self, task_id: int, round_id: int) -> str:
+    def settle_round(self, task_id: int, round_id: int, *, shard_index: int = 0) -> str:
         """Permissionless bookkeeping `Finalized -> Settled` for one round."""
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="settle_round",
-            call_params={"task_id": task_id, "round_id": round_id},
+        call = self._compose_round_call(
+            "settle_round", shard_index, {"task_id": task_id, "round_id": round_id}
         )
         return self._submit_call(call, keypair=self._signer)
 
     # === M4 (spec 13): attestation, challenges, endpoint discovery ========
 
-    def attest_round(self, task_id: int, proposal_hash: bytes, approve: bool) -> str:
+    def attest_round(
+        self, task_id: int, proposal_hash: bytes, approve: bool, *, shard_index: int = 0
+    ) -> str:
         """Committee attestation vote on the current round proposal
         (`Aggregation.attest_round`, spec 13). The signer must be an active
         DPoS delegate; ``proposal_hash`` must equal the chain's canonical
         binding hash (`get_proposal_binding_hash`) or the vote is rejected
         (`ProposalHashMismatch`). ceil(2c/3) approvals finalize the round;
         the same quorum of rejections challenges it (leader slashed)."""
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="attest_round",
-            call_params={
+        call = self._compose_round_call(
+            "attest_round",
+            shard_index,
+            {
                 "task_id": task_id,
                 "proposal_hash": list(_normalize_hash32(proposal_hash)),
                 "approve": bool(approve),
@@ -1335,7 +1343,9 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
-    def submit_round_challenge(self, task_id: int, evidence: dict[str, Any]) -> str:
+    def submit_round_challenge(
+        self, task_id: int, evidence: dict[str, Any], *, shard_index: int = 0
+    ) -> str:
         """Submit objective leader-misbehaviour evidence (spec 13).
 
         ``evidence`` is the SCALE enum payload, one of::
@@ -1370,10 +1380,8 @@ class SubstrateRPCClient:
             }
         else:
             raise ValueError(f"unknown challenge evidence: {sorted(evidence)}")
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="submit_round_challenge",
-            call_params={"task_id": task_id, "evidence": params},
+        call = self._compose_round_call(
+            "submit_round_challenge", shard_index, {"task_id": task_id, "evidence": params}
         )
         return self._submit_call(call, keypair=self._signer)
 
@@ -1383,6 +1391,8 @@ class SubstrateRPCClient:
         round_id: int,
         loss_delta_milli: int,
         validation_set_hash: bytes,
+        *,
+        shard_index: int = 0,
     ) -> str:
         """Committee loss-delta report for a round (`Aggregation.
         report_round_loss`, spec 14). The signer must be an attestation-
@@ -1392,10 +1402,10 @@ class SubstrateRPCClient:
         the round outcome and feeds the rewards performance term (clipped to
         ±MaxLossDeltaMilli on-chain). Positive delta = validation loss went
         down."""
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="report_round_loss",
-            call_params={
+        call = self._compose_round_call(
+            "report_round_loss",
+            shard_index,
+            {
                 "task_id": task_id,
                 "round_id": round_id,
                 "loss_delta_milli": int(loss_delta_milli),
@@ -1404,15 +1414,17 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
-    def get_round_participants(self, task_id: int) -> list[str]:
-        """The frozen participant set of the task's current round attempt
+    def get_round_participants(self, task_id: int, *, shard_index: int = 0) -> list[str]:
+        """The frozen participant set of the shard's current round attempt
         (`Aggregation.RoundParticipants`, written by `close_openings`).
         Empty before `OpeningsVerified` (and for legacy V2.0 rounds)."""
-        stored = self._query_value("Aggregation", "RoundParticipants", [task_id])
+        stored = self._query_value(
+            "Aggregation", "RoundParticipants", [task_id, int(shard_index)]
+        )
         return [str(account) for account in (stored or [])]
 
-    def get_round_openings(self, task_id: int) -> dict[str, dict[str, Any]]:
-        """All verified V2.1 opening records of the task's current round
+    def get_round_openings(self, task_id: int, *, shard_index: int = 0) -> dict[str, dict[str, Any]]:
+        """All verified V2.1 opening records of the shard's current round
         attempt: worker account -> {round_id, attempt, shard_index,
         vector_len, sketch: [int, ...]} (`Aggregation.RoundOpenings`)."""
 
@@ -1420,7 +1432,7 @@ class SubstrateRPCClient:
             return self._substrate.query_map(
                 module="Aggregation",
                 storage_function="RoundOpenings",
-                params=[task_id],
+                params=[task_id, int(shard_index)],
             )
 
         result = self._retry_rpc("query_map RoundOpenings", _query)
@@ -1441,9 +1453,9 @@ class SubstrateRPCClient:
         when the round has no stored proposal."""
         from .receipts import proposal_binding_hash
 
-        state = self.get_round(task_id)
+        state = self.get_round(task_id, shard_index=shard_id)
         if state is None or not state.get("proposal"):
-            raise LookupError(f"no proposal stored for task {task_id}")
+            raise LookupError(f"no proposal stored for task {task_id} shard {shard_id}")
         proposal = dict(state["proposal"])
         ctx_hash = self.get_round_context_hash(task_id, shard_id)
         cid = proposal.get("checkpoint_cid") or b""
@@ -1468,9 +1480,11 @@ class SubstrateRPCClient:
         self,
         task_id: int,
         openings: list[dict[str, Any]],
+        *,
+        shard_index: int = 0,
     ) -> str:
         """Worker-signed V2.1 coordinate openings (spec 12 / M3), while the
-        round is ``SeedFinalized``.
+        shard's round is ``SeedFinalized``.
 
         ``openings`` is an ordered list (derivation order — entry ``k`` opens
         derived coordinate ``k``) of dicts::
@@ -1480,9 +1494,9 @@ class SubstrateRPCClient:
              "siblings": [bytes32, ...]}  # bottom-up Merkle path
 
         The chain derives the opened coordinate indices itself from
-        ``sha256(OPENING_SEED_DOMAIN ‖ round_seed ‖ RoundContext.hash(shard 0))``
-        (see ``flchain_fl.sketch.derive_opening_seed``), so the indices are
-        never submitted."""
+        ``sha256(OPENING_SEED_DOMAIN ‖ round_seed ‖ RoundContext.hash(round's
+        shard))`` (see ``flchain_fl.sketch.derive_opening_seed``), so the
+        indices are never submitted."""
 
         def _params(wrap_bounded: bool) -> dict[str, Any]:
             # The runtime's scale-info renders the openings BoundedVec (and
@@ -1512,29 +1526,21 @@ class SubstrateRPCClient:
             }
 
         try:
-            call = self._substrate.compose_call(
-                call_module="Aggregation",
-                call_function="submit_openings",
-                call_params=_params(True),
-            )
+            call = self._compose_round_call("submit_openings", shard_index, _params(True))
         except Exception:  # noqa: BLE001 - older metadata: plain encoding
-            call = self._substrate.compose_call(
-                call_module="Aggregation",
-                call_function="submit_openings",
-                call_params=_params(False),
-            )
+            call = self._compose_round_call("submit_openings", shard_index, _params(False))
         return self._submit_call(call, keypair=self._signer)
 
-    def close_openings(self, task_id: int, dropped: list[str] | None = None) -> str:
+    def close_openings(
+        self, task_id: int, dropped: list[str] | None = None, *, shard_index: int = 0
+    ) -> str:
         """Round-leader transition ``SeedFinalized -> OpeningsVerified``
         (spec 12 / M3): freezes the participant set. Every verified V2.1
-        commitment of the epoch must have a verified opening or appear in
-        ``dropped`` (SS58 addresses); a worker with a verified opening
-        cannot be dropped."""
-        call = self._substrate.compose_call(
-            call_module="Aggregation",
-            call_function="close_openings",
-            call_params={"task_id": task_id, "dropped": list(dropped or [])},
+        commitment of the epoch FOR THIS SHARD must have a verified opening
+        or appear in ``dropped`` (SS58 addresses); a worker with a verified
+        opening cannot be dropped."""
+        call = self._compose_round_call(
+            "close_openings", shard_index, {"task_id": task_id, "dropped": list(dropped or [])}
         )
         return self._submit_call(call, keypair=self._signer)
 
@@ -1547,12 +1553,13 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
-    def get_round(self, task_id: int) -> dict[str, Any] | None:
-        """Live round state for a task (``Aggregation.Rounds``): dict with
+    def get_round(self, task_id: int, *, shard_index: int = 0) -> dict[str, Any] | None:
+        """Live round state for a `(task, shard)` (``Aggregation.Rounds``,
+        shard-keyed since spec 21): dict with
         ``round_id``/``attempt``/``phase`` (string)/``leader``/``opened_at``/
         ``phase_deadline``/``ended_at``/``seed``/``proposal``. ``None`` when
         no round has been opened yet."""
-        state = self._query_value("Aggregation", "Rounds", [task_id])
+        state = self._query_value("Aggregation", "Rounds", [task_id, int(shard_index)])
         if state is None:
             return None
         record = dict(state)
@@ -1565,13 +1572,16 @@ class SubstrateRPCClient:
 
         Byte-for-byte mirror of
         `flchain_aggregation::Pallet::round_context(task_id, shard_id).hash()`
-        — see `flchain_fl.round_context`. The V2.1 opening-coordinate seed
-        uses ``shard_id = 0``."""
+        — see `flchain_fl.round_context`. Since spec 21 ``shard_id`` selects
+        that shard's OWN round (the V2.1 opening-coordinate seed of a shard
+        round folds its shard-bound context)."""
         from .round_context import RoundContext
 
-        state = self.get_round(task_id)
+        state = self.get_round(task_id, shard_index=shard_id)
         if state is None:
-            raise LookupError(f"no aggregation round exists for task {task_id}")
+            raise LookupError(
+                f"no aggregation round exists for task {task_id} shard {shard_id}"
+            )
         task = self._query_value("TaskRegistry", "Tasks", [task_id])
         if task is None:
             raise LookupError(f"task {task_id} not found on chain")
@@ -1603,10 +1613,15 @@ class SubstrateRPCClient:
         )
         return ctx.hash()
 
-    def get_canonical_checkpoint(self, task_id: int) -> dict[str, Any] | None:
-        """Canonical checkpoint pointer (updated ONLY on round Finalized):
+    def get_canonical_checkpoint(
+        self, task_id: int, *, shard_index: int = 0
+    ) -> dict[str, Any] | None:
+        """Canonical checkpoint pointer of one shard (updated ONLY on round
+        Finalized; shard-keyed since spec 21):
         ``{"round_id": int, "checkpoint_cid": ...}`` or ``None``."""
-        result = self._query_value("Aggregation", "CanonicalCheckpoint", [task_id])
+        result = self._query_value(
+            "Aggregation", "CanonicalCheckpoint", [task_id, int(shard_index)]
+        )
         if result is None:
             return None
         if isinstance(result, (list, tuple)) and len(result) == 2:
@@ -2666,10 +2681,10 @@ class ShardScopedChain:
 
     Daemons (RoundLeader / RoundVerifier / operator loops) construct one
     instance per ``(task, shard)`` and keep their call sites unchanged: the
-    proxy injects the shard keyword into every round-scoped method. Shard 0
-    should NOT be wrapped (pass the raw client) so the pre-phase-4
-    ``SubstrateRPCClient`` — whose extrinsics have no shard argument yet —
-    keeps working unchanged.
+    proxy injects the shard keyword into every round-scoped method. Both the
+    in-memory client and (since spec 21 / per-shard rounds phase 4) the real
+    ``SubstrateRPCClient`` accept the shard keywords; shard 0 may stay
+    unwrapped (the raw client's defaults already target shard 0).
     """
 
     #: method name -> keyword the shard is passed as.
@@ -2683,6 +2698,7 @@ class ShardScopedChain:
         "finalize_unattested": "shard_index",
         "settle_round": "shard_index",
         "attest_round": "shard_index",
+        "submit_round_challenge": "shard_index",
         "report_round_loss": "shard_index",
         "get_round": "shard_index",
         "get_round_participants": "shard_index",
