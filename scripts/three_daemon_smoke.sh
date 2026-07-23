@@ -13,9 +13,9 @@
 #                              MUST have come from committee attestation
 #
 # Success criteria (polled from chain storage):
-#   1. Aggregation.CanonicalCheckpoint(task) is set (a round Finalized —
+#   1. Aggregation.CanonicalCheckpoint(task, shard 0) is set (a round Finalized —
 #      by construction via attest_round, the bridge is disabled), and
-#   2. Aggregation.RoundLossReports(task, round) is non-empty (the
+#   2. Aggregation.RoundLossReports(task, shard 0, round) is non-empty (the
 #      verifier's checkpoint loss evaluation landed on-chain).
 #
 # Local-only helper: dev keys, --alice, one machine. Not for production.
@@ -233,8 +233,10 @@ while time.time() < deadline:
         last = status
     if checkpoint is not None:
         round_id = int(checkpoint["round_id"])
+        # Spec 21: RoundLossReports is keyed (task, shard, round); the
+        # smoke drives the legacy shard-0 round.
         reports = chain._query_value(
-            "Aggregation", "RoundLossReports", [task_id, round_id]
+            "Aggregation", "RoundLossReports", [task_id, 0, round_id]
         )
         if reports:
             print(

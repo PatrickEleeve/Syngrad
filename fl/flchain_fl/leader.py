@@ -303,10 +303,13 @@ class RoundLeader:
         }
 
     def _expected_openers(self, epoch: int) -> set[str]:
-        """Accounts of the epoch's verified V2.1 commitments (the set
-        ``close_openings`` requires to be opened-or-dropped). Best-effort:
-        an unreadable commitment list yields the empty set, so closing
-        falls back to grace-then-close over whoever opened."""
+        """Accounts of the epoch's verified V2.1 commitments FOR THIS SHARD
+        (the set ``close_openings`` requires to be opened-or-dropped —
+        spec 21 scopes a shard round's participants to commitments with the
+        matching ``shard_index``, so listing another shard's worker in
+        ``dropped`` would be rejected as ``UnknownDroppedWorker``).
+        Best-effort: an unreadable commitment list yields the empty set, so
+        closing falls back to grace-then-close over whoever opened."""
         try:
             commitments = self._chain.list_commitments(self._task_id)
         except Exception:
@@ -318,6 +321,8 @@ class RoundLeader:
                 continue
             if not entry.get("vector_meta"):
                 continue  # legacy V2.0 commitment: no opening obligation
+            if int(entry.get("shard_index", 0)) != self._shard_index:
+                continue  # another shard's round covers this commitment
             account = str(entry.get("worker") or entry.get("worker_id") or "")
             if account:
                 expected.add(account)

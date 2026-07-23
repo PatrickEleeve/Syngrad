@@ -109,10 +109,10 @@ unsupported case loudly instead of corrupting state.
 **DECIDED (operator, 2026-07): dense 7B pipeline-parallel launch.**
 C1 is elevated to top priority: phases 2-5 of
 docs/PER_SHARD_ROUNDS.md are the active track — phase 2 (aggregator
-per-shard masking groups), phase 3 (in-memory per-shard rounds +
-daemon loops), phase 4 (chain-keyed rounds + epoch barrier, spec
-bump), phase 5 (DA layout + verifier/rewards follow-through +
-multi-shard smoke).
+per-shard masking groups, LANDED), phase 3 (in-memory per-shard rounds +
+daemon loops, LANDED), phase 4 (chain-keyed rounds + epoch barrier,
+spec 21, LANDED), phase 5 (DA layout + verifier/rewards follow-through +
+multi-shard smoke — remaining).
 
 ## D. Explicitly NOT production-required (research / alternatives exist)
 

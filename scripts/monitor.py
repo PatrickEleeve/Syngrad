@@ -214,7 +214,9 @@ def _probe_da(substrate: Any) -> tuple[int, int]:
             fetcher = DAFetcher(base_dir=os.getenv("FLCHAIN_DA_DIR"))
         if fetcher is None:
             return -1, -1
-        round_state = _query_value(substrate, "Aggregation", "Rounds", [task_id])
+        # Spec 21: Rounds is keyed (task, shard); the DA probe watches the
+        # legacy shard-0 round.
+        round_state = _query_value(substrate, "Aggregation", "Rounds", [task_id, 0])
         if not isinstance(round_state, dict):
             return -1, -1
         proposal = _value_of(round_state.get("proposal"))

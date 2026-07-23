@@ -6,6 +6,52 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Per-shard rounds phase 4: chain pallet keyed rounds + epoch barrier (spec 21)
+
+The Aggregation pallet now mirrors the phase-3 in-memory semantics
+on-chain — every model shard runs its own concurrent round state machine
+and the task training epoch advances behind an all-shards barrier:
+
+* **Storage keyed `(task, shard_index)`**: `Rounds` and
+  `CanonicalCheckpoint`/`RoundParticipants`/`AttestationVotes`/
+  `ConflictClaims` became DoubleMaps; `AttemptHistory`/`RoundOutcomes`/
+  `RoundOpenings`/`RoundLossReports`/`RoundLossValidationSet`/
+  `OmissionClaims` NMaps with a shard component. Testnet reset, no
+  migration (established convention).
+* **New `*_shard` extrinsics at call indices 14–25** (`crank_round_shard`
+  … `report_round_loss_shard`); the legacy task-scoped calls remain at
+  their indices and operate on shard 0 through the SAME internal code
+  path, so single-shard tasks are bit-identical to spec 20.
+* **All-shards epoch barrier**: `open_round` registers its shard in
+  `EpochActiveShards`; finalization records `EpochShardProgress`; when
+  every active shard finalized, `task.epoch` advances once
+  (`EpochBarrierCompleted` event), both sets clear, and
+  `FinalizedEpochRounds(task, epoch)` records the completing
+  `(shard, round_id)` — the rewards settlement gate therefore waits for
+  the WHOLE epoch in multi-shard tasks.
+* **Shard-scoped participants**: `submit_openings`/`close_openings`/the
+  legacy-V2.0 skip gate consider only commitments whose `shard_index`
+  matches the round's shard (`NotRoundParticipant` otherwise).
+* **Replay separation**: `round_context(task, shard)` reads the shard's
+  OWN round (seed, opening coordinates and the proposal binding hash all
+  fold the shard-bound context); leader election for shards > 0 hashes
+  `(task, shard, round)` under `FLCHAIN-AGG-LEADER-V3`; the receipt
+  digest moved to `FLCHAIN-AGG-RECEIPT-V2` with `shard_index: u16` after
+  `task_id` (a receipt from one shard's data plane cannot back an
+  omission challenge against another shard's round) — Python twin +
+  golden vectors regenerated.
+* **`RoundOutcomeData` gained `shard_index`** (the design's
+  `ShardRoundRecord`); every round event carries `shard_index`.
+* `SubstrateRPCClient` round methods gained the same keyword-only
+  `shard_index: int = 0` as the in-memory client (legacy call names for
+  shard 0, `*_shard` variants otherwise; storage reads always
+  shard-keyed), so `ShardScopedChain` now drives the real chain;
+  `MIN_SUPPORTED_SPEC_VERSION` raised to 21.
+* Pallet tests: concurrent shard rounds with independent state and
+  seeds, barrier advancing the epoch exactly once, legacy/shard-0 call
+  aliasing, and shard-scoped participant filtering (51 aggregation
+  tests).
+
 ### Per-shard rounds phase 3: keyed in-memory rounds + shard-scoped daemons
 
 The executable spec for the phase-4 pallet keying:

@@ -45,8 +45,11 @@ __all__ = [
 ]
 
 #: Domain prefix of the aggregator submission-receipt digest. Rust twin:
-#: ``flchain_aggregation::RECEIPT_DOMAIN``.
-RECEIPT_DOMAIN = b"FLCHAIN-AGG-RECEIPT-V1"
+#: ``flchain_aggregation::RECEIPT_DOMAIN``. V2 since spec 21 (per-shard
+#: rounds): the layout gained ``shard_index`` after ``task_id`` so a receipt
+#: from one shard's data plane cannot back an omission challenge against
+#: another shard's participant set.
+RECEIPT_DOMAIN = b"FLCHAIN-AGG-RECEIPT-V2"
 #: Domain prefix of the canonical proposal binding hash. Rust twin:
 #: ``flchain_aggregation::PROPOSAL_BINDING_DOMAIN``.
 PROPOSAL_BINDING_DOMAIN = b"FLCHAIN-AGG-PROPOSAL-V1"
@@ -69,14 +72,19 @@ def receipt_digest(
     scope: int,
     index: int,
     payload_hash: bytes,
+    *,
+    shard_index: int = 0,
 ) -> bytes:
     """The 32-byte message the leader signs for one accepted submission.
 
-    Layout (byte-for-byte the Rust ``Pallet::receipt_digest``): domain bytes
-    raw, then the SCALE encodings of worker (raw 32-byte ``AccountId32``
-    public key), ``task_id: u64`` / ``round_id: u32`` / ``attempt: u32`` /
+    Layout (byte-for-byte the Rust ``Pallet::receipt_digest``, V2 since
+    spec 21): domain bytes raw, then the SCALE encodings of worker (raw
+    32-byte ``AccountId32`` public key), ``task_id: u64`` /
+    ``shard_index: u16`` / ``round_id: u32`` / ``attempt: u32`` /
     ``index: u32`` (fixed-width little-endian), one ``scope`` byte between
-    attempt and index, and the raw 32-byte payload hash.
+    attempt and index, and the raw 32-byte payload hash. ``shard_index`` is
+    the model shard whose round the receipt binds (0 for legacy
+    single-shard rounds).
     """
     if len(worker_pubkey) != 32:
         raise ValueError("worker_pubkey must be the 32-byte sr25519 public key")
@@ -88,6 +96,7 @@ def receipt_digest(
         RECEIPT_DOMAIN
         + bytes(worker_pubkey)
         + int(task_id).to_bytes(8, "little")
+        + int(shard_index).to_bytes(2, "little")
         + int(round_id).to_bytes(4, "little")
         + int(attempt).to_bytes(4, "little")
         + bytes([scope])
@@ -110,7 +119,8 @@ def proposal_binding_hash(
     ``blake2_256(PROPOSAL_BINDING_DOMAIN ‖ round_ctx_hash(32) ‖
     participant_root(32) ‖ transcript_root(32) ‖ aggregate_sketch_hash(32) ‖
     blake2_256(checkpoint_cid) ‖ da_manifest_hash(32))`` where
-    ``round_ctx_hash = RoundContext.hash()`` with ``shard_id = 0`` for the
+    ``round_ctx_hash = RoundContext.hash()`` with ``shard_id`` = the shard
+    the round aggregates (0 for legacy single-shard rounds) for the
     proposal's round attempt. Attestation votes (``attest_round``) bind to
     this hash; a leader signature over a DIFFERENT hash for the same round
     attempt is conflicting-proposal evidence.

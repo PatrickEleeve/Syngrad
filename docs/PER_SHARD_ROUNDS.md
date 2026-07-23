@@ -1,7 +1,9 @@
 # Per-Shard Rounds — Design (M6 follow-up)
 
-Status: **design accepted, phase 1 landed** (mixed-window rejection).
-Phases 2+ are unimplemented; this document is the reference for them.
+Status: **phases 1–4 landed** (phase 4 = chain pallet keyed rounds +
+epoch barrier, spec 21). Phase 5 (DA layout + verifier/rewards
+follow-through + multi-shard live smoke) is the remaining work; this
+document is the reference for it.
 
 ## Problem
 
@@ -110,9 +112,32 @@ implementation: strict barrier, degraded mode behind a task flag.
    `ShardScopedChain` proxy + `LEADER_SHARDS`/`VERIFIER_SHARDS`
    daemon instances; closed-loop tests drive concurrent shard rounds
    and a full daemon round on a non-zero shard.
-4. Chain pallet keyed rounds + `ShardRoundRecord` + epoch barrier
-   (spec bump).
+4. **Chain pallet keyed rounds + epoch barrier** (landed, spec 21):
+   every Aggregation storage item keyed `(task, shard)`; `*_shard` call
+   variants at indices 14–25 (legacy calls = shard 0, same code path);
+   `RoundOutcomeData` gained `shard_index` (the `ShardRoundRecord` of
+   this design); the barrier implemented as `EpochActiveShards` /
+   `EpochShardProgress` shard-index vectors (registered by `open_round`,
+   advanced by finalize — a more faithful mirror of the in-memory
+   active/progress sets than the bitmap sketched above);
+   `FinalizedEpochRounds` written only at barrier completion with value
+   `(shard, round_id)`; shard rounds scope participants/openings to
+   commitments with the matching `shard_index`; leader election over
+   `(task, shard, round)` (`FLCHAIN-AGG-LEADER-V3` for shards > 0;
+   shard 0 keeps the V2 domain bit-identically); receipt digests moved
+   to `FLCHAIN-AGG-RECEIPT-V2` with an embedded `shard_index` so a
+   receipt from one shard's data plane cannot back an omission challenge
+   against another shard's participant set; `SubstrateRPCClient` gained
+   the same `shard_index=0` keywords as the in-memory client, so
+   `ShardScopedChain` drives the real chain.
 5. DA layout + verifier + rewards follow-through; multi-shard smoke.
+   Also carries: aggregator per-shard receipt contexts
+   (`set_receipt_context` is still per task, so gRPC receipts are issued
+   with shard 0 until the per-shard data plane lands) and the
+   `SMOKE_SHARD_RANGES` smoke moving from one mixed task-scoped round
+   (which spec 21's shard scoping no longer accepts for multi-shard
+   commitment sets) to concurrent per-shard rounds via
+   `LEADER_SHARDS`/`VERIFIER_SHARDS`.
 
 ## Interactions & risks
 

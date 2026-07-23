@@ -365,6 +365,11 @@ impl PublicParams {
     /// runtime CI tests that assert the production genesis policy rejects
     /// demo parameters yet accepts ceremony-bound production-width payloads.
     /// NEVER deploy these parameters.
+    ///
+    /// std-gated: the `OnceLock` cache (and the callers — host-side tests)
+    /// need std, and the WASM runtime must never embed a known-factorization
+    /// modulus generator anyway.
+    #[cfg(feature = "std")]
     pub fn insecure_wide_for_tests(num_shards: usize, threshold: usize) -> Self {
         use std::sync::OnceLock;
 
