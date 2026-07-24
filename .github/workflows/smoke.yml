@@ -8,6 +8,15 @@ name: Live smoke
 # transcript_root) all verified. It is the closest thing to an end-to-end
 # deployment test the repo has — but it needs a release node build (~40+ min
 # cold), so it runs nightly and on demand rather than per-push.
+#
+# Nightly matrix (B3 of docs/PRODUCTION_READINESS.md):
+#   * default      — unary data plane, single shard-0 round
+#   * streaming    — SMOKE_STREAMING=1: WorkerDataPlaneV2 streaming upload
+#                    + signed per-chunk receipt verification
+#   * shard-ranges — SMOKE_SHARD_RANGES=1: concurrent per-shard rounds +
+#                    the all-shards epoch barrier (spec 22)
+# plus the in-memory 3-worker e2e suite (fl/tests/test_e2e.py — excluded
+# from the per-push CI pytest, wired here instead).
 
 on:
   schedule:
@@ -23,8 +32,39 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  e2e-inmemory:
+    name: In-memory e2e (3 workers, pure Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install FL stack (no chain, no torch)
+        run: pip install -e "fl[dev]"
+
+      - name: Run in-memory e2e suite
+        run: python -m pytest fl/tests/test_e2e.py -v
+
   three-daemon-smoke:
-    name: Three-daemon smoke (2 workers)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: default
+            streaming: "0"
+            shard_ranges: "0"
+          - variant: streaming
+            streaming: "1"
+            shard_ranges: "0"
+          - variant: shard-ranges
+            streaming: "0"
+            shard_ranges: "1"
+    name: Three-daemon smoke (${{ matrix.variant }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -84,6 +124,9 @@ jobs:
           pip install -e "fl[substrate,privacy,dev]"
 
       - name: Run three-daemon smoke
+        env:
+          SMOKE_STREAMING: ${{ matrix.streaming }}
+          SMOKE_SHARD_RANGES: ${{ matrix.shard_ranges }}
         run: |
           FLCHAIN_SKIP_NODE_BUILD=1 \
           FLCHAIN_NODE_BIN="$PWD/target/release/flchain-node" \
@@ -99,6 +142,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: smoke-logs
+          name: smoke-logs-${{ matrix.variant }}
           path: .run/flchain/logs/
           if-no-files-found: ignore
