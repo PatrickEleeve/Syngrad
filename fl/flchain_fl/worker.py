@@ -652,6 +652,24 @@ class AggregatorClient:
             self._persist_chunk_receipts(
                 ack, worker_id=worker_id, task_id=task_id, epoch=epoch
             )
+            # Loggable proof that the STREAMING plane carried this vector —
+            # the unary path is byte-equivalent on-chain, so the live smoke
+            # (SMOKE_STREAMING=1) keys on this event to know the variant
+            # actually exercised WorkerDataPlaneV2.
+            print(
+                json.dumps(
+                    {
+                        "event": "v2_streamed",
+                        "worker_id": worker_id,
+                        "task_id": int(task_id),
+                        "epoch": int(epoch),
+                        "frames": len(chunks) - start,
+                        "resumed_from": start,
+                        "receipts": len(getattr(ack, "receipts", []) or []),
+                    }
+                ),
+                flush=True,
+            )
         else:
             # Nothing left to stream: the vector already completed in a
             # previous process, so recover receipts from the resume query.

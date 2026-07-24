@@ -6,6 +6,26 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### B3 test-coverage closure: streaming live-smoke variant + nightly matrix + e2e wiring
+
+* **`SMOKE_STREAMING=1` three-daemon smoke variant**: workers upload
+  their masked vectors over the M6 streaming data plane
+  (`WorkerDataPlaneV2.StreamGradientChunks`) and persist the
+  aggregator's signed per-chunk receipts; the smoke then requires — on
+  top of the attested-finalization + loss-report criteria — that every
+  worker actually streamed (new `v2_streamed` worker event, the
+  discriminator against the byte-equivalent unary path) and that every
+  persisted receipt's sr25519 signature verifies over the locally
+  recomputed spec-21 digest under the aggregator's key. Streaming
+  receipts previously had unit coverage only; this is their live proof.
+* The smoke now always exports `CHAIN_SIGNER_URI` to the aggregator so
+  it signs M4 submission receipts (mirrors the production compose
+  posture; inert for workers without `FLCHAIN_RECEIPT_DIR`).
+* **Nightly workflow matrix** (`.github/workflows/smoke.yml`): default /
+  streaming / shard-ranges variants run in parallel jobs (per-variant
+  log artifacts), plus a light `e2e-inmemory` job running the 3-worker
+  `fl/tests/test_e2e.py` suite that per-push CI deliberately excludes.
+
 ### Per-shard rounds phase 5: shard DA layout + windowed checkpoints + cross-shard rewards (spec 22)
 
 The final phase of docs/PER_SHARD_ROUNDS.md — the data plane, verifier,

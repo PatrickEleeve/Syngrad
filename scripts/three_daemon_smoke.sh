@@ -24,6 +24,16 @@
 #   3. multi-shard only: task.epoch advanced past 1 — the all-shards epoch
 #      barrier (spec 21/22) actually fired.
 #
+# SMOKE_STREAMING=1 (B3 of docs/PRODUCTION_READINESS.md): workers upload
+# their masked vectors over the M6 streaming data plane
+# (WorkerDataPlaneV2.StreamGradientChunks) instead of unary chunks, and
+# persist the aggregator's signed per-chunk receipts to a local store.
+# The smoke then additionally requires, per worker:
+#   4. the receipt store is non-empty, and every receipt's sr25519
+#      signature verifies over the locally recomputed spec-21 digest
+#      under the aggregator's (bonded //Alice) key — the live proof of
+#      the streaming-receipts path that previously had unit coverage only.
+#
 # Local-only helper: dev keys, --alice, one machine. Not for production.
 set -euo pipefail
 
@@ -40,6 +50,8 @@ WS_URL="${NODE_RPC_WS_URL:-ws://127.0.0.1:9944}"
 AGGREGATOR_URL="${AGGREGATOR_URL:-127.0.0.1:8080}"
 TASK_ID="${TASK_ID:-0}"
 TIMEOUT_SECONDS="${SMOKE_TIMEOUT_SECONDS:-420}"
+STREAMING="${SMOKE_STREAMING:-0}"
+RECEIPT_ROOT="$RUN_DIR/receipts"
 # Multi-worker: distinct dev signers per worker (all endowed at genesis).
 WORKERS="${SMOKE_WORKERS:-2}"
 WORKER_SIGNERS=("//Bob" "//Charlie" "//Dave" "//Eve")
@@ -116,6 +128,19 @@ SMOKE_SHARDS="0"
 if [[ "${SMOKE_SHARD_RANGES:-0}" == "1" ]]; then
   export FLCHAIN_SHARD_RANGES=1
   SMOKE_SHARDS=$(seq -s, 0 $((WORKERS - 1)))
+fi
+# The aggregator signs M4 submission receipts with the bonded aggregator
+# key when CHAIN_SIGNER_URI is set (inherited through local_testnet.sh's
+# env passthrough — same mechanism as FLCHAIN_PARAMS_FILE). Always on in
+# the smoke: it mirrors the production compose posture, and the streaming
+# variant's receipt verification depends on it.
+export CHAIN_SIGNER_URI="${CHAIN_SIGNER_URI:-//Alice}"
+export CHAIN_ALLOW_DEV_KEYS="${CHAIN_ALLOW_DEV_KEYS:-1}"
+if [[ "$STREAMING" == "1" ]]; then
+  # Fresh receipt stores per run — stale receipts would satisfy the
+  # non-empty check without exercising THIS run's streaming path.
+  rm -rf "$RECEIPT_ROOT"
+  mkdir -p "$RECEIPT_ROOT"
 fi
 bash "$ROOT_DIR/scripts/local_testnet.sh" up
 
@@ -219,6 +244,8 @@ for ((i = 1; i <= WORKERS; i++)); do
     AGGREGATOR_URL="$AGGREGATOR_URL" WORKER_ID="smoke-worker-$i" \
     LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_GRADIENT_NORM=0.04 \
     FLCHAIN_SHARD_RANGES="${FLCHAIN_SHARD_RANGES:-0}" \
+    FLCHAIN_STREAMING="$STREAMING" \
+    FLCHAIN_RECEIPT_DIR="$([[ "$STREAMING" == "1" ]] && echo "$RECEIPT_ROOT/worker-$i" || echo "")" \
     MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
     "$PYTHON_BIN" -m flchain_fl.worker
 done
@@ -312,5 +339,88 @@ if [[ "$POLL_STATUS" != 0 ]]; then
     tail -n 20 "$LOG_DIR/$name.log" 2>/dev/null || true
   done
   exit "$POLL_STATUS"
+fi
+
+# 7. Streaming variant: the round went through, now prove the STREAMING
+#    plane carried it — every worker logged a v2_streamed upload (the
+#    unary path is byte-equivalent on-chain, so this event is the
+#    discriminator) — and that the RECEIPTS did too: every worker
+#    persisted signed per-chunk receipts from the streaming acks, and
+#    each signature verifies over the locally recomputed spec-21 digest
+#    under the aggregator's key.
+if [[ "$STREAMING" == "1" ]]; then
+  for ((i = 1; i <= WORKERS; i++)); do
+    if ! grep -q '"event": "v2_streamed"' "$LOG_DIR/worker-smoke-$i.log"; then
+      echo "streaming smoke FAILED: worker-smoke-$i never streamed (no v2_streamed event)"
+      exit 1
+    fi
+  done
+  RECEIPT_STATUS=0
+  env RECEIPT_ROOT="$RECEIPT_ROOT" SMOKE_WORKERS="$WORKERS" \
+    SMOKE_WORKER_SIGNERS="$(IFS=,; echo "${WORKER_SIGNERS[*]:0:$WORKERS}")" \
+    AGGREGATOR_SIGNER_URI="$CHAIN_SIGNER_URI" \
+    "$PYTHON_BIN" - <<'PY' || RECEIPT_STATUS=$?
+import json
+import os
+
+from substrateinterface import Keypair
+
+from flchain_fl.receipts import ReceiptStore, receipt_digest
+
+root = os.environ["RECEIPT_ROOT"]
+signers = [s.strip() for s in os.environ["SMOKE_WORKER_SIGNERS"].split(",") if s.strip()]
+aggregator = Keypair.create_from_uri(os.environ["AGGREGATOR_SIGNER_URI"])
+summary = {}
+for index, signer_uri in enumerate(signers, start=1):
+    worker_key = Keypair.create_from_uri(signer_uri)
+    receipts = ReceiptStore(f"{root}/worker-{index}").load()
+    if not receipts:
+        raise SystemExit(
+            f"streaming smoke FAILED: worker-{index} persisted no receipts "
+            "(streaming acks carried none?)"
+        )
+    for receipt in receipts:
+        signer_pub = bytes.fromhex(receipt.signer)
+        if signer_pub != bytes(aggregator.public_key):
+            raise SystemExit(
+                f"streaming smoke FAILED: worker-{index} receipt signed by "
+                f"unexpected key {receipt.signer}"
+            )
+        signature = bytes.fromhex(receipt.signature)
+        # The digest's shard is the round the receipt binds — shard 0 on
+        # the default plane, the worker's shard group when partitioned.
+        # The smoke accepts any (unique) verifying shard candidate.
+        if not any(
+            Keypair(public_key=signer_pub, ss58_format=42).verify(
+                receipt_digest(
+                    bytes(worker_key.public_key),
+                    receipt.task_id,
+                    receipt.round_id,
+                    receipt.attempt,
+                    receipt.scope,
+                    receipt.index,
+                    bytes.fromhex(receipt.payload_hash),
+                    shard_index=shard,
+                ),
+                signature,
+            )
+            for shard in range(4)
+        ):
+            raise SystemExit(
+                f"streaming smoke FAILED: worker-{index} receipt "
+                f"(scope={receipt.scope}, index={receipt.index}) signature "
+                "does not verify over the recomputed digest"
+            )
+    summary[f"worker-{index}"] = len(receipts)
+print(json.dumps({"streaming_receipts": "VERIFIED", "per_worker": summary}))
+PY
+  if [[ "$RECEIPT_STATUS" != 0 ]]; then
+    echo "--- recent daemon logs ---"
+    for name in worker-smoke-1 worker-smoke-2 aggregator; do
+      echo "== $name =="
+      tail -n 20 "$LOG_DIR/$name.log" 2>/dev/null || true
+    done
+    exit "$RECEIPT_STATUS"
+  fi
 fi
 echo "three-daemon smoke PASSED (logs in $LOG_DIR; 'bash scripts/three_daemon_smoke.sh down' to stop)"

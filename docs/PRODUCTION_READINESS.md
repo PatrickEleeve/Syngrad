@@ -91,10 +91,15 @@ TLS on every gRPC/RPC hop, clock skew, node restarts mid-round.
 This is a deployment/validation campaign, not a code slice.
 
 ### B3. Test-coverage closure
-`test_e2e.py` into the nightly live-smoke workflow; a
-`FLCHAIN_STREAMING=1` smoke variant (streaming receipts currently have
-unit coverage only); CI re-enabled once the Actions billing block is
-lifted (see below).
+**Code side DONE**: the nightly live-smoke workflow now runs a
+three-variant matrix — default, `SMOKE_STREAMING=1` (WorkerDataPlaneV2
+streaming upload live-verified end-to-end: the worker's `v2_streamed`
+event gates the variant and every persisted per-chunk receipt's sr25519
+signature is re-verified over the locally recomputed spec-21 digest) and
+`SMOKE_SHARD_RANGES=1` (concurrent per-shard rounds + epoch barrier) —
+plus the in-memory 3-worker `test_e2e.py` suite (excluded from per-push
+CI, wired into the nightly). Remaining: CI/nightly re-enabled once the
+Actions billing block is lifted (see below) — the workflows are ready.
 
 ## C. Launch-shape dependent
 
