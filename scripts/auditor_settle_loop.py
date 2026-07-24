@@ -12,7 +12,9 @@ Since spec 11 this loop is also the permissionless driver of the Aggregation
 pallet's round state machine for V2 tasks: `crank_round` every pass (opens
 round 1, times out stalled attempts — rotating the leader — and opens the
 next round after the cadence interval), plus the `finalize_unattested` dev
-bridge and `settle_round` bookkeeping. V1 tasks keep the legacy fl-pow
+bridge and `settle_round` bookkeeping. Per-shard rounds (phase 5): the
+V2 driver runs once per shard in ``OPERATOR_SHARDS`` (comma separated,
+default the legacy shard 0). V1 tasks keep the legacy fl-pow
 `advance_task_epoch` crank.
 
 Set ``OPERATOR_UNATTESTED_FINALIZE=0`` whenever verifier sidecars run —
@@ -49,6 +51,11 @@ from flchain_fl.settlement import AuditorDaemon, PASS_SCORE_BPS, SettlementDrive
 RPC_URL = os.getenv("CHAIN_RPC_URL", "ws://node:9944")
 TASK_ID = int(os.getenv("TASK_ID", "0"))
 INTERVAL = float(os.getenv("OPERATOR_INTERVAL_SECONDS", "30"))
+# Per-shard rounds (phase 5): shards whose round state machines this
+# operator cranks/settles (comma separated; default the legacy shard 0).
+OPERATOR_SHARDS = [
+    int(raw) for raw in os.getenv("OPERATOR_SHARDS", "0").split(",") if raw.strip()
+]
 SETTLE_LAG = 1  # settle epochs strictly older than (current - SETTLE_LAG)
 DEPLOYMENT_MODE = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
 REVEAL_DIRECTORY = os.getenv("FLCHAIN_DP_AUDIT_REVEAL_DIR")
@@ -308,47 +315,57 @@ def main() -> None:
                 profile = None
                 traceback.print_exc()
             if profile == "V2Sketch":
-                try:
-                    chain.crank_round(TASK_ID)
-                    state = chain.get_round(TASK_ID) or {}
-                    print(
-                        f"crank_round: round={state.get('round_id')} "
-                        f"attempt={state.get('attempt')} phase={state.get('phase')}",
-                        flush=True,
-                    )
-                except Exception as exc:
-                    # Deterministic "nothing to do" outcomes are expected on
-                    # most passes; anything else is worth logging.
-                    message = str(exc)
-                    if not any(
-                        marker in message
-                        for marker in (
-                            "DeadlineNotReached",
-                            "IntervalNotElapsed",
-                            "TaskNotAssignable",
-                            "TaskNotFound",
-                            "NoAggregators",
+                # Per-shard rounds (phase 5): the permissionless side of the
+                # state machine runs once per configured shard
+                # (OPERATOR_SHARDS, default the legacy shard 0).
+                for shard in OPERATOR_SHARDS:
+                    try:
+                        chain.crank_round(TASK_ID, shard_index=shard)
+                        state = chain.get_round(TASK_ID, shard_index=shard) or {}
+                        print(
+                            f"crank_round[shard {shard}]: round={state.get('round_id')} "
+                            f"attempt={state.get('attempt')} phase={state.get('phase')}",
+                            flush=True,
                         )
-                    ):
-                        traceback.print_exc()
-                try:
-                    state = chain.get_round(TASK_ID)
-                    if state and state.get("phase") == "Attesting":
-                        # With OPERATOR_UNATTESTED_FINALIZE=0 the round stays
-                        # Attesting until the verifier committee's quorum
-                        # finalizes (or challenges) it — the dev bridge would
-                        # race and preempt the vote.
-                        if UNATTESTED_FINALIZE:
-                            chain.finalize_unattested(TASK_ID)
+                    except Exception as exc:
+                        # Deterministic "nothing to do" outcomes are expected on
+                        # most passes; anything else is worth logging.
+                        message = str(exc)
+                        if not any(
+                            marker in message
+                            for marker in (
+                                "DeadlineNotReached",
+                                "IntervalNotElapsed",
+                                "TaskNotAssignable",
+                                "TaskNotFound",
+                                "NoAggregators",
+                            )
+                        ):
+                            traceback.print_exc()
+                    try:
+                        state = chain.get_round(TASK_ID, shard_index=shard)
+                        if state and state.get("phase") == "Attesting":
+                            # With OPERATOR_UNATTESTED_FINALIZE=0 the round stays
+                            # Attesting until the verifier committee's quorum
+                            # finalizes (or challenges) it — the dev bridge would
+                            # race and preempt the vote.
+                            if UNATTESTED_FINALIZE:
+                                chain.finalize_unattested(TASK_ID, shard_index=shard)
+                                print(
+                                    f"round {state['round_id']} (shard {shard}) "
+                                    "finalized (unattested dev bridge)",
+                                    flush=True,
+                                )
+                        elif state and state.get("phase") == "Finalized":
+                            chain.settle_round(
+                                TASK_ID, int(state["round_id"]), shard_index=shard
+                            )
                             print(
-                                f"round {state['round_id']} finalized (unattested dev bridge)",
+                                f"round {state['round_id']} (shard {shard}) settled",
                                 flush=True,
                             )
-                    elif state and state.get("phase") == "Finalized":
-                        chain.settle_round(TASK_ID, int(state["round_id"]))
-                        print(f"round {state['round_id']} settled", flush=True)
-                except Exception:
-                    traceback.print_exc()
+                    except Exception:
+                        traceback.print_exc()
             elif profile == "V1Norm":
                 try:
                     cur = chain.get_task_epoch(TASK_ID)

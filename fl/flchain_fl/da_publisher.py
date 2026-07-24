@@ -62,13 +62,24 @@ def build_round_checkpoint(
     model: str,
     accumulated_delta: list[float],
     previous_delta: list[float] | None = None,
+    shard_index: int = 0,
+    window: tuple[int, int] | None = None,
 ) -> RoundCheckpoint:
     """Build the v2 checkpoint payload from the tracked global state.
 
     ``previous_delta`` is the accumulated delta BEFORE this round (empty /
     ``None`` on the first round); it is zero-padded on the right when the
     tracked vector grew (shard-range scatter), and the per-round delta is
-    the elementwise difference."""
+    the elementwise difference.
+
+    Per-shard rounds (phase 5): ``window`` = the shard's ``(offset,
+    length)`` coordinate window in the full-length global vector. The
+    ``accumulated_delta`` stays FULL-length (the global-model contract is
+    unchanged: init + accumulated delta pins the proposed model), but the
+    ``round_delta`` is confined to the window — coordinates outside it are
+    forced to zero, attributing concurrent OTHER-shard folds to their own
+    rounds instead of this one. Verifiers re-check the confinement via
+    ``RoundCheckpoint.validate``."""
     accumulated = [float(x) for x in accumulated_delta]
     prev = [float(x) for x in (previous_delta or [])]
     if len(prev) > len(accumulated):
@@ -76,6 +87,15 @@ def build_round_checkpoint(
             f"previous delta length {len(prev)} exceeds current {len(accumulated)}"
         )
     prev.extend([0.0] * (len(accumulated) - len(prev)))
+    round_delta = [accumulated[i] - prev[i] for i in range(len(accumulated))]
+    window_offset, window_length = 0, None
+    if window is not None:
+        window_offset, window_length = int(window[0]), int(window[1])
+        end = window_offset + window_length
+        round_delta = [
+            value if window_offset <= index < end else 0.0
+            for index, value in enumerate(round_delta)
+        ]
     return RoundCheckpoint(
         task_id=int(task_id),
         epoch=int(epoch),
@@ -84,7 +104,10 @@ def build_round_checkpoint(
         vector_length=len(accumulated),
         model=str(model),
         accumulated_delta=accumulated,
-        round_delta=[accumulated[i] - prev[i] for i in range(len(accumulated))],
+        round_delta=round_delta,
+        shard_index=int(shard_index),
+        window_offset=window_offset,
+        window_length=window_length,
     )
 
 
@@ -99,6 +122,7 @@ def publish_round_da(
     checkpoint: RoundCheckpoint,
     compress_threshold: int = 65536,
     chunk_size: int = 8 * 1024 * 1024,
+    shard_index: int = 0,
 ) -> tuple[DataAvailabilityManifest, bytes]:
     """Publish one round attempt's DA object set and return
     ``(manifest, manifest_hash)`` — the hash is the value the leader binds
@@ -134,6 +158,7 @@ def publish_round_da(
         checkpoint_cid=checkpoint.checkpoint_cid,
         replicas=[str(getattr(store, "label", "localdir"))],
         chunk_size=int(chunk_size) if int(chunk_size) > 0 else None,
+        shard_index=int(shard_index),
     )
     for key, payload in objects.items():
         store.put(key, payload)

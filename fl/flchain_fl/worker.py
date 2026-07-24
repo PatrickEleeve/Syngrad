@@ -2443,22 +2443,6 @@ def main() -> int:
     if hasattr(chain_client, "get_task_verification_profile"):
         task_profile = chain_client.get_task_verification_profile(config.chain.task_id)
 
-    # Spec 12 chain openings: V2.1 commitments opt into on-chain coordinate
-    # opening verification, and the round leader can only reach
-    # OpeningsVerified once workers actually submit them. The submitter
-    # retains each committed epoch's vector and opens the chain-derived
-    # coordinates when the round seed is finalized. Best-effort (the chain
-    # re-verifies everything); opt out with FLCHAIN_CHAIN_OPENINGS=0.
-    chain_openings = None
-    if task_profile == "V2Sketch" and _env_flag("FLCHAIN_CHAIN_OPENINGS", True):
-        from .chain_openings import ChainOpeningsSubmitter
-
-        chain_openings = ChainOpeningsSubmitter.for_chain(
-            chain_client,
-            config.chain.task_id,
-            sketch_dim=config.verification.sketch_dim,
-        )
-
     # Closed federated loop (docs/SOAK_M1_RESULTS.md §7.6): before each epoch,
     # pull the aggregator's accumulated global mean-delta and load
     # init + delta into the local model — the same base+delta scheme as
@@ -2504,6 +2488,31 @@ def main() -> int:
                 ),
                 flush=True,
             )
+
+    # Spec 12 chain openings: V2.1 commitments opt into on-chain coordinate
+    # opening verification, and the round leader can only reach
+    # OpeningsVerified once workers actually submit them. The submitter
+    # retains each committed epoch's vector and opens the chain-derived
+    # coordinates when the round seed is finalized. Best-effort (the chain
+    # re-verifies everything); opt out with FLCHAIN_CHAIN_OPENINGS=0.
+    # Per-shard rounds (phase 5): built AFTER the shard resolution above so
+    # a non-zero shard's openings target ITS shard's round — spec 21 scopes
+    # round participants to same-shard commitments, so submitting against
+    # the shard-0 round would be NotRoundParticipant.
+    chain_openings = None
+    if task_profile == "V2Sketch" and _env_flag("FLCHAIN_CHAIN_OPENINGS", True):
+        from .chain_openings import ChainOpeningsSubmitter
+
+        openings_chain = chain_client
+        if int(shard_index):
+            from .chain_client import ShardScopedChain
+
+            openings_chain = ShardScopedChain(chain_client, int(shard_index))
+        chain_openings = ChainOpeningsSubmitter.for_chain(
+            openings_chain,
+            config.chain.task_id,
+            sketch_dim=config.verification.sketch_dim,
+        )
 
     aggregator_client = None
     peer_worker_ids: list[str] = []

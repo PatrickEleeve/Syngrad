@@ -402,3 +402,94 @@ def test_missing_chunk_makes_da_unverified_abstain(tmp_path):
     # A syncing/incomplete store is NOT proof of a DA fault: abstain.
     assert verdict.dimensions["da"] == "unverified"
     assert verdict.approve is None
+
+
+def test_build_round_checkpoint_confines_round_delta_to_the_window():
+    # Phase 5: a shard round's delta is zeroed outside its window even when
+    # concurrent other-shard folds moved those coordinates between this
+    # leader's proposals — their rounds account for them.
+    checkpoint = build_round_checkpoint(
+        task_id=0,
+        epoch=1,
+        checkpoint_cid="cid",
+        rounds_aggregated=2,
+        model="demo",
+        accumulated_delta=[1.0, 2.0, 3.0, 4.0],
+        previous_delta=[1.0, 1.0, 1.0, 1.0],
+        shard_index=1,
+        window=(2, 2),
+    )
+    assert checkpoint.shard_index == 1
+    assert (checkpoint.window_offset, checkpoint.window_length) == (2, 2)
+    assert checkpoint.round_delta == [0.0, 0.0, 2.0, 3.0]
+    # The global-model contract is untouched: the accumulated vector stays
+    # full-length.
+    assert checkpoint.accumulated_delta == [1.0, 2.0, 3.0, 4.0]
+
+
+def test_publish_round_da_shard_layout_and_verifier_shard_crosscheck(tmp_path):
+    """A shard-1 publish lands under the shard segment; a shard-0 verifier
+    handed a shard-1 manifest at ITS key (hash intact) flags a DA mismatch
+    instead of trusting a foreign shard's object set."""
+    from flchain_fl.chain_client import InMemoryChainClient
+    from flchain_fl.sketch import aggregate_sketch_hash, wrap_i128
+    from flchain_fl.verifier import (
+        DAFetcher,
+        RoundVerifier,
+        participant_root_from_accounts,
+    )
+
+    store = LocalDirObjectStore(tmp_path)
+    checkpoint = build_round_checkpoint(
+        task_id=0,
+        epoch=1,
+        checkpoint_cid="cid",
+        rounds_aggregated=1,
+        model="demo",
+        accumulated_delta=[0.5, -0.25],
+        shard_index=1,
+        window=(0, 2),
+    )
+    manifest, digest = publish_round_da(
+        store,
+        task_id=0,
+        round_id=1,
+        attempt=1,
+        epoch=1,
+        transcript={"round_id": 1},
+        checkpoint=checkpoint,
+        shard_index=1,
+    )
+    assert manifest.shard_index == 1
+    shard_prefix = "da/task-0/shard-1/round-1/attempt-1"
+    assert store.get(f"{shard_prefix}/manifest.json")
+    assert store.get(f"{shard_prefix}/checkpoint.json")
+    assert not store.list_keys("da/task-0/round-1/")
+
+    # Replay the shard-1 object set under the LEGACY shard-0 keys and bind
+    # its (valid) hash into a shard-0 round: the shard cross-check trips.
+    for name in ("manifest.json", "transcript.json", "checkpoint.json"):
+        store.put(
+            f"da/task-0/round-1/attempt-1/{name}",
+            store.get(f"{shard_prefix}/{name}"),
+        )
+    client = InMemoryChainClient()
+    client.create_task(0, "aa" * 32)
+    client.bond_aggregator()
+    client.crank_round(0)
+    client.close_commits(0)
+    client.finalize_seed(0)
+    client.submit_openings(0, [{"value": 3}, {"value": -2}], worker_id="w1")
+    client.close_openings(0)
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=aggregate_sketch_hash([wrap_i128(3), wrap_i128(-2)]),
+        checkpoint_cid=b"cid",
+        da_manifest_hash=digest,
+    )
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    verdict = verifier.run_once()
+    assert verdict.dimensions["da"] == "mismatch"
+    assert verdict.approve is False

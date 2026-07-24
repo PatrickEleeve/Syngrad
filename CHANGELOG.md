@@ -6,6 +6,53 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Per-shard rounds phase 5: shard DA layout + windowed checkpoints + cross-shard rewards (spec 22)
+
+The final phase of docs/PER_SHARD_ROUNDS.md — the data plane, verifier,
+rewards and smoke follow-through for concurrent per-shard rounds:
+
+* **Shard DA layout**: shard > 0 round objects publish under
+  `da/task-{t}/shard-{s}/round-{r}/attempt-{a}/…`; shard 0 keeps the
+  legacy prefix byte-for-byte. The DA manifest gains an optional
+  `shard_index` (omitted when 0 — shard-0 manifest hashes unchanged) and
+  shard verifiers reject a hash-matching manifest that declares another
+  shard.
+* **Windowed v2 checkpoints**: `RoundCheckpoint` gains
+  `shard_index`/`window_offset`/`window_length`; a windowed checkpoint's
+  `round_delta` must be zero outside the shard's window
+  (`from_json` enforces it — verifiers prove a shard round moved only its
+  own coordinate window) while `accumulated_delta` stays full-length, so
+  the global-model contract (deterministic init + accumulated delta) is
+  untouched. `build_round_checkpoint` confines the delta and the leader
+  derives the window from the aggregator's extended `RoundAnchorResponse`
+  (`vector_length` + `shard_ranges`, additive proto fields 6/7).
+* **Cross-shard rewards aggregation** (the piece explicitly deferred from
+  phase 4): `EpochShardProgress` and `FinalizedEpochRounds` now carry
+  `(shard_index, round_id)` entries for EVERY shard round of the epoch,
+  and `epoch_round_loss_delta` — the rewards pallet's
+  `RoundLossProvider` — returns the saturating SUM of the per-shard
+  committee medians (single-shard tasks unchanged). Pruning a shard round
+  removes only its own entry from the epoch index. Runtime
+  `spec_version` 21 → 22 (storage layout only; no call/event changes,
+  Python client minimum stays 21).
+* **Per-shard receipt contexts**: `set_receipt_context` is keyed
+  `(task, shard)` and a shard-partitioned data plane signs each worker's
+  receipts with its shard group's round context (`receipt_digest
+  shard_index` — an omission challenge needs the shard the worker was
+  actually dropped from).
+* **Daemon fan-out completion**: the worker daemon scopes its spec-12
+  openings submitter to its resolved shard (built after shard
+  resolution, via `ShardScopedChain`); the operator loop cranks/settles
+  per `OPERATOR_SHARDS`; compose passes `LEADER_SHARDS`/
+  `VERIFIER_SHARDS` through.
+* **Multi-shard smoke**: `SMOKE_SHARD_RANGES=1
+  scripts/three_daemon_smoke.sh` now drives CONCURRENT per-shard rounds
+  (one leader/verifier/operator instance per worker shard) and passes
+  only when every shard reaches an attested finalization with a
+  committee loss report AND the all-shards barrier advanced
+  `task.epoch` — live-verified against the spec-22 node, alongside the
+  unchanged single-shard default smoke.
+
 ### Per-shard rounds phase 4: chain pallet keyed rounds + epoch barrier (spec 21)
 
 The Aggregation pallet now mirrors the phase-3 in-memory semantics

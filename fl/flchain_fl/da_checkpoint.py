@@ -53,10 +53,24 @@ class RoundCheckpoint:
     #: This round's contribution: accumulated post − accumulated pre.
     round_delta: list[float] | None = None
     version: int = CHECKPOINT_VERSION
+    #: Model shard whose round produced this checkpoint (per-shard rounds,
+    #: phase 5; 0 = legacy single-shard round). Emitted only when a shard
+    #: or window is declared, keeping shard-0 full-vector payloads (and
+    #: their manifest sha256) byte-identical to pre-phase-5.
+    shard_index: int = 0
+    #: The shard's coordinate window in the full-length global vector:
+    #: this round's ``round_delta`` must vanish OUTSIDE
+    #: ``[window_offset, window_offset + window_length)`` — the shard round
+    #: may only move its own window. ``window_length is None`` = no window
+    #: declared (legacy full-vector round).
+    window_offset: int = 0
+    window_length: int | None = None
 
     def validate(self) -> None:
         if int(self.rounds_aggregated) < 0 or int(self.vector_length) < 0:
             raise ValueError("checkpoint counters must be non-negative")
+        if int(self.shard_index) < 0 or int(self.window_offset) < 0:
+            raise ValueError("checkpoint shard/window fields must be non-negative")
         for name in ("accumulated_delta", "round_delta"):
             vector = getattr(self, name)
             if vector is not None and len(vector) != int(self.vector_length):
@@ -68,6 +82,27 @@ class RoundCheckpoint:
             raise ValueError(
                 "checkpoint delta vectors must be present together or not at all"
             )
+        if self.window_length is not None:
+            if int(self.window_length) <= 0:
+                raise ValueError("checkpoint window_length must be positive")
+            end = int(self.window_offset) + int(self.window_length)
+            if end > int(self.vector_length):
+                raise ValueError(
+                    f"checkpoint window [{self.window_offset}, {end}) exceeds "
+                    f"vector_length {self.vector_length}"
+                )
+            # The shard-round integrity invariant: a windowed round's delta
+            # is confined to its window. Verifiers get this check for free
+            # via from_json.
+            if self.round_delta is not None:
+                for index, value in enumerate(self.round_delta):
+                    if value != 0.0 and not (
+                        int(self.window_offset) <= index < end
+                    ):
+                        raise ValueError(
+                            f"checkpoint round_delta[{index}] != 0 outside "
+                            f"the declared shard window [{self.window_offset}, {end})"
+                        )
 
     def to_obj(self) -> dict[str, Any]:
         self.validate()
@@ -83,6 +118,11 @@ class RoundCheckpoint:
         if self.accumulated_delta is not None and self.round_delta is not None:
             obj["accumulated_delta"] = [float(x) for x in self.accumulated_delta]
             obj["round_delta"] = [float(x) for x in self.round_delta]
+        if int(self.shard_index) or self.window_length is not None:
+            obj["shard_index"] = int(self.shard_index)
+            obj["window_offset"] = int(self.window_offset)
+            if self.window_length is not None:
+                obj["window_length"] = int(self.window_length)
         return obj
 
     def to_canonical_json(self) -> bytes:
@@ -109,6 +149,7 @@ class RoundCheckpoint:
             raise ValueError(f"unsupported DA checkpoint version: {version}")
         accumulated = obj.get("accumulated_delta")
         round_delta = obj.get("round_delta")
+        window_length = obj.get("window_length")
         checkpoint = cls(
             task_id=int(obj["task_id"]),
             epoch=int(obj["epoch"]),
@@ -123,6 +164,9 @@ class RoundCheckpoint:
                 [float(x) for x in round_delta] if round_delta is not None else None
             ),
             version=version,
+            shard_index=int(obj.get("shard_index", 0)),
+            window_offset=int(obj.get("window_offset", 0)),
+            window_length=int(window_length) if window_length is not None else None,
         )
         checkpoint.validate()
         return checkpoint
