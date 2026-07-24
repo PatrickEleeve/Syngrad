@@ -213,7 +213,11 @@ class RoundVerifier:
             # Pre-M6 proposals commit to no manifest; nothing to verify.
             return "unverified", transcript_status
         try:
-            raw = self._da_fetcher.fetch(manifest_key(self._task_id, round_id, attempt))
+            raw = self._da_fetcher.fetch(
+                manifest_key(
+                    self._task_id, round_id, attempt, shard_index=self._shard_index
+                )
+            )
         except Exception:
             self._record_da_availability(False)
             return "unverified", transcript_status
@@ -226,12 +230,25 @@ class RoundVerifier:
         except Exception:
             self._record_da_availability(True)
             return "mismatch", transcript_status
+        # Per-shard rounds (phase 5): a hash-matching manifest declaring a
+        # DIFFERENT shard is a DA fault — the proposal bound another shard
+        # round's object set.
+        if int(getattr(manifest, "shard_index", 0)) != self._shard_index:
+            self._record_da_availability(True)
+            return "mismatch", transcript_status
         for entry in manifest.entries:
             if entry.kind != "transcript":
                 continue
             try:
                 payload = self._da_fetcher.fetch(
-                    entry_key(self._task_id, round_id, attempt, "transcript", "transcript.json")
+                    entry_key(
+                        self._task_id,
+                        round_id,
+                        attempt,
+                        "transcript",
+                        "transcript.json",
+                        shard_index=self._shard_index,
+                    )
                 )
             except Exception:
                 self._record_da_availability(False)
@@ -284,7 +301,14 @@ class RoundVerifier:
             for chunk in chunk_entries:
                 try:
                     part = self._da_fetcher.fetch(
-                        entry_key(self._task_id, round_id, attempt, "chunks", chunk.cid)
+                        entry_key(
+                            self._task_id,
+                            round_id,
+                            attempt,
+                            "chunks",
+                            chunk.cid,
+                            shard_index=self._shard_index,
+                        )
                     )
                 except Exception:
                     return None, "unavailable"
@@ -297,7 +321,14 @@ class RoundVerifier:
         else:
             try:
                 payload = self._da_fetcher.fetch(
-                    entry_key(self._task_id, round_id, attempt, "checkpoint", "checkpoint.json")
+                    entry_key(
+                        self._task_id,
+                        round_id,
+                        attempt,
+                        "checkpoint",
+                        "checkpoint.json",
+                        shard_index=self._shard_index,
+                    )
                 )
             except Exception:
                 return None, "unavailable"
@@ -493,7 +524,11 @@ class RoundVerifier:
         from .da_manifest import DataAvailabilityManifest, manifest_key
 
         try:
-            raw = self._da_fetcher.fetch(manifest_key(self._task_id, round_id, attempt))
+            raw = self._da_fetcher.fetch(
+                manifest_key(
+                    self._task_id, round_id, attempt, shard_index=self._shard_index
+                )
+            )
         except Exception:
             return None
         if hashlib.blake2b(raw, digest_size=32).digest() != declared_manifest_hash:
@@ -502,14 +537,22 @@ class RoundVerifier:
             manifest = DataAvailabilityManifest.from_json(raw)
         except Exception:
             return None
+        if int(getattr(manifest, "shard_index", 0)) != self._shard_index:
+            return None
         # Single object or chunked — the helper verifies every stored byte.
         payload, status = self._fetch_manifest_checkpoint(manifest, round_id, attempt)
         if status != "ok" or payload is None:
             return None
         try:
-            return RoundCheckpoint.from_json(payload)
+            checkpoint = RoundCheckpoint.from_json(payload)
         except Exception:
             return None
+        # Per-shard rounds (phase 5): the (hash-chain-verified) checkpoint
+        # must belong to THIS shard's round; from_json already enforced the
+        # window-confinement invariant on windowed payloads.
+        if int(getattr(checkpoint, "shard_index", 0)) != self._shard_index:
+            return None
+        return checkpoint
 
     def run_once(self) -> VerifierVerdict | None:
         """One idempotent pass: check the round and submit the vote (at most

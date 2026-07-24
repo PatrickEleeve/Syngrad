@@ -26,9 +26,18 @@ class _Anchor:
         self.transcript_hash = b"\x07" * 32
         self.rounds_aggregated = 1
         self.accumulated_delta = [0.5, -0.25]
+        # Phase 5: the anchor advertises the per-shard slice length and
+        # whether the fold was shard-partitioned (proto fields 6/7).
+        self.vector_length = 0
+        self.shard_ranges = False
 
     def get_round_anchor(self, task_id: int, epoch: int):
-        return {"ready": self.ready, "transcript_hash": self.transcript_hash}
+        return {
+            "ready": self.ready,
+            "transcript_hash": self.transcript_hash,
+            "vector_length": self.vector_length,
+            "shard_ranges": self.shard_ranges,
+        }
 
     def get_global_model(self, task_id: int):
         return self.rounds_aggregated, list(self.accumulated_delta)
@@ -311,12 +320,19 @@ def test_leader_without_store_proposes_with_zero_manifest(tmp_path):
 
 
 def test_leader_and_verifier_close_a_round_on_a_nonzero_shard(tmp_path):
-    # Per-shard rounds phase 3: the SAME daemon classes drive shard 1's
-    # round via ShardScopedChain, leaving shard 0 untouched — the executable
-    # spec for the phase-4 chain keying.
+    # Per-shard rounds phases 3+5: the SAME daemon classes drive shard 1's
+    # round via ShardScopedChain, leaving shard 0 untouched, and the round's
+    # DA objects live under the shard-keyed layout
+    # (da/task-{t}/shard-{s}/round-{r}/...) with a shard-declaring manifest
+    # and checkpoint the shard verifier fetches and loss-evaluates.
     from flchain_fl.chain_client import ShardScopedChain
 
     client, anchor, store, _leader = _setup(tmp_path)
+    # The anchor advertises a shard-partitioned data plane with a 2-wide
+    # slice: shard 1's window in the 4-long global vector is (2, 2).
+    anchor.accumulated_delta = [0.5, -0.25, 0.75, 0.125]
+    anchor.vector_length = 2
+    anchor.shard_ranges = True
     leader = RoundLeader(
         client,
         0,
@@ -342,13 +358,42 @@ def test_leader_and_verifier_close_a_round_on_a_nonzero_shard(tmp_path):
     assert leader.run_once()["event"] == "leader_proposed"
 
     # Shard 1 is Attesting; shard 0 has no round at all.
-    assert client.get_round(0, shard_index=1)["phase"] == "Attesting"
+    state = client.get_round(0, shard_index=1)
+    assert state["phase"] == "Attesting"
     assert client.get_round(0) is None
 
-    verifier = RoundVerifier(client, 0, shard_index=1)
+    # Phase 5 DA layout: every object sits under the shard segment; the
+    # legacy shard-0 prefix holds nothing.
+    round_id, attempt = int(state["round_id"]), int(state["attempt"])
+    prefix = f"da/task-0/shard-1/round-{round_id}/attempt-{attempt}"
+    assert store.get(f"{prefix}/manifest.json")
+    assert not store.list_keys(f"da/task-0/round-{round_id}/")
+    checkpoint = RoundCheckpoint.from_json(store.get(f"{prefix}/checkpoint.json"))
+    assert checkpoint.shard_index == 1
+    assert (checkpoint.window_offset, checkpoint.window_length) == (2, 2)
+    # The full accumulated vector is published, but the round delta is
+    # confined to shard 1's window.
+    assert checkpoint.accumulated_delta == [0.5, -0.25, 0.75, 0.125]
+    assert checkpoint.round_delta == [0.0, 0.0, 0.75, 0.125]
+
+    class _Evaluator:
+        def evaluate(self, cp):
+            assert cp.shard_index == 1
+            return (17, b"\x44" * 32)
+
+    verifier = RoundVerifier(
+        client,
+        0,
+        shard_index=1,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=_Evaluator(),
+    )
     verdict = verifier.run_once()
     assert verdict.approve is True
+    assert verdict.dimensions["da"] == "ok"
+    assert verdict.dimensions["transcript_root"] == "ok"
     assert client.get_round(0, shard_index=1)["phase"] == "Finalized"
-    round_id = int(verdict.round_id)
     assert client.round_outcomes[(0, 1, round_id)]["phase"] == "Finalized"
     assert (0, 0, round_id) not in client.round_outcomes
+    # The shard verifier's loss report lands under the shard round's key.
+    assert client.round_loss_reports[(0, 1, round_id)] == {"in-memory-verifier": 17}

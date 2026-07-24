@@ -509,11 +509,13 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # 32-byte `.public_key` (a substrateinterface Keypair satisfies
         # both). When None, responses carry no receipt fields.
         self._receipt_signer = receipt_signer
-        # On-chain (round_id, attempt) the receipts are bound to, per task.
+        # On-chain (round_id, attempt) the receipts are bound to, per
+        # (task, shard) — per-shard rounds phase 5: a shard-partitioned
+        # data plane issues each worker receipts against ITS shard's round.
         # Updated by the operator/experiment loop via set_receipt_context;
         # (0, 0) receipts are still signed but only match a chain challenge
         # if the chain round agrees.
-        self._receipt_context: dict[int, tuple[int, int]] = {}
+        self._receipt_context: dict[tuple[int, int], tuple[int, int]] = {}
         self._max_chunks_per_worker = max(1, int(max_chunks_per_worker))
         self._max_chunk_bytes = max(1, int(max_chunk_bytes))
         self._lock = Lock()
@@ -625,12 +627,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
 
     # === M4 signed receipts ================================================
 
-    def set_receipt_context(self, task_id: int, round_id: int, attempt: int) -> None:
-        """Bind future receipts for ``task_id`` to the on-chain aggregation
-        round attempt (called by the operator/experiment loop when the chain
-        round opens)."""
+    def set_receipt_context(
+        self, task_id: int, round_id: int, attempt: int, *, shard_index: int = 0
+    ) -> None:
+        """Bind future receipts for ``(task_id, shard_index)`` to the
+        on-chain aggregation round attempt (called by the operator/
+        experiment loop when the chain round opens; per-shard rounds bind
+        each shard's context independently)."""
         with self._lock:
-            self._receipt_context[int(task_id)] = (int(round_id), int(attempt))
+            self._receipt_context[(int(task_id), int(shard_index))] = (
+                int(round_id),
+                int(attempt),
+            )
 
     def _receipt_fields(
         self,
@@ -650,7 +658,15 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             return {}
         from .receipts import receipt_digest
 
-        round_id, attempt = self._receipt_context.get(int(task_id), (0, 0))
+        # Per-shard rounds (phase 5): a shard-partitioned data plane binds
+        # each worker's receipts to ITS shard's chain round; a task-scoped
+        # data plane stays on the legacy shard-0 round for everyone.
+        shard_index = (
+            self._expected_shard_for(worker_record) if self._shard_partitioned() else 0
+        )
+        round_id, attempt = self._receipt_context.get(
+            (int(task_id), int(shard_index)), (0, 0)
+        )
         digest = receipt_digest(
             pubkey,
             int(task_id),
@@ -659,6 +675,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             scope,
             index,
             bytes(payload_hash),
+            shard_index=int(shard_index),
         )
         try:
             signature = bytes(signer.sign(digest))
@@ -1700,6 +1717,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             "epoch": epoch,
             "num_workers": n,
             "vector_length": vector_length,
+            # Per-shard rounds (phase 5): lets shard leaders derive their
+            # window (shard * vector_length, vector_length) for the DA
+            # checkpoint's confinement declaration.
+            "shard_ranges": self._shard_partitioned(),
             "aggregate_quantized": aggregate,
             "mean_delta": mean_delta,
             "round_seed": round_seed,
@@ -1747,6 +1768,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             transcript_hash=record["transcript_hash"],
             aggregate_sketch_hash=record["aggregate_sketch_hash"],
             num_workers=int(record["num_workers"]),
+            vector_length=int(record.get("vector_length", 0)),
+            shard_ranges=bool(record.get("shard_ranges", False)),
         )
 
     def ShareKey(self, request, context):  # noqa: N802

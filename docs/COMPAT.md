@@ -3,7 +3,7 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **21** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **22** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -72,7 +72,21 @@ changes an interface listed here must update this file in the same commit.**
   `shard_index: u16` after `task_id` (cross-shard replay separation).
   NOT wire-compatible for round consumers (storage keying + outcome/event
   layouts) — testnet reset, no migration; Python client minimum raised to
-  spec 21)
+  spec 21,
+  22 = per-shard rounds phase 5 (cross-shard rewards follow-through):
+  `EpochShardProgress` entries became `(shard_index, round_id)` and
+  `FinalizedEpochRounds` values became
+  `BoundedVec<(shard_index, round_id), MaxTaskShards>` listing EVERY shard
+  round finalized for the epoch (written at barrier completion;
+  single-shard: a one-entry list per finalize, the settlement gate
+  `is_epoch_round_finalized` is unchanged). `epoch_round_loss_delta` — the
+  rewards pallet's `RoundLossProvider` — now returns the SATURATING SUM of
+  the per-shard committee medians (single-shard value identical to
+  spec 21); pruning a shard round removes only ITS entry from the epoch
+  index (the key goes with the last entry). Storage-layout change only —
+  no call-index/extrinsic/event changes; nothing in the Python client
+  decodes the changed values, so the client minimum stays spec 21 —
+  testnet reset, no migration)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
@@ -478,6 +492,31 @@ dimension `unverified` (abstain) — safe but non-participating; upgrade
 verifiers before enabling chunked publishing in a mixed committee, or
 publish with `chunk_size<=0`. Producers that never exceed `chunk_size`
 (default 8 MiB post-gzip) emit byte-identical manifests to before.
+
+Per-shard DA layout (per-shard rounds phase 5, Python-only): a shard > 0
+round's object set lives under
+`da/task-{t}/shard-{s}/round-{r}/attempt-{a}/…`; shard 0 keeps the legacy
+prefix byte-for-byte (existing single-shard verifiers/probes unchanged).
+The manifest gains an OPTIONAL `shard_index` key (emitted only when
+non-zero — shard-0 canonical bytes and manifest hashes are unchanged) and
+shard verifiers reject a hash-matching manifest declaring another shard
+(`da: mismatch`). The v2 checkpoint gains optional
+`shard_index`/`window_offset`/`window_length` keys (again omitted for
+unwindowed shard-0 payloads): a windowed checkpoint's `round_delta` MUST
+be zero outside `[window_offset, window_offset+window_length)` —
+`RoundCheckpoint.from_json` enforces it, so a shard round provably moved
+only its own window while `accumulated_delta` stays full-length (the
+global-model contract is untouched). The window is derived by the shard
+leader from the aggregator's extended `RoundAnchorResponse`
+(`vector_length` + `shard_ranges`, proto fields 6/7, additive — old
+aggregators yield unwindowed checkpoints); gRPC receipts on a
+shard-partitioned data plane bind each worker's shard round
+(`set_receipt_context` keyed `(task, shard)`, digest `shard_index` = the
+worker's shard group). Daemon fan-out: `LEADER_SHARDS`/`VERIFIER_SHARDS`/
+`OPERATOR_SHARDS` (comma lists, default `0`) run one
+leader/verifier/operator instance per shard;
+`SMOKE_SHARD_RANGES=1 scripts/three_daemon_smoke.sh` drives concurrent
+per-shard rounds and requires the epoch barrier to fire.
 
 lora revision pinning (Python-only): `FLCHAIN_LORA_REVISION` (trainer)
 and `VERIFIER_EVAL_LORA_REVISION` (verifier evaluator) pin the hub base

@@ -362,4 +362,13 @@ message RoundAnchorResponse {
   bytes transcript_hash = 3;          // 32 bytes
   bytes aggregate_sketch_hash = 4;    // 32 bytes
   uint32 num_workers = 5;             // survivors folded into the aggregate
+  // Per-shard rounds (phase 5): the round's submitted vector length and
+  // whether the fold was shard-partitioned coordinate windows
+  // (FLCHAIN_SHARD_RANGES). When shard_ranges is true, shard s's window in
+  // the full-length global vector is (s * vector_length, vector_length) —
+  // the shard leader copies this into its DA checkpoint so verifiers can
+  // hold the round's delta to its window. Absent (0/false) on legacy
+  // aggregators: leaders then publish unwindowed checkpoints.
+  uint32 vector_length = 6;
+  bool shard_ranges = 7;
 }

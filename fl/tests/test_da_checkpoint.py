@@ -84,3 +84,50 @@ def test_future_version_rejected():
     )
     with pytest.raises(ValueError, match="unsupported DA checkpoint version"):
         RoundCheckpoint.from_json(raw)
+
+
+def test_shard0_unwindowed_payload_bytes_are_unchanged():
+    # Phase 5 fields are emitted only when a shard/window is declared, so
+    # legacy shard-0 payloads keep their canonical bytes (and manifest
+    # sha256) across the upgrade.
+    payload = _v2_checkpoint().to_canonical_json()
+    assert b"shard_index" not in payload
+    assert b"window_offset" not in payload
+
+
+def test_windowed_shard_checkpoint_roundtrips():
+    checkpoint = _v2_checkpoint()
+    checkpoint.shard_index = 1
+    checkpoint.window_offset = 2
+    checkpoint.window_length = 2
+    checkpoint.round_delta = [0.0, 0.0, 0.5, 1.0]
+    parsed = RoundCheckpoint.from_json(checkpoint.to_canonical_json())
+    assert parsed.shard_index == 1
+    assert (parsed.window_offset, parsed.window_length) == (2, 2)
+    assert parsed.round_delta == [0.0, 0.0, 0.5, 1.0]
+
+
+def test_round_delta_outside_declared_window_is_rejected():
+    checkpoint = _v2_checkpoint()
+    checkpoint.shard_index = 1
+    checkpoint.window_offset = 2
+    checkpoint.window_length = 2
+    # round_delta[0] != 0 but the window is [2, 4): a shard round moved
+    # coordinates it does not own.
+    with pytest.raises(ValueError, match="outside"):
+        checkpoint.to_canonical_json()
+    # The SAME invariant guards the parse path (what verifiers rely on).
+    good = _v2_checkpoint()
+    obj = json.loads(good.to_canonical_json())
+    obj.update({"shard_index": 1, "window_offset": 2, "window_length": 2})
+    with pytest.raises(ValueError, match="outside"):
+        RoundCheckpoint.from_json(json.dumps(obj))
+
+
+def test_window_bounds_validated():
+    checkpoint = _v2_checkpoint()
+    checkpoint.window_offset = 3
+    checkpoint.window_length = 2  # [3, 5) exceeds vector_length 4
+    checkpoint.round_delta = [0.0, 0.0, 0.0, 1.0]
+    with pytest.raises(ValueError, match="exceeds"):
+        checkpoint.to_canonical_json()

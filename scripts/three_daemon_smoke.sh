@@ -12,11 +12,17 @@
 #                              bridge is OFF, so any finalization observed
 #                              MUST have come from committee attestation
 #
-# Success criteria (polled from chain storage):
-#   1. Aggregation.CanonicalCheckpoint(task, shard 0) is set (a round Finalized —
-#      by construction via attest_round, the bridge is disabled), and
-#   2. Aggregation.RoundLossReports(task, shard 0, round) is non-empty (the
-#      verifier's checkpoint loss evaluation landed on-chain).
+# Success criteria (polled from chain storage, PER SHARD — the default
+# smoke drives the legacy shard-0 round; SMOKE_SHARD_RANGES=1 drives one
+# round per worker shard concurrently):
+#   1. Aggregation.CanonicalCheckpoint(task, shard) is set for every shard
+#      (a round Finalized — by construction via attest_round, the bridge is
+#      disabled),
+#   2. Aggregation.RoundLossReports(task, shard, round) is non-empty for
+#      every shard (the verifier's checkpoint loss evaluation landed
+#      on-chain), and
+#   3. multi-shard only: task.epoch advanced past 1 — the all-shards epoch
+#      barrier (spec 21/22) actually fired.
 #
 # Local-only helper: dev keys, --alice, one machine. Not for production.
 set -euo pipefail
@@ -98,11 +104,18 @@ rm -f "${CHECKPOINT_PATH:-/tmp/flchain_checkpoints}/v2_global_model.json"
 # declare their chain-resolved shard at registration
 # (WorkerRegisterRequest.chain_shard_index) and the aggregator adopts it,
 # so no FLCHAIN_TRUST_WORKER_SHARD escape hatch is needed here.
-# SMOKE_SHARD_RANGES=1 (per-shard phase 2): workers commit only their
-# shard's coordinate window and the aggregator partitions masking groups
-# by shard, scattering each group's mean into the full-length vector.
+# SMOKE_SHARD_RANGES=1 (per-shard phases 2+5): workers commit only their
+# shard's coordinate window, the aggregator partitions masking groups by
+# shard (scattering each group's mean into the full-length vector), and —
+# since spec 21 scopes a chain round's participants to same-shard
+# commitments — the daemons run CONCURRENT per-shard rounds: one leader/
+# verifier/operator instance per shard, with the all-shards epoch barrier
+# gating task.epoch. The scheduler assigns worker i shard (i-1) first, so
+# the active shard set is 0..WORKERS-1.
+SMOKE_SHARDS="0"
 if [[ "${SMOKE_SHARD_RANGES:-0}" == "1" ]]; then
   export FLCHAIN_SHARD_RANGES=1
+  SMOKE_SHARDS=$(seq -s, 0 $((WORKERS - 1)))
 fi
 bash "$ROOT_DIR/scripts/local_testnet.sh" up
 
@@ -161,6 +174,7 @@ PY
 start_daemon leader \
   CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
   TASK_ID="$TASK_ID" AGGREGATOR_URL="$AGGREGATOR_URL" \
+  LEADER_SHARDS="$SMOKE_SHARDS" \
   FLCHAIN_OBJECT_STORE=local FLCHAIN_DA_DIR="$DA_DIR" \
   LEADER_INTERVAL_SECONDS=3 LEADER_OPENINGS_GRACE_SECONDS=30 \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/leader_loop.py"
@@ -168,12 +182,14 @@ start_daemon leader \
 start_daemon verifier \
   CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
   TASK_ID="$TASK_ID" VERIFIER_INTERVAL_SECONDS=3 \
+  VERIFIER_SHARDS="$SMOKE_SHARDS" \
   VERIFIER_DA_DIR="$DA_DIR" VERIFIER_EVAL_MODEL=demo \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/verifier_loop.py"
 
 start_daemon operator \
   CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI=//Alice \
   CHAIN_ALLOW_DEV_KEYS=1 TASK_ID="$TASK_ID" \
+  OPERATOR_SHARDS="$SMOKE_SHARDS" \
   OPERATOR_INTERVAL_SECONDS=5 OPERATOR_UNATTESTED_FINALIZE=0 \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/auditor_settle_loop.py"
 
@@ -207,9 +223,11 @@ for ((i = 1; i <= WORKERS; i++)); do
     "$PYTHON_BIN" -m flchain_fl.worker
 done
 
-# 6. Poll the chain for the success criteria.
+# 6. Poll the chain for the success criteria (per shard; the multi-shard
+#    mode additionally requires the all-shards epoch barrier to have fired).
 POLL_STATUS=0
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
+  SMOKE_SHARDS="$SMOKE_SHARDS" \
   SMOKE_TIMEOUT_SECONDS="$TIMEOUT_SECONDS" "$PYTHON_BIN" - <<'PY' || POLL_STATUS=$?
 import json
 import os
@@ -222,38 +240,70 @@ chain = SubstrateRPCClient(
 )
 chain.wait_until_ready()
 task_id = int(os.environ["TASK_ID"])
+shards = [int(raw) for raw in os.environ["SMOKE_SHARDS"].split(",") if raw.strip()]
 deadline = time.time() + float(os.environ["SMOKE_TIMEOUT_SECONDS"])
 last = ""
 while time.time() < deadline:
-    checkpoint = chain.get_canonical_checkpoint(task_id)
-    state = chain.get_round(task_id) or {}
-    status = f"round={state.get('round_id')} phase={state.get('phase')} checkpoint={checkpoint}"
+    per_shard: dict[int, dict] = {}
+    for shard in shards:
+        checkpoint = chain.get_canonical_checkpoint(task_id, shard_index=shard)
+        state = chain.get_round(task_id, shard_index=shard) or {}
+        reports = None
+        if checkpoint is not None:
+            # Spec 21: RoundLossReports is keyed (task, shard, round).
+            reports = chain._query_value(
+                "Aggregation",
+                "RoundLossReports",
+                [task_id, shard, int(checkpoint["round_id"])],
+            )
+        per_shard[shard] = {
+            "checkpoint": checkpoint,
+            "phase": state.get("phase"),
+            "round_id": state.get("round_id"),
+            "reports": reports,
+        }
+    status = " | ".join(
+        f"shard {shard}: round={info['round_id']} phase={info['phase']} "
+        f"checkpoint={info['checkpoint']}"
+        for shard, info in per_shard.items()
+    )
     if status != last:
         print(status, flush=True)
         last = status
-    if checkpoint is not None:
-        round_id = int(checkpoint["round_id"])
-        # Spec 21: RoundLossReports is keyed (task, shard, round); the
-        # smoke drives the legacy shard-0 round.
-        reports = chain._query_value(
-            "Aggregation", "RoundLossReports", [task_id, 0, round_id]
+    if all(
+        info["checkpoint"] is not None and info["reports"] for info in per_shard.values()
+    ):
+        # Multi-shard: the barrier must have advanced the training epoch
+        # past 1 (each shard finalized round 1 for epoch 1).
+        epoch = int(chain.get_task_epoch(task_id))
+        if len(shards) > 1 and epoch < 2:
+            time.sleep(3)
+            continue
+        print(
+            json.dumps(
+                {
+                    "smoke": "PASS",
+                    "task_epoch": epoch,
+                    "shards": {
+                        str(shard): {
+                            "finalized_round": int(info["checkpoint"]["round_id"]),
+                            "loss_reports": [
+                                [str(who), int(delta)]
+                                for who, delta in list(info["reports"])
+                            ],
+                        }
+                        for shard, info in per_shard.items()
+                    },
+                }
+            ),
+            flush=True,
         )
-        if reports:
-            print(
-                json.dumps(
-                    {
-                        "smoke": "PASS",
-                        "finalized_round": round_id,
-                        "loss_reports": [
-                            [str(who), int(delta)] for who, delta in list(reports)
-                        ],
-                    }
-                ),
-                flush=True,
-            )
-            raise SystemExit(0)
+        raise SystemExit(0)
     time.sleep(3)
-raise SystemExit("smoke FAILED: no attested finalization with a loss report in time")
+raise SystemExit(
+    "smoke FAILED: not every shard reached an attested finalization "
+    "with a loss report in time"
+)
 PY
 if [[ "$POLL_STATUS" != 0 ]]; then
   echo "--- recent daemon logs ---"

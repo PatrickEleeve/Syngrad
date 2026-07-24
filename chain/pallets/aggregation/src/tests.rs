@@ -549,8 +549,10 @@ fn full_happy_path_finalizes_checkpoint_and_advances_epoch() {
         // the same epoch for prune-time cleanup.
         assert_eq!(outcome.task_epoch, Some(epoch_before));
         assert_eq!(
-            Aggregation::finalized_epoch_rounds(task, epoch_before),
-            Some((0, 1))
+            Aggregation::finalized_epoch_rounds(task, epoch_before)
+                .expect("epoch index")
+                .into_inner(),
+            vec![(0, 1)]
         );
         assert!(Aggregation::is_epoch_round_finalized(task, epoch_before));
         assert!(!Aggregation::is_epoch_round_finalized(
@@ -2967,12 +2969,15 @@ fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
             1
         ));
         assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, epoch0);
-        assert_eq!(Aggregation::epoch_shard_progress(task).to_vec(), vec![1]);
+        assert_eq!(
+            Aggregation::epoch_shard_progress(task).to_vec(),
+            vec![(1, 1)]
+        );
         assert!(!Aggregation::is_epoch_round_finalized(task, epoch0));
 
         // Shard 0 completes the barrier: the epoch advances exactly once,
-        // the barrier resets, and the epoch->round index records the
-        // completing shard round.
+        // the barrier resets, and the epoch->round index records EVERY
+        // shard round of the epoch (spec 22).
         run_shard_round_to_attesting(task, 0);
         assert_ok!(Aggregation::finalize_unattested_shard(
             RuntimeOrigin::signed(ANYONE),
@@ -2983,8 +2988,10 @@ fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
         assert!(Aggregation::epoch_active_shards(task).is_empty());
         assert!(Aggregation::epoch_shard_progress(task).is_empty());
         assert_eq!(
-            Aggregation::finalized_epoch_rounds(task, epoch0),
-            Some((0, 1))
+            Aggregation::finalized_epoch_rounds(task, epoch0)
+                .expect("epoch index")
+                .into_inner(),
+            vec![(1, 1), (0, 1)]
         );
         assert!(Aggregation::is_epoch_round_finalized(task, epoch0));
 
@@ -3154,5 +3161,165 @@ fn shard_rounds_scope_participants_to_their_shard() {
             b"bafy".to_vec(),
             [4u8; 32],
         ));
+    });
+}
+
+#[test]
+fn epoch_loss_delta_sums_across_shard_rounds() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+
+        // Committee loss reports land per shard round while Attesting.
+        run_shard_round_to_attesting(task, 0);
+        assert_ok!(Aggregation::report_round_loss_shard(
+            RuntimeOrigin::signed(101),
+            task,
+            0,
+            1,
+            200,
+            VSET
+        ));
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        // Barrier incomplete: no epoch aggregate yet.
+        assert_eq!(Aggregation::epoch_round_loss_delta(task, epoch0), None);
+
+        run_shard_round_to_attesting(task, 1);
+        assert_ok!(Aggregation::report_round_loss_shard(
+            RuntimeOrigin::signed(101),
+            task,
+            1,
+            1,
+            50,
+            VSET
+        ));
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+
+        // Spec 22: the epoch's loss delta is the sum of BOTH shard rounds'
+        // committee medians, and the epoch index lists both rounds.
+        assert_eq!(
+            Aggregation::finalized_epoch_rounds(task, epoch0)
+                .expect("epoch index")
+                .into_inner(),
+            vec![(0, 1), (1, 1)]
+        );
+        assert_eq!(Aggregation::epoch_round_loss_delta(task, epoch0), Some(250));
+
+        // A late report on one shard re-medians only that shard's term:
+        // shard 0 sorted [200, 400] -> lower median 200 (unchanged sum).
+        assert_ok!(Aggregation::report_round_loss_shard(
+            RuntimeOrigin::signed(102),
+            task,
+            0,
+            1,
+            400,
+            VSET
+        ));
+        assert_eq!(Aggregation::epoch_round_loss_delta(task, epoch0), Some(250));
+    });
+}
+
+#[test]
+fn prune_removes_only_its_shard_entry_from_epoch_index() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        run_shard_round_to_attesting(task, 0);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        run_shard_round_to_attesting(task, 1);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        assert!(Aggregation::is_epoch_round_finalized(task, epoch0));
+
+        // Settle both shard rounds, open the next rounds, and put shard 0's
+        // round 1 past retention (RetentionRounds = 2 -> needs round 3).
+        assert_ok!(Aggregation::settle_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0,
+            1
+        ));
+        assert_ok!(Aggregation::settle_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1,
+            1
+        ));
+
+        // Root prune bypasses retention: drop shard 0's round 1 (the next
+        // round must be open so round 1 is no longer current — advance past
+        // the round cadence first).
+        System::set_block_number(System::block_number() + 100);
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_ok!(Aggregation::prune_round_shard(
+            RuntimeOrigin::root(),
+            task,
+            0,
+            1
+        ));
+
+        // Shard 1's entry keeps the epoch index (and the settlement gate)
+        // alive; the loss aggregate now covers the remaining shard only.
+        assert_eq!(
+            Aggregation::finalized_epoch_rounds(task, epoch0)
+                .expect("epoch index")
+                .into_inner(),
+            vec![(1, 1)]
+        );
+        assert!(Aggregation::is_epoch_round_finalized(task, epoch0));
+
+        // Pruning the last entry removes the key.
+        System::set_block_number(System::block_number() + 100);
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        assert_ok!(Aggregation::prune_round_shard(
+            RuntimeOrigin::root(),
+            task,
+            1,
+            1
+        ));
+        assert!(!Aggregation::is_epoch_round_finalized(task, epoch0));
     });
 }

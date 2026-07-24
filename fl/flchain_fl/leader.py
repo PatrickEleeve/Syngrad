@@ -236,6 +236,18 @@ class RoundLeader:
                 if self._previous_delta is not None
                 else self._recover_previous_delta(round_id)
             )
+            # Per-shard rounds (phase 5): with a shard-partitioned data
+            # plane the anchor advertises the per-shard slice length, and
+            # this shard's window in the full-length vector is
+            # (shard * slice, slice) — the same arithmetic as the
+            # aggregator's scatter fold. The checkpoint declares it so
+            # verifiers hold this round's delta to the window.
+            window: tuple[int, int] | None = None
+            slice_length = int(_field(anchor, "vector_length", 0) or 0)
+            if bool(_field(anchor, "shard_ranges", False)) and slice_length > 0:
+                offset = self._shard_index * slice_length
+                if offset + slice_length <= len(accumulated):
+                    window = (offset, slice_length)
             checkpoint = build_round_checkpoint(
                 task_id=self._task_id,
                 epoch=epoch,
@@ -244,6 +256,8 @@ class RoundLeader:
                 model=self._checkpoint_model,
                 accumulated_delta=[float(x) for x in accumulated],
                 previous_delta=previous,
+                shard_index=self._shard_index,
+                window=window,
             )
             transcript = {
                 # Declares that the proposal's transcript_root is the
@@ -261,6 +275,10 @@ class RoundLeader:
                 "aggregator_transcript_hash": aggregator_transcript_hash.hex(),
                 "num_workers": len(participants),
             }
+            # Shard rounds declare their shard in the byte-bound transcript;
+            # shard 0 omits it so legacy transcripts stay byte-identical.
+            if self._shard_index:
+                transcript["shard_index"] = self._shard_index
             transcript_root = transcript_root_of(transcript)
             _manifest, da_manifest_hash = publish_round_da(
                 self._store,
@@ -270,6 +288,7 @@ class RoundLeader:
                 epoch=epoch,
                 transcript=transcript,
                 checkpoint=checkpoint,
+                shard_index=self._shard_index,
             )
 
         self._chain.propose_aggregate(
@@ -336,7 +355,8 @@ class RoundLeader:
             return []
         from .da_checkpoint import RoundCheckpoint
 
-        prefix = f"da/task-{self._task_id}/round-{round_id - 1}/"
+        shard_segment = f"shard-{self._shard_index}/" if self._shard_index else ""
+        prefix = f"da/task-{self._task_id}/{shard_segment}round-{round_id - 1}/"
         try:
             keys = [
                 key

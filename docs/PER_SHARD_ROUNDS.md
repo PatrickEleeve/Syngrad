@@ -1,9 +1,10 @@
 # Per-Shard Rounds — Design (M6 follow-up)
 
-Status: **phases 1–4 landed** (phase 4 = chain pallet keyed rounds +
-epoch barrier, spec 21). Phase 5 (DA layout + verifier/rewards
-follow-through + multi-shard live smoke) is the remaining work; this
-document is the reference for it.
+Status: **all five phases landed** (phase 4 = chain pallet keyed rounds +
+epoch barrier, spec 21; phase 5 = shard DA layout + windowed checkpoints +
+cross-shard rewards aggregation, spec 22 — live-verified by the
+multi-shard `SMOKE_SHARD_RANGES=1` three-daemon smoke). This document is
+the design reference.
 
 ## Problem
 
@@ -130,14 +131,27 @@ implementation: strict barrier, degraded mode behind a task flag.
    against another shard's participant set; `SubstrateRPCClient` gained
    the same `shard_index=0` keywords as the in-memory client, so
    `ShardScopedChain` drives the real chain.
-5. DA layout + verifier + rewards follow-through; multi-shard smoke.
-   Also carries: aggregator per-shard receipt contexts
-   (`set_receipt_context` is still per task, so gRPC receipts are issued
-   with shard 0 until the per-shard data plane lands) and the
-   `SMOKE_SHARD_RANGES` smoke moving from one mixed task-scoped round
-   (which spec 21's shard scoping no longer accepts for multi-shard
-   commitment sets) to concurrent per-shard rounds via
-   `LEADER_SHARDS`/`VERIFIER_SHARDS`.
+5. **DA layout + verifier + rewards follow-through; multi-shard smoke**
+   (landed, spec 22): shard > 0 DA objects live under
+   `da/task-{t}/shard-{s}/round-{r}/attempt-{a}/…` (shard 0 keeps the
+   legacy layout byte-for-byte); the manifest and v2 checkpoint declare
+   their `shard_index`, and a windowed checkpoint's `round_delta` must
+   vanish outside the shard's `(window_offset, window_length)` — enforced
+   by `RoundCheckpoint.from_json`, so verifiers prove a shard round moved
+   only its own window while `accumulated_delta` stays full-length. The
+   window reaches the leader via the aggregator's extended
+   `RoundAnchorResponse` (`vector_length` + `shard_ranges`). Rewards:
+   `EpochShardProgress`/`FinalizedEpochRounds` carry
+   `(shard, round_id)` entries and `epoch_round_loss_delta` sums the
+   per-shard committee medians (the "per-shard loss aggregation across
+   shards" deferred from phase 4). Aggregator receipt contexts are keyed
+   `(task, shard)` and receipts on a shard-partitioned data plane embed
+   the worker's shard. The worker daemon scopes its openings submitter to
+   its resolved shard; the operator loop cranks/settles per
+   `OPERATOR_SHARDS`; the `SMOKE_SHARD_RANGES=1` smoke drives concurrent
+   per-shard rounds via `LEADER_SHARDS`/`VERIFIER_SHARDS` and passes only
+   when every shard finalizes with a loss report AND the all-shards epoch
+   barrier advanced `task.epoch`.
 
 ## Interactions & risks
 

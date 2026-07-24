@@ -109,3 +109,55 @@ def test_build_round_manifest_publishes_objects_with_matching_hashes():
     assert (
         hashlib.blake2b(published, digest_size=32).digest() == manifest.manifest_hash()
     )
+
+
+def test_shard_keys_gain_a_shard_segment_and_shard0_stays_legacy():
+    # Per-shard rounds phase 5: shard 0 keeps the pre-phase-5 layout
+    # byte-for-byte; shard > 0 inserts the shard segment.
+    assert manifest_key(1, 2, 3) == "da/task-1/round-2/attempt-3/manifest.json"
+    assert manifest_key(1, 2, 3, shard_index=0) == manifest_key(1, 2, 3)
+    assert (
+        manifest_key(1, 2, 3, shard_index=4)
+        == "da/task-1/shard-4/round-2/attempt-3/manifest.json"
+    )
+    assert (
+        entry_key(1, 2, 3, "checkpoint", "checkpoint.json", shard_index=4)
+        == "da/task-1/shard-4/round-2/attempt-3/checkpoint.json"
+    )
+
+
+def test_manifest_shard_index_roundtrips_and_shard0_bytes_are_unchanged():
+    base = DataAvailabilityManifest(task_id=1, round_id=2, attempt=1, epoch=9)
+    # Shard 0 emits NO shard_index key: canonical bytes (and therefore the
+    # on-chain manifest hash) are identical to pre-phase-5 manifests.
+    assert b"shard_index" not in base.to_canonical_json()
+
+    sharded = DataAvailabilityManifest(
+        task_id=1, round_id=2, attempt=1, epoch=9, shard_index=3
+    )
+    assert b'"shard_index":3' in sharded.to_canonical_json()
+    parsed = DataAvailabilityManifest.from_json(sharded.to_canonical_json())
+    assert parsed.shard_index == 3
+    assert DataAvailabilityManifest.from_json(base.to_canonical_json()).shard_index == 0
+    assert sharded.manifest_hash() != base.manifest_hash()
+
+
+def test_build_round_manifest_shard_layout():
+    transcript = b'{"round": 7}'
+    manifest, objects = build_round_manifest(
+        task_id=1,
+        round_id=2,
+        attempt=1,
+        epoch=9,
+        transcript_bytes=transcript,
+        checkpoint_bytes=b"{}",
+        checkpoint_cid="cid",
+        replicas=["s3://replica-a"],
+        shard_index=2,
+    )
+    assert manifest.shard_index == 2
+    assert set(objects) == {
+        "da/task-1/shard-2/round-2/attempt-1/manifest.json",
+        "da/task-1/shard-2/round-2/attempt-1/transcript.json",
+        "da/task-1/shard-2/round-2/attempt-1/checkpoint.json",
+    }

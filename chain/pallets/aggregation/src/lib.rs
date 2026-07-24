@@ -403,18 +403,26 @@ pub mod pallet {
     >;
 
     /// Task-epoch → finalized-round index: `(task_id, epoch) ->
-    /// (shard_index, round_id)` of the shard round whose finalization
-    /// COMPLETED the all-shards epoch barrier for training epoch `epoch`
-    /// (i.e. `task.epoch` at finalize time; the finalize advanced the task
-    /// into `epoch + 1`). Written ONLY when the barrier completes — for
-    /// single-shard tasks that is every `Finalized` round, exactly the
-    /// pre-spec-21 behaviour. Consumed by the rewards pallet's
-    /// `RoundFinalizedProvider` settlement gate; removed when the producing
-    /// round is pruned.
+    /// [(shard_index, round_id), ...]` — EVERY shard round that finalized
+    /// for training epoch `epoch` (i.e. `task.epoch` at finalize time; the
+    /// barrier-completing finalize advanced the task into `epoch + 1`).
+    /// Written ONLY when the all-shards barrier completes — for
+    /// single-shard tasks that is every `Finalized` round with a one-entry
+    /// list, exactly the pre-spec-21 behaviour. Consumed by the rewards
+    /// pallet's `RoundFinalizedProvider` settlement gate and the
+    /// cross-shard `epoch_round_loss_delta` aggregation (spec 22); each
+    /// entry is removed when its producing round is pruned (the key goes
+    /// with the last entry).
     #[pallet::storage]
     #[pallet::getter(fn finalized_epoch_rounds)]
-    pub type FinalizedEpochRounds<T: Config> =
-        StorageDoubleMap<_, Blake2_128Concat, TaskId, Blake2_128Concat, u32, (ShardIndex, RoundId)>;
+    pub type FinalizedEpochRounds<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        Blake2_128Concat,
+        u32,
+        BoundedVec<(ShardIndex, RoundId), T::MaxTaskShards>,
+    >;
 
     /// Shards that opened a round during the task's CURRENT training epoch
     /// (per-shard rounds, spec 21). Registered by `open_round`; the epoch
@@ -430,16 +438,18 @@ pub mod pallet {
         ValueQuery,
     >;
 
-    /// Shards that finalized a round during the task's CURRENT training
-    /// epoch (the barrier's progress side; cleared together with
-    /// [`EpochActiveShards`] when the epoch advances).
+    /// Shard rounds that finalized during the task's CURRENT training
+    /// epoch — the barrier's progress side, carrying each shard's finalized
+    /// `round_id` so barrier completion can index the WHOLE epoch into
+    /// [`FinalizedEpochRounds`] (spec 22). Cleared together with
+    /// [`EpochActiveShards`] when the epoch advances.
     #[pallet::storage]
     #[pallet::getter(fn epoch_shard_progress)]
     pub type EpochShardProgress<T: Config> = StorageMap<
         _,
         Blake2_128Concat,
         TaskId,
-        BoundedVec<ShardIndex, T::MaxTaskShards>,
+        BoundedVec<(ShardIndex, RoundId), T::MaxTaskShards>,
         ValueQuery,
     >;
 
@@ -1733,13 +1743,19 @@ pub mod pallet {
             AttemptHistory::<T>::remove((task_id, shard_index, round_id));
             RoundLossReports::<T>::remove((task_id, shard_index, round_id));
             RoundLossValidationSet::<T>::remove((task_id, shard_index, round_id));
-            // The epoch index entry belongs to this round only if THIS shard
-            // round completed the barrier for that epoch (another shard's
-            // rounds share the task-level index).
+            // Drop THIS shard round's entry from the epoch index (other
+            // shards' rounds share the epoch's list); the key goes with the
+            // last entry.
             if let Some(epoch) = outcome.task_epoch
-                && FinalizedEpochRounds::<T>::get(task_id, epoch) == Some((shard_index, round_id))
+                && let Some(mut entries) = FinalizedEpochRounds::<T>::get(task_id, epoch)
+                && entries.contains(&(shard_index, round_id))
             {
-                FinalizedEpochRounds::<T>::remove(task_id, epoch);
+                entries.retain(|entry| *entry != (shard_index, round_id));
+                if entries.is_empty() {
+                    FinalizedEpochRounds::<T>::remove(task_id, epoch);
+                } else {
+                    FinalizedEpochRounds::<T>::insert(task_id, epoch, entries);
+                }
             }
             Self::deposit_event(Event::RoundPruned {
                 task_id,
@@ -2295,17 +2311,27 @@ pub mod pallet {
             FinalizedEpochRounds::<T>::contains_key(task_id, epoch)
         }
 
-        /// Committee-median loss delta (milli-units) of the shard round that
-        /// completed training epoch `epoch`'s barrier; `None` while
-        /// unreported or unfinalized. Backs the rewards pallet's
-        /// `RoundLossProvider` (runtime wiring; spec 14). Per-shard loss
-        /// aggregation across shards is the per-shard-rounds phase-5 rewards
-        /// follow-through.
+        /// Aggregate committee-median loss delta (milli-units) of training
+        /// epoch `epoch`: the SATURATING SUM of every finalized shard
+        /// round's committee median for that epoch (per-shard rounds
+        /// phase 5 / spec 22). Each shard round's median measures that
+        /// shard's marginal loss contribution against the shared global
+        /// model, so the sum is the epoch's total improvement. `None`
+        /// while the barrier is incomplete or NO shard round carries a
+        /// report; single-shard tasks reduce to the pre-spec-22 value
+        /// (the one round's median). Backs the rewards pallet's
+        /// `RoundLossProvider` (runtime wiring; spec 14).
         pub fn epoch_round_loss_delta(task_id: TaskId, epoch: u32) -> Option<i32> {
-            let (shard_index, round_id) = FinalizedEpochRounds::<T>::get(task_id, epoch)?;
-            RoundOutcomes::<T>::get((task_id, shard_index, round_id))?
-                .loss_report
-                .map(|(delta, _)| delta)
+            let entries = FinalizedEpochRounds::<T>::get(task_id, epoch)?;
+            let mut total: Option<i32> = None;
+            for (shard_index, round_id) in entries.iter() {
+                if let Some(outcome) = RoundOutcomes::<T>::get((task_id, *shard_index, *round_id))
+                    && let Some((delta, _)) = outcome.loss_report
+                {
+                    total = Some(total.unwrap_or(0).saturating_add(delta));
+                }
+            }
+            total
         }
 
         /// Median (lower median for even counts — deterministic and
@@ -2532,19 +2558,24 @@ pub mod pallet {
                 }
             };
             let mut progress = EpochShardProgress::<T>::get(task_id);
-            if !progress.contains(&shard_index) {
+            if !progress.iter().any(|(shard, _)| *shard == shard_index) {
                 progress
-                    .try_push(shard_index)
+                    .try_push((shard_index, round_id))
                     .map_err(|_| Error::<T>::TooManyActiveShards)?;
             }
-            if active.iter().all(|shard| progress.contains(shard)) {
+            if active
+                .iter()
+                .all(|shard| progress.iter().any(|(done, _)| done == shard))
+            {
                 // Barrier complete: every active shard finalized. Advance
                 // the training epoch (best-effort: a task completed
                 // mid-round must not block finalization of the aggregate
                 // that was produced) and reset the barrier for the next
-                // epoch.
+                // epoch. The FULL per-shard round list is indexed under the
+                // epoch so rewards can aggregate loss deltas across shards
+                // (spec 22).
                 if let Some(epoch) = task_epoch {
-                    FinalizedEpochRounds::<T>::insert(task_id, epoch, (shard_index, round_id));
+                    FinalizedEpochRounds::<T>::insert(task_id, epoch, progress.clone());
                     Self::deposit_event(Event::EpochBarrierCompleted {
                         task_id,
                         epoch,

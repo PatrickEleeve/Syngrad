@@ -46,17 +46,38 @@ MANIFEST_VERSION = 1
 ENTRY_KINDS = ("transcript", "checkpoint", "chunks")
 
 
-def manifest_key(task_id: int, round_id: int, attempt: int) -> str:
+def _round_prefix(task_id: int, round_id: int, attempt: int, shard_index: int) -> str:
+    """Key prefix of one round attempt's object set. Per-shard rounds
+    (phase 5): shard > 0 gains a ``shard-{s}`` segment; shard 0 keeps the
+    legacy layout byte-for-byte so single-shard tasks and their existing
+    verifiers/probes are untouched."""
+    base = f"da/task-{int(task_id)}"
+    if int(shard_index):
+        base += f"/shard-{int(shard_index)}"
+    return f"{base}/round-{int(round_id)}/attempt-{int(attempt)}"
+
+
+def manifest_key(
+    task_id: int, round_id: int, attempt: int, *, shard_index: int = 0
+) -> str:
     """Storage key of the manifest object itself (shared layout between the
     aggregator publisher, the verifier sidecar and the monitor probe)."""
-    return f"da/task-{int(task_id)}/round-{int(round_id)}/attempt-{int(attempt)}/manifest.json"
+    return f"{_round_prefix(task_id, round_id, attempt, shard_index)}/manifest.json"
 
 
-def entry_key(task_id: int, round_id: int, attempt: int, kind: str, name: str) -> str:
+def entry_key(
+    task_id: int,
+    round_id: int,
+    attempt: int,
+    kind: str,
+    name: str,
+    *,
+    shard_index: int = 0,
+) -> str:
     """Storage key of one payload object referenced by the manifest."""
     if kind not in ENTRY_KINDS:
         raise ValueError(f"unknown DA entry kind: {kind}")
-    return f"da/task-{int(task_id)}/round-{int(round_id)}/attempt-{int(attempt)}/{name}"
+    return f"{_round_prefix(task_id, round_id, attempt, shard_index)}/{name}"
 
 
 @dataclass(slots=True)
@@ -102,9 +123,13 @@ class DataAvailabilityManifest:
     epoch: int
     entries: list[DAEntry] = field(default_factory=list)
     version: int = MANIFEST_VERSION
+    #: Model shard whose round this manifest belongs to (per-shard rounds,
+    #: phase 5). Emitted only when non-zero so shard-0 manifests keep their
+    #: pre-phase-5 canonical bytes (and manifest hashes).
+    shard_index: int = 0
 
     def to_obj(self) -> dict[str, Any]:
-        return {
+        obj: dict[str, Any] = {
             "version": int(self.version),
             "task_id": int(self.task_id),
             "round_id": int(self.round_id),
@@ -115,6 +140,9 @@ class DataAvailabilityManifest:
                 for entry in sorted(self.entries, key=lambda e: (e.kind, e.cid))
             ],
         }
+        if int(self.shard_index):
+            obj["shard_index"] = int(self.shard_index)
+        return obj
 
     def to_canonical_json(self) -> bytes:
         return json.dumps(
@@ -155,6 +183,7 @@ class DataAvailabilityManifest:
             attempt=int(obj["attempt"]),
             epoch=int(obj["epoch"]),
             entries=entries,
+            shard_index=int(obj.get("shard_index", 0)),
         )
         for entry in manifest.entries:
             entry.validate()
@@ -181,6 +210,7 @@ def build_round_manifest(
     checkpoint_cid: str | None,
     replicas: list[str],
     chunk_size: int | None = None,
+    shard_index: int = 0,
 ) -> tuple[DataAvailabilityManifest, dict[str, bytes]]:
     """Build the manifest plus the ``{storage_key: payload}`` objects to
     publish alongside it. The transcript is always present; the checkpoint
@@ -194,7 +224,9 @@ def build_round_manifest(
     sha256 of the concatenation), so verifiers hash-verify each part,
     reassemble in cid order, and check the whole — bounded object sizes
     for gigabyte-scale checkpoints without weakening the hash chain."""
-    transcript_key = entry_key(task_id, round_id, attempt, "transcript", "transcript.json")
+    transcript_key = entry_key(
+        task_id, round_id, attempt, "transcript", "transcript.json", shard_index=shard_index
+    )
     objects: dict[str, bytes] = {transcript_key: bytes(transcript_bytes)}
     entries = [
         DAEntry(
@@ -207,7 +239,14 @@ def build_round_manifest(
     ]
     if checkpoint_bytes is not None:
         payload = bytes(checkpoint_bytes)
-        checkpoint_key = entry_key(task_id, round_id, attempt, "checkpoint", "checkpoint.json")
+        checkpoint_key = entry_key(
+            task_id,
+            round_id,
+            attempt,
+            "checkpoint",
+            "checkpoint.json",
+            shard_index=shard_index,
+        )
         entries.append(
             DAEntry(
                 kind="checkpoint",
@@ -228,7 +267,11 @@ def build_round_manifest(
             for index in range(num_parts):
                 part = payload[index * step : (index + 1) * step]
                 name = f"checkpoint.json.part-{index:04d}"
-                objects[entry_key(task_id, round_id, attempt, "chunks", name)] = part
+                objects[
+                    entry_key(
+                        task_id, round_id, attempt, "chunks", name, shard_index=shard_index
+                    )
+                ] = part
                 entries.append(
                     DAEntry(
                         kind="chunks",
@@ -241,7 +284,14 @@ def build_round_manifest(
         else:
             objects[checkpoint_key] = payload
     manifest = DataAvailabilityManifest(
-        task_id=task_id, round_id=round_id, attempt=attempt, epoch=epoch, entries=entries
+        task_id=task_id,
+        round_id=round_id,
+        attempt=attempt,
+        epoch=epoch,
+        entries=entries,
+        shard_index=int(shard_index),
     )
-    objects[manifest_key(task_id, round_id, attempt)] = manifest.to_canonical_json()
+    objects[manifest_key(task_id, round_id, attempt, shard_index=shard_index)] = (
+        manifest.to_canonical_json()
+    )
     return manifest, objects

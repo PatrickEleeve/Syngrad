@@ -111,8 +111,11 @@ C1 is elevated to top priority: phases 2-5 of
 docs/PER_SHARD_ROUNDS.md are the active track — phase 2 (aggregator
 per-shard masking groups, LANDED), phase 3 (in-memory per-shard rounds +
 daemon loops, LANDED), phase 4 (chain-keyed rounds + epoch barrier,
-spec 21, LANDED), phase 5 (DA layout + verifier/rewards follow-through +
-multi-shard smoke — remaining).
+spec 21, LANDED), phase 5 (shard DA layout + windowed checkpoints +
+cross-shard rewards aggregation + multi-shard smoke, spec 22, LANDED).
+**C1 is COMPLETE** — concurrent per-shard rounds are live-verified by
+the `SMOKE_SHARD_RANGES=1` three-daemon smoke (per-shard attested
+finalizations + loss reports + the all-shards epoch barrier).
 
 ## D. Explicitly NOT production-required (research / alternatives exist)
 
