@@ -40,6 +40,11 @@ pub enum ParamError {
     InvalidPMin,
     /// `randomness_bound_l` must be positive.
     InvalidRandomnessBound,
+    /// `lift_prime * randomness_bound_l` is not comfortably below `p_min`:
+    /// the VSS lift `S = s + u * p_0` would overflow the CRT reconstruction
+    /// bound, so `prove_secret` would reject-sample forever (or, worse,
+    /// commit to a value the range proof cannot cover).
+    InvalidLiftBound,
     /// `num_shards` is zero.
     ZeroShards,
     /// `privacy_threshold` is invalid (zero or greater than `num_shards`).
@@ -79,6 +84,10 @@ impl std::fmt::Display for ParamError {
             }
             Self::InvalidPMin => write!(f, "p_min does not match threshold smallest CRT primes"),
             Self::InvalidRandomnessBound => write!(f, "randomness_bound_l must be positive"),
+            Self::InvalidLiftBound => write!(
+                f,
+                "lift_prime * randomness_bound_l must stay below p_min (VSS lift bound)"
+            ),
             Self::ZeroShards => write!(f, "num_shards must be positive"),
             Self::InvalidThreshold => write!(f, "invalid threshold"),
             Self::InsufficientPrimes {
@@ -164,6 +173,18 @@ impl PublicParams {
 
         if self.randomness_bound_l == 0 {
             return Err(ParamError::InvalidRandomnessBound);
+        }
+
+        // Paper constraint p_0 * L << P_min. `generate()` derives a safe L,
+        // but externally supplied parameters (`from_components`, the PyO3
+        // boundary, a task's on-chain params) were never checked: an L too
+        // large makes the lifted secret exceed P_min for essentially every
+        // draw, and `prove_secret`'s rejection sampling then spins forever.
+        if !self.p_min.is_zero() {
+            let lift_span = BigUint::from(self.lift_prime) * BigUint::from(self.randomness_bound_l);
+            if lift_span >= self.p_min {
+                return Err(ParamError::InvalidLiftBound);
+            }
         }
 
         let mut all_primes = Vec::with_capacity(self.crt_primes.len() + 1);

@@ -73,10 +73,19 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     }
 
     fn propose_aggregate() -> Weight {
-        // Hashes the bounded proposal payload into the round context.
+        // Hashes the bounded proposal payload into the round context AND —
+        // for V2.1 rounds — re-reads every frozen participant's
+        // RoundOpenings entry and re-sums the sketch (O(participants x
+        // sketch_dim) i128 additions). The declared 4 reads / 0.1 ms left
+        // that whole loop uncharged; bound it the same conservative way
+        // close_openings does until real benchmarks land (B1).
         T::DbWeight::get()
             .reads_writes(4, 2)
-            .saturating_add(Weight::from_parts(100_000_000, 8 * 1024))
+            .saturating_add(T::DbWeight::get().reads(MAX_ASSUMED_OPENERS))
+            .saturating_add(Weight::from_parts(
+                100_000_000u64.saturating_add(MAX_ASSUMED_OPENERS.saturating_mul(20_000_000)),
+                8 * 1024 + 32 * 1024,
+            ))
     }
 
     fn finalize_unattested() -> Weight {

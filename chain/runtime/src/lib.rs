@@ -655,24 +655,21 @@ impl_runtime_apis! {
         }
 
         fn preset_names() -> Vec<sp_genesis_builder::PresetId> {
-            alloc::vec![
-                String::from(sp_genesis_builder::DEV_RUNTIME_PRESET),
-                String::from(sp_genesis_builder::LOCAL_TESTNET_RUNTIME_PRESET),
-            ]
+            // Deliberately EMPTY. The dev / local_testnet genesis lives in
+            // the node's `chain_spec.rs` (sudo key, endowments, DPoS
+            // candidates, session keys). Advertising the standard preset
+            // names while serving `RuntimeGenesisConfig::default()` handed
+            // tooling a chain with no authorities and no balances — it
+            // builds, starts, and can never author a block.
+            alloc::vec![]
         }
     }
 }
 
-fn preset_for_name(name: &sp_genesis_builder::PresetId) -> Option<Vec<u8>> {
-    match name.as_str() {
-        sp_genesis_builder::DEV_RUNTIME_PRESET => {
-            Some(serde_json::to_vec(&RuntimeGenesisConfig::default()).ok()?)
-        }
-        sp_genesis_builder::LOCAL_TESTNET_RUNTIME_PRESET => {
-            Some(serde_json::to_vec(&RuntimeGenesisConfig::default()).ok()?)
-        }
-        _ => None,
-    }
+fn preset_for_name(_name: &sp_genesis_builder::PresetId) -> Option<Vec<u8>> {
+    // No runtime-embedded presets — see `preset_names`. Use
+    // `flchain-node build-spec --chain dev|local|testnet`.
+    None
 }
 
 #[cfg(any(test, feature = "std"))]
@@ -960,9 +957,12 @@ mod tests {
         use sp_runtime::BuildStorage;
 
         let mut genesis = super::RuntimeGenesisConfig::default();
-        // Explicit production policy (the runtime defaults already are
-        // strict; spelled out so this test keeps failing loudly if the
-        // defaults are ever loosened for dev convenience).
+        // Explicit production policy. NOTE: only the fl-pow defaults are
+        // strict — `Aggregation::allow_unattested_finalize` defaults to
+        // TRUE (the dev bridge) so local stacks work out of the box, so a
+        // production spec MUST set it false explicitly (enforced by
+        // scripts/check_prod_spec.py, which fails on an ABSENT flag for
+        // exactly this reason). This test pins all three.
         genesis.fl_pow.allow_insecure_demo_params = false;
         genesis.fl_pow.dp_budget_limit_milli = 100_000;
         genesis.aggregation.allow_unattested_finalize = false;

@@ -11,7 +11,9 @@ use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use scale_info::TypeInfo;
 use sp_runtime::RuntimeDebug;
 
-pub use contribution::{ContributionScore, DEFAULT_MAX_LOSS_DELTA_MILLI, contribution_weights};
+pub use contribution::{
+    ContributionScore, DEFAULT_MAX_LOSS_DELTA_MILLI, contribution_weights, quality_factor_bps,
+};
 pub use pallet::*;
 pub use reputation::{DEFAULT_REPUTATION, MAX_REPUTATION, update_reputation};
 pub use slashing::{SlashOutcome, SlashReason, apply_slash};
@@ -152,7 +154,7 @@ pub mod pallet {
     use super::{
         ContributionScore, DEFAULT_REPUTATION, MAX_REPUTATION, RoundFinalizedProvider,
         RoundLossProvider, SketchVerificationStatus, SlashReason, SlashRecord, apply_slash,
-        contribution_weights, update_reputation,
+        contribution_weights, quality_factor_bps, update_reputation,
     };
 
     #[pallet::config]
@@ -792,9 +794,27 @@ pub mod pallet {
                 }
 
                 let weight_parts: u32 = weight.deconstruct();
-                let reward = total_reward_pool
+                let mut reward = total_reward_pool
                     .saturating_mul(weight_parts as u128)
                     .saturating_div(Perbill::one().deconstruct() as u128);
+                // Cap by this worker's OWN quality factor. Weights are
+                // normalized within the batch, so a singleton batch weighted
+                // to 1.0 and paid the full base entitlement with no quality
+                // multiplier — and settlement is permissionless, so the
+                // batching was the caller's choice. The cap depends only on
+                // the worker's own record, making split batches never more
+                // profitable than the honest full-batch settlement.
+                if let Some(entry) = eligible_contributions
+                    .iter()
+                    .find(|entry| entry.account == account)
+                {
+                    let quality = quality_factor_bps(entry, max_delta_milli) as u128;
+                    let solo_cap = T::BaseRewardPerCommitment::get()
+                        .saturating_mul(entry.commitment_count as u128)
+                        .saturating_mul(quality)
+                        .saturating_div(10_000);
+                    reward = reward.min(solo_cap);
+                }
 
                 RewardBalances::<T>::mutate(&account, |balance| {
                     *balance = balance.saturating_add(reward);
@@ -974,6 +994,9 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         worker: &T::AccountId,
         passed: bool,
     ) {
+        // Spec 23: feed the chain-maintained task-registry reliability
+        // score, which nothing updated before (see note_worker_audit).
+        flchain_task_registry::Pallet::<T>::note_worker_audit(worker, passed);
         // Spec 14: tally passes AND failures so settlement can fold an
         // audit pass-rate multiplier into the ContributionWeight.
         pallet::EpochAuditStats::<T>::mutate(epoch, worker, |(passes, failures)| {

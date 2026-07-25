@@ -569,10 +569,21 @@ pub mod pallet {
             }
             let withdrawable_at =
                 <frame_system::Pallet<T>>::block_number() + T::UnbondingDelayBlocks::get().into();
-            UnbondingQueue::<T>::try_mutate(account, |chunks| {
-                chunks
-                    .try_push((amount, withdrawable_at))
-                    .map_err(|_| Error::<T>::TooManyUnbondingChunks)
+            UnbondingQueue::<T>::try_mutate(account, |chunks| -> DispatchResult {
+                if chunks.try_push((amount, withdrawable_at)).is_err() {
+                    // The queue is full. MERGE into the newest chunk and
+                    // extend its maturity instead of failing: the only
+                    // caller that ignores this result is `slash_offender`,
+                    // where a dropped push stranded the offender's entire
+                    // remaining stake in the reserve with no release path
+                    // (the Candidates record is gone by then).
+                    let last = chunks
+                        .last_mut()
+                        .ok_or(Error::<T>::TooManyUnbondingChunks)?;
+                    last.0 = last.0.saturating_add(amount);
+                    last.1 = last.1.max(withdrawable_at);
+                }
+                Ok(())
             })?;
             Self::deposit_event(Event::UnbondQueued {
                 account: account.clone(),

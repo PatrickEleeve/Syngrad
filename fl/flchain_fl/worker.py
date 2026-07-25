@@ -636,13 +636,32 @@ class AggregatorClient:
                 )
 
         if start < len(chunks):
-            ack = self._call_with_retry(
-                "stream_gradient_chunks",
-                lambda: self._dataplane_stub.StreamGradientChunks(
+            # RE-QUERY the resume point on each attempt: `_call_with_retry`
+            # replays the generator, and a retry after the server already
+            # consumed some frames would restart at the stale `start` and be
+            # rejected OUT_OF_RANGE forever (the session's expected sequence
+            # had advanced). Rebuilding `start` per attempt makes the retry
+            # resume where the server actually stopped.
+            def _stream_attempt():
+                nonlocal start
+                status = self._dataplane_stub.QueryUpload(
+                    worker_pb2.UploadQuery(
+                        worker_id=worker_id,
+                        task_id=task_id,
+                        epoch=epoch,
+                        round_id=round_id,
+                        attempt=attempt,
+                        idempotency_token=token,
+                    ),
+                    **self._rpc_call_kwargs(),
+                )
+                start = int(status.last_sequence) + 1 if status.known else 0
+                return self._dataplane_stub.StreamGradientChunks(
                     frames(),
                     **self._rpc_call_kwargs(),
-                ),
-            )
+                )
+
+            ack = self._call_with_retry("stream_gradient_chunks", _stream_attempt)
             if not ack.accepted:
                 raise RuntimeError(f"streaming upload rejected: {ack.message}")
             # The ack carries receipts for the FULL stored vector (including
@@ -2538,10 +2557,37 @@ def main() -> int:
     # this signer (fl-pow rejects commitments for shards the worker is not
     # assigned to, and assignments differ per worker on a multi-machine devnet).
     if shard_index_env is None and hasattr(chain_client, "get_assigned_shards"):
-        try:
-            assigned = chain_client.get_assigned_shards(config.chain.task_id, None)
-        except Exception:  # noqa: BLE001 - keep the default on RPC hiccups
-            assigned = []
+        # RETRY with backoff instead of silently defaulting to shard 0: a
+        # single RPC hiccup (or querying before the task's assignments are
+        # written) pinned the process to shard 0 for its whole lifetime, and
+        # fl-pow then rejects every commitment with WorkerNotAssigned.
+        assigned: list[int] = []
+        attempts = max(1, int(os.getenv("FLCHAIN_SHARD_RESOLVE_ATTEMPTS", "5")))
+        for attempt_index in range(attempts):
+            try:
+                assigned = chain_client.get_assigned_shards(config.chain.task_id, None)
+            except Exception as exc:  # noqa: BLE001
+                assigned = []
+                last_error: str | None = str(exc)[:200]
+            else:
+                last_error = None
+            if assigned:
+                break
+            if attempt_index + 1 < attempts:
+                time.sleep(min(2.0 * (attempt_index + 1), 10.0))
+        if not assigned:
+            print(
+                json.dumps(
+                    {
+                        "event": "shard_resolution_failed",
+                        "worker_id": config.worker.worker_id,
+                        "attempts": attempts,
+                        "error": last_error,
+                        "using_shard": shard_index,
+                    }
+                ),
+                flush=True,
+            )
         if assigned:
             shard_index = assigned[0]
             print(
