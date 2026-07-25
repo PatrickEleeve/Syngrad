@@ -77,7 +77,30 @@ chain safety/liveness.
    `validate_public_params_payload` when `AllowDemoParams=false`, plus the
    `scripts/check_prod_spec.py` CI gate on chain-spec flags. Residual:
    ceremony *quality* (distributed generation) is off-chain governance.
-7. **Public-endpoint DoS** of the aggregator gRPC surface: spec 13 added
+7. **Training correctness is not verified at all** (G1/G2/G3 of
+   `docs/FLPOW_SECURITY.md`) — the single largest open risk, and a mainnet
+   blocker. `num_steps` is self-reported and checked only against a
+   minimum; no dataset commitment exists; the audit verdict is a committee
+   BOOLEAN (`vote_audit`), with no re-execution anywhere in the tree; and
+   the committee is the validator set (`DposAuditCommittee` reads
+   `Dpos::active_delegates()`), so the same 2/3 that produce blocks decide
+   audits. Consequence: the chain cannot distinguish real training from a
+   well-formed fabrication. Remediation design (Proof of Training
+   Transcript + dataset pre-commitment + independent verifier committee):
+   `docs/FLPOW_SECURITY.md`, phases P1–P3.
+8. **Rewards carry no per-worker contribution signal** (G5) — the α = 0.6
+   "performance-dominant" term is filled from the round's committee median
+   loss delta, which is IDENTICAL for every worker in the task/epoch. A
+   free-rider submitting a well-formed near-zero update earns the same as
+   an honest worker, net of audit risk. Fix: per-worker alignment over the
+   already-on-chain `RoundOpenings` (`FLPOW_SECURITY.md` S5).
+9. **Byzantine-robust aggregation is foreclosed by secure aggregation**
+   (G6) — the aggregator sees only the masked sum, so Krum/trimmed-mean
+   over full vectors is impossible by construction; a norm-bounded targeted
+   backdoor passes every current check. Mitigation: robust statistics on
+   the chain-visible coordinate openings (`FLPOW_SECURITY.md` S6), which
+   bounds per-round influence but not a patient campaign.
+10. **Public-endpoint DoS** of the aggregator gRPC surface: spec 13 added
    bounded input guards, and the deferred systematic protocol fuzzing landed
    post-spec-17 as `fl/tests/test_grpc_fuzz.py` (seeded, reproducible).
    Residual: volumetric DoS (rate limiting / connection quotas) remains

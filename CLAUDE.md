@@ -243,9 +243,13 @@ pub const BLOCK_TIME_MS: u64 = 3000;               // 3 second block time
 pub const NUM_DELEGATES: u32 = 21;                  // Active DPoS delegates
 pub const MIN_TRAIN_STEPS: u32 = 50;                // Minimum k (adaptive)
 pub const MAX_TRAIN_STEPS: u32 = 500;               // Upper bound for k
-pub const AUDIT_PROBABILITY: f64 = 0.05;            // 5% random re-execution
+pub const AUDIT_PROBABILITY: f64 = 0.05;            // 5% audit selection
 pub const AUDIT_SAMPLE_SIZE: usize = 64;            // Data points to re-check
-pub const COSINE_SIM_THRESHOLD: f64 = 0.95;         // Gradient match threshold
+// NOT IMPLEMENTED. No re-execution or cosine comparison exists in the
+// tree: `vote_audit` records a committee-supplied boolean. See
+// docs/FLPOW_SECURITY.md (G2) for the gap and S1 for the design that
+// would make this constant meaningful.
+pub const COSINE_SIM_THRESHOLD: f64 = 0.95;         // (design target)
 pub const SLASH_FRACTION: Perbill = Perbill::from_percent(10);
 pub const MAX_GRADIENT_NORM: f64 = 10.0;            // Gradient clipping bound
 pub const MIN_WORKERS_PER_EPOCH: u32 = 10;          // Minimum for aggregation
@@ -559,11 +563,18 @@ Layer 3: Verifiable Secret Sharing — VSS (guarantees input validity)  [NEW]
    └── R_mod NIZK: shifted-base Σ-protocol proves S ≡ s_i (mod p_i)
    └── Decouples input validity from MPC computation phase
 
-Layer 4: Probabilistic Audit (guarantees computation integrity)
-   └── VRF-based random selection (5% of submissions)
-   └── Off-chain re-execution with deterministic seed
-   └── Cosine similarity check on gradient statistics
-   └── Slashing for audit failures
+Layer 4: Probabilistic Audit (INTENDED to guarantee computation integrity)
+   └── VRF-based random selection (5% of submissions)          [implemented]
+   └── DP policy/seed reveal verified against a pre-commitment [implemented]
+   └── Off-chain re-execution with deterministic seed          [NOT IMPLEMENTED]
+   └── Cosine similarity check on gradient statistics          [NOT IMPLEMENTED]
+   └── Slashing for audit failures                             [implemented]
+
+   ** The verdict today is a committee vote, not a re-execution: the chain
+   cannot currently distinguish real training from a well-formed
+   fabrication. docs/FLPOW_SECURITY.md is the analysis and the remediation
+   design (Proof of Training Transcript). Read it before relying on this
+   layer. **
 ```
 
 ### Why VSS Replaces EZKL/Groth16
@@ -1319,7 +1330,15 @@ cd fl && pytest tests/test_vss_prover.py tests/test_dh_secure_agg.py \
 
 7. **Pipeline parallelism over data parallelism for large models**: 7B+ models don't fit on a single GPU. Sharding by layer groups allows each worker to hold 1-2 shards in VRAM. Aggregation is per-shard, reducing communication overhead.
 
-8. **Probabilistic audit over full re-execution**: Full re-execution of every gradient is O(n × training_cost) — infeasible. 5% sampling with severe slashing makes cheating negative-EV while keeping verification cost at O(0.05n).
+8. **Probabilistic audit over full re-execution**: Full re-execution of every gradient is O(n × training_cost) — infeasible. 5% sampling with severe slashing is intended to make cheating negative-EV while keeping verification cost at O(0.05n).
+
+   **Status caveat**: the re-execution half of this argument is not
+   implemented (the audit verdict is a committee vote), the committee is
+   the validator set, and the bond/slash/audit-rate inequality the
+   "negative-EV" claim depends on is neither stated nor enforced anywhere.
+   See docs/FLPOW_SECURITY.md — the remediation design makes an audit cost
+   ~0.6% of a round, which is what lets the audit rate rise enough for the
+   economics to actually close.
 
 ---
 
