@@ -2005,12 +2005,52 @@ class SubstrateRPCClient:
         for _ in range(attempts):
             try:
                 return self._submit_call_once(call, keypair=keypair, sudo=sudo)
+            except InclusionTimeout as exc:
+                last_exc = exc
+                # Ambiguous: ask the node's transaction pool. Our extrinsic
+                # still pending means it is alive and WILL execute —
+                # resubmitting would run the call twice (a duplicate
+                # commitment, a second task, a second bond). Gone from the
+                # pool means it was dropped or replaced, and only a rebuilt
+                # extrinsic can land. When the pool cannot be read, assume
+                # the dangerous case and stop.
+                if self._extrinsic_still_pending(exc.extrinsic_hash) is not False:
+                    raise
             except ConnectionError as exc:
                 last_exc = exc
                 if not _submission_retryable(exc):
                     raise
         assert last_exc is not None  # attempts >= 1
         raise last_exc
+
+    def _extrinsic_still_pending(self, extrinsic_hash: str) -> bool | None:
+        """Is ``extrinsic_hash`` still in the node's transaction pool?
+
+        ``True`` = alive (never resubmit), ``False`` = gone (safe to rebuild),
+        ``None`` = could not tell (treated as alive by callers)."""
+        try:
+            pending = self._retry_rpc(
+                "author_pendingExtrinsics",
+                lambda: self._substrate.rpc_request("author_pendingExtrinsics", []),
+            )
+        except Exception:  # noqa: BLE001 - unknown pool state is not "gone"
+            return None
+        result = (pending or {}).get("result")
+        if result is None:
+            return None
+        target = _normalize_extrinsic_hash(extrinsic_hash)
+        for raw in result:
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                data = bytes(raw)
+            else:
+                text = str(raw)
+                try:
+                    data = bytes.fromhex(text[2:] if text.startswith("0x") else text)
+                except ValueError:
+                    continue
+            if "0x" + hashlib.blake2b(data, digest_size=32).hexdigest() == target:
+                return True
+        return False
 
     def _submit_call_once(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
         signing_keypair = keypair
@@ -2066,7 +2106,14 @@ class SubstrateRPCClient:
             # Reset nonce cache so the next attempt re-fetches from chain.
             with self._nonce_lock:
                 self._cached_nonces.pop(signing_keypair.ss58_address, None)
-            raise ConnectionError(f"Extrinsic submission failed: {exc}") from exc
+            message = f"Extrinsic submission failed: {exc}"
+            if _INCLUSION_TIMEOUT_MARKER in str(exc).lower():
+                # Carry the hash: only the pool can say whether resubmitting
+                # this call is safe (see `_submit_call`).
+                raise InclusionTimeout(
+                    message, getattr(exc, "extrinsic_hash", "") or _timed_out_hash(exc)
+                ) from exc
+            raise ConnectionError(message) from exc
 
     def _assert_block_success(self, block_hash: str, extrinsic_hash: str) -> None:
         """Assert OUR extrinsic dispatched successfully in ``block_hash``.
@@ -2144,18 +2191,61 @@ class SubstrateRPCClient:
                 "get_chain_head",
                 lambda: self._substrate.get_chain_head(),
             )
-            # Deliberately RE-scan the current head each poll (no seen-set):
-            # a block whose events were not yet readable on the first look
-            # must be checked again, and re-checking is two cheap RPCs.
+            # Walk BACK from the head to the pre-submission head, checking
+            # every block on the way. Polling the instantaneous head alone
+            # missed the including block whenever two blocks were produced
+            # within one poll interval (or the node was mid-reorg) — the
+            # extrinsic had executed, but this call raised TimeoutError and
+            # the caller resubmitted it.
             if block_hash != previous_head:
                 try:
-                    self._assert_block_success(block_hash, extrinsic_hash)
-                    return
-                except LookupError:
-                    pass  # not (yet) in this block — keep scanning
+                    if self._scan_back_for_extrinsic(
+                        head=block_hash,
+                        stop_at=previous_head,
+                        extrinsic_hash=extrinsic_hash,
+                    ):
+                        return
+                except ConnectionError:
+                    pass  # transient RPC trouble — keep scanning
             time.sleep(interval)
 
         raise TimeoutError(f"Timed out waiting for extrinsic {extrinsic_hash} inclusion")
+
+    def _scan_back_for_extrinsic(
+        self,
+        *,
+        head: str,
+        stop_at: str,
+        extrinsic_hash: str,
+        max_blocks: int = 64,
+    ) -> bool:
+        """Walk parents from ``head`` down to (excluding) ``stop_at`` looking
+        for ``extrinsic_hash``. Returns True when the extrinsic was found and
+        dispatched successfully; a failed dispatch raises, as it does in
+        `_assert_block_success`. Bounded so a long stall cannot turn into an
+        unbounded RPC walk."""
+        cursor = head
+        for _ in range(max_blocks):
+            if not cursor or cursor == stop_at:
+                return False
+            try:
+                self._assert_block_success(cursor, extrinsic_hash)
+                return True
+            except LookupError:
+                pass  # not in this block — keep walking back
+            block = self._retry_rpc(
+                "chain_getBlock",
+                lambda block_hash=cursor: self._substrate.rpc_request(
+                    "chain_getBlock", [block_hash]
+                ),
+            )
+            parent = None
+            try:
+                parent = block["result"]["block"]["header"]["parentHash"]
+            except (KeyError, TypeError, IndexError):
+                return False
+            cursor = parent
+        return False
 
     def _query_value(
         self,
@@ -2431,12 +2521,41 @@ def _verification_profile_value(value: Any) -> str:
 #: (inclusion timeout, outdated, priority) and identical-bytes resubmission
 #: bans. A dispatch failure ("failed in block", sudo Err) means the call
 #: RAN and was rejected — retrying would re-execute it.
+# Failures where the extrinsic PROVABLY never executed: the pool rejected it
+# outright, so rebuilding with a fresh nonce is safe.
+#
+# An inclusion TIMEOUT is deliberately absent here — it is ambiguous and
+# handled separately in `_submit_call`. Timing out only means we stopped
+# looking: a same-nonce competitor may have replaced our transaction (retry
+# is then the only way to land, the live-found case this retry exists for),
+# or the chain may simply be slow and our still-pending immortal extrinsic
+# about to execute (retry then DOUBLE-executes a non-idempotent call).
+# `_extrinsic_still_pending` asks the node's transaction pool which it is.
 _RETRYABLE_SUBMISSION_MARKERS = (
-    "timed out waiting for extrinsic",
     "temporarily banned",
     "priority is too low",
     "transaction is outdated",
 )
+
+_INCLUSION_TIMEOUT_MARKER = "timed out waiting for extrinsic"
+
+
+def _timed_out_hash(exc: Exception) -> str:
+    """Best-effort extrinsic hash out of a TimeoutError message
+    ("Timed out waiting for extrinsic 0x... inclusion")."""
+    for token in str(exc).split():
+        if token.startswith("0x"):
+            return token
+    return ""
+
+
+class InclusionTimeout(ConnectionError):
+    """Inclusion wait expired. Carries the submitted extrinsic hash so the
+    caller can ask the pool whether resubmitting is safe."""
+
+    def __init__(self, message: str, extrinsic_hash: str) -> None:
+        super().__init__(message)
+        self.extrinsic_hash = extrinsic_hash
 
 
 def _submission_retryable(exc: Exception) -> bool:

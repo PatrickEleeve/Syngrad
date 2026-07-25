@@ -1,5 +1,7 @@
 import threading
 
+import hashlib
+
 import pytest
 
 from flchain_fl.chain_client import (
@@ -363,11 +365,15 @@ def test_submit_call_rebuilds_with_fresh_nonce_after_inclusion_timeout():
     # Shared-signer regression (found live): a same-nonce competitor from
     # another daemon replaces our transaction in the pool; the inclusion
     # wait times out and only a REBUILT extrinsic with a fresh nonce can
-    # land. Deterministic dispatch failures must NOT be retried.
+    # land. The pool confirms our extrinsic is GONE, which is what makes
+    # the rebuild safe.
+    from flchain_fl.chain_client import InclusionTimeout
+
     client = _make_test_client(_FlakySubstrate())
     outcomes = [
-        ConnectionError(
-            "Extrinsic submission failed: Timed out waiting for extrinsic 0xaa inclusion"
+        InclusionTimeout(
+            "Extrinsic submission failed: Timed out waiting for extrinsic 0xaa inclusion",
+            "0xaa",
         ),
         "0x" + "aa" * 32,
     ]
@@ -381,8 +387,56 @@ def test_submit_call_rebuilds_with_fresh_nonce_after_inclusion_timeout():
         return outcome
 
     client._submit_call_once = fake_once
+    client._extrinsic_still_pending = lambda _hash: False  # dropped/replaced
     assert client._submit_call({"module": "X"}, keypair=client._signer) == "0x" + "aa" * 32
     assert len(calls) == 2  # first attempt timed out, second landed
+
+
+def test_submit_call_does_not_resubmit_while_the_extrinsic_is_still_pending():
+    # Regression: an inclusion timeout was treated as "never executed" and
+    # always retried. A congested-but-healthy chain keeps our immortal
+    # extrinsic in the pool, so the retry executed the SAME non-idempotent
+    # call a second time (DuplicateCommitment, a duplicate task, a second
+    # bond). The pool is the arbiter: still pending -> never resubmit.
+    from flchain_fl.chain_client import InclusionTimeout
+
+    client = _make_test_client(_FlakySubstrate())
+    calls = []
+
+    def fake_once(call, *, keypair, sudo=False):
+        calls.append(call)
+        raise InclusionTimeout(
+            "Extrinsic submission failed: Timed out waiting for extrinsic 0xaa inclusion",
+            "0xaa",
+        )
+
+    client._submit_call_once = fake_once
+    client._extrinsic_still_pending = lambda _hash: True  # alive in the pool
+    with pytest.raises(ConnectionError, match="Timed out"):
+        client._submit_call({"module": "X"}, keypair=client._signer)
+    assert len(calls) == 1
+
+    # An UNREADABLE pool is treated as the dangerous case, never retried.
+    calls.clear()
+    client._extrinsic_still_pending = lambda _hash: None
+    with pytest.raises(ConnectionError, match="Timed out"):
+        client._submit_call({"module": "X"}, keypair=client._signer)
+    assert len(calls) == 1
+
+
+def test_pending_extrinsics_lookup_matches_by_hash():
+    from flchain_fl.chain_client import SubstrateRPCClient
+
+    client = SubstrateRPCClient.__new__(SubstrateRPCClient)
+    raw = b"\x04\x05\x06"
+    digest = "0x" + hashlib.blake2b(raw, digest_size=32).hexdigest()
+    pending = {"result": ["0x" + raw.hex()]}
+    client._retry_rpc = lambda _label, call: call()
+    client._substrate = type(
+        "_S", (), {"rpc_request": staticmethod(lambda _m, _p: pending)}
+    )()
+    assert client._extrinsic_still_pending(digest) is True
+    assert client._extrinsic_still_pending("0x" + "ff" * 32) is False
 
 
 def test_submit_call_never_retries_executed_dispatch_failures():
@@ -602,3 +656,64 @@ def test_describe_dispatch_error_falls_back_on_decode_surprises():
     assert _describe_dispatch_error(substrate, raw) == str(raw)
     # Non-module errors (BadOrigin etc.) pass through untouched.
     assert _describe_dispatch_error(substrate, "BadOrigin") == "BadOrigin"
+
+
+def test_inclusion_timeout_is_not_retryable():
+    # Regression: "timed out waiting for extrinsic" was in the retryable
+    # set, but an inclusion timeout only means we stopped LOOKING — the
+    # signed (immortal-era) extrinsic stays valid in the pool and routinely
+    # lands afterwards, so resubmitting with a fresh nonce double-executed
+    # non-idempotent calls (submit_commitment, create_task, bond_aggregator).
+    from flchain_fl.chain_client import _submission_retryable
+
+    assert not _submission_retryable(
+        ConnectionError("Extrinsic submission failed: Timed out waiting for "
+                        "extrinsic 0xabc inclusion")
+    )
+    # Pool rejections DID provably never execute — still retried.
+    assert _submission_retryable(ConnectionError("Transaction is temporarily banned"))
+    assert _submission_retryable(ConnectionError("Priority is too low"))
+    assert _submission_retryable(ConnectionError("Transaction is outdated"))
+    # A dispatch failure means it executed and was rejected: never retried.
+    assert not _submission_retryable(
+        ConnectionError("failed in block 0x1 (DuplicateCommitment)")
+    )
+
+
+def test_inclusion_scan_walks_back_over_skipped_blocks():
+    # Regression: the waiter only inspected the instantaneous head, so an
+    # extrinsic included in a block that was no longer head by the next poll
+    # was never observed — the call raised TimeoutError even though it had
+    # executed.
+    from flchain_fl.chain_client import SubstrateRPCClient
+
+    client = SubstrateRPCClient.__new__(SubstrateRPCClient)
+    parents = {"h3": "h2", "h2": "h1", "h1": "h0"}
+    checked: list[str] = []
+
+    def _assert_block_success(block_hash, extrinsic_hash):
+        checked.append(block_hash)
+        if block_hash != "h1":  # the extrinsic landed two blocks back
+            raise LookupError("not here")
+
+    def _retry_rpc(_label, call):
+        return call()
+
+    client._assert_block_success = _assert_block_success
+    client._retry_rpc = _retry_rpc
+    client._substrate = type(
+        "_S",
+        (),
+        {
+            "rpc_request": staticmethod(
+                lambda _method, params: {
+                    "result": {"block": {"header": {"parentHash": parents[params[0]]}}}
+                }
+            )
+        },
+    )()
+
+    assert client._scan_back_for_extrinsic(
+        head="h3", stop_at="h0", extrinsic_hash="0xabc"
+    )
+    assert checked == ["h3", "h2", "h1"]

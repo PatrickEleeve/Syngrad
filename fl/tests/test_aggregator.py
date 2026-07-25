@@ -534,6 +534,79 @@ def test_resolve_shard_fold_legacy_whole_vector_paths():
     )
 
 
+def test_dropout_demotion_is_scoped_to_the_shard_group(monkeypatch):
+    # Regression: _demote_unrecoverable_survivors_locked compared every
+    # survivor against the FULL cross-group dropped set. Since masking (and
+    # therefore the precommitted unmask hashes) is same-group only, one
+    # straggler in group 1 demoted every group-0 survivor, cascaded through
+    # the rest and emptied the survivor set — any dropout stalled a
+    # multi-shard-group round forever.
+    pytest.importorskip("grpc")
+    monkeypatch.setenv("FLCHAIN_SHARD_RANGES", "1")
+    service = AggregatorWorkerService()
+    members = {"w-a0": 0, "w-b0": 0, "w-c1": 1, "w-d1": 1}
+    for worker_id, shard in members.items():
+        _register(service, worker_id, 1, shard=shard)
+    workers = service._workers_by_epoch[1]
+    key = (0, 1)
+    # Everyone precommitted hashes for their OWN group's peers only.
+    service._v2_stream_hashes_by_round[key] = {
+        "w-a0": {"w-b0": b"h"},
+        "w-b0": {"w-a0": b"h"},
+        "w-c1": {"w-d1": b"h"},
+    }
+
+    # w-d1 (group 1) drops out.
+    survivors = service._demote_unrecoverable_survivors_locked(
+        key, {"w-a0", "w-b0", "w-c1"}, {"w-d1"}, workers=workers
+    )
+
+    # Group 0 is untouched; w-c1 survives because it holds w-d1's hash.
+    assert survivors == {"w-a0", "w-b0", "w-c1"}
+
+    # A same-group survivor WITHOUT the dropped peer's hash is still demoted.
+    service._v2_stream_hashes_by_round[key]["w-c1"] = {}
+    survivors = service._demote_unrecoverable_survivors_locked(
+        key, {"w-a0", "w-b0", "w-c1"}, {"w-d1"}, workers=workers
+    )
+    assert survivors == {"w-a0", "w-b0"}
+
+
+def test_receipt_context_refresher_binds_receipts_to_the_live_round():
+    # Regression: set_receipt_context was called by NO shipped daemon, so
+    # production receipts were signed with (round_id=0, attempt=0) and the
+    # on-chain SelectiveOmission challenge they exist to support could never
+    # verify. The aggregator now polls the chain for the live round itself.
+    pytest.importorskip("grpc")
+    from flchain_fl.aggregator import ReceiptContextRefresher
+
+    service = AggregatorWorkerService()
+    _register(service, "w-1", 1, shard=0)
+
+    class _Chain:
+        def __init__(self):
+            self.calls = []
+
+        def get_round(self, task_id, *, shard_index=0):
+            self.calls.append((task_id, shard_index))
+            return {"round_id": 7, "attempt": 3, "phase": "SeedFinalized"}
+
+    chain = _Chain()
+    refresher = ReceiptContextRefresher(service, chain, shards=[0])
+    assert refresher.refresh_once() == 1
+    assert chain.calls == [(0, 0)]
+    assert service._receipt_context[(0, 0)] == (7, 3)
+
+    # A chain that has no round yet leaves the table alone (no bogus 0,0).
+    class _NoRound:
+        def get_round(self, task_id, *, shard_index=0):
+            return None
+
+    service._receipt_context.clear()
+    assert ReceiptContextRefresher(service, _NoRound(), shards=[0]).refresh_once() == 0
+    assert service._receipt_context == {}
+
+
 def test_masking_peers_scoped_to_shard_group(monkeypatch):
     # Per-shard phase 2 (docs/PER_SHARD_ROUNDS.md): with shard ranges on,
     # a worker only ever SEES its own shard group's peers/keys, so pairwise

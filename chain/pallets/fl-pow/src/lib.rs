@@ -553,6 +553,11 @@ pub mod pallet {
         /// cranking them here would run the task epoch ahead of the live
         /// round and strand it (spec 18; observed live before the gate).
         EpochAdvanceProfileMismatch,
+        /// Spec 23: the submitter holds a (persistent) task assignment but is
+        /// no longer a REGISTERED worker — `deregister_worker` dropped its
+        /// capabilities and the unbonding path releases its bond, so it has
+        /// no stake left to slash. Re-register to keep submitting.
+        WorkerNotRegistered,
     }
 
     #[pallet::genesis_config]
@@ -675,6 +680,17 @@ pub mod pallet {
                     assignment.worker_id == who && assignment.shard_index == commitment.shard_index
                 });
             ensure!(assigned, Error::<T>::WorkerNotAssigned);
+            // Assignment membership alone is not enough: task assignments are
+            // computed once and persist for the task's lifetime, while
+            // `deregister_worker` (+ `claim_unbonded_worker` after the
+            // unbonding delay) releases the bond without touching them. A
+            // deregistered account would otherwise keep submitting — and keep
+            // earning — with ZERO stake at risk, which is exactly the
+            // slash-evasion A2 set out to close. Require a live registration.
+            ensure!(
+                flchain_task_registry::WorkerCapabilities::<T>::contains_key(&who),
+                Error::<T>::WorkerNotRegistered
+            );
             let params = TaskPublicParams::<T>::get(commitment.task_id)
                 .ok_or(Error::<T>::PublicParamsMissing)?;
             // A production-style chain enables the on-chain DP budget.  Such

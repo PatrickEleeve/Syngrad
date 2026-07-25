@@ -2072,6 +2072,28 @@ def _aggregator_unavailable(exc: Exception) -> bool:
     return isinstance(exc, TimeoutError)
 
 
+def _aggregator_registration_lost(exc: Exception) -> bool:
+    """Whether the failure says the aggregator no longer knows this worker.
+
+    A restarted aggregator keeps its endpoint but loses its in-memory
+    per-epoch registration table, and answers every subsequent leg with
+    FAILED_PRECONDITION "worker is not registered for epoch". The endpoint is
+    healthy, so failover is wrong; the correct response is to re-register."""
+    try:
+        import grpc
+    except ImportError:
+        return False
+    if not isinstance(exc, grpc.RpcError):
+        return False
+    code = exc.code() if callable(getattr(exc, "code", None)) else None
+    if code is not grpc.StatusCode.FAILED_PRECONDITION:
+        return False
+    details = ""
+    if callable(getattr(exc, "details", None)):
+        details = (exc.details() or "").lower()
+    return "not registered" in details
+
+
 def _resolve_chain_leader_endpoint(chain_client: Any, task_id: int) -> str | None:
     """The current round leader's advertised endpoint, or ``None``."""
     if not hasattr(chain_client, "get_aggregator_endpoint"):
@@ -2931,6 +2953,27 @@ def main() -> int:
                         )
                         aggregator_url = next_url
                         registered_epoch = None  # re-register on the new target
+                elif _aggregator_registration_lost(exc):
+                    # The endpoint is UP but has forgotten us: an aggregator
+                    # process restart drops its in-memory per-epoch
+                    # registration, and every later leg then fails
+                    # FAILED_PRECONDITION "not registered for epoch". That is
+                    # neither retryable nor endpoint-down, so without this
+                    # branch `registered_epoch` stayed == epoch and the
+                    # re-registration path could never run again — the whole
+                    # fleet livelocked on a single restarted aggregator until
+                    # every worker was restarted by hand.
+                    registered_epoch = None
+                    print(
+                        json.dumps(
+                            {
+                                "event": "aggregator_registration_lost",
+                                "epoch": epoch,
+                                "url": aggregator_url,
+                            }
+                        ),
+                        flush=True,
+                    )
                 round_watchdog.disarm()
                 time.sleep(max(round_interval_seconds, 3.0))
                 continue

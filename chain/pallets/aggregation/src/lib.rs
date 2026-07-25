@@ -424,31 +424,51 @@ pub mod pallet {
         BoundedVec<(ShardIndex, RoundId), T::MaxTaskShards>,
     >;
 
-    /// Shards that opened a round during the task's CURRENT training epoch
-    /// (per-shard rounds, spec 21). Registered by `open_round`; the epoch
-    /// barrier in `do_finalize_round` waits for every listed shard to
-    /// finalize before advancing `task.epoch`, then clears the list.
+    /// Shards expected to finalize a round for a given training epoch — the
+    /// epoch barrier's expectation side (per-shard rounds, spec 21; keyed by
+    /// `(task, epoch)` since spec 23).
+    ///
+    /// Populated two ways: `open_round` registers its shard under the task's
+    /// CURRENT epoch, and barrier completion CARRIES FORWARD the set that
+    /// just finalized into the next epoch. The carry-forward is what makes
+    /// the barrier sound: without it, a shard that opened and finalized the
+    /// next epoch's round before its siblings had even opened theirs would
+    /// find itself the only registered shard and complete the barrier alone,
+    /// advancing `task.epoch` past an epoch the other shards never
+    /// contributed to (silent cross-epoch reward mis-bucketing).
+    ///
+    /// Liveness note: a shard that permanently stops producing rounds
+    /// therefore holds its task's epoch back. That is inherent to an
+    /// all-shards barrier — shard membership is fixed by the task's shard
+    /// assignments, so a live task's shards do not come and go — and it
+    /// fails visibly (the epoch stops advancing) rather than silently
+    /// mis-accounting.
     #[pallet::storage]
     #[pallet::getter(fn epoch_active_shards)]
-    pub type EpochActiveShards<T: Config> = StorageMap<
+    pub type EpochActiveShards<T: Config> = StorageDoubleMap<
         _,
         Blake2_128Concat,
         TaskId,
+        Blake2_128Concat,
+        u32,
         BoundedVec<ShardIndex, T::MaxTaskShards>,
         ValueQuery,
     >;
 
-    /// Shard rounds that finalized during the task's CURRENT training
-    /// epoch — the barrier's progress side, carrying each shard's finalized
-    /// `round_id` so barrier completion can index the WHOLE epoch into
-    /// [`FinalizedEpochRounds`] (spec 22). Cleared together with
-    /// [`EpochActiveShards`] when the epoch advances.
+    /// Shard rounds that finalized for a given training epoch — the
+    /// barrier's progress side, carrying each shard's finalized `round_id`
+    /// so barrier completion can index the WHOLE epoch into
+    /// [`FinalizedEpochRounds`] (spec 22). Keyed by `(task, epoch)` since
+    /// spec 23 and removed together with [`EpochActiveShards`] for that
+    /// epoch when the barrier completes.
     #[pallet::storage]
     #[pallet::getter(fn epoch_shard_progress)]
-    pub type EpochShardProgress<T: Config> = StorageMap<
+    pub type EpochShardProgress<T: Config> = StorageDoubleMap<
         _,
         Blake2_128Concat,
         TaskId,
+        Blake2_128Concat,
+        u32,
         BoundedVec<(ShardIndex, RoundId), T::MaxTaskShards>,
         ValueQuery,
     >;
@@ -936,6 +956,11 @@ pub mod pallet {
         /// More distinct shards opened rounds this epoch than
         /// `MaxTaskShards` can track (spec 21 epoch barrier).
         TooManyActiveShards,
+        /// Spec 23: this shard already finalized the current training
+        /// epoch's round and the all-shards barrier is still waiting on a
+        /// sibling shard, so its next round cannot open yet. Transient —
+        /// the crank succeeds once the barrier completes.
+        EpochBarrierPending,
     }
 
     #[pallet::call]
@@ -1481,12 +1506,22 @@ pub mod pallet {
             }
 
             // Terminal phase: open the next round once the cadence interval
-            // has elapsed.
+            // has elapsed AND this task's epoch barrier has cleared.
             let ended_at = state.ended_at.unwrap_or(state.phase_deadline);
             let interval: BlockNumberFor<T> = Self::round_interval_blocks(task_id).saturated_into();
             ensure!(
                 now >= ended_at.saturating_add(interval),
                 Error::<T>::IntervalNotElapsed
+            );
+            // Spec 23: a shard may not start its next round while the
+            // current epoch's all-shards barrier is still waiting on a
+            // sibling. Without this gate a fast shard runs a full round
+            // ahead, and its finalization lands against the wrong training
+            // epoch — the aggregate is still correct, but the epoch's
+            // reward bucket and loss index are not.
+            ensure!(
+                !Self::epoch_barrier_pending(task_id, shard_index),
+                Error::<T>::EpochBarrierPending
             );
             let next_round = state
                 .round_id
@@ -2350,6 +2385,26 @@ pub mod pallet {
             Some(values[(values.len() - 1) / 2])
         }
 
+        /// Is `shard_index` held back by the task's epoch barrier?
+        ///
+        /// True when the shard already recorded progress for the task's
+        /// current training epoch but at least one expected sibling shard
+        /// has not — i.e. opening this shard's next round would run it a
+        /// full round ahead of the barrier (spec 23).
+        pub fn epoch_barrier_pending(task_id: TaskId, shard_index: ShardIndex) -> bool {
+            let Some(epoch) = flchain_task_registry::Pallet::<T>::tasks(task_id).map(|t| t.epoch)
+            else {
+                return false;
+            };
+            let progress = EpochShardProgress::<T>::get(task_id, epoch);
+            if !progress.iter().any(|(shard, _)| *shard == shard_index) {
+                return false;
+            }
+            EpochActiveShards::<T>::get(task_id, epoch)
+                .iter()
+                .any(|shard| !progress.iter().any(|(done, _)| done == shard))
+        }
+
         /// Effective `target_round_interval_blocks` for a task.
         pub fn round_interval_blocks(task_id: TaskId) -> u32 {
             RoundInterval::<T>::get(task_id)
@@ -2545,48 +2600,68 @@ pub mod pallet {
             let (round_id, attempt) = (state.round_id, state.attempt);
             Rounds::<T>::insert(task_id, shard_index, state);
 
-            // All-shards epoch barrier (spec 21). A shard that finalized
-            // without a registered active set (defensive; every open_round
-            // registers) counts itself as the only active shard — mirroring
-            // the in-memory `active = epoch_active_shards.get(task, {shard})`.
-            let active = {
-                let registered = EpochActiveShards::<T>::get(task_id);
-                if registered.is_empty() {
-                    sp_std::vec![shard_index]
-                } else {
-                    registered.into_inner()
+            // All-shards epoch barrier (spec 21; keyed by (task, epoch)
+            // since spec 23). The barrier bookkeeping lives under the epoch
+            // this round aggregated, so a shard that races ahead cannot
+            // consume a later epoch's expectation set. A task that vanished
+            // mid-round has no epoch to account against — finalize the
+            // aggregate anyway and skip the barrier.
+            if let Some(epoch) = task_epoch {
+                // A shard that finalized without a registered active set
+                // (defensive; every open_round registers) counts itself as
+                // the only active shard.
+                let active = {
+                    let registered = EpochActiveShards::<T>::get(task_id, epoch);
+                    if registered.is_empty() {
+                        sp_std::vec![shard_index]
+                    } else {
+                        registered.into_inner()
+                    }
+                };
+                let mut progress = EpochShardProgress::<T>::get(task_id, epoch);
+                if !progress.iter().any(|(shard, _)| *shard == shard_index) {
+                    progress
+                        .try_push((shard_index, round_id))
+                        .map_err(|_| Error::<T>::TooManyActiveShards)?;
                 }
-            };
-            let mut progress = EpochShardProgress::<T>::get(task_id);
-            if !progress.iter().any(|(shard, _)| *shard == shard_index) {
-                progress
-                    .try_push((shard_index, round_id))
-                    .map_err(|_| Error::<T>::TooManyActiveShards)?;
-            }
-            if active
-                .iter()
-                .all(|shard| progress.iter().any(|(done, _)| done == shard))
-            {
-                // Barrier complete: every active shard finalized. Advance
-                // the training epoch (best-effort: a task completed
-                // mid-round must not block finalization of the aggregate
-                // that was produced) and reset the barrier for the next
-                // epoch. The FULL per-shard round list is indexed under the
-                // epoch so rewards can aggregate loss deltas across shards
-                // (spec 22).
-                if let Some(epoch) = task_epoch {
+                if active
+                    .iter()
+                    .all(|shard| progress.iter().any(|(done, _)| done == shard))
+                {
+                    // Barrier complete: every active shard finalized.
+                    // Advance the training epoch (best-effort) and hand the
+                    // finalized shard set forward as the NEXT epoch's
+                    // expectation set, so no shard can complete that
+                    // barrier on its own. The FULL per-shard round list is
+                    // indexed under the epoch so rewards can aggregate loss
+                    // deltas across shards (spec 22).
                     FinalizedEpochRounds::<T>::insert(task_id, epoch, progress.clone());
                     Self::deposit_event(Event::EpochBarrierCompleted {
                         task_id,
                         epoch,
                         shards: active.len() as u32,
                     });
+                    let mut carry: BoundedVec<ShardIndex, T::MaxTaskShards> = Default::default();
+                    for (shard, _) in progress.iter() {
+                        carry
+                            .try_push(*shard)
+                            .map_err(|_| Error::<T>::TooManyActiveShards)?;
+                    }
+                    EpochActiveShards::<T>::remove(task_id, epoch);
+                    EpochShardProgress::<T>::remove(task_id, epoch);
+                    let _ =
+                        flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id);
+                    // Seed the next epoch only once the advance is known —
+                    // re-read rather than assuming epoch + 1.
+                    if let Some(next) = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                        .map(|task| task.epoch)
+                        .filter(|next| *next != epoch)
+                    {
+                        EpochActiveShards::<T>::insert(task_id, next, carry);
+                    }
+                } else {
+                    EpochShardProgress::<T>::insert(task_id, epoch, progress);
                 }
-                EpochActiveShards::<T>::remove(task_id);
-                EpochShardProgress::<T>::remove(task_id);
-                let _ = flchain_task_registry::Pallet::<T>::advance_task_epoch_unchecked(task_id);
-            } else {
-                EpochShardProgress::<T>::insert(task_id, progress);
             }
 
             Self::deposit_event(Event::RoundFinalized {
@@ -2650,8 +2725,11 @@ pub mod pallet {
             );
             let leader = Self::round_leader(task_id, shard_index, round_id, attempt)
                 .ok_or(Error::<T>::NoAggregators)?;
-            // Epoch barrier registration (spec 21).
-            EpochActiveShards::<T>::try_mutate(task_id, |active| -> DispatchResult {
+            // Epoch barrier registration (spec 21; keyed by (task, epoch)
+            // since spec 23 — a round always accounts to the epoch it opens
+            // in, never to whatever epoch happens to be current when it
+            // finalizes).
+            EpochActiveShards::<T>::try_mutate(task_id, task.epoch, |active| -> DispatchResult {
                 if !active.contains(&shard_index) {
                     active
                         .try_push(shard_index)

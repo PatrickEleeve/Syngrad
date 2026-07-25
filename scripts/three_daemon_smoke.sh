@@ -379,6 +379,12 @@ for index, signer_uri in enumerate(signers, start=1):
             f"streaming smoke FAILED: worker-{index} persisted no receipts "
             "(streaming acks carried none?)"
         )
+    if all(int(r.round_id) == 0 and int(r.attempt) == 0 for r in receipts):
+        raise SystemExit(
+            f"streaming smoke FAILED: worker-{index} receipts are all bound to "
+            "round (0, 0) — the aggregator never learned the live round, so "
+            "an on-chain selective-omission challenge could never verify"
+        )
     for receipt in receipts:
         signer_pub = bytes.fromhex(receipt.signer)
         if signer_pub != bytes(aggregator.public_key):

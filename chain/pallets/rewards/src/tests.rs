@@ -436,6 +436,122 @@ fn observer_counts_audit_passes_and_failures() {
 }
 
 #[test]
+fn late_audit_failure_slashes_after_the_epoch_already_settled() {
+    // Spec 23 regression: settlement is a permissionless crank, so a worker
+    // can settle its epoch one block after submitting and have the audit
+    // verdict land afterwards. Before the fix `on_audit_resolved` only wrote
+    // EpochAuditFailures, which nothing read once the epoch was settled —
+    // the AuditFailure slash was simply skipped.
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        let paid = Rewards::reward_balances(7);
+        assert!(paid > 0, "worker should have been paid before the audit");
+        let reputation_before = Rewards::reputation_scores(7);
+        assert_eq!(Rewards::slash_count(7), 0);
+
+        // The audit resolves LATE, after settlement removed the contribution.
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(
+            Rewards::reward_balances(7) < paid,
+            "late audit failure must claw back the unclaimed reward ledger"
+        );
+        assert!(Rewards::reputation_scores(7) < reputation_before);
+        // An audit that resolves BEFORE settlement keeps the old path: the
+        // flag is set and settlement does the slashing (no double penalty).
+        assert_eq!(Rewards::slash_count(7), 1);
+    });
+}
+
+#[test]
+fn settlement_watermark_is_per_epoch_not_global() {
+    // Spec 23 regression: task training epochs are independent counters, so
+    // the old global monotonic LastSettledEpoch treated every epoch below
+    // the highest-ever-settled as done — permanently stranding a newly
+    // created task's contributions whose escrow was already burned.
+    new_test_ext().execute_with(|| {
+        let mature = create_funded_task(100_000);
+        note_commitment(mature, 50, 10, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            50,
+            8,
+        ));
+        assert!(Rewards::reward_balances(10) > 0);
+        assert!(Rewards::settled_epoch(50));
+
+        // A fresh task starts at epoch 1 — well below the settled epoch 50.
+        let fresh = create_funded_task(100_000);
+        note_commitment(fresh, 1, 20, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert!(
+            Rewards::reward_balances(20) > 0,
+            "the new task's epoch-1 workers must still be payable"
+        );
+        // Re-settling a settled epoch remains a no-op.
+        let paid = Rewards::reward_balances(20);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::reward_balances(20), paid);
+    });
+}
+
+#[test]
+fn legacy_sketch_report_cannot_clobber_chain_verified_status() {
+    // Spec 23 regression: bonding an aggregator is permissionless, so the
+    // legacy V2.0 report must not be able to downgrade a chain-verified
+    // worker into a slash (nor whitewash a failed one).
+    new_test_ext().execute_with(|| {
+        const AGGREGATOR: u64 = 99;
+        assert_ok!(TaskRegistry::bond_aggregator(
+            RuntimeOrigin::signed(AGGREGATOR),
+            None
+        ));
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 10, 0, 256, 90, true);
+        mark_round_finalized(task, 1);
+        Rewards::note_epoch_sketch_verified(1, &10);
+
+        assert_noop!(
+            Rewards::record_epoch_sketch_status(
+                RuntimeOrigin::signed(AGGREGATOR),
+                1,
+                10,
+                SketchVerificationStatus::SketchMismatch,
+            ),
+            crate::Error::<Test>::SketchStatusChainVerified,
+        );
+        assert_eq!(
+            Rewards::epoch_sketch_status(1, 10),
+            Some(SketchVerificationStatus::Verified)
+        );
+
+        // Legacy V2.0 workers (no chain verification) stay reportable.
+        assert_ok!(Rewards::record_epoch_sketch_status(
+            RuntimeOrigin::signed(AGGREGATOR),
+            1,
+            20,
+            SketchVerificationStatus::SketchMismatch,
+        ));
+    });
+}
+
+#[test]
 fn settlement_reads_round_loss_from_provider() {
     new_test_ext().execute_with(|| {
         // Two V2 workers on two tasks in the same epoch; only task A has a

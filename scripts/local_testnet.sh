@@ -179,7 +179,13 @@ start_aggregator() {
 
   (
     cd "$ROOT_DIR"
+    # CHAIN_RPC_URL lets the aggregator keep its signed submission receipts
+    # bound to the LIVE round (round_id/attempt); without it every receipt
+    # is signed with (0, 0) and cannot back an on-chain selective-omission
+    # challenge.
     nohup env AGGREGATOR_HOST=127.0.0.1 AGGREGATOR_PORT="$AGGREGATOR_PORT" \
+      CHAIN_RPC_URL="${CHAIN_RPC_URL:-$NODE_RPC_WS_URL}" \
+      AGGREGATOR_SHARDS="${AGGREGATOR_SHARDS:-0}" \
       "$PYTHON_BIN" -m flchain_fl.aggregator \
       >"$(log_file aggregator)" 2>&1 &
     echo $! >"$(pid_file aggregator)"

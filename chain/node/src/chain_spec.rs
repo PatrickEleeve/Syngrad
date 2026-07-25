@@ -260,6 +260,14 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
             "aggregation": {
                 "allowUnattestedFinalize": false,
             },
+            // A2 (docs/PRODUCTION_READINESS.md): a NONZERO unbonding delay is
+            // what keeps a cheater's bond slashable until the probabilistic
+            // audit resolves. The runtime default is 0 (instant unreserve),
+            // so omitting this re-opened the exact escape A2 closed — 14 days
+            // at 6s blocks, matching production-genesis-patch.json.
+            "taskRegistry": {
+                "unbondingDelayBlocks": 201_600,
+            },
         }));
 
     if let Some(boot_nodes) = public_testnet_boot_nodes()? {
