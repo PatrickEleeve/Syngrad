@@ -134,7 +134,21 @@ changes an interface listed here must update this file in the same commit.**
   interoperate. NOTE: this is the first slice of a multi-slice train that
   WILL break storage layout (P1/P2a/P2b/P4 append fields to
   `GradientCommitmentData`, `AuditSelectionData` and `ContributionScore`);
-  the whole train shares this single spec bump and one testnet reset)
+  the whole train shares this single spec bump and one testnet reset).
+  P1a — the audit-verifier registry: task-registry gained the
+  `VERIFIER_RESERVE_ID` (`flverify`) named reserve, `VerifierBonds` /
+  `VerifierList` / `PendingVerifierUnbonds` storage, the `MinVerifierBond` /
+  `MaxVerifiers` Config constants, NEW calls `bond_verifier` (idx 14),
+  `unbond_verifier` (idx 15), `claim_unbonded_verifier` (idx 16), appended
+  `VerifierBonded`/`VerifierUnbonding`/`VerifierUnbonded`/`VerifierSlashed`
+  events and `VerifierAlreadyBonded`/`NotBondedVerifier`/`TooManyVerifiers`
+  errors, plus `Pallet::slash_verifier_bond`. Task-registry call indices 8
+  and 9 stay RETIRED and were not reused. Unlike the worker/aggregator
+  paths, `unbond_verifier` ALWAYS parks the bond in
+  `PendingVerifierUnbonds` and keeps `VerifierBonds` until the claim, even
+  when `UnbondingDelay` is 0 (the runtime default): a zero-delay release
+  branch would make skipping an audit reveal free. New items only —
+  nothing existing changes layout
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).

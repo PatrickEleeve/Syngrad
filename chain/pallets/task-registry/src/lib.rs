@@ -38,6 +38,10 @@ pub const WORKER_RESERVE_ID: [u8; 8] = *b"flworker";
 /// aggregate, censorship, withholding). Bond custody stays here because the
 /// rewards pallet also gates on [`AggregatorBonds`].
 pub const AGGREGATOR_RESERVE_ID: [u8; 8] = *b"flaggreg";
+/// Named reserve for the AUDIT VERIFIER bond (P1 of docs/FLPOW_SECURITY.md).
+/// Separate from the aggregator and worker reserves so a verifier's stake is
+/// slashable for its verification duty alone.
+pub const VERIFIER_RESERVE_ID: [u8; 8] = *b"flverify";
 
 /// Maximum length (bytes) of a bonded aggregator's advertised endpoint
 /// (plain URL string for now; libp2p rendezvous is future work — see
@@ -82,7 +86,8 @@ pub mod pallet {
     use super::{
         AGGREGATOR_RESERVE_ID, CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData,
         ShardAssignmentOf, SketchConfig, TASK_RESERVE_ID, TaskId, TaskStatus, TrainingTaskOf,
-        VerificationProfile, WORKER_RESERVE_ID, WorkerCapabilityOf, assign_shards,
+        VERIFIER_RESERVE_ID, VerificationProfile, WORKER_RESERVE_ID, WorkerCapabilityOf,
+        assign_shards,
     };
     use sp_runtime::traits::{SaturatedConversion, Saturating, Zero};
 
@@ -160,6 +165,15 @@ pub mod pallet {
         /// registry.
         #[pallet::constant]
         type MaxAggregators: Get<u32>;
+
+        /// Minimum bond an audit verifier must reserve under
+        /// [`VERIFIER_RESERVE_ID`] (P1 of docs/FLPOW_SECURITY.md).
+        #[pallet::constant]
+        type MinVerifierBond: Get<super::BalanceOf<Self>>;
+
+        /// Maximum number of bonded verifiers in the sampling pool.
+        #[pallet::constant]
+        type MaxVerifiers: Get<u32>;
 
         /// DEPRECATED (M2): leader-timeout rotation moved to the
         /// flchain-aggregation pallet (`crank_round` bumps the round attempt,
@@ -267,6 +281,36 @@ pub mod pallet {
     #[pallet::getter(fn unbonding_delay_blocks)]
     pub type UnbondingDelay<T: Config> =
         StorageValue<_, BlockNumberFor<T>, ValueQuery, DefaultUnbondingDelay<T>>;
+
+    /// Verifiers that have reserved the [`VERIFIER_RESERVE_ID`] bond and may
+    /// therefore be drawn onto an audit committee (P1 of
+    /// docs/FLPOW_SECURITY.md). Value is the reserved amount.
+    ///
+    /// A verifier is deliberately NOT required to be a block producer: the
+    /// whole point of the registry is that the committee deciding audits is
+    /// not the same set that produces blocks.
+    #[pallet::storage]
+    #[pallet::getter(fn verifier_bonds)]
+    pub type VerifierBonds<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, super::BalanceOf<T>>;
+
+    /// Ordered registry of bonded verifiers, used for deterministic VRF
+    /// sampling of a per-audit committee.
+    #[pallet::storage]
+    #[pallet::getter(fn verifier_list)]
+    pub type VerifierList<T: Config> =
+        StorageValue<_, BoundedVec<T::AccountId, T::MaxVerifiers>, ValueQuery>;
+
+    /// Verifiers waiting out the unbonding delay. Unlike the worker and
+    /// aggregator paths, `unbond_verifier` ALWAYS parks here — even when the
+    /// configured delay is zero — because `VerifierBonds` is what
+    /// `slash_verifier_bond` needs to still be present at draw time. With the
+    /// runtime default of `UnbondingDelay = 0` a "release immediately" branch
+    /// would make skipping a reveal completely free.
+    #[pallet::storage]
+    #[pallet::getter(fn pending_verifier_unbond)]
+    pub type PendingVerifierUnbonds<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>>;
 
     /// Block at which each evicted aggregator was removed from the
     /// leader-election registry (spec 23).
@@ -389,6 +433,28 @@ pub mod pallet {
         AggregatorEndpointSet {
             account: T::AccountId,
         },
+        /// P1: an account bonded as an audit verifier.
+        VerifierBonded {
+            account: T::AccountId,
+            amount: super::BalanceOf<T>,
+        },
+        /// P1: a verifier left the pool; the bond stays reserved (and
+        /// slashable) until `claim_unbonded_verifier` after the delay.
+        VerifierUnbonding {
+            account: T::AccountId,
+            release_at: BlockNumberFor<T>,
+        },
+        /// P1: a matured verifier unbond was released.
+        VerifierUnbonded {
+            account: T::AccountId,
+            amount: super::BalanceOf<T>,
+        },
+        /// P1: part of a verifier's bond was slashed (missed reveal, or a
+        /// verdict overturned on challenge).
+        VerifierSlashed {
+            account: T::AccountId,
+            amount: super::BalanceOf<T>,
+        },
         /// Part of an aggregator's `AGGREGATOR_RESERVE_ID` bond was slashed
         /// (proven misbehaviour reported by the aggregation pallet).
         AggregatorBondSlashed {
@@ -480,6 +546,12 @@ pub mod pallet {
         /// Spec 23: an evicted aggregator may not re-enter leader election
         /// until `UnbondingDelay` blocks have elapsed since the eviction.
         EvictionCooldownActive,
+        /// P1: the account already holds a verifier bond.
+        VerifierAlreadyBonded,
+        /// P1: the account is not a bonded verifier.
+        NotBondedVerifier,
+        /// P1: the verifier pool is full (`MaxVerifiers`).
+        TooManyVerifiers,
     }
 
     #[pallet::call]
@@ -881,6 +953,112 @@ pub mod pallet {
             Ok(())
         }
 
+        /// Reserve the audit-verifier bond, joining the sampling pool from
+        /// which per-audit committees are drawn (P1 of
+        /// docs/FLPOW_SECURITY.md).
+        ///
+        /// Deliberately open to any account with the bond: independence from
+        /// the block-producing set is the entire point. Being a validator
+        /// neither grants nor blocks verifier status.
+        #[pallet::call_index(14)]
+        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        pub fn bond_verifier(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            // A verifier waiting out its unbond may re-bond, cancelling it.
+            let rebonding = PendingVerifierUnbonds::<T>::take(&who).is_some();
+            ensure!(
+                rebonding || !VerifierBonds::<T>::contains_key(&who),
+                Error::<T>::VerifierAlreadyBonded
+            );
+
+            let bond = T::MinVerifierBond::get();
+            let held = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&VERIFIER_RESERVE_ID, &who);
+            if held < bond {
+                <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
+                    &VERIFIER_RESERVE_ID,
+                    &who,
+                    bond.saturating_sub(held),
+                )
+                .map_err(|_| Error::<T>::InsufficientBond)?;
+            }
+            VerifierList::<T>::try_mutate(|list| -> DispatchResult {
+                if !list.contains(&who) {
+                    list.try_push(who.clone())
+                        .map_err(|_| Error::<T>::TooManyVerifiers)?;
+                }
+                Ok(())
+            })?;
+            VerifierBonds::<T>::insert(&who, bond);
+            Self::deposit_event(Event::VerifierBonded {
+                account: who,
+                amount: bond,
+            });
+            Ok(())
+        }
+
+        /// Leave the verifier pool. The bond stays RESERVED (and slashable)
+        /// until `claim_unbonded_verifier`.
+        ///
+        /// Unlike the worker/aggregator paths this ALWAYS parks the bond,
+        /// even when `UnbondingDelay` is zero — which it is on the runtime
+        /// default and in every mock. A zero-delay "release now" branch would
+        /// remove `VerifierBonds` immediately, after which the missed-reveal
+        /// slash finds nothing to slash and skipping a reveal is free.
+        #[pallet::call_index(15)]
+        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        pub fn unbond_verifier(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(
+                VerifierBonds::<T>::contains_key(&who),
+                Error::<T>::NotBondedVerifier
+            );
+            ensure!(
+                !PendingVerifierUnbonds::<T>::contains_key(&who),
+                Error::<T>::UnbondAlreadyPending
+            );
+            VerifierList::<T>::mutate(|list| {
+                if let Some(index) = list.iter().position(|entry| entry == &who) {
+                    list.remove(index);
+                }
+            });
+            let release_at = frame_system::Pallet::<T>::block_number()
+                .saturating_add(UnbondingDelay::<T>::get());
+            PendingVerifierUnbonds::<T>::insert(&who, release_at);
+            Self::deposit_event(Event::VerifierUnbonding {
+                account: who,
+                release_at,
+            });
+            Ok(())
+        }
+
+        /// Release a matured verifier unbond.
+        #[pallet::call_index(16)]
+        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        pub fn claim_unbonded_verifier(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let release_at =
+                PendingVerifierUnbonds::<T>::get(&who).ok_or(Error::<T>::NoPendingUnbond)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= release_at,
+                Error::<T>::UnbondingDelayActive
+            );
+            PendingVerifierUnbonds::<T>::remove(&who);
+            VerifierBonds::<T>::remove(&who);
+            let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&VERIFIER_RESERVE_ID, &who);
+            let _ = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::unreserve_named(&VERIFIER_RESERVE_ID, &who, reserved);
+            Self::deposit_event(Event::VerifierUnbonded {
+                account: who,
+                amount: reserved,
+            });
+            Ok(())
+        }
+
         /// Reserve the aggregator bond, enabling this account to post round
         /// records (Phase A of docs/AGGREGATOR_DECENTRALIZATION.md).
         ///
@@ -1044,6 +1222,41 @@ pub mod pallet {
                 remaining,
             });
             actual
+        }
+
+        /// Slash `bps` of a verifier's bond (P1: missed reveal, or a verdict
+        /// overturned on challenge). Returns the amount actually slashed.
+        ///
+        /// Works while the verifier is still bonded OR waiting out its
+        /// unbond — `unbond_verifier` deliberately keeps `VerifierBonds`
+        /// until the claim precisely so this stays reachable.
+        pub fn slash_verifier_bond(who: &T::AccountId, bps: u32) -> super::BalanceOf<T> {
+            if VerifierBonds::<T>::get(who).is_none() {
+                return Zero::zero();
+            }
+            let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&VERIFIER_RESERVE_ID, who);
+            if reserved.is_zero() || bps == 0 {
+                return Zero::zero();
+            }
+            let fraction = sp_runtime::Perbill::from_rational(bps.min(10_000), 10_000u32);
+            let amount = fraction * reserved;
+            if amount.is_zero() {
+                return Zero::zero();
+            }
+            let (_imbalance, _remainder) =
+                <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::slash_reserved_named(
+                    &VERIFIER_RESERVE_ID,
+                    who,
+                    amount,
+                );
+            VerifierBonds::<T>::insert(who, reserved.saturating_sub(amount));
+            Self::deposit_event(Event::VerifierSlashed {
+                account: who.clone(),
+                amount,
+            });
+            amount
         }
 
         /// Update a worker's chain-maintained reliability score from an

@@ -38,6 +38,8 @@ impl pallet_balances::Config for Test {
 }
 
 impl crate::Config for Test {
+    type MinVerifierBond = ConstU128<1_000>;
+    type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<32>;
     type MaxCrtPrimes = ConstU32<8>;
     type MaxAssignmentsPerTask = ConstU32<8>;
@@ -1213,5 +1215,65 @@ fn zero_delay_aggregator_unbond_releases_immediately() {
         assert_eq!(named_aggregator_reserve(9), 0);
         assert!(!crate::AggregatorBonds::<Test>::contains_key(9));
         assert!(crate::PendingAggregatorUnbonds::<Test>::get(9).is_none());
+    });
+}
+
+#[test]
+fn verifier_bond_stays_slashable_through_a_zero_delay_unbond() {
+    // P1 (docs/FLPOW_SECURITY.md) blocker B4: UnbondingDelay is 0 on the
+    // runtime default and in every mock. A "release immediately" branch would
+    // drop VerifierBonds at unbond time, after which the missed-reveal slash
+    // finds nothing — skipping a reveal would be free. unbond_verifier
+    // therefore ALWAYS parks the bond until the claim.
+    new_test_ext().execute_with(|| {
+        const VERIFIER: u64 = 42;
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)));
+        assert!(TaskRegistry::verifier_bonds(VERIFIER).is_some());
+        assert_eq!(TaskRegistry::verifier_list().to_vec(), vec![VERIFIER]);
+
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
+            VERIFIER
+        )));
+        // Out of the sampling pool immediately...
+        assert!(TaskRegistry::verifier_list().is_empty());
+        // ...but the bond is still there, and still slashable.
+        assert!(TaskRegistry::verifier_bonds(VERIFIER).is_some());
+        let slashed = TaskRegistry::slash_verifier_bond(&VERIFIER, 2_000);
+        assert!(slashed > 0, "a parked verifier bond must remain slashable");
+
+        // The claim releases whatever slashing left.
+        assert_ok!(TaskRegistry::claim_unbonded_verifier(
+            RuntimeOrigin::signed(VERIFIER)
+        ));
+        assert!(TaskRegistry::verifier_bonds(VERIFIER).is_none());
+        // Slashing an unbonded account is a no-op, not a panic.
+        assert_eq!(TaskRegistry::slash_verifier_bond(&VERIFIER, 2_000), 0);
+    });
+}
+
+#[test]
+fn verifier_registry_is_independent_of_block_producers() {
+    // The entire point of P1: bonding as a verifier neither requires nor
+    // implies any role in block production, and re-bonding cancels a pending
+    // unbond without double-reserving.
+    new_test_ext().execute_with(|| {
+        const VERIFIER: u64 = 43;
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)));
+        assert_noop!(
+            TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)),
+            crate::Error::<Test>::VerifierAlreadyBonded
+        );
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
+            VERIFIER
+        )));
+        // Re-bonding cancels the unbond and restores the pool entry.
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)));
+        assert!(TaskRegistry::pending_verifier_unbond(VERIFIER).is_none());
+        assert_eq!(TaskRegistry::verifier_list().to_vec(), vec![VERIFIER]);
+
+        assert_noop!(
+            TaskRegistry::unbond_verifier(RuntimeOrigin::signed(99)),
+            crate::Error::<Test>::NotBondedVerifier
+        );
     });
 }

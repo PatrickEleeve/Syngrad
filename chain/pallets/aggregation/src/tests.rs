@@ -38,6 +38,8 @@ impl pallet_balances::Config for Test {
 }
 
 impl pallet_task_registry::Config for Test {
+    type MinVerifierBond = ConstU128<1_000>;
+    type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<32>;
     type MaxCrtPrimes = ConstU32<8>;
     type MaxAssignmentsPerTask = ConstU32<8>;

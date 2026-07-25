@@ -315,6 +315,11 @@ impl pallet_task_registry::Config for Runtime {
     // worker rewards are drawn from it, so tasks fund the rewards they emit.
     type MinTaskRewardBudget = ConstU128<10_000>;
     type MaxAggregators = ConstU32<16>;
+    // P1 (docs/FLPOW_SECURITY.md): the audit-verifier pool. Deliberately
+    // independent of the block-producing set — that independence IS the
+    // property P1 exists to deliver.
+    type MinVerifierBond = ConstU128<1_000>;
+    type MaxVerifiers = ConstU32<64>;
     // DEPRECATED (M2): rotation moved to the aggregation pallet's
     // PhaseTimeoutBlocks; kept only for Config source-compatibility.
     type RoundLeaderTimeoutBlocks = ConstU32<40>;

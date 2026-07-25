@@ -6,6 +6,28 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL-PoW Layer-4 train, P1a: the audit-verifier registry (spec 24)
+
+First half of P1 (docs/FLPOW_SECURITY.md S3.1): a bonded verifier pool that
+is **independent of the block-producing set**, which is the property the
+whole phase exists to deliver — today `DposAuditCommittee` reads
+`Dpos::active_delegates()`, so the same 2/3 that produce blocks decide
+audits.
+
+* task-registry: `VERIFIER_RESERVE_ID` named reserve, `VerifierBonds` /
+  `VerifierList` / `PendingVerifierUnbonds`, `bond_verifier` (14) /
+  `unbond_verifier` (15) / `claim_unbonded_verifier` (16), and
+  `slash_verifier_bond` for the missed-reveal and overturned-verdict
+  penalties P1b will apply. Bonding is open to any account with the bond:
+  being a validator neither grants nor blocks verifier status.
+* **`unbond_verifier` always parks the bond**, even at
+  `UnbondingDelay = 0` — which is the runtime default and the value in
+  every mock. This is blocker B4 from the implementation review: a
+  zero-delay "release now" branch (the pattern the worker and aggregator
+  paths use) would drop `VerifierBonds` at unbond time, after which
+  `slash_verifier_bond` finds nothing and skipping a reveal costs nothing.
+  Regression-tested.
+
 ### FL-PoW Layer-4 train, Slice 0: audit-path hardening (spec 24)
 
 First code slice of docs/FLPOW_SECURITY.md. Carved out of P1/P2b/P4 during

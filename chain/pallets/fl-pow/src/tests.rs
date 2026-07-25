@@ -2,7 +2,7 @@ use crate as flchain_fl_pow;
 
 use frame_support::{
     BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl, parameter_types,
-    traits::{ConstBool, ConstU16, ConstU32, ConstU64},
+    traits::{ConstBool, ConstU16, ConstU32, ConstU64, ConstU128},
 };
 use sp_runtime::{BuildStorage, Perbill, traits::SaturatedConversion};
 
@@ -60,6 +60,8 @@ impl pallet_balances::Config for Test {
 }
 
 impl flchain_task_registry::Config for Test {
+    type MinVerifierBond = ConstU128<1_000>;
+    type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
