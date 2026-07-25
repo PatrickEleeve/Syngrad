@@ -174,6 +174,8 @@ class RoundVerifier:
             chain = ShardScopedChain(chain, int(shard_index))
         self._shard_index = int(shard_index)
         self._chain = chain
+        # Lazily-read task shard count (spec-23 window check).
+        self._num_shards: int | None = None
         self._task_id = int(task_id)
         # M6: independent DA store (VERIFIER_DA_URL / VERIFIER_DA_DIR).
         # When configured, an unverifiable DA layer forces an abstention.
@@ -600,7 +602,49 @@ class RoundVerifier:
         # window-confinement invariant on windowed payloads.
         if int(getattr(checkpoint, "shard_index", 0)) != self._shard_index:
             return None
+        # ...but confinement is only enforced on payloads that DECLARE a
+        # window, so a shard round could publish an unwindowed (or
+        # foreign-range) checkpoint and move coordinates belonging to other
+        # shards — precisely the guarantee docs/PER_SHARD_ROUNDS.md claims
+        # verifiers uphold. Require the window, and require it to be THIS
+        # shard's slice.
+        if self._shard_index and not self._window_is_this_shards(checkpoint):
+            return None
         return checkpoint
+
+    def _window_is_this_shards(self, checkpoint: Any) -> bool:
+        """Does a shard round's checkpoint declare ITS OWN coordinate window?
+
+        The slice width is derived from the checkpoint's own
+        ``vector_length`` and the task's shard count; the last shard's window
+        may be shorter (the tail is clamped, not padded)."""
+        length = int(getattr(checkpoint, "window_length", 0) or 0)
+        offset = int(getattr(checkpoint, "window_offset", 0) or 0)
+        vector_length = int(getattr(checkpoint, "vector_length", 0) or 0)
+        if length <= 0 or offset < 0 or (vector_length and offset + length > vector_length):
+            return False
+        num_shards = self._task_num_shards()
+        if not num_shards or not vector_length:
+            # Cannot derive the expected slice — a declared, in-range window
+            # is the strongest check available.
+            return True
+        slice_width = -(-vector_length // num_shards)  # ceil
+        expected_offset = self._shard_index * slice_width
+        expected_length = min(slice_width, max(0, vector_length - expected_offset))
+        return offset == expected_offset and length == expected_length
+
+    def _task_num_shards(self) -> int:
+        """The task's shard count from chain state (0 when unavailable)."""
+        if self._num_shards is None:
+            self._num_shards = 0
+            getter = getattr(self._chain, "get_task", None)
+            if callable(getter):
+                try:
+                    task = getter(self._task_id) or {}
+                    self._num_shards = int(task.get("num_shards", 0) or 0)
+                except Exception:  # noqa: BLE001 - best effort, never blocks
+                    self._num_shards = 0
+        return self._num_shards
 
     def run_once(self) -> VerifierVerdict | None:
         """One idempotent pass: check the round and submit the vote (at most

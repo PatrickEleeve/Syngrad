@@ -3,7 +3,7 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **22** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **23** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -86,7 +86,30 @@ changes an interface listed here must update this file in the same commit.**
   index (the key goes with the last entry). Storage-layout change only —
   no call-index/extrinsic/event changes; nothing in the Python client
   decodes the changed values, so the client minimum stays spec 21 —
-  testnet reset, no migration)
+  testnet reset, no migration,
+  23 = audit remediation (no call-index or extrinsic-argument changes;
+  storage layout + validation only). Aggregation: `EpochActiveShards` /
+  `EpochShardProgress` became DoubleMaps keyed `(task, epoch)` and barrier
+  completion carries the finalized shard set forward as the next epoch's
+  expectation set; `crank_round` gained the appended `EpochBarrierPending`
+  error (a shard may not open its next round while a sibling still owes
+  the current epoch). fl-pow: `submit_commitment` additionally requires a
+  live `WorkerCapabilities` registration (appended `WorkerNotRegistered`
+  error) and drops of VRF-selected audits emit the appended `AuditDropped`
+  event. Rewards: NEW `SettledEpochs` (per-epoch settlement marker,
+  replacing the global monotonic `LastSettledEpoch` gate — that value
+  remains as informational telemetry) and `EpochSketchChainVerified`
+  (chain-written V2.1 statuses, which `record_epoch_sketch_status` now
+  refuses to overwrite — appended `SketchStatusChainVerified` error); a
+  late audit failure whose contribution already settled now applies the
+  AuditFailure slash directly; the reputation input is converted from
+  Perbill parts to bps. Task-registry: NEW `EvictedAggregators` +
+  appended `EvictionCooldownActive` error (an evicted aggregator waits out
+  `UnbondingDelay` before re-listing). DPoS: `withdraw_unbonded` releases
+  `min(reserved, matured)` instead of requiring an exact unreserve.
+  Genesis: `--chain testnet` now sets `taskRegistry.unbondingDelayBlocks`
+  (checked in CI by `scripts/check_prod_spec.py`). Testnet reset, no
+  migration; Python client minimum stays spec 21)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).

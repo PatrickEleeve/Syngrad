@@ -99,7 +99,10 @@ def derive_opening_seed(round_seed: bytes, round_ctx_hash: bytes) -> bytes:
 
     ``sha256(OPENING_SEED_DOMAIN ‖ round_seed(32) ‖ round_ctx_hash(32))``
     where ``round_ctx_hash`` is the aggregation pallet's `RoundContext::hash`
-    computed with ``shard_id = 0`` (the opening domain is task-level)."""
+    for the ROUND'S OWN shard (``round_context(task_id, shard_index)``,
+    spec 21) — since per-shard rounds each shard derives its own opening
+    coordinates, so a hardcoded ``shard_id = 0`` would select the wrong
+    coordinates for every shard-N round."""
     if len(round_seed) != 32:
         raise ValueError("round_seed must be 32 bytes")
     if len(round_ctx_hash) != 32:

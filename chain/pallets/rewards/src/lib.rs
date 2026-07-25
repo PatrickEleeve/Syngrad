@@ -800,7 +800,13 @@ pub mod pallet {
                     *balance = balance.saturating_add(reward);
                 });
 
-                let contribution_score = weight_parts;
+                // `weight_parts` is Perbill PARTS (0..1_000_000_000) but
+                // `update_reputation` scores on the MAX_REPUTATION (10_000
+                // bps) scale and clamps its input — feeding parts straight
+                // in saturated the score for every contributor above
+                // 0.001%, so reputation carried no signal at all. Convert
+                // parts -> bps (1e9 -> 1e4) first.
+                let contribution_score = weight_parts / 100_000;
                 let current = Self::reputation_scores(&account).max(DEFAULT_REPUTATION);
                 let updated = update_reputation(current, contribution_score, false);
                 ReputationScores::<T>::insert(&account, updated.min(MAX_REPUTATION));

@@ -18,9 +18,16 @@ PUBLIC_DEV_KEY_URIS = frozenset({"//Alice", "//Bob", "//Charlie", "//Dave", "//E
 def _validate_signer_uri(label: str, value: str) -> None:
     if not value:
         raise RuntimeError(f"{label} is required for Substrate RPC signing")
-    if value in PUBLIC_DEV_KEY_URIS and os.getenv("CHAIN_ALLOW_DEV_KEYS", "0") != "1":
+    # ANY bare `//path` URI is derived from the well-known PUBLIC substrate
+    # dev phrase — not just the six named accounts. `//Alice//stash`,
+    # `//prod-signer` and friends are equally public, and the old
+    # exact-match list waved them through into production.
+    is_dev_derivation = value.startswith("//") or value in PUBLIC_DEV_KEY_URIS
+    if is_dev_derivation and os.getenv("CHAIN_ALLOW_DEV_KEYS", "0") != "1":
         raise RuntimeError(
-            f"{label} uses a public dev key; set CHAIN_ALLOW_DEV_KEYS=1 only for local tests"
+            f"{label} is a public dev-phrase derivation ({value!r}); production "
+            "signers must use a mnemonic/seed URI. Set CHAIN_ALLOW_DEV_KEYS=1 "
+            "only for local tests"
         )
 
 

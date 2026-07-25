@@ -132,11 +132,19 @@ def test_verification_profile_normalization_accepts_proto_and_runtime_names():
 
 def test_validate_signer_uri_rejects_public_dev_keys_unless_explicitly_allowed(monkeypatch):
     monkeypatch.delenv("CHAIN_ALLOW_DEV_KEYS", raising=False)
-    with pytest.raises(RuntimeError, match="public dev key"):
+    with pytest.raises(RuntimeError, match="public dev-phrase derivation"):
         _validate_signer_uri("CHAIN_SIGNER_URI", "//Alice")
+
+    # Regression: the gate matched six exact strings, but EVERY bare `//x`
+    # URI derives from the same public substrate dev phrase — these were
+    # waved straight through into production.
+    for uri in ("//Alice//stash", "//prod-signer", "//0", "//validator-1"):
+        with pytest.raises(RuntimeError, match="public dev-phrase derivation"):
+            _validate_signer_uri("CHAIN_SIGNER_URI", uri)
 
     monkeypatch.setenv("CHAIN_ALLOW_DEV_KEYS", "1")
     _validate_signer_uri("CHAIN_SIGNER_URI", "//Alice")
+    _validate_signer_uri("CHAIN_SIGNER_URI", "//Alice//stash")
 
 
 def test_validate_signer_uri_rejects_empty_values():

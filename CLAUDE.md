@@ -50,7 +50,7 @@ flchain/
 │   │   ├── src/
 │   │   │   ├── main.rs
 │   │   │   ├── cli.rs
-│   │   │   ├── service.rs             # Service builder (manual-seal today; DPoS authoring planned)
+│   │   │   ├── service.rs             # Service builder (Aura over DPoS-elected authorities + GRANDPA; manual-seal for dev)
 │   │   │   ├── rpc.rs                 # Custom RPC endpoints
 │   │   │   └── chain_spec.rs          # Genesis config (testnet / devnet)
 │   │   └── Cargo.toml
@@ -516,7 +516,10 @@ pub fn adjust_difficulty(
     actual_round_time_ms: u64,
     target_round_time_ms: u64,  // 30_000
 ) -> u32 {
-    let ratio = actual_round_time_ms as f64 / target_round_time_ms as f64;
+    // target/actual, NOT actual/target: rounds FASTER than target mean the
+    // network has spare capacity, so k goes UP (more useful work per round).
+    // (Matches chain/pallets/fl-pow/src/difficulty.rs.)
+    let ratio = target_round_time_ms as f64 / actual_round_time_ms as f64;
 
     // Clamp adjustment to ±25% per epoch to prevent oscillation
     let clamped_ratio = ratio.clamp(0.75, 1.25);

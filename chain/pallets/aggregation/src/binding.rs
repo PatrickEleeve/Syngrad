@@ -17,7 +17,10 @@
 //!   (`even → H(cur ‖ sib)`, `odd → H(sib ‖ cur)`, `index /= 2`).
 //! * **Opening seed**:
 //!   `sha256("flchain-v2.1-opening-seed" ‖ round_seed(32) ‖ round_ctx_hash(32))`
-//!   where `round_ctx_hash = RoundContext::hash()` with `shard_id = 0`.
+//!   where `round_ctx_hash = RoundContext::hash()` of the ROUND'S OWN shard
+//!   (`round_context(task_id, shard_index)`, spec 21) — NOT `shard_id = 0`.
+//!   Each shard round selects its own opening coordinates; deriving with a
+//!   hardcoded shard 0 makes every shard-N opening fail verification.
 //! * **Signed coordinates** (identical to the off-chain V2 derivation):
 //!   `digest_k = sha256("flchain-v2-sketch-coordinate" ‖ seed ‖ k(u64 BE))`,
 //!   `index = u64::from_be(digest_k[0..8]) % vector_len`, duplicates skipped,

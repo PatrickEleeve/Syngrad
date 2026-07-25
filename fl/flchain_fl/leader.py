@@ -128,6 +128,14 @@ class RoundLeader:
         #: next checkpoint's round_delta); recovered from the DA store on
         #: restart (``_recover_previous_delta``).
         self._previous_delta: list[float] | None = None
+        #: Baseline proposed but not yet known-finalized, keyed by the
+        #: (round_id, attempt) that proposed it. Promoted to
+        #: ``_previous_delta`` only once that attempt is observed
+        #: Finalized/Settled — a CHALLENGED or timed-out attempt must not
+        #: move the baseline, or the re-proposal (and every later round)
+        #: publishes a round_delta measured from an aggregate the chain
+        #: rejected.
+        self._pending_delta: tuple[tuple[int, int], list[float]] | None = None
 
     def run_once(self) -> dict[str, Any] | None:
         """One idempotent pass; returns a loggable event dict when a
@@ -135,6 +143,7 @@ class RoundLeader:
         state = self._chain.get_round(self._task_id)
         if not state:
             return None  # the operator's permissionless crank opens rounds
+        self._promote_pending_delta(state)
         me = getattr(self._chain, "account_id", None)
         leader = state.get("leader")
         if me is not None and leader is not None and not _same_account(leader, me):
@@ -246,8 +255,15 @@ class RoundLeader:
             slice_length = int(_field(anchor, "vector_length", 0) or 0)
             if bool(_field(anchor, "shard_ranges", False)) and slice_length > 0:
                 offset = self._shard_index * slice_length
-                if offset + slice_length <= len(accumulated):
-                    window = (offset, slice_length)
+                # CLAMP the tail instead of dropping it: the worker slices
+                # with a uniform width and a short (not padded) last shard,
+                # so when the full vector length is not a multiple of the
+                # slice width the last shard's window ran past the end and
+                # was silently dropped — publishing an UNWINDOWED checkpoint
+                # for exactly the shard whose confinement matters most.
+                length = min(slice_length, max(0, len(accumulated) - offset))
+                if length > 0:
+                    window = (offset, length)
             checkpoint = build_round_checkpoint(
                 task_id=self._task_id,
                 epoch=epoch,
@@ -299,11 +315,15 @@ class RoundLeader:
             checkpoint_cid=checkpoint_cid,
             da_manifest_hash=da_manifest_hash,
         )
-        # Only advance the delta baseline once the proposal actually landed:
-        # a failed propose retries next pass and must re-derive the SAME
-        # round_delta.
+        # Only advance the delta baseline once the proposal actually landed
+        # AND the chain finalized it: a failed propose retries next pass and
+        # must re-derive the SAME round_delta, and a challenged/timed-out
+        # attempt must not move the baseline at all (see _promote_pending).
         if accumulated is not None:
-            self._previous_delta = [float(x) for x in accumulated]
+            self._pending_delta = (
+                (int(round_id), int(attempt)),
+                [float(x) for x in accumulated],
+            )
         self._ops_report.increment("leader_rounds_proposed")
         event = self._event("leader_proposed", round_id, attempt, epoch)
         event["participants"] = len(participants)
@@ -347,6 +367,58 @@ class RoundLeader:
                 expected.add(account)
         return expected
 
+    def _recover_from_chunks(self, keys: list[str]) -> list[float]:
+        """Reassemble a chunked previous-round checkpoint (parts in cid
+        order, the same reassembly the verifier performs). Returns the
+        accumulated delta, or ``[]`` when nothing usable is stored."""
+        from .da_checkpoint import RoundCheckpoint
+
+        parts = sorted(key for key in keys if "/checkpoint.json.part-" in key)
+        if not parts:
+            return []
+
+        def _attempt_of(key: str) -> int:
+            try:
+                return int(key.split("attempt-")[1].split("/")[0])
+            except (IndexError, ValueError):
+                return 0
+
+        latest_attempt = max(_attempt_of(key) for key in parts)
+        payload = b"".join(
+            self._store.get(key)
+            for key in parts
+            if _attempt_of(key) == latest_attempt
+        )
+        try:
+            checkpoint = RoundCheckpoint.from_json(payload)
+        except Exception:  # noqa: BLE001 - a corrupt store must not wedge the leader
+            return []
+        return [float(x) for x in (checkpoint.accumulated_delta or [])]
+
+    def _promote_pending_delta(self, state: dict[str, Any]) -> None:
+        """Adopt a proposed baseline once its attempt is known finalized.
+
+        Discards it when the chain moved past that attempt WITHOUT
+        finalizing it (challenge / timeout / leader rotation), so the next
+        proposal re-derives its round_delta from the last ACCEPTED
+        aggregate."""
+        if self._pending_delta is None:
+            return
+        (pending_round, pending_attempt), delta = self._pending_delta
+        round_id = int(state.get("round_id", 0))
+        attempt = int(state.get("attempt", 0))
+        phase = state.get("phase")
+        if (round_id, attempt) == (pending_round, pending_attempt):
+            if phase in ("Finalized", "Settled"):
+                self._previous_delta = delta
+                self._pending_delta = None
+            return
+        # A later round only exists because the pending one finalized; a
+        # later ATTEMPT of the same round means the pending one did not.
+        if round_id > pending_round:
+            self._previous_delta = delta
+        self._pending_delta = None
+
     def _recover_previous_delta(self, round_id: int) -> list[float]:
         """Restart recovery: read the PREVIOUS round's published checkpoint
         from our own DA store so the next round_delta stays post − pre even
@@ -358,13 +430,14 @@ class RoundLeader:
         shard_segment = f"shard-{self._shard_index}/" if self._shard_index else ""
         prefix = f"da/task-{self._task_id}/{shard_segment}round-{round_id - 1}/"
         try:
-            keys = [
-                key
-                for key in self._store.list_keys(prefix)
-                if key.endswith("/checkpoint.json")
-            ]
+            all_keys = list(self._store.list_keys(prefix))
+            keys = [key for key in all_keys if key.endswith("/checkpoint.json")]
             if not keys:
-                return []
+                # Chunked rounds store ONLY checkpoint.json.part-NNNN
+                # objects, so a restart after a large round found nothing
+                # and started from a zero baseline — making the next
+                # published round_delta the whole accumulated history.
+                return self._recover_from_chunks(all_keys)
 
             def _attempt_of(key: str) -> int:
                 try:

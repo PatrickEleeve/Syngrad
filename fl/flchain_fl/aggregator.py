@@ -1614,8 +1614,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # group, so unmasking runs per group; workers never masked (and never
         # reveal) across groups. Legacy single-group rounds keep one group.
         if self._shard_partitioned():
+            # Take the LOWEST available chunk index, not literally chunk 0:
+            # survivors always have a complete run, but a DROPPED worker may
+            # have uploaded only a later chunk, and indexing [0] raised an
+            # unhandled KeyError that wedged finalization for the round.
             group_of = {
-                worker_id: int(chunks_by_worker[worker_id][0]["shard_index"])
+                worker_id: int(
+                    chunks_by_worker[worker_id][min(chunks_by_worker[worker_id])][
+                        "shard_index"
+                    ]
+                )
                 for worker_id in sorted(survivors) + sorted(dropped)
                 if chunks_by_worker.get(worker_id)
             }
