@@ -172,7 +172,7 @@ def test_verifier_loss_delta_stub_returns_none_and_reports_when_overridden():
     _propose(client2, 0, sketch_hash)
 
     class EvaluatingVerifier(RoundVerifier):
-        def evaluate_loss_delta(self):
+        def evaluate_loss_delta(self, expect=None):
             return (750, b"\x77" * 32)
 
     verifier2 = EvaluatingVerifier(client2, 0)

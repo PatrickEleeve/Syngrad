@@ -77,6 +77,13 @@ Groups remain NOT required** (research upgrade).
 
 ## B. Production-required measurement & validation (not new features)
 
+### B0. Audit remediation (DONE)
+A nine-dimension review of the chain, privacy crate, Python stack, scripts
+and docs produced 45 findings (11 high). All actionable items are fixed and
+regression-tested — see the CHANGELOG entries for spec 23. Nothing from
+that audit remains open; what follows is the pre-existing B1/B2 work, which
+needs target hardware and real machines rather than code.
+
 ### B1. On-hardware weight benchmarks
 fl-pow and aggregation dispatch weights are hand-tuned conservative
 over-estimates (safe direction, throughput-costing). Before mainnet,

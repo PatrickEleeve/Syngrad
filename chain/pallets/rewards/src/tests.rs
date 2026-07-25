@@ -436,6 +436,53 @@ fn observer_counts_audit_passes_and_failures() {
 }
 
 #[test]
+fn splitting_settlement_batches_cannot_pay_more_than_the_full_batch() {
+    // Spec 23 regression: ContributionWeights normalize WITHIN a batch, so a
+    // singleton batch always weighted to 1.0 and paid the worker its full
+    // base entitlement with NO quality multiplier. Settlement is a
+    // permissionless crank, so a poorly-performing worker could simply
+    // settle itself alone. The per-worker quality cap removes the incentive.
+    let paid_together = new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 10, 0, 256, 90, false);
+        note_commitment(task, 1, 20, 0, 256, 90, false);
+        // Worker 10 failed audits; worker 20 passed.
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &20, true);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        Rewards::reward_balances(10)
+    });
+
+    let paid_alone = new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 10, 0, 256, 90, false);
+        note_commitment(task, 1, 20, 0, 256, 90, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &20, true);
+        // The SAME epoch, settled one worker at a time.
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            1,
+        ));
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            1,
+        ));
+        Rewards::reward_balances(10)
+    });
+
+    assert!(
+        paid_alone <= paid_together,
+        "settling alone paid MORE ({paid_alone} > {paid_together}) — batch \
+         splitting is profitable again"
+    );
+}
+
+#[test]
 fn late_audit_failure_slashes_after_the_epoch_already_settled() {
     // Spec 23 regression: settlement is a permissionless crank, so a worker
     // can settle its epoch one block after submitting and have the audit

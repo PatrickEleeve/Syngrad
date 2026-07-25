@@ -1046,6 +1046,27 @@ pub mod pallet {
             actual
         }
 
+        /// Update a worker's chain-maintained reliability score from an
+        /// audit outcome (spec 23).
+        ///
+        /// `reliability_bps` was validated at registration and then thrown
+        /// away — every worker sat at `InitialWorkerReliabilityBps` forever,
+        /// so the "chain-maintained reliability" the rewards pallet folds
+        /// into its ContributionWeight was a constant and the scoring
+        /// dimension was dead. An exponential moving average over audit
+        /// verdicts (pass -> 10_000, fail -> 0, weight 1/8) makes it a real
+        /// signal without letting a single verdict dominate.
+        pub fn note_worker_audit(who: &T::AccountId, passed: bool) {
+            WorkerCapabilities::<T>::mutate(who, |maybe| {
+                if let Some(capability) = maybe {
+                    let target: u32 = if passed { 10_000 } else { 0 };
+                    let current = capability.reliability_bps as u32;
+                    let updated = (current.saturating_mul(7).saturating_add(target)) / 8;
+                    capability.reliability_bps = updated.min(10_000) as u16;
+                }
+            });
+        }
+
         /// Remove `who` from the ordered leader-election registry (30%-tier
         /// slashes evict — the account keeps its remaining reserved bond and
         /// `AggregatorBonds` record, but can no longer be elected leader).

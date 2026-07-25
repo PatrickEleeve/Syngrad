@@ -71,10 +71,16 @@ impl RdpAccountant {
     /// `noise_multiplier` is sigma (noise_std / clipping_norm).
     /// `sampling_rate` is Poisson subsampling rate q = batch_size / dataset_size.
     pub fn record_step(&mut self, noise_multiplier: f64, sampling_rate: f64) {
+        // A non-finite sampling rate must fail CLOSED. Mapping it to q = 0
+        // made `subsampled_gaussian_rdp` return 0, so the step contributed
+        // ZERO epsilon and vanished from the privacy accounting entirely —
+        // the opposite of what a corrupt input should do (the sigma path
+        // already fails closed). q = 1 charges the full unsubsampled
+        // Gaussian cost for the step.
         let q = if sampling_rate.is_finite() {
             sampling_rate.clamp(0.0, 1.0)
         } else {
-            0.0
+            1.0
         };
         for (i, &alpha) in self.orders.iter().enumerate() {
             let step_eps = if q >= 1.0 {

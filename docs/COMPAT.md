@@ -108,8 +108,15 @@ changes an interface listed here must update this file in the same commit.**
   `UnbondingDelay` before re-listing). DPoS: `withdraw_unbonded` releases
   `min(reserved, matured)` instead of requiring an exact unreserve.
   Genesis: `--chain testnet` now sets `taskRegistry.unbondingDelayBlocks`
-  (checked in CI by `scripts/check_prod_spec.py`). Testnet reset, no
-  migration; Python client minimum stays spec 21)
+  (checked in CI by `scripts/check_prod_spec.py`); the runtime no longer
+  advertises the empty `dev`/`local_testnet` GenesisBuilder presets (use
+  `flchain-node build-spec`). Follow-up in the same spec: `propose_aggregate`
+  weight scales with the participant set; audit votes tally over CURRENT
+  committee members only; settlement caps each payout by the worker's own
+  quality factor (batch-splitting no longer pays more); task-registry gained
+  `Pallet::note_worker_audit`, which finally maintains
+  `WorkerCapabilities.reliability_bps`. Testnet reset, no migration; Python
+  client minimum stays spec 21)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).

@@ -513,7 +513,9 @@ class RoundVerifier:
             dimensions=dimensions,
         )
 
-    def evaluate_loss_delta(self) -> tuple[int, bytes] | None:
+    def evaluate_loss_delta(
+        self, expect: tuple[int, int] | None = None
+    ) -> tuple[int, bytes] | None:
         """Spec 14: evaluate the proposed checkpoint's validation-loss delta
         (milli-units, positive = loss went down) on the pinned validation
         set, returning ``(loss_delta_milli, validation_set_hash)``.
@@ -536,6 +538,16 @@ class RoundVerifier:
             not state
             or state.get("phase") not in ("Attesting", "Finalized")
             or not state.get("proposal")
+        ):
+            return None
+        # The state is RE-READ after the vote, so the chain may already have
+        # moved on (a rotated attempt, or the next round). Reporting the
+        # checkpoint we just fetched against the caller's round_id would
+        # attribute ANOTHER round's loss to this one — and the chain's
+        # first-report-pins rule would make that the committee's answer.
+        if expect is not None and (
+            int(state.get("round_id", -1)) != int(expect[0])
+            or int(state.get("attempt", -1)) != int(expect[1])
         ):
             return None
         proposal = dict(state["proposal"])
@@ -658,9 +670,23 @@ class RoundVerifier:
         key = (verdict.round_id, verdict.attempt)
         if key in self._voted:
             return verdict
-        vote_result = self._chain.attest_round(
-            self._task_id, verdict.proposal_hash, verdict.approve
-        )
+        try:
+            vote_result = self._chain.attest_round(
+                self._task_id, verdict.proposal_hash, verdict.approve
+            )
+        except Exception as exc:  # noqa: BLE001
+            # A DETERMINISTIC rejection (we already voted — e.g. after a
+            # restart — or we are not on the committee) will fail identically
+            # every pass. Record the attempt as voted so the daemon stops
+            # resubmitting a doomed extrinsic each cycle, and let the
+            # loss-report branch below run for an already-cast approval.
+            message = str(exc).lower()
+            if any(
+                marker in message
+                for marker in ("duplicateattestation", "notcommitteemember")
+            ):
+                self._voted.add(key)
+            raise
         if verdict.dimensions.get("sketch") == "mismatch":
             self._ops_report.increment("sketch_mismatches")
         # The in-memory backend reports the exact transition. Production RPC
@@ -669,7 +695,7 @@ class RoundVerifier:
         if not verdict.approve and vote_result == "challenged":
             self._ops_report.increment("round_challenges")
         if verdict.approve:
-            evaluation = self.evaluate_loss_delta()
+            evaluation = self.evaluate_loss_delta(expect=key)
             if evaluation is not None and hasattr(self._chain, "report_round_loss"):
                 loss_delta_milli, validation_set_hash = evaluation
                 try:

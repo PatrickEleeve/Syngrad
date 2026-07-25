@@ -765,6 +765,16 @@ pub mod pallet {
                         })
                         .map_err(|_| Error::<T>::TooManyPendingAudits)
                 })?;
+                // The forced entry is a real scheduled audit — emit the same
+                // event the VRF path does, or event-driven tooling never
+                // learns the audit exists (it sat in PendingAudits with
+                // CommitmentVerified reporting should_audit: false).
+                Self::deposit_event(Event::AuditScheduled {
+                    task_id: commitment.task_id,
+                    worker: who.clone(),
+                    epoch: commitment.epoch,
+                    shard_index: commitment.shard_index,
+                });
             }
 
             let delay = T::AuditEntropyDelayBlocks::get().max(1) as u64;
@@ -834,7 +844,10 @@ pub mod pallet {
             Self::deposit_event(Event::CommitmentVerified {
                 task_id: commitment.task_id,
                 worker: who,
-                should_audit: false,
+                // Report what actually happened: a forced (no-baseline) audit
+                // was hardcoded to `false` here, so the event contradicted
+                // the PendingAudits entry it had just written.
+                should_audit: outcome.should_audit,
                 audit_score_parts: 0,
             });
             Ok(())
@@ -941,11 +954,21 @@ pub mod pallet {
                 passed,
             });
 
-            // Threshold: ceil(2c/3) of the current committee.
+            // Threshold: ceil(2c/3) of the current committee — tallied over
+            // votes from CURRENT members only. Membership is checked when a
+            // vote is cast, but an audit outstanding across a session
+            // rotation (sessions turn over every ~10 min, re-execution can
+            // take longer) otherwise counted departed delegates' votes
+            // against the new committee's threshold, letting a coalition
+            // that never simultaneously held the committee decide a verdict.
             let members = T::AuditCommittee::member_count().max(1);
             let threshold = (2 * members).div_ceil(3).max(1);
-            let pass_votes = votes.iter().filter(|(_, p, _)| *p).count() as u32;
-            let fail_votes = votes.len() as u32 - pass_votes;
+            let live_votes: Vec<_> = votes
+                .iter()
+                .filter(|(voter, _, _)| T::AuditCommittee::is_member(voter))
+                .collect();
+            let pass_votes = live_votes.iter().filter(|(_, p, _)| *p).count() as u32;
+            let fail_votes = live_votes.len() as u32 - pass_votes;
 
             let verdict = if pass_votes >= threshold {
                 Some(true)
@@ -959,7 +982,7 @@ pub mod pallet {
             };
 
             // Final score: average of the winning side's reported scores.
-            let (score_sum, score_count) = votes
+            let (score_sum, score_count) = live_votes
                 .iter()
                 .filter(|(_, p, _)| *p == final_passed)
                 .fold((0u64, 0u64), |(sum, count), (_, _, score)| {
@@ -1252,6 +1275,20 @@ pub mod pallet {
                 }
 
                 let worker = selection.worker.clone();
+                // A commitment can be BOTH force-audited (no baseline) and
+                // VRF-selected. Pushing twice let `finalize_audit` resolve
+                // the same audit twice, double-counting the worker's
+                // pass/fail tallies that feed the settlement multiplier.
+                if PendingAudits::<T>::get(selection.task_id)
+                    .iter()
+                    .any(|entry| {
+                        entry.worker == worker
+                            && entry.epoch == selection.epoch
+                            && entry.shard_index == selection.shard_index
+                    })
+                {
+                    continue;
+                }
                 let scheduled = PendingAudits::<T>::try_mutate(selection.task_id, |entries| {
                     entries
                         .try_push(AuditRequestOf::<T> {

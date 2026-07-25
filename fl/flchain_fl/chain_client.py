@@ -57,6 +57,8 @@ class InMemoryChainClient:
 
     def __init__(self) -> None:
         self.tasks: dict[int, TaskRecord] = {}
+        #: task_id -> pending audit requests (mirrors FlPow.PendingAudits).
+        self.pending_audits: dict[int, list[dict[str, Any]]] = {}
         # Authoritative task-facing params id.  In spec 16 this may be the
         # ceremony-bound id rather than ``PublicParams.params_id()`` (the
         # legacy hash of the group fields alone).
@@ -183,6 +185,16 @@ class InMemoryChainClient:
         if task_id not in self.tasks:
             return []
         return list(self.tasks[task_id].submissions)
+
+    def list_pending_audits(self, task_id: int) -> list[dict[str, Any]]:
+        """Pending probabilistic-audit requests for a task.
+
+        Mirrors `SubstrateRPCClient.list_pending_audits`. The worker's
+        selected-audit reveal path calls this unconditionally, so its
+        absence turned every in-memory reveal pass into an AttributeError —
+        for a path the worker's own comments claim the in-memory backend
+        supports. Tests populate ``pending_audits`` directly."""
+        return list(self.pending_audits.get(int(task_id), []))
 
     def get_task_epoch(self, task_id: int) -> int:
         if task_id not in self.tasks:

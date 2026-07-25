@@ -6,6 +6,57 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Audit remediation part 3: remaining findings closed (spec 23)
+
+The tail of the 45-finding audit — every remaining actionable item, so the
+list is now empty except what needs hardware or an external campaign (B1/B2).
+
+* **Range proofs work with production parameters.** The Boudot four-square
+  decomposition used nested O(sqrt(n)) enumeration, which returns for the
+  demo CRT primes (`P_min` ~ 2^18) and simply NEVER RETURNS for real ones
+  (`P_min` ~ 2^192, so the descent starts near 2^96) — proof generation hung
+  rather than failing. Added a deterministic Rabin–Shallit path
+  (PRNG-seeded-from-the-witness search for a helper prime `p ≡ 1 mod 4`, then
+  Hermite–Serret via `sqrt(-1) mod p` + Euclidean descent) that decomposes
+  2^192-scale values in ~1s and stays reproducible for audit replay; the
+  exhaustive path still serves small values unchanged.
+* **Batch-splitting no longer beats honest settlement.** ContributionWeights
+  normalize within a batch, so `settle_epoch_rewards_batch(epoch, 1)` gave a
+  singleton `Perbill::one()` and paid full base reward with NO quality
+  multiplier — and the crank is permissionless. Each payout is now capped by
+  the worker's OWN quality factor (audit pass rate x reliability x clipped
+  loss delta), which no batching can raise.
+* `propose_aggregate`'s weight now charges for the per-participant
+  `RoundOpenings` reads and sketch summation it actually performs.
+* Audit integrity: votes are tallied over CURRENT committee members only (an
+  audit spanning a session rotation counted departed delegates); forced
+  no-baseline audits emit `AuditScheduled` and report the real
+  `should_audit`; a commitment that is both force-audited and VRF-selected is
+  no longer queued twice (which double-counted its pass/fail tallies).
+* `reliability_bps` is finally chain-maintained (EMA over audit verdicts) —
+  it was validated at registration, discarded, and then documented as a live
+  scoring input while sitting at a constant forever.
+* dpos `queue_unbond` merges into the newest chunk when the queue is full
+  instead of silently dropping the amount (which stranded a slashed
+  offender's entire remaining stake with no release path).
+* The runtime no longer advertises `dev`/`local_testnet` genesis presets it
+  served as empty defaults — a chain that builds, starts, and can never
+  author a block. Genesis docs now state plainly that
+  `allow_unattested_finalize` defaults to the PERMISSIVE dev value.
+* Privacy: the RDP accountant fails CLOSED on a non-finite sampling rate (it
+  charged zero epsilon, erasing the step from the budget); `PublicParams`
+  validates the paper's `p_0 * L < P_min` lift bound, without which
+  externally supplied parameters make `prove_secret` reject-sample forever.
+* Python: streaming retries re-query their resume point (a retry after
+  partial progress could never succeed); shard resolution retries with
+  backoff instead of silently pinning the worker to shard 0 for its
+  lifetime; the loss report is bound to the verdict's round (a post-vote
+  state re-read could attribute another round's checkpoint, and the chain's
+  first-report-pins rule would make that the committee's answer); a
+  deterministically-rejected `attest_round` marks the attempt voted instead
+  of resubmitting every pass; `InMemoryChainClient` gained the
+  `list_pending_audits` mirror the worker's reveal path always called.
+
 ### Audit remediation: full-repository review of 9 subsystems (spec 23)
 
 A nine-dimension audit of the chain, privacy crate, Python stack, scripts

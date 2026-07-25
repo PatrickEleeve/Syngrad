@@ -98,10 +98,22 @@ pub struct RangeProof {
 // Lagrange four-square decomposition
 // ---------------------------------------------------------------------------
 
+/// Largest `n` still handled by the exhaustive search below. Above it the
+/// nested enumeration is hopeless (it scans ~sqrt(n) candidates per level),
+/// so the randomized Rabin-Shallit path takes over.
+const ENUMERATION_LIMIT_BITS: u64 = 40;
+
 /// Decompose a non-negative BigUint into four squares: n = a^2 + b^2 + c^2 + d^2.
 ///
 /// Uses Lagrange's four-square theorem: every non-negative integer can be
 /// represented as the sum of four squares.
+///
+/// Two strategies. Small `n` (< 2^40) uses the exhaustive descent below —
+/// simple, deterministic, and what the demo parameters exercise. Larger `n`
+/// uses [`rabin_shallit_decompose`]: the enumeration is O(sqrt(n)) PER LEVEL,
+/// so with production CRT primes (`P_min` ~ 2^192, hence a ~2^96 starting
+/// root) the upper-bound decomposition `P_min - 1 - S` simply never
+/// returned — range-proof generation hung instead of failing.
 fn four_square_decompose(n: &BigUint) -> Option<[BigUint; 4]> {
     if n.is_zero() {
         return Some([
@@ -110,6 +122,12 @@ fn four_square_decompose(n: &BigUint) -> Option<[BigUint; 4]> {
             BigUint::zero(),
             BigUint::zero(),
         ]);
+    }
+
+    if n.bits() > ENUMERATION_LIMIT_BITS
+        && let Some(squares) = rabin_shallit_decompose(n)
+    {
+        return Some(squares);
     }
 
     let mut a = integer_sqrt(n);
@@ -123,6 +141,187 @@ fn four_square_decompose(n: &BigUint) -> Option<[BigUint; 4]> {
             break;
         }
         a -= BigUint::one();
+    }
+    None
+}
+
+// --- Randomized (Rabin-Shallit) four-square decomposition ------------------
+
+/// Deterministic counter-based PRNG seeded from `n`.
+///
+/// Deliberately NOT a system RNG: the prover must stay reproducible (an
+/// auditor re-running proof generation from the same witness gets the same
+/// transcript) and the crate is `no_std` on the runtime side.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn seed_from(n: &BigUint) -> u64 {
+    let bytes = n.to_bytes_le();
+    let mut seed = 0xA076_1D64_78BD_642Fu64;
+    for (index, byte) in bytes.iter().take(32).enumerate() {
+        seed ^= (*byte as u64).wrapping_shl((index as u32 % 8) * 8);
+        seed = seed.wrapping_mul(0x1000_0000_01B3);
+    }
+    seed | 1
+}
+
+/// A uniform-ish BigUint in `[0, bound]` from the deterministic PRNG.
+fn random_below(bound: &BigUint, state: &mut u64) -> BigUint {
+    if bound.is_zero() {
+        return BigUint::zero();
+    }
+    let byte_len = bound.to_bytes_le().len().max(1);
+    let mut bytes = alloc::vec![0u8; byte_len];
+    for chunk in bytes.chunks_mut(8) {
+        let word = splitmix64(state).to_le_bytes();
+        let take = chunk.len().min(8);
+        chunk[..take].copy_from_slice(&word[..take]);
+    }
+    let candidate = BigUint::from_bytes_le(&bytes);
+    candidate % (bound + BigUint::one())
+}
+
+/// Miller-Rabin probable-primality test with deterministic small bases plus
+/// PRNG-derived ones. Used only to SEARCH for a helper prime; a composite
+/// slipping through simply makes the subsequent square-root step fail and
+/// the search continues, so a false positive costs an iteration, not
+/// soundness (the final identity is verified explicitly).
+fn is_probable_prime(n: &BigUint, state: &mut u64) -> bool {
+    let two = BigUint::from(2u32);
+    if n < &two {
+        return false;
+    }
+    for small in [2u32, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+        let p = BigUint::from(small);
+        if n == &p {
+            return true;
+        }
+        if (n % &p).is_zero() {
+            return false;
+        }
+    }
+    let one = BigUint::one();
+    let n_minus_one = n - &one;
+    let mut d = n_minus_one.clone();
+    let mut r = 0u32;
+    while (&d % &two).is_zero() {
+        d /= &two;
+        r += 1;
+    }
+    'witness: for round in 0..24u32 {
+        let a = if round < 12 {
+            BigUint::from([2u32, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37][round as usize])
+        } else {
+            random_below(&(n - &two - &one), state) + &two
+        };
+        let mut x = a.modpow(&d, n);
+        if x == one || x == n_minus_one {
+            continue;
+        }
+        for _ in 0..r.saturating_sub(1) {
+            x = x.modpow(&two, n);
+            if x == n_minus_one {
+                continue 'witness;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// A square root of -1 modulo a prime `p == 1 (mod 4)`, or `None`.
+fn sqrt_minus_one(p: &BigUint, state: &mut u64) -> Option<BigUint> {
+    let one = BigUint::one();
+    let two = BigUint::from(2u32);
+    let p_minus_one = p - &one;
+    let exponent_half = &p_minus_one / &two;
+    let exponent_quarter = &p_minus_one / BigUint::from(4u32);
+    for _ in 0..256 {
+        let z = random_below(&(p - &two), state) + &two;
+        // A quadratic NON-residue: z^((p-1)/2) == -1 (mod p).
+        if z.modpow(&exponent_half, p) != p_minus_one {
+            continue;
+        }
+        let root = z.modpow(&exponent_quarter, p);
+        if (&root * &root) % p == p_minus_one {
+            return Some(root);
+        }
+    }
+    None
+}
+
+/// Hermite-Serret: express a prime `p == 1 (mod 4)` as `c^2 + d^2`.
+///
+/// Euclidean descent on `(p, x)` where `x^2 == -1 (mod p)`; the first two
+/// remainders below sqrt(p) are the representation.
+fn two_squares_of_prime(p: &BigUint, state: &mut u64) -> Option<(BigUint, BigUint)> {
+    if p == &BigUint::from(2u32) {
+        return Some((BigUint::one(), BigUint::one()));
+    }
+    let x = sqrt_minus_one(p, state)?;
+    let limit = integer_sqrt(p);
+    let mut a = p.clone();
+    let mut b = x;
+    while b > limit {
+        let r = &a % &b;
+        a = b;
+        b = r;
+    }
+    let c = b.clone();
+    let d = &a % &b;
+    if &c * &c + &d * &d == *p {
+        Some((c, d))
+    } else {
+        None
+    }
+}
+
+/// Randomized four-square decomposition (Rabin-Shallit, practical variant).
+///
+/// Draws `a, b` until `p = n - a^2 - b^2` is a prime `== 1 (mod 4)` (or 2),
+/// then splits that prime into two squares in polynomial time. Expected
+/// O(polylog) attempts by the density of primes; every result is verified
+/// against `n` before it is returned.
+fn rabin_shallit_decompose(n: &BigUint) -> Option<[BigUint; 4]> {
+    let mut state = seed_from(n);
+    let four = BigUint::from(4u32);
+    let one = BigUint::one();
+    for _ in 0..4096 {
+        let a_max = integer_sqrt(n);
+        let a = random_below(&a_max, &mut state);
+        let a_sq = &a * &a;
+        if a_sq > *n {
+            continue;
+        }
+        let rest = n - &a_sq;
+        let b_max = integer_sqrt(&rest);
+        let b = random_below(&b_max, &mut state);
+        let b_sq = &b * &b;
+        if b_sq > rest {
+            continue;
+        }
+        let p = &rest - &b_sq;
+        if p.is_zero() {
+            return Some([a, b, BigUint::zero(), BigUint::zero()]);
+        }
+        // Hermite-Serret needs p == 1 (mod 4) (or p == 2).
+        if p != BigUint::from(2u32) && (&p % &four) != one {
+            continue;
+        }
+        if !is_probable_prime(&p, &mut state) {
+            continue;
+        }
+        let Some((c, d)) = two_squares_of_prime(&p, &mut state) else {
+            continue;
+        };
+        if &a * &a + &b * &b + &c * &c + &d * &d == *n {
+            return Some([a, b, c, d]);
+        }
     }
     None
 }
@@ -686,6 +885,42 @@ mod tests {
             let sum = &a * &a + &b * &b + &c * &c + &d * &d;
             assert_eq!(sum, n, "four_square_decompose failed for {val}");
         }
+    }
+
+    #[test]
+    fn four_square_decompose_handles_production_scale_values() {
+        // Regression: the exhaustive descent is O(sqrt(n)) per level, so a
+        // production-scale bound (P_min from real CRT primes is ~2^192)
+        // never returned — range-proof generation HUNG rather than failing.
+        // The randomized path must decompose these in well under a second.
+        let cases = [
+            BigUint::parse_bytes(b"1208925819614629174706176", 10).unwrap(), // 2^80
+            BigUint::parse_bytes(b"1208925819614629174706177", 10).unwrap(), // 2^80 + 1
+            BigUint::from(1u32) << 128,
+            (BigUint::from(1u32) << 192) - BigUint::from(1u32),
+            BigUint::parse_bytes(
+                b"6277101735386680763835789423207666416102355444464034512895",
+                10,
+            )
+            .unwrap(), // 2^192 - 1 (P-192 order scale)
+        ];
+        for n in cases {
+            let [a, b, c, d] =
+                four_square_decompose(&n).unwrap_or_else(|| panic!("no decomposition for {n}"));
+            assert_eq!(
+                &a * &a + &b * &b + &c * &c + &d * &d,
+                n,
+                "decomposition does not sum back to {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn four_square_decompose_is_deterministic() {
+        // The prover must be reproducible: an auditor re-running proof
+        // generation from the same witness has to get the same transcript.
+        let n = (BigUint::from(1u32) << 160) + BigUint::from(12_345u32);
+        assert_eq!(four_square_decompose(&n), four_square_decompose(&n));
     }
 
     #[test]

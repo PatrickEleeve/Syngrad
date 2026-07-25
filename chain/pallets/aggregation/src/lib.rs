@@ -618,8 +618,14 @@ pub mod pallet {
     #[pallet::genesis_config]
     pub struct GenesisConfig<T: Config> {
         /// Whether the chain accepts the Phase-2 `finalize_unattested`
-        /// bridge. Dev/local chain specs set this `true`; production omits
-        /// it so it defaults to `Config::AllowUnattestedFinalize`.
+        /// bridge.
+        ///
+        /// A production spec MUST set this **false explicitly**: the
+        /// checked-in runtime wires `Config::AllowUnattestedFinalize =
+        /// ConstBool<true>` so local stacks work out of the box, so
+        /// OMITTING the field leaves the permissive dev bridge ENABLED.
+        /// `scripts/check_prod_spec.py` fails on an absent flag for exactly
+        /// this reason.
         pub allow_unattested_finalize: bool,
         /// Whether the round cadence starts paused (M8 emergency pause).
         /// Defaults `false`; almost always left unset.

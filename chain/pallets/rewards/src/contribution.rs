@@ -173,6 +173,36 @@ fn score_multiplier<AccountId>(
     )
 }
 
+/// This identity's OWN quality factor in bps (0..=10_000), independent of
+/// whoever else settles in the same batch.
+///
+/// ContributionWeights are relative and re-normalized WITHIN a settlement
+/// batch, so a singleton batch always weights to `Perbill::one()`. Settling
+/// with `max_recipients = 1` therefore paid a worker its full base
+/// entitlement with no quality multiplier at all — and settlement is a
+/// permissionless crank, so anyone could choose that batching. Settlement
+/// caps each payout by this factor, which depends only on the worker's own
+/// audit record, reliability and loss delta, so splitting batches can never
+/// pay MORE than the honest full-batch computation would.
+pub fn quality_factor_bps<AccountId>(
+    score: &ContributionScore<AccountId>,
+    max_loss_delta_milli: u32,
+) -> u32 {
+    let (numerator, denominator) = score_multiplier(score, max_loss_delta_milli);
+    if denominator == 0 {
+        return 10_000;
+    }
+    // score_multiplier's numerator folds in reliability_bps (<= 10_000) and
+    // perf_bps (<= 16_000); the best attainable value is
+    // pass_denominator * 10_000 * 16_000.
+    let best = denominator.saturating_mul(10_000).saturating_mul(16_000);
+    if best == 0 {
+        return 10_000;
+    }
+    let factor = numerator.saturating_mul(10_000) / best;
+    factor.min(10_000) as u32
+}
+
 /// Compute normalized ContributionWeights (Shapley-style approximation) for
 /// one settlement batch. `max_loss_delta_milli` is the loss-delta clip bound
 /// (`Config::MaxLossDeltaMilli`).
