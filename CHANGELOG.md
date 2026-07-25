@@ -6,6 +6,75 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL-PoW Layer-4 train, Slice 0: audit-path hardening (spec 24)
+
+First code slice of docs/FLPOW_SECURITY.md. Carved out of P1/P2b/P4 during
+implementation review, because three planned slices independently tripped
+over the same two defects and each proposed to fix its own copy.
+
+* **A full audit buffer no longer rejects honest commitments.** The forced
+  (no-baseline) audit push ended in `?`, so once a task's `PendingAudits`
+  filled, `submit_commitment` REJECTED otherwise-valid commitments — one
+  worker's undrained audit queue denied service to every worker on the task.
+  Both scheduling paths (forced-at-submit and delayed VRF selection) now go
+  through one best-effort `Pallet::schedule_audit`: it deduplicates against
+  an already-pending audit for the same `(worker, epoch, shard)`, never
+  errors, and emits `AuditDropped` instead of failing silently or hard.
+* **`num_steps` gained an upper bound** (appended `ExcessiveSteps` error).
+  It is self-reported and was previously unbounded — `MaxTrainSteps` existed
+  but was referenced only by difficulty adjustment, never as a submission
+  gate. Beyond implausibility this blocks PoTT, which derives audited step
+  indices modulo k: an absurd k dilutes the audited fraction m/k to nothing.
+
+Metadata-only: no stored-value layout, call index, extrinsic argument or
+event index changed, so spec-23 clients interoperate. The spec bump is
+shared with the rest of the train (P1/P2a/P2b/P4 do append fields to
+`GradientCommitmentData`, `AuditSelectionData` and `ContributionScore`) —
+one bump, one testnet reset, not five.
+
+### Design corrections to docs/FLPOW_SECURITY.md
+
+Adversarial implementation review of all five planned slices returned
+**every one of them not-implementable as written**, including two real
+design errors of mine. Corrected in the document before writing any code:
+
+* **S5's alignment formula did not deliver its own property.** It was
+  scale-invariant, so a free-rider submitting a correctly-directed but tiny
+  update scored identically to full-magnitude honest work — exactly the
+  free-riding the section exists to price. It was also self-referential
+  (the aggregate includes the worker's own contribution). Corrected to a
+  leave-one-out, magnitude-carrying, cohort-normalised score.
+* **The transcript leaf omitted optimizer state.** Two of the three model
+  families this repo ships use stateful optimizers (`mnist-cnn` SGD with
+  momentum, `lora` AdamW), so `θ_{i-1} → θ_i` is not reproducible from
+  parameters alone and single-step re-execution would have been unverifiable
+  for them. Added `opt_hash_{i-1}`, plus a precise fixed-point encoding for
+  the state hash (a raw float hash is neither reproducible nor comparable) —
+  with the consequence recorded that ε can never be set below one
+  quantization unit.
+* S4's cohort check cannot reject at submit time (the cohort does not exist
+  yet; a rejection rule is order-dependent and lets the first submitter
+  escape), needs a lean index rather than reading `VerifiedCommitments`
+  (hundreds of KB of range proofs per entry), needs a MAD floor (honest
+  workers all clip to the same norm, so MAD is frequently zero) and a
+  minimum cohort size; and "replace the self-history check" must not be read
+  as "delete it" — its `else` branch is what forces the pre-baseline audit.
+* S3: the audit reveal transport is consume-on-read (`path.unlink()`), so a
+  committee larger than one cannot verify anything; commit–reveal makes a
+  premature FAIL irrevocable; `UnbondingDelay` defaults to 0 everywhere, so
+  a no-reveal slash is escapable; and a fresh production chain would have a
+  0% audit rate with no bootstrap path.
+* S6 splits: the chain-side statistic ships, but enforcing exclusion on the
+  data plane hits a genuine three-way deadlock (worker drain ↔ aggregator
+  fold gate ↔ chain openings) and is deferred with explicit unblock
+  conditions.
+
+The phase order is also corrected: P1 must precede P2b and P4 (both ship
+detectors whose only consequence is to invoke a committee this document
+classifies as Critical-broken), and S6a must precede P4 (it partitions the
+participant set P4 scores, or excluded workers silently score neutral).
+
+
 ### FL-PoW security analysis + remediation design (docs only)
 
 `docs/FLPOW_SECURITY.md` — the authoritative analysis of what the useful-work

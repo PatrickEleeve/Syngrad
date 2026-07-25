@@ -368,6 +368,9 @@ pub struct WorkerRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerificationContext {
     pub min_train_steps: u32,
+    /// Upper bound on the self-reported `num_steps` (`Config::MaxTrainSteps`).
+    /// Previously unbounded — see docs/FLPOW_SECURITY.md Slice 0.
+    pub max_train_steps: u32,
     pub audit_probability: Perbill,
     pub max_norm_deviation_multiplier: u128,
     /// Minimum acceptable quantized DP sigma. Commitments declaring a smaller
@@ -387,6 +390,7 @@ impl Default for VerificationContext {
     fn default() -> Self {
         Self {
             min_train_steps: 50,
+            max_train_steps: 500,
             audit_probability: Perbill::from_percent(5),
             max_norm_deviation_multiplier: 3,
             min_dp_sigma_quantized: 0,

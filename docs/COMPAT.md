@@ -3,7 +3,7 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **23** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **24** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -117,6 +117,24 @@ changes an interface listed here must update this file in the same commit.**
   `Pallet::note_worker_audit`, which finally maintains
   `WorkerCapabilities.reliability_bps`. Testnet reset, no migration; Python
   client minimum stays spec 21)
+  24 = FL-PoW Layer-4 train, Slice 0 (docs/FLPOW_SECURITY.md). fl-pow gained
+  the appended `ExcessiveSteps` error: `num_steps` is self-reported and was
+  previously UNBOUNDED (`MaxTrainSteps` was referenced only by difficulty
+  adjustment, never as a submission gate), which the PoTT audit design
+  cannot tolerate since it derives audited step indices modulo k.
+  `VerificationContext` gained `max_train_steps`. Audit scheduling moved to
+  a single best-effort `Pallet::schedule_audit` helper: a full per-task
+  `PendingAudits` buffer previously made the forced no-baseline push `?` and
+  REJECT an otherwise-valid commitment (one task's undrained audit queue
+  denied service to every worker on it); it now schedules best-effort,
+  deduplicates against an already-pending audit for the same
+  `(worker, epoch, shard)`, and emits `AuditDropped` rather than failing
+  silently or hard. Metadata-only change — no stored-value layout, call
+  index, extrinsic argument or event index changed; spec-23 clients
+  interoperate. NOTE: this is the first slice of a multi-slice train that
+  WILL break storage layout (P1/P2a/P2b/P4 append fields to
+  `GradientCommitmentData`, `AuditSelectionData` and `ContributionScore`);
+  the whole train shares this single spec bump and one testnet reset)
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).

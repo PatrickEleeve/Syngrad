@@ -40,6 +40,10 @@ pub enum VerificationError {
     EpochMismatch,
     #[error("worker did not satisfy minimum training steps")]
     InsufficientSteps,
+    /// `num_steps` exceeds `MaxTrainSteps` (self-reported and previously
+    /// unbounded; see docs/FLPOW_SECURITY.md Slice 0).
+    #[error("worker declared more training steps than MaxTrainSteps")]
+    ExcessiveSteps,
     #[error("unknown shard index")]
     UnknownShard,
     #[error("range proof value does not match commitment metadata")]
@@ -122,6 +126,15 @@ where
     }
     if commitment.num_steps < context.min_train_steps.max(task.min_train_steps) {
         return Err(VerificationError::InsufficientSteps);
+    }
+    // `num_steps` is self-reported and had NO upper bound: `MaxTrainSteps` was
+    // referenced only by difficulty adjustment, never as a submission gate. An
+    // unbounded value is a problem beyond implausibility — the Proof of
+    // Training Transcript design (docs/FLPOW_SECURITY.md S1) derives audited
+    // step indices modulo k, so an absurd k makes the audited fraction m/k
+    // vanish. Bound it here.
+    if commitment.num_steps > context.max_train_steps.max(task.min_train_steps) {
+        return Err(VerificationError::ExcessiveSteps);
     }
     // DP attestation: must be non-zero and have sufficient entropy
     if commitment.dp_noise_commitment.iter().all(|byte| *byte == 0) {

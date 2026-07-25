@@ -429,6 +429,86 @@ fn commitment_verifies_for_valid_submission() {
 }
 
 #[test]
+fn full_audit_buffer_does_not_reject_an_honest_commitment() {
+    // Slice 0 regression: the forced (no-baseline) audit push ended in `?`,
+    // so once a task's PendingAudits buffer filled, submit_commitment
+    // REJECTED otherwise-valid commitments — one worker's undrained audit
+    // queue denied service to everyone else on the task. Scheduling is now
+    // best-effort: the commitment lands, and the dropped audit is visible as
+    // an AuditDropped event.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let cap: u32 = 64; // mock MaxVerifiedCommitmentsPerTask
+        for index in 0..cap {
+            assert!(FlPow::schedule_audit(
+                0,
+                &(1_000u64 + index as u64),
+                1,
+                0,
+                0,
+                1
+            ));
+        }
+        assert_eq!(FlPow::pending_audits(0).len() as u32, cap);
+
+        // The buffer is full: a further schedule fails softly and is visible.
+        assert!(!FlPow::schedule_audit(0, &7777u64, 1, 0, 0, 1));
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::AuditDropped { worker: 7777, .. })
+        )));
+
+        // Dedupe: re-scheduling an already-pending audit is a no-op that
+        // reports success (it would otherwise resolve twice and double-count
+        // the worker's pass/fail tallies).
+        let before = FlPow::pending_audits(0).len();
+        assert!(FlPow::schedule_audit(0, &1_000u64, 1, 0, 0, 1));
+        assert_eq!(FlPow::pending_audits(0).len(), before);
+    });
+}
+
+#[test]
+fn excessive_steps_are_rejected() {
+    // Slice 0 (docs/FLPOW_SECURITY.md): num_steps is self-reported and had NO
+    // upper bound — MaxTrainSteps was referenced only by difficulty
+    // adjustment. PoTT derives audited step indices modulo k, so an absurd k
+    // dilutes the audited fraction m/k to nothing.
+    let params = PublicParams::demo(3, 2);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 1, task.epoch, 2_222, 21);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 1, &[9u8; 32]);
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 2_200,
+            std_norm_quantized: 25,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        max_train_steps: 500,
+        ..VerificationContext::default()
+    };
+
+    let absurd = encode_commitment(
+        &task,
+        &bundle,
+        worker.clone(),
+        1,
+        u32::MAX,
+        vrf_data.clone(),
+    );
+    assert_eq!(
+        verify_commitment(&absurd, &task, &encode_public_params(&params), &context).unwrap_err(),
+        VerificationError::ExcessiveSteps
+    );
+
+    // At the bound it still passes.
+    let at_bound = encode_commitment(&task, &bundle, worker, 1, 500, vrf_data);
+    assert!(verify_commitment(&at_bound, &task, &encode_public_params(&params), &context).is_ok());
+}
+
+#[test]
 fn insufficient_steps_are_rejected() {
     let params = PublicParams::demo(3, 2);
     let task = task(&params);

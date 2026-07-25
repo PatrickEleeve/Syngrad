@@ -563,6 +563,11 @@ pub mod pallet {
         /// cranking them here would run the task epoch ahead of the live
         /// round and strand it (spec 18; observed live before the gate).
         EpochAdvanceProfileMismatch,
+        /// Slice 0 (docs/FLPOW_SECURITY.md): the self-reported `num_steps`
+        /// exceeds `MaxTrainSteps`. Previously unbounded — the PoTT audit
+        /// derives step indices modulo k, so an absurd k dilutes the audited
+        /// fraction to nothing.
+        ExcessiveSteps,
         /// Spec 23: the submitter holds a (persistent) task assignment but is
         /// no longer a REGISTERED worker — `deregister_worker` dropped its
         /// capabilities and the unbonding path releases its bond, so it has
@@ -724,6 +729,7 @@ pub mod pallet {
 
             let context = VerificationContext {
                 min_train_steps: CurrentDifficultyK::<T>::get().max(T::MinTrainSteps::get()),
+                max_train_steps: T::MaxTrainSteps::get(),
                 audit_probability: T::AuditProbability::get(),
                 max_norm_deviation_multiplier: T::MaxNormDeviationMultiplier::get(),
                 min_dp_sigma_quantized: T::MinDpSigmaQuantized::get(),
@@ -1190,6 +1196,7 @@ pub mod pallet {
                 VerificationError::VectorMetaInvalid => Error::<T>::VectorMetaInvalid,
                 VerificationError::EpochMismatch => Error::<T>::EpochMismatch,
                 VerificationError::InsufficientSteps => Error::<T>::InsufficientSteps,
+                VerificationError::ExcessiveSteps => Error::<T>::ExcessiveSteps,
                 VerificationError::UnknownShard => Error::<T>::UnknownShard,
                 VerificationError::RangeProofMismatch => Error::<T>::RangeProofMismatch,
                 VerificationError::RangeProofInvalid => Error::<T>::RangeProofInvalid,
@@ -1274,55 +1281,74 @@ pub mod pallet {
                     continue;
                 }
 
-                let worker = selection.worker.clone();
-                // A commitment can be BOTH force-audited (no baseline) and
-                // VRF-selected. Pushing twice let `finalize_audit` resolve
-                // the same audit twice, double-counting the worker's
-                // pass/fail tallies that feed the settlement multiplier.
-                if PendingAudits::<T>::get(selection.task_id)
-                    .iter()
-                    .any(|entry| {
-                        entry.worker == worker
-                            && entry.epoch == selection.epoch
-                            && entry.shard_index == selection.shard_index
-                    })
-                {
-                    continue;
-                }
-                let scheduled = PendingAudits::<T>::try_mutate(selection.task_id, |entries| {
-                    entries
-                        .try_push(AuditRequestOf::<T> {
-                            worker: worker.clone(),
-                            task_id: selection.task_id,
-                            epoch: selection.epoch,
-                            shard_index: selection.shard_index,
-                            audit_score_parts: audit_score.deconstruct(),
-                            requested_at: selection.submitted_at,
-                        })
-                        .map_err(|_| Error::<T>::TooManyPendingAudits)
-                });
-
-                if scheduled.is_ok() {
-                    Self::deposit_event(Event::AuditScheduled {
-                        task_id: selection.task_id,
-                        worker,
-                        epoch: selection.epoch,
-                        shard_index: selection.shard_index,
-                    });
-                } else {
-                    // The per-task buffer is full: this VRF-selected audit
-                    // will never run. Silently dropping it left NO on-chain
-                    // trace, so a task whose committee stopped resolving
-                    // audits quietly stopped being audited at all — the 5%
-                    // sampling that makes cheating negative-EV became 0%.
-                    Self::deposit_event(Event::AuditDropped {
-                        task_id: selection.task_id,
-                        worker: selection.worker.clone(),
-                        epoch: selection.epoch,
-                        shard_index: selection.shard_index,
-                    });
-                }
+                Self::schedule_audit(
+                    selection.task_id,
+                    &selection.worker,
+                    selection.epoch,
+                    selection.shard_index,
+                    audit_score.deconstruct(),
+                    selection.submitted_at,
+                );
             }
+        }
+
+        /// Queue an audit for `(task, worker, epoch, shard)`, best-effort.
+        ///
+        /// The single scheduling path for BOTH the forced (no-baseline)
+        /// audit at submission and the delayed VRF selection. Returns whether
+        /// the audit is now pending.
+        ///
+        /// * **Deduplicates** — a commitment can be both force-audited and
+        ///   VRF-selected; queueing it twice let `finalize_audit` resolve the
+        ///   same audit twice and double-count the worker's pass/fail
+        ///   tallies.
+        /// * **Never errors** — a full per-task buffer must not reject an
+        ///   otherwise valid commitment. It used to `?`, so one task's
+        ///   undrained audit queue rejected honest submissions outright.
+        /// * **Never silent** — a dropped audit emits `AuditDropped`, so a
+        ///   task whose effective audit rate has fallen to zero is visible.
+        pub(crate) fn schedule_audit(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            audit_score_parts: u32,
+            requested_at: u64,
+        ) -> bool {
+            if PendingAudits::<T>::get(task_id).iter().any(|entry| {
+                &entry.worker == worker && entry.epoch == epoch && entry.shard_index == shard_index
+            }) {
+                return true;
+            }
+            let pushed = PendingAudits::<T>::mutate(task_id, |entries| {
+                entries
+                    .try_push(AuditRequestOf::<T> {
+                        worker: worker.clone(),
+                        task_id,
+                        epoch,
+                        shard_index,
+                        audit_score_parts,
+                        requested_at,
+                    })
+                    .is_ok()
+            });
+            let event = if pushed {
+                Event::AuditScheduled {
+                    task_id,
+                    worker: worker.clone(),
+                    epoch,
+                    shard_index,
+                }
+            } else {
+                Event::AuditDropped {
+                    task_id,
+                    worker: worker.clone(),
+                    epoch,
+                    shard_index,
+                }
+            };
+            Self::deposit_event(event);
+            pushed
         }
 
         pub(crate) fn adjust_epoch_difficulty(epoch: u32) {
