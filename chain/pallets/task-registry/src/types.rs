@@ -152,6 +152,12 @@ pub struct TrainingTaskData<Name, Primes> {
     pub status: TaskStatus,
     pub verification_profile: VerificationProfile,
     pub sketch_config: Option<SketchConfig>,
+    /// S8: the creator's declared compute cost of one honest round, in bond
+    /// units (docs/FLPOW_SECURITY.md S8). Stored so the declaration the
+    /// economic safety check was evaluated against stays auditable after the
+    /// fact — a check whose input is not recorded cannot be re-derived.
+    /// `0` = unpriced (dev/testnet only). Trailing SCALE append.
+    pub expected_round_cost: u128,
     /// M6 (spec 15): data-plane profile — trailing SCALE append, defaults
     /// to [`TaskProfile::HorizontalAdapterFL`].
     pub task_profile: TaskProfile,

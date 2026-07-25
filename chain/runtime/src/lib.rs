@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 26,
+    spec_version: 27,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -80,7 +80,11 @@ pub fn native_version() -> sp_version::NativeVersion {
 
 parameter_types! {
     pub Version: RuntimeVersion = VERSION;
-    pub const AuditProbability: Perbill = Perbill::from_percent(5);
+    // S8 (docs/FLPOW_SECURITY.md): raised 5% -> 25% because P2b made an
+    // audit cost ~0.6% of the round it audits instead of 100%. Cheap
+    // verification is what lets the audit rate rise, and a 5x rate cuts the
+    // bond the safety condition demands by 5x for the same deterrence.
+    pub const AuditProbability: Perbill = Perbill::from_percent(25);
     pub const MaxNormDeviationMultiplier: u128 = 3;
     pub const MinCandidateStake: u128 = 1_000;
     /// One session (= one chain epoch) is 200 blocks: ~10 min at 3 s blocks.
@@ -307,6 +311,16 @@ impl pallet_task_registry::Config for Runtime {
     type Currency = Balances;
     // Worker registration bond (reserved under WORKER_RESERVE_ID, slashable).
     type MinWorkerBond = ConstU128<1_000>;
+    // S8 economic safety: P_audit * f_slash * bond > lambda * C_round.
+    // These MUST track their live counterparts — asserted in
+    // `economic_constants_match_the_live_parameters`.
+    type EconomicSafetyMarginX100 = ConstU32<300>;
+    type AuditProbabilityBps = ConstU16<2_500>;
+    type AuditFailureSlashBps = ConstU16<1_000>;
+    // Dev default. Production genesis sets this false; check_prod_spec.py
+    // asserts it, because an unpriced task is one the bond cannot be shown
+    // to deter.
+    type AllowUnpricedTasks = ConstBool<true>;
     // Aggregator bond backing on-chain round records (AGGREGATOR_RESERVE_ID).
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = ConstU64<0>;
@@ -417,6 +431,20 @@ impl pallet_aggregation::Config for Runtime {
     type MaxOpeningSaltBytes = ConstU32<64>;
     // Aligned with fl-pow's MaxVerifiedCommitmentsPerTask.
     type MaxRoundParticipants = ConstU32<64>;
+    // S6a robust outlier statistic (docs/FLPOW_SECURITY.md S6). OBSERVE-ONLY:
+    // flagged workers are published but still fold into the aggregate.
+    // 3.5 MAD is the conventional robust-z cutoff; a worker must exceed it on
+    // more than 20% of the opened coordinates, because a couple of genuinely
+    // large coordinates is normal and only a broad pattern is Byzantine.
+    type OutlierTauX100 = ConstU32<350>;
+    type OutlierCoordBudgetBps = ConstU16<2_000>;
+    type OutlierMadFloorBps = ConstU16<100>;
+    // Median/MAD are not estimators below ~5 samples, so smaller cohorts are
+    // left UNSCORED rather than scored badly.
+    type MinRobustCohort = ConstU32<5>;
+    // S5: clamp one coordinate at 4x the cohort's median magnitude, so a
+    // single spike cannot buy an alignment score.
+    type AlignmentCapX100 = ConstU32<400>;
     type CommitmentSource = FlPowV2Commitments;
     type SketchStatus = RewardsSketchStatus;
     // === M4: attestation quorum, challenges & slashing ===
@@ -483,6 +511,24 @@ impl pallet_fl_pow::Config for Runtime {
     /// P2b: `m` = 3 of `k` steps re-executed per audit — 0.6% of a k=500
     /// round, which is what makes a high audit rate affordable.
     type AuditedStepsPerRound = ConstU32<3>;
+    // S4 cohort anomaly (docs/FLPOW_SECURITY.md). FLAG-ONLY: exceeding the
+    // cutoff schedules an audit, never a rejection — a slash still requires a
+    // committee verdict. 3.5 is the conventional robust-z cutoff.
+    type MaxCohortZX100 = ConstU32<350>;
+    type CohortMadFloorBps = ConstU16<100>;
+    // Below 5 peers median/MAD are not estimators, so smaller cohorts stay
+    // byte-identical to their pre-S4 behaviour.
+    type MinCohortSize = ConstU32<5>;
+    // S3.3 verdict fraud proofs (docs/FLPOW_SECURITY.md). The window must
+    // exceed the time an independent party needs to re-execute the revealed
+    // material, or the fraud proof is theoretical: 600 blocks = ~30 min.
+    type ChallengeWindowBlocks = ConstU32<600>;
+    // The second opinion has to be harder to capture than the first.
+    type ChallengeCommitteeMultiplier = ConstU32<2>;
+    // A costless wrong challenge griefs every honest committee; an
+    // overturned verdict is worse, so it costs more.
+    type FailedChallengeSlashBps = ConstU32<1_000>;
+    type WrongVerdictSlashBps = ConstU32<2_000>;
     type MissedRevealSlashBps = ConstU32<500>;
     type MaxAuditVotes = ConstU32<32>;
     // Epochs settle quickly (operator loop); keep 2 rounds of history before
@@ -519,6 +565,20 @@ impl pallet_rewards::RoundLossProvider for AggregationRoundLoss {
     }
 }
 
+/// S5 wiring: the ContributionWeight performance term is scaled by THIS
+/// worker's leave-one-out alignment, which is what turns the α = 0.6 term
+/// from a per-round constant into a per-worker signal.
+pub struct AggregationAlignment;
+impl pallet_rewards::AlignmentProvider<AccountId> for AggregationAlignment {
+    fn alignment_bps(
+        task_id: pallet_task_registry::TaskId,
+        epoch: u32,
+        worker: &AccountId,
+    ) -> Option<i32> {
+        Aggregation::worker_alignment_bps(task_id, epoch, worker)
+    }
+}
+
 impl pallet_rewards::Config for Runtime {
     type MaxRewardRecipients = ConstU32<32>;
     type MaxSlashHistory = ConstU32<16>;
@@ -531,6 +591,7 @@ impl pallet_rewards::Config for Runtime {
     type MaxSamplesPerCommitment = ConstU32<4_096>;
     type MaxLossDeltaMilli = ConstU32<1_000>;
     type RoundLoss = AggregationRoundLoss;
+    type Alignment = AggregationAlignment;
 }
 
 pub type Executive = frame_executive::Executive<
@@ -820,6 +881,7 @@ mod tests {
                     crt_primes: BoundedVec::try_from(vec![59u64]).expect("crt primes"),
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(v2_sketch_config()),
+                    expected_round_cost: 0,
                 },
                 10_000,
             ));
@@ -857,6 +919,7 @@ mod tests {
                     crt_primes: BoundedVec::try_from(vec![59u64]).expect("crt primes"),
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(v2_sketch_config()),
+                    expected_round_cost: 0,
                 },
                 10_000,
             ));
@@ -935,6 +998,7 @@ mod tests {
                     crt_primes: BoundedVec::try_from(vec![59u64]).expect("crt primes"),
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(v2_sketch_config()),
+                    expected_round_cost: 0,
                 },
                 10_000,
             ));
@@ -1033,6 +1097,7 @@ mod tests {
                     crt_primes: BoundedVec::try_from(vec![wide.crt_primes[0]]).expect("crt primes"),
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(sketch),
+                    expected_round_cost: 0,
                 },
                 10_000,
             ));

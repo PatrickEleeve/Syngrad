@@ -274,6 +274,11 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
             // at 6s blocks, matching production-genesis-patch.json.
             "taskRegistry": {
                 "unbondingDelayBlocks": 201_600,
+                // S8 (docs/FLPOW_SECURITY.md): every task must declare an
+                // expected_round_cost so the economic safety condition
+                // P_audit * f_slash * bond > lambda * C_round is checkable.
+                // An unpriced task is one the bond cannot be SHOWN to deter.
+                "allowUnpricedTasks": false,
             },
         }));
 

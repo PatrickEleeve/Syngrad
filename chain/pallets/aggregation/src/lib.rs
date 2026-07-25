@@ -57,6 +57,8 @@ mod tests;
 pub mod binding;
 pub mod weights;
 pub use weights::WeightInfo;
+pub mod alignment;
+pub mod robust;
 mod types;
 
 pub use binding::{
@@ -281,6 +283,36 @@ pub mod pallet {
         #[pallet::constant]
         type MaxRoundParticipants: Get<u32>;
 
+        /// S6a: deviation multiple for the robust outlier statistic, ×100
+        /// (`350` = 3.5·MAD). Integer because the runtime has no floats.
+        #[pallet::constant]
+        type OutlierTauX100: Get<u32>;
+
+        /// S6a: a worker is flagged once more than this fraction (basis
+        /// points) of the opened coordinates are outliers. A single large
+        /// coordinate is normal; a majority of them is not.
+        #[pallet::constant]
+        type OutlierCoordBudgetBps: Get<u16>;
+
+        /// S6a: floor on MAD, in basis points of the coordinate's median
+        /// absolute value. Without it a coordinate where participants agree
+        /// exactly gives an infinite z for anyone differing at all.
+        #[pallet::constant]
+        type OutlierMadFloorBps: Get<u16>;
+
+        /// S6a: minimum cohort for the robust statistic to run at all.
+        /// Median/MAD are not estimators on 2–4 samples, and a small cohort
+        /// is exactly where one honest worker looks like an outlier.
+        #[pallet::constant]
+        type MinRobustCohort: Get<u32>;
+
+        /// S5: per-coordinate clamp for the alignment score, ×100 of the
+        /// cohort's median absolute opened value. Without it one enormous
+        /// coordinate decides the whole score — noisy for honest workers and
+        /// a cheap lever for a dishonest one.
+        #[pallet::constant]
+        type AlignmentCapX100: Get<u32>;
+
         /// Verified V2 commitments per `(task, epoch)` — wired to the fl-pow
         /// pallet in the runtime.
         type CommitmentSource: V2CommitmentProvider<Self::AccountId>;
@@ -487,6 +519,49 @@ pub mod pallet {
             NMapKey<Blake2_128Concat, T::AccountId>,
         ),
         OpeningRecordOf<T>,
+    >;
+
+    /// S6a: participants the robust statistic flagged as coordinate-wise
+    /// outliers for the shard's current round attempt.
+    ///
+    /// **OBSERVE-ONLY.** These accounts are still in `RoundParticipants` and
+    /// still fold into the aggregate — removing them is S6b, deferred behind
+    /// a data-plane deadlock (docs/FLPOW_SECURITY.md S6). What this buys
+    /// today: exclusion becomes visible, and S5 gets a partition to score
+    /// against.
+    ///
+    /// Absent is NOT the same as empty: an absent entry means the statistic
+    /// did not run (cohort below `MinRobustCohort`, or ragged vectors), which
+    /// is a coverage gap rather than a clean cohort.
+    #[pallet::storage]
+    #[pallet::getter(fn round_excluded)]
+    pub type RoundExcluded<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        Blake2_128Concat,
+        ShardIndex,
+        BoundedVec<T::AccountId, T::MaxRoundParticipants>,
+    >;
+
+    /// S5: per-worker leave-one-out alignment (bps, ±10_000) for the round
+    /// attempt, keyed `(task, epoch)` so settlement can read it after the
+    /// round's per-shard state has been cleared.
+    ///
+    /// This is what gives the α = 0.6 reward term individual information.
+    /// Before it, every worker in a task/epoch carried the identical
+    /// committee-median round loss delta, so a free-rider submitting a
+    /// well-formed near-zero update earned the same as real work.
+    #[pallet::storage]
+    #[pallet::getter(fn round_alignment)]
+    pub type RoundAlignment<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        Blake2_128Concat,
+        u32, // epoch
+        BoundedVec<(T::AccountId, i32), T::MaxRoundParticipants>,
+        ValueQuery,
     >;
 
     /// Participant set frozen at `close_openings` (workers whose openings
@@ -758,6 +833,21 @@ pub mod pallet {
         },
         /// All (non-dropped) participants' openings verified; the round
         /// advanced to `OpeningsVerified` with a frozen participant set.
+        /// S6a: the robust statistic ran over the opened projection.
+        ///
+        /// `excluded` is OBSERVE-ONLY — those accounts still fold into the
+        /// aggregate this round. `applicable = false` means the statistic
+        /// could not run at all (cohort too small), which operators must read
+        /// as "unchecked", never as "clean".
+        RoundOutliersScored {
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            round_id: RoundId,
+            attempt: u32,
+            applicable: bool,
+            excluded: u32,
+            cohort: u32,
+        },
         RoundOpeningsVerified {
             task_id: TaskId,
             shard_index: ShardIndex,
@@ -1977,6 +2067,10 @@ pub mod pallet {
                 .map_err(|_| Error::<T>::TooManyParticipants)?;
             let (participant_count, dropped_count) =
                 (participants.len() as u32, dropped.len() as u32);
+            // S6a: score the frozen cohort BEFORE it is stored, so the
+            // exclusion set and the participant set describe the same round
+            // attempt. Observe-only — `participants` is unchanged.
+            Self::score_round_outliers(task_id, shard_index, &participants, &state);
             RoundParticipants::<T>::insert(task_id, shard_index, participants);
 
             Self::advance_phase(&mut state, RoundPhase::OpeningsVerified);
@@ -1991,6 +2085,140 @@ pub mod pallet {
                 dropped: dropped_count,
             });
             Ok(())
+        }
+
+        /// S5: this worker's leave-one-out alignment for `(task, epoch)`, in
+        /// bps, or `None` when the round produced no signal.
+        ///
+        /// `None` must settle NEUTRAL, not as zero contribution: a round that
+        /// never reached the openings phase says nothing about the worker,
+        /// and pricing an aggregator failure as free-riding would punish the
+        /// wrong party.
+        pub fn worker_alignment_bps(
+            task_id: TaskId,
+            epoch: u32,
+            worker: &T::AccountId,
+        ) -> Option<i32> {
+            RoundAlignment::<T>::get(task_id, epoch)
+                .iter()
+                .find(|(account, _)| account == worker)
+                .map(|(_, score)| *score)
+        }
+
+        /// S6a: run the robust statistic over the frozen cohort's opened
+        /// coordinates and publish who it flags.
+        ///
+        /// OBSERVE-ONLY: nothing here changes `RoundParticipants` or the
+        /// aggregate. Enforcement is S6b (docs/FLPOW_SECURITY.md S6).
+        ///
+        /// Best-effort by construction — a cohort too small to estimate a
+        /// median leaves `RoundExcluded` ABSENT rather than empty, because
+        /// "we could not check" and "we checked and it was clean" must not
+        /// look the same to an operator.
+        fn score_round_outliers(
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            participants: &[T::AccountId],
+            state: &RoundStateOf<T>,
+        ) {
+            let params = crate::robust::RobustParams {
+                tau_x100: T::OutlierTauX100::get(),
+                coord_budget_bps: T::OutlierCoordBudgetBps::get(),
+                mad_floor_bps: T::OutlierMadFloorBps::get(),
+                min_cohort: T::MinRobustCohort::get(),
+            };
+
+            let mut sketches: Vec<Vec<i128>> = Vec::with_capacity(participants.len());
+            for worker in participants.iter() {
+                match RoundOpenings::<T>::get((task_id, shard_index, worker)) {
+                    Some(record) => sketches.push(record.sketch.into_inner()),
+                    // Cannot happen — `close_openings` just required an
+                    // opening for every included worker — but bailing beats
+                    // scoring a cohort with a hole in it.
+                    None => return,
+                }
+            }
+            let borrowed: Vec<&[i128]> = sketches.iter().map(|sketch| sketch.as_slice()).collect();
+
+            // S5: per-worker alignment, recorded for settlement. Unlike the
+            // outlier statistic this has NO cohort minimum — a two-worker
+            // round still yields a meaningful leave-one-out signal, and
+            // withholding it would silently restore the flat per-round score
+            // this exists to replace.
+            Self::record_alignment(task_id, &borrowed, participants);
+
+            let applicable = crate::robust::is_applicable(&borrowed, params);
+            let flagged = if applicable {
+                crate::robust::excluded_participants(&borrowed, params)
+            } else {
+                Vec::new()
+            };
+
+            let excluded_count = flagged.len() as u32;
+            if applicable {
+                let accounts: Vec<T::AccountId> = flagged
+                    .iter()
+                    .filter_map(|index| participants.get(*index as usize).cloned())
+                    .collect();
+                match BoundedVec::try_from(accounts) {
+                    Ok(bounded) => RoundExcluded::<T>::insert(task_id, shard_index, bounded),
+                    // The set is bounded by the participant count, which is
+                    // itself bounded by the same limit, so this is
+                    // unreachable; leaving the entry absent is the honest
+                    // fallback (reads as "unchecked", not "clean").
+                    Err(_) => RoundExcluded::<T>::remove(task_id, shard_index),
+                }
+            } else {
+                RoundExcluded::<T>::remove(task_id, shard_index);
+            }
+
+            Self::deposit_event(Event::RoundOutliersScored {
+                task_id,
+                shard_index,
+                round_id: state.round_id,
+                attempt: state.attempt,
+                applicable,
+                excluded: excluded_count,
+                cohort: participants.len() as u32,
+            });
+        }
+
+        /// S5: record each participant's leave-one-out alignment for the
+        /// task's CURRENT epoch, merging with whatever other shards already
+        /// wrote.
+        ///
+        /// Keyed by epoch rather than by round attempt because settlement
+        /// runs after the per-shard round state is cleared, and a signal
+        /// settlement cannot read is a signal that does not exist. Merging
+        /// (rather than overwriting) is what lets a multi-shard task
+        /// contribute one entry per worker per shard; a re-scored shard
+        /// replaces its own entry instead of appending a duplicate.
+        fn record_alignment(task_id: TaskId, sketches: &[&[i128]], participants: &[T::AccountId]) {
+            let scores = crate::alignment::alignment_bps(sketches, T::AlignmentCapX100::get());
+            if scores.len() != participants.len() {
+                // Ragged cohort: no scoring is better than a wrong one, since
+                // this feeds a payout.
+                return;
+            }
+            let Some(epoch) =
+                flchain_task_registry::Pallet::<T>::tasks(task_id).map(|task| task.epoch)
+            else {
+                return;
+            };
+            RoundAlignment::<T>::mutate(task_id, epoch, |entries| {
+                for (worker, score) in participants.iter().zip(scores.iter()) {
+                    match entries.iter_mut().find(|(account, _)| account == worker) {
+                        Some(existing) => existing.1 = *score,
+                        None => {
+                            // Full is not an error worth aborting a round
+                            // for: the bound equals the participant cap, so
+                            // it can only bind on a multi-shard task, and a
+                            // missing entry degrades that worker to neutral.
+                            let _ = entries.try_push((worker.clone(), *score));
+                        }
+                    }
+                }
+            });
         }
 
         /// Body of `attest_round` / `attest_round_shard`.
@@ -2753,6 +2981,11 @@ pub mod pallet {
                 None,
             );
             RoundParticipants::<T>::remove(task_id, shard_index);
+            // S6a: the exclusion set describes one cohort of one attempt.
+            // Leaving it behind would let a reader attribute the previous
+            // attempt's outliers to the new one — and, once S6b enforces it,
+            // exclude workers on evidence from a round they were not in.
+            RoundExcluded::<T>::remove(task_id, shard_index);
             // M4: attestation votes bind to one attempt's proposal hash;
             // stale votes are also rejected by the hash check, but clearing
             // keeps the buffer bounded across attempts.

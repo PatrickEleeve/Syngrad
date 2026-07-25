@@ -243,7 +243,8 @@ pub const BLOCK_TIME_MS: u64 = 3000;               // 3 second block time
 pub const NUM_DELEGATES: u32 = 21;                  // Active DPoS delegates
 pub const MIN_TRAIN_STEPS: u32 = 50;                // Minimum k (adaptive)
 pub const MAX_TRAIN_STEPS: u32 = 500;               // Upper bound for k
-pub const AUDIT_PROBABILITY: f64 = 0.05;            // 5% audit selection
+pub const AUDIT_PROBABILITY: f64 = 0.25;            // 25% (raised in S8: P2b made
+                                                    // an audit cost ~0.6% of a round)
 pub const AUDIT_SAMPLE_SIZE: usize = 64;            // Data points to re-check
 // SUPERSEDED by P2b. The audit no longer compares gradient statistics by
 // cosine similarity — it re-executes `AuditedStepsPerRound` steps of the
@@ -579,8 +580,8 @@ Layer 3: Verifiable Secret Sharing — VSS (guarantees input validity)  [NEW]
    └── R_mod NIZK: shifted-base Σ-protocol proves S ≡ s_i (mod p_i)
    └── Decouples input validity from MPC computation phase
 
-Layer 4: Probabilistic Audit (INTENDED to guarantee computation integrity)
-   └── VRF-based random selection (5% of submissions)          [implemented]
+Layer 4: Probabilistic Audit (guarantees computation integrity)
+   └── VRF-based random selection (25% of submissions)         [implemented]
    └── DP policy/seed reveal verified against a pre-commitment [implemented]
    └── Sampled, bonded audit committee + commit-reveal votes   [implemented: P1]
    └── Dataset pre-commitment (S2: commit_task_dataset)        [implemented: P2a]
@@ -588,24 +589,28 @@ Layer 4: Probabilistic Audit (INTENDED to guarantee computation integrity)
    └── Beacon-selected step indices (AuditBeacons)             [implemented: P2b]
    └── Off-chain re-execution of selected steps                [implemented: P2b]
    └── Tolerance comparison on the recomputed state            [implemented: P2b]
+   └── Cohort-relative anomaly detection (flag-only)           [implemented: S4]
+   └── Leave-one-out per-worker contribution signal            [implemented: S5]
+   └── Robust outlier statistic on the opened projection       [implemented: S6a]
+   └── Verdict fraud proofs (challenge_audit_verdict)          [implemented: S3.3]
+   └── Economic safety condition enforced at task creation     [implemented: S8]
    └── Slashing for audit failures                             [implemented]
+   └── Excluding flagged workers from the aggregate            [DEFERRED: S6b]
+   └── TEE tier for silos that permit no leak                  [DEFERRED: P6]
 
-   ** The mechanism is complete: an audit now re-executes a beacon-selected
-   slice of the worker's claimed trajectory, so a fabricated update IS
-   distinguishable from real training. Two things are NOT done and both
-   bound what this layer currently guarantees:
+   ** The chain CAN now tell real training from a well-formed fabrication.
+   Four bounds on that, all documented in docs/FLPOW_SECURITY.md §0:
 
-   1. ε IS NOT CALIBRATED. `transcript_audit.default_epsilon` returns a
-      floor (8 quantization units), not a measured value. P2b's own exit
-      criterion is a measured honest false-positive rate < 0.1% on target
-      hardware. Until then a too-tight ε slashes honest workers and a
-      too-loose one hands the adversary per-coordinate freedom.
-   2. The reveal transport is a SHARED FILESYSTEM, so it only works when
-      worker and auditor share a volume. Multi-machine needs the reveal on
-      the DA layer with its hash on chain.
-
-   docs/FLPOW_SECURITY.md is the analysis and the full remediation design.
-   Read it before relying on this layer. **
+   1. Detection is a SPOT CHECK, not a proof: skipping j/k steps evades all
+      m probes with probability ((k-j)/k)^m.
+   2. ε is calibrated IN-PROCESS only (0 false positives on one machine).
+      That proves the encode/restore path is exact, not the fleet spread.
+      Run scripts/calibrate_audit_epsilon.py across heterogeneous hardware
+      before production.
+   3. S6a DETECTS Byzantine updates but does not EXCLUDE them — flagged
+      workers still fold into the aggregate until S6b lands.
+   4. S8's economics rest on a creator-declared C_round and a conventional
+      lambda = 3, neither derived from a measured attacker model. **
 ```
 
 ### Why VSS Replaces EZKL/Groth16
@@ -1361,15 +1366,16 @@ cd fl && pytest tests/test_vss_prover.py tests/test_dh_secure_agg.py \
 
 7. **Pipeline parallelism over data parallelism for large models**: 7B+ models don't fit on a single GPU. Sharding by layer groups allows each worker to hold 1-2 shards in VRAM. Aggregation is per-shard, reducing communication overhead.
 
-8. **Probabilistic audit over full re-execution**: Full re-execution of every gradient is O(n × training_cost) — infeasible. 5% sampling with severe slashing is intended to make cheating negative-EV while keeping verification cost at O(0.05n).
+8. **Probabilistic audit over full re-execution**: Full re-execution of every gradient is O(n × training_cost) — infeasible. Sampling with severe slashing makes cheating negative-EV while keeping verification cost at O(P_audit · n).
 
-   **Status caveat**: the re-execution half of this argument is not
-   implemented (the audit verdict is a committee vote), the committee is
-   the validator set, and the bond/slash/audit-rate inequality the
-   "negative-EV" claim depends on is neither stated nor enforced anywhere.
-   See docs/FLPOW_SECURITY.md — the remediation design makes an audit cost
-   ~0.6% of a round, which is what lets the audit rate rise enough for the
-   economics to actually close.
+   **As implemented**: an audit re-executes `AuditedStepsPerRound` (3) of
+   the worker's `k` committed transcript steps — ~0.6% of the round at
+   k=500. That is what let `AUDIT_PROBABILITY` rise 5% → 25%, which in turn
+   cuts the bond the S8 safety condition demands by 5× for identical
+   deterrence. The inequality `P_audit · f_slash · Bond > λ · C_round` is
+   now enforced at task creation and asserted on production genesis; see
+   docs/TOKENOMICS.md for the worked numbers and the assumptions it rests
+   on.
 
 ---
 

@@ -47,6 +47,10 @@ impl crate::Config for Test {
     type AllowV1Tasks = frame_support::traits::ConstBool<true>;
     type Currency = Balances;
     type MinWorkerBond = ConstU128<1_000>;
+    type EconomicSafetyMarginX100 = ConstU32<300>;
+    type AuditProbabilityBps = ConstU16<2_500>;
+    type AuditFailureSlashBps = ConstU16<1_000>;
+    type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
     type MaxCheckpointCidLen = ConstU32<96>;
@@ -104,6 +108,7 @@ fn scheduler_assigns_every_shard() {
         status: TaskStatus::Pending,
         verification_profile: VerificationProfile::V1Norm,
         sketch_config: None,
+        expected_round_cost: 0,
     };
     let workers = vec![
         WorkerCapabilityData {
@@ -163,6 +168,7 @@ fn pallet_registers_workers_and_assigns_tasks() {
                 crt_primes: BoundedVec::try_from(vec![59, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
             },
             BUDGET,
         ));
@@ -193,6 +199,7 @@ fn pallet_accepts_v2_sketch_tasks_with_complete_config() {
                 crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
                 verification_profile: VerificationProfile::V2Sketch,
                 sketch_config: Some(v2_sketch_config()),
+                expected_round_cost: 0,
             },
             BUDGET,
         ));
@@ -225,6 +232,7 @@ fn pallet_rejects_v2_sketch_tasks_without_config() {
                     crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: None,
+                    expected_round_cost: 0,
                 },
                 BUDGET,
             ),
@@ -324,6 +332,7 @@ fn pallet_completes_task() {
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
             },
             BUDGET,
         ));
@@ -364,6 +373,7 @@ fn auto_assign_pending_tasks_assigns_and_records_epoch() {
                 crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
             },
             BUDGET,
         ));
@@ -418,6 +428,7 @@ fn auto_assign_skips_already_assigned_tasks() {
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
             },
             BUDGET,
         ));
@@ -437,6 +448,7 @@ fn auto_assign_skips_already_assigned_tasks() {
                 crt_primes: BoundedVec::try_from(vec![61]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
             },
             BUDGET,
         ));
@@ -467,6 +479,7 @@ fn auto_assign_does_nothing_with_no_workers() {
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
             },
             BUDGET,
         ));
@@ -511,6 +524,7 @@ fn epoch_observer_processes_only_one_indexed_task() {
                     crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
                     verification_profile: VerificationProfile::V1Norm,
                     sketch_config: None,
+                    expected_round_cost: 0,
                 },
                 BUDGET,
             ));
@@ -569,6 +583,7 @@ fn epoch_observer_uses_epoch_index_only() {
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
             },
             BUDGET,
         ));
@@ -585,6 +600,7 @@ fn epoch_observer_uses_epoch_index_only() {
                 crt_primes: BoundedVec::try_from(vec![61]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
             },
             BUDGET,
         ));
@@ -627,6 +643,7 @@ fn advance_task_epoch_unchecked_requires_assigned_state() {
                 crt_primes: BoundedVec::try_from(vec![59, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
             },
             BUDGET,
         ));
@@ -782,6 +799,7 @@ fn default_task_params(
         crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
         verification_profile: VerificationProfile::V1Norm,
         sketch_config: None,
+        expected_round_cost: 0,
     }
 }
 
@@ -939,6 +957,7 @@ fn pallet_rejects_weak_v2_sketch_parameters() {
                         crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
                         verification_profile: VerificationProfile::V2Sketch,
                         sketch_config: Some(config),
+                        expected_round_cost: 0,
                     },
                     BUDGET,
                 ),
@@ -1440,4 +1459,102 @@ fn degenerate_dataset_commitments_are_rejected() {
             crate::Error::<Test>::TaskNotFound
         );
     });
+}
+
+// --- S8: the economic safety condition ----------------------------------
+
+fn priced_params(
+    cost: u128,
+) -> CreateTaskParams<BoundedVec<u8, ConstU32<32>>, BoundedVec<u64, ConstU32<8>>> {
+    let mut params = default_task_params(1);
+    params.expected_round_cost = cost;
+    params
+}
+
+#[test]
+fn a_task_the_bond_cannot_deter_is_refused() {
+    // S8: P_audit * f_slash * MinWorkerBond > lambda * C_round. With the
+    // mock's bond 1_000, P 25%, f 10% and lambda 3.0, the deterrent is
+    // 1_000 * 0.25 * 0.10 = 25 and the largest securable round costs
+    // 25 / 3 = 8. Accepting a costlier task would mean running one where
+    // cheating is positive-EV BY CONSTRUCTION, which no amount of later
+    // auditing repairs.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            priced_params(8),
+            BUDGET,
+        ));
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), priced_params(9), BUDGET,),
+            crate::Error::<Test>::InsufficientBondForRoundCost
+        );
+    });
+}
+
+#[test]
+fn the_declared_round_cost_is_stored_for_later_audit() {
+    // A check whose input is not recorded cannot be re-derived: without the
+    // stored value nobody can confirm afterwards WHICH cost the task was
+    // admitted against.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            priced_params(8),
+            BUDGET,
+        ));
+        let task_id = TaskRegistry::next_task_id() - 1;
+        assert_eq!(TaskRegistry::tasks(task_id).unwrap().expected_round_cost, 8);
+    });
+}
+
+#[test]
+fn an_unpriced_task_is_allowed_only_where_genesis_permits_it() {
+    // The mock sets AllowUnpricedTasks = true (dev posture), so cost 0 is
+    // accepted here — and `scripts/check_prod_spec.py` asserts production
+    // genesis sets it false, because an unpriced task is one the bond cannot
+    // be SHOWN to deter.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            priced_params(0),
+            BUDGET,
+        ));
+    });
+}
+
+#[test]
+fn the_safety_margin_is_a_strict_multiple_not_a_bare_comparison() {
+    // lambda = 3.0 means the deterrent must EXCEED the cost threefold. A
+    // cost equal to the raw deterrent (25) must fail; only cost <= 25/3
+    // passes.
+    new_test_ext().execute_with(|| {
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), priced_params(25), BUDGET,),
+            crate::Error::<Test>::InsufficientBondForRoundCost
+        );
+    });
+}
+
+#[test]
+fn economic_constants_match_the_live_parameters() {
+    // The S8 check reads task-registry CONSTANTS that mirror parameters
+    // living in other pallets. Silent drift would leave the check looking
+    // enforced while comparing against numbers the network no longer uses,
+    // which is worse than not having it.
+    //
+    // Mirrors: FlPow::AuditProbability and the rewards
+    // `SlashReason::AuditFailure::base_bps()`. The mock uses the same values
+    // as the runtime, so asserting them here pins both.
+    use frame_support::traits::Get;
+    assert_eq!(
+        <<Test as crate::Config>::AuditProbabilityBps as Get<u16>>::get(),
+        2_500,
+        "must equal FlPow::AuditProbability (25%)",
+    );
+    assert_eq!(
+        <<Test as crate::Config>::AuditFailureSlashBps as Get<u16>>::get(),
+        1_000,
+        "must equal SlashReason::AuditFailure::base_bps() (10%)",
+    );
 }

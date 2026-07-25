@@ -69,6 +69,32 @@ impl RoundLossProvider for () {
     }
 }
 
+/// S5: this worker's leave-one-out alignment for a task/epoch, in bps
+/// (±10_000). Wired in the runtime to
+/// `flchain_aggregation::Pallet::worker_alignment_bps`.
+///
+/// `None` means "no signal" and MUST settle as neutral, not as zero
+/// contribution: a worker whose round never reached the openings phase has
+/// not been shown to be a free-rider, and paying it as one would penalise
+/// an aggregator failure.
+pub trait AlignmentProvider<AccountId> {
+    fn alignment_bps(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+        worker: &AccountId,
+    ) -> Option<i32>;
+}
+
+impl<AccountId> AlignmentProvider<AccountId> for () {
+    fn alignment_bps(
+        _task_id: flchain_task_registry::TaskId,
+        _epoch: u32,
+        _worker: &AccountId,
+    ) -> Option<i32> {
+        None
+    }
+}
+
 #[derive(
     Clone,
     Eq,
@@ -152,9 +178,9 @@ pub mod pallet {
     use flchain_task_registry::WORKER_RESERVE_ID;
 
     use super::{
-        ContributionScore, DEFAULT_REPUTATION, MAX_REPUTATION, RoundFinalizedProvider,
-        RoundLossProvider, SketchVerificationStatus, SlashReason, SlashRecord, apply_slash,
-        contribution_weights, quality_factor_bps, update_reputation,
+        AlignmentProvider, ContributionScore, DEFAULT_REPUTATION, MAX_REPUTATION,
+        RoundFinalizedProvider, RoundLossProvider, SketchVerificationStatus, SlashReason,
+        SlashRecord, apply_slash, contribution_weights, quality_factor_bps, update_reputation,
     };
 
     #[pallet::config]
@@ -204,6 +230,12 @@ pub mod pallet {
         /// the aggregation pallet's `report_round_loss` median in the
         /// runtime (spec 14).
         type RoundLoss: RoundLossProvider;
+
+        /// S5: per-worker leave-one-out alignment source, wired to the
+        /// aggregation pallet in the runtime. `()` disables the signal and
+        /// settles every worker neutral, which reproduces the pre-S5
+        /// behaviour exactly.
+        type Alignment: AlignmentProvider<Self::AccountId>;
     }
 
     #[pallet::pallet]
@@ -625,6 +657,9 @@ pub mod pallet {
                     audit_failures: 0,
                     reliability_bps: 0,
                     loss_delta_milli: 0,
+                    // S5: filled below from the alignment provider; 0 here
+                    // means "not yet scored", not "contributed nothing".
+                    alignment_bps: 0,
                 });
                 let prior_commitments = score.commitment_count;
                 score.total_samples = score.total_samples.saturating_add(total_samples);
@@ -779,6 +814,31 @@ pub mod pallet {
                     (delta_sum / delta_count) as i32
                 } else {
                     0
+                };
+
+                // S5: average this worker's leave-one-out alignment across
+                // its V2 tasks. A task with NO signal (the round never
+                // reached the openings phase) settles NEUTRAL rather than
+                // zero — an aggregator failure must not be priced as
+                // free-riding.
+                let mut align_sum: i64 = 0;
+                let mut align_count: i64 = 0;
+                for task_id in EpochSketchTasks::<T>::get(prev_epoch, &contribution.account).iter()
+                {
+                    if let Some(alignment) =
+                        T::Alignment::alignment_bps(*task_id, prev_epoch, &contribution.account)
+                    {
+                        align_sum = align_sum.saturating_add(alignment as i64);
+                        align_count += 1;
+                    }
+                }
+                contribution.alignment_bps = if align_count > 0 {
+                    (align_sum / align_count) as i32
+                } else {
+                    // Neutral = full round credit, i.e. exactly the
+                    // pre-S5 behaviour. Chains without the aggregation
+                    // provider wired are unaffected.
+                    10_000
                 };
             }
 

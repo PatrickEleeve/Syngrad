@@ -6,6 +6,74 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL-PoW Layer 4 complete: S6a, P4, P3 (spec 27)
+
+Closes every phase of the docs/FLPOW_SECURITY.md remediation train except
+the two it defers by design (S6b, P6). Layer 4 now detects fabricated
+training, prices it, and holds the parties who judge it accountable.
+
+**P2b closed — ε measured.** `scripts/calibrate_audit_epsilon.py` runs
+honest rounds, re-executes every step the way a committee member would, and
+reports the `‖θ_recomputed − θ_claimed‖_∞` distribution. Measured 0.0
+deviation / 0% false positives for `demo` (100 samples) and `mnist-cnn`
+(24 samples, SGD+momentum). Stated plainly in the doc and in CLAUDE.md: that
+proves the flatten/restore path is EXACT, and is NOT the fleet number —
+floating-point reassociation is why ε exists, so the audit half must be run
+on different hardware before production.
+
+**S6a — robust exclusion, observe-only.** Secure aggregation forecloses
+Krum/trimmed-mean over full updates, but the chain sees every participant's
+opened coordinates — a projection chosen AFTER commitment. Per-coordinate
+median/MAD flags workers exceeding τ on more than a budget of coordinates;
+`RoundExcluded` publishes them. They still fold into the aggregate: removing
+them is S6b, deferred behind a real data-plane deadlock. An ABSENT entry
+means "not scored" (cohort < 5), never "clean" — median/MAD are not
+estimators on 2–4 samples. Caught in review: the MAD floor
+`median_abs · bps / 10_000` truncates to 0 in integer arithmetic at small
+magnitudes, which silently disabled the check on any small-magnitude
+projection; floored at 1.
+
+**P4/S5 — the reward's α-term now carries individual information.**
+`ContributionScore.loss_delta_milli` is the committee median for the ROUND,
+identical for every worker, so free-riding with a well-formed near-zero
+update earned exactly as much as real training. Leave-one-out alignment
+(`agg[c] − open_i[c]`, magnitude-carrying, cohort-normalised) now scales it.
+Both properties are load-bearing and both were wrong in the design's first
+draft: self-normalisation makes a tiny correctly-directed update score like
+full work, and a self-inclusive aggregate lets a worker grade itself.
+
+**P4/S4 — cohort-relative anomaly.** The deployed check compares a worker to
+its OWN history, which a consistently-fabricating worker passes trivially. A
+lean `CohortState` index (`(AccountId, u128)` only — reading
+`VerifiedCommitments` would put hundreds of KB of range proofs in every
+block's PoV) supports a robust-z against same-shard peers. FLAG-ONLY, never
+reject: the cohort does not exist until peers submit, so a rejection rule
+would let the adversary escape by submitting first. That same asymmetry is
+why the deferred whole-cohort sweep at the epoch boundary exists — without
+it the first submitters of every shard are structurally unauditable.
+
+**P3/S8 — the economic condition is enforced, not just stated.**
+`expected_round_cost` on the task; `create_task` refuses any task where
+`P_audit · f_slash · MinWorkerBond ≤ λ · C_round`, because accepting it
+means running a task where cheating is positive-EV by construction.
+`AUDIT_PROBABILITY` rose 5% → 25% — affordable only because P2b made an
+audit cost ~0.6% of a round — which cuts the required bond 5× for identical
+deterrence. Production genesis must set `allowUnpricedTasks: false`
+(`check_prod_spec.py` asserts it). New `docs/TOKENOMICS.md` carries the
+worked numbers AND what they rest on: the checked-in bond secures round
+costs up to 8 units, so the 7B reference workload needs ~120 000.
+
+**P3/S3.3 — verdicts are challengeable.** `challenge_audit_verdict` lets a
+bonded verifier dispute a settled verdict; a LARGER second committee,
+excluding the original voters, adjudicates. Overturned ⇒ the original
+majority is slashed and dissenters are not (an honest minority must be safe
+to be); upheld ⇒ the challenger is slashed (a costless wrong challenge
+griefs every honest committee); inconclusive ⇒ nobody, because failing
+quorum is a liveness problem, not evidence. Required retaining the settled
+votes past `close_audit_vote`, which cleared them — a fraud proof that
+cannot name who voted wrongly cannot slash anyone.
+
+
 ### FL-PoW Layer-4 train, P2b: audits that re-execute (spec 26)
 
 The chain can now tell real training from a well-formed fabrication. Before

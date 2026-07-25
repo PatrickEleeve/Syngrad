@@ -8,6 +8,7 @@
     "allowUnattestedFinalize": false
   },
   "taskRegistry": {
-    "unbondingDelayBlocks": 201600
+    "unbondingDelayBlocks": 201600,
+    "allowUnpricedTasks": false
   }
 }

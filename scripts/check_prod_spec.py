@@ -15,6 +15,9 @@ Checks the genesis policies that MUST hold on any production FLChain network:
    Training Transcript binding (P2a of docs/FLPOW_SECURITY.md). Without it a
    commitment is unauditable: the chain cannot distinguish real training from
    a well-formed fabrication.
+6. ``TaskRegistry.AllowUnpriced == false`` — every task must declare an
+   ``expected_round_cost``, so the S8 economic safety condition
+   ``P_audit · f_slash · bond > λ · C_round`` is actually checkable.
 
 Supports both spec styles:
 
@@ -135,6 +138,7 @@ ALLOW_UNATTESTED_KEY = ("Aggregation", "AllowUnattested")
 DP_BUDGET_KEY = ("FlPow", "DpBudgetLimit")
 UNBONDING_DELAY_KEY = ("TaskRegistry", "UnbondingDelay")
 REQUIRE_TRANSCRIPT_KEY = ("FlPow", "RequireTranscript")
+ALLOW_UNPRICED_KEY = ("TaskRegistry", "AllowUnpriced")
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +250,19 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
                 "FlPow.RequireTranscript is false (commitments without a training "
                 "transcript are unauditable)"
             )
+
+        # S8: an unpriced task is one whose bond cannot be SHOWN to deter
+        # cheating, so the economic safety condition is unverifiable for it.
+        allow_unpriced = raw_bool(*ALLOW_UNPRICED_KEY)
+        if allow_unpriced is None:
+            violations.append(
+                "raw spec is missing TaskRegistry.AllowUnpriced (genesis build always writes it)"
+            )
+        elif allow_unpriced:
+            violations.append(
+                "TaskRegistry.AllowUnpriced is true (tasks may declare no round "
+                "cost, so the S8 bond condition cannot be checked for them)"
+            )
         return violations, warnings
 
     patch = _find_patch(spec)
@@ -289,6 +306,15 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
         violations.append(
             "flPow.requireTranscript is absent or false (commitments without a "
             "training transcript are unauditable; production must require it)"
+        )
+    # S8 (docs/FLPOW_SECURITY.md): the runtime default is the PERMISSIVE dev
+    # value, so production patches must set it explicitly. An unpriced task
+    # is one whose bond cannot be shown to deter cheating.
+    if bool(task_registry.get("allowUnpricedTasks", True)):
+        violations.append(
+            "taskRegistry.allowUnpricedTasks is absent or true (tasks may declare "
+            "no expected_round_cost, so the S8 economic safety condition cannot "
+            "be checked for them)"
         )
     return violations, warnings
 

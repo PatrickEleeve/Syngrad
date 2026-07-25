@@ -76,6 +76,19 @@ pub struct CreateTaskParams<Name, Primes> {
     /// M6 (spec 15): data-plane profile — trailing SCALE append; pre-spec-15
     /// encoders append `0x00` (`HorizontalAdapterFL`).
     pub task_profile: types::TaskProfile,
+    /// S8: the creator's declared compute cost of ONE honest round, in the
+    /// same units as the bond (docs/FLPOW_SECURITY.md S8).
+    ///
+    /// This is what makes the economic safety condition checkable:
+    /// `P_audit · f_slash · MinWorkerBond > λ · C_round`. A task whose
+    /// declared cost the configured bond cannot deter is REJECTED at
+    /// creation, because accepting it would mean running a task where
+    /// cheating is positive-EV by construction.
+    ///
+    /// `0` opts out and is permitted only when `AllowUnpricedTasks` is set —
+    /// a dev/testnet escape hatch that production genesis must close.
+    /// Trailing SCALE append.
+    pub expected_round_cost: u128,
 }
 
 #[frame_support::pallet]
@@ -140,6 +153,29 @@ pub mod pallet {
         /// (Phase C of docs/AGGREGATOR_DECENTRALIZATION.md).
         #[pallet::constant]
         type MinAggregatorBond: Get<super::BalanceOf<Self>>;
+
+        /// S8: safety margin λ, ×100 (`300` = 3.0). The deterrent must
+        /// EXCEED the round cost by this factor, not merely match it.
+        #[pallet::constant]
+        type EconomicSafetyMarginX100: Get<u32>;
+
+        /// S8: the live audit selection probability in basis points. MUST
+        /// match `FlPow::AuditProbability`; drift makes the safety check
+        /// meaningless while still looking enforced.
+        #[pallet::constant]
+        type AuditProbabilityBps: Get<u16>;
+
+        /// S8: the `AuditFailure` slash fraction in basis points. MUST match
+        /// `SlashReason::AuditFailure::base_bps()` in the rewards pallet.
+        #[pallet::constant]
+        type AuditFailureSlashBps: Get<u16>;
+
+        /// S8: permit tasks that declare no round cost. Dev/testnet only —
+        /// production genesis must set this false, and
+        /// `scripts/check_prod_spec.py` asserts it, because an unpriced task
+        /// is one the bond cannot be shown to deter.
+        #[pallet::constant]
+        type AllowUnpricedTasks: Get<bool>;
 
         /// Default unbonding delay (blocks) between deregistration/unbond
         /// and the bond becoming claimable. Genesis-overridable via
@@ -596,6 +632,13 @@ pub mod pallet {
         WorkerNotAssignedToTask,
         /// S2: the caller's worker registration is missing or inactive.
         WorkerInactive,
+        /// S8: `P_audit · f_slash · MinWorkerBond` does not cover
+        /// `λ · expected_round_cost` — cheating on this task would be
+        /// positive-EV, so the task is refused rather than run insecurely.
+        InsufficientBondForRoundCost,
+        /// S8: the task declared no round cost and this chain does not allow
+        /// unpriced tasks (`AllowUnpricedTasks = false`).
+        RoundCostRequired,
     }
 
     #[pallet::call]
@@ -730,6 +773,7 @@ pub mod pallet {
                 params.verification_profile,
                 params.sketch_config.as_ref(),
             )?;
+            Self::ensure_economically_deterred(params.expected_round_cost)?;
 
             let task_id = NextTaskId::<T>::get();
             PendingTasksByEpoch::<T>::try_mutate(params.epoch, |pending| -> DispatchResult {
@@ -763,6 +807,7 @@ pub mod pallet {
                 status: TaskStatus::Pending,
                 verification_profile: params.verification_profile,
                 sketch_config: params.sketch_config,
+                expected_round_cost: params.expected_round_cost,
                 task_profile: params.task_profile,
             };
 
@@ -1277,6 +1322,48 @@ pub mod pallet {
             task_id: TaskId,
         ) -> BoundedVec<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask> {
             TaskAssignments::<T>::get(task_id)
+        }
+
+        /// S8: reject a task whose declared round cost the configured bond
+        /// cannot deter (docs/FLPOW_SECURITY.md S8).
+        ///
+        /// ```text
+        /// P_audit · f_slash · MinWorkerBond  >  λ · C_round
+        /// ```
+        ///
+        /// Everything on the left is a runtime constant and `C_round` is
+        /// declared by the creator, so this is checkable at creation — and
+        /// creation is the only honest place for it. Accepting a task the
+        /// bond cannot secure means running a task where cheating is
+        /// positive-EV *by construction*, and no amount of later auditing
+        /// fixes that.
+        ///
+        /// The three constants MUST match their live counterparts
+        /// (`FlPow::AuditProbability`, the rewards `AuditFailure` slash);
+        /// the runtime asserts that in `economic_constants_match_the_live_
+        /// parameters`, because silent drift here makes the check
+        /// meaningless while still looking enforced.
+        fn ensure_economically_deterred(expected_round_cost: u128) -> DispatchResult {
+            if expected_round_cost == 0 {
+                // Unpriced task: permitted only where genesis says so.
+                ensure!(T::AllowUnpricedTasks::get(), Error::<T>::RoundCostRequired);
+                return Ok(());
+            }
+            let bond: u128 = T::MinWorkerBond::get().saturated_into();
+            // bond·P·f/10^8 >= λ_x100·C/100
+            //   <=> bond·P·f·100 >= λ_x100·C·10^8
+            let deterrent = bond
+                .saturating_mul(T::AuditProbabilityBps::get() as u128)
+                .saturating_mul(T::AuditFailureSlashBps::get() as u128)
+                .saturating_mul(100);
+            let required = (T::EconomicSafetyMarginX100::get() as u128)
+                .saturating_mul(expected_round_cost)
+                .saturating_mul(100_000_000);
+            ensure!(
+                deterrent >= required,
+                Error::<T>::InsufficientBondForRoundCost
+            );
+            Ok(())
         }
 
         /// The `(data_root, n_records)` this worker had committed for `epoch`

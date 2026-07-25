@@ -436,3 +436,49 @@ def test_loading_a_state_of_the_wrong_length_raises(honest_round):
     model = _model(torch)
     with pytest.raises(ValueError, match="values"):
         _load_flat(model, [0.1, 0.2])
+
+
+# --- epsilon calibration (P2b exit criterion) ---------------------------
+
+
+def test_calibration_measures_a_zero_false_positive_rate_in_process():
+    # P2b's exit criterion is a MEASURED honest false-positive rate < 0.1%,
+    # not a guessed tolerance. This runs the shipped harness at small scale
+    # so a regression in the encode/restore path (which would show up as a
+    # nonzero in-process deviation) fails CI rather than silently slashing
+    # honest workers in production.
+    #
+    # NOTE what this does and does not establish: same process, same machine,
+    # so it proves the flatten/load round-trip is exact. The FLEET number —
+    # the one the exit criterion actually asks for — needs the audit half run
+    # on different hardware than the training half.
+    pytest.importorskip("torch")
+    import importlib.util
+    import pathlib
+
+    spec = importlib.util.spec_from_file_location(
+        "calibrate_audit_epsilon",
+        pathlib.Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "calibrate_audit_epsilon.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    deviations = module.measure(
+        model_name="demo",
+        rounds=3,
+        steps=5,
+        batch_size=4,
+        max_grad_norm=10.0,
+        scale_log2=DEFAULT_SCALE_LOG2,
+    )
+    assert len(deviations) == 15
+    report = module.summarise(
+        deviations, scale_log2=DEFAULT_SCALE_LOG2, margin=8.0
+    )
+    assert report["non_finite"] == 0, "a length mismatch means the wrong model"
+    assert report["fp_rate_at_current_default"] == 0.0
+    # The shipped default must not be BELOW what the measurement recommends,
+    # or honest workers fail audits the moment they hit the observed spread.
+    assert report["current_default_epsilon"] >= report["recommended_epsilon"]

@@ -195,21 +195,33 @@ enqueue pending audit selection at (submission_block + AuditEntropyDelayBlocks)
 # AuditEntropyDelayBlocks (default 5) blocks later, in on_initialize:
 entropy = H("FLCHAIN-AUDIT-ENTROPY-V1", block_hash(n-1) || block_hash(n-2) || block_hash(n-3))
 delayed_output = H(worker, task_id, epoch, shard_index, vrf_pre_output, submitted_at, entropy)
-if VRF.evaluate(delayed_output) <= AuditProbability (0.05):
+if VRF.evaluate(delayed_output) <= AuditProbability (0.25):
     enqueue pending audit(task_id, worker, epoch, shard_index)
 ```
 
-Scheduled audits require the worker to re-run training on a 64-sample deterministic
-dataset and submit the resulting gradient to the audit committee (the active
-DPoS delegate set). Committee members resolve the pending audit on-chain by
-voting with `vote_audit(...)`; the verdict lands once ceil(2c/3) members agree.
-A failed verdict automatically marks the worker slashable in the rewards
+A scheduled audit derives `AuditedStepsPerRound` (3) step indices from the
+same delayed beacon (`AuditBeacons` pins it, so worker and committee cannot
+disagree about scope) and the worker opens those steps of its committed
+training transcript: `θ_{i-1}`, the optimizer state, `θ_i`, the batch
+records with Merkle paths into the pre-committed `data_root`, and the round
+seed. Each committee member RE-EXECUTES one optimizer step and accepts iff
+the recomputed state matches within `ε` (docs/FLPOW_SECURITY.md S1).
+
+The committee is SAMPLED from the bonded verifier pool — not the DPoS
+delegate set — and votes commit–reveal (`commit_audit_vote` /
+`reveal_audit_vote` / `close_audit_vote`); the verdict lands once ceil(2c/3)
+members agree. A failed verdict marks the worker slashable in the rewards
 pallet (settled at epoch settlement) — Root cannot resolve or forge audits.
+
+A settled verdict is itself challengeable for `ChallengeWindowBlocks` via
+`challenge_audit_verdict`: a larger second committee, excluding the original
+voters, re-adjudicates, and the losing side is slashed. This makes the
+committee accountable rather than merely trusted.
 
 **Residual trust in audit selection (as implemented).** The resolution entropy
 is derived several blocks after submission and folds together the hashes of
 multiple recent blocks (authored, in general, by different delegates). This makes
-it materially harder for a worker to grind the ≤5% audit outcome than the earlier
+it materially harder for a worker to grind the ≤25% audit outcome than the earlier
 single-parent-hash source. It is **not** perfectly unbiasable: a coalition
 controlling a majority of the consecutive block authors across the delay window
 could still bias the outcome. Fully unbiasable selection (e.g. a VRF/randomness
@@ -317,9 +329,15 @@ pub const BLOCK_TIME_MS:          u64  = 3_000;    // Aura slot duration
 pub const NUM_DELEGATES:          u32  = 21;        // Active DPoS set
 pub const MIN_TRAIN_STEPS:        u32  = 50;        // Adaptive k lower bound
 pub const MAX_TRAIN_STEPS:        u32  = 500;       // Adaptive k upper bound
-pub const AUDIT_PROBABILITY:      f64  = 0.05;      // 5% audit selection
+pub const AUDIT_PROBABILITY:      f64  = 0.25;      // 25% (raised in S8; an
+                                                    // audit costs ~0.6% of a
+                                                    // round since P2b)
 pub const AUDIT_SAMPLE_SIZE:      usize= 64;        // Data points for re-check
-pub const COSINE_SIM_THRESHOLD:   f64  = 0.95;      // Audit gradient match
+// SUPERSEDED by P2b. The audit no longer compares gradient statistics by
+// cosine similarity — it re-executes `AuditedStepsPerRound` (3) of the
+// worker's committed transcript steps and compares the recomputed parameter
+// state under an L-inf tolerance epsilon. See docs/FLPOW_SECURITY.md S1.
+pub const COSINE_SIM_THRESHOLD:   f64  = 0.95;      // (superseded, unused)
 pub const SLASH_FRACTION_RANGE:   Perbill = 20%;    // Invalid range/mod proof
 pub const MAX_GRADIENT_NORM:      f64  = 10.0;      // Pre-proof norm cap
 pub const RSA_MODULUS_BITS:       u32  = 2048;      // VSS security parameter
