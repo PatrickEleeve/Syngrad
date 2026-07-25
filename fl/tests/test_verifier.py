@@ -244,6 +244,87 @@ def test_verifier_da_ok_approves(tmp_path):
     assert verdict.approve is True
 
 
+def test_verifier_rejects_manifest_bound_to_another_round(tmp_path):
+    # Regression: _check_da verified only that blake2b(manifest bytes) ==
+    # da_manifest_hash and that each listed object hashed correctly. A
+    # leader could therefore republish a PREVIOUS round's manifest bytes
+    # (and objects) under the current round's keys and bind that hash —
+    # every content check passed while the DA layer described an aggregate
+    # this round never produced.
+    from flchain_fl.da_manifest import build_round_manifest
+    from flchain_fl.verifier import DAFetcher
+
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    round_id = int(state["round_id"])
+    attempt = int(state["attempt"])
+
+    # A manifest that DECLARES a different round, stored under THIS round's
+    # object keys (what a replaying leader would publish).
+    stale, objects = build_round_manifest(
+        task_id=0,
+        round_id=round_id + 1,
+        attempt=attempt,
+        epoch=1,
+        transcript_bytes=b'{"transcript":1}',
+        checkpoint_bytes=b'{"checkpoint":2}',
+        checkpoint_cid="bafy-checkpoint",
+        replicas=["local"],
+    )
+    for key, payload in objects.items():
+        key = key.replace(f"round-{round_id + 1}", f"round-{round_id}")
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=stale.manifest_hash(),
+    )
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    verdict = verifier.check_round()
+    assert verdict.dimensions["da"] == "mismatch"
+    assert verdict.approve is False
+
+
+def test_verifier_rejects_manifest_without_transcript_entry(tmp_path):
+    # Regression: a manifest listing NO entries satisfied every per-entry
+    # check vacuously and scored the da dimension "ok" with nothing
+    # published at all.
+    from flchain_fl.da_manifest import DataAvailabilityManifest, manifest_key
+    from flchain_fl.verifier import DAFetcher
+
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    round_id = int(state["round_id"])
+    attempt = int(state["attempt"])
+
+    empty = DataAvailabilityManifest(
+        task_id=0, round_id=round_id, attempt=attempt, epoch=1, entries=[]
+    )
+    path = tmp_path / manifest_key(0, round_id, attempt)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(empty.to_canonical_json())
+
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=empty.manifest_hash(),
+    )
+    verifier = RoundVerifier(client, 0, da_fetcher=DAFetcher(base_dir=str(tmp_path)))
+    verdict = verifier.check_round()
+    assert verdict.dimensions["da"] == "mismatch"
+
+
 def test_verifier_da_hash_mismatch_rejects(tmp_path):
     from flchain_fl.verifier import DAFetcher
 

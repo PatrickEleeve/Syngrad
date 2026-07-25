@@ -6,6 +6,74 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Audit remediation: full-repository review of 9 subsystems (spec 23)
+
+A nine-dimension audit of the chain, privacy crate, Python stack, scripts
+and docs produced 45 findings. Every one was re-verified against the source
+before any change; the 11 high-severity and the actionable medium/low items
+are fixed here, each with a regression test.
+
+**Consensus / epoch accounting**
+* Epoch barrier keyed `(task, epoch)` with carry-forward + a crank gate: a
+  fast shard could otherwise run a round ahead and complete the NEXT
+  epoch's barrier alone, advancing `task.epoch` past an epoch its siblings
+  never contributed to (silent reward/loss mis-bucketing).
+
+**Slashing / economics — every one of these made cheating cheaper**
+* `submit_commitment` now requires a live registration: task assignments
+  outlive `deregister_worker`, so a worker could keep earning after its
+  bond was released — the exact escape A2 closed.
+* Late audit verdicts slash directly when the epoch already settled.
+  Settlement is permissionless with no audit horizon, so a worker could
+  settle one block after submitting and the AuditFailure penalty was
+  simply skipped.
+* `record_epoch_sketch_status` (legacy, callable by any bonded aggregator)
+  can no longer overwrite a status the chain verified itself — it could
+  both fabricate a 25% slash and whitewash a failed worker.
+* Per-epoch `SettledEpochs` marker replaces the global monotonic
+  watermark, which permanently stranded any task starting below the
+  highest-ever-settled epoch (escrow already burned).
+* Reputation was fed Perbill parts on a bps scale and saturated for every
+  contributor; evicted aggregators could re-enter leader election
+  immediately; `withdraw_unbonded` demanded an exact unreserve and could
+  lock matured funds after a rounded slash; dropped VRF audits now emit
+  `AuditDropped` instead of vanishing.
+* `--chain testnet` genesis was missing `unbondingDelayBlocks` while its
+  doc comment claimed parity with the production patch — now set, and CI
+  actually runs `check_prod_spec.py` against the built spec.
+
+**Data plane**
+* Signed receipts were bound to `(0, 0)` in every shipped deployment
+  (`set_receipt_context` was called only by tests), so the on-chain
+  selective-omission challenge they exist for could never verify. The
+  aggregator now tracks the live round from chain state; live-verified
+  receipts carry the real round, and the smoke fails if they do not.
+* Cross-shard-group dropout no longer stalls a round forever (demotion is
+  scoped to same-group peers, matching how masking works).
+* Verifier DA now binds manifest AND transcript to the round under
+  verification and requires a transcript entry — a replayed manifest or an
+  empty one previously scored "ok". Shard checkpoints must declare their
+  own coordinate window, which is what the phase-5 confinement guarantee
+  always claimed.
+* Inclusion-timeout retries consult the transaction pool before
+  resubmitting, so a congested chain no longer double-executes
+  non-idempotent extrinsics; the inclusion waiter walks every block back to
+  the pre-submission head instead of sampling the head.
+* Workers re-register after an aggregator restart (previously an
+  epoch-long fleet livelock), resolve THEIR shard's leader endpoint, and
+  no longer fail over on a protocol-level seed-wait timeout.
+* Leader: the round-delta baseline advances only on observed finalization
+  (a challenged attempt used to corrupt every later round), chunked
+  checkpoints are recovered on restart, and the last shard's window is
+  clamped rather than dropped.
+* Any bare `//x` signer URI is now rejected without `CHAIN_ALLOW_DEV_KEYS`
+  — the gate previously matched six exact names while every other dev-phrase
+  derivation passed.
+
+**Docs corrected to match code**: the V2.1 opening-seed spec (shard 0 vs
+the round's real shard, in the Rust module doc and both Python twins),
+CLAUDE.md's inverted difficulty formula, and its manual-seal note.
+
 ### B3 test-coverage closure: streaming live-smoke variant + nightly matrix + e2e wiring
 
 * **`SMOKE_STREAMING=1` three-daemon smoke variant**: workers upload

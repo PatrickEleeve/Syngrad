@@ -268,6 +268,20 @@ pub mod pallet {
     pub type UnbondingDelay<T: Config> =
         StorageValue<_, BlockNumberFor<T>, ValueQuery, DefaultUnbondingDelay<T>>;
 
+    /// Block at which each evicted aggregator was removed from the
+    /// leader-election registry (spec 23).
+    ///
+    /// Eviction accompanies a 30%-tier slash, but it only removed the
+    /// account from `AggregatorList` — `unbond_aggregator` followed by
+    /// `bond_aggregator` (the re-bond path cancels a pending unbond) put it
+    /// straight back into leader election, topped up to the minimum bond.
+    /// Re-listing now waits out `UnbondingDelay` from the eviction, the same
+    /// window that keeps a cheater's bond slashable.
+    #[pallet::storage]
+    #[pallet::getter(fn aggregator_evicted_at)]
+    pub type EvictedAggregators<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>>;
+
     /// Deregistered workers waiting out the unbonding delay: account ->
     /// first block at which `claim_unbonded_worker` may release the
     /// remaining `WORKER_RESERVE_ID` reserve. The reserve stays slashable
@@ -463,6 +477,9 @@ pub mod pallet {
         UnbondingDelayActive,
         /// The aggregator is already waiting out the unbonding delay.
         UnbondAlreadyPending,
+        /// Spec 23: an evicted aggregator may not re-enter leader election
+        /// until `UnbondingDelay` blocks have elapsed since the eviction.
+        EvictionCooldownActive,
     }
 
     #[pallet::call]
@@ -884,6 +901,14 @@ pub mod pallet {
                 rebonding || !AggregatorBonds::<T>::contains_key(&who),
                 Error::<T>::AggregatorAlreadyBonded
             );
+            // An evicted aggregator must serve out the unbonding window
+            // before it can be elected leader again (spec 23).
+            if let Some(evicted_at) = EvictedAggregators::<T>::get(&who) {
+                let now = frame_system::Pallet::<T>::block_number();
+                let release_at = evicted_at.saturating_add(UnbondingDelay::<T>::get());
+                ensure!(now >= release_at, Error::<T>::EvictionCooldownActive);
+                EvictedAggregators::<T>::remove(&who);
+            }
             let bounded_endpoint = endpoint
                 .map(|bytes| {
                     BoundedVec::<u8, ConstU32<{ super::MAX_AGGREGATOR_ENDPOINT_LEN }>>::try_from(
@@ -1033,6 +1058,7 @@ pub mod pallet {
                 }
             });
             if removed {
+                EvictedAggregators::<T>::insert(who, frame_system::Pallet::<T>::block_number());
                 Self::deposit_event(Event::AggregatorEvicted {
                     account: who.clone(),
                 });

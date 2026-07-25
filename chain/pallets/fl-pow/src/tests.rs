@@ -658,10 +658,35 @@ fn pallet_verifies_and_stores_commitments() {
 
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
-            commitment,
+            commitment.clone(),
         ));
         assert_eq!(FlPow::verified_commitments(0).len(), 1);
         assert_eq!(FlPow::verified_commitments(0)[0].submitted_at, 0);
+
+        // Spec 23: task assignments outlive registration, so a worker that
+        // deregistered (and whose bond the unbonding path releases) must not
+        // keep submitting on the stale assignment with nothing left to
+        // slash. The gate fires BEFORE the duplicate check would.
+        assert_ok!(TaskRegistry::deregister_worker(RuntimeOrigin::signed(1)));
+        let mut resubmission = commitment.clone();
+        resubmission.epoch = task.epoch + 1;
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), resubmission.clone()),
+            crate::Error::<Test>::WorkerNotRegistered,
+        );
+        // Re-registering restores eligibility (the stale-assignment path is
+        // gated on live registration, not on a fresh assignment).
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_900,
+            4,
+        ));
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), resubmission),
+            crate::Error::<Test>::EpochMismatch,
+        );
 
         // Permissionless pruning is gated on the retention window: the task
         // is at epoch 1 and the window is 2 epochs, so a signed prune of

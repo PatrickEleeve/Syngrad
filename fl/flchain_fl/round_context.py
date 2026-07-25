@@ -20,8 +20,9 @@ encoding is the plain field-order concatenation:
 `blake2_256` is Substrate's BLAKE2b with a 32-byte digest
 (`hashlib.blake2b(digest_size=32)`).
 
-The V2.1 opening-coordinate seed uses this hash with ``shard_id = 0`` (the
-opening domain is task-level); see `flchain_fl.sketch.derive_opening_seed`.
+The V2.1 opening-coordinate seed uses this hash for the ROUND'S OWN shard
+(spec 21: each shard round has its own seed and coordinates), NOT a
+hardcoded ``shard_id = 0``; see `flchain_fl.sketch.derive_opening_seed`.
 """
 
 from __future__ import annotations

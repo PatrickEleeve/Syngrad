@@ -437,6 +437,16 @@ pub mod pallet {
             epoch: u32,
             shard_index: u16,
         },
+        /// Spec 23: a VRF-selected audit could NOT be scheduled because the
+        /// task's pending-audit buffer is full. The audit will not run —
+        /// operators must drain the buffer (resolve pending audits) or the
+        /// task's effective audit rate silently drops toward zero.
+        AuditDropped {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        },
         AuditResolved {
             task_id: flchain_task_registry::TaskId,
             worker: T::AccountId,
@@ -553,6 +563,11 @@ pub mod pallet {
         /// cranking them here would run the task epoch ahead of the live
         /// round and strand it (spec 18; observed live before the gate).
         EpochAdvanceProfileMismatch,
+        /// Spec 23: the submitter holds a (persistent) task assignment but is
+        /// no longer a REGISTERED worker — `deregister_worker` dropped its
+        /// capabilities and the unbonding path releases its bond, so it has
+        /// no stake left to slash. Re-register to keep submitting.
+        WorkerNotRegistered,
     }
 
     #[pallet::genesis_config]
@@ -675,6 +690,17 @@ pub mod pallet {
                     assignment.worker_id == who && assignment.shard_index == commitment.shard_index
                 });
             ensure!(assigned, Error::<T>::WorkerNotAssigned);
+            // Assignment membership alone is not enough: task assignments are
+            // computed once and persist for the task's lifetime, while
+            // `deregister_worker` (+ `claim_unbonded_worker` after the
+            // unbonding delay) releases the bond without touching them. A
+            // deregistered account would otherwise keep submitting — and keep
+            // earning — with ZERO stake at risk, which is exactly the
+            // slash-evasion A2 set out to close. Require a live registration.
+            ensure!(
+                flchain_task_registry::WorkerCapabilities::<T>::contains_key(&who),
+                Error::<T>::WorkerNotRegistered
+            );
             let params = TaskPublicParams::<T>::get(commitment.task_id)
                 .ok_or(Error::<T>::PublicParamsMissing)?;
             // A production-style chain enables the on-chain DP budget.  Such
@@ -1243,6 +1269,18 @@ pub mod pallet {
                     Self::deposit_event(Event::AuditScheduled {
                         task_id: selection.task_id,
                         worker,
+                        epoch: selection.epoch,
+                        shard_index: selection.shard_index,
+                    });
+                } else {
+                    // The per-task buffer is full: this VRF-selected audit
+                    // will never run. Silently dropping it left NO on-chain
+                    // trace, so a task whose committee stopped resolving
+                    // audits quietly stopped being audited at all — the 5%
+                    // sampling that makes cheating negative-EV became 0%.
+                    Self::deposit_event(Event::AuditDropped {
+                        task_id: selection.task_id,
+                        worker: selection.worker.clone(),
                         epoch: selection.epoch,
                         shard_index: selection.shard_index,
                     });

@@ -6,6 +6,7 @@ import hmac
 from dataclasses import dataclass
 import json
 import os
+import threading
 from threading import Lock
 import time
 from typing import Any
@@ -512,10 +513,19 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # On-chain (round_id, attempt) the receipts are bound to, per
         # (task, shard) — per-shard rounds phase 5: a shard-partitioned
         # data plane issues each worker receipts against ITS shard's round.
-        # Updated by the operator/experiment loop via set_receipt_context;
-        # (0, 0) receipts are still signed but only match a chain challenge
-        # if the chain round agrees.
+        # Fed by `set_receipt_context` — either from the chain-backed
+        # refresher started in `main()` (production: the aggregator polls
+        # Aggregation.Rounds for every task it has seen) or directly by an
+        # in-process driver like run_experiment.
+        #
+        # This MUST track the live round: a receipt signed with (0, 0) while
+        # the chain round is (3, 1) hashes to a different digest, so the
+        # on-chain SelectiveOmission challenge that the receipt exists to
+        # support can never verify — the worker's evidence is worthless
+        # exactly when it needs it.
         self._receipt_context: dict[tuple[int, int], tuple[int, int]] = {}
+        # Tasks seen in registrations — the refresher's poll set.
+        self._receipt_context_tasks: set[int] = set()
         self._max_chunks_per_worker = max(1, int(max_chunks_per_worker))
         self._max_chunk_bytes = max(1, int(max_chunk_bytes))
         self._lock = Lock()
@@ -639,6 +649,12 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 int(round_id),
                 int(attempt),
             )
+
+    def receipt_context_tasks(self) -> set[int]:
+        """Task ids this server has seen registrations for — the set the
+        chain-backed receipt-context refresher polls."""
+        with self._lock:
+            return {int(task_id) for task_id in self._receipt_context_tasks}
 
     def _receipt_fields(
         self,
@@ -806,6 +822,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             shard = self._shard_for_assignment(
                 declared_shard if declared_shard is not None else assignment_index
             )
+            # Self-configuring poll set for the chain-backed receipt-context
+            # refresher: receipts must bind THIS task's live round.
+            self._receipt_context_tasks.add(int(getattr(request, "task_id", 0) or 0))
 
         return worker_pb2.WorkerRegisterResponse(
             accepted=True,
@@ -1209,7 +1228,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             if time.monotonic() - started < deadline:
                 return
         survivors = self._demote_unrecoverable_survivors_locked(
-            key, complete, set(workers) - complete
+            key, complete, set(workers) - complete, workers=workers
         )
         if survivors != set(workers) and len(survivors) < _minimum_survivors(len(workers)):
             # Below the dropout threshold nothing can be recovered; keep
@@ -1233,21 +1252,41 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         key: tuple[int, int],
         survivors: set[str],
         dropped: set[str],
+        *,
+        workers: dict[str, RegisteredWorker] | None = None,
     ) -> set[str]:
         """Drop survivors whose masks vs a dropped peer can never be revealed.
 
         A survivor that did not precommit an unmask stream hash for a dropped
         peer cannot prove its later reveal, so its own vector is unusable too;
-        demoting it may in turn strand other survivors — iterate to fixpoint."""
+        demoting it may in turn strand other survivors — iterate to fixpoint.
+
+        Masking is SHARD-GROUP scoped when the data plane is partitioned
+        (`_group_peers_locked` / `ShareKey` only ever pair same-group peers),
+        so a survivor is only expected to hold hashes for dropped peers in
+        ITS OWN group. Comparing against the full cross-group dropped set
+        demoted every survivor of every other group — one straggler in one
+        group emptied the survivor set and stalled the whole round.
+        """
         hashes = self._v2_stream_hashes_by_round.get(key, {})
         survivors = set(survivors)
         dropped = set(dropped)
+        group_of: dict[str, int] = {}
+        if self._shard_partitioned() and workers:
+            for worker_id, record in workers.items():
+                group_of[worker_id] = int(self._expected_shard_for(record) or 0)
         changed = True
         while changed:
             changed = False
             for worker_id in sorted(survivors):
                 own = hashes.get(worker_id, {})
-                if any(peer_id not in own for peer_id in dropped):
+                group = group_of.get(worker_id, 0)
+                relevant = [
+                    peer_id
+                    for peer_id in dropped
+                    if group_of.get(peer_id, 0) == group
+                ]
+                if any(peer_id not in own for peer_id in relevant):
                     survivors.discard(worker_id)
                     dropped.add(worker_id)
                     changed = True
@@ -1575,8 +1614,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # group, so unmasking runs per group; workers never masked (and never
         # reveal) across groups. Legacy single-group rounds keep one group.
         if self._shard_partitioned():
+            # Take the LOWEST available chunk index, not literally chunk 0:
+            # survivors always have a complete run, but a DROPPED worker may
+            # have uploaded only a later chunk, and indexing [0] raised an
+            # unhandled KeyError that wedged finalization for the round.
             group_of = {
-                worker_id: int(chunks_by_worker[worker_id][0]["shard_index"])
+                worker_id: int(
+                    chunks_by_worker[worker_id][min(chunks_by_worker[worker_id])][
+                        "shard_index"
+                    ]
+                )
                 for worker_id in sorted(survivors) + sorted(dropped)
                 if chunks_by_worker.get(worker_id)
             }
@@ -3045,6 +3092,119 @@ def _storage_backend_name(store: Any) -> str:
     return store.__class__.__name__.removesuffix("ObjectStore").removesuffix("Storage").lower()
 
 
+class ReceiptContextRefresher:
+    """Keeps the server's per-(task, shard) receipt context in step with the
+    chain's live aggregation rounds.
+
+    A signed submission receipt is a worker's evidence for the on-chain
+    ``SelectiveOmission`` challenge, and the chain recomputes that digest
+    from the round's OWN (round_id, attempt). The aggregator process has no
+    other reason to talk to the chain, so before this refresher existed the
+    context table stayed empty in every shipped deployment and receipts were
+    signed with (0, 0) — verifying against nothing.
+
+    Polls ``Aggregation.Rounds(task, shard)`` for the tasks the server has
+    seen registrations for. Best-effort: any RPC failure is logged and
+    retried on the next tick, never breaking the data plane.
+    """
+
+    def __init__(
+        self,
+        server: Any,
+        chain,
+        *,
+        shards: list[int],
+        interval_seconds: float = 5.0,
+    ) -> None:
+        # Accept either the gRPC server wrapper or the servicer itself; the
+        # receipt-context table lives on the servicer.
+        self._server = getattr(server, "service", server)
+        self._chain = chain
+        self._shards = shards or [0]
+        self._interval = max(0.5, float(interval_seconds))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run, name="receipt-context-refresher", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def refresh_once(self) -> int:
+        """One poll pass; returns the number of contexts updated."""
+        updated = 0
+        for task_id in sorted(self._server.receipt_context_tasks()):
+            for shard in self._shards:
+                try:
+                    state = self._chain.get_round(task_id, shard_index=shard)
+                except Exception as exc:  # noqa: BLE001 - never break the data plane
+                    print(
+                        json.dumps(
+                            {
+                                "event": "receipt_context_poll_error",
+                                "task_id": int(task_id),
+                                "shard_index": int(shard),
+                                "error": str(exc),
+                            }
+                        ),
+                        flush=True,
+                    )
+                    continue
+                if not state:
+                    continue
+                self._server.set_receipt_context(
+                    int(task_id),
+                    int(state.get("round_id", 0) or 0),
+                    int(state.get("attempt", 0) or 0),
+                    shard_index=int(shard),
+                )
+                updated += 1
+        return updated
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.refresh_once()
+            self._stop.wait(self._interval)
+
+
+def _build_receipt_context_refresher(server: "AggregatorGrpcServer"):
+    """Build the chain-backed refresher when the aggregator is configured
+    with a chain endpoint; ``None`` (receipts stay unbound) otherwise."""
+    rpc_url = os.getenv("CHAIN_RPC_URL", "").strip()
+    if not rpc_url or os.getenv("AGGREGATOR_RECEIPT_CONTEXT", "1").strip() == "0":
+        return None
+    shards = [
+        int(part)
+        for part in os.getenv("AGGREGATOR_SHARDS", "0").split(",")
+        if part.strip() != ""
+    ]
+    try:
+        from .chain_client import SubstrateRPCClient
+
+        # Read-only client: the refresher never submits. The aggregator's own
+        # receipt-signing key doubles as its identity here (SubstrateRPCClient
+        # requires an explicit signer even for queries).
+        chain = SubstrateRPCClient(
+            rpc_url,
+            signer_uri=os.getenv("CHAIN_SIGNER_URI", "").strip() or None,
+        )
+    except Exception as exc:  # noqa: BLE001 - optional dependency / unreachable node
+        message = (
+            f"receipt context refresher disabled ({exc}); submission receipts "
+            "will not bind the live round and cannot back an on-chain "
+            "selective-omission challenge"
+        )
+        if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+            raise RuntimeError(message) from exc
+        print(message, flush=True)
+        return None
+    return ReceiptContextRefresher(server, chain, shards=shards)
+
+
 def main() -> int:
     host = os.getenv("AGGREGATOR_HOST", "127.0.0.1")
     port = int(os.getenv("AGGREGATOR_PORT", "8080"))
@@ -3126,10 +3286,16 @@ def main() -> int:
     )
     bound_port = server.start()
     print(f"FLChain aggregator listening on {host}:{bound_port}", flush=True)
+    refresher = _build_receipt_context_refresher(server)
+    if refresher is not None:
+        refresher.start()
     try:
         server.wait()
     except KeyboardInterrupt:
         server.stop(0)
+    finally:
+        if refresher is not None:
+            refresher.stop()
     return 0
 
 

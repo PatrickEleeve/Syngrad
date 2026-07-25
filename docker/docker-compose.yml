@@ -306,6 +306,13 @@ services:
       # M4 signed receipts: the aggregator signs chunk/opening receipts with
       # its bonded key when CHAIN_SIGNER_URI is set (empty = no receipts).
       CHAIN_SIGNER_URI: ${AGGREGATOR_SIGNER_URI:-}
+      # ...and reads the LIVE round (round_id/attempt) per (task, shard) so
+      # those receipts bind the round they were issued in. Without it every
+      # receipt is signed with (0, 0) and cannot back the on-chain
+      # selective-omission challenge it exists for.
+      CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
+      AGGREGATOR_SHARDS: ${AGGREGATOR_SHARDS:-0}
+      AGGREGATOR_RECEIPT_CONTEXT: ${AGGREGATOR_RECEIPT_CONTEXT:-1}
       # Accumulated V2 global-model state, persisted after every fold so an
       # aggregator restart does not reset the federation's model. Defaults
       # onto the checkpoint-data volume (survives container recreation).

@@ -231,10 +231,42 @@ pub mod pallet {
         ValueQuery,
     >;
 
-    /// Records the last epoch for which rewards were settled.
+    /// Highest epoch number that finished settling — informational only
+    /// (telemetry / dashboards). NOT a gate: see [`SettledEpochs`].
     #[pallet::storage]
     #[pallet::getter(fn last_settled_epoch)]
     pub type LastSettledEpoch<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+    /// Per-epoch "finished settling" marker (spec 23).
+    ///
+    /// Replaces the monotonic [`LastSettledEpoch`] watermark as the
+    /// double-settlement gate. The epoch key is a per-task TRAINING epoch,
+    /// and task epoch counters are independent: an established task can sit
+    /// at epoch 50 while a freshly created task starts at epoch 1. A single
+    /// global high-water mark therefore treated every epoch below the
+    /// highest-ever-settled as done, permanently stranding the new task's
+    /// contributions (their escrow already burned into the pool).
+    #[pallet::storage]
+    #[pallet::getter(fn settled_epoch)]
+    pub type SettledEpochs<T: Config> = StorageMap<_, Blake2_128Concat, u32, bool, ValueQuery>;
+
+    /// Sketch statuses that the CHAIN itself verified (written by
+    /// [`Pallet::note_epoch_sketch_verified`] after on-chain V2.1 opening +
+    /// aggregate-sketch verification). The legacy bonded-aggregator
+    /// `record_epoch_sketch_status` extrinsic must not overwrite these:
+    /// otherwise any bonded aggregator could downgrade a chain-verified
+    /// worker into a slash, or whitewash one whose openings never verified.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_sketch_chain_verified)]
+    pub type EpochSketchChainVerified<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        Blake2_128Concat,
+        T::AccountId,
+        bool,
+        ValueQuery,
+    >;
 
     /// Funded reward pool per epoch. Credited exclusively by
     /// [`Pallet::on_verified_commitment`] drawing from task escrows; debited
@@ -377,6 +409,10 @@ pub mod pallet {
         TooManyRecipients,
         /// Sketch statuses may only be reported by bonded aggregators.
         NotBondedAggregator,
+        /// Spec 23: the (epoch, worker) sketch status was written by the
+        /// CHAIN's own V2.1 verification and is not reportable by the
+        /// legacy bonded-aggregator extrinsic.
+        SketchStatusChainVerified,
     }
 
     #[pallet::call]
@@ -450,6 +486,15 @@ pub mod pallet {
                 flchain_task_registry::AggregatorBonds::<T>::contains_key(&who),
                 Error::<T>::NotBondedAggregator
             );
+            // Spec 23: this legacy V2.0 report must never touch a status the
+            // CHAIN verified for a V2.1 round. Otherwise any bonded
+            // aggregator (bonding is permissionless) could downgrade a
+            // chain-verified worker into a SketchMismatch slash, or
+            // whitewash one whose openings never verified.
+            ensure!(
+                !EpochSketchChainVerified::<T>::get(epoch, &worker),
+                Error::<T>::SketchStatusChainVerified
+            );
             EpochSketchStatus::<T>::insert(epoch, &worker, status);
             Self::deposit_event(Event::EpochSketchStatusRecorded {
                 epoch,
@@ -493,7 +538,11 @@ pub mod pallet {
             ReputationScores::<T>::get(account).max(DEFAULT_REPUTATION)
         }
 
-        fn slash_account_for_reason(account: T::AccountId, reason: SlashReason, epoch: u32) {
+        pub(crate) fn slash_account_for_reason(
+            account: T::AccountId,
+            reason: SlashReason,
+            epoch: u32,
+        ) {
             let prior_offences = Self::slash_count(&account);
             let current_balance = Self::reward_balances(&account);
             let outcome = apply_slash(current_balance, &reason, prior_offences);
@@ -594,7 +643,7 @@ pub mod pallet {
             });
         }
 
-        fn remove_epoch_worker_state(epoch: u32, account: &T::AccountId) {
+        pub(crate) fn remove_epoch_worker_state(epoch: u32, account: &T::AccountId) {
             EpochAuditFailures::<T>::remove(epoch, account);
             EpochAuditStats::<T>::remove(epoch, account);
             EpochSketchStatus::<T>::remove(epoch, account);
@@ -611,8 +660,15 @@ pub mod pallet {
             Self::settle_epoch_rewards_batch_internal(prev_epoch, T::MaxRewardRecipients::get());
         }
 
+        /// Mark `epoch` as fully settled (the double-settlement gate) and
+        /// keep the informational high-water mark in step.
+        fn mark_epoch_settled(epoch: u32) {
+            SettledEpochs::<T>::insert(epoch, true);
+            LastSettledEpoch::<T>::mutate(|last| *last = (*last).max(epoch));
+        }
+
         pub fn settle_epoch_rewards_batch_internal(prev_epoch: u32, max_recipients: u32) -> u32 {
-            if prev_epoch == 0 || LastSettledEpoch::<T>::get() >= prev_epoch {
+            if prev_epoch == 0 || SettledEpochs::<T>::get(prev_epoch) {
                 return 0;
             }
 
@@ -628,7 +684,7 @@ pub mod pallet {
                     .next()
                     .is_none()
                 {
-                    LastSettledEpoch::<T>::put(prev_epoch);
+                    Self::mark_epoch_settled(prev_epoch);
                     EpochRewardPool::<T>::remove(prev_epoch);
                     Self::deposit_event(Event::EpochRewardsSettled {
                         epoch: prev_epoch,
@@ -661,7 +717,7 @@ pub mod pallet {
                     .next()
                     .is_none()
                 {
-                    LastSettledEpoch::<T>::put(prev_epoch);
+                    Self::mark_epoch_settled(prev_epoch);
                     EpochRewardPool::<T>::remove(prev_epoch);
                 }
                 Self::deposit_event(Event::EpochRewardsSettled {
@@ -744,7 +800,13 @@ pub mod pallet {
                     *balance = balance.saturating_add(reward);
                 });
 
-                let contribution_score = weight_parts;
+                // `weight_parts` is Perbill PARTS (0..1_000_000_000) but
+                // `update_reputation` scores on the MAX_REPUTATION (10_000
+                // bps) scale and clamps its input — feeding parts straight
+                // in saturated the score for every contributor above
+                // 0.001%, so reputation carried no signal at all. Convert
+                // parts -> bps (1e9 -> 1e4) first.
+                let contribution_score = weight_parts / 100_000;
                 let current = Self::reputation_scores(&account).max(DEFAULT_REPUTATION);
                 let updated = update_reputation(current, contribution_score, false);
                 ReputationScores::<T>::insert(&account, updated.min(MAX_REPUTATION));
@@ -766,7 +828,7 @@ pub mod pallet {
                 .next()
                 .is_none()
             {
-                LastSettledEpoch::<T>::put(prev_epoch);
+                Self::mark_epoch_settled(prev_epoch);
                 // Drop any pool residue (e.g. funding drawn for workers that
                 // were later slashed) — the escrow behind it is already burned.
                 EpochRewardPool::<T>::remove(prev_epoch);
@@ -789,6 +851,9 @@ pub mod pallet {
         /// remains only for legacy V2.0 tasks). Idempotent.
         pub fn note_epoch_sketch_verified(epoch: u32, worker: &T::AccountId) {
             let status = SketchVerificationStatus::Verified;
+            // Mark the status as chain-owned FIRST, so a bonded aggregator
+            // that front-ran this write cannot re-report afterwards.
+            EpochSketchChainVerified::<T>::insert(epoch, worker, true);
             if EpochSketchStatus::<T>::get(epoch, worker) == Some(status) {
                 return;
             }
@@ -920,6 +985,18 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         });
         if !passed {
             pallet::EpochAuditFailures::<T>::insert(epoch, worker, true);
+            // Spec 23: settlement is a PERMISSIONLESS crank, so nothing
+            // orders it after audit resolution — a worker can settle epoch E
+            // one block after submitting and have the failure land minutes
+            // later, when the flag above is read by nobody. If this worker's
+            // epoch contribution is already gone (settled, or previously
+            // slashed), apply the AuditFailure penalty right here: the
+            // unclaimed reward ledger, the reserved bond and reputation are
+            // all still reachable.
+            if !pallet::EpochContributions::<T>::contains_key(epoch, worker) {
+                Self::slash_account_for_reason(worker.clone(), SlashReason::AuditFailure, epoch);
+                Self::remove_epoch_worker_state(epoch, worker);
+            }
         }
     }
 }

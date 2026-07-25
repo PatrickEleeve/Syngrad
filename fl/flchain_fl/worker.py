@@ -800,7 +800,9 @@ class AggregatorClient:
                     str(worker) for worker in response.dropped_worker_ids
                 ]
             if time.monotonic() >= deadline:
-                raise TimeoutError("timed out waiting for the round sketch seed")
+                raise SeedNotReadyTimeout(
+                    "timed out waiting for the round sketch seed"
+                )
             time.sleep(interval)
 
     def submit_sketch_opening(
@@ -2053,12 +2055,22 @@ def _split_aggregator_urls(raw: str | None) -> list[str]:
     return [part.strip() for part in (raw or "").split(",") if part.strip()]
 
 
+class SeedNotReadyTimeout(TimeoutError):
+    """The round's delayed sketch seed was not published in time.
+
+    A PROTOCOL-level "not ready yet" (typically one slow peer still
+    uploading), NOT an unreachable endpoint: failing over on it walks away
+    from a perfectly healthy aggregator mid-round."""
+
+
 def _aggregator_unavailable(exc: Exception) -> bool:
     """Whether an aggregator-leg failure looks like the ENDPOINT being down
     (connect failure / timeout) rather than a protocol-level rejection.
 
     Only these trigger failover: an INVALID_ARGUMENT or FAILED_PRECONDITION
     from a healthy aggregator must never be answered by hopping endpoints."""
+    if isinstance(exc, SeedNotReadyTimeout):
+        return False
     try:
         import grpc
     except ImportError:
@@ -2072,14 +2084,47 @@ def _aggregator_unavailable(exc: Exception) -> bool:
     return isinstance(exc, TimeoutError)
 
 
-def _resolve_chain_leader_endpoint(chain_client: Any, task_id: int) -> str | None:
-    """The current round leader's advertised endpoint, or ``None``."""
+def _aggregator_registration_lost(exc: Exception) -> bool:
+    """Whether the failure says the aggregator no longer knows this worker.
+
+    A restarted aggregator keeps its endpoint but loses its in-memory
+    per-epoch registration table, and answers every subsequent leg with
+    FAILED_PRECONDITION "worker is not registered for epoch". The endpoint is
+    healthy, so failover is wrong; the correct response is to re-register."""
+    try:
+        import grpc
+    except ImportError:
+        return False
+    if not isinstance(exc, grpc.RpcError):
+        return False
+    code = exc.code() if callable(getattr(exc, "code", None)) else None
+    if code is not grpc.StatusCode.FAILED_PRECONDITION:
+        return False
+    details = ""
+    if callable(getattr(exc, "details", None)):
+        details = (exc.details() or "").lower()
+    return "not registered" in details
+
+
+def _resolve_chain_leader_endpoint(
+    chain_client: Any, task_id: int, shard_index: int = 0
+) -> str | None:
+    """The current round leader's advertised endpoint, or ``None``.
+
+    Since spec 21 each shard runs its OWN round with its own elected
+    leader, so a shard-N worker must resolve shard N's leader — resolving
+    shard 0's sent every worker to the wrong aggregator."""
     if not hasattr(chain_client, "get_aggregator_endpoint"):
         return None
     try:
         leader = None
         if hasattr(chain_client, "get_round"):
-            round_state = chain_client.get_round(task_id) or {}
+            try:
+                round_state = (
+                    chain_client.get_round(task_id, shard_index=int(shard_index)) or {}
+                )
+            except TypeError:  # in-memory clients without the shard kwarg
+                round_state = chain_client.get_round(task_id) or {}
             leader = round_state.get("leader")
         endpoint = chain_client.get_aggregator_endpoint(leader)
         return str(endpoint) if endpoint else None
@@ -2094,6 +2139,7 @@ def _next_aggregator_url(
     task_id: int,
     *,
     endpoint_from_chain: bool,
+    shard_index: int = 0,
 ) -> str | None:
     """The endpoint to fail over to after ``current`` became unreachable.
 
@@ -2102,7 +2148,9 @@ def _next_aggregator_url(
     then the next entry of the static failover list. ``None`` when no
     alternative differs from ``current``."""
     if endpoint_from_chain:
-        chain_endpoint = _resolve_chain_leader_endpoint(chain_client, task_id)
+        chain_endpoint = _resolve_chain_leader_endpoint(
+            chain_client, task_id, int(shard_index)
+        )
         if chain_endpoint and chain_endpoint != current:
             return chain_endpoint
     if current in fallbacks:
@@ -2546,7 +2594,7 @@ def main() -> int:
     # is not resolvable yet.
     if endpoint_from_chain:
         chain_endpoint = _resolve_chain_leader_endpoint(
-            chain_client, config.chain.task_id
+            chain_client, config.chain.task_id, int(shard_index)
         )
         if chain_endpoint:
             aggregator_url = chain_endpoint
@@ -2911,6 +2959,7 @@ def main() -> int:
                         chain_client,
                         config.chain.task_id,
                         endpoint_from_chain=endpoint_from_chain,
+                        shard_index=int(shard_index),
                     )
                     if next_url:
                         try:
@@ -2931,6 +2980,27 @@ def main() -> int:
                         )
                         aggregator_url = next_url
                         registered_epoch = None  # re-register on the new target
+                elif _aggregator_registration_lost(exc):
+                    # The endpoint is UP but has forgotten us: an aggregator
+                    # process restart drops its in-memory per-epoch
+                    # registration, and every later leg then fails
+                    # FAILED_PRECONDITION "not registered for epoch". That is
+                    # neither retryable nor endpoint-down, so without this
+                    # branch `registered_epoch` stayed == epoch and the
+                    # re-registration path could never run again — the whole
+                    # fleet livelocked on a single restarted aggregator until
+                    # every worker was restarted by hand.
+                    registered_epoch = None
+                    print(
+                        json.dumps(
+                            {
+                                "event": "aggregator_registration_lost",
+                                "epoch": epoch,
+                                "url": aggregator_url,
+                            }
+                        ),
+                        flush=True,
+                    )
                 round_watchdog.disarm()
                 time.sleep(max(round_interval_seconds, 3.0))
                 continue

@@ -956,8 +956,16 @@ fn round_context_binds_round_attempt_shard_and_task() {
         assert_eq!(ctx_attempt2.attempt, 2);
         assert_ne!(ctx.hash(), ctx_attempt2.hash());
 
-        // Round bump changes the domain: no cross-round replay.
+        // Round bump changes the domain: no cross-round replay. Shard 1
+        // opened a round above, so the spec-23 epoch barrier expects it
+        // too — clear it before shard 0 may start its next round.
         run_round_to_finalized(task);
+        run_shard_round_to_attesting(task, 1);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
         System::set_block_number(40);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
@@ -2945,6 +2953,82 @@ fn legacy_calls_alias_shard_zero() {
 }
 
 #[test]
+fn fast_shard_cannot_run_a_round_ahead_of_the_epoch_barrier() {
+    // Spec 23 regression: before the barrier gate, a shard whose round
+    // finalized could crank its NEXT round while a sibling still owed the
+    // current epoch. That round then finalized against the wrong training
+    // epoch and — because the barrier bookkeeping was keyed by task only —
+    // completed the next epoch's barrier ALONE, advancing task.epoch past
+    // an epoch the sibling never contributed to.
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+
+        // Shard 0 finalizes epoch0's round; shard 1 is still running.
+        run_shard_round_to_attesting(task, 0);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, epoch0);
+
+        // Even long past the cadence interval, shard 0 cannot open round 2
+        // while the barrier waits on shard 1.
+        System::set_block_number(System::block_number() + 1_000);
+        assert!(Aggregation::epoch_barrier_pending(task, 0));
+        assert_noop!(
+            Aggregation::crank_round_shard(RuntimeOrigin::signed(ANYONE), task, 0),
+            crate::Error::<Test>::EpochBarrierPending,
+        );
+        // The sibling is NOT gated — it still owes this epoch a round.
+        assert!(!Aggregation::epoch_barrier_pending(task, 1));
+
+        // Shard 1 completes the barrier: the epoch advances once, and the
+        // carried-forward expectation set still names BOTH shards.
+        run_shard_round_to_attesting(task, 1);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        let epoch1 = TaskRegistry::tasks(task).expect("task").epoch;
+        assert_eq!(epoch1, epoch0 + 1);
+        let mut carried = Aggregation::epoch_active_shards(task, epoch1).to_vec();
+        carried.sort_unstable();
+        assert_eq!(carried, vec![0, 1]);
+
+        // Shard 0 may now open round 2 — and finalizing it ALONE must not
+        // advance the epoch again, because shard 1 is still expected.
+        assert!(!Aggregation::epoch_barrier_pending(task, 0));
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        run_shard_round_to_attesting(task, 0);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, epoch1);
+        assert!(Aggregation::finalized_epoch_rounds(task, epoch1).is_none());
+        assert!(Aggregation::epoch_barrier_pending(task, 0));
+    });
+}
+
+#[test]
 fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
@@ -2959,7 +3043,10 @@ fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
             task,
             1
         ));
-        assert_eq!(Aggregation::epoch_active_shards(task).to_vec(), vec![0, 1]);
+        assert_eq!(
+            Aggregation::epoch_active_shards(task, epoch0).to_vec(),
+            vec![0, 1]
+        );
 
         // Shard 1 finalizes first: the barrier holds the epoch back.
         run_shard_round_to_attesting(task, 1);
@@ -2970,7 +3057,7 @@ fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
         ));
         assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, epoch0);
         assert_eq!(
-            Aggregation::epoch_shard_progress(task).to_vec(),
+            Aggregation::epoch_shard_progress(task, epoch0).to_vec(),
             vec![(1, 1)]
         );
         assert!(!Aggregation::is_epoch_round_finalized(task, epoch0));
@@ -2985,8 +3072,14 @@ fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
             0
         ));
         assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, epoch0 + 1);
-        assert!(Aggregation::epoch_active_shards(task).is_empty());
-        assert!(Aggregation::epoch_shard_progress(task).is_empty());
+        assert!(Aggregation::epoch_shard_progress(task, epoch0).is_empty());
+        // Spec 23: the finalized shard set carries forward as the NEXT
+        // epoch's expectation set, so neither shard can complete that
+        // barrier alone.
+        assert!(Aggregation::epoch_active_shards(task, epoch0).is_empty());
+        let mut carried = Aggregation::epoch_active_shards(task, epoch0 + 1).to_vec();
+        carried.sort_unstable();
+        assert_eq!(carried, vec![0, 1]);
         assert_eq!(
             Aggregation::finalized_epoch_rounds(task, epoch0)
                 .expect("epoch index")

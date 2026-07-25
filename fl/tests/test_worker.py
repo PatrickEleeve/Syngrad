@@ -486,6 +486,46 @@ def test_aggregator_unavailable_classifies_connectivity_only():
     assert not _aggregator_unavailable(ValueError("bad payload"))
 
 
+def test_registration_lost_is_distinguished_from_endpoint_down():
+    # Regression: an aggregator process restart keeps the endpoint but drops
+    # its in-memory per-epoch registrations, so every later leg fails
+    # FAILED_PRECONDITION "worker is not registered for epoch". That is not
+    # retryable and not endpoint-down, so registered_epoch stayed == epoch
+    # and the worker could never re-register — the fleet livelocked for the
+    # whole epoch until every container was restarted by hand.
+    grpc = pytest.importorskip("grpc")
+
+    from flchain_fl.worker import (
+        _aggregator_registration_lost,
+        _aggregator_unavailable,
+    )
+
+    class _Rpc(grpc.RpcError):
+        def __init__(self, code, details=""):
+            self._code = code
+            self._details = details
+
+        def code(self):
+            return self._code
+
+        def details(self):
+            return self._details
+
+    lost = _Rpc(
+        grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch 4"
+    )
+    assert _aggregator_registration_lost(lost)
+    # ...and it must NOT be mistaken for a down endpoint (no failover).
+    assert not _aggregator_unavailable(lost)
+
+    # Other protocol rejections do not trigger re-registration.
+    assert not _aggregator_registration_lost(
+        _Rpc(grpc.StatusCode.FAILED_PRECONDITION, "round already sealed")
+    )
+    assert not _aggregator_registration_lost(_Rpc(grpc.StatusCode.UNAVAILABLE, ""))
+    assert not _aggregator_registration_lost(ValueError("nope"))
+
+
 class _EndpointChain:
     def __init__(self, leader=None, endpoint=None):
         self._leader = leader

@@ -174,6 +174,8 @@ class RoundVerifier:
             chain = ShardScopedChain(chain, int(shard_index))
         self._shard_index = int(shard_index)
         self._chain = chain
+        # Lazily-read task shard count (spec-23 window check).
+        self._num_shards: int | None = None
         self._task_id = int(task_id)
         # M6: independent DA store (VERIFIER_DA_URL / VERIFIER_DA_DIR).
         # When configured, an unverifiable DA layer forces an abstention.
@@ -230,10 +232,24 @@ class RoundVerifier:
         except Exception:
             self._record_da_availability(True)
             return "mismatch", transcript_status
-        # Per-shard rounds (phase 5): a hash-matching manifest declaring a
-        # DIFFERENT shard is a DA fault — the proposal bound another shard
-        # round's object set.
-        if int(getattr(manifest, "shard_index", 0)) != self._shard_index:
+        # The manifest must describe THIS round of THIS task on THIS shard.
+        # Hash-matching alone proves only that the leader committed to some
+        # manifest it possesses: replaying a previous round's manifest bytes
+        # (and their still-valid objects) into the current round's proposal
+        # passed every content check while binding the DA layer to an
+        # aggregate nobody produced this round.
+        if (
+            int(getattr(manifest, "task_id", -1)) != int(self._task_id)
+            or int(getattr(manifest, "round_id", -1)) != int(round_id)
+            or int(getattr(manifest, "attempt", -1)) != int(attempt)
+            or int(getattr(manifest, "shard_index", 0)) != self._shard_index
+        ):
+            self._record_da_availability(True)
+            return "mismatch", transcript_status
+        # A manifest that lists NOTHING is not a published round: an empty
+        # entries list satisfied every per-entry check vacuously and scored
+        # the da dimension "ok" with no data available at all.
+        if manifest.entry("transcript") is None:
             self._record_da_availability(True)
             return "mismatch", transcript_status
         for entry in manifest.entries:
@@ -259,7 +275,9 @@ class RoundVerifier:
             if len(payload) != int(entry.size):
                 self._record_da_availability(True)
                 return "mismatch", transcript_status
-            transcript_status = self._check_transcript_root(payload, proposal)
+            transcript_status = self._check_transcript_root(
+                payload, proposal, round_id=round_id, attempt=attempt
+            )
         # Checkpoint (single object OR chunked): every stored byte is
         # hash-verified — per-part sha256 for chunked payloads, then the
         # reassembled whole against the "checkpoint" entry.
@@ -339,7 +357,12 @@ class RoundVerifier:
         return payload, "ok"
 
     def _check_transcript_root(
-        self, payload: bytes, proposal: dict[str, Any]
+        self,
+        payload: bytes,
+        proposal: dict[str, Any],
+        *,
+        round_id: int,
+        attempt: int,
     ) -> str:
         """Transcript-root binding check over the VERIFIED payload bytes."""
         from .da_publisher import TRANSCRIPT_BINDING
@@ -354,7 +377,34 @@ class RoundVerifier:
             return "unverified"  # legacy transcript: root is not byte-bound
         declared_root = _as_bytes32(proposal.get("transcript_root"))
         actual_root = hashlib.blake2b(payload, digest_size=32).digest()
-        return "ok" if actual_root == declared_root else "mismatch"
+        if actual_root != declared_root:
+            return "mismatch"
+        # The payload SAYS which round it describes — check it, and check
+        # the facts it restates against the on-chain proposal. A byte-bound
+        # root proves only "the leader hashed this payload"; a replayed
+        # earlier transcript hashes to itself just as well.
+        if (
+            int(transcript.get("task_id", -1)) != int(self._task_id)
+            or int(transcript.get("round_id", -1)) != int(round_id)
+            or int(transcript.get("attempt", -1)) != int(attempt)
+            or int(transcript.get("shard_index", 0)) != self._shard_index
+        ):
+            return "mismatch"
+        for field, proposal_key in (
+            ("participant_root", "participant_root"),
+            ("aggregate_sketch_hash", "aggregate_sketch_hash"),
+        ):
+            declared = transcript.get(field)
+            if declared is None:
+                continue
+            try:
+                if bytes.fromhex(str(declared)) != _as_bytes32(
+                    proposal.get(proposal_key)
+                ):
+                    return "mismatch"
+            except ValueError:
+                return "mismatch"
+        return "ok"
 
     def _record_da_availability(self, available: bool) -> None:
         backend = str(getattr(self._da_fetcher, "backend_name", "verifier-da"))
@@ -552,7 +602,49 @@ class RoundVerifier:
         # window-confinement invariant on windowed payloads.
         if int(getattr(checkpoint, "shard_index", 0)) != self._shard_index:
             return None
+        # ...but confinement is only enforced on payloads that DECLARE a
+        # window, so a shard round could publish an unwindowed (or
+        # foreign-range) checkpoint and move coordinates belonging to other
+        # shards — precisely the guarantee docs/PER_SHARD_ROUNDS.md claims
+        # verifiers uphold. Require the window, and require it to be THIS
+        # shard's slice.
+        if self._shard_index and not self._window_is_this_shards(checkpoint):
+            return None
         return checkpoint
+
+    def _window_is_this_shards(self, checkpoint: Any) -> bool:
+        """Does a shard round's checkpoint declare ITS OWN coordinate window?
+
+        The slice width is derived from the checkpoint's own
+        ``vector_length`` and the task's shard count; the last shard's window
+        may be shorter (the tail is clamped, not padded)."""
+        length = int(getattr(checkpoint, "window_length", 0) or 0)
+        offset = int(getattr(checkpoint, "window_offset", 0) or 0)
+        vector_length = int(getattr(checkpoint, "vector_length", 0) or 0)
+        if length <= 0 or offset < 0 or (vector_length and offset + length > vector_length):
+            return False
+        num_shards = self._task_num_shards()
+        if not num_shards or not vector_length:
+            # Cannot derive the expected slice — a declared, in-range window
+            # is the strongest check available.
+            return True
+        slice_width = -(-vector_length // num_shards)  # ceil
+        expected_offset = self._shard_index * slice_width
+        expected_length = min(slice_width, max(0, vector_length - expected_offset))
+        return offset == expected_offset and length == expected_length
+
+    def _task_num_shards(self) -> int:
+        """The task's shard count from chain state (0 when unavailable)."""
+        if self._num_shards is None:
+            self._num_shards = 0
+            getter = getattr(self._chain, "get_task", None)
+            if callable(getter):
+                try:
+                    task = getter(self._task_id) or {}
+                    self._num_shards = int(task.get("num_shards", 0) or 0)
+                except Exception:  # noqa: BLE001 - best effort, never blocks
+                    self._num_shards = 0
+        return self._num_shards
 
     def run_once(self) -> VerifierVerdict | None:
         """One idempotent pass: check the round and submit the vote (at most

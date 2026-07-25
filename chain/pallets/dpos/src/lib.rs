@@ -420,14 +420,22 @@ pub mod pallet {
                 });
             });
             ensure!(matured > 0, Error::<T>::NothingToWithdraw);
+            // Release what is actually reserved. A slash reduces the reserve
+            // in one rounded step while reducing each tracked component by
+            // its own rounded fraction, so the tracked chunks can exceed the
+            // remaining reserve by a few units. Demanding an EXACT unreserve
+            // then failed permanently and locked every matured chunk with no
+            // path to release; the shortfall was already slashed, so treat
+            // it as such and report what really moved.
             let unreleased = T::StakeCurrency::unreserve(&who, matured);
-            ensure!(unreleased == 0, Error::<T>::StakeReleaseFailed);
+            let released = matured.saturating_sub(unreleased);
+            ensure!(released > 0, Error::<T>::StakeReleaseFailed);
             if UnbondingQueue::<T>::get(&who).is_empty() {
                 UnbondingQueue::<T>::remove(&who);
             }
             Self::deposit_event(Event::UnbondWithdrawn {
                 account: who,
-                amount: matured,
+                amount: released,
             });
             Ok(())
         }

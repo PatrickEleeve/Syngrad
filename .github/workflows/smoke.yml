@@ -107,6 +107,17 @@ jobs:
       - name: Build release node
         run: cargo build -p flchain-node --release
 
+      # The built-in `--chain testnet` spec is a runnable production
+      # template, so its genesis must satisfy the same policy checks the
+      # release pipeline applies to hand-written specs. Nothing enforced
+      # this before: the spec silently shipped without the A2 unbonding
+      # delay while its doc comment claimed parity with
+      # chain/specs/production-genesis-patch.json.
+      - name: Check built-in testnet spec is production-safe
+        run: |
+          ./target/release/flchain-node build-spec --chain testnet --raw > /tmp/testnet-raw.json
+          python3 scripts/check_prod_spec.py /tmp/testnet-raw.json
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
