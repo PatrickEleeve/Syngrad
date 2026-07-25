@@ -57,8 +57,11 @@ Epoch N
 │     Accepted commitments stored in VerifiedCommitments[task_id].
 │
 ├─ [FL-PoW] Probabilistic audit
-│     5% of commitments selected via VRF for off-chain re-execution.
-│     Mismatches trigger slashing.
+│     5% of commitments selected via VRF. The DP policy/seed reveal is
+│     verified against its pre-commitment; the verdict itself is a
+│     committee vote (ceil(2c/3) of the DPoS delegates). Off-chain
+│     RE-EXECUTION IS NOT IMPLEMENTED — see docs/FLPOW_SECURITY.md.
+│     Adverse verdicts trigger slashing.
 │
 ├─ [Aggregation] Secure aggregation
 │     Aggregator collects masked gradients and reconstructs Σ g_i.
@@ -314,7 +317,7 @@ pub const BLOCK_TIME_MS:          u64  = 3_000;    // Aura slot duration
 pub const NUM_DELEGATES:          u32  = 21;        // Active DPoS set
 pub const MIN_TRAIN_STEPS:        u32  = 50;        // Adaptive k lower bound
 pub const MAX_TRAIN_STEPS:        u32  = 500;       // Adaptive k upper bound
-pub const AUDIT_PROBABILITY:      f64  = 0.05;      // 5% re-execution sampling
+pub const AUDIT_PROBABILITY:      f64  = 0.05;      // 5% audit selection
 pub const AUDIT_SAMPLE_SIZE:      usize= 64;        // Data points for re-check
 pub const COSINE_SIM_THRESHOLD:   f64  = 0.95;      // Audit gradient match
 pub const SLASH_FRACTION_RANGE:   Perbill = 20%;    // Invalid range/mod proof

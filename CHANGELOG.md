@@ -6,6 +6,42 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL-PoW security analysis + remediation design (docs only)
+
+`docs/FLPOW_SECURITY.md` — the authoritative analysis of what the useful-work
+layer actually guarantees, and a complete protocol design to close the gaps.
+No code changes; this is the design that phases P1–P3 will implement.
+
+The finding that motivated it: **the chain cannot distinguish real training
+from a well-formed fabrication.** `num_steps` is self-reported and compared
+only to a minimum; no dataset commitment exists; the audit verdict is a
+committee boolean (`vote_audit`) with no re-execution anywhere in the tree —
+the cosine-similarity re-execution described in CLAUDE.md and
+docs/CONSENSUS.md was never implemented; and the audit committee IS the
+validator set, so useful-work integrity rests on trusting the same 2/3 that
+produce blocks.
+
+Design contents: Proof of Training Transcript (commit the trajectory as a
+hash chain, prove a VRF-selected slice — audit cost ~0.6% of a round instead
+of 100%, which is what lets the audit rate rise enough for the economics to
+close); dataset pre-commitment; an independent verifier registry with
+commit–reveal voting and verdict fraud proofs; cohort-relative anomaly
+detection replacing the self-referential baseline; a real per-worker
+contribution signal from the already-on-chain coordinate openings (the
+α = 0.6 term is currently a per-round CONSTANT, identical for every worker,
+so free-riding pays the same as honest work); robust statistics on the
+chain-visible projection to bound poisoning under secure aggregation; three
+privacy tiers making the privacy/verifiability/cost trilemma an explicit
+per-task choice; and the bond/slash/audit-rate inequality that "cheating is
+negative-EV" always depended on but which was never stated or enforced.
+
+Also lands phase P0 (truth in documentation): CLAUDE.md and
+docs/CONSENSUS.md no longer describe re-execution and a cosine threshold
+that no code implements, docs/THREAT_MODEL.md carries the three new top
+risks, and docs/PRODUCTION_READINESS.md records this as blocker A4 —
+outranking the remaining B1/B2 measurement work.
+
+
 ### Audit remediation part 3: remaining findings closed (spec 23)
 
 The tail of the 45-finding audit — every remaining actionable item, so the

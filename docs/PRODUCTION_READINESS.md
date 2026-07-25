@@ -75,6 +75,30 @@ transcript's `participants` + `attestations`, which the tooling above
 verifies and the chain binds via the spec-16 `params_id`. **Class
 Groups remain NOT required** (research upgrade).
 
+### A4. FL-PoW training-correctness verification (NEW — outranks B)
+**Status: open; the largest remaining mainnet blocker.** The chain does not
+verify that a gradient commitment corresponds to any training at all:
+`num_steps` is self-reported, there is no dataset commitment, the audit
+verdict is a committee boolean with no re-execution implemented, and the
+committee is the validator set. Useful-work integrity therefore rests on
+trusting the same 2/3 that produce blocks — not on cryptography or
+economics, and the bond/slash/audit-rate inequality that the "cheating is
+negative-EV" claim depends on is nowhere stated or enforced.
+
+Full analysis and remediation design: **`docs/FLPOW_SECURITY.md`**.
+Blocking phases, in order:
+
+* **P1** — separate the verifier registry from block producers; commit–reveal
+  voting (today's plaintext sequential votes are copyable, so the ceil(2c/3)
+  threshold overstates its own security).
+* **P2** — Proof of Training Transcript + dataset pre-commitment: commit the
+  whole trajectory, prove a VRF-selected slice. Audit cost ~0.6% of a round.
+* **P3** — enforce `MinWorkerBond ≥ λ · C_round / (P_audit · f_slash)` and
+  raise `AuditProbability` (affordable once P2 lands).
+
+P4–P6 (per-worker contribution signal, robust aggregation on the projection,
+enclave privacy tier) are quality/robustness rather than launch blockers.
+
 ## B. Production-required measurement & validation (not new features)
 
 ### B0. Audit remediation (DONE)
