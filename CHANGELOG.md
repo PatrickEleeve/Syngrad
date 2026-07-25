@@ -6,6 +6,37 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL-PoW Layer-4 train, P1c: the verifier-side voter (Python)
+
+Closes P1. Two of these are the difference between the mechanism working and
+it **slashing honest workers**:
+
+* **`AuditRevealStore.peek()`** — non-destructive read. `consume()` unlinks,
+  so with a sampled committee of seven the first poller deleted the mailbox
+  entry and the other six saw nothing and voted FAIL: six spurious failures
+  clear ceil(2c/3) and slash an honest worker. `consume` stays for the
+  legacy single-operator loop, which genuinely owns the mailbox.
+* **`AuditCommitteeVoter` never commits early.** A worker publishes its
+  reveal only after seeing itself in `PendingAudits`, so "no reveal yet" is
+  the normal state for the first blocks of an audit. Under commit–reveal a
+  FAIL committed then is irrevocable — that is what a commitment IS. The
+  voter defers until the reveal arrives or the grace window expires, and a
+  missing reveal past the window is still a failure, never an auto-pass.
+* Pending commitments are persisted and replayed across restarts: an
+  unrevealed commitment is slashed on-chain (indistinguishable from
+  withholding), so a crash between the extrinsic and the state write must
+  not cost the verifier its bond.
+* `scripts/monitor.py` exports audit COVERAGE from chain storage —
+  `flchain_verifier_pool_size`, `flchain_audits_without_committee`,
+  `flchain_inconclusive_audits`. Rising counts mean the effective audit rate
+  is decaying toward zero, a silent loss of the only check on fabricated
+  training, so it must be alertable rather than inferred from silence.
+
+Note on the production-spec gate: P1 needs no new genesis flag. The delegate
+fallback is a LATCH driven by pool size, not a configured boolean, so there
+is nothing for `check_prod_spec.py` to assert — which is the point of
+choosing a latch over a switch.
+
 ### FL-PoW Layer-4 train, P1b: sampled committees + commit-reveal (spec 24)
 
 Completes P1. The audit verdict is no longer decided by the block producers
