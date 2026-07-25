@@ -227,6 +227,45 @@ fields on `GradientCommitment`; a `reveal_training_steps` extrinsic (or DA
 publication with an on-chain hash, preferred for size); step-index
 derivation folded into the existing delayed-beacon audit selection.
 
+#### P2a as shipped (spec 25)
+
+`fl-pow` carries one trailing `Option<TrainingTranscriptMetaData>`
+(`chain/pallets/fl-pow/src/types.rs`) instead of two bare hashes. Two fields
+in it are additions to the design above, both because the chain would
+otherwise accept a binding no audit could act on:
+
+* **`num_leaves`, checked equal to `num_steps`.** The audit derives step
+  indices modulo the leaf count. A worker paid and difficulty-scored for
+  `k = 500` while recording 5 leaves would only ever be probed over those 5:
+  the audited fraction `m/k` silently becomes 100% of a trajectory 1% as long
+  as the one it was paid for. This is the check that keeps the evasion
+  probability `((k−j)/k)^m` meaningful.
+* **`scale_log2`, bounded to `[8, 40]`.** It is already inside `hyper_hash`,
+  but a verifier needs it to parse the transcript *before* reconstructing the
+  hyperparameters, and an unbounded value would let a worker pick a grid so
+  coarse that ε has no floor to sit above.
+
+What the pallet does **not** check, by construction: both roots are opaque
+hashes, so `validate_transcript_meta` establishes only that the binding is
+*usable by an auditor*, never that the transcript is correct. Soundness comes
+from P2b's re-execution.
+
+**Rollout gate.** `FlPow::RequireTranscript` (genesis-configured, default
+`false`) decides whether a commitment without the binding is accepted. A chain
+running with it `false` has **no compute-integrity guarantee at all** — and
+the audit path must score such a round as a failure, not a pass. Production
+genesis sets it `true`.
+
+**Worker side.** Gated on `FLCHAIN_POTT=1`:
+`fl/flchain_fl/pott.py` (frozen encodings + recorder + durable store),
+`pott_session.py` (per-task/per-round orchestration),
+`data_loader.PrfIndexLoader` (reproducible batches),
+`LocalTrainer.transcript_recorder` (records `θ` **and** the optimizer state
+per step). PoTT setup failures degrade the round to an unauditable-but-valid
+submission rather than dropping real training on the floor — the accept/reject
+policy lives on-chain in `RequireTranscript`, which is the only place that can
+enforce it uniformly.
+
 ### S2 — Dataset pre-commitment *(closes G7)*
 
 At task join the worker publishes
@@ -256,6 +295,36 @@ bounded and accounted — not never.
 *consistency*, never data *provenance*. Defense is task-level: the task
 creator vets participants, or requires out-of-band data attestation. This
 must be documented as a permanent limit, not a roadmap item.
+
+#### S2 as shipped (spec 25)
+
+`TaskRegistry::commit_task_dataset` (call 17) →
+`WorkerDatasetCommitments: (task, worker) -> DatasetCommitment`. Three
+details that only surface against the real code:
+
+* **"At task join" does not exist here.** Workers register globally
+  (`register_worker`) and the deterministic scheduler attaches them
+  (`assign_task` / `auto_assign_epoch_tasks`), so the commitment needs its
+  own call, gated on live registration AND presence in `TaskAssignments`.
+* **`effective_from_epoch = task.epoch + 1`, always.** A commitment that took
+  effect immediately would let a worker selected for audit publish a
+  fabricated dataset covering the very round it is being audited for —
+  exactly the attack this section exists to close.
+* **Depth-1 retention of the superseded entry.** A worker whose local shard
+  legitimately grows must be able to re-commit without failing an audit of
+  the round that ran under the old root. Retention is deliberately ONE: a
+  worker that re-commits twice inside the audit horizon loses the ability to
+  answer an audit of the oldest round, which fails *its own* audit. That is
+  self-punishing, not exploitable, so an unbounded history buys nothing.
+
+`Pallet::dataset_commitment_at(task, worker, epoch)` is what an auditor
+resolves check 0 against. It returns `None` for a round no commitment covers,
+and **`None` means UNAUDITABLE, which must be scored as a failure, never a
+pass** — a worker with no pre-commitment is precisely the one that can
+fabricate after selection.
+
+The privacy-budget reveal term above is still outstanding; P2b owns it,
+because P2a reveals nothing.
 
 ### S3 — Independent verification committee *(closes G3)*
 
@@ -524,7 +593,7 @@ surface against the real code; each is stated.
 | **P0 — Truth in documentation** ✅ | S9; correct `CLAUDE.md`/`docs/CONSENSUS.md`; add the gaps to `THREAT_MODEL.md` | No document claims a guarantee the code does not provide |
 | **Slice 0 — Audit-path hardening** | Make the forced-audit push soft-fail (it currently ends in `?`, so a full buffer REJECTS the commitment); add the `MaxTrainSteps` submission bound (`num_steps` has no upper bound today — `MaxTrainSteps` is used only by difficulty adjustment) | Three later slices stop needing their own copy of the same fix |
 | **P1 — Make verdicts honest** | S3.1 + S3.2 | A colluding block-producer majority cannot by itself decide an audit; votes are provably independent |
-| **P2a — Transcript plumbing** | S1/S2 commitments, the recorder, the PRF loader, the dataset commitment | A worker records a verifiable transcript; leaf format frozen (incl. `opt_hash`) so P2b never forces a second reset |
+| **P2a — Transcript plumbing** ✅ | S1/S2 commitments, the recorder, the PRF loader, the dataset commitment | A worker records a verifiable transcript; leaf format frozen (incl. `opt_hash`) so P2b never forces a second reset |
 | **P2b — Make audits real** | Step selection, DA reveal, single-step re-execution, evidence | A fabricated update is caught with the designed probability in an adversarial run; ε calibrated with a measured honest false-positive rate < 0.1% |
 | **S6a — Exclusion, observe-only** | Chain-side robust statistic + `RoundExcluded` | Outliers are identified and published; no data-plane behaviour change |
 | **P4 — Make rewards mean something** | S5 (leave-one-out alignment), S4 (cohort anomaly) | A free-rider submitting well-formed near-zero updates earns measurably less than an honest worker in a live run |
@@ -553,6 +622,16 @@ is storage-layout-breaking (`ContributionScore` gains a trailing field;
 `GradientCommitmentData` gains two trailing `Option`s; `AuditSelectionData`
 grows), and the repo convention is testnet reset without migration — pay the
 reset once, not five times.
+
+> **Correction (P2a as shipped).** The train took two bumps, not one: P1
+> landed at 24 and P2a at **25**. The PoTT surfaces are additive and land as
+> ONE trailing `Option<TrainingTranscriptMetaData>` on
+> `GradientCommitmentData` (`training_commitment` + `transcript_root` +
+> `num_leaves` + `scale_log2`) rather than two bare `Option<[u8;32]>` —
+> either field alone proves nothing, so one `Option` makes "exactly one
+> present" unrepresentable instead of a validation rule someone can forget.
+> `num_leaves` and `scale_log2` are new relative to this section and are
+> load-bearing: see "P2a as shipped" under S1.
 
 P0 is documentation only and should land immediately — it is currently
 possible to read this repository and believe training correctness is

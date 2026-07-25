@@ -312,6 +312,7 @@ fn encode_commitment(
             .unwrap_or([0u8; 32]),
         vector_meta: None,
         dp_policy: None,
+        transcript_meta: None,
     }
 }
 
@@ -406,6 +407,7 @@ fn encode_bounded_commitment<Name, Primes>(
             .unwrap_or([0u8; 32]),
         vector_meta: None,
         dp_policy: None,
+        transcript_meta: None,
     }
 }
 
@@ -740,6 +742,7 @@ fn pallet_verifies_and_stores_commitments() {
             params_id: [0u8; 32],
             vector_meta: None,
             dp_policy: None,
+            transcript_meta: None,
         };
 
         assert_ok!(FlPow::submit_commitment(
@@ -1136,6 +1139,7 @@ fn epoch_transition_updates_current_difficulty() {
             params_id: [0u8; 32],
             vector_meta: None,
             dp_policy: None,
+            transcript_meta: None,
         };
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
@@ -1283,6 +1287,7 @@ fn duplicate_submission_is_rejected() {
             params_id: [0u8; 32],
             vector_meta: None,
             dp_policy: None,
+            transcript_meta: None,
         };
 
         assert_ok!(FlPow::submit_commitment(
@@ -1477,6 +1482,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
                 params_id: [0u8; 32],
                 vector_meta: None,
                 dp_policy: None,
+                transcript_meta: None,
             };
             FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment)
         };
@@ -2310,4 +2316,120 @@ fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
         assert!(FlPow::audit_committee_members(key).is_none());
         assert!(FlPow::audit_vote_reveals(key).is_empty());
     });
+}
+
+// --- P2a PoTT binding (docs/FLPOW_SECURITY.md S1) -----------------------
+
+fn pott_context(
+    task: &TrainingTaskData<Vec<u8>, Vec<u64>>,
+    vrf_pair: &sp_core::sr25519::Pair,
+) -> VerificationContext {
+    use sp_core::Pair as _;
+    VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        ..VerificationContext::default()
+    }
+}
+
+fn pott_commitment(
+    num_steps: u32,
+    meta: Option<crate::TrainingTranscriptMetaData>,
+) -> (
+    GradientCommitmentData<Vec<u8>, Vec<u8>>,
+    TrainingTaskData<Vec<u8>, Vec<u64>>,
+    crate::PublicParamsPayloadData<Vec<u8>>,
+    VerificationContext,
+) {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-pott".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let block_hash = [9u8; 32];
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &block_hash);
+    let mut commitment = encode_commitment(&task, &bundle, worker, 0, num_steps, vrf_data);
+    commitment.transcript_meta = meta;
+    let context = pott_context(&task, &vrf_pair);
+    (commitment, task, encode_public_params(&params), context)
+}
+
+fn valid_transcript_meta(num_leaves: u32) -> crate::TrainingTranscriptMetaData {
+    crate::TrainingTranscriptMetaData {
+        training_commitment: [11u8; 32],
+        transcript_root: [22u8; 32],
+        num_leaves,
+        scale_log2: 16,
+    }
+}
+
+#[test]
+fn transcript_meta_is_optional_until_the_chain_requires_it() {
+    // The rollout property: a pre-PoTT commitment still verifies while
+    // RequireTranscript is off, and is rejected the moment it is on. A chain
+    // running with it off has NO compute-integrity guarantee — the audit path
+    // must score such a round as a failure, not a pass.
+    let (commitment, task, params, context) = pott_commitment(60, None);
+    assert!(verify_commitment(&commitment, &task, &params, &context).is_ok());
+
+    let strict = VerificationContext {
+        require_transcript: true,
+        ..context
+    };
+    assert_eq!(
+        verify_commitment(&commitment, &task, &params, &strict).unwrap_err(),
+        crate::VerificationError::TranscriptMetaMissing
+    );
+}
+
+#[test]
+fn transcript_leaf_count_must_match_the_declared_steps() {
+    // THE load-bearing check. The audit derives step indices modulo the leaf
+    // count, so a worker paid and difficulty-scored for 60 steps while
+    // recording 5 leaves would only ever be probed over those 5 — the audited
+    // fraction m/k silently becomes 100% of a trajectory 8% as long as the one
+    // it was paid for.
+    let (commitment, task, params, context) = pott_commitment(60, Some(valid_transcript_meta(5)));
+    assert_eq!(
+        verify_commitment(&commitment, &task, &params, &context).unwrap_err(),
+        crate::VerificationError::TranscriptMetaInvalid
+    );
+
+    let (ok, task, params, context) = pott_commitment(60, Some(valid_transcript_meta(60)));
+    assert!(verify_commitment(&ok, &task, &params, &context).is_ok());
+}
+
+#[test]
+fn degenerate_transcript_meta_is_rejected() {
+    for meta in [
+        crate::TrainingTranscriptMetaData {
+            training_commitment: [0u8; 32],
+            ..valid_transcript_meta(60)
+        },
+        crate::TrainingTranscriptMetaData {
+            transcript_root: [0u8; 32],
+            ..valid_transcript_meta(60)
+        },
+        // scale_log2 bounds the audit tolerance from below (a perturbation
+        // under 2^-s is invisible to a state hash), so a degenerate grid
+        // would hand the adversary unbounded per-coordinate freedom.
+        crate::TrainingTranscriptMetaData {
+            scale_log2: 1,
+            ..valid_transcript_meta(60)
+        },
+        crate::TrainingTranscriptMetaData {
+            scale_log2: 200,
+            ..valid_transcript_meta(60)
+        },
+    ] {
+        let (commitment, task, params, context) = pott_commitment(60, Some(meta));
+        assert_eq!(
+            verify_commitment(&commitment, &task, &params, &context).unwrap_err(),
+            crate::VerificationError::TranscriptMetaInvalid
+        );
+    }
 }

@@ -89,6 +89,10 @@ class InMemoryChainClient:
         # Local mirror of the immutable VRF registry used by the DP audit
         # beacon/proof path. Production stores these in FlPow.
         self.vrf_public_keys: dict[str, bytes] = {}
+        # S2 mirror: (task, worker) -> dataset commitment, with the same
+        # supersede-with-depth-1 semantics as
+        # `TaskRegistry.WorkerDatasetCommitments`.
+        self.dataset_commitments: dict[tuple[int, str], dict[str, Any]] = {}
 
     def create_task(
         self,
@@ -134,6 +138,66 @@ class InMemoryChainClient:
             self.vrf_public_keys[worker] = bytes(vrf_public_key)
 
     def register_worker(self, worker_id: str, **_: Any) -> None:
+        return None
+
+    def commit_task_dataset(
+        self,
+        task_id: int,
+        data_root: bytes | str,
+        n_records: int,
+        *,
+        worker_id: str = "",
+    ) -> str:
+        """S2 mirror of `TaskRegistry::commit_task_dataset`.
+
+        Effective from the task's NEXT epoch, and supersedes at most one prior
+        entry — the same shape the pallet enforces, so a test that passes here
+        is testing the real resolution rule.
+        """
+        if not int(n_records) or not any(_hash32_bytes(data_root)):
+            raise ValueError("dataset commitment must be non-empty")
+        key = (int(task_id), str(worker_id))
+        task = self.tasks.get(int(task_id))
+        epoch = int(getattr(task, "epoch", 0) or 0)
+        existing = self.dataset_commitments.get(key)
+        self.dataset_commitments[key] = {
+            "data_root": bytes(_hash32_bytes(data_root)),
+            "n_records": int(n_records),
+            "effective_from_epoch": epoch + 1,
+            "committed_at": 0,
+            "previous": (
+                {
+                    "data_root": existing["data_root"],
+                    "n_records": existing["n_records"],
+                    "effective_from_epoch": existing["effective_from_epoch"],
+                }
+                if existing
+                else None
+            ),
+        }
+        return "in-memory"
+
+    def get_dataset_commitment(
+        self, task_id: int, account: str | None = None
+    ) -> dict[str, Any] | None:
+        return self.dataset_commitments.get((int(task_id), str(account or "")))
+
+    def dataset_commitment_at(
+        self, task_id: int, epoch: int, account: str | None = None
+    ) -> tuple[bytes, int] | None:
+        """The commitment in force at `epoch`, or `None` = UNAUDITABLE.
+
+        `None` must be scored as a failed audit, never a pass: a worker with
+        no pre-commitment can fabricate a dataset after being selected.
+        """
+        entry = self.get_dataset_commitment(task_id, account)
+        if not entry:
+            return None
+        if int(epoch) >= int(entry["effective_from_epoch"]):
+            return entry["data_root"], entry["n_records"]
+        previous = entry.get("previous")
+        if previous and int(epoch) >= int(previous["effective_from_epoch"]):
+            return previous["data_root"], previous["n_records"]
         return None
 
     def proof_worker_bytes(self, worker_id: str | None = None) -> bytes:
@@ -1214,6 +1278,61 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
+    def commit_task_dataset(
+        self, task_id: int, data_root: bytes | str, n_records: int
+    ) -> str:
+        """S2: pre-commit the Merkle root of this worker's local dataset shard
+        (docs/FLPOW_SECURITY.md S2).
+
+        Takes effect at the task's NEXT epoch, so it can never retroactively
+        cover a round already being audited. Requires the signer to be a live
+        registered worker AND present in the task's assignments — this repo has
+        no "join task" step, the scheduler attaches workers.
+        """
+        call = self._substrate.compose_call(
+            call_module="TaskRegistry",
+            call_function="commit_task_dataset",
+            call_params={
+                "task_id": int(task_id),
+                "data_root": list(_hash32_bytes(data_root)),
+                "n_records": int(n_records),
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def get_dataset_commitment(
+        self, task_id: int, account: str | None = None
+    ) -> dict[str, Any] | None:
+        """The live S2 dataset commitment for `(task, account)`, or `None`.
+
+        `None` means the worker is UNAUDITABLE for this task, not that it
+        passes: without a pre-commitment a selected worker can fabricate a
+        dataset after selection, which is the attack S2 exists to close.
+        """
+        target = self._resolve_account_id(account) if account else self.account_id
+        stored = self._query_value(
+            "TaskRegistry", "WorkerDatasetCommitments", [int(task_id), target]
+        )
+        if not stored:
+            return None
+        entry = stored if isinstance(stored, dict) else dict(stored)
+        previous = entry.get("previous")
+        return {
+            "data_root": bytes(_hash32_bytes(entry["data_root"])),
+            "n_records": int(entry["n_records"]),
+            "effective_from_epoch": int(entry["effective_from_epoch"]),
+            "committed_at": int(entry.get("committed_at", 0)),
+            "previous": (
+                {
+                    "data_root": bytes(_hash32_bytes(previous["data_root"])),
+                    "n_records": int(previous["n_records"]),
+                    "effective_from_epoch": int(previous["effective_from_epoch"]),
+                }
+                if previous
+                else None
+            ),
+        }
+
     def set_aggregator_endpoint(self, endpoint: str | bytes) -> str:
         """Advertise (or update) the signer's aggregator endpoint on-chain
         (spec 13 / M4 endpoint discovery). Requires an existing bond."""
@@ -2008,6 +2127,9 @@ class SubstrateRPCClient:
             "params_id": list(_hash32_bytes(payload.get("params_id", b"\x00" * 32))),
             "vector_meta": _encode_vector_meta(payload.get("vector_meta")),
             "dp_policy": _encode_dp_policy(payload.get("dp_policy")),
+            "transcript_meta": _encode_transcript_meta(
+                payload.get("transcript_meta"), num_steps=int(payload["num_steps"])
+            ),
         }
 
     def _submit_call(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
@@ -2748,6 +2870,36 @@ def _encode_dp_policy(policy: Any) -> dict[str, Any] | None:
         "sample_rate_milli": int(policy["sample_rate_milli"]),
         "clip_norm_quantized": int(policy["clip_norm_quantized"]),
         "accountant_id": int(policy["accountant_id"]),
+    }
+
+
+def _encode_transcript_meta(
+    meta: dict[str, Any] | None, *, num_steps: int
+) -> dict[str, Any] | None:
+    """Encode the optional P2a PoTT binding (docs/FLPOW_SECURITY.md S1).
+
+    ``None`` = a pre-PoTT commitment, which the chain accepts only while
+    ``RequireTranscript`` is off — and which no audit can spot-check.
+
+    `num_leaves` is taken from the caller's recorded transcript, not from
+    `num_steps`, and disagreement raises here rather than at the chain. The
+    pallet rejects a mismatch anyway; failing locally turns a wasted round
+    into an actionable error at the place that can explain it.
+    """
+    if meta is None:
+        return None
+    num_leaves = int(meta["num_leaves"])
+    if num_leaves != num_steps:
+        raise ValueError(
+            f"transcript has {num_leaves} leaves but the commitment declares "
+            f"{num_steps} steps; the chain derives audited step indices modulo "
+            "the leaf count, so these must agree"
+        )
+    return {
+        "training_commitment": list(_hash32_bytes(meta["training_commitment"])),
+        "transcript_root": list(_hash32_bytes(meta["transcript_root"])),
+        "num_leaves": num_leaves,
+        "scale_log2": int(meta["scale_log2"]),
     }
 
 

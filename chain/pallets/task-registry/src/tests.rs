@@ -1277,3 +1277,167 @@ fn verifier_registry_is_independent_of_block_producers() {
         );
     });
 }
+
+// --- S2 dataset pre-commitment (docs/FLPOW_SECURITY.md) -----------------
+
+/// Create a task, register `worker`, and assign it — `commit_task_dataset`
+/// gates on assignment, and this repo has no "join task" step.
+fn task_with_assigned_worker(worker: u64) -> crate::TaskId {
+    assert_ok!(TaskRegistry::register_worker(
+        RuntimeOrigin::signed(worker),
+        16,
+        1_000,
+        5_000,
+        1
+    ));
+    assert_ok!(TaskRegistry::create_task(
+        RuntimeOrigin::signed(CREATOR),
+        default_task_params(1),
+        BUDGET,
+    ));
+    let task_id = TaskRegistry::next_task_id() - 1;
+    assert_ok!(TaskRegistry::assign_task(
+        RuntimeOrigin::signed(CREATOR),
+        task_id
+    ));
+    task_id
+}
+
+#[test]
+fn dataset_commitment_takes_effect_only_from_the_next_epoch() {
+    // THE property S2 exists for: a worker selected for audit must not be
+    // able to publish a fabricated dataset that retroactively covers the
+    // round it is being audited for.
+    new_test_ext().execute_with(|| {
+        const WORKER: u64 = 7;
+        let task_id = task_with_assigned_worker(WORKER);
+        let current_epoch = TaskRegistry::tasks(task_id).expect("task").epoch;
+
+        assert_ok!(TaskRegistry::commit_task_dataset(
+            RuntimeOrigin::signed(WORKER),
+            task_id,
+            [3u8; 32],
+            128
+        ));
+
+        // The round already under way is NOT covered.
+        assert!(TaskRegistry::dataset_commitment_at(task_id, &WORKER, current_epoch).is_none());
+        assert_eq!(
+            TaskRegistry::dataset_commitment_at(task_id, &WORKER, current_epoch + 1),
+            Some(([3u8; 32], 128))
+        );
+    });
+}
+
+#[test]
+fn recommitting_retains_the_superseded_entry_for_in_flight_audits() {
+    new_test_ext().execute_with(|| {
+        const WORKER: u64 = 8;
+        let task_id = task_with_assigned_worker(WORKER);
+        let base = TaskRegistry::tasks(task_id).expect("task").epoch;
+
+        assert_ok!(TaskRegistry::commit_task_dataset(
+            RuntimeOrigin::signed(WORKER),
+            task_id,
+            [1u8; 32],
+            64
+        ));
+        assert_ok!(TaskRegistry::advance_task_epoch_unchecked(task_id));
+        assert_ok!(TaskRegistry::commit_task_dataset(
+            RuntimeOrigin::signed(WORKER),
+            task_id,
+            [2u8; 32],
+            96
+        ));
+
+        // An audit of the round that ran under the FIRST commitment still
+        // resolves; without retention it would look unauditable and the
+        // honest worker would be slashed for updating its shard.
+        assert_eq!(
+            TaskRegistry::dataset_commitment_at(task_id, &WORKER, base + 1),
+            Some(([1u8; 32], 64))
+        );
+        assert_eq!(
+            TaskRegistry::dataset_commitment_at(task_id, &WORKER, base + 2),
+            Some(([2u8; 32], 96))
+        );
+        // Nothing covers a round before the first commitment: `None` means
+        // UNAUDITABLE, which the auditor must score as a failure.
+        assert!(TaskRegistry::dataset_commitment_at(task_id, &WORKER, base).is_none());
+    });
+}
+
+#[test]
+fn dataset_commitment_requires_a_live_assigned_worker() {
+    new_test_ext().execute_with(|| {
+        const WORKER: u64 = 9;
+        const STRANGER: u64 = 10;
+        let task_id = task_with_assigned_worker(WORKER);
+
+        // Registered but never assigned to this task.
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(STRANGER),
+            16,
+            1_000,
+            5_000,
+            1
+        ));
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(
+                RuntimeOrigin::signed(STRANGER),
+                task_id,
+                [4u8; 32],
+                32
+            ),
+            crate::Error::<Test>::WorkerNotAssignedToTask
+        );
+
+        // Never registered at all.
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(RuntimeOrigin::signed(77), task_id, [4u8; 32], 32),
+            crate::Error::<Test>::WorkerNotRegistered
+        );
+
+        // Deactivated: an inactive worker trains nothing, so a commitment
+        // from one is a configuration error.
+        assert_ok!(TaskRegistry::set_worker_active(
+            RuntimeOrigin::signed(WORKER),
+            false
+        ));
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(
+                RuntimeOrigin::signed(WORKER),
+                task_id,
+                [4u8; 32],
+                32
+            ),
+            crate::Error::<Test>::WorkerInactive
+        );
+    });
+}
+
+#[test]
+fn degenerate_dataset_commitments_are_rejected() {
+    new_test_ext().execute_with(|| {
+        const WORKER: u64 = 11;
+        let task_id = task_with_assigned_worker(WORKER);
+        // An all-zero root or an empty shard can answer no audit at all.
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(
+                RuntimeOrigin::signed(WORKER),
+                task_id,
+                [0u8; 32],
+                32
+            ),
+            crate::Error::<Test>::InvalidDatasetCommitment
+        );
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(RuntimeOrigin::signed(WORKER), task_id, [5u8; 32], 0),
+            crate::Error::<Test>::InvalidDatasetCommitment
+        );
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(RuntimeOrigin::signed(WORKER), 999, [5u8; 32], 32),
+            crate::Error::<Test>::TaskNotFound
+        );
+    });
+}

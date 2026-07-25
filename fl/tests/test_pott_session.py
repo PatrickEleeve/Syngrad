@@ -1,0 +1,271 @@
+"""P2a worker-side PoTT wiring (docs/FLPOW_SECURITY.md S1/S2).
+
+Covers the seams that turn the frozen formats in `pott.py` into something a
+round actually produces: the PRF loader, the dataset pre-commitment, and the
+`transcript_meta` a commitment carries.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from flchain_fl.chain_client import InMemoryChainClient
+from flchain_fl.data_loader import PrfIndexLoader
+from flchain_fl.pott import derive_round_seed
+from flchain_fl.pott_session import PottConfig, PottSession, pott_enabled
+
+
+class _ListDataset:
+    def __init__(self, size: int) -> None:
+        self._items = [{"value": index} for index in range(size)]
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __getitem__(self, index: int) -> dict:
+        return self._items[index]
+
+
+def _session(tmp_path, **kwargs) -> PottSession:
+    return PottSession(
+        PottConfig(
+            task_id=kwargs.pop("task_id", 1),
+            shard_index=kwargs.pop("shard_index", 0),
+            worker_id="worker-0",
+            state_dir=str(tmp_path),
+            **kwargs,
+        )
+    )
+
+
+# --- PRF loader ----------------------------------------------------------
+
+
+def test_prf_loader_is_reproducible_and_does_not_exhaust():
+    # `LocalTrainer.train_steps` cycles its loader, and cycling would restart
+    # the step index — every restarted step would reuse step 0's batch and the
+    # transcript's step numbering would stop matching the audit's.
+    dataset = _ListDataset(16)
+    loader = PrfIndexLoader(dataset, seed=b"\x01" * 32, batch_size=4)
+
+    served = 0
+    for _batch in loader:
+        served += 1
+        if served == 10:
+            break
+    assert served == 10, "the loader must not exhaust before train_steps stops"
+    assert loader.step_indices[0] != loader.step_indices[1], (
+        "consecutive steps must draw different batches"
+    )
+
+    twin = PrfIndexLoader(dataset, seed=b"\x01" * 32, batch_size=4)
+    assert twin.indices_for_step(7) == loader.indices_for_step(7)
+    other = PrfIndexLoader(dataset, seed=b"\x02" * 32, batch_size=4)
+    assert other.indices_for_step(7) != loader.indices_for_step(7)
+
+
+def test_prf_loader_records_every_step_it_served():
+    dataset = _ListDataset(8)
+    loader = PrfIndexLoader(dataset, seed=b"\x03" * 32, batch_size=2, max_steps=3)
+    consumed = list(loader)
+    assert len(consumed) == 3
+    assert loader.step_indices == [loader.indices_for_step(i) for i in range(3)]
+
+
+def test_torch_loader_exposes_records_for_the_dataset_commitment():
+    torch = pytest.importorskip("torch")
+    from flchain_fl.data_loader import TorchDataLoader
+
+    records = [
+        {"input": torch.tensor([float(i)]), "target": torch.tensor([0.0])}
+        for i in range(6)
+    ]
+    loader = TorchDataLoader(records, batch_size=2, shuffle=True)
+    assert len(loader.records) == 6
+    assert loader.dataset is not None
+
+
+# --- dataset commitment --------------------------------------------------
+
+
+def test_dataset_salt_survives_a_restart(tmp_path):
+    # The salt is an input to `data_root`. A regenerated salt silently
+    # invalidates the on-chain commitment and every audit served against it,
+    # and the worker would have no way to notice until it was slashed.
+    first = _session(tmp_path)
+    root_a, count = first.compute_data_root(
+        PrfIndexLoader(_ListDataset(5), seed=b"\x00" * 32, batch_size=1)
+    )
+    assert count == 5
+
+    restarted = _session(tmp_path)
+    root_b, _ = restarted.compute_data_root(
+        PrfIndexLoader(_ListDataset(5), seed=b"\x00" * 32, batch_size=1)
+    )
+    assert root_a == root_b
+    assert restarted.dataset_salt == first.dataset_salt
+
+
+def test_dataset_commitment_is_published_once_and_is_epoch_scoped(tmp_path):
+    chain = InMemoryChainClient()
+    chain.create_task(1, "0x" + "00" * 32)
+    session = _session(tmp_path)
+    loader = PrfIndexLoader(_ListDataset(4), seed=b"\x00" * 32, batch_size=2)
+
+    first = session.ensure_dataset_committed(chain, loader)
+    assert first["event"] == "pott_dataset_committed"
+    # Re-running must NOT re-commit: a needless re-commit supersedes the entry
+    # an in-flight audit still needs.
+    again = session.ensure_dataset_committed(chain, loader)
+    assert again["event"] == "pott_dataset_already_committed"
+
+    # Effective from the task's NEXT epoch, so it cannot retroactively cover
+    # the round a worker is already being audited for.
+    live_epoch = chain.tasks[1].epoch
+    assert chain.dataset_commitment_at(1, live_epoch) is None
+    resolved = chain.dataset_commitment_at(1, live_epoch + 1)
+    assert resolved is not None and resolved[1] == 4
+
+
+def test_committing_a_loader_that_cannot_enumerate_fails_loudly(tmp_path):
+    class Opaque:
+        pass
+
+    with pytest.raises(TypeError, match="records"):
+        _session(tmp_path).compute_data_root(Opaque())
+
+
+# --- round lifecycle -----------------------------------------------------
+
+
+def test_begin_round_swaps_the_loader_and_binds_the_round(tmp_path):
+    torch = pytest.importorskip("torch")
+    from flchain_fl.trainer import LocalTrainer, TrainerConfig
+
+    model = _DemoModel(torch)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    dataset = _TensorDataset(torch, 8)
+    loader = PrfIndexLoader(dataset, seed=b"\x00" * 32, batch_size=2)
+    trainer = LocalTrainer(
+        model=model,
+        optimizer=optimizer,
+        data_loader=loader,
+        loss_fn=lambda output, batch: torch.nn.functional.mse_loss(
+            output, batch["target"]
+        ),
+        config=TrainerConfig(max_grad_norm=1.0),
+    )
+
+    session = _session(tmp_path)
+    recorder = session.begin_round(
+        trainer, epoch=3, beacon=b"\x07" * 32, num_steps=4, dp_sigma=1.1
+    )
+    assert isinstance(trainer.data_loader, PrfIndexLoader)
+    assert trainer.transcript_recorder is recorder
+    assert recorder.transcript.seed == derive_round_seed(b"\x07" * 32, 1, 3, 0)
+
+    result = trainer.train_steps(4)
+    assert result.num_steps == 4
+    transcript = recorder.transcript
+    assert len(transcript.leaves) == 4
+    # Every step recorded the batch it actually used, so an auditor can check
+    # the indices against PRF(seed, i) rather than taking the worker's word.
+    assert all(step["batch_indices"] for step in transcript.steps)
+
+    meta = session.finish_round(recorder)
+    assert meta["num_leaves"] == 4
+    assert meta["transcript_root"] == transcript.root()
+    assert meta["training_commitment"] == transcript.commitment()
+    # Persisted BEFORE it is advertised on-chain: a transcript that reached
+    # the chain but not the disk is an audit this worker cannot answer.
+    assert session.transcript_for(3) is not None
+
+
+def test_optimizer_state_enters_the_chain_once_momentum_exists(tmp_path):
+    # Without the optimizer state in the leaf, a single-step re-execution of
+    # SGD-with-momentum (mnist-cnn) or AdamW (lora) cannot reproduce the
+    # transition at all — PoTT would only ever work for the `demo` family.
+    torch = pytest.importorskip("torch")
+    from flchain_fl.trainer import LocalTrainer
+
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    assert LocalTrainer.flatten_optimizer_state(optimizer) == [], (
+        "buffers are lazy: empty before the first step is correct, not a gap"
+    )
+
+    output = model(torch.ones(1, 2))
+    output.sum().backward()
+    optimizer.step()
+    assert LocalTrainer.flatten_optimizer_state(optimizer), (
+        "the momentum buffer must be visible once it exists"
+    )
+
+
+def test_pott_enabled_reads_the_env_gate(monkeypatch):
+    monkeypatch.delenv("FLCHAIN_POTT", raising=False)
+    assert not pott_enabled()
+    monkeypatch.setenv("FLCHAIN_POTT", "1")
+    assert pott_enabled()
+    monkeypatch.setenv("FLCHAIN_POTT", "0")
+    assert not pott_enabled()
+
+
+def _DemoModel(torch):
+    """A model with the `forward(input, **kwargs)` shape the trainer calls
+    dict batches with (bare `nn.Linear` chokes on the `target` key)."""
+
+    class Demo(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.linear = torch.nn.Linear(2, 1)
+
+        def forward(self, input, **kwargs):  # noqa: A002
+            return self.linear(input)
+
+    return Demo()
+
+
+class _TensorDataset:
+    def __init__(self, torch, size: int) -> None:
+        self._torch = torch
+        self._items = [
+            {
+                "input": torch.tensor([float(i), float(i) + 1.0]),
+                "target": torch.tensor([float(i) * 0.5]),
+            }
+            for i in range(size)
+        ]
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __getitem__(self, index: int) -> dict:
+        return self._items[index]
+
+
+# --- on-chain encoding ---------------------------------------------------
+
+
+def test_transcript_meta_encoder_refuses_a_leaf_count_mismatch():
+    # The chain rejects this anyway (fl-pow TranscriptMetaInvalid), but by
+    # then a round of real training is already spent. Failing here turns a
+    # wasted round into an error at the place that can explain it.
+    from flchain_fl.chain_client import _encode_transcript_meta
+
+    meta = {
+        "training_commitment": b"\x11" * 32,
+        "transcript_root": b"\x22" * 32,
+        "num_leaves": 5,
+        "scale_log2": 16,
+    }
+    with pytest.raises(ValueError, match="leaves"):
+        _encode_transcript_meta(meta, num_steps=60)
+
+    encoded = _encode_transcript_meta(meta, num_steps=5)
+    assert encoded["num_leaves"] == 5
+    assert encoded["scale_log2"] == 16
+    assert len(encoded["transcript_root"]) == 32
+    # `None` stays `None`: a pre-PoTT commitment is a valid SCALE encoding,
+    # just an unauditable round.
+    assert _encode_transcript_meta(None, num_steps=60) is None

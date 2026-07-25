@@ -1,7 +1,8 @@
 {
   "flPow": {
     "allowInsecureDemoParams": false,
-    "dpBudgetLimitMilli": 100000
+    "dpBudgetLimitMilli": 100000,
+    "requireTranscript": true
   },
   "aggregation": {
     "allowUnattestedFinalize": false

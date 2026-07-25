@@ -6,6 +6,68 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL-PoW Layer-4 train, P2a: Proof of Training Transcript plumbing (spec 25)
+
+The commitments and the recorder that make a round *spot-checkable*. This
+slice does not yet verify anything — P2b's re-execution does — it lands the
+byte formats and the on-chain surface, so P2b never forces a second testnet
+reset.
+
+**Frozen encodings** (`fl/flchain_fl/pott.py`). Consensus-relevant: an
+independent reimplementation must produce identical bytes.
+
+* The transcript leaf is `(i, state_hash_{i-1}, opt_hash_{i-1}, state_hash_i,
+  grad_norm_i)`, chained so step *i+1*'s input is step *i*'s output.
+  **`opt_hash` is not optional**: `mnist-cnn` uses SGD with momentum and
+  `lora` uses AdamW, so `θ_{i-1} → θ_i` is not reproducible from parameters
+  alone. Chaining parameters only would have made PoTT verifiable for the
+  `demo` family and nothing else.
+* States hash through the repo's fixed-point encoding, not raw floats — a
+  float hash is neither reproducible across hardware nor comparable.
+  `quantize_vector` uses `int(round(...))` (round-half-to-even), so a Rust
+  twin must not use `f64::round()`. **Perturbations below `2^-scale_log2`
+  are invisible to the hash, so P2b's ε can never sit below one quantization
+  unit.**
+* `canonical_record_bytes` handles `{"input": Tensor, "target": Tensor}` —
+  the shape every loader in the repo actually yields, and not
+  JSON-serialisable.
+
+**Reproducible batches** (`data_loader.PrfIndexLoader`). The stock path is
+`TorchDataLoader(shuffle=True)` cycled by `train_steps`, so batch composition
+was torch-RNG driven and the seed inside `training_commitment` would have
+committed to nothing. The seed is derived PER ROUND from the chain beacon; a
+process-lifetime seed would also have trained every epoch on an identical
+batch sequence, which is a training-quality regression as much as an audit
+one.
+
+**On-chain surface**
+
+* `task-registry`: `commit_task_dataset` (call 17) + `WorkerDatasetCommitments`.
+  A commitment takes effect at the task's **next** epoch, never the current
+  one — otherwise a worker selected for audit could publish a fabricated
+  dataset that retroactively covers the round being audited. Re-committing
+  retains the superseded entry (depth 1) so an audit of the previous epoch
+  still resolves. Gated on live registration AND presence in
+  `TaskAssignments`, because this codebase has no "join task" step.
+* `fl-pow`: one trailing `Option<TrainingTranscriptMetaData>` on
+  `GradientCommitmentData`. `num_leaves` is checked equal to `num_steps` —
+  the audit derives step indices modulo the leaf count, so a worker paid for
+  500 steps while recording 5 leaves would silently be probed over only those
+  5. `scale_log2` is bounded to `[8, 40]` so the tolerance floor cannot be
+  argued away.
+* `FlPow::RequireTranscript` (genesis, default `false` for rollout). Production
+  genesis sets it `true` and `check_prod_spec.py` now asserts it: a chain
+  running with it `false` **has no compute-integrity guarantee at all**, and
+  the audit path must score such a round as a failure rather than a pass.
+
+**Worker side**, gated on `FLCHAIN_POTT=1`: `pott_session.PottSession` owns
+the per-task dataset commitment (persisted salt, revealed only under audit)
+and the per-round recorder; `LocalTrainer` gained an optional
+`transcript_recorder`. PoTT setup failures degrade the round to an
+unauditable-but-valid submission rather than discarding real training — the
+accept/reject decision belongs on-chain in `RequireTranscript`, the only
+place that can enforce it uniformly.
+
 ### FL-PoW Layer-4 train, P1c: the verifier-side voter (Python)
 
 Closes P1. Two of these are the difference between the mechanism working and

@@ -15,10 +15,10 @@ use sp_runtime::RuntimeDebug;
 pub use pallet::*;
 pub use scheduler::{assign_shards, worker_score};
 pub use types::{
-    MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash, ModelSpec,
-    ModelSpecData, ShardAssignment, ShardAssignmentData, SketchConfig, TaskId, TaskProfile,
-    TaskStatus, TrainingTask, TrainingTaskData, VerificationProfile, WorkerCapability,
-    WorkerCapabilityData,
+    DatasetCommitmentData, MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash,
+    ModelSpec, ModelSpecData, ShardAssignment, ShardAssignmentData, SketchConfig,
+    SupersededDatasetCommitment, TaskId, TaskProfile, TaskStatus, TrainingTask, TrainingTaskData,
+    VerificationProfile, WorkerCapability, WorkerCapabilityData,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
@@ -26,6 +26,8 @@ pub type CrtPrimesOf<T> = BoundedVec<u64, <T as pallet::Config>::MaxCrtPrimes>;
 pub type TrainingTaskOf<T> = TrainingTaskData<ModelNameOf<T>, CrtPrimesOf<T>>;
 pub type WorkerCapabilityOf<T> = WorkerCapabilityData<<T as frame_system::Config>::AccountId>;
 pub type ShardAssignmentOf<T> = ShardAssignmentData<<T as frame_system::Config>::AccountId>;
+pub type DatasetCommitmentOf<T> =
+    DatasetCommitmentData<frame_system::pallet_prelude::BlockNumberFor<T>>;
 
 /// Named-reserve identifier for the worker registration bond. The rewards pallet
 /// slashes this same named reserve, so a caught worker actually loses stake.
@@ -371,6 +373,25 @@ pub mod pallet {
         }
     }
 
+    /// S2 dataset pre-commitments: `(task, worker) -> DatasetCommitment`.
+    ///
+    /// This is the registry check 0 of docs/FLPOW_SECURITY.md S1 reads from.
+    /// The auditor MUST resolve `data_root` here — never from the worker's
+    /// reveal payload — and recompute `training_commitment` against it.
+    /// `training_commitment` is an opaque hash, so the pallet itself cannot
+    /// check which `data_root` was folded into it; this convention is what
+    /// makes the S1↔S2 link real rather than an existence check.
+    #[pallet::storage]
+    #[pallet::getter(fn worker_dataset_commitment)]
+    pub type WorkerDatasetCommitments<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        Blake2_128Concat,
+        T::AccountId,
+        super::DatasetCommitmentOf<T>,
+    >;
+
     /// Account that created (and funded) each task. Task-lifecycle calls
     /// (`assign_task`, `complete_task`) accept this account or Root.
     #[pallet::storage]
@@ -499,6 +520,19 @@ pub mod pallet {
             account: T::AccountId,
             amount: super::BalanceOf<T>,
         },
+        /// S2: a worker pre-committed the Merkle root of its local dataset
+        /// shard for a task. Takes effect at `effective_from_epoch`, never
+        /// the current one.
+        DatasetCommitted {
+            task_id: TaskId,
+            account: T::AccountId,
+            data_root: [u8; 32],
+            n_records: u32,
+            effective_from_epoch: u32,
+            /// True when this replaced an earlier commitment; the replaced
+            /// entry is retained (depth 1) for in-flight audits.
+            replaced: bool,
+        },
     }
 
     #[pallet::error]
@@ -552,6 +586,16 @@ pub mod pallet {
         NotBondedVerifier,
         /// P1: the verifier pool is full (`MaxVerifiers`).
         TooManyVerifiers,
+        /// S2: `data_root` was all-zero, or `n_records` was zero. An empty
+        /// shard cannot answer any audit, so committing one is a
+        /// configuration error, not a valid state.
+        InvalidDatasetCommitment,
+        /// S2: the caller is not assigned to this task, so it has no shard to
+        /// commit. Registration alone is not enough — this codebase has no
+        /// "join task" step; the scheduler attaches workers.
+        WorkerNotAssignedToTask,
+        /// S2: the caller's worker registration is missing or inactive.
+        WorkerInactive,
     }
 
     #[pallet::call]
@@ -1059,6 +1103,84 @@ pub mod pallet {
             Ok(())
         }
 
+        /// S2: pre-commit the Merkle root of this worker's local dataset
+        /// shard for `task_id` (docs/FLPOW_SECURITY.md S2).
+        ///
+        /// `data_root` = `MerkleRoot(H(salt ‖ record_j))` over the shard;
+        /// `salt` is worker-chosen and revealed only under audit, so the
+        /// committed record hashes cannot be dictionary-attacked against a
+        /// public dataset. `n_records` is public and caps the `num_samples` a
+        /// commitment may declare.
+        ///
+        /// This needs its own call because **there is no "join task" step in
+        /// this codebase**: workers register globally and the deterministic
+        /// scheduler attaches them (`assign_task` / `auto_assign_epoch_tasks`),
+        /// so the call gates on live registration AND presence in
+        /// `TaskAssignments`.
+        ///
+        /// The commitment takes effect at `task.epoch + 1`, never the current
+        /// epoch. That is the whole point: a worker selected for audit must
+        /// not be able to publish a fabricated dataset that retroactively
+        /// covers the round being audited. Re-committing retains the replaced
+        /// entry (depth 1) so an audit of the previous epoch still resolves.
+        #[pallet::call_index(17)]
+        #[pallet::weight(Weight::from_parts(25_000, 0))]
+        pub fn commit_task_dataset(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            data_root: [u8; 32],
+            n_records: u32,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(
+                data_root.iter().any(|byte| *byte != 0) && n_records > 0,
+                Error::<T>::InvalidDatasetCommitment
+            );
+            let task = Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(
+                task.status != TaskStatus::Completed,
+                Error::<T>::TaskAlreadyCompleted
+            );
+            let capability =
+                WorkerCapabilities::<T>::get(&who).ok_or(Error::<T>::WorkerNotRegistered)?;
+            ensure!(capability.active, Error::<T>::WorkerInactive);
+            ensure!(
+                TaskAssignments::<T>::get(task_id)
+                    .iter()
+                    .any(|assignment| assignment.worker_id == who),
+                Error::<T>::WorkerNotAssignedToTask
+            );
+
+            let effective_from_epoch = task.epoch.saturating_add(1);
+            let existing = WorkerDatasetCommitments::<T>::get(task_id, &who);
+            let previous = existing.map(|entry| super::SupersededDatasetCommitment {
+                data_root: entry.data_root,
+                n_records: entry.n_records,
+                effective_from_epoch: entry.effective_from_epoch,
+            });
+            let replaced = previous.is_some();
+            WorkerDatasetCommitments::<T>::insert(
+                task_id,
+                &who,
+                super::DatasetCommitmentData {
+                    data_root,
+                    n_records,
+                    effective_from_epoch,
+                    committed_at: frame_system::Pallet::<T>::block_number(),
+                    previous,
+                },
+            );
+            Self::deposit_event(Event::DatasetCommitted {
+                task_id,
+                account: who,
+                data_root,
+                n_records,
+                effective_from_epoch,
+                replaced,
+            });
+            Ok(())
+        }
+
         /// Reserve the aggregator bond, enabling this account to post round
         /// records (Phase A of docs/AGGREGATOR_DECENTRALIZATION.md).
         ///
@@ -1155,6 +1277,23 @@ pub mod pallet {
             task_id: TaskId,
         ) -> BoundedVec<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask> {
             TaskAssignments::<T>::get(task_id)
+        }
+
+        /// The `(data_root, n_records)` this worker had committed for `epoch`
+        /// (S2 / S1 check 0), or `None` when it had committed nothing that
+        /// covers that epoch.
+        ///
+        /// `None` means **unauditable**, and an auditor must treat it as a
+        /// failed audit rather than a pass: a worker with no pre-commitment
+        /// can fabricate a dataset after being selected, which is exactly the
+        /// attack S2 exists to close.
+        pub fn dataset_commitment_at(
+            task_id: TaskId,
+            who: &T::AccountId,
+            epoch: u32,
+        ) -> Option<([u8; 32], u32)> {
+            WorkerDatasetCommitments::<T>::get(task_id, who)
+                .and_then(|entry| entry.resolve_at(epoch))
         }
 
         fn ensure_root_or_task_creator(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {

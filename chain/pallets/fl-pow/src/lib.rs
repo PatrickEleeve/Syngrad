@@ -32,8 +32,9 @@ pub use types::{
     GradientCommitment, GradientCommitmentData, IntegerCommitmentPayload,
     IntegerCommitmentPayloadData, ModProofPayload, ModProofPayloadData, NO_BASELINE_STD_SENTINEL,
     PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload, RangeProofPayloadData,
-    SquareProofPayloadData, V21_QUANTIZATION_VERSION, VectorCommitmentMetaData,
-    VerificationContext, VerificationOutcome, VrfOutput, VrfOutputData, WorkerRecord,
+    SquareProofPayloadData, TrainingTranscriptMetaData, V21_QUANTIZATION_VERSION,
+    VectorCommitmentMetaData, VerificationContext, VerificationOutcome, VrfOutput, VrfOutputData,
+    WorkerRecord,
 };
 pub(crate) use verification::validate_public_params_payload;
 pub use verification::{
@@ -552,6 +553,19 @@ pub mod pallet {
     pub type AllowDemoParams<T: Config> =
         StorageValue<_, bool, ValueQuery, DefaultAllowInsecureDemoParams<T>>;
 
+    /// Whether commitments MUST carry the PoTT binding (`transcript_meta`)
+    /// to be accepted (P2a of docs/FLPOW_SECURITY.md S1). Genesis-configured,
+    /// same one-binary/two-policies pattern as [`AllowDemoParams`].
+    ///
+    /// Defaults to `false` so the existing devnet keeps running while the
+    /// worker side rolls out. A chain that leaves it `false` has NO
+    /// compute-integrity guarantee — a commitment without a transcript is
+    /// unauditable, and the audit path must score it as a failure rather than
+    /// a pass. Production genesis sets it `true`.
+    #[pallet::storage]
+    #[pallet::getter(fn require_transcript)]
+    pub type RequireTranscript<T: Config> = StorageValue<_, bool, ValueQuery>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -696,6 +710,13 @@ pub mod pallet {
         /// unknown quantization version, zero payload_root, or metadata on a
         /// V1 commitment).
         VectorMetaInvalid,
+        /// P2a: the PoTT binding is present but unusable by an auditor (zero
+        /// root, leaf count disagreeing with `num_steps`, or an out-of-range
+        /// `scale_log2`).
+        TranscriptMetaInvalid,
+        /// P2a: this chain runs with `RequireTranscript` and the commitment
+        /// carried no PoTT binding.
+        TranscriptMetaMissing,
         EpochMismatch,
         TaskNotAssigned,
         WorkerNotAssigned,
@@ -769,6 +790,11 @@ pub mod pallet {
         /// local chain specs set `0`; production omits it so it defaults to
         /// the strict `Config::MaxDpBudgetMilli`.
         pub dp_budget_limit_milli: u64,
+        /// Whether commitments must carry the PoTT binding (P2a). Dev/local
+        /// chain specs leave this `false` while the worker side rolls out;
+        /// production genesis sets it `true` — without it the chain has no
+        /// compute-integrity guarantee at all.
+        pub require_transcript: bool,
         #[serde(skip)]
         pub _config: core::marker::PhantomData<T>,
     }
@@ -778,6 +804,7 @@ pub mod pallet {
             Self {
                 allow_insecure_demo_params: T::AllowInsecureDemoParams::get(),
                 dp_budget_limit_milli: T::MaxDpBudgetMilli::get(),
+                require_transcript: false,
                 _config: Default::default(),
             }
         }
@@ -788,6 +815,7 @@ pub mod pallet {
         fn build(&self) {
             AllowDemoParams::<T>::put(self.allow_insecure_demo_params);
             DpBudgetLimit::<T>::put(self.dp_budget_limit_milli);
+            RequireTranscript::<T>::put(self.require_transcript);
         }
     }
 
@@ -920,6 +948,7 @@ pub mod pallet {
                 block_hash: submission_context_hash,
                 worker_record,
                 task_id: commitment.task_id,
+                require_transcript: RequireTranscript::<T>::get(),
             };
             let outcome = verify_commitment(&commitment, &task, &params, &context)
                 .map_err(Self::map_verification_error)?;
@@ -1568,6 +1597,8 @@ pub mod pallet {
                 VerificationError::CeremonyBindingInvalid => Error::<T>::CeremonyBindingInvalid,
                 VerificationError::DpPolicyInvalid => Error::<T>::DpPolicyInvalid,
                 VerificationError::VectorMetaInvalid => Error::<T>::VectorMetaInvalid,
+                VerificationError::TranscriptMetaInvalid => Error::<T>::TranscriptMetaInvalid,
+                VerificationError::TranscriptMetaMissing => Error::<T>::TranscriptMetaMissing,
                 VerificationError::EpochMismatch => Error::<T>::EpochMismatch,
                 VerificationError::InsufficientSteps => Error::<T>::InsufficientSteps,
                 VerificationError::ExcessiveSteps => Error::<T>::ExcessiveSteps,

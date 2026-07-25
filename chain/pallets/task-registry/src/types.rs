@@ -198,6 +198,85 @@ pub struct ShardAssignmentData<AccountId> {
 // NOTE(M2): `RoundRecordData` migrated to the flchain-aggregation pallet
 // (superseded by `AggregateProposalData` inside the round state machine).
 
+/// A dataset commitment that has been superseded but is retained so an audit
+/// of a round that ran under it can still resolve its `data_root`
+/// (docs/FLPOW_SECURITY.md S2, check 0).
+///
+/// Retention depth is deliberately ONE. A worker that re-commits twice inside
+/// the audit horizon loses the ability to answer an audit of the oldest
+/// round — which fails *its own* audit. That is self-punishing, not
+/// exploitable, so paying for an unbounded history buys nothing.
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct SupersededDatasetCommitment {
+    pub data_root: [u8; 32],
+    pub n_records: u32,
+    pub effective_from_epoch: u32,
+}
+
+/// Per-`(task, worker)` dataset pre-commitment (S2).
+///
+/// `data_root` is the Merkle root over `H(salt ‖ record_j)` for the worker's
+/// local shard; `salt` is worker-chosen and revealed only under audit, so the
+/// committed record hashes cannot be dictionary-attacked against a public
+/// dataset.
+///
+/// `effective_from_epoch` is always set to the task's *next* epoch, never the
+/// current one. That is the property that makes the commitment meaningful: a
+/// worker selected for audit cannot publish a fabricated dataset that
+/// retroactively covers the round it is being audited for.
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct DatasetCommitmentData<BlockNumber> {
+    pub data_root: [u8; 32],
+    /// Size of the committed shard. Public, and an upper bound on the
+    /// `num_samples` a commitment for this task may declare.
+    pub n_records: u32,
+    /// First task epoch this commitment covers (`task.epoch + 1` at the time
+    /// of the call).
+    pub effective_from_epoch: u32,
+    pub committed_at: BlockNumber,
+    /// The entry this one replaced, retained for in-flight audits.
+    pub previous: Option<SupersededDatasetCommitment>,
+}
+
+impl<BlockNumber> DatasetCommitmentData<BlockNumber> {
+    /// The `(data_root, n_records)` in force at `epoch`, or `None` if this
+    /// worker had not yet committed one — the case an auditor must treat as
+    /// "unauditable", never as "passes".
+    pub fn resolve_at(&self, epoch: u32) -> Option<([u8; 32], u32)> {
+        if epoch >= self.effective_from_epoch {
+            return Some((self.data_root, self.n_records));
+        }
+        match self.previous {
+            Some(prev) if epoch >= prev.effective_from_epoch => {
+                Some((prev.data_root, prev.n_records))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub type ModelSpec = ModelSpecData<Vec<u8>>;
 pub type TrainingTask = TrainingTaskData<Vec<u8>, Vec<u64>>;
 pub type WorkerCapability = WorkerCapabilityData<Vec<u8>>;

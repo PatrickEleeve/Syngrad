@@ -255,6 +255,13 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
             "flPow": {
                 "allowInsecureDemoParams": false,
                 "dpBudgetLimitMilli": 100_000,
+                // P2a (docs/FLPOW_SECURITY.md S1): commitments MUST carry the
+                // Proof of Training Transcript binding. Without it a
+                // commitment is unauditable — the chain cannot distinguish
+                // real training from a well-formed fabrication — so a
+                // production chain that leaves this false has no
+                // compute-integrity guarantee at all.
+                "requireTranscript": true,
             },
             // Phase-2 unattested-finalize bridge disabled on production chains.
             "aggregation": {

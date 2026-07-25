@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assert that a chain spec JSON carries the production security flags (M7).
 
-Checks three genesis policies that MUST hold on any production FLChain network:
+Checks the genesis policies that MUST hold on any production FLChain network:
 
 1. ``FlPow.AllowDemoParams  == false`` — the insecure demo RSA group is
    rejected and ``set_public_params`` requires a ceremony-transcript binding.
@@ -9,6 +9,12 @@ Checks three genesis policies that MUST hold on any production FLChain network:
    ``finalize_unattested`` bridge is disabled (attestation quorum required).
 3. ``FlPow.DpBudgetLimit > 0`` — policy-bound DP commitments and cumulative
    on-chain budget enforcement are active.
+4. ``TaskRegistry.UnbondingDelay > 0`` — a cheater's bond stays slashable
+   until the probabilistic audit resolves (A2).
+5. ``FlPow.RequireTranscript == true`` — commitments must carry the Proof of
+   Training Transcript binding (P2a of docs/FLPOW_SECURITY.md). Without it a
+   commitment is unauditable: the chain cannot distinguish real training from
+   a well-formed fabrication.
 
 Supports both spec styles:
 
@@ -128,6 +134,7 @@ ALLOW_DEMO_KEY = ("FlPow", "AllowDemoParams")
 ALLOW_UNATTESTED_KEY = ("Aggregation", "AllowUnattested")
 DP_BUDGET_KEY = ("FlPow", "DpBudgetLimit")
 UNBONDING_DELAY_KEY = ("TaskRegistry", "UnbondingDelay")
+REQUIRE_TRANSCRIPT_KEY = ("FlPow", "RequireTranscript")
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +232,20 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
                     "TaskRegistry.UnbondingDelay is 0 (instant unbonding lets "
                     "cheaters escape audit slashing)"
                 )
+
+        # P2a: a commitment without the PoTT binding is unauditable — the
+        # chain cannot distinguish real training from a well-formed
+        # fabrication — so a production chain must require it.
+        require_transcript = raw_bool(*REQUIRE_TRANSCRIPT_KEY)
+        if require_transcript is None:
+            violations.append(
+                "raw spec is missing FlPow.RequireTranscript (genesis build always writes it)"
+            )
+        elif not require_transcript:
+            violations.append(
+                "FlPow.RequireTranscript is false (commitments without a training "
+                "transcript are unauditable)"
+            )
         return violations, warnings
 
     patch = _find_patch(spec)
@@ -259,6 +280,16 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
         )
     elif int(fl_pow["dpBudgetLimitMilli"]) <= 0:
         violations.append("flPow.dpBudgetLimitMilli is 0 (on-chain DP budget disabled)")
+    # P2a (docs/FLPOW_SECURITY.md S1): the runtime default is the PERMISSIVE
+    # rollout value (false), so production patches must set it explicitly. A
+    # commitment without the PoTT binding is unauditable — the chain cannot
+    # distinguish real training from a well-formed fabrication — so leaving
+    # this off gives the chain no compute-integrity guarantee at all.
+    if not bool(fl_pow.get("requireTranscript", False)):
+        violations.append(
+            "flPow.requireTranscript is absent or false (commitments without a "
+            "training transcript are unauditable; production must require it)"
+        )
     return violations, warnings
 
 

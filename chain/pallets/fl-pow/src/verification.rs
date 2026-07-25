@@ -36,6 +36,14 @@ pub enum VerificationError {
     DpPolicyInvalid,
     #[error("V2.1 vector metadata is invalid")]
     VectorMetaInvalid,
+    /// P2a: the PoTT binding is structurally unusable — see
+    /// `validate_transcript_meta`.
+    #[error("training transcript metadata is invalid")]
+    TranscriptMetaInvalid,
+    /// P2a: this chain requires the PoTT binding and the commitment omitted
+    /// it (`RequireTranscript`).
+    #[error("training transcript metadata is required on this chain")]
+    TranscriptMetaMissing,
     #[error("commitment epoch does not match task epoch")]
     EpochMismatch,
     #[error("worker did not satisfy minimum training steps")]
@@ -136,6 +144,7 @@ where
     if commitment.num_steps > context.max_train_steps.max(task.min_train_steps) {
         return Err(VerificationError::ExcessiveSteps);
     }
+    validate_transcript_meta(commitment, context)?;
     // DP attestation: must be non-zero and have sufficient entropy
     if commitment.dp_noise_commitment.iter().all(|byte| *byte == 0) {
         return Err(VerificationError::DpAttestationInvalid);
@@ -389,6 +398,48 @@ where
         if payload.params_id != expected {
             return Err(VerificationError::CeremonyBindingInvalid);
         }
+    }
+    Ok(())
+}
+
+/// Structural validation of the P2a PoTT binding.
+///
+/// What the chain can check here is deliberately narrow: both roots are
+/// opaque hashes, so this is not "the transcript is correct" — it is "the
+/// transcript is *usable by an auditor*". The soundness of PoTT comes from
+/// the audit re-execution (P2b); these checks only remove the ways a worker
+/// could submit a binding that no audit can ever act on.
+///
+/// The load-bearing one is `num_leaves == num_steps`. The audit derives step
+/// indices modulo the leaf count, so a worker claiming `num_steps = 500` (and
+/// being paid and difficulty-scored for it) while recording 5 leaves would
+/// only ever be probed over those 5 — the audited fraction `m/k` would be
+/// silently 100% of a trajectory 1% as long as the one it was paid for.
+fn validate_transcript_meta<AccountId, Bytes>(
+    commitment: &GradientCommitmentData<AccountId, Bytes>,
+    context: &VerificationContext,
+) -> Result<(), VerificationError> {
+    let Some(meta) = commitment.transcript_meta.as_ref() else {
+        return if context.require_transcript {
+            Err(VerificationError::TranscriptMetaMissing)
+        } else {
+            Ok(())
+        };
+    };
+    if meta.training_commitment.iter().all(|byte| *byte == 0)
+        || meta.transcript_root.iter().all(|byte| *byte == 0)
+    {
+        return Err(VerificationError::TranscriptMetaInvalid);
+    }
+    if meta.num_leaves != commitment.num_steps {
+        return Err(VerificationError::TranscriptMetaInvalid);
+    }
+    // `scale_log2` bounds the audit tolerance from below (a perturbation
+    // under 2^-s is invisible to a state hash), so a worker must not be able
+    // to pick a degenerate grid. 8..=40 spans the usable fixed-point range
+    // for f32/f64 parameters; `DEFAULT_SCALE_LOG2` is 16.
+    if !(8..=40).contains(&meta.scale_log2) {
+        return Err(VerificationError::TranscriptMetaInvalid);
     }
     Ok(())
 }

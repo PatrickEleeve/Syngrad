@@ -59,6 +59,12 @@ class LocalTrainer:
         Optional :class:`TrainerConfig`.
     log_fn:
         Optional logging callback ``(step, loss) -> None``.
+    transcript_recorder:
+        Optional :class:`~flchain_fl.pott.TranscriptRecorder`.  When set,
+        every step appends a leaf binding the parameter state and the
+        **optimizer** state before the step to the parameter state after it
+        (docs/FLPOW_SECURITY.md S1).  Recording costs two extra state
+        flattens per step, so it stays opt-in.
     """
 
     def __init__(
@@ -69,6 +75,7 @@ class LocalTrainer:
         loss_fn: Callable[..., torch.Tensor] | None = None,
         config: TrainerConfig | None = None,
         log_fn: Callable[[int, float], None] | None = None,
+        transcript_recorder: Any = None,
     ) -> None:
         self.model = model
         self.optimizer = optimizer
@@ -76,6 +83,7 @@ class LocalTrainer:
         self.loss_fn = loss_fn or self._default_loss_fn
         self.config = config or TrainerConfig()
         self.log_fn = log_fn
+        self.transcript_recorder = transcript_recorder
 
     # ------------------------------------------------------------------
     # Default loss function
@@ -184,6 +192,20 @@ class LocalTrainer:
             else:
                 batch_size = 1
 
+            # PoTT: snapshot BEFORE the step. Both states are needed — for
+            # SGD-with-momentum (mnist-cnn) and AdamW (lora) the transition
+            # theta_{i-1} -> theta_i is not reproducible from parameters
+            # alone, so an auditor without the optimizer state cannot
+            # re-execute the step at all.
+            state_before = optimizer_before = None
+            batch_indices = None
+            if self.transcript_recorder is not None:
+                state_before = self.flatten_parameters(self.model)
+                optimizer_before = self.flatten_optimizer_state(self.optimizer)
+                indices_for_step = getattr(self.data_loader, "indices_for_step", None)
+                if callable(indices_for_step):
+                    batch_indices = indices_for_step(steps_done)
+
             # Forward
             self.optimizer.zero_grad()
             output = self.model(batch) if not isinstance(batch, dict) else self.model(**batch)
@@ -198,8 +220,29 @@ class LocalTrainer:
                     self.model.parameters(), self.config.max_grad_norm
                 )
 
+            step_grad_norm = (
+                self.compute_gradient_norm(self.model)
+                if self.transcript_recorder is not None
+                else 0.0
+            )
+
             # Step
             self.optimizer.step()
+
+            if self.transcript_recorder is not None:
+                from .pott import quantize_norm
+
+                self.transcript_recorder.record_step(
+                    index=steps_done,
+                    state_before=state_before,
+                    optimizer_before=optimizer_before,
+                    state_after=self.flatten_parameters(self.model),
+                    grad_norm_quantized=quantize_norm(
+                        step_grad_norm,
+                        scale_log2=self.transcript_recorder.transcript.scale_log2,
+                    ),
+                    batch_indices=batch_indices,
+                )
 
             step_loss = loss.item()
             total_loss += step_loss * batch_size
@@ -224,6 +267,58 @@ class LocalTrainer:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def flatten_parameters(model: nn.Module) -> list[float]:
+        """Model parameters as one flat vector, in `named_parameters` order.
+
+        Order is the binding: an auditor rebuilding `state_hash` must walk the
+        same parameters in the same sequence. `named_parameters()` is
+        registration-ordered and stable for a fixed architecture, which
+        `model_root` already pins.
+        """
+        _require_torch()
+        flat: list[float] = []
+        for _name, param in model.named_parameters():
+            flat.extend(param.detach().reshape(-1).tolist())
+        return flat
+
+    @staticmethod
+    def flatten_optimizer_state(optimizer: torch.optim.Optimizer) -> list[float]:
+        """Optimizer state as one flat vector, in parameter order.
+
+        Without this an audit of `mnist-cnn` (SGD with momentum) or `lora`
+        (AdamW) cannot re-execute a single step: the transition depends on
+        buffers that live here, not in the parameters.
+
+        Empty before the first step — every optimizer creates its buffers
+        lazily — which is correct, not a gap: at step 0 there is no prior
+        state, and `state_hash([])` is a well-defined value.
+
+        Per-parameter entries are emitted with their keys sorted so the
+        encoding does not depend on dict insertion order, and non-tensor
+        scalars (AdamW's `step`) are included because they change the update.
+        Each stateful parameter is prefixed with its position, so which
+        parameters carried state is recoverable from the flattening rather
+        than inferred from its length.
+        """
+        _require_torch()
+        flat: list[float] = []
+        position = 0
+        for group in optimizer.param_groups:
+            for param in group["params"]:
+                state = optimizer.state.get(param)
+                position += 1
+                if not state:
+                    continue
+                flat.append(float(position))
+                for key in sorted(state, key=str):
+                    value = state[key]
+                    if isinstance(value, torch.Tensor):
+                        flat.extend(value.detach().reshape(-1).tolist())
+                    elif isinstance(value, (int, float)):
+                        flat.append(float(value))
+        return flat
 
     @staticmethod
     def _infer_batch_size_from_dict(batch: dict[str, Any]) -> int:

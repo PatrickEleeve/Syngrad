@@ -92,6 +92,13 @@ x-worker-env: &worker-env
   FLCHAIN_DP_STATE_FILE: /var/lib/flchain/dp-accountant.json
   FLCHAIN_VRF_SEED_FILE: /var/lib/flchain/vrf-seed.bin
   FLCHAIN_DP_AUDIT_REVEAL_DIR: /var/lib/flchain/audit-reveals
+  # P2a Proof of Training Transcript (docs/FLPOW_SECURITY.md S1). Off by
+  # default while the rollout completes; a chain running with
+  # FlPow.RequireTranscript=true rejects commitments from workers that leave
+  # it off. The state dir must be DURABLE: a pruned or lost transcript is an
+  # audit the worker cannot answer, which scores as a failed audit.
+  FLCHAIN_POTT: ${FLCHAIN_POTT:-0}
+  FLCHAIN_POTT_DIR: /var/lib/flchain/pott
   MAX_ROUNDS: ${MAX_ROUNDS:-0}
   ROUND_INTERVAL_SECONDS: ${ROUND_INTERVAL_SECONDS:-5}
   HOME: /tmp/flchain

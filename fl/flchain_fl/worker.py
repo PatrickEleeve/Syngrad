@@ -1095,6 +1095,31 @@ class FLWorker:
         # reveal transport.
         self.audit_reveals: dict[tuple[str, int, int, int], dict[str, Any]] = {}
         self._max_audit_reveals = 256
+        # P2a: set by `enable_pott()` once the shard assignment is known.
+        # Absent = rounds submit no transcript binding and are unauditable.
+        self.pott_session: Any = None
+
+    def enable_pott(self, shard_index: int, *, state_dir: str | None = None) -> Any:
+        """Turn on Proof of Training Transcript for this worker.
+
+        Called after shard resolution, because the transcript, the round seed
+        and the dataset commitment are all shard-scoped — enabling it earlier
+        would bind every round to shard 0.
+        """
+        from .pott_session import PottConfig, PottSession
+
+        directory = state_dir or os.getenv(
+            "FLCHAIN_POTT_DIR", os.path.join(".flchain", "pott")
+        )
+        self.pott_session = PottSession(
+            PottConfig(
+                task_id=int(self.config.chain.task_id),
+                shard_index=int(shard_index),
+                worker_id=self.config.worker.worker_id,
+                state_dir=directory,
+            )
+        )
+        return self.pott_session
 
     def _build_prover(self) -> VSSProver:
         return VSSProver(
@@ -1328,6 +1353,7 @@ class FLWorker:
         num_steps: int | None = None,
         loss: float = 0.0,
         v2_update: dict[str, Any] | None = None,
+        transcript_meta: dict[str, Any] | None = None,
     ) -> WorkerResult:
         effective_num_steps = (
             int(num_steps) if num_steps is not None else int(self.config.worker.local_steps)
@@ -1402,6 +1428,9 @@ class FLWorker:
             "dp_sigma_quantized": bundle.dp_sigma_quantized,
             "dp_policy": self.dp_policy.as_dict(),
             "model_hash": self.config.chain.model_hash,
+            # P2a: `None` leaves the round unauditable, which chains running
+            # with RequireTranscript reject outright.
+            "transcript_meta": transcript_meta,
             **(v2_update.get("commitment_metadata", {}) if v2_update else {}),
         }
         # The VRF is signed over the predicted inclusion block's context; if the
@@ -1455,6 +1484,7 @@ class FLWorker:
         salts: list[bytes] | None = None,
         sketch_seed: bytes | None = None,
         masked_payload: bytes | None = None,
+        transcript_meta: dict[str, Any] | None = None,
     ) -> WorkerResult:
         if not quantized_values:
             raise ValueError("quantized_values must not be empty")
@@ -1478,7 +1508,74 @@ class FLWorker:
             num_steps=num_steps,
             loss=loss,
             v2_update=v2_update,
+            transcript_meta=transcript_meta,
         )
+
+    # -- PoTT (P2a of docs/FLPOW_SECURITY.md) ---------------------------
+
+    def _pott_begin(self, trainer: LocalTrainer, epoch: int) -> Any:
+        """Attach the transcript recorder + PRF loader, if PoTT is active.
+
+        Best-effort by design: a PoTT setup failure must degrade the round to
+        an unauditable-but-valid submission rather than drop a round of real
+        training on the floor. The chain is where the policy lives — a chain
+        that will not accept unauditable work runs with `RequireTranscript`
+        and rejects the submission, which is the correct place for that
+        decision.
+        """
+        session = getattr(self, "pott_session", None)
+        if session is None:
+            return None
+        try:
+            _beacon_block, beacon = self._current_chain_beacon()
+            return session.begin_round(
+                trainer,
+                epoch=epoch,
+                beacon=beacon,
+                num_steps=int(self.config.worker.local_steps),
+                dp_sigma=float(self.config.privacy.dp_sigma),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(
+                json.dumps(
+                    {"event": "pott_round_setup_failed", "error": str(exc)[:200]}
+                ),
+                flush=True,
+            )
+            trainer.transcript_recorder = None
+            # A PRF loader left over from the LAST successful round still
+            # carries that round's seed, so continuing would train this round
+            # on an identical batch sequence — a training-quality regression,
+            # not just a lost transcript. The round is unauditable either way,
+            # so a fresh local seed is strictly better than a repeat.
+            loader = trainer.data_loader
+            if hasattr(loader, "indices_for_step"):
+                from .data_loader import PrfIndexLoader
+
+                trainer.data_loader = PrfIndexLoader(
+                    loader.dataset,
+                    seed=secrets.token_bytes(32),
+                    batch_size=getattr(loader, "_batch_size", 8),
+                )
+            return None
+
+    def _pott_finish(self, recorder: Any) -> dict[str, Any] | None:
+        session = getattr(self, "pott_session", None)
+        if session is None or recorder is None:
+            return None
+        try:
+            return session.finish_round(recorder)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                json.dumps(
+                    {"event": "pott_transcript_persist_failed", "error": str(exc)[:200]}
+                ),
+                flush=True,
+            )
+            # Deliberately drop the binding rather than submit one whose
+            # transcript is not on disk: that commitment would advertise an
+            # audit this worker could not answer, i.e. a guaranteed failure.
+            return None
 
     def process_training_round(
         self,
@@ -1486,6 +1583,7 @@ class FLWorker:
         shard_index: int,
         epoch: int,
     ) -> WorkerResult:
+        recorder = self._pott_begin(trainer, epoch)
         train_result = trainer.train_steps(self.config.worker.local_steps)
         return self.process_round(
             gradient_norm=train_result.gradient_norm,
@@ -1494,6 +1592,7 @@ class FLWorker:
             epoch=epoch,
             num_steps=train_result.num_steps,
             loss=train_result.loss,
+            transcript_meta=self._pott_finish(recorder),
         )
 
     def _compress_delta(self, delta: list[float]) -> tuple[list[float], dict[str, int]]:
@@ -1556,6 +1655,7 @@ class FLWorker:
           window size ``ceil(len/num_shards)``, zero-padded last shard).
         """
         adapter_only = bool(getattr(trainer, "adapter_only", False))
+        recorder = self._pott_begin(trainer, epoch)
         if adapter_only:
             from .model_vector import flatten_trainable_state
 
@@ -1586,6 +1686,7 @@ class FLWorker:
             epoch=epoch,
             num_steps=train_result.num_steps,
             loss=train_result.loss,
+            transcript_meta=self._pott_finish(recorder),
         )
         if result.v2_update is not None:
             result.v2_update["compression"] = dict(compression_meta)
@@ -2596,6 +2697,35 @@ def main() -> int:
                         "worker_id": config.worker.worker_id,
                         "assigned_shards": assigned,
                         "using_shard": shard_index,
+                    }
+                ),
+                flush=True,
+            )
+
+    # P2a Proof of Training Transcript: enabled AFTER shard resolution, for
+    # the same reason the openings submitter is — the round seed, the
+    # transcript and the dataset commitment are all shard-scoped, and
+    # enabling this earlier would bind every round to shard 0.
+    #
+    # The dataset commitment is published once here rather than per round: it
+    # takes effect at the task's NEXT epoch, so committing it mid-round would
+    # leave the current round pointing at an entry that does not cover it.
+    from .pott_session import pott_enabled
+
+    if pott_enabled():
+        session = worker.enable_pott(int(shard_index))
+        try:
+            print(
+                json.dumps(session.ensure_dataset_committed(chain_client, trainer.data_loader)),
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - see _pott_begin: policy is on-chain
+            print(
+                json.dumps(
+                    {
+                        "event": "pott_dataset_commit_failed",
+                        "worker_id": config.worker.worker_id,
+                        "error": str(exc)[:200],
                     }
                 ),
                 flush=True,

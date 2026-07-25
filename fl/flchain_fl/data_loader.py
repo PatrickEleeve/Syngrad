@@ -91,11 +91,128 @@ class TorchDataLoader:
             **kwargs,
         )
 
+        self._dataset = dataset
+
     def __iter__(self):
         return iter(self._loader)
 
     def __len__(self) -> int:
         return len(self._loader)
+
+    @property
+    def dataset(self) -> Any:
+        """The underlying dataset, whatever form it was constructed from."""
+        return self._dataset
+
+    @property
+    def records(self) -> list[Any]:
+        """Every record, in index order — the input to a PoTT `data_root`.
+
+        Materialises the whole shard. That is unavoidable: committing to a
+        dataset means hashing all of it. The result is not cached, because a
+        commitment computed from a stale snapshot would silently disagree with
+        what training actually reads.
+        """
+        return [self._dataset[index] for index in range(len(self._dataset))]
+
+
+class PrfIndexLoader:
+    """Deterministic batch loader driven by a PRF, for PoTT rounds.
+
+    The stock path is `TorchDataLoader(..., shuffle=True)` cycled by
+    `LocalTrainer.train_steps`, so batch composition comes from torch's RNG
+    and is unreproducible. An auditor re-executing one step must be able to
+    rebuild that step's exact batch, so PoTT mode swaps this in: step `i`
+    reads `derive_batch_indices(seed, i, batch_size, len(dataset))`.
+
+    The seed is derived PER ROUND from the chain beacon (see
+    `pott.derive_round_seed`). A process-lifetime seed would not only commit
+    to nothing across rounds, it would train every epoch on an identical batch
+    sequence — a training-quality regression, not just an audit one.
+
+    Iteration is unbounded by design: `train_steps` stops at `num_steps`, and
+    each step must map to its own index, so there is no "epoch" to exhaust.
+    """
+
+    def __init__(
+        self,
+        dataset: Any,
+        *,
+        seed: bytes,
+        batch_size: int = 8,
+        collate: Any = None,
+        max_steps: int | None = None,
+    ) -> None:
+        from .pott import derive_batch_indices
+
+        self._dataset = dataset
+        self._seed = bytes(seed)
+        self._batch_size = max(1, int(batch_size))
+        self._max_steps = max_steps
+        self._derive = derive_batch_indices
+        self._collate = collate or _default_collate
+        #: `step -> indices`, recorded as training runs so the transcript can
+        #: carry the batch each step actually used.
+        self.step_indices: list[list[int]] = []
+
+    def __len__(self) -> int:
+        return len(self._dataset)
+
+    @property
+    def dataset(self) -> Any:
+        return self._dataset
+
+    @property
+    def records(self) -> list[Any]:
+        return [self._dataset[index] for index in range(len(self._dataset))]
+
+    def indices_for_step(self, step: int) -> list[int]:
+        return self._derive(self._seed, step, self._batch_size, len(self._dataset))
+
+    def __iter__(self):
+        step = 0
+        while self._max_steps is None or step < self._max_steps:
+            indices = self.indices_for_step(step)
+            if not indices:
+                return
+            self.step_indices.append(indices)
+            yield self._collate([self._dataset[index] for index in indices])
+            step += 1
+
+
+def _default_collate(samples: list[Any]) -> Any:
+    """Stack a list of samples the way torch's default collate would.
+
+    Kept local (rather than importing `torch.utils.data.default_collate`) so
+    `PrfIndexLoader` stays importable without torch for the dict/scalar cases
+    the tests exercise.
+    """
+    if not samples:
+        return samples
+    first = samples[0]
+    try:
+        import torch
+    except ImportError:
+        return samples
+    if isinstance(first, dict):
+        out: dict = {}
+        for key in first:
+            values = [sample[key] for sample in samples]
+            if isinstance(values[0], torch.Tensor):
+                out[key] = torch.stack(values)
+            elif isinstance(values[0], (int, float)):
+                out[key] = torch.tensor(values)
+            else:
+                out[key] = values
+        return out
+    if isinstance(first, torch.Tensor):
+        return torch.stack(samples)
+    if isinstance(first, (list, tuple)):
+        return type(first)(
+            torch.stack(list(column)) if isinstance(column[0], torch.Tensor) else list(column)
+            for column in zip(*samples)
+        )
+    return samples
 
 
 class _DictListDataset:

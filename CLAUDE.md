@@ -262,6 +262,20 @@ pub const SECURITY_SLACK_BITS: u32 = 128;           // Slack ℓ for statistical
 // P_min = min over T-subsets of Π p_i — reconstruction uniqueness bound
 // L = randomness bound such that p_0 · L ≪ P_min
 // These are derived at task creation time based on num_shards and security parameter
+
+// === PoTT parameters (P2a, docs/FLPOW_SECURITY.md S1) ===
+// `TrainingTranscriptMetaData.scale_log2` — fixed-point exponent every
+// transcript state hash uses. Default 16 (`pott.DEFAULT_SCALE_LOG2`),
+// accepted range [8, 40]. CONSENSUS-RELEVANT and load-bearing for P2b:
+// perturbations below 2^-scale_log2 are invisible to a state hash, so the
+// audit tolerance ε can never be set below one quantization unit.
+// Quantization is `int(round(x * 2^s))` — IEEE-754 round-half-to-even — so a
+// Rust twin must NOT use `f64::round()` (half-away-from-zero).
+//
+// `FlPow::RequireTranscript` — genesis flag, default false for rollout.
+// Production genesis MUST set it true (`scripts/check_prod_spec.py` asserts
+// this): a chain that accepts commitments without a transcript binding has
+// no compute-integrity guarantee at all.
 ```
 
 ### Gradient Commitment Structure
@@ -566,15 +580,20 @@ Layer 3: Verifiable Secret Sharing — VSS (guarantees input validity)  [NEW]
 Layer 4: Probabilistic Audit (INTENDED to guarantee computation integrity)
    └── VRF-based random selection (5% of submissions)          [implemented]
    └── DP policy/seed reveal verified against a pre-commitment [implemented]
-   └── Off-chain re-execution with deterministic seed          [NOT IMPLEMENTED]
-   └── Cosine similarity check on gradient statistics          [NOT IMPLEMENTED]
+   └── Sampled, bonded audit committee + commit-reveal votes   [implemented: P1]
+   └── Dataset pre-commitment (S2: commit_task_dataset)        [implemented: P2a]
+   └── Training-transcript commitment (S1: PoTT hash chain)    [implemented: P2a]
+   └── Off-chain re-execution of selected steps                [NOT IMPLEMENTED: P2b]
+   └── Tolerance comparison on the recomputed state            [NOT IMPLEMENTED: P2b]
    └── Slashing for audit failures                             [implemented]
 
-   ** The verdict today is a committee vote, not a re-execution: the chain
-   cannot currently distinguish real training from a well-formed
-   fabrication. docs/FLPOW_SECURITY.md is the analysis and the remediation
-   design (Proof of Training Transcript). Read it before relying on this
-   layer. **
+   ** P2a landed the COMMITMENTS, not the checking. A worker now records a
+   hash-chained transcript (bound to a pre-committed dataset) that a later
+   audit can spot-check — but nothing re-executes it yet, so the verdict is
+   still a committee vote and the chain still cannot distinguish real
+   training from a well-formed fabrication. P2b is what closes that.
+   docs/FLPOW_SECURITY.md is the analysis and the full remediation design.
+   Read it before relying on this layer. **
 ```
 
 ### Why VSS Replaces EZKL/Groth16
