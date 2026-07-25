@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 25,
+    spec_version: 26,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -480,6 +480,9 @@ impl pallet_fl_pow::Config for Runtime {
     type MaxAuditCommittee = ConstU32<7>;
     type MinAuditCommitteeSize = ConstU32<7>;
     type AuditVoteDeadlineBlocks = ConstU32<200>;
+    /// P2b: `m` = 3 of `k` steps re-executed per audit — 0.6% of a k=500
+    /// round, which is what makes a high audit rate affordable.
+    type AuditedStepsPerRound = ConstU32<3>;
     type MissedRevealSlashBps = ConstU32<500>;
     type MaxAuditVotes = ConstU32<32>;
     // Epochs settle quickly (operator loop); keep 2 rounds of history before

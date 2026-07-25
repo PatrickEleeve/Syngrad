@@ -97,6 +97,7 @@ impl crate::Config for Test {
     type MaxAuditCommittee = ConstU32<7>;
     type MinAuditCommitteeSize = ConstU32<3>;
     type AuditVoteDeadlineBlocks = ConstU32<20>;
+    type AuditedStepsPerRound = ConstU32<3>;
     type MissedRevealSlashBps = ConstU32<500>;
     type MaxProofBytes = ConstU32<512>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
@@ -2432,4 +2433,70 @@ fn degenerate_transcript_meta_is_rejected() {
             crate::VerificationError::TranscriptMetaInvalid
         );
     }
+}
+
+// --- P2b: audited step selection ----------------------------------------
+
+#[test]
+fn audit_step_indices_match_the_python_twin() {
+    // CROSS-LANGUAGE VECTORS, generated from
+    // `fl/flchain_fl/pott.py::derive_audit_steps`. The worker builds its
+    // reveal from the Python side and the chain decides what was in scope; if
+    // these drift, an honest worker reveals steps nobody asked for and is
+    // slashed. Regenerate BOTH sides together or not at all.
+    assert_eq!(
+        crate::audit_step_indices(&[0x01u8; 32], 50, 3),
+        vec![20, 23, 34]
+    );
+    assert_eq!(
+        crate::audit_step_indices(&[0xabu8; 32], 500, 3),
+        vec![192, 358, 479]
+    );
+    assert_eq!(
+        crate::audit_step_indices(&[0x00u8; 32], 7, 5),
+        vec![0, 1, 2, 4, 5]
+    );
+    // More steps requested than leaves: clamped, never a panic or a repeat.
+    assert_eq!(crate::audit_step_indices(&[0xffu8; 32], 1, 3), vec![0]);
+}
+
+#[test]
+fn audit_steps_are_distinct_and_beacon_dependent() {
+    let a = crate::audit_step_indices(&[0x11u8; 32], 500, 5);
+    let b = crate::audit_step_indices(&[0x12u8; 32], 500, 5);
+    assert_eq!(a.len(), 5);
+    assert!(a.windows(2).all(|w| w[0] < w[1]), "distinct and ascending");
+    assert_ne!(a, b, "a different beacon must probe different steps");
+    // Degenerate inputs return nothing rather than panicking: a commitment
+    // with no transcript has no steps to probe, and that is UNAUDITABLE —
+    // scored as a failure by the caller, never as a pass.
+    assert!(crate::audit_step_indices(&[0u8; 32], 0, 3).is_empty());
+    assert!(crate::audit_step_indices(&[0u8; 32], 10, 0).is_empty());
+}
+
+#[test]
+fn delayed_beacon_pins_the_audited_steps_for_every_drawn_audit() {
+    // The steps MUST come from the delayed beacon, not from anything
+    // available at submission time: a forced (no-baseline) audit is
+    // deterministic, so a worker able to derive the indices while building
+    // its commitment could fabricate every step except the probed ones.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let worker = 42u64;
+        let key = crate::audit_key(0, &worker, 1, 0);
+        assert!(FlPow::audit_beacon(key).is_none());
+        assert!(FlPow::audit_steps_for(0, &worker, 1, 0).is_none());
+
+        // Pin as the resolution pass does, with a transcript of 50 leaves.
+        crate::AuditBeacons::<Test>::insert(key, ([0x01u8; 32], 50u32));
+        assert_eq!(
+            FlPow::audit_steps_for(0, &worker, 1, 0),
+            Some(vec![20, 23, 34])
+        );
+
+        // A commitment with NO PoTT binding pins num_leaves = 0, and that is
+        // unauditable — `None`, not an empty "everything passed" set.
+        crate::AuditBeacons::<Test>::insert(key, ([0x01u8; 32], 0u32));
+        assert!(FlPow::audit_steps_for(0, &worker, 1, 0).is_none());
+    });
 }

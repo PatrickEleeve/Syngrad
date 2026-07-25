@@ -50,12 +50,16 @@ __all__ = [
     "POTT_VERSION",
     "DEFAULT_SCALE_LOG2",
     "canonical_record_bytes",
+    "dataset_leaf",
     "dataset_root",
+    "derive_audit_steps",
     "derive_batch_indices",
     "derive_round_seed",
     "hyper_hash",
+    "merkle_path",
     "merkle_root",
     "quantize_norm",
+    "verify_merkle_path",
     "state_hash",
     "training_commitment",
     "transcript_leaf",
@@ -77,6 +81,7 @@ _HYPER_DOMAIN = b"flchain-pott-hyper-v1"
 _COMMIT_DOMAIN = b"flchain-pott-commit-v1"
 _SEED_DOMAIN = b"flchain-pott-seed-v1"
 _BATCH_DOMAIN = b"flchain-pott-batch-v1"
+_AUDIT_STEP_DOMAIN = b"flchain-pott-audit-step-v1"
 
 
 def _h(*parts: bytes) -> bytes:
@@ -189,14 +194,65 @@ def merkle_root(leaves: Sequence[bytes]) -> bytes:
     return level[0]
 
 
+def merkle_path(leaves: Sequence[bytes], index: int) -> list[bytes]:
+    """Sibling hashes from `leaves[index]` up to the root, bottom-first.
+
+    Pairs with [`verify_merkle_path`]. The sibling's SIDE is not stored: it
+    is recoverable from the index at each level, which is what
+    `verify_merkle_path` does. Storing it would let a prover claim a
+    left-sibling was a right-sibling and open a second-preimage seam.
+    """
+    if not leaves or not 0 <= index < len(leaves):
+        return []
+    path: list[bytes] = []
+    level = list(leaves)
+    position = int(index)
+    while len(level) > 1:
+        sibling = position ^ 1
+        # Odd level: the last node is paired with ITSELF (matching
+        # `merkle_root`), so its sibling is the node itself.
+        path.append(level[sibling] if sibling < len(level) else level[position])
+        nxt: list[bytes] = []
+        for start in range(0, len(level), 2):
+            left = level[start]
+            right = level[start + 1] if start + 1 < len(level) else left
+            nxt.append(_h(_DATASET_NODE_DOMAIN, left, right))
+        level = nxt
+        position //= 2
+    return path
+
+
+def verify_merkle_path(
+    leaf: bytes, index: int, path: Sequence[bytes], root: bytes
+) -> bool:
+    """Recompute the root from `leaf` and its sibling path.
+
+    The side of each sibling comes from the index bit, never from the proof,
+    so a prover cannot swap the order to forge a second opening.
+    """
+    node = bytes(leaf)
+    position = int(index)
+    for sibling in path:
+        if position % 2 == 0:
+            node = _h(_DATASET_NODE_DOMAIN, node, bytes(sibling))
+        else:
+            node = _h(_DATASET_NODE_DOMAIN, bytes(sibling), node)
+        position //= 2
+    return node == bytes(root)
+
+
+def dataset_leaf(record: Any, *, salt: bytes) -> bytes:
+    """The committed leaf for one record — `H(salt ‖ canonical(record))`."""
+    return _h(_DATASET_LEAF_DOMAIN, salt, canonical_record_bytes(record))
+
+
 def dataset_root(records: Sequence[Any], *, salt: bytes) -> bytes:
     """Merkle root over `H(salt ‖ canonical(record))` (S2).
 
     `salt` is worker-chosen and revealed only under audit, so committed
     record hashes cannot be dictionary-attacked against a public dataset.
     """
-    leaves = [_h(_DATASET_LEAF_DOMAIN, salt, canonical_record_bytes(r)) for r in records]
-    return merkle_root(leaves)
+    return merkle_root([dataset_leaf(record, salt=salt) for record in records])
 
 
 # --- transcript ----------------------------------------------------------
@@ -334,6 +390,42 @@ def derive_batch_indices(
     return picked
 
 
+def derive_audit_steps(beacon: bytes, num_leaves: int, count: int) -> list[int]:
+    """The `m` step indices an audit probes, from the DELAYED beacon.
+
+    Twin of `flchain_fl_pow::audit_step_indices` — both sides must agree
+    exactly or the worker reveals steps the verifier did not ask for.
+
+    The entropy MUST be the delayed beacon, never anything available when
+    the commitment was built. A forced (no-baseline) audit is deterministic
+    — a worker knows its first submission will be audited — so if the
+    indices were derivable at submission time it could fabricate everything
+    except the probed steps, and PoTT would prove nothing.
+
+    Returns distinct indices in draw order, ascending-sorted for a stable
+    reveal ordering.
+    """
+    if num_leaves <= 0 or count <= 0:
+        return []
+    wanted = min(int(count), int(num_leaves))
+    picked: list[int] = []
+    seen: set[int] = set()
+    counter = 0
+    while len(picked) < wanted:
+        digest = _h(_AUDIT_STEP_DOMAIN, bytes(beacon), counter.to_bytes(4, "big"))
+        for offset in range(0, 32, 4):
+            if len(picked) >= wanted:
+                break
+            index = int.from_bytes(digest[offset : offset + 4], "big") % int(num_leaves)
+            if index not in seen:
+                seen.add(index)
+                picked.append(index)
+        counter += 1
+        if counter > 4 * num_leaves + 64:  # pathological guard
+            break
+    return sorted(picked)
+
+
 @dataclass(slots=True)
 class TrainingTranscript:
     """The recorded trajectory for one round."""
@@ -350,6 +442,12 @@ class TrainingTranscript:
     #: Per-step material an audit reveal needs. Kept alongside the leaves so
     #: P2b can answer a challenge without re-running training.
     steps: list[dict[str, Any]] = field(default_factory=list)
+    #: The PREIMAGE of `hyper`, retained (not hashed) so an audit reveal can
+    #: carry it. Without the preimage the auditor could not check that the
+    #: `batch_size` it verifies check 4 against is the one the worker
+    #: committed to — `hyper` is opaque, and taking `batch_size` from the
+    #: reveal alone would be trusting the party under audit.
+    hyper_params: dict[str, Any] = field(default_factory=dict)
 
     def root(self) -> bytes:
         return merkle_root(self.leaves)
@@ -377,6 +475,7 @@ class TrainingTranscript:
             "training_commitment": self.commitment().hex(),
             "leaves": [leaf.hex() for leaf in self.leaves],
             "steps": self.steps,
+            "hyper_params": self.hyper_params,
         }
 
     @classmethod
@@ -392,6 +491,7 @@ class TrainingTranscript:
             hyper=bytes.fromhex(obj["hyper"]),
             leaves=[bytes.fromhex(leaf) for leaf in obj.get("leaves", [])],
             steps=list(obj.get("steps", [])),
+            hyper_params=dict(obj.get("hyper_params", {})),
         )
         declared = obj.get("transcript_root")
         if declared and bytes.fromhex(declared) != transcript.root():
@@ -421,6 +521,8 @@ class TranscriptRecorder:
         hyper: bytes,
         scale_log2: int = DEFAULT_SCALE_LOG2,
         keep_step_material: bool = True,
+        state_sink: Any = None,
+        hyper_params: dict[str, Any] | None = None,
     ) -> None:
         self._transcript = TrainingTranscript(
             task_id=int(task_id),
@@ -431,9 +533,18 @@ class TranscriptRecorder:
             data_root=bytes(data_root),
             model_root=bytes(model_root),
             hyper=bytes(hyper),
+            hyper_params=dict(hyper_params or {}),
         )
         self._keep = bool(keep_step_material)
+        #: Optional `RoundStateStore`. Without one this round is UNAUDITABLE:
+        #: the worker keeps only hashes and cannot hand back the exact vector
+        #: an audit's check 1 compares against.
+        self._state_sink = state_sink
         self._last_state: bytes | None = None
+
+    @property
+    def retains_states(self) -> bool:
+        return self._state_sink is not None
 
     @property
     def transcript(self) -> TrainingTranscript:
@@ -463,6 +574,16 @@ class TranscriptRecorder:
         after = state_hash(state_after, scale_log2=scale)
         leaf = transcript_leaf(index, before, opt_before, after, grad_norm_quantized)
         self._transcript.leaves.append(leaf)
+        if self._state_sink is not None:
+            # Retain the EXACT vectors that were hashed. Re-deriving them
+            # later would not reproduce these bits on nondeterministic
+            # hardware, and check 1 of the audit is an exact hash match.
+            self._state_sink.record(
+                index,
+                state_before=state_before,
+                optimizer_before=optimizer_before,
+                state_after=state_after,
+            )
         if self._keep:
             self._transcript.steps.append(
                 {
@@ -476,6 +597,108 @@ class TranscriptRecorder:
             )
         self._last_state = after
         return leaf
+
+
+class RoundStateStore:
+    """Per-step parameter/optimizer vectors for one round, on disk.
+
+    An audit's check 1 is an EXACT hash match against the committed
+    `state_hash_{i-1}`, so the worker must be able to hand back the very
+    vector it hashed — not a re-derived approximation. Since the audited step
+    indices are only fixed by the DELAYED beacon (after training), the worker
+    cannot know in advance which states it will need, and must retain them
+    all.
+
+    That is expensive, and this class is deliberately loud about it rather
+    than quietly succeeding on toy models and exploding on real ones: see
+    `would_exceed_budget`. A round whose states were not retained is
+    **unauditable** — the worker cannot answer, and an unanswered audit is a
+    failed one, so the caller must decline to claim a transcript rather than
+    commit to one it cannot defend.
+
+    Known limitation (P2b): for large models the retained volume is
+    `k · (2|θ| + |opt|)` floats. A checkpoint-every-C-steps scheme plus
+    deterministic replay would cut that to `|θ|·k/C`, at the cost of
+    requiring bit-exact replay on the worker's own machine. Not implemented
+    here; the budget refusal is what keeps the gap visible instead of silent.
+    """
+
+    #: Bytes per retained float in the on-disk JSON. Measured, not guessed:
+    #: repr of a float64 runs ~20 chars plus a separator.
+    APPROX_BYTES_PER_VALUE = 22
+
+    def __init__(self, directory: str) -> None:
+        self._dir = directory
+        os.makedirs(self._dir, exist_ok=True)
+        self._steps: dict[int, dict[str, list[float]]] = {}
+
+    @staticmethod
+    def would_exceed_budget(
+        *, num_steps: int, state_len: int, optimizer_len: int, budget_bytes: int
+    ) -> bool:
+        """Whether retaining this round's states would blow `budget_bytes`."""
+        values = int(num_steps) * (2 * int(state_len) + int(optimizer_len))
+        return values * RoundStateStore.APPROX_BYTES_PER_VALUE > int(budget_bytes)
+
+    def record(
+        self,
+        index: int,
+        *,
+        state_before: Sequence[float],
+        optimizer_before: Sequence[float],
+        state_after: Sequence[float],
+    ) -> None:
+        self._steps[int(index)] = {
+            "state_before": [float(v) for v in state_before],
+            "optimizer_before": [float(v) for v in optimizer_before],
+            "state_after": [float(v) for v in state_after],
+        }
+
+    def _path(self, task_id: int, epoch: int, shard_index: int) -> str:
+        return os.path.join(
+            self._dir, f"states-t{int(task_id)}-e{int(epoch)}-s{int(shard_index)}.json"
+        )
+
+    def flush(self, task_id: int, epoch: int, shard_index: int) -> str:
+        path = self._path(task_id, epoch, shard_index)
+        tmp = f"{path}.tmp"
+        with open(tmp, "wb") as handle:
+            handle.write(
+                json.dumps(
+                    {str(k): v for k, v in self._steps.items()}, separators=(",", ":")
+                ).encode()
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        return path
+
+    def load(
+        self, task_id: int, epoch: int, shard_index: int
+    ) -> dict[int, dict[str, list[float]]]:
+        try:
+            with open(self._path(task_id, epoch, shard_index), "rb") as handle:
+                raw = json.loads(handle.read().decode())
+        except FileNotFoundError:
+            return {}
+        return {int(k): v for k, v in raw.items()}
+
+    def prune(self, keep_epochs: Iterable[int], task_id: int, shard_index: int) -> int:
+        keep = {int(e) for e in keep_epochs}
+        removed = 0
+        prefix = f"states-t{int(task_id)}-e"
+        suffix = f"-s{int(shard_index)}.json"
+        for name in os.listdir(self._dir):
+            if not (name.startswith(prefix) and name.endswith(suffix)):
+                continue
+            try:
+                epoch = int(name[len(prefix) : -len(suffix)])
+            except ValueError:
+                continue
+            if epoch not in keep:
+                os.remove(os.path.join(self._dir, name))
+                removed += 1
+        return removed
 
 
 class TranscriptStateStore:

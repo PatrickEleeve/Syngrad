@@ -1,0 +1,438 @@
+"""P2b transcript audit — the check that makes an audit mean something.
+
+The load-bearing test here is the pair
+`test_an_honest_round_passes_re_execution` /
+`test_a_fabricated_step_is_caught`: before P2b the chain could not tell those
+two apart at all, and every other guarantee in the layer rested on it.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from flchain_fl.chain_client import InMemoryChainClient
+from flchain_fl.data_loader import PrfIndexLoader
+from flchain_fl.pott import DEFAULT_SCALE_LOG2, derive_audit_steps
+from flchain_fl.pott_session import PottConfig, PottSession
+from flchain_fl.transcript_audit import (
+    FINDING_BATCH_MISMATCH,
+    FINDING_COMMITMENT_MISMATCH,
+    FINDING_LEAF_PATH_INVALID,
+    FINDING_NO_DATASET_COMMITMENT,
+    FINDING_NO_REVEAL,
+    FINDING_STEP_MISMATCH,
+    TranscriptAuditor,
+    default_epsilon,
+    evidence_hash,
+)
+
+TASK = 1
+EPOCH = 3
+WORKER = "worker-0"
+STEPS = 4
+
+
+def _model(torch):
+    class Demo(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.linear = torch.nn.Linear(2, 1)
+
+        def forward(self, input, **kwargs):  # noqa: A002
+            return self.linear(input)
+
+    return Demo()
+
+
+class _Dataset:
+    def __init__(self, torch, size: int) -> None:
+        self._items = [
+            {
+                "input": torch.tensor([float(i), float(i) + 1.0]),
+                "target": torch.tensor([float(i) * 0.5]),
+            }
+            for i in range(size)
+        ]
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __getitem__(self, index: int) -> dict:
+        return self._items[index]
+
+
+def _factory(torch):
+    """The auditor's rebuild of the worker's model family.
+
+    Deterministic seeding matters only for the architecture; the audit loads
+    the revealed parameters over whatever this initialises.
+    """
+
+    def build():
+        torch.manual_seed(0)
+        model = _model(torch)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+        loss_fn = lambda output, batch: torch.nn.functional.mse_loss(  # noqa: E731
+            output, batch["target"]
+        )
+        return model, optimizer, loss_fn
+
+    return build
+
+
+@pytest.fixture
+def honest_round(tmp_path):
+    """A real PoTT round: chain state, reveal payload, and the audited steps."""
+    torch = pytest.importorskip("torch")
+    from flchain_fl.trainer import LocalTrainer, TrainerConfig
+
+    torch.manual_seed(0)
+    model = _model(torch)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    dataset = _Dataset(torch, 8)
+    trainer = LocalTrainer(
+        model=model,
+        optimizer=optimizer,
+        data_loader=PrfIndexLoader(dataset, seed=b"\x00" * 32, batch_size=2),
+        loss_fn=lambda output, batch: torch.nn.functional.mse_loss(
+            output, batch["target"]
+        ),
+        config=TrainerConfig(max_grad_norm=1.0),
+    )
+
+    chain = InMemoryChainClient()
+    chain.create_task(TASK, "0x" + "00" * 32)
+    session = PottSession(
+        PottConfig(
+            task_id=TASK, shard_index=0, worker_id=WORKER, state_dir=str(tmp_path)
+        )
+    )
+    session.ensure_dataset_committed(chain, trainer.data_loader)
+
+    recorder = session.begin_round(
+        trainer, epoch=EPOCH, beacon=b"\x07" * 32, num_steps=STEPS, dp_sigma=1.1
+    )
+    trainer.train_steps(STEPS)
+    meta = session.finish_round(recorder)
+    assert meta is not None
+
+    # The dataset commitment takes effect at the task's NEXT epoch, and the
+    # audited round must be covered by it.
+    chain.tasks[TASK].epoch = EPOCH
+    chain.commit_task_dataset(TASK, session.compute_data_root(trainer.data_loader)[0], 8)
+    chain.tasks[TASK].epoch = EPOCH - 1
+    chain.dataset_commitments[(TASK, "")]["effective_from_epoch"] = 0
+
+    chain.commitment_meta = {
+        "training_commitment": meta["training_commitment"],
+        "transcript_root": meta["transcript_root"],
+    }
+    chain.get_commitment_transcript_meta = lambda *_a, **_k: chain.commitment_meta
+
+    steps = derive_audit_steps(b"\x99" * 32, meta["num_leaves"], 3)
+    reveal = session.build_audit_reveal(EPOCH, steps)
+    return {
+        "chain": chain,
+        "session": session,
+        "reveal": reveal,
+        "steps": steps,
+        "meta": meta,
+        "torch": torch,
+    }
+
+
+#: Distinguishes "use the fixture's value" from an explicit `None`, which
+#: is itself a case under test (a missing reveal, an unscopeable audit).
+_UNSET = object()
+
+
+def _audit(fixture, reveal=_UNSET, steps=_UNSET, **kwargs):
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    auditor = TranscriptAuditor(
+        fixture["chain"],
+        reexecutor=TorchStepReexecutor(_factory(fixture["torch"])),
+        **kwargs,
+    )
+    return auditor.audit(
+        worker="",
+        task_id=TASK,
+        epoch=EPOCH,
+        shard_index=0,
+        steps=fixture["steps"] if steps is _UNSET else steps,
+        reveal=fixture["reveal"] if reveal is _UNSET else reveal,
+    )
+
+
+# --- the pair that matters ----------------------------------------------
+
+
+def test_an_honest_round_passes_re_execution(honest_round):
+    result = _audit(honest_round)
+    assert result.passed, result.findings
+    assert result.score_bps == 10_000
+    assert result.steps_reexecuted == result.steps_checked == len(honest_round["steps"])
+    assert result.evidence is None
+    # The honest deviation is what calibrates epsilon; if this ever
+    # approaches the tolerance the audit is about to start failing honest
+    # workers, which is a louder signal than a passing assertion.
+    assert result.max_deviation <= default_epsilon(DEFAULT_SCALE_LOG2)
+
+
+def test_a_fabricated_step_is_caught(honest_round):
+    # THE point of P2b. The worker reports a state_after it never computed —
+    # exactly what a worker skipping the work would do — and the transcript
+    # leaf still opens, because it fabricated the leaf too. Only re-execution
+    # separates this from an honest round.
+    import copy
+
+    from flchain_fl.pott import merkle_path, state_hash, transcript_leaf
+
+    # Deep-copy only the payload: the fixture also carries the torch module
+    # and live chain/session objects, which are not copyable and must stay
+    # shared anyway.
+    reveal = copy.deepcopy(honest_round["reveal"])
+    fixture = dict(honest_round, reveal=reveal)
+    session = honest_round["session"]
+
+    victim = reveal["steps"][0]
+    victim["state_after"] = [value + 0.25 for value in victim["state_after"]]
+
+    # Rebuild the transcript so the FORGED leaf is the committed one — a
+    # cheater controls its own transcript, so a test that leaves the old root
+    # in place would be catching the wrong thing (check 1, not check 4).
+    transcript = session._store.get(TASK, EPOCH, 0)
+    leaves = list(transcript.leaves)
+    leaves[victim["index"]] = transcript_leaf(
+        victim["index"],
+        state_hash(victim["state_before"], scale_log2=reveal["scale_log2"]),
+        state_hash(victim["optimizer_before"], scale_log2=reveal["scale_log2"]),
+        state_hash(victim["state_after"], scale_log2=reveal["scale_log2"]),
+        victim["grad_norm_quantized"],
+    )
+    from flchain_fl.pott import merkle_root
+
+    forged_root = merkle_root(leaves)
+    reveal["transcript_root"] = forged_root.hex()
+    for entry in reveal["steps"]:
+        entry["leaf_path"] = [
+            node.hex() for node in merkle_path(leaves, entry["index"])
+        ]
+    fixture["chain"].commitment_meta = {
+        "training_commitment": honest_round["meta"]["training_commitment"],
+        "transcript_root": forged_root,
+    }
+
+    result = _audit(fixture, reveal=reveal)
+    assert not result.passed
+    assert any(f.kind == FINDING_STEP_MISMATCH for f in result.findings), result.findings
+    assert result.score_bps == 0
+    assert result.evidence is not None
+
+
+# --- the other checks ----------------------------------------------------
+
+
+def test_a_missing_reveal_is_a_failure_never_a_pass(honest_round):
+    result = _audit(honest_round, reveal=None)
+    assert not result.passed and result.score_bps == 0
+    assert [f.kind for f in result.findings] == [FINDING_NO_REVEAL]
+
+
+def test_an_unscopeable_audit_is_a_failure(honest_round):
+    # No pinned beacon / no PoTT binding on chain: the audit cannot be
+    # scoped. "Could not check" must not read the same as "checked and fine".
+    result = _audit(honest_round, steps=None)
+    assert not result.passed and result.score_bps == 0
+
+
+def test_a_worker_with_no_dataset_commitment_fails(honest_round):
+    honest_round["chain"].dataset_commitments.clear()
+    result = _audit(honest_round)
+    assert not result.passed
+    assert [f.kind for f in result.findings] == [FINDING_NO_DATASET_COMMITMENT]
+
+
+def test_data_root_comes_from_the_chain_not_the_reveal(honest_round):
+    # Check 0. `training_commitment` is opaque, so the pallet cannot see which
+    # data_root went into it — the auditor reading the registry instead of the
+    # payload is what makes the S1<->S2 link a binding.
+    honest_round["chain"].dataset_commitments[(TASK, "")]["data_root"] = b"\x77" * 32
+    result = _audit(honest_round)
+    assert not result.passed
+    assert any(f.kind == FINDING_COMMITMENT_MISMATCH for f in result.findings)
+
+
+def test_lying_about_batch_size_breaks_the_commitment(honest_round):
+    # A worker that trained on smaller batches and says otherwise: the
+    # hyper preimage folds into training_commitment, so the lie dies at
+    # check 0 rather than being evaluated on the worker's own terms.
+    honest_round["reveal"]["hyper_params"]["batch_size"] = 1
+    result = _audit(honest_round)
+    assert not result.passed
+    assert any(f.kind == FINDING_COMMITMENT_MISMATCH for f in result.findings)
+
+
+def test_a_substituted_batch_is_caught(honest_round):
+    # The records still open against data_root (they are genuinely the
+    # worker's), but they are not the ones PRF(seed, i) demanded — the
+    # cheapest way to train on an easier subset.
+    reveal = honest_round["reveal"]
+    victim = reveal["steps"][0]
+    other = reveal["steps"][1]["batch"][0]
+    victim["batch"] = [other, victim["batch"][1]]
+    result = _audit(honest_round, reveal=reveal)
+    assert not result.passed
+    assert any(f.kind == FINDING_BATCH_MISMATCH for f in result.findings)
+
+
+def test_states_from_outside_the_committed_trajectory_are_rejected(honest_round):
+    # Check 1: the revealed states must rebuild a leaf that opens against the
+    # committed root. Without this the worker could hand over any convenient
+    # pair of states and re-execution would happily confirm them.
+    reveal = honest_round["reveal"]
+    reveal["steps"][0]["state_before"] = [
+        value + 1.0 for value in reveal["steps"][0]["state_before"]
+    ]
+    result = _audit(honest_round, reveal=reveal)
+    assert not result.passed
+    assert any(f.kind == FINDING_LEAF_PATH_INVALID for f in result.findings)
+
+
+def test_withholding_an_audited_step_fails(honest_round):
+    # Revealing only the steps it can defend is the most direct cheat there
+    # is, so a short reveal must never be a partial pass.
+    reveal = honest_round["reveal"]
+    reveal["steps"] = reveal["steps"][:1]
+    result = _audit(honest_round, reveal=reveal)
+    assert not result.passed
+    assert result.steps_checked < len(honest_round["steps"])
+
+
+def test_structural_only_audit_is_not_a_full_pass(honest_round):
+    # Without a re-executor checks 0-3 still run, but the round was never
+    # re-executed — scored below a full pass so "checked" and "could not
+    # check" stay distinguishable.
+    auditor = TranscriptAuditor(honest_round["chain"], reexecutor=None)
+    result = auditor.audit(
+        worker="",
+        task_id=TASK,
+        epoch=EPOCH,
+        shard_index=0,
+        steps=honest_round["steps"],
+        reveal=honest_round["reveal"],
+    )
+    assert result.passed
+    assert result.score_bps == 5_000
+    assert result.steps_reexecuted == 0
+
+
+# --- evidence ------------------------------------------------------------
+
+
+def test_evidence_hash_is_stable_and_absent_on_success():
+    from flchain_fl.transcript_audit import AuditFinding
+
+    assert evidence_hash([]) is None
+    findings = [AuditFinding(FINDING_STEP_MISMATCH, step=2, detail="linf")]
+    assert evidence_hash(findings) == evidence_hash(list(findings))
+    assert evidence_hash(findings) != evidence_hash(
+        [AuditFinding(FINDING_STEP_MISMATCH, step=3, detail="linf")]
+    )
+
+
+def test_epsilon_never_goes_below_one_quantization_unit():
+    # Below 2^-scale_log2 a perturbation is invisible to the state hash, so a
+    # tighter tolerance cannot catch more cheating — only reject honest
+    # workers whose hardware reassociates differently.
+    for scale in (8, 16, 24):
+        assert default_epsilon(scale) >= 2.0**-scale
+
+
+def test_the_transcript_is_unwrapped_from_the_worker_reveal_envelope(honest_round):
+    # The worker publishes ONE envelope carrying the DP material (M7) and the
+    # transcript opening (P2b). The auditor must find its half rather than
+    # rejecting the whole thing as malformed.
+    enveloped = {
+        "dp_noise_seed": "00" * 32,
+        "dp_sigma": 1.1,
+        "transcript": honest_round["reveal"],
+    }
+    result = _audit(honest_round, reveal=enveloped)
+    assert result.passed, result.findings
+    assert result.steps_reexecuted == len(honest_round["steps"])
+
+
+# --- optimizer state round-trip -----------------------------------------
+
+
+@pytest.mark.parametrize("make_optimizer", ["sgd_momentum", "adamw"])
+def test_optimizer_state_round_trips_exactly(make_optimizer):
+    # If this breaks, every audited step of a stateful-optimizer family
+    # mismatches and the audit slashes HONEST workers. AdamW is the harder
+    # case: tensor buffers plus a scalar `step` that drives bias correction,
+    # so a layout that dropped the scalar would look almost right and be
+    # wrong by exactly the correction factor.
+    torch = pytest.importorskip("torch")
+
+    from flchain_fl.step_reexec import _load_flat, _prime_optimizer_state
+    from flchain_fl.trainer import LocalTrainer
+
+    def build():
+        torch.manual_seed(7)
+        model = torch.nn.Linear(3, 2)
+        if make_optimizer == "adamw":
+            return model, torch.optim.AdamW(model.parameters(), lr=0.01)
+        return model, torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+
+    model, optimizer = build()
+    for _ in range(3):
+        optimizer.zero_grad()
+        model(torch.ones(4, 3)).sum().backward()
+        optimizer.step()
+
+    theta = LocalTrainer.flatten_parameters(model)
+    opt_state = LocalTrainer.flatten_optimizer_state(optimizer)
+    assert opt_state, "a stateful optimizer must expose buffers after stepping"
+
+    twin, twin_optimizer = build()
+    _load_flat(twin, theta)
+    _prime_optimizer_state(twin, twin_optimizer, opt_state)
+    assert LocalTrainer.flatten_parameters(twin) == theta
+    assert LocalTrainer.flatten_optimizer_state(twin_optimizer) == opt_state
+
+    # The property that actually matters: the NEXT step agrees. Restoring the
+    # buffers but perturbing theta (or vice versa) would pass the two
+    # assertions above and still diverge here.
+    for target, opt in ((model, optimizer), (twin, twin_optimizer)):
+        opt.zero_grad()
+        target(torch.ones(4, 3)).sum().backward()
+        opt.step()
+    assert LocalTrainer.flatten_parameters(twin) == LocalTrainer.flatten_parameters(model)
+
+
+def test_priming_an_empty_optimizer_state_is_the_step_zero_case():
+    # Step 0 legitimately has no buffers yet, and that must leave the
+    # optimizer untouched rather than raise — otherwise every round's first
+    # audited step fails.
+    torch = pytest.importorskip("torch")
+
+    from flchain_fl.step_reexec import _prime_optimizer_state
+    from flchain_fl.trainer import LocalTrainer
+
+    model = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    before = LocalTrainer.flatten_parameters(model)
+    _prime_optimizer_state(model, optimizer, [])
+    assert LocalTrainer.flatten_parameters(model) == before
+
+
+def test_loading_a_state_of_the_wrong_length_raises(honest_round):
+    # A silent truncation would produce a confident wrong answer, which in an
+    # audit means slashing an honest worker.
+    torch = honest_round["torch"]
+    from flchain_fl.step_reexec import _load_flat
+
+    model = _model(torch)
+    with pytest.raises(ValueError, match="values"):
+        _load_flat(model, [0.1, 0.2])

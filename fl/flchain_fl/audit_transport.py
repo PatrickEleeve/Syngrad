@@ -28,7 +28,28 @@ from .settlement import AuditReveal
 
 
 _SCHEMA = "flchain-dp-audit-reveal-v1"
-_MAX_REVEAL_BYTES = 16 * 1024
+#: Cap on one mailbox entry.
+#:
+#: 16 KiB sufficed while a reveal was only DP material (a seed, a sigma, a
+#: few scalars). A P2b transcript opening is structurally larger: `m` audited
+#: steps, each carrying `θ_{i-1}`, `optimizer_{i-1}` and `θ_i` plus the batch
+#: records and their Merkle paths — `O(m · |θ|)`. At the old cap every PoTT
+#: reveal beyond the toy model would have been rejected at publish time, and
+#: a reveal that cannot be published is an audit the worker fails.
+#:
+#: A cap still exists, because the mailbox is written by the party under
+#: audit: without one a worker could fill the auditor's disk instead of
+#: answering. Override with `FLCHAIN_AUDIT_REVEAL_MAX_BYTES` when the model
+#: family needs more — this is a resource bound, not a security boundary.
+#:
+#: Structural limitation, stated plainly: this transport is a shared
+#: FILESYSTEM. It works when worker and auditor share a volume, which is the
+#: local/compose topology. A multi-machine deployment needs the reveal to go
+#: through the DA layer with only its hash on chain — the shape
+#: docs/FLPOW_SECURITY.md S1 calls "preferred for size". Not built here.
+_MAX_REVEAL_BYTES = int(
+    os.getenv("FLCHAIN_AUDIT_REVEAL_MAX_BYTES", str(64 * 1024 * 1024))
+)
 
 
 class AuditRevealStoreError(ValueError):

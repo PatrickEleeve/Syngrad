@@ -150,3 +150,80 @@ def test_vote_commitment_binds_every_field():
     assert base != vote_commitment(ME, key, True, 9_000, None, b"\x08" * 32)
     # A different voter cannot replay another's commitment.
     assert base != vote_commitment(b"other".ljust(32, b"\x00"), key, True, 9_000, None, b"\x07" * 32)
+
+
+# --- P2b: the voter's verdict comes from re-execution --------------------
+
+
+class _Auditor:
+    """Stands in for `TranscriptAuditor`, recording what it was asked."""
+
+    def __init__(self, passed: bool, score: int = 10_000):
+        self.passed = passed
+        self.score = score
+        self.calls: list[dict] = []
+
+    def audit(self, **kwargs):
+        self.calls.append(kwargs)
+
+        class _Result:
+            passed = self.passed
+            score_bps = self.score
+            evidence = None if self.passed else b"\x05" * 32
+
+        return _Result()
+
+
+class _StepChain(_FakeChain):
+    def __init__(self, steps, **kwargs):
+        super().__init__(**kwargs)
+        self.steps = steps
+
+    def audit_steps_for(self, task_id, worker, epoch, shard_index):
+        return self.steps
+
+
+def test_voter_votes_the_auditors_verdict_and_commits_its_evidence():
+    chain = _StepChain([1, 2, 3], committee=[ME.hex()], deadline=100, block=1)
+    auditor = _Auditor(passed=False)
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=auditor,
+        grace_blocks=0,
+    )
+    voter.run_once(0)
+
+    # The steps come from the CHAIN, not from the verifier's own derivation:
+    # the worker built its reveal against those indices, and locally
+    # recomputing them from moving entropy would reject honest reveals.
+    assert auditor.calls[0]["steps"] == [1, 2, 3]
+    assert len(chain.commits) == 1
+
+    # And the commitment binds the FAIL verdict plus the evidence hash.
+    voter.run_once(0)
+    (_t, _w, _e, _s, passed, score, evidence, nonce) = chain.reveals[0]
+    assert passed is False and score == 10_000
+    assert evidence == b"\x05" * 32
+    key = audit_key(0, chain.account_pubkey("w1"), 1, 0)
+    assert vote_commitment(ME, key, passed, score, evidence, nonce) == chain.commits[0][4]
+
+
+def test_an_audit_the_chain_cannot_scope_still_reaches_the_auditor():
+    # `audit_steps_for` returning None means no pinned beacon / no PoTT
+    # binding. That must reach the auditor as `steps=None` — which it scores
+    # as a FAILURE — rather than being silently skipped, which would read as
+    # a pass.
+    chain = _StepChain(None, committee=[ME.hex()], deadline=100, block=1)
+    auditor = _Auditor(passed=False)
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=auditor,
+        grace_blocks=0,
+    )
+    voter.run_once(0)
+    assert auditor.calls[0]["steps"] is None
+    assert len(chain.commits) == 1

@@ -1181,6 +1181,13 @@ class FLWorker:
             reveal = self.consume_audit_reveal(*key)
             if reveal is None:
                 continue
+            # P2b: attach the transcript opening for the steps the CHAIN
+            # selected. Without it the committee has nothing to re-execute
+            # and scores the round as unauditable — which is a failure, so a
+            # PoTT worker that skips this is slashing itself.
+            transcript = self._pott_audit_reveal(key[2], key[3])
+            if transcript is not None:
+                reveal = {**reveal, "transcript": transcript}
             try:
                 store.publish(*key, reveal)
             except Exception:
@@ -1188,6 +1195,47 @@ class FLWorker:
                 raise
             published += 1
         return published
+
+    def _pott_audit_reveal(self, epoch: int, shard_index: int) -> dict[str, Any] | None:
+        """The transcript opening for a selected audit, or `None`.
+
+        The audited step indices come from the CHAIN (`audit_steps_for`),
+        never from a local derivation: the committee checks against those
+        same indices, and deriving them locally from moving entropy would
+        produce an opening for steps nobody asked about.
+
+        Failures are reported, not raised: the DP reveal must still be
+        published, and a worker that cannot open its transcript is going to
+        fail the audit — which is the correct outcome, arrived at on-chain
+        rather than by dropping the whole publish.
+        """
+        session = getattr(self, "pott_session", None)
+        if session is None:
+            return None
+        task_id = int(self.config.chain.task_id)
+        reader = getattr(self.chain_client, "audit_steps_for", None)
+        if not callable(reader):
+            return None
+        try:
+            steps = reader(
+                task_id, self._audit_worker_identity(), int(epoch), int(shard_index)
+            )
+            if not steps:
+                return None
+            return session.build_audit_reveal(int(epoch), steps)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                json.dumps(
+                    {
+                        "event": "pott_audit_reveal_failed",
+                        "epoch": int(epoch),
+                        "shard_index": int(shard_index),
+                        "error": str(exc)[:200],
+                    }
+                ),
+                flush=True,
+            )
+            return None
 
     def update_public_params(
         self,

@@ -15,14 +15,18 @@ from flchain_fl.pott import (
     TranscriptRecorder,
     TranscriptStateStore,
     canonical_record_bytes,
+    dataset_leaf,
     dataset_root,
+    derive_audit_steps,
     derive_batch_indices,
     derive_round_seed,
     hyper_hash,
+    merkle_path,
     merkle_root,
     state_hash,
     transcript_leaf,
     training_commitment,
+    verify_merkle_path,
 )
 
 HYPER = hyper_hash(
@@ -274,3 +278,58 @@ def test_transcript_store_prunes_old_epochs(tmp_path):
     assert store.prune(keep_epochs=[3], task_id=0, shard_index=0) == 2
     assert store.get(0, 3, 0) is not None
     assert store.get(0, 1, 0) is None
+
+
+# --- Merkle openings + audited step selection (P2b) ----------------------
+
+
+def test_merkle_paths_verify_at_every_index_and_reject_a_wrong_one():
+    for size in (1, 2, 3, 5, 7, 8, 16):
+        leaves = [bytes([index % 256]) * 32 for index in range(size)]
+        root = merkle_root(leaves)
+        for index in range(size):
+            assert verify_merkle_path(leaves[index], index, merkle_path(leaves, index), root)
+        if size > 1:
+            # The side of each sibling comes from the INDEX, never the proof,
+            # so replaying a valid path at the wrong index must fail — that is
+            # what stops a prover opening one leaf as another.
+            assert not verify_merkle_path(leaves[0], 1, merkle_path(leaves, 0), root)
+            assert not verify_merkle_path(b"\xee" * 32, 0, merkle_path(leaves, 0), root)
+
+
+def test_dataset_leaf_openings_verify_against_the_committed_root():
+    records = [{"a": index} for index in range(6)]
+    salt = b"\x09" * 16
+    root = dataset_root(records, salt=salt)
+    leaves = [dataset_leaf(record, salt=salt) for record in records]
+    assert merkle_root(leaves) == root
+    for index in range(6):
+        assert verify_merkle_path(leaves[index], index, merkle_path(leaves, index), root)
+    # A record the worker did not commit cannot be opened.
+    assert not verify_merkle_path(
+        dataset_leaf({"a": 99}, salt=salt), 0, merkle_path(leaves, 0), root
+    )
+
+
+def test_audit_steps_match_the_rust_twin():
+    # CROSS-LANGUAGE VECTORS, asserted identically in
+    # chain/pallets/fl-pow/src/tests.rs::audit_step_indices_match_the_python_twin.
+    # The worker builds its reveal from this function and the chain decides
+    # what was in scope; drift means an honest worker reveals steps nobody
+    # asked for and is slashed.
+    assert derive_audit_steps(b"\x01" * 32, 50, 3) == [20, 23, 34]
+    assert derive_audit_steps(b"\xab" * 32, 500, 3) == [192, 358, 479]
+    assert derive_audit_steps(b"\x00" * 32, 7, 5) == [0, 1, 2, 4, 5]
+    assert derive_audit_steps(b"\xff" * 32, 1, 3) == [0]
+
+
+def test_audit_steps_are_distinct_and_unpredictable_without_the_beacon():
+    steps = derive_audit_steps(b"\x11" * 32, 500, 5)
+    assert len(steps) == len(set(steps)) == 5
+    assert steps == sorted(steps)
+    assert derive_audit_steps(b"\x12" * 32, 500, 5) != steps
+    # Degenerate inputs return nothing rather than raising: a commitment with
+    # no transcript has no steps to probe, and the caller must treat that as
+    # UNAUDITABLE — a failure, never a pass.
+    assert derive_audit_steps(b"\x00" * 32, 0, 3) == []
+    assert derive_audit_steps(b"\x00" * 32, 10, 0) == []

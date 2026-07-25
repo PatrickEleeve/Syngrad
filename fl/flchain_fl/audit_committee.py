@@ -156,6 +156,7 @@ class AuditCommitteeVoter:
         account_pubkey: bytes,
         reveal_store: Any = None,
         evaluator: Any = None,
+        auditor: Any = None,
         state_path: str | None = None,
         grace_blocks: int = 20,
     ) -> None:
@@ -163,6 +164,9 @@ class AuditCommitteeVoter:
         self._pubkey = bytes(account_pubkey)
         self._reveal_store = reveal_store
         self._evaluator = evaluator
+        #: P2b `TranscriptAuditor`. Without it this verifier cannot tell real
+        #: training from a well-formed fabrication — see `_evaluate`.
+        self._auditor = auditor
         self._grace_blocks = max(0, int(grace_blocks))
         self._state_path = state_path or os.getenv("FLCHAIN_AUDIT_VOTE_STATE", "")
         self._pending: dict[str, PendingVote] = {}
@@ -332,10 +336,19 @@ class AuditCommitteeVoter:
         shard_index: int,
         reveal: Any,
     ) -> tuple[bool, int, bytes | None]:
-        """Decide the verdict. Without an injected evaluator, a MISSING
-        reveal is a failure (never an automatic pass) and a present one is
-        accepted — P2b replaces this with single-step re-execution and
-        supplies the evidence hash."""
+        """Decide the verdict.
+
+        With a `TranscriptAuditor` injected (P2b), this re-executes a
+        beacon-selected slice of the worker's claimed trajectory — the point
+        at which a verdict stops being "a reveal showed up" and starts being
+        evidence.
+
+        Without one, the fallback accepts any present reveal. That fallback
+        CANNOT distinguish real training from a well-formed fabrication, so a
+        chain relying on it has no compute-integrity guarantee; it exists only
+        so a verifier missing the model dependencies still participates in the
+        quorum instead of silently failing every honest worker.
+        """
         if self._evaluator is not None:
             return self._evaluator.evaluate(
                 worker=worker,
@@ -344,7 +357,41 @@ class AuditCommitteeVoter:
                 shard_index=shard_index,
                 reveal=reveal,
             )
+        if self._auditor is not None:
+            steps = self._audited_steps(worker, task_id, epoch, shard_index)
+            result = self._auditor.audit(
+                worker=worker,
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=shard_index,
+                steps=steps,
+                reveal=reveal,
+            )
+            return (result.passed, result.score_bps, result.evidence)
         return (reveal is not None, 10_000 if reveal is not None else 0, None)
+
+    def _audited_steps(
+        self, worker: str, task_id: int, epoch: int, shard_index: int
+    ) -> list[int] | None:
+        """Which transcript steps the CHAIN selected for this audit.
+
+        `None` means the chain could not scope the audit — no pinned beacon,
+        or no PoTT binding on the commitment. The auditor treats that as a
+        failure, which is the correct reading: an unauditable round is not a
+        clean one.
+
+        Deliberately read from the chain rather than derived locally: the
+        worker built its reveal against these same indices, and a verifier
+        that recomputed them from moving entropy would reject honest reveals.
+        """
+        reader = getattr(self._chain, "audit_steps_for", None)
+        if not callable(reader):
+            return None
+        try:
+            steps = reader(task_id, worker, epoch, shard_index)
+        except Exception:  # noqa: BLE001
+            return None
+        return list(steps) if steps is not None else None
 
     def _peek_reveal(
         self, worker: str, task_id: int, epoch: int, shard_index: int

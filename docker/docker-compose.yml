@@ -91,7 +91,7 @@ x-worker-env: &worker-env
   DP_SAMPLING_RATE: ${DP_SAMPLING_RATE:-1.0}
   FLCHAIN_DP_STATE_FILE: /var/lib/flchain/dp-accountant.json
   FLCHAIN_VRF_SEED_FILE: /var/lib/flchain/vrf-seed.bin
-  FLCHAIN_DP_AUDIT_REVEAL_DIR: /var/lib/flchain/audit-reveals
+  FLCHAIN_DP_AUDIT_REVEAL_DIR: /var/lib/flchain-audit/reveals
   # P2a Proof of Training Transcript (docs/FLPOW_SECURITY.md S1). Off by
   # default while the rollout completes; a chain running with
   # FlPow.RequireTranscript=true rejects commitments from workers that leave
@@ -377,6 +377,13 @@ services:
     <<: *worker-common
     volumes:
       - worker-data:/var/lib/flchain
+      # P2b: the reveal mailbox is SHARED with the verifier — the
+      # committee has to read what the audited worker published, and a
+      # private volume means every audit fails as unanswered. Mounted at the
+      # PARENT so the app creates the mailbox itself at 0700: a volume
+      # mounted directly at the mailbox path arrives 0755 and
+      # AuditRevealStore refuses it.
+      - audit-reveal-data:/var/lib/flchain-audit
 
   worker-1:
     <<: *worker-common
@@ -387,6 +394,13 @@ services:
       CHAIN_SIGNER_URI: //Bob
     volumes:
       - worker-1-data:/var/lib/flchain
+      # P2b: the reveal mailbox is SHARED with the verifier — the
+      # committee has to read what the audited worker published, and a
+      # private volume means every audit fails as unanswered. Mounted at the
+      # PARENT so the app creates the mailbox itself at 0700: a volume
+      # mounted directly at the mailbox path arrives 0755 and
+      # AuditRevealStore refuses it.
+      - audit-reveal-data:/var/lib/flchain-audit
 
   worker-2:
     <<: *worker-common
@@ -397,6 +411,13 @@ services:
       CHAIN_SIGNER_URI: //Charlie
     volumes:
       - worker-2-data:/var/lib/flchain
+      # P2b: the reveal mailbox is SHARED with the verifier — the
+      # committee has to read what the audited worker published, and a
+      # private volume means every audit fails as unanswered. Mounted at the
+      # PARENT so the app creates the mailbox itself at 0700: a volume
+      # mounted directly at the mailbox path arrives 0755 and
+      # AuditRevealStore refuses it.
+      - audit-reveal-data:/var/lib/flchain-audit
 
   worker-3:
     <<: *worker-common
@@ -407,6 +428,13 @@ services:
       CHAIN_SIGNER_URI: //Dave
     volumes:
       - worker-3-data:/var/lib/flchain
+      # P2b: the reveal mailbox is SHARED with the verifier — the
+      # committee has to read what the audited worker published, and a
+      # private volume means every audit fails as unanswered. Mounted at the
+      # PARENT so the app creates the mailbox itself at 0700: a volume
+      # mounted directly at the mailbox path arrives 0755 and
+      # AuditRevealStore refuses it.
+      - audit-reveal-data:/var/lib/flchain-audit
 
   worker-4:
     <<: *worker-common
@@ -417,6 +445,13 @@ services:
       CHAIN_SIGNER_URI: //Eve
     volumes:
       - worker-4-data:/var/lib/flchain
+      # P2b: the reveal mailbox is SHARED with the verifier — the
+      # committee has to read what the audited worker published, and a
+      # private volume means every audit fails as unanswered. Mounted at the
+      # PARENT so the app creates the mailbox itself at 0700: a volume
+      # mounted directly at the mailbox path arrives 0755 and
+      # AuditRevealStore refuses it.
+      - audit-reveal-data:/var/lib/flchain-audit
 
   # Round-leader daemon: runs next to the aggregator with the BONDED
   # aggregator's key, driving the leader-only round transitions
@@ -518,6 +553,24 @@ services:
       VERIFIER_EVAL_LORA_R: ${VERIFIER_EVAL_LORA_R:-}
       VERIFIER_EVAL_LORA_ALPHA: ${VERIFIER_EVAL_LORA_ALPHA:-}
       VERIFIER_EVAL_LORA_REVISION: ${VERIFIER_EVAL_LORA_REVISION:-}
+      # --- P2b transcript audit (docs/FLPOW_SECURITY.md S1). With this on,
+      # this account plays its part in the commit-reveal audit vote and
+      # RE-EXECUTES a beacon-selected slice of the audited worker's claimed
+      # trajectory. With it off the verdict is "a reveal showed up", which
+      # cannot distinguish real training from a well-formed fabrication.
+      # Requires VERIFIER_EVAL_MODEL (the auditor rebuilds that model family
+      # to re-execute one step) and the reveal mailbox the workers publish to.
+      VERIFIER_POTT: ${VERIFIER_POTT:-0}
+      # Tolerance for the recomputed state. Empty = the default floor; it can
+      # never go below one quantization unit 2^-scale_log2, under which a
+      # perturbation is invisible to the state hash anyway.
+      VERIFIER_POTT_EPSILON: ${VERIFIER_POTT_EPSILON:-}
+      VERIFIER_AUDIT_GRACE_BLOCKS: ${VERIFIER_AUDIT_GRACE_BLOCKS:-20}
+      FLCHAIN_DP_AUDIT_REVEAL_DIR: /var/lib/flchain-audit/reveals
+      # An unrevealed vote commitment is SLASHED on-chain (it is
+      # indistinguishable from withholding), so pending commitments must
+      # survive a restart.
+      FLCHAIN_AUDIT_VOTE_STATE: /var/lib/flchain-ops/audit-votes.json
       FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
       # --- M6 DA verification (INDEPENDENT store — never the aggregator's
       # own copy). When set, an unverifiable DA layer makes the verifier
@@ -530,6 +583,12 @@ services:
     volumes:
       - ../scripts/verifier_loop.py:/app/verifier_loop.py:ro
       - ops-report-data:/var/lib/flchain-ops
+      # Read side of the P2b reveal mailbox. NOT read-only: whichever
+      # container starts first has to create the 0700 mailbox directory.
+      # Write access is not a hole — a forged reveal cannot match the
+      # on-chain `training_commitment` or `transcript_root`, so the audit's
+      # integrity rests on the commitment, never on file permissions.
+      - audit-reveal-data:/var/lib/flchain-audit
     entrypoint: ["python", "/app/verifier_loop.py"]
     tmpfs:
       - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
@@ -713,3 +772,7 @@ volumes:
   worker-4-data:
   ops-report-data:
   checkpoint-data:
+  # Shared worker->verifier audit reveal mailbox (P2b). A filesystem is
+  # only adequate because these containers share a host; a multi-machine
+  # deployment needs the reveal on the DA layer with its hash on chain.
+  audit-reveal-data:

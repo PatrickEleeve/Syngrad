@@ -374,6 +374,12 @@ pub struct AuditSelectionData<AccountId> {
     pub shard_index: u16,
     pub vrf_pre_output: [u8; 32],
     pub submitted_at: u64,
+    /// P2b: transcript leaf count carried forward from the commitment, so
+    /// resolving the delayed beacon can pin the audited step indices without
+    /// re-scanning `VerifiedCommitments` (a per-task BoundedVec, not a
+    /// per-worker map). `0` = the commitment carried no PoTT binding, which
+    /// makes the round unauditable. Trailing SCALE append.
+    pub num_leaves: u32,
 }
 
 #[derive(

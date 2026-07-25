@@ -269,3 +269,132 @@ def test_transcript_meta_encoder_refuses_a_leaf_count_mismatch():
     # `None` stays `None`: a pre-PoTT commitment is a valid SCALE encoding,
     # just an unauditable round.
     assert _encode_transcript_meta(None, num_steps=60) is None
+
+
+# --- audit reveal (P2b) --------------------------------------------------
+
+
+def _trained_session(tmp_path, *, steps=4, max_state_bytes=None):
+    """A completed PoTT round, ready to answer an audit."""
+    torch = pytest.importorskip("torch")
+    from flchain_fl.trainer import LocalTrainer, TrainerConfig
+
+    model = _DemoModel(torch)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    dataset = _TensorDataset(torch, 8)
+    trainer = LocalTrainer(
+        model=model,
+        optimizer=optimizer,
+        data_loader=PrfIndexLoader(dataset, seed=b"\x00" * 32, batch_size=2),
+        loss_fn=lambda output, batch: torch.nn.functional.mse_loss(
+            output, batch["target"]
+        ),
+        config=TrainerConfig(max_grad_norm=1.0),
+    )
+    kwargs = {} if max_state_bytes is None else {"max_state_bytes": max_state_bytes}
+    session = PottSession(
+        PottConfig(
+            task_id=1,
+            shard_index=0,
+            worker_id="worker-0",
+            state_dir=str(tmp_path),
+            **kwargs,
+        )
+    )
+    recorder = session.begin_round(
+        trainer, epoch=3, beacon=b"\x07" * 32, num_steps=steps, dp_sigma=1.1
+    )
+    trainer.train_steps(steps)
+    meta = session.finish_round(recorder)
+    return session, recorder, meta
+
+
+def test_reveal_opens_the_committed_leaf_and_records(tmp_path):
+    from flchain_fl.pott import (
+        dataset_leaf,
+        derive_batch_indices,
+        state_hash,
+        transcript_leaf,
+        verify_merkle_path,
+    )
+
+    session, recorder, meta = _trained_session(tmp_path)
+    assert meta is not None
+    transcript = recorder.transcript
+    reveal = session.build_audit_reveal(3, [1, 2])
+    assert [entry["index"] for entry in reveal["steps"]] == [1, 2]
+
+    data_root, _n = session.compute_data_root(
+        PrfIndexLoader(_TensorDataset(pytest.importorskip("torch"), 8),
+                       seed=b"\x00" * 32, batch_size=2)
+    )
+    salt = bytes.fromhex(reveal["dataset_salt"])
+
+    for entry in reveal["steps"]:
+        index = entry["index"]
+        # The revealed states must hash to the COMMITTED leaf — this is the
+        # exact-match check that makes the reveal binding rather than a
+        # plausible story told after selection.
+        leaf = transcript_leaf(
+            index,
+            state_hash(entry["state_before"], scale_log2=reveal["scale_log2"]),
+            state_hash(entry["optimizer_before"], scale_log2=reveal["scale_log2"]),
+            state_hash(entry["state_after"], scale_log2=reveal["scale_log2"]),
+            entry["grad_norm_quantized"],
+        )
+        assert leaf == transcript.leaves[index]
+        assert verify_merkle_path(
+            leaf, index, [bytes.fromhex(p) for p in entry["leaf_path"]], transcript.root()
+        )
+        # Every revealed record opens against the committed data_root...
+        for opened in entry["batch"]:
+            assert verify_merkle_path(
+                dataset_leaf(opened["record"], salt=salt),
+                opened["index"],
+                [bytes.fromhex(p) for p in opened["path"]],
+                data_root,
+            )
+        # ...and the batch is exactly PRF(seed, i), not a batch of the
+        # worker's choosing.
+        assert [opened["index"] for opened in entry["batch"]] == derive_batch_indices(
+            bytes.fromhex(reveal["seed"]), index, reveal["batch_size"], reveal["n_records"]
+        )
+
+
+def test_reveal_carries_the_hyper_preimage_not_just_its_hash(tmp_path):
+    # `hyper` is opaque, so an auditor handed only the hash would have to take
+    # `batch_size` on trust from the party under audit. With the preimage it
+    # recomputes hyper_hash -> training_commitment and a lie fails there.
+    from flchain_fl.pott import hyper_hash, training_commitment
+
+    session, recorder, _meta = _trained_session(tmp_path)
+    reveal = session.build_audit_reveal(3, [0])
+    assert hyper_hash(**reveal["hyper_params"]) == recorder.transcript.hyper
+    assert training_commitment(
+        data_root=recorder.transcript.data_root,
+        model_root=bytes.fromhex(reveal["model_root"]),
+        hyper=hyper_hash(**reveal["hyper_params"]),
+        seed=bytes.fromhex(reveal["seed"]),
+    ) == recorder.transcript.commitment()
+
+
+def test_a_round_over_the_state_budget_claims_no_transcript(tmp_path):
+    # Advertising a transcript_root the worker cannot open is strictly worse
+    # than advertising nothing: it promises an audit answer that never comes,
+    # and an unanswered audit is a FAILED one.
+    session, recorder, meta = _trained_session(tmp_path, max_state_bytes=1)
+    assert not session.last_round_retained_states
+    assert not recorder.retains_states
+    assert meta is None, "must not claim a binding it cannot defend"
+
+
+def test_reveal_refuses_when_the_round_was_not_retained(tmp_path):
+    session, _recorder, _meta = _trained_session(tmp_path, max_state_bytes=1)
+    with pytest.raises(LookupError, match="no transcript retained"):
+        session.build_audit_reveal(3, [0])
+
+
+def test_reveal_refuses_a_step_beyond_the_transcript(tmp_path):
+    session, _recorder, _meta = _trained_session(tmp_path, steps=4)
+    with pytest.raises(LookupError, match="beyond the transcript"):
+        session.build_audit_reveal(3, [99])

@@ -6,6 +6,57 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL-PoW Layer-4 train, P2b: audits that re-execute (spec 26)
+
+The chain can now tell real training from a well-formed fabrication. Before
+this, every guarantee in Layer 4 rested on a committee vote over whether a
+reveal showed up.
+
+**Status: mechanism complete, ε NOT calibrated.** `default_epsilon` returns
+a floor (8 quantization units), not a measured value, and P2b's own exit
+criterion is a measured honest false-positive rate < 0.1% on target
+hardware. Until that is done, a too-tight ε slashes honest workers and a
+too-loose one hands the adversary per-coordinate freedom.
+
+**Step selection.** `FlPow::AuditBeacons` pins `(beacon, num_leaves)` per
+audit in the pass that draws the committee; `audit_step_indices` derives the
+probed steps, with a Rust/Python twin pinned by shared cross-language
+vectors — drift means an honest worker reveals steps nobody asked for and is
+slashed. The entropy must be the DELAYED beacon: a forced (no-baseline)
+audit is deterministic, so indices derivable at commitment-build time would
+let a worker fabricate everything except the probed steps. And it is STORED,
+not recomputed — `AuditEntropy` keeps moving, and a verifier deriving
+different steps than the worker would reject honest reveals.
+
+**Reveal.** `PottSession.build_audit_reveal` opens the transcript leaf and
+batch records with Merkle paths, carrying `θ_{i-1}`, `optimizer_{i-1}`,
+`θ_i`, the seed, the salt, and the **hyper preimage** — `hyper` is opaque,
+so an auditor given only the hash would take `batch_size` on trust from the
+party under audit.
+
+**Retention.** Check 1 is an exact hash match and the audited steps are only
+known after training, so the worker retains the vectors it hashed rather
+than re-deriving them. A round over `max_state_bytes` retains nothing and
+**claims no transcript at all**: advertising a `transcript_root` it cannot
+open promises an audit answer that never comes, which is worse than
+advertising nothing. For large models this budget is the binding
+constraint — the refusal is what keeps that visible instead of silent.
+
+**Verdict.** `TranscriptAuditor` runs checks 0–4 (chain-resolved `data_root`
+→ recomputed `training_commitment` → leaf opening → record openings →
+`PRF(seed,i)` batch → single-step re-execution under L∞ tolerance) and
+`AuditCommitteeVoter` votes it, committing `evidence_hash(findings)` — a
+digest, never the payload, which contains training records. A verifier
+without a re-executor still runs checks 0–3 but scores 5000 bps, so
+"checked" and "could not check" stay distinguishable.
+
+**Transport.** The mailbox cap moved 16 KiB → 64 MiB (a transcript opening
+is `O(m·|θ|)`, not a few scalars) and compose gained a shared
+`audit-reveal-data` volume — workers write, the verifier reads it
+read-only. This is a shared FILESYSTEM: it works co-located, and a
+multi-machine deployment needs the reveal on the DA layer with its hash on
+chain. Not built.
+
 ### FL-PoW Layer-4 train, P2a: Proof of Training Transcript plumbing (spec 25)
 
 The commitments and the recorder that make a round *spot-checkable*. This

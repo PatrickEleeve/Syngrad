@@ -256,6 +256,70 @@ running with it `false` has **no compute-integrity guarantee at all** — and
 the audit path must score such a round as a failure, not a pass. Production
 genesis sets it `true`.
 
+#### P2b as shipped (spec 26) — 🟡 mechanism complete, ε NOT calibrated
+
+The re-execution path exists end to end and an adversarial fabrication is
+caught by it (`fl/tests/test_transcript_audit.py`). What is **not** done is
+this phase's stated exit criterion: **ε is a floor, not a measured value.**
+`default_epsilon` returns `8 · 2^-scale_log2`, chosen only so the tolerance
+cannot sit below one quantization unit. The honest false-positive rate on
+heterogeneous target hardware has not been measured, and until it is, this
+phase is not closed — a too-tight ε slashes honest workers and a too-loose
+one hands the adversary per-coordinate freedom.
+
+**Step selection.** `FlPow::AuditBeacons` pins `(beacon, num_leaves)` per
+audit in the same pass that draws the committee, and
+`audit_step_indices(beacon, num_leaves, m)` derives the probed steps.
+`AuditedStepsPerRound` is `m` (runtime default 3).
+
+Two things forced the design here:
+
+* **The entropy MUST be the delayed beacon.** A forced (no-baseline) audit
+  is deterministic — a worker knows its first submission will be audited —
+  so indices derivable from anything available at commitment-build time
+  would let it fabricate every step except the probed ones.
+* **The beacon is STORED, not recomputed.** `AuditEntropy` keeps moving, so
+  a verifier recomputing it a few blocks after the worker would derive
+  different steps and reject an honest reveal.
+
+`num_leaves` rides along in `AuditSelectionData` because there is no
+per-worker commitment map — only a per-task `BoundedVec` — and re-scanning
+it per lookup is not what a hot path should do.
+
+**Reveal.** `PottSession.build_audit_reveal` opens the transcript leaf and
+the batch records with Merkle paths, and carries `θ_{i-1}`,
+`optimizer_{i-1}`, `θ_i`, the seed, the dataset salt and the **hyper
+preimage**. The preimage is not optional: `hyper` is opaque, so an auditor
+given only the hash would have to take `batch_size` on trust from the party
+under audit; with it, a lie fails the `training_commitment` recomputation.
+
+**Retention, and its cost.** Check 1 is an EXACT hash match, so the worker
+must hand back the very vectors it hashed — it cannot re-derive them, and
+the audited steps are only known after training. `RoundStateStore` therefore
+retains `k · (2|θ| + |opt|)` floats per round. A round exceeding
+`PottConfig.max_state_bytes` retains nothing and **claims no transcript at
+all**, because advertising a `transcript_root` the worker cannot open
+promises an audit answer that never arrives — strictly worse than
+advertising nothing. Known gap: for large models this budget is the binding
+constraint. A checkpoint-every-C-steps scheme plus deterministic replay
+would cut it to `|θ|·k/C` at the cost of requiring bit-exact replay on the
+worker's own machine; not built, and the budget refusal is what keeps the
+gap visible rather than silent.
+
+**Verdict.** `TranscriptAuditor` runs checks 0–4 and `AuditCommitteeVoter`
+votes its result, committing `evidence_hash(findings)` — a digest, never the
+payload, which contains training records. A verifier with no re-executor
+still runs checks 0–3 but scores 5000 bps rather than a full pass, so
+"checked" and "could not check" stay distinguishable.
+
+**Transport, stated plainly.** The reveal travels through the shared
+filesystem mailbox (`AuditRevealStore`), whose size cap moved from 16 KiB to
+64 MiB because a transcript opening is `O(m·|θ|)` rather than a few scalars.
+That works when worker and auditor share a volume — the compose topology,
+where `audit-reveal-data` is now mounted into both. **A multi-machine
+deployment needs the reveal on the DA layer with only its hash on chain**,
+which is the shape this section calls "preferred for size". Not built.
+
 **Worker side.** Gated on `FLCHAIN_POTT=1`:
 `fl/flchain_fl/pott.py` (frozen encodings + recorder + durable store),
 `pott_session.py` (per-task/per-round orchestration),
@@ -594,7 +658,7 @@ surface against the real code; each is stated.
 | **Slice 0 — Audit-path hardening** | Make the forced-audit push soft-fail (it currently ends in `?`, so a full buffer REJECTS the commitment); add the `MaxTrainSteps` submission bound (`num_steps` has no upper bound today — `MaxTrainSteps` is used only by difficulty adjustment) | Three later slices stop needing their own copy of the same fix |
 | **P1 — Make verdicts honest** | S3.1 + S3.2 | A colluding block-producer majority cannot by itself decide an audit; votes are provably independent |
 | **P2a — Transcript plumbing** ✅ | S1/S2 commitments, the recorder, the PRF loader, the dataset commitment | A worker records a verifiable transcript; leaf format frozen (incl. `opt_hash`) so P2b never forces a second reset |
-| **P2b — Make audits real** | Step selection, DA reveal, single-step re-execution, evidence | A fabricated update is caught with the designed probability in an adversarial run; ε calibrated with a measured honest false-positive rate < 0.1% |
+| **P2b — Make audits real** 🟡 | Step selection, DA reveal, single-step re-execution, evidence | A fabricated update is caught with the designed probability in an adversarial run; ε calibrated with a measured honest false-positive rate < 0.1% |
 | **S6a — Exclusion, observe-only** | Chain-side robust statistic + `RoundExcluded` | Outliers are identified and published; no data-plane behaviour change |
 | **P4 — Make rewards mean something** | S5 (leave-one-out alignment), S4 (cohort anomaly) | A free-rider submitting well-formed near-zero updates earns measurably less than an honest worker in a live run |
 | **P3 — Make cheating unprofitable** | S8 (bond condition, raised `P_audit`), S3.3 (verdict fraud proofs) | The inequality holds with λ ≥ 3 under production parameters and is CI-asserted |

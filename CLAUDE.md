@@ -245,11 +245,13 @@ pub const MIN_TRAIN_STEPS: u32 = 50;                // Minimum k (adaptive)
 pub const MAX_TRAIN_STEPS: u32 = 500;               // Upper bound for k
 pub const AUDIT_PROBABILITY: f64 = 0.05;            // 5% audit selection
 pub const AUDIT_SAMPLE_SIZE: usize = 64;            // Data points to re-check
-// NOT IMPLEMENTED. No re-execution or cosine comparison exists in the
-// tree: `vote_audit` records a committee-supplied boolean. See
-// docs/FLPOW_SECURITY.md (G2) for the gap and S1 for the design that
-// would make this constant meaningful.
-pub const COSINE_SIM_THRESHOLD: f64 = 0.95;         // (design target)
+// SUPERSEDED by P2b. The audit no longer compares gradient statistics by
+// cosine similarity — it re-executes `AuditedStepsPerRound` steps of the
+// worker's committed transcript and compares the recomputed parameter
+// state under an L-inf tolerance ε (see fl/flchain_fl/transcript_audit.py).
+// This constant is unused; kept only so the delta against the original
+// design is legible.
+pub const COSINE_SIM_THRESHOLD: f64 = 0.95;         // (superseded)
 pub const SLASH_FRACTION: Perbill = Perbill::from_percent(10);
 pub const MAX_GRADIENT_NORM: f64 = 10.0;            // Gradient clipping bound
 pub const MIN_WORKERS_PER_EPOCH: u32 = 10;          // Minimum for aggregation
@@ -583,15 +585,25 @@ Layer 4: Probabilistic Audit (INTENDED to guarantee computation integrity)
    └── Sampled, bonded audit committee + commit-reveal votes   [implemented: P1]
    └── Dataset pre-commitment (S2: commit_task_dataset)        [implemented: P2a]
    └── Training-transcript commitment (S1: PoTT hash chain)    [implemented: P2a]
-   └── Off-chain re-execution of selected steps                [NOT IMPLEMENTED: P2b]
-   └── Tolerance comparison on the recomputed state            [NOT IMPLEMENTED: P2b]
+   └── Beacon-selected step indices (AuditBeacons)             [implemented: P2b]
+   └── Off-chain re-execution of selected steps                [implemented: P2b]
+   └── Tolerance comparison on the recomputed state            [implemented: P2b]
    └── Slashing for audit failures                             [implemented]
 
-   ** P2a landed the COMMITMENTS, not the checking. A worker now records a
-   hash-chained transcript (bound to a pre-committed dataset) that a later
-   audit can spot-check — but nothing re-executes it yet, so the verdict is
-   still a committee vote and the chain still cannot distinguish real
-   training from a well-formed fabrication. P2b is what closes that.
+   ** The mechanism is complete: an audit now re-executes a beacon-selected
+   slice of the worker's claimed trajectory, so a fabricated update IS
+   distinguishable from real training. Two things are NOT done and both
+   bound what this layer currently guarantees:
+
+   1. ε IS NOT CALIBRATED. `transcript_audit.default_epsilon` returns a
+      floor (8 quantization units), not a measured value. P2b's own exit
+      criterion is a measured honest false-positive rate < 0.1% on target
+      hardware. Until then a too-tight ε slashes honest workers and a
+      too-loose one hands the adversary per-coordinate freedom.
+   2. The reveal transport is a SHARED FILESYSTEM, so it only works when
+      worker and auditor share a volume. Multi-machine needs the reveal on
+      the DA layer with its hash on chain.
+
    docs/FLPOW_SECURITY.md is the analysis and the full remediation design.
    Read it before relying on this layer. **
 ```

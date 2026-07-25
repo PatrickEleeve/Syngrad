@@ -1771,6 +1771,100 @@ class SubstrateRPCClient:
         result = self._query_value("FlPow", "PendingAudits", [task_id])
         return [dict(entry) for entry in (result or [])]
 
+    def audit_steps_for(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> list[int] | None:
+        """P2b: the transcript steps this audit probes, per the CHAIN.
+
+        `None` = the audit cannot be scoped: the delayed beacon has not
+        resolved, or the commitment carried no PoTT binding. The auditor
+        treats that as a FAILURE — an unauditable round is not a clean one.
+
+        Derived from the pinned beacon rather than recomputed from live
+        entropy: `AuditEntropy` keeps moving, and a verifier deriving
+        different steps than the worker revealed against would reject honest
+        reveals.
+        """
+        from .pott import derive_audit_steps
+
+        key = self._audit_key(task_id, worker, epoch, shard_index)
+        stored = self._query_value("FlPow", "AuditBeacons", ["0x" + key.hex()])
+        if not stored:
+            return None
+        beacon, num_leaves = (stored[0], stored[1]) if not isinstance(stored, dict) else (
+            stored["col0"],
+            stored["col1"],
+        )
+        num_leaves = int(num_leaves)
+        if num_leaves <= 0:
+            return None
+        count = int(self._constant("FlPow", "AuditedStepsPerRound", default=3))
+        return derive_audit_steps(bytes(_hash32_bytes(beacon)), num_leaves, count)
+
+    def get_commitment_transcript_meta(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> dict[str, Any] | None:
+        """The on-chain PoTT binding for one commitment, or `None`.
+
+        The auditor recomputes `training_commitment` against the chain's
+        `data_root` and compares it here, which is what turns the opaque hash
+        into a real binding on which dataset was trained.
+        """
+        target = self._resolve_account_id(worker) if worker else self.account_id
+        entries = self._query_value("FlPow", "VerifiedCommitments", [int(task_id)]) or []
+        for entry in entries:
+            record = entry if isinstance(entry, dict) else dict(entry)
+            if (
+                int(record.get("epoch", -1)) != int(epoch)
+                or int(record.get("shard_index", -1)) != int(shard_index)
+                or str(record.get("worker", "")) != str(target)
+            ):
+                continue
+            meta = record.get("transcript_meta")
+            if not meta:
+                return None
+            return {
+                "training_commitment": bytes(_hash32_bytes(meta["training_commitment"])),
+                "transcript_root": bytes(_hash32_bytes(meta["transcript_root"])),
+                "num_leaves": int(meta["num_leaves"]),
+                "scale_log2": int(meta["scale_log2"]),
+            }
+        return None
+
+    def account_pubkey(self, worker: str | None = None) -> bytes:
+        """The 32-byte public key behind an SS58 address or hex account id.
+
+        `audit_key` hashes the raw pubkey (the pallet's `AccountId` SCALE
+        encoding), so an SS58 string would produce a different digest and
+        every committee lookup would miss.
+        """
+        target = self._resolve_account_id(worker)
+        if target.startswith("0x"):
+            return bytes.fromhex(target[2:])
+        from substrateinterface import Keypair  # type: ignore[import-untyped]
+
+        return bytes(Keypair(ss58_address=target).public_key)
+
+    def _audit_key(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> bytes:
+        from .audit_committee import audit_key
+
+        return audit_key(
+            int(task_id),
+            self.account_pubkey(worker),
+            int(epoch),
+            int(shard_index),
+        )
+
+    def _constant(self, pallet: str, name: str, *, default: int) -> int:
+        try:
+            value = self._substrate.get_constant(pallet, name)
+        except Exception:  # noqa: BLE001 - an older runtime keeps the default
+            return default
+        raw = getattr(value, "value", value)
+        return int(raw) if raw is not None else default
+
     def resolve_audit(
         self,
         *,

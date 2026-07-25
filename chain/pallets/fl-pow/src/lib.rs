@@ -22,6 +22,10 @@ pub use weights::WeightInfo;
 
 use codec::Encode;
 use frame_support::BoundedVec;
+// The pallet module has its own `use sp_std::vec::Vec`, but the free
+// functions below sit OUTSIDE it and compile under `no_std` in the wasm
+// runtime, where `Vec` is not in the prelude.
+use sp_std::vec::Vec;
 
 pub use difficulty::adjust_difficulty;
 pub use dp_budget::{DP_SIGMA_QUANT_SCALE, LN_INV_DELTA_MILLI, round_epsilon_milli};
@@ -136,6 +140,62 @@ pub(crate) fn derive_delayed_audit_output<AccountId: Encode>(
     )
         .encode()
         .using_encoded(sp_io::hashing::blake2_256)
+}
+
+/// Domain separator for PoTT audit step selection. Must match
+/// `fl/flchain_fl/pott.py::_AUDIT_STEP_DOMAIN`.
+const AUDIT_STEP_DOMAIN: &[u8] = b"flchain-pott-audit-step-v1";
+
+/// SHA-256 over LENGTH-PREFIXED parts — the twin of `pott.py::_h`.
+///
+/// Deliberately not `blake2_256` and not plain concatenation: this must
+/// reproduce the Python byte-for-byte, and the 4-byte big-endian length
+/// prefix is what stops `("ab","c")` and `("a","bc")` colliding.
+fn pott_hash(parts: &[&[u8]]) -> [u8; 32] {
+    let mut buffer = Vec::new();
+    for part in parts {
+        buffer.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        buffer.extend_from_slice(part);
+    }
+    sp_io::hashing::sha2_256(&buffer)
+}
+
+/// The `m` transcript step indices an audit probes (P2b of
+/// docs/FLPOW_SECURITY.md S1). Twin of `pott.py::derive_audit_steps`.
+///
+/// `beacon` MUST be the DELAYED audit beacon. A forced (no-baseline) audit
+/// is deterministic — a worker knows its first submission will be audited —
+/// so indices derivable from anything available at submission time would let
+/// it fabricate every step except the probed ones, and the transcript would
+/// prove nothing.
+///
+/// Returns distinct indices, ascending.
+pub fn audit_step_indices(beacon: &[u8; 32], num_leaves: u32, count: u32) -> Vec<u32> {
+    if num_leaves == 0 || count == 0 {
+        return Vec::new();
+    }
+    let wanted = count.min(num_leaves) as usize;
+    let mut picked: Vec<u32> = Vec::with_capacity(wanted);
+    let mut counter: u32 = 0;
+    while picked.len() < wanted {
+        let digest = pott_hash(&[AUDIT_STEP_DOMAIN, beacon, &counter.to_be_bytes()]);
+        for chunk in digest.chunks_exact(4) {
+            if picked.len() >= wanted {
+                break;
+            }
+            let value = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let index = value % num_leaves;
+            if !picked.contains(&index) {
+                picked.push(index);
+            }
+        }
+        counter = counter.saturating_add(1);
+        if counter > num_leaves.saturating_mul(4).saturating_add(64) {
+            break; // pathological guard, mirrors the Python
+        }
+    }
+    picked.sort_unstable();
+    picked
 }
 
 /// Digest identifying one audit — the storage key for its committee, vote
@@ -292,6 +352,16 @@ pub mod pallet {
         #[pallet::constant]
         type AuditVoteDeadlineBlocks: Get<u32>;
 
+        /// P2b: how many transcript steps (`m`) one audit re-executes.
+        ///
+        /// This is the whole cost/soundness dial. A worker that skipped a
+        /// fraction `j/k` of its steps evades all `m` probes with probability
+        /// `((k−j)/k)^m`, while the audit costs `m/k` of the round — with
+        /// `k = 500, m = 3` that is 0.6%, which is what makes a high audit
+        /// rate affordable at all.
+        #[pallet::constant]
+        type AuditedStepsPerRound: Get<u32>;
+
         /// P1: bps of a verifier's bond slashed for committing a vote and
         /// never revealing it (a committed-but-unrevealed vote is
         /// indistinguishable from withholding).
@@ -412,6 +482,26 @@ pub mod pallet {
     #[pallet::getter(fn audit_committee_members)]
     pub type AuditCommittees<T: Config> =
         StorageMap<_, Blake2_128Concat, [u8; 32], BoundedVec<T::AccountId, T::MaxAuditCommittee>>;
+
+    /// P2b: the DELAYED audit beacon pinned for one audit, keyed by
+    /// `audit_key`. Written in the same pass that draws the committee.
+    ///
+    /// This is what both the audited worker and the committee feed to
+    /// `audit_step_indices` to agree on which transcript steps are probed.
+    /// It is stored rather than recomputed because `AuditEntropy` keeps
+    /// moving: a verifier recomputing it a few blocks later would derive
+    /// different steps from the worker and reject an honest reveal.
+    ///
+    /// Absent = the delayed beacon has not resolved yet, so no transcript
+    /// check is possible for this audit.
+    ///
+    /// Value is `(beacon, num_leaves)`: the leaf count travels with the
+    /// beacon because step indices are taken modulo it, and the alternative
+    /// (re-reading the commitment) means scanning a per-task BoundedVec —
+    /// there is no per-worker commitment map.
+    #[pallet::storage]
+    #[pallet::getter(fn audit_beacon)]
+    pub type AuditBeacons<T: Config> = StorageMap<_, Blake2_128Concat, [u8; 32], ([u8; 32], u32)>;
 
     /// P1: `H(domain ‖ voter ‖ audit_key ‖ passed ‖ score ‖ evidence ‖ nonce)`
     /// per committee member.
@@ -1007,6 +1097,13 @@ pub mod pallet {
                         shard_index: commitment.shard_index,
                         vrf_pre_output: commitment.vrf_output.pre_output,
                         submitted_at: submission_block,
+                        // Carried forward so beacon resolution can pin the
+                        // audited steps without re-scanning the task's
+                        // commitment vector. 0 = no PoTT binding.
+                        num_leaves: commitment
+                            .transcript_meta
+                            .map(|meta| meta.num_leaves)
+                            .unwrap_or(0),
                     })
                     .map_err(|_| Error::<T>::TooManyPendingAudits)
             })?;
@@ -1457,6 +1554,9 @@ pub mod pallet {
             AuditVoteReveals::<T>::remove(key);
             AuditVoteDeadlines::<T>::remove(key);
             AuditCommittees::<T>::remove(key);
+            // P2b: the pinned beacon dies with the audit it selected steps
+            // for — it is round-scoped entropy, not a durable record.
+            AuditBeacons::<T>::remove(key);
 
             match verdict {
                 Some(final_passed) => {
@@ -1710,6 +1810,18 @@ pub mod pallet {
                             && entry.shard_index == selection.shard_index
                     });
                 if pending {
+                    // P2b: pin the delayed beacon BEFORE the committee is
+                    // drawn, so the step indices exist for every audit that
+                    // acquires one. `AuditEntropy` keeps moving, so a
+                    // verifier recomputing this later would derive different
+                    // steps than the worker revealed against.
+                    let key = super::audit_key(
+                        selection.task_id,
+                        &selection.worker,
+                        selection.epoch,
+                        selection.shard_index,
+                    );
+                    AuditBeacons::<T>::insert(key, (audit_output, selection.num_leaves));
                     Self::draw_audit_committee(
                         selection.task_id,
                         &selection.worker,
@@ -1718,6 +1830,35 @@ pub mod pallet {
                     );
                 }
             }
+        }
+
+        /// P2b: the transcript step indices this audit probes, or `None` if
+        /// no transcript check is possible.
+        ///
+        /// `None` has two causes and both mean UNAUDITABLE, which the
+        /// committee must score as a failure rather than a pass: the delayed
+        /// beacon has not resolved (no pinned entropy), or the commitment
+        /// carried no PoTT binding at all (`num_leaves == 0`).
+        ///
+        /// Both the worker (building its reveal) and every committee member
+        /// (checking it) call this, so they cannot disagree about which steps
+        /// are in scope.
+        pub fn audit_steps_for(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> Option<Vec<u32>> {
+            let key = super::audit_key(task_id, worker, epoch, shard_index);
+            let (beacon, num_leaves) = AuditBeacons::<T>::get(key)?;
+            if num_leaves == 0 {
+                return None;
+            }
+            Some(super::audit_step_indices(
+                &beacon,
+                num_leaves,
+                T::AuditedStepsPerRound::get(),
+            ))
         }
 
         /// Draw the verification committee for one audit, once.
