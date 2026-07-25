@@ -113,6 +113,24 @@ class AuditRevealStore:
                 pass
         return destination
 
+    def peek(
+        self,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+    ) -> AuditReveal | None:
+        """Read the mailbox entry WITHOUT deleting it; ``None`` if absent.
+
+        Required by any committee larger than one. `consume` unlinks, so the
+        first member to poll deletes the entry and every other member then
+        sees ``None`` and votes FAIL — on a 7-member committee that is 6
+        spurious failures, which clears the ceil(2c/3) threshold and slashes
+        an HONEST worker. The per-verifier daemon must use this; `consume`
+        remains for the legacy single-operator loop, which owns the mailbox.
+        """
+        return self._read_entry(worker, task_id, epoch, shard_index, delete=False)
+
     def consume(
         self,
         worker: str,
@@ -125,7 +143,21 @@ class AuditRevealStore:
         A successfully read entry is deleted even when its JSON is malformed,
         preventing a poisoned file from being retried forever.  Validation
         errors are still raised so the operator can log and withhold a vote.
+
+        DESTRUCTIVE — safe only where exactly ONE reader exists. A sampled
+        committee must use `peek` instead.
         """
+        return self._read_entry(worker, task_id, epoch, shard_index, delete=True)
+
+    def _read_entry(
+        self,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        *,
+        delete: bool,
+    ) -> AuditReveal | None:
         key = _normalize_key(worker, task_id, epoch, shard_index)
         path = self._entry_path(*key)
         flags = os.O_RDONLY
@@ -140,11 +172,12 @@ class AuditRevealStore:
             with os.fdopen(descriptor, "rb") as handle:
                 encoded = handle.read(_MAX_REVEAL_BYTES + 1)
         finally:
-            try:
-                path.unlink()
-                self._fsync_directory()
-            except FileNotFoundError:
-                pass
+            if delete:
+                try:
+                    path.unlink()
+                    self._fsync_directory()
+                except FileNotFoundError:
+                    pass
 
         if len(encoded) > _MAX_REVEAL_BYTES:
             raise AuditRevealStoreError("audit reveal entry exceeds size limit")
