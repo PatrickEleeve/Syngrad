@@ -6,6 +6,37 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL-PoW Layer-4 train, P1b: sampled committees + commit-reveal (spec 24)
+
+Completes P1. The audit verdict is no longer decided by the block producers
+voting in plaintext.
+
+* **Committees are SAMPLED from the bonded verifier pool**, drawn once when
+  the delayed beacon resolves the audit selection — so the beacon picks the
+  committee, never a voter — and the audited worker never sits on its own.
+  The draw covers FORCED (no-baseline) audits too, which are queued at
+  submission time and would otherwise never acquire one.
+* **Commit–reveal voting** (`commit_audit_vote` / `reveal_audit_vote` /
+  `close_audit_vote`). Plaintext sequential voting let a later voter copy an
+  earlier one, so the ceil(2c/3) threshold assumed an independence it did
+  not have. `vote_audit` still exists but rejects with
+  `CommitRevealRequired` once a committee has been sampled.
+* **The delegate fallback is a LATCH, not a switch** (blocker B5). A plain
+  genesis boolean has no bootstrap: with the fallback off, a fresh
+  production chain has no bonded verifiers and therefore a 0% effective
+  audit rate. The fallback now applies only while the pool has never reached
+  `MinAuditCommitteeSize`, and closes permanently the first time it does —
+  even if the pool later shrinks.
+* **"No committee" is a coverage failure, not a pass.** A pool-short audit
+  with the latch closed stays PENDING, emits `AuditCommitteeUnavailable` and
+  increments a counter. Likewise a short quorum closes `AuditInconclusive`
+  rather than passing, and members that committed a vote without revealing
+  it are slashed — commit-without-reveal is indistinguishable from
+  withholding.
+* The vote-commitment preimage carries `evidence_hash` from day one, so
+  P2b's re-execution evidence is commit-revealed too rather than becoming a
+  second, copyable vote path.
+
 ### FL-PoW Layer-4 train, P1a: the audit-verifier registry (spec 24)
 
 First half of P1 (docs/FLPOW_SECURITY.md S3.1): a bonded verifier pool that

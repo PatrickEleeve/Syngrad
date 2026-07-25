@@ -148,7 +148,24 @@ changes an interface listed here must update this file in the same commit.**
   `PendingVerifierUnbonds` and keeps `VerifierBonds` until the claim, even
   when `UnbondingDelay` is 0 (the runtime default): a zero-delay release
   branch would make skipping an audit reveal free. New items only —
-  nothing existing changes layout
+  nothing existing changes layout.
+  P1b — sampled committees + commit-reveal: fl-pow gained `AuditCommittees`
+  / `AuditVoteCommits` / `AuditVoteReveals` / `AuditVoteDeadlines` (keyed by
+  `audit_key = blake2_256("FLCHAIN-AUDIT-KEY-V1" ‖ task ‖ worker ‖ epoch ‖
+  shard)`), the `DelegateFallbackClosed` LATCH, the
+  `AuditsWithoutCommittee`/`InconclusiveAudits` counters, the
+  `MaxAuditCommittee`/`MinAuditCommitteeSize`/`AuditVoteDeadlineBlocks`/
+  `MissedRevealSlashBps` Config constants, NEW calls `commit_audit_vote`
+  (idx 8), `reveal_audit_vote` (idx 9), `close_audit_vote` (idx 10), and
+  appended `AuditCommitteeDrawn`/`AuditCommitteeUnavailable`/
+  `AuditInconclusive`/`AuditVoteCommitted` events plus
+  `CommitRevealRequired`/`AuditVoteClosed`/`AuditVoteOpen`/
+  `AuditVoteNotCommitted`/`AuditVoteMismatch` errors. `vote_audit` (idx 4)
+  keeps its exact signature but now rejects with `CommitRevealRequired`
+  whenever a non-empty sampled committee exists for that audit. The vote
+  commitment preimage carries an `evidence_hash: Option<[u8;32]>` from day
+  one so P2b's re-execution evidence is commit-revealed too. Additive —
+  spec-23 clients interoperate for everything except audit voting
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).

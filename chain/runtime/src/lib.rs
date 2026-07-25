@@ -473,6 +473,14 @@ impl pallet_fl_pow::Config for Runtime {
     // directly; Root contribution injection no longer exists.
     type CommitmentObserver = Rewards;
     type AuditCommittee = DposAuditCommittee;
+    // P1 (docs/FLPOW_SECURITY.md): per-audit committees are SAMPLED from the
+    // bonded verifier pool. DposAuditCommittee above survives only as the
+    // bootstrap fallback, and only until the pool first reaches
+    // MinAuditCommitteeSize — after that the latch closes it permanently.
+    type MaxAuditCommittee = ConstU32<7>;
+    type MinAuditCommitteeSize = ConstU32<7>;
+    type AuditVoteDeadlineBlocks = ConstU32<200>;
+    type MissedRevealSlashBps = ConstU32<500>;
     type MaxAuditVotes = ConstU32<32>;
     // Epochs settle quickly (operator loop); keep 2 rounds of history before
     // permissionless pruning may reclaim the bounded buffers.

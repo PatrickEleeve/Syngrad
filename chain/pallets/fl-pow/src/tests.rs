@@ -94,6 +94,10 @@ parameter_types! {
 }
 
 impl crate::Config for Test {
+    type MaxAuditCommittee = ConstU32<7>;
+    type MinAuditCommitteeSize = ConstU32<3>;
+    type AuditVoteDeadlineBlocks = ConstU32<20>;
+    type MissedRevealSlashBps = ConstU32<500>;
     type MaxProofBytes = ConstU32<512>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
     type MinTrainSteps = ConstU32<50>;
@@ -2120,5 +2124,190 @@ fn advance_task_epoch_rejects_v2_sketch_tasks() {
             crate::Error::<Test>::EpochAdvanceProfileMismatch,
         );
         assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 1);
+    });
+}
+
+// === P1b: sampled committees + commit-reveal voting ======================
+
+fn bond_verifiers(count: u64) -> Vec<u64> {
+    (0..count)
+        .map(|i| {
+            let who = 60 + i;
+            assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(who)));
+            who
+        })
+        .collect()
+}
+
+#[test]
+fn delegate_fallback_is_a_latch_not_a_switch() {
+    // P1 blocker B5: a plain genesis boolean has no bootstrap — with the
+    // fallback off, a fresh production chain has no bonded verifiers and
+    // therefore a 0% effective audit rate. A latch gives the bootstrap
+    // without leaving a permanent escape hatch back to validator-decided
+    // audits.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        // Pool empty: the bootstrap fallback applies and the audit still
+        // gets a (delegate-decided) committee, marked by an EMPTY entry.
+        assert!(FlPow::draw_audit_committee(0, &1u64, 1, 0));
+        let key = crate::audit_key(0, &1u64, 1, 0);
+        assert!(
+            FlPow::audit_committee_members(key)
+                .expect("entry")
+                .is_empty()
+        );
+        assert!(!FlPow::delegate_fallback_closed());
+
+        // Once the pool reaches the minimum, the latch closes permanently...
+        bond_verifiers(3);
+        assert!(FlPow::draw_audit_committee(0, &2u64, 1, 0));
+        assert!(FlPow::delegate_fallback_closed());
+        let key2 = crate::audit_key(0, &2u64, 1, 0);
+        let members = FlPow::audit_committee_members(key2).expect("committee");
+        assert_eq!(members.len(), 3, "sampled from the verifier pool");
+        assert!(
+            !members.contains(&2u64),
+            "the audited worker never sits on its own committee"
+        );
+
+        // ...and stays closed even if the pool shrinks below the minimum.
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(60)));
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(61)));
+        assert!(!FlPow::draw_audit_committee(0, &3u64, 1, 0));
+        let key3 = crate::audit_key(0, &3u64, 1, 0);
+        assert!(
+            FlPow::audit_committee_members(key3).is_none(),
+            "no committee: the audit stays pending, never silently passed"
+        );
+        assert_eq!(FlPow::audits_without_committee(), 1);
+    });
+}
+
+#[test]
+fn commit_reveal_replaces_copyable_plaintext_votes() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let verifiers = bond_verifiers(3);
+        assert!(FlPow::draw_audit_committee(0, &7u64, 1, 0));
+        let key = crate::audit_key(0, &7u64, 1, 0);
+
+        // A non-member cannot commit.
+        assert_noop!(
+            FlPow::commit_audit_vote(RuntimeOrigin::signed(555), 0, 7, 1, 0, [1u8; 32]),
+            crate::Error::<Test>::NotCommitteeMember
+        );
+
+        // The plaintext path is closed once a committee exists.
+        assert_noop!(
+            FlPow::vote_audit(RuntimeOrigin::signed(verifiers[0]), 0, 7, 1, 0, true, 9_000),
+            crate::Error::<Test>::CommitRevealRequired
+        );
+
+        // Commit, then reveal.
+        let nonce = [4u8; 32];
+        let commitment =
+            crate::audit_vote_commitment(&verifiers[0], &key, true, 9_000, &None, &nonce);
+        assert_ok!(FlPow::commit_audit_vote(
+            RuntimeOrigin::signed(verifiers[0]),
+            0,
+            7,
+            1,
+            0,
+            commitment
+        ));
+        // A reveal that does not match the commitment is rejected.
+        assert_noop!(
+            FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(verifiers[0]),
+                0,
+                7,
+                1,
+                0,
+                false,
+                9_000,
+                None,
+                nonce
+            ),
+            crate::Error::<Test>::AuditVoteMismatch
+        );
+        assert_ok!(FlPow::reveal_audit_vote(
+            RuntimeOrigin::signed(verifiers[0]),
+            0,
+            7,
+            1,
+            0,
+            true,
+            9_000,
+            None,
+            nonce
+        ));
+        assert_eq!(FlPow::audit_vote_reveals(key).len(), 1);
+
+        // Revealing without committing is impossible.
+        assert_noop!(
+            FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(verifiers[1]),
+                0,
+                7,
+                1,
+                0,
+                true,
+                9_000,
+                None,
+                nonce
+            ),
+            crate::Error::<Test>::AuditVoteNotCommitted
+        );
+    });
+}
+
+#[test]
+fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
+    // "No quorum" must never read as a pass, and a member that commits but
+    // never reveals is indistinguishable from withholding.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let verifiers = bond_verifiers(3);
+        assert!(FlPow::draw_audit_committee(0, &8u64, 1, 0));
+        let key = crate::audit_key(0, &8u64, 1, 0);
+
+        // One member commits and never reveals; nobody else votes.
+        let nonce = [5u8; 32];
+        let commitment =
+            crate::audit_vote_commitment(&verifiers[0], &key, true, 9_000, &None, &nonce);
+        assert_ok!(FlPow::commit_audit_vote(
+            RuntimeOrigin::signed(verifiers[0]),
+            0,
+            8,
+            1,
+            0,
+            commitment
+        ));
+        let bond_before = TaskRegistry::verifier_bonds(verifiers[0]).expect("bonded");
+
+        // Closing before the deadline is refused.
+        assert_noop!(
+            FlPow::close_audit_vote(RuntimeOrigin::signed(1), 0, 8, 1, 0),
+            crate::Error::<Test>::AuditVoteOpen
+        );
+
+        System::set_block_number(500);
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(1),
+            0,
+            8,
+            1,
+            0
+        ));
+
+        assert_eq!(FlPow::inconclusive_audits(), 1);
+        assert!(
+            TaskRegistry::verifier_bonds(verifiers[0]).expect("still bonded") < bond_before,
+            "commit-without-reveal must be slashed"
+        );
+        // State is drained.
+        assert!(FlPow::audit_committee_members(key).is_none());
+        assert!(FlPow::audit_vote_reveals(key).is_empty());
     });
 }
