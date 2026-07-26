@@ -477,6 +477,10 @@ _M8_COUNTER_FIELDS: tuple[tuple[str, str], ...] = (
     ("flchain_loss_reports_total", "loss_reports_submitted"),
     ("flchain_leader_rounds_proposed_total", "leader_rounds_proposed"),
     ("flchain_leader_dropped_openers_total", "leader_dropped_openers"),
+    (
+        "flchain_leader_commit_window_expired_total",
+        "leader_commit_window_expired",
+    ),
     ("flchain_reward_accounting_total", "reward_accounting_total"),
     ("flchain_slash_accounting_total", "slash_accounting_total"),
 )

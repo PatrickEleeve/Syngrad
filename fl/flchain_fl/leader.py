@@ -8,8 +8,12 @@ verifier sidecars only vote. This module gives the bonded aggregator a
 daemon (``scripts/leader_loop.py``) that drives its own transitions, so a
 deployed stack progresses V2 rounds without the experiment driver:
 
-* ``Open``              → ``close_commits`` once the aggregator's gRPC round
-  for the task epoch is aggregated (round anchor ready);
+* ``Open``              → ``close_commits`` once the epoch's on-chain V2.1
+  commitment set for this shard has gone QUIESCENT (no new committer for
+  ``commit_grace_seconds``), or the hard ``commit_deadline_seconds`` cap
+  elapsed. This gate used to wait on the aggregator's round anchor, which
+  made the fold happen BEFORE the chain could compute S6a's exclusion —
+  and S6b needs the exclusion first (see ``S6b`` below);
 * ``CommitClosed``      → ``finalize_seed`` immediately;
 * ``SeedFinalized``     → wait for the workers' spec-12 on-chain openings
   (``flchain_fl.chain_openings`` submits them); close as soon as every
@@ -24,6 +28,22 @@ deployed stack progresses V2 rounds without the experiment driver:
 
 Attestation/finalization stays with the verifier committee; settlement
 stays with the operator loop.
+
+**S6b — why the phase gates are ordered this way.** Excluding a flagged
+worker from a MASKED aggregate is not "skip a term in the sum": pairwise
+masks cancel only over the exact survivor set, so removing a worker means
+every survivor must reveal its pairwise mask stream against it. That is
+precisely the existing dropout path, so exclusion is implemented as a
+RETROACTIVE DROP — and a drop can only be applied while the aggregator is
+still assembling the round, i.e. BEFORE it fixes the sketch seed.
+
+That forces the chain to reach ``OpeningsVerified`` (where ``close_openings``
+computes ``RoundExcluded``) BEFORE the aggregator folds. The old
+``Open``-phase anchor gate made that impossible: it waited for the fold to
+finish before closing commits, so the exclusion was always computed one full
+phase too late to act on. Moving the anchor-readiness requirement to
+``_propose`` — where it is actually needed, since the proposal binds the
+aggregator's transcript hash — breaks the cycle without losing the check.
 
 Import policy: standard library + the dependency-light ``sketch`` /
 ``verifier`` / ``da_publisher`` / ``da_checkpoint`` sibling modules, so the
@@ -105,6 +125,8 @@ class RoundLeader:
         store: Any | None = None,
         checkpoint_model: str = "demo",
         openings_grace_seconds: float = 60.0,
+        commit_grace_seconds: float = 20.0,
+        commit_deadline_seconds: float = 180.0,
         clock: Any = time.monotonic,
         ops_report: OpsReportWriter | None = None,
         shard_index: int = 0,
@@ -120,10 +142,15 @@ class RoundLeader:
         self._store = store
         self._checkpoint_model = str(checkpoint_model)
         self._openings_grace = float(openings_grace_seconds)
+        self._commit_grace = float(commit_grace_seconds)
+        self._commit_deadline_seconds = float(commit_deadline_seconds)
         self._clock = clock
         self._ops_report = ops_report or OpsReportWriter.from_env("leader")
         #: (round_id, attempt) -> grace deadline for closing openings.
         self._openings_deadline: dict[tuple[int, int], float] = {}
+        #: (round_id, attempt) -> (committer_count, quiescent_since,
+        #: hard_deadline) for the Open-phase commit-quiescence gate.
+        self._commit_watch: dict[tuple[int, int], tuple[int, float, float]] = {}
         #: Accumulated global delta at the last SUCCESSFUL proposal (for the
         #: next checkpoint's round_delta); recovered from the DA store on
         #: restart (``_recover_previous_delta``).
@@ -154,11 +181,7 @@ class RoundLeader:
         epoch = int(self._chain.get_task_epoch(self._task_id))
 
         if phase == "Open":
-            anchor = self._anchor.get_round_anchor(self._task_id, epoch)
-            if not anchor or not _field(anchor, "ready", False):
-                return None  # data-plane aggregation still running
-            self._chain.close_commits(self._task_id)
-            return self._event("leader_commits_closed", round_id, attempt, epoch)
+            return self._maybe_close_commits(round_id, attempt, epoch)
 
         if phase == "CommitClosed":
             self._chain.finalize_seed(self._task_id)
@@ -173,6 +196,50 @@ class RoundLeader:
         return None  # Attesting/Finalized/...: not the leader's move
 
     # ------------------------------------------------------------------
+
+    def _maybe_close_commits(
+        self, round_id: int, attempt: int, epoch: int
+    ) -> dict[str, Any] | None:
+        """Close the commit window once this shard's committer set is stable.
+
+        Replaces the old anchor-ready gate (see the S6b note in the module
+        docstring). The leader cannot know who *will* commit, so it waits for
+        QUIESCENCE — the committer count stops growing for
+        ``commit_grace_seconds`` — with a hard
+        ``commit_deadline_seconds`` cap so one worker that never commits
+        cannot stall the round forever.
+
+        Never closes on an EMPTY set: a round with no committers has nothing
+        to open, and closing it would walk the phase machine into a
+        ``close_openings`` that can never fire."""
+        committers = self._expected_openers(epoch)
+        if not committers:
+            return None  # nobody committed yet — the window stays open
+        now = self._clock()
+        key = (round_id, attempt)
+        seen, quiescent_since, hard_deadline = self._commit_watch.get(
+            key, (0, now, now + self._commit_deadline_seconds)
+        )
+        if len(committers) > seen:
+            # Still growing: restart the quiescence window, keep the cap.
+            quiescent_since = now
+            seen = len(committers)
+        self._commit_watch[key] = (seen, quiescent_since, hard_deadline)
+        stable = now - quiescent_since >= self._commit_grace
+        expired = now >= hard_deadline
+        if not stable and not expired:
+            return None
+        if len(self._commit_watch) > 64:  # abandoned attempts, bounded
+            for stale in sorted(self._commit_watch)[:-32]:
+                del self._commit_watch[stale]
+        self._chain.close_commits(self._task_id)
+        self._commit_watch.pop(key, None)
+        if expired and not stable:
+            self._ops_report.increment("leader_commit_window_expired", 1)
+        event = self._event("leader_commits_closed", round_id, attempt, epoch)
+        event["committers"] = len(committers)
+        event["reason"] = "deadline" if expired and not stable else "quiescent"
+        return event
 
     def _maybe_close_openings(
         self, round_id: int, attempt: int, epoch: int
@@ -204,6 +271,15 @@ class RoundLeader:
     def _propose(
         self, round_id: int, attempt: int, epoch: int
     ) -> dict[str, Any] | None:
+        # Anchor-readiness gate — moved here from the ``Open`` phase (S6b).
+        # The proposal BINDS the aggregator's transcript hash, so proposing
+        # against an unready anchor previously fell back to a zero hash and
+        # published an aggregate the data plane had not actually produced.
+        # Gating here is both where the requirement really is and what lets
+        # the exclusion be computed before the fold.
+        anchor = self._anchor.get_round_anchor(self._task_id, epoch)
+        if not anchor or not _field(anchor, "ready", False):
+            return None  # data-plane aggregation still running
         participants = [str(p) for p in self._chain.get_round_participants(self._task_id)]
         if not participants:
             return None
@@ -227,12 +303,9 @@ class RoundLeader:
             return None
         sketch_hash = aggregate_sketch_hash(total)
 
-        anchor = self._anchor.get_round_anchor(self._task_id, epoch)
-        aggregator_transcript_hash = (
-            _as_hash32(_field(anchor, "transcript_hash"))
-            if anchor is not None and _field(anchor, "ready", False)
-            else _ZERO32
-        )
+        # The anchor was gated ready at the top of this method, so the
+        # transcript hash is always the real one — no zero fallback.
+        aggregator_transcript_hash = _as_hash32(_field(anchor, "transcript_hash"))
         transcript_root = aggregator_transcript_hash
         checkpoint_cid = f"round-{round_id}-attempt-{attempt}"
 

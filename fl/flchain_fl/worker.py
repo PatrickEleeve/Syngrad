@@ -784,6 +784,7 @@ class AggregatorClient:
         epoch: int,
         timeout: float = 30.0,
         interval: float = 0.2,
+        on_wait: Any = None,
     ) -> bytes:
         """Poll until the round's delayed shared sketch seed is published."""
         seed, _ = self.wait_for_round_sketch(
@@ -792,6 +793,7 @@ class AggregatorClient:
             epoch=epoch,
             timeout=timeout,
             interval=interval,
+            on_wait=on_wait,
         )
         return seed
 
@@ -803,12 +805,23 @@ class AggregatorClient:
         epoch: int,
         timeout: float = 30.0,
         interval: float = 0.2,
+        on_wait: Any = None,
     ) -> tuple[bytes, list[str]]:
         """Poll for the shared sketch seed plus the round's dropped workers.
 
         Survivors must reveal their pairwise mask streams vs every returned
         dropped worker (see :meth:`reveal_vector_unmask`) before the round can
-        finalize."""
+        finalize.
+
+        ``on_wait`` is invoked once per idle iteration. S6b needs it: the
+        aggregator cannot fix this seed until it knows the chain's exclusion
+        set, the chain cannot compute that set until every worker has
+        submitted its on-chain openings, and a worker parked in this loop
+        would never submit its own — a three-way deadlock in which the last
+        worker to upload waits on a set that only it can complete. Driving
+        ``chain_openings.poll()`` from here breaks it. Exceptions from the
+        callback are swallowed: a failed opening submission is retried on the
+        next pass and must never abort the round leg."""
         deadline = time.monotonic() + timeout
         while True:
             response = self.get_round_sketch_seed(
@@ -822,6 +835,11 @@ class AggregatorClient:
                 raise SeedNotReadyTimeout(
                     "timed out waiting for the round sketch seed"
                 )
+            if on_wait is not None:
+                try:
+                    on_wait()
+                except Exception:  # noqa: BLE001 - retried next iteration
+                    pass
             time.sleep(interval)
 
     def submit_sketch_opening(
@@ -2377,6 +2395,7 @@ def _submit_v2_data_plane(
     v2_update: dict[str, Any],
     sketch_dim: int,
     seed_timeout: float = 60.0,
+    on_wait: Any = None,
 ) -> None:
     """Complete the aggregator-side V2 vector data plane for one round.
 
@@ -2387,7 +2406,11 @@ def _submit_v2_data_plane(
     ready): chunked masked-vector upload, wait for the delayed shared
     sketch seed (fixed once every registered worker's chunks landed), and
     submit the seed-bound Merkle sketch opening. The aggregator finalizes
-    its round on the last verified opening."""
+    its round on the last verified opening.
+
+    ``on_wait`` runs on every idle poll of the seed wait — the worker's
+    ON-CHAIN openings must keep flowing while this leg is parked, or S6b
+    deadlocks (see :meth:`wait_for_round_sketch`)."""
     aggregator_client.submit_v2_vector(
         worker_id=worker_id,
         task_id=task_id,
@@ -2397,7 +2420,11 @@ def _submit_v2_data_plane(
         commitment_ref=v2_update["update_root"],
     )
     seed = aggregator_client.wait_for_round_sketch_seed(
-        worker_id=worker_id, task_id=task_id, epoch=epoch, timeout=seed_timeout
+        worker_id=worker_id,
+        task_id=task_id,
+        epoch=epoch,
+        timeout=seed_timeout,
+        on_wait=on_wait,
     )
     opening = build_sketch_opening(
         worker_id=worker_id,
@@ -2804,6 +2831,28 @@ def main() -> int:
             sketch_dim=config.verification.sketch_dim,
         )
 
+    def _pump_chain_openings() -> None:
+        """One best-effort on-chain opening pass.
+
+        Called both from the main loop AND from inside the data-plane seed
+        wait (S6b): a worker parked on the aggregator must keep submitting
+        its chain openings, because the exclusion set the aggregator is
+        waiting for cannot be computed until every participant has opened.
+        Never raises — a failed pass is retried on the next tick."""
+        if chain_openings is None:
+            return
+        try:
+            openings_event = chain_openings.poll()
+            if openings_event is not None:
+                print(json.dumps(openings_event), flush=True)
+        except Exception as exc:  # noqa: BLE001 - never fail the caller
+            print(
+                json.dumps(
+                    {"event": "chain_openings_error", "error": str(exc)[:200]}
+                ),
+                flush=True,
+            )
+
     aggregator_client = None
     peer_worker_ids: list[str] = []
     # AGGREGATOR_URL is an ordered failover list (comma-separated); the
@@ -2923,21 +2972,7 @@ def main() -> int:
                         ),
                         flush=True,
                     )
-            if chain_openings is not None:
-                try:
-                    openings_event = chain_openings.poll()
-                    if openings_event is not None:
-                        print(json.dumps(openings_event), flush=True)
-                except Exception as exc:  # noqa: BLE001 - never fail the loop
-                    print(
-                        json.dumps(
-                            {
-                                "event": "chain_openings_error",
-                                "error": str(exc)[:200],
-                            }
-                        ),
-                        flush=True,
-                    )
+            _pump_chain_openings()
 
             epoch = _resolve_round_epoch(
                 chain_client, config.chain.task_id, initial_epoch + round_index
@@ -3142,6 +3177,7 @@ def main() -> int:
                             shard_index=shard_index,
                             v2_update=result.v2_update,
                             sketch_dim=config.verification.sketch_dim,
+                            on_wait=_pump_chain_openings,
                         )
                 # Every leg delivered — nothing left to resume for this epoch.
                 pending_round = None

@@ -119,6 +119,25 @@ def _resolve_shard_fold(
     return None, vector_length, 0
 
 
+def _account_key(account: "str | bytes") -> bytes:
+    """Normalise a chain identity to raw public-key bytes for comparison.
+
+    The chain returns ss58 strings; registrations carry raw 32-byte pubkeys.
+    Comparing the two renderings as strings silently never matches — the
+    exclusion would look like it worked while enforcing nothing — so decode
+    when substrate-interface is available, and fall back to the UTF-8 bytes
+    of the string only for in-memory doubles that use plain names."""
+    if isinstance(account, (bytes, bytearray)):
+        return bytes(account)
+    text = str(account)
+    try:
+        from substrateinterface.utils.ss58 import ss58_decode
+
+        return bytes.fromhex(ss58_decode(text))
+    except Exception:  # noqa: BLE001 - not ss58 (in-memory worker names)
+        return text.encode()
+
+
 @dataclass(slots=True)
 class RegisteredWorker:
     worker_id: str
@@ -524,6 +543,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # support can never verify — the worker's evidence is worthless
         # exactly when it needs it.
         self._receipt_context: dict[tuple[int, int], tuple[int, int]] = {}
+        #: S6b: (task, shard) -> (known, {chain account key}). `known=False`
+        #: means the chain has not published a verdict for this round yet.
+        self._round_exclusion: dict[tuple[int, int], tuple[bool, set[bytes]]] = {}
+        # S6b enforcement is OPT-IN: without a chain-backed refresher feeding
+        # `set_round_exclusion`, every round would look like "verdict missing"
+        # and stall for `_exclusion_wait_seconds` before folding anyway.
+        self._enforce_exclusion = (
+            os.getenv("AGGREGATOR_ENFORCE_EXCLUSION", "0").strip() == "1"
+        )
+        self._exclusion_wait_seconds = float(
+            os.getenv("AGGREGATOR_EXCLUSION_WAIT_SECONDS", "45") or 45
+        )
         # Tasks seen in registrations — the refresher's poll set.
         self._receipt_context_tasks: set[int] = set()
         self._max_chunks_per_worker = max(1, int(max_chunks_per_worker))
@@ -655,6 +686,64 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         chain-backed receipt-context refresher polls."""
         with self._lock:
             return {int(task_id) for task_id in self._receipt_context_tasks}
+
+    # === S6b enforced exclusion ============================================
+
+    def set_round_exclusion(
+        self,
+        task_id: int,
+        accounts: "list[str] | list[bytes]",
+        *,
+        shard_index: int = 0,
+        known: bool = True,
+    ) -> None:
+        """Publish S6a's on-chain exclusion set for ``(task, shard)``.
+
+        Written by the chain-backed refresher OUTSIDE the service lock: the
+        seed-fixing path reads this cache with a plain dict lookup, because
+        an RPC under ``self._lock`` would serialise the entire data plane.
+
+        ``known=False`` records "the chain has not decided yet", which is
+        NOT the same as an empty exclusion set — the difference decides
+        whether the aggregator waits or folds."""
+        with self._lock:
+            self._round_exclusion[(int(task_id), int(shard_index))] = (
+                bool(known),
+                {_account_key(account) for account in accounts},
+            )
+
+    def _excluded_worker_ids_locked(
+        self, task_id: int, epoch: int, workers: dict[str, RegisteredWorker]
+    ) -> "tuple[bool, set[str]]":
+        """Map the cached chain exclusion onto this round's worker ids.
+
+        Returns ``(known, worker_ids)``. The chain names ACCOUNTS and the
+        data plane names gRPC worker_ids; the join is the registration's
+        ``chain_pubkey``. A worker that registered no chain pubkey can never
+        be matched, so it is never excluded — stated rather than silently
+        tolerated, because it is a real enforcement hole on any deployment
+        that skips pubkey registration.
+
+        Exclusion is per-SHARD on chain, so each worker is looked up under
+        the shard it declared; an all-shards barrier is implicit in reading
+        every participating shard's entry before deciding."""
+        shards = {self._expected_shard_for(record) for record in workers.values()}
+        known = True
+        excluded_accounts: set[bytes] = set()
+        for shard in sorted(shards):
+            entry = self._round_exclusion.get((int(task_id), int(shard)))
+            if entry is None or not entry[0]:
+                known = False  # this shard has not reported — barrier not met
+                continue
+            excluded_accounts |= entry[1]
+        if not excluded_accounts:
+            return known, set()
+        matched: set[str] = set()
+        for worker_id, record in workers.items():
+            pubkey = bytes(getattr(record, "chain_pubkey", b"") or b"")
+            if pubkey and _account_key(pubkey) in excluded_accounts:
+                matched.add(worker_id)
+        return known, matched
 
     def _receipt_fields(
         self,
@@ -1227,13 +1316,46 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 return
             if time.monotonic() - started < deadline:
                 return
+        # S6b — enforced exclusion. Removing a worker from a MASKED aggregate
+        # is not "skip a term in the sum": pairwise masks cancel only over the
+        # exact survivor set, so an excluded worker must become a DROPPED one,
+        # against which every survivor reveals its mask stream. That is the
+        # existing dropout path, and this is the last moment it can be applied
+        # — after the seed is fixed the survivor set is frozen and the reveal
+        # obligations have already been advertised.
+        task_id, _ = key
+        excluded: set[str] = set()
+        if self._enforce_exclusion:
+            known, excluded = self._excluded_worker_ids_locked(task_id, epoch, workers)
+            if not known:
+                # The chain has not published a verdict for every participating
+                # shard yet. Wait — but BOUNDED: an exclusion that never
+                # arrives must degrade to S6a's observe-only behaviour rather
+                # than wedge the round. Liveness beats enforcement here, and
+                # the reward-side consequence (RoundExcluded feeding P4) is
+                # on-chain and applies either way.
+                if started is not None and (
+                    time.monotonic() - started < self._exclusion_wait_seconds
+                ):
+                    return
+                self._ops_report.increment("exclusion_verdict_missing")
+                excluded = set()
+        complete = complete - excluded
         survivors = self._demote_unrecoverable_survivors_locked(
             key, complete, set(workers) - complete, workers=workers
         )
         if survivors != set(workers) and len(survivors) < _minimum_survivors(len(workers)):
             # Below the dropout threshold nothing can be recovered; keep
             # waiting for stragglers rather than fixing a doomed round.
+            #
+            # This ALSO covers mass exclusion: if the robust statistic flags
+            # so many workers that the survivors fall under quorum, the round
+            # stalls instead of folding a 2-worker "aggregate". A statistic
+            # that flags most of the cohort is far likelier to be miscalibrated
+            # than to have caught a majority attack.
             return
+        if excluded:
+            self._ops_report.increment("workers_excluded", len(excluded))
         self._v2_survivors_by_round[key] = survivors
         self._v2_dropped_by_round[key] = set(workers) - survivors
         self._round_seed_by_round[key] = os.urandom(32)
@@ -3162,8 +3284,50 @@ class ReceiptContextRefresher:
                     int(state.get("attempt", 0) or 0),
                     shard_index=int(shard),
                 )
+                self._refresh_exclusion(int(task_id), int(shard), state)
                 updated += 1
         return updated
+
+    def _refresh_exclusion(self, task_id: int, shard: int, state: dict) -> None:
+        """Publish this shard's S6a verdict to the data plane (S6b).
+
+        The verdict only EXISTS from `OpeningsVerified` onward — that is the
+        transition where `close_openings` runs the robust statistic. Reading
+        it earlier would cache a stale previous-round exclusion and apply it
+        to the wrong workers, so anything before that phase is published as
+        `known=False` ("not decided yet"), which makes the aggregator wait
+        rather than fold on stale data."""
+        if not hasattr(self._server, "set_round_exclusion"):
+            return  # pre-S6b servicer
+        decided = str(state.get("phase", "")) in (
+            "OpeningsVerified",
+            "Attesting",
+            "Finalized",
+            "Settled",
+        )
+        if not decided:
+            self._server.set_round_exclusion(
+                task_id, [], shard_index=shard, known=False
+            )
+            return
+        try:
+            accounts = self._chain.get_round_excluded(task_id, shard_index=shard)
+        except Exception as exc:  # noqa: BLE001 - never break the data plane
+            print(
+                json.dumps(
+                    {
+                        "event": "exclusion_poll_error",
+                        "task_id": int(task_id),
+                        "shard_index": int(shard),
+                        "error": str(exc),
+                    }
+                ),
+                flush=True,
+            )
+            return  # leave the previous entry; a missing poll is not a verdict
+        self._server.set_round_exclusion(
+            task_id, list(accounts), shard_index=shard, known=True
+        )
 
     def _run(self) -> None:
         while not self._stop.is_set():

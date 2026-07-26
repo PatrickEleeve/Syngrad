@@ -2,11 +2,25 @@
 
 ## Project Overview
 
-FLChain is a decentralized large-scale compute network that replaces traditional Proof-of-Work's wasteful hash computation with useful Federated Learning training tasks. Miners earn rewards by contributing gradient updates to global model training, verified on-chain through a hybrid FL-PoW + DPoS consensus mechanism.
+FLChain is a decentralized large-scale compute network in which useful Federated
+Learning training — not wasteful hash computation — is what earns block rewards.
+Workers earn by contributing gradient updates to global model training, verified
+on-chain.
+
+**What secures the chain (read this before sizing the security budget).** Chain
+safety comes entirely from DPoS + Aura + GRANDPA. FL-PoW contributes NOTHING to
+block security: it is a proof-of-useful-*contribution* layer that governs reward
+eligibility and slashing, not a Sybil-resistance mechanism. Rewriting history
+costs an attacker stake, not training compute. "FL-PoW" keeps the name for
+continuity with the literature; read it as "verified useful work", never as
+"work that orders blocks".
 
 **Target scenario**: Distributed pre-training of general-purpose large language models (7B–70B parameters) across heterogeneous nodes, where private data never leaves its origin.
 
-**Core thesis**: Every unit of compute spent on consensus should produce real ML value. Block production (DPoS) is decoupled from compute verification (FL-PoW) so the chain stays fast while training stays useful.
+**Core thesis**: Compute spent to earn rewards should produce real ML value. Block
+production (DPoS) is decoupled from compute verification (FL-PoW) so the chain
+stays fast while training stays useful — and so that a training outage degrades
+rewards, never liveness.
 
 **Cryptographic foundation**: The verification layer is built on a Verifiable Secret Sharing (VSS) scheme over rings, based on Integer Commitments over Groups of Unknown Order. This approach is adapted from *"A Proof System for Rings"* (Chen, Guo, Liu — NYU Shanghai Capstone, Fall 2025, supervised by Mingyuan Wang). The key insight is that by proving input validity (range + modular consistency) via VSS *before* computation begins, the subsequent MPC/aggregation protocol only needs semi-honest security — dramatically reducing overhead. Gradients are committed as integers in an RSA group (no finite-field encoding overhead), and Σ-protocol NIZKs prove norm bounds and shard consistency natively over rings.
 

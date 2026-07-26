@@ -50,12 +50,15 @@ def _v2_update(length: int = 8) -> dict:
     }
 
 
-def _commit(client: InMemoryChainClient, worker_id: str, epoch: int) -> None:
+def _commit(
+    client: InMemoryChainClient, worker_id: str, epoch: int, shard_index: int = 0
+) -> None:
     client.submit_commitment(
         0,
         {
             "worker_id": worker_id,
             "epoch": epoch,
+            "shard_index": shard_index,
             "vector_meta": {"vector_len": 8, "chunk_count": 1},
         },
     )
@@ -68,7 +71,12 @@ def _setup(tmp_path):
     anchor = _Anchor()
     store = LocalDirObjectStore(tmp_path)
     leader = RoundLeader(
-        client, 0, anchor=anchor, store=store, checkpoint_model="demo"
+        client,
+        0,
+        anchor=anchor,
+        store=store,
+        checkpoint_model="demo",
+        commit_grace_seconds=0.0,
     )
     return client, anchor, store, leader
 
@@ -82,8 +90,12 @@ def test_leader_closes_the_full_round_without_the_experiment_driver(tmp_path):
     _commit(client, WORKER, epoch)
     client.crank_round(0)
 
-    assert leader.run_once() is None  # aggregation not finished yet
-    anchor.ready = True
+    # S6b ordering: commits close on the COMMITTER SET going quiescent, NOT
+    # on the aggregator's fold. The chain therefore reaches OpeningsVerified
+    # — where close_openings computes the S6a exclusion — while the data
+    # plane is still running, which is the whole point: an exclusion the
+    # aggregator learns after it folded is useless.
+    assert anchor.ready is False
     assert leader.run_once()["event"] == "leader_commits_closed"
     assert leader.run_once()["event"] == "leader_seed_finalized"
     assert leader.run_once() is None  # nobody opened: never close empty
@@ -95,6 +107,11 @@ def test_leader_closes_the_full_round_without_the_experiment_driver(tmp_path):
     closed = leader.run_once()
     assert closed["event"] == "leader_openings_closed"
     assert closed["dropped"] == []  # everyone expected has opened: no grace
+
+    # The anchor gate did not vanish — it moved to _propose, where the
+    # proposal actually binds the aggregator's transcript hash.
+    assert leader.run_once() is None  # aggregation not finished yet
+    anchor.ready = True
 
     proposed = leader.run_once()
     assert proposed["event"] == "leader_proposed"
@@ -171,6 +188,7 @@ def test_leader_drops_laggards_only_after_the_grace_window(tmp_path):
         anchor=anchor,
         store=store,
         openings_grace_seconds=60.0,
+        commit_grace_seconds=0.0,
         clock=lambda: now[0],
     )
     epoch = client.get_task_epoch(0)
@@ -246,7 +264,12 @@ def test_restarted_leader_recovers_previous_delta_from_its_store(tmp_path):
     anchor.rounds_aggregated = 2
     anchor.accumulated_delta = [0.75, -0.25]
     restarted = RoundLeader(
-        client, 0, anchor=anchor, store=store, checkpoint_model="demo"
+        client,
+        0,
+        anchor=anchor,
+        store=store,
+        checkpoint_model="demo",
+        commit_grace_seconds=0.0,
     )
     epoch = client.get_task_epoch(0)
     _commit(client, WORKER, epoch)
@@ -276,6 +299,7 @@ def test_leader_writes_ops_metrics(tmp_path):
         anchor=anchor,
         store=store,
         openings_grace_seconds=30.0,
+        commit_grace_seconds=0.0,
         clock=lambda: now[0],
         ops_report=OpsReportWriter(report_path, "leader"),
     )
@@ -305,7 +329,7 @@ def test_leader_without_store_proposes_with_zero_manifest(tmp_path):
     client.bond_aggregator()
     anchor = _Anchor()
     anchor.ready = True
-    leader = RoundLeader(client, 0, anchor=anchor, store=None)
+    leader = RoundLeader(client, 0, anchor=anchor, store=None, commit_grace_seconds=0.0)
     epoch = client.get_task_epoch(0)
     _commit(client, WORKER, epoch)
     client.crank_round(0)
@@ -340,10 +364,13 @@ def test_leader_and_verifier_close_a_round_on_a_nonzero_shard(tmp_path):
         store=store,
         checkpoint_model="demo",
         openings_grace_seconds=0.0,
+        commit_grace_seconds=0.0,
         shard_index=1,
     )
     epoch = client.get_task_epoch(0)
-    _commit(client, WORKER, epoch)
+    # The commitment must live on SHARD 1 — spec 21 scopes a shard round's
+    # participants by shard_index, and the commit gate now checks that set.
+    _commit(client, WORKER, epoch, shard_index=1)
     client.crank_round(0, shard_index=1)
     anchor.ready = True
 
@@ -397,3 +424,102 @@ def test_leader_and_verifier_close_a_round_on_a_nonzero_shard(tmp_path):
     assert (0, 0, round_id) not in client.round_outcomes
     # The shard verifier's loss report lands under the shard round's key.
     assert client.round_loss_reports[(0, 1, round_id)] == {"in-memory-verifier": 17}
+
+
+# --------------------------------------------------------------------------
+# S6b-1: the Open-phase commit-quiescence gate
+# --------------------------------------------------------------------------
+
+
+def _clock_leader(client, anchor, store, clock, **kwargs):
+    return RoundLeader(
+        client,
+        0,
+        anchor=anchor,
+        store=store,
+        checkpoint_model="demo",
+        clock=clock,
+        **kwargs,
+    )
+
+
+def test_commit_window_stays_open_while_committers_keep_arriving(tmp_path):
+    """Quiescence, not a fixed timer: each new committer restarts the window.
+
+    The old gate waited on the aggregator's fold, which incidentally gave
+    stragglers time. Replacing it with a plain deadline would have closed the
+    window on slow workers; the gate must track the committer COUNT."""
+    client, anchor, store, _ = _setup(tmp_path)
+    now = [1000.0]
+    leader = _clock_leader(
+        client,
+        anchor,
+        store,
+        lambda: now[0],
+        commit_grace_seconds=10.0,
+        commit_deadline_seconds=1_000.0,
+    )
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    client.crank_round(0)
+
+    assert leader.run_once() is None  # window just opened
+    now[0] += 9.0
+    assert leader.run_once() is None  # 9s < 10s grace
+
+    # A second worker commits at t+9: the window must RESTART, not fire at
+    # t+10 on a set that is still growing.
+    _commit(client, "worker-2", epoch)
+    assert leader.run_once() is None
+    now[0] += 9.0
+    assert leader.run_once() is None  # only 9s since the restart
+
+    now[0] += 2.0
+    event = leader.run_once()
+    assert event["event"] == "leader_commits_closed"
+    assert event["committers"] == 2
+    assert event["reason"] == "quiescent"
+
+
+def test_commit_window_closes_at_the_hard_deadline(tmp_path):
+    """One worker that commits and then never stops the count from being
+    'new' must not stall the round forever — the cap fires and is metered."""
+    client, anchor, store, _ = _setup(tmp_path)
+    now = [500.0]
+    leader = _clock_leader(
+        client,
+        anchor,
+        store,
+        lambda: now[0],
+        commit_grace_seconds=1_000.0,  # never quiesces inside the cap
+        commit_deadline_seconds=30.0,
+    )
+    epoch = client.get_task_epoch(0)
+    _commit(client, WORKER, epoch)
+    client.crank_round(0)
+
+    assert leader.run_once() is None
+    now[0] += 31.0
+    event = leader.run_once()
+    assert event["event"] == "leader_commits_closed"
+    assert event["reason"] == "deadline"
+
+
+def test_commit_window_never_closes_on_an_empty_committer_set(tmp_path):
+    """Closing an empty round walks the phase machine into a close_openings
+    that can never fire (never close a round nobody opened)."""
+    client, anchor, store, _ = _setup(tmp_path)
+    now = [0.0]
+    leader = _clock_leader(
+        client,
+        anchor,
+        store,
+        lambda: now[0],
+        commit_grace_seconds=0.0,
+        commit_deadline_seconds=0.0,
+    )
+    client.crank_round(0)  # round open, nobody committed
+
+    now[0] += 10_000.0
+    assert leader.run_once() is None
+    assert client.get_round(0)["phase"] == "Open"

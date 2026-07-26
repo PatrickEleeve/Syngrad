@@ -397,6 +397,30 @@ class InMemoryChainClient:
         state["phase"] = "OpeningsVerified"
         return "openings_verified"
 
+    def set_round_excluded(
+        self, task_id: int, accounts: list[str], *, shard_index: int = 0
+    ) -> None:
+        """Test hook: stand in for S6a's on-chain robust statistic.
+
+        The real exclusion is computed inside `close_openings` by the
+        aggregation pallet's median/MAD pass over the opened coordinates.
+        Reimplementing that here would be a SECOND implementation of a
+        consensus rule that could drift from the Rust one, so the in-memory
+        double takes the verdict as an input instead — it exercises the
+        data-plane REACTION to an exclusion, never the decision itself."""
+        state = self.rounds.get((int(task_id), int(shard_index)))
+        if state is None:
+            raise ValueError(f"no round exists for task {task_id}")
+        state["excluded"] = [str(account) for account in accounts]
+
+    def get_round_excluded(self, task_id: int, *, shard_index: int = 0) -> list[str]:
+        """Accounts S6a flagged for the shard's current round. `[]` covers
+        both ABSENT (cohort too small to score) and EMPTY (nobody flagged)."""
+        state = self.rounds.get((int(task_id), int(shard_index)))
+        if state is None:
+            return []
+        return list(state.get("excluded", []))
+
     def propose_aggregate(
         self,
         task_id: int,
@@ -1558,6 +1582,19 @@ class SubstrateRPCClient:
         Empty before `OpeningsVerified` (and for legacy V2.0 rounds)."""
         stored = self._query_value(
             "Aggregation", "RoundParticipants", [task_id, int(shard_index)]
+        )
+        return [str(account) for account in (stored or [])]
+
+    def get_round_excluded(self, task_id: int, *, shard_index: int = 0) -> list[str]:
+        """Accounts the S6a robust statistic flagged for the shard's current
+        round (`Aggregation.RoundExcluded`), written by `close_openings`.
+
+        ABSENT and EMPTY mean different things and this returns `[]` for
+        both — callers that need the distinction must check the round phase.
+        An absent entry means the cohort was too small to score (median/MAD
+        are not estimators on 2-4 samples), NOT that everyone is clean."""
+        stored = self._query_value(
+            "Aggregation", "RoundExcluded", [task_id, int(shard_index)]
         )
         return [str(account) for account in (stored or [])]
 
