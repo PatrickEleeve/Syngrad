@@ -73,6 +73,33 @@ does not compose like a Gaussian mechanism.
 does not. Chain safety is entirely DPoS + Aura + GRANDPA; rewriting history
 costs stake, not training compute.
 
+### Cross-hardware ε calibration: the flags the docstring already promised
+
+`calibrate_audit_epsilon.py` told operators to run `--emit-reveals` on
+worker hardware and `--audit-reveals` on verifier hardware. Neither flag
+existed — and that split is the tooling for the one measurement
+`FLPOW_SECURITY.md` §0 names as a production prerequisite. Implemented:
+`emit()` trains honest rounds and writes a self-contained bundle (states,
+optimizer states, the exact batch records, hyper-parameter preimage);
+`audit()` re-executes it wherever it is invoked. `measure()` is now just
+`audit(emit(...))`, so the single-machine path is unchanged.
+
+Two things that would silently corrupt a fleet measurement are handled and
+tested. The record encoder is STRUCTURAL — demo/mnist loaders yield dicts
+of tensors, others yield tuples, and the first attempt assumed
+`(features, label)` and crashed — and preserves dtype, because
+re-materialising a float32 tensor as float64 changes the arithmetic and
+would be measured as hardware spread. And the report derives
+`single_machine` by comparing host fingerprints (platform, processor, torch
+build, thread count) rather than trusting the operator, so a bundle audited
+where it was emitted cannot be mistaken for the fleet number.
+
+`PRODUCTION_READINESS.md` A4 was stale — it still described the FL-PoW
+verification gap as "open, the largest remaining mainnet blocker" after the
+whole train had shipped. Rewritten to what is actually closed, with the four
+things that are NOT closed listed explicitly, and fleet ε calibration
+promoted to its own launch-blocker entry (B4) with the exact commands.
+
 
 ### FL-PoW Layer 4 complete: S6a, P4, P3 (spec 27)
 

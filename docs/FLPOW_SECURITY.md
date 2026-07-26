@@ -795,8 +795,10 @@ State these plainly; they do not go away.
    derivation. See docs/TOKENOMICS.md §5.
 9. **ε is calibrated in-process only.** Zero honest false positives on one
    machine bounds the encode/restore path, not the fleet's floating-point
-   spread. Until the harness is run across heterogeneous hardware, item 5
-   above is unquantified rather than merely present.
+   spread. The cross-hardware harness exists
+   (`--emit-reveals` / `--audit-reveals`); until someone RUNS it on
+   heterogeneous hardware, item 5 above is unquantified rather than merely
+   present.
 
 ---
 
