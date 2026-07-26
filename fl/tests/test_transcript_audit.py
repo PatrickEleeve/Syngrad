@@ -482,3 +482,115 @@ def test_calibration_measures_a_zero_false_positive_rate_in_process():
     # The shipped default must not be BELOW what the measurement recommends,
     # or honest workers fail audits the moment they hit the observed spread.
     assert report["current_default_epsilon"] >= report["recommended_epsilon"]
+
+
+# --------------------------------------------------------------------------
+# T1 privacy budget (S7): the audit reveal is bounded, and the bound is the
+# REAL quantity — audited_steps x batch_size, not the legacy "<= 64 records"
+# that the doc used to promise while the code revealed three times as many.
+# --------------------------------------------------------------------------
+
+
+def test_an_over_budget_reveal_fails_the_audit():
+    """Over-disclosure cannot be undone — the records are already out. What
+    the check buys is that a worker ignoring the cap FAILS its audit rather
+    than leaking more than the tier promised for free."""
+    from flchain_fl.transcript_audit import (
+        FINDING_REVEAL_TOO_LARGE,
+        MAX_AUDIT_RECORDS_PER_ROUND,
+        TranscriptAuditor,
+    )
+
+    over = MAX_AUDIT_RECORDS_PER_ROUND + 1
+    reveal = {
+        "transcript": {
+            "seed": "00" * 32,
+            "model_root": "11" * 32,
+            "transcript_root": "22" * 32,
+            "dataset_salt": "33" * 16,
+            "hyper_params": {"batch_size": over},
+            "n_records": 10_000,
+            "steps": [
+                {
+                    "index": 0,
+                    "batch": [{"index": i, "record": b"x", "path": []} for i in range(over)],
+                }
+            ],
+        }
+    }
+    auditor = TranscriptAuditor(chain=None)
+    result = auditor.audit(
+        task_id=1, worker="w", epoch=1, shard_index=0, reveal=reveal, steps=[0]
+    )
+    assert result.passed is False
+    assert [f.kind for f in result.findings] == [FINDING_REVEAL_TOO_LARGE]
+
+
+def test_the_budget_is_checked_before_anything_consumes_the_batch():
+    """Ordering matters: the budget check must precede check 0, or a reveal
+    with no dataset commitment would be reported as merely unauditable while
+    its over-disclosure went unrecorded."""
+    from flchain_fl.transcript_audit import (
+        FINDING_NO_DATASET_COMMITMENT,
+        FINDING_REVEAL_TOO_LARGE,
+        MAX_AUDIT_RECORDS_PER_ROUND,
+        TranscriptAuditor,
+    )
+
+    over = MAX_AUDIT_RECORDS_PER_ROUND + 1
+    reveal = {
+        "transcript": {
+            "seed": "00" * 32,
+            "model_root": "11" * 32,
+            "transcript_root": "22" * 32,
+            "dataset_salt": "33" * 16,
+            "hyper_params": {"batch_size": over},
+            "n_records": 10_000,
+            "steps": [
+                {
+                    "index": 0,
+                    "batch": [{"index": i, "record": b"x", "path": []} for i in range(over)],
+                }
+            ],
+        }
+    }
+    # chain=None makes the dataset commitment unresolvable, so check 0 would
+    # also fail — the budget finding must be the one that fires.
+    result = TranscriptAuditor(chain=None).audit(
+        task_id=1, worker="w", epoch=1, shard_index=0, reveal=reveal, steps=[0]
+    )
+    kinds = [f.kind for f in result.findings]
+    assert FINDING_REVEAL_TOO_LARGE in kinds
+    assert FINDING_NO_DATASET_COMMITMENT not in kinds
+
+
+def test_a_reveal_inside_the_budget_is_not_flagged_for_size():
+    from flchain_fl.transcript_audit import (
+        FINDING_REVEAL_TOO_LARGE,
+        MAX_AUDIT_RECORDS_PER_ROUND,
+        TranscriptAuditor,
+    )
+
+    reveal = {
+        "transcript": {
+            "seed": "00" * 32,
+            "model_root": "11" * 32,
+            "transcript_root": "22" * 32,
+            "dataset_salt": "33" * 16,
+            "hyper_params": {"batch_size": 8},
+            "n_records": 10_000,
+            "steps": [
+                {
+                    "index": 0,
+                    "batch": [
+                        {"index": i, "record": b"x", "path": []}
+                        for i in range(MAX_AUDIT_RECORDS_PER_ROUND)
+                    ],
+                }
+            ],
+        }
+    }
+    result = TranscriptAuditor(chain=None).audit(
+        task_id=1, worker="w", epoch=1, shard_index=0, reveal=reveal, steps=[0]
+    )
+    assert FINDING_REVEAL_TOO_LARGE not in [f.kind for f in result.findings]

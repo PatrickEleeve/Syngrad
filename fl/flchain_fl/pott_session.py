@@ -29,6 +29,7 @@ from typing import Any, Sequence
 
 from .pott import (
     DEFAULT_SCALE_LOG2,
+    MAX_AUDIT_RECORDS_PER_ROUND,
     RoundStateStore,
     TranscriptRecorder,
     TranscriptStateStore,
@@ -330,6 +331,22 @@ class PottSession:
             raise LookupError(
                 "the retained transcript carries no hyperparameter preimage, so "
                 "the audited batch composition cannot be proven"
+            )
+
+        # T1 privacy budget (S7). This is the ONLY point at which the leak
+        # can be prevented — after publication the records are out and the
+        # auditor's matching check can merely make over-disclosure count as a
+        # failed audit. Refusing here surfaces a misconfiguration (too many
+        # audited steps, or a batch far larger than the tier was sized for)
+        # as a loud error at reveal time rather than as a quiet, permanent
+        # privacy regression that nobody notices.
+        disclosed = len(steps) * batch_size
+        if disclosed > MAX_AUDIT_RECORDS_PER_ROUND:
+            raise ValueError(
+                f"audit reveal would disclose {disclosed} raw records "
+                f"({len(steps)} steps x batch {batch_size}), over the T1 "
+                f"budget of {MAX_AUDIT_RECORDS_PER_ROUND}; lower "
+                "AuditedStepsPerRound or the training batch size"
             )
 
         revealed: list[dict[str, Any]] = []

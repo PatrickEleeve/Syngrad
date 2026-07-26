@@ -45,6 +45,7 @@ from typing import Any, Sequence
 
 from .pott import (
     DEFAULT_SCALE_LOG2,
+    MAX_AUDIT_RECORDS_PER_ROUND,
     dataset_leaf,
     derive_batch_indices,
     hyper_hash,
@@ -55,6 +56,7 @@ from .pott import (
 )
 
 __all__ = [
+    "MAX_AUDIT_RECORDS_PER_ROUND",
     "AuditFinding",
     "TranscriptAuditor",
     "TranscriptAuditResult",
@@ -76,6 +78,9 @@ FINDING_BATCH_MISMATCH = "batch_indices_mismatch"
 FINDING_STEP_MISMATCH = "reexecution_mismatch"
 FINDING_MISSING_STEP = "missing_audited_step"
 FINDING_NOT_REEXECUTABLE = "not_reexecutable"
+FINDING_REVEAL_TOO_LARGE = "reveal_exceeds_privacy_budget"
+
+
 
 
 def default_epsilon(scale_log2: int = DEFAULT_SCALE_LOG2) -> float:
@@ -197,10 +202,24 @@ class TranscriptAuditor:
             hyper_params = dict(payload["hyper_params"])
             n_records = int(payload["n_records"])
             revealed = {int(entry["index"]): entry for entry in payload["steps"]}
+            disclosed = sum(len(entry.get("batch") or []) for entry in payload["steps"])
         except (KeyError, TypeError, ValueError) as exc:
             return TranscriptAuditResult(
                 False, 0, [AuditFinding(FINDING_MALFORMED, detail=str(exc)[:120])]
             )
+
+        # --- check 0a: the reveal stays inside the T1 privacy budget ------
+        # Checked BEFORE anything else that consumes the batch: a reveal that
+        # over-discloses has already leaked, and the only remaining lever is
+        # to make it count as a failed audit rather than a free one.
+        if disclosed > MAX_AUDIT_RECORDS_PER_ROUND:
+            findings.append(
+                AuditFinding(
+                    FINDING_REVEAL_TOO_LARGE,
+                    detail=f"{disclosed} > {MAX_AUDIT_RECORDS_PER_ROUND}",
+                )
+            )
+            return TranscriptAuditResult(False, 0, findings)
 
         # --- check 0: the dataset commitment comes from the CHAIN --------
         committed = self._chain_data_root(task_id, worker, epoch)

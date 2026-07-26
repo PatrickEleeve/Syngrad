@@ -320,6 +320,15 @@ services:
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
       AGGREGATOR_SHARDS: ${AGGREGATOR_SHARDS:-0}
       AGGREGATOR_RECEIPT_CONTEXT: ${AGGREGATOR_RECEIPT_CONTEXT:-1}
+      # S6b enforced exclusion. OFF by default: it needs the chain-backed
+      # refresher above (CHAIN_RPC_URL + AGGREGATOR_RECEIPT_CONTEXT=1) to
+      # publish S6a verdicts, and without them every round reads as "verdict
+      # missing" and simply waits the timeout before folding anyway.
+      # With it on, a flagged worker is treated as DROPPED — survivors reveal
+      # their pairwise mask streams against it — so its vector is masked out
+      # of the fold instead of merely being named on chain.
+      AGGREGATOR_ENFORCE_EXCLUSION: ${AGGREGATOR_ENFORCE_EXCLUSION:-0}
+      AGGREGATOR_EXCLUSION_WAIT_SECONDS: ${AGGREGATOR_EXCLUSION_WAIT_SECONDS:-45}
       # Accumulated V2 global-model state, persisted after every fold so an
       # aggregator restart does not reset the federation's model. Defaults
       # onto the checkpoint-data volume (survives container recreation).

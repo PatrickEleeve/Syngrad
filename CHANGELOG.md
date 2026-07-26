@@ -6,6 +6,74 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### S6b + S7: enforced exclusion and explicit privacy tiers (spec 28)
+
+**S6b — flagged workers actually leave the aggregate.** S6a published who
+the robust statistic flagged; they still folded in. The blocker was never
+the filter, it was the ordering, and the reason is worth stating: the
+aggregate is a sum of MASKED vectors, and pairwise masks cancel only over
+the exact survivor set. Dropping a term leaves the excluded worker's masks
+uncancelled and corrupts every coordinate. Exclusion therefore had to be a
+RETROACTIVE DROP, reusing the dropout reveal protocol — and a drop can only
+be applied while the round is still assembling, before the sketch seed is
+fixed. The old `Open`-phase gate waited on the aggregator's FOLD before
+closing commits, so the verdict was always one full phase too late to act
+on. All four unblock conditions resolved:
+
+1. The seed wait drives `chain_openings.poll()` on every idle iteration.
+   Without it the last worker to upload parks waiting for a seed the
+   aggregator withholds pending an exclusion the chain cannot compute
+   without that worker's openings — a three-way deadlock only it can break.
+2. The `Open` gate became commit-QUIESCENCE (close once the committer set
+   stops growing, hard cap so one absent worker cannot stall forever; never
+   close an empty set). The anchor-readiness check moved to `_propose`,
+   where the requirement actually is — and which fixed a latent bug:
+   `_propose` used to fall back to a ZERO transcript hash on an unready
+   anchor and publish an aggregate the data plane had not produced.
+3. Exclusion is cached per `(task, shard)` with an all-shards barrier, fed
+   by the existing chain refresher OUTSIDE the service lock — an RPC under
+   that lock serialises the whole data plane. ABSENT and EMPTY are kept
+   distinct: "not scored yet" waits, "scored, nobody flagged" folds.
+   Collapsing them folds every round unexcluded.
+4. The drain stays inside its armed watchdog window.
+
+Bounded at every edge. A verdict that never arrives degrades to observe-only
+and meters `exclusion_verdict_missing` rather than wedging the round; the
+on-chain reward consequence applies either way. Mass exclusion below the
+dropout quorum stalls instead of folding a rump — a statistic flagging most
+of the cohort is likelier miscalibrated than correct. Enforcement is opt-in
+(`AGGREGATOR_ENFORCE_EXCLUSION`). Two enforcement holes found while wiring
+and pinned by tests: the chain names ss58 accounts while registrations carry
+raw pubkeys (a string compare would have matched nothing while looking
+wired up), and a worker registering no chain pubkey can never be excluded.
+
+**S7 — the trilemma choice is now an explicit field.** `PrivacyTier` on the
+task, readable by workers before they join. `create_task` REJECTS T2
+(enclave) and T3 (zero-knowledge) rather than accepting them and running
+them as T1: a creator who believes no raw record leaves their silo, on a
+chain whose audit path reveals records exactly as it does for T1, is worse
+off than one who was told no. Both tiers stay in the type so the roadmap is
+legible; P6 is now scoped to the verifiers alone.
+
+**The T1 leak is bounded — and the documented bound was wrong.** Both
+`PRIVACY.md` and `FLPOW_SECURITY.md` promised "≤ 64 records per audit" by
+reusing the legacy `AUDIT_SAMPLE_SIZE`. The deployed audit reveals
+`AuditedStepsPerRound × batch_size` records — 192 at `m = 3` and batch 64,
+three times the claim. It cannot be sampled down: check 4 re-executes an
+optimizer step and needs the WHOLE batch that produced it. So the real
+quantity is bounded instead: `MAX_AUDIT_RECORDS_PER_ROUND = 256`, checked in
+two places doing different jobs — the worker refuses to BUILD an over-budget
+reveal (the only point where the leak can be prevented), and the auditor
+REJECTS one (so ignoring the cap fails the audit rather than leaking for
+free). `PRIVACY.md` now carries the real number and says plainly what is
+still missing: the disclosure is not folded into the RDP accountant, and it
+does not compose like a Gaussian mechanism.
+
+**S9** — `CLAUDE.md` still opened by implying training secures the chain. It
+does not. Chain safety is entirely DPoS + Aura + GRANDPA; rewriting history
+costs stake, not training compute.
+
+
 ### FL-PoW Layer 4 complete: S6a, P4, P3 (spec 27)
 
 Closes every phase of the docs/FLPOW_SECURITY.md remediation train except

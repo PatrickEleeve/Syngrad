@@ -95,6 +95,43 @@ pub enum TaskProfile {
     ModelParallelExperimental,
 }
 
+/// S7 privacy tiers (docs/FLPOW_SECURITY.md S7). The trilemma —
+/// verifiability vs privacy vs cost — has no universally right answer, so
+/// the task creator picks a point on it and workers see the choice before
+/// they join. The chain enforces what each tier structurally requires.
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    RuntimeDebug,
+    TypeInfo,
+    MaxEncodedLen,
+    Default,
+)]
+pub enum PrivacyTier {
+    /// T1 — the deployed tier. An audit reveals at most
+    /// `MAX_AUDIT_SAMPLE_RECORDS` pre-committed records to the sampled
+    /// committee. Cheap (~0.6% overhead), and the leak is bounded, bound to
+    /// a pre-commitment, and DP-accounted (docs/PRIVACY.md).
+    #[default]
+    SpotCheck,
+    /// T2 — re-execution inside a TEE at the data holder; only the verdict
+    /// and an attestation quote leave the silo. NOT IMPLEMENTED: the chain
+    /// has no attestation verifier, so `create_task` REJECTS this tier
+    /// rather than accepting a task whose privacy promise nothing enforces.
+    Enclave,
+    /// T3 — a zero-knowledge proof of step execution. No raw data leaves and
+    /// no hardware trust. Infeasible at 7B today; rejected at creation for
+    /// the same reason as T2, and tracked as the long-term target.
+    ZeroKnowledge,
+}
+
 /// M3 parameter-admission floor/caps for V2 sketch configs (see
 /// docs/V2_DESIGN.md, "Sketch parameter admission"): with `d =
 /// min(sketch_dim, vector_len)` uniformly derived opened coordinates, an
@@ -161,6 +198,11 @@ pub struct TrainingTaskData<Name, Primes> {
     /// M6 (spec 15): data-plane profile — trailing SCALE append, defaults
     /// to [`TaskProfile::HorizontalAdapterFL`].
     pub task_profile: TaskProfile,
+    /// S7: the privacy tier the creator chose for this task. Makes the
+    /// verification/privacy trade-off an EXPLICIT, workers-see-it-before-
+    /// joining field instead of an unstated property of the deployment.
+    /// Trailing SCALE append; defaults to [`PrivacyTier::SpotCheck`].
+    pub privacy_tier: PrivacyTier,
 }
 
 #[derive(

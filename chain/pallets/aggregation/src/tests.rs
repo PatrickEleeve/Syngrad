@@ -212,6 +212,7 @@ fn task_params(
             VerificationProfile::V1Norm => None,
         },
         expected_round_cost: 0,
+        privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
     }
 }
 

@@ -259,7 +259,12 @@ pub const MIN_TRAIN_STEPS: u32 = 50;                // Minimum k (adaptive)
 pub const MAX_TRAIN_STEPS: u32 = 500;               // Upper bound for k
 pub const AUDIT_PROBABILITY: f64 = 0.25;            // 25% (raised in S8: P2b made
                                                     // an audit cost ~0.6% of a round)
-pub const AUDIT_SAMPLE_SIZE: usize = 64;            // Data points to re-check
+// SUPERSEDED by P2b/S7. The real T1 leak is `AuditedStepsPerRound *
+// batch_size` records per audited round (~192 deployed), NOT 64 — check 4
+// re-executes a step and needs the WHOLE batch that produced it, so it
+// cannot be sampled down. The enforced bound is
+// `pott.MAX_AUDIT_RECORDS_PER_ROUND = 256`; see docs/PRIVACY.md.
+pub const AUDIT_SAMPLE_SIZE: usize = 64;            // (superseded, unused)
 // SUPERSEDED by P2b. The audit no longer compares gradient statistics by
 // cosine similarity — it re-executes `AuditedStepsPerRound` steps of the
 // worker's committed transcript and compares the recomputed parameter

@@ -7,8 +7,8 @@ use frame_support::{
 use sp_runtime::BuildStorage;
 
 use crate::{
-    CreateTaskParams, ModelSpec, SketchConfig, TaskStatus, TrainingTask, VerificationProfile,
-    WorkerCapabilityData, assign_shards,
+    CreateTaskParams, ModelSpec, PrivacyTier, SketchConfig, TaskStatus, TrainingTask,
+    VerificationProfile, WorkerCapabilityData, assign_shards,
 };
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -109,6 +109,7 @@ fn scheduler_assigns_every_shard() {
         verification_profile: VerificationProfile::V1Norm,
         sketch_config: None,
         expected_round_cost: 0,
+        privacy_tier: PrivacyTier::SpotCheck,
     };
     let workers = vec![
         WorkerCapabilityData {
@@ -169,6 +170,7 @@ fn pallet_registers_workers_and_assigns_tasks() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -200,6 +202,7 @@ fn pallet_accepts_v2_sketch_tasks_with_complete_config() {
                 verification_profile: VerificationProfile::V2Sketch,
                 sketch_config: Some(v2_sketch_config()),
                 expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -233,6 +236,7 @@ fn pallet_rejects_v2_sketch_tasks_without_config() {
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: None,
                     expected_round_cost: 0,
+                    privacy_tier: PrivacyTier::SpotCheck,
                 },
                 BUDGET,
             ),
@@ -333,6 +337,7 @@ fn pallet_completes_task() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -374,6 +379,7 @@ fn auto_assign_pending_tasks_assigns_and_records_epoch() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -429,6 +435,7 @@ fn auto_assign_skips_already_assigned_tasks() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -449,6 +456,7 @@ fn auto_assign_skips_already_assigned_tasks() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -480,6 +488,7 @@ fn auto_assign_does_nothing_with_no_workers() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -525,6 +534,7 @@ fn epoch_observer_processes_only_one_indexed_task() {
                     verification_profile: VerificationProfile::V1Norm,
                     sketch_config: None,
                     expected_round_cost: 0,
+                    privacy_tier: PrivacyTier::SpotCheck,
                 },
                 BUDGET,
             ));
@@ -584,6 +594,7 @@ fn epoch_observer_uses_epoch_index_only() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -601,6 +612,7 @@ fn epoch_observer_uses_epoch_index_only() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -644,6 +656,7 @@ fn advance_task_epoch_unchecked_requires_assigned_state() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -800,6 +813,7 @@ fn default_task_params(
         verification_profile: VerificationProfile::V1Norm,
         sketch_config: None,
         expected_round_cost: 0,
+        privacy_tier: PrivacyTier::SpotCheck,
     }
 }
 
@@ -958,6 +972,7 @@ fn pallet_rejects_weak_v2_sketch_parameters() {
                         verification_profile: VerificationProfile::V2Sketch,
                         sketch_config: Some(config),
                         expected_round_cost: 0,
+                        privacy_tier: PrivacyTier::SpotCheck,
                     },
                     BUDGET,
                 ),
@@ -1557,4 +1572,42 @@ fn economic_constants_match_the_live_parameters() {
         1_000,
         "must equal SlashReason::AuditFailure::base_bps() (10%)",
     );
+}
+
+// --- S7: privacy tiers ---------------------------------------------------
+
+#[test]
+fn a_task_declaring_an_unenforceable_privacy_tier_is_refused() {
+    // T2 promises no raw record leaves the silo; T3 promises that plus no
+    // hardware trust. This chain has neither an attestation verifier nor a
+    // ZK step verifier, so it can keep neither promise. Accepting the task
+    // and running it as T1 anyway would be strictly worse than rejecting:
+    // the creator would believe their data never leaves while the audit path
+    // reveals records exactly as it does for T1.
+    new_test_ext().execute_with(|| {
+        for tier in [PrivacyTier::Enclave, PrivacyTier::ZeroKnowledge] {
+            let mut params = default_task_params(1);
+            params.privacy_tier = tier;
+            assert_noop!(
+                TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params, BUDGET),
+                crate::Error::<Test>::PrivacyTierUnsupported
+            );
+        }
+    });
+}
+
+#[test]
+fn the_default_tier_is_spot_check_and_is_stored_on_the_task() {
+    // Workers must be able to read the tier BEFORE joining — that is the
+    // entire point of making the trilemma choice an explicit field rather
+    // than an unstated property of the deployment.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+        let task = TaskRegistry::tasks(0).expect("task stored");
+        assert_eq!(task.privacy_tier, PrivacyTier::SpotCheck);
+    });
 }

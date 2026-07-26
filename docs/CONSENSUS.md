@@ -332,7 +332,9 @@ pub const MAX_TRAIN_STEPS:        u32  = 500;       // Adaptive k upper bound
 pub const AUDIT_PROBABILITY:      f64  = 0.25;      // 25% (raised in S8; an
                                                     // audit costs ~0.6% of a
                                                     // round since P2b)
-pub const AUDIT_SAMPLE_SIZE:      usize= 64;        // Data points for re-check
+// SUPERSEDED: the real T1 reveal is AuditedStepsPerRound * batch_size
+// records (~192), bounded by pott.MAX_AUDIT_RECORDS_PER_ROUND = 256.
+pub const AUDIT_SAMPLE_SIZE:      usize= 64;        // (superseded, unused)
 // SUPERSEDED by P2b. The audit no longer compares gradient statistics by
 // cosine similarity — it re-executes `AuditedStepsPerRound` (3) of the
 // worker's committed transcript steps and compares the recomputed parameter

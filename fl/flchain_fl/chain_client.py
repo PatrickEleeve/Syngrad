@@ -955,6 +955,8 @@ class SubstrateRPCClient:
         min_worker_stake: int = 1_000,
         reward_budget: int = 10_000,
         task_profile: str = "HorizontalAdapterFL",
+        expected_round_cost: int = 0,
+        privacy_tier: str = "SpotCheck",
     ) -> str:
         existing = self._query_value("TaskRegistry", "Tasks", [task_id])
         if existing is not None:
@@ -998,6 +1000,16 @@ class SubstrateRPCClient:
                     # carries a SEPARATE privacy claim (activations cross
                     # nodes) — see docs/THREAT_MODEL.md.
                     "task_profile": _task_profile_value(task_profile),
+                    # S8: declared compute cost of one honest round, in bond
+                    # units. `0` means unpriced and is accepted only where
+                    # genesis sets AllowUnpricedTasks (dev/testnet); a
+                    # production node REJECTS it. Every field of
+                    # CreateTaskParams must be present — compose_call builds
+                    # the SCALE struct positionally and a missing trailing
+                    # field is an encode error, not a defaulted one.
+                    "expected_round_cost": int(expected_round_cost),
+                    # S7: only SpotCheck (T1) is accepted on chain today.
+                    "privacy_tier": str(privacy_tier),
                 },
                 # Escrowed from the creator (signed origin); worker rewards
                 # for this task are drawn from it on-chain.

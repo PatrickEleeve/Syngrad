@@ -56,7 +56,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 27,
+    spec_version: 28,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -882,6 +882,7 @@ mod tests {
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(v2_sketch_config()),
                     expected_round_cost: 0,
+                    privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
                 },
                 10_000,
             ));
@@ -920,6 +921,7 @@ mod tests {
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(v2_sketch_config()),
                     expected_round_cost: 0,
+                    privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
                 },
                 10_000,
             ));
@@ -999,6 +1001,7 @@ mod tests {
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(v2_sketch_config()),
                     expected_round_cost: 0,
+                    privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
                 },
                 10_000,
             ));
@@ -1098,6 +1101,7 @@ mod tests {
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(sketch),
                     expected_round_cost: 0,
+                    privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
                 },
                 10_000,
             ));

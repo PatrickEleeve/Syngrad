@@ -754,3 +754,23 @@ class TranscriptStateStore:
                 os.remove(os.path.join(self._dir, name))
                 removed += 1
         return removed
+
+
+#: T1 (S7 SpotCheck) privacy budget: the maximum number of raw training
+#: records ONE audit may reveal to the committee, across all audited steps.
+#:
+#: This is a REAL bound, not the documented one. `docs/FLPOW_SECURITY.md`
+#: originally promised "<= 64 records" by reusing the legacy
+#: `AUDIT_SAMPLE_SIZE`, but the deployed audit reveals
+#: `AuditedStepsPerRound x batch_size` records — with 3 steps and a batch of
+#: 64 that is 192, three times the promise. The product cannot be shrunk
+#: below one full batch per step without breaking check 4: re-executing an
+#: optimizer step requires the WHOLE batch that produced it, not a sample of
+#: it. So the honest move is to bound the real quantity and say what it is.
+#:
+#: Enforced in two places, deliberately. The worker refuses to BUILD an
+#: over-budget reveal (that is the only place the leak can actually be
+#: prevented — once published, the records are out), and the auditor
+#: REJECTS one (which makes a worker that ignores the cap fail its audit
+#: instead of quietly leaking more than the tier promised).
+MAX_AUDIT_RECORDS_PER_ROUND = 256

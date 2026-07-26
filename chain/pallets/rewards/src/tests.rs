@@ -208,6 +208,7 @@ fn create_funded_task(reward_budget: u128) -> u64 {
             verification_profile: VerificationProfile::V1Norm,
             sketch_config: None,
             expected_round_cost: 0,
+            privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
         },
         reward_budget,
     ));

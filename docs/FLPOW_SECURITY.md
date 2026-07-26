@@ -1,6 +1,7 @@
 # FL-PoW Security Analysis and Remediation Design
 
-Status: **implemented through P3; S6b and P6 remain deferred.** Every phase
+Status: **implemented through S6b and S7's structural half; only the T2/T3
+verifiers (P6) remain.** Every phase
 of the remediation train below is landed except the two the plan itself
 defers, each with stated unblock conditions. Section 6 records the residual
 risk that survives all of it. This is the authoritative
@@ -36,12 +37,19 @@ What that does and does not buy, precisely:
   spread across heterogeneous fleet hardware. Run
   `scripts/calibrate_audit_epsilon.py` with the audit half on different
   hardware before a production rollout.
-* **Byzantine updates are detected, not excluded.** S6a publishes who the
-  robust statistic flags; S6b — actually removing them from the aggregate —
-  is deferred behind a data-plane deadlock with stated unblock conditions.
+* **Byzantine updates are now excluded, opt-in.** S6b removes flagged
+  workers from the aggregate by treating them as DROPPED (pairwise masks
+  cancel only over the exact survivor set, so exclusion has to be a drop).
+  Enforcement is off by default and degrades to observe-only if the chain's
+  verdict does not arrive in time — liveness beats enforcement at the
+  margin, and the reward-side consequence applies either way.
 * **Data authenticity remains unprovable.** S2 shows the records predate
   audit selection; nothing shows they are real rather than plausible
   synthetic. That is a permanent limit of FL, not a roadmap item.
+* **The audit leaks raw records.** T1's bargain: ~192 records per audited
+  round (`AuditedStepsPerRound × batch_size`), not the "≤ 64" earlier drafts
+  of this document claimed. Bounded and enforced now, but NOT yet folded
+  into the RDP accountant — see docs/PRIVACY.md.
 
 The committee that issues verdicts is no longer the block-producer set: it is
 sampled from a bonded verifier pool, votes commit–reveal, and a wrong verdict
@@ -88,7 +96,7 @@ the task profile, because it changes what the network promises data owners.
 | DP noise parameters match what was declared | **Yes** — `dp_noise_commitment` pre-commitment + selected reveal | Real; the one honest audit path that exists |
 | **`num_steps` training steps were performed** | **Partly** — P2a/P2b | The transcript binds the whole trajectory and an audit re-executes `m` of `k` steps. Not a proof of *all* `k`: skipping a fraction `j/k` evades all probes with probability `((k−j)/k)^m` |
 | **The update came from the worker's real data** | **Partly** — S2 | `data_root` is pre-committed and audits resolve it from the chain, so records provably predate selection. Cannot show the data is *authentic* rather than plausible synthetic — a permanent limit, see S2 |
-| **The update is not adversarial** | **Partly** — S6a | The chain runs a robust statistic on the opened projection and publishes who it flags. OBSERVE-ONLY: flagged workers still fold into the aggregate (S6b deferred) |
+| **The update is not adversarial** | **Yes, opt-in** — S6a+S6b | The chain runs a robust statistic on the opened projection and publishes who it flags; the aggregator drops them from the fold (`AGGREGATOR_ENFORCE_EXCLUSION`). Degrades to observe-only if the verdict is late |
 | **The audit verdict reflects re-execution** | **Yes** — P2b | `TranscriptAuditor` re-executes beacon-selected steps; the committee votes that result and commits an evidence hash. Verdicts are challengeable (S3.3) |
 | **The verdict-makers are accountable** | **Yes** — P1 + S3.3 | Committees are sampled from a bonded verifier pool (not block producers) and vote commit–reveal; a wrong verdict is slashable via `challenge_audit_verdict` |
 | **The reward's α-term reflects individual work** | **Yes** — S5 | Leave-one-out alignment scales the round loss delta per worker, so a near-zero update forfeits the performance bonus |
@@ -386,7 +394,8 @@ whatever it submitted. With it, the revealed records provably predate the
 selection.
 
 **Privacy cost, stated plainly.** An audited worker reveals up to
-`AUDIT_SAMPLE_SIZE` (64) records. This must be charged to the privacy
+`MAX_AUDIT_RECORDS_PER_ROUND` (256) records — ~192 at the deployed
+`m = 3` and batch 64. This must be charged to the privacy
 budget: extend the RDP accountant with a reveal term and refuse further
 participation when the combined budget is exhausted. `docs/PRIVACY.md` must
 say that under the default profile, data leaves the silo *under audit*,
@@ -620,13 +629,29 @@ That is a redesign, not a patch.
 * **S6a (ships):** the chain-side statistic, the `RoundExcluded` set, and the
   reporting — **observe-only**, no data-plane change. It makes exclusion
   visible and gives S5 a partition to score against.
-* **S6b (deferred):** actually removing excluded workers from the aggregate.
-  Unblock conditions, all required: the worker's post-opening drain becomes
-  non-blocking (or also drives `chain_openings.poll()`); `RoundLeader._propose`
-  gains the anchor-readiness gate that removing the `Open`-phase gate would
-  delete; the aggregator's exclusion state is keyed per
-  `(task, epoch, shard)` with an all-shards barrier; and the 180s round
-  watchdog is raised or the drain moved outside its armed window.
+* **S6b (SHIPPED):** actually removing excluded workers from the aggregate.
+  All four unblock conditions were resolved as stated:
+
+  1. The seed wait now drives `chain_openings.poll()` on every idle
+     iteration, so a worker parked on the aggregator keeps submitting the
+     on-chain openings the exclusion is computed from.
+  2. `RoundLeader._propose` gained the anchor-readiness gate; the
+     `Open`-phase gate became a commit-QUIESCENCE gate (close once the
+     committer set stops growing, with a hard cap). Moving the anchor check
+     also removed a latent bug: `_propose` used to fall back to a ZERO
+     transcript hash when the anchor was unready.
+  3. Exclusion state is cached per `(task, shard)` with an all-shards
+     barrier, written by the existing chain refresher OUTSIDE the service
+     lock — an RPC under that lock serialises the whole data plane.
+  4. The drain stays inside its armed watchdog window; the pump adds no
+     time to the round budget.
+
+  **The key realisation that made it tractable**: exclusion in a masked
+  aggregate is not a filter. Pairwise masks cancel only over the exact
+  survivor set, so dropping a term leaves the excluded worker's masks in the
+  total and corrupts every coordinate. Exclusion therefore had to be a
+  RETROACTIVE DROP — reusing the dropout reveal protocol wholesale — which
+  is also why the verdict must land before the seed is fixed, not after.
 
 ### S7 — Privacy tiers, chosen per task *(structures G7)*
 
@@ -700,8 +725,9 @@ surface against the real code; each is stated.
 | **S6a — Exclusion, observe-only** ✅ | Chain-side robust statistic + `RoundExcluded` | Outliers are identified and published; no data-plane behaviour change |
 | **P4 — Make rewards mean something** ✅ | S5 (leave-one-out alignment), S4 (cohort anomaly) | A free-rider submitting well-formed near-zero updates earns measurably less than an honest worker in a live run |
 | **P3 — Make cheating unprofitable** ✅ | S8 (bond condition, raised `P_audit`), S3.3 (verdict fraud proofs) | The inequality holds with λ ≥ 3 under production parameters and is CI-asserted |
-| **S6b — Exclusion, enforced** | Data-plane removal | Deferred; see the unblock conditions in S6 |
-| **P6 — Tiered privacy** | S7 (T2 enclave path) | A T2 task completes a round with no raw record leaving the silo |
+| **S6b — Exclusion, enforced** ✅ | Data-plane removal | A flagged worker's vector is masked out of the finalized aggregate; all four unblock conditions resolved |
+| **S7 — Tier declared + T1 enforced** ✅ | `PrivacyTier` on the task; reveal budget | Workers see the tier before joining; T2/T3 are REJECTED at creation rather than silently run as T1 |
+| **P6 — T2/T3 verifiers** | Attestation + ZK step verification | A T2 task completes a round with no raw record leaving the silo |
 
 **Why P1 precedes P2b and P4.** Both ship a mechanism whose only consequence
 is to *invoke the audit committee* — and that committee is currently the
@@ -759,9 +785,11 @@ State these plainly; they do not go away.
    too-generous ε silently weakens S1.
 6. **Beacon grinding by consecutive colluding authors** (already documented
    in `THREAT_MODEL.md`) also biases S1's step selection.
-7. **S6a detects but does not exclude.** A flagged worker still folds into
-   the aggregate until S6b lands. The exclusion set is published, so this is
-   visible rather than silent — but publication is not mitigation.
+7. **Exclusion is opt-in and best-effort.** With
+   `AGGREGATOR_ENFORCE_EXCLUSION` off, S6b does nothing. With it on, a
+   verdict that misses the bounded wait degrades the round to observe-only.
+   A worker that registered no chain pubkey can never be joined to a chain
+   account and so can never be excluded at all.
 8. **The bond condition rests on a declared cost.** `expected_round_cost` is
    creator-supplied and unverifiable on-chain; λ = 3 is a convention, not a
    derivation. See docs/TOKENOMICS.md §5.
@@ -781,7 +809,10 @@ Deployed values, as of spec 27.
 | `AuditProbability` | **25%** (was 5%) | Affordable once an audit costs 0.6% of a round (S1) |
 | `AuditedStepsPerRound` (`m`) | **3** of `k` | Evasion probability `((k−j)/k)^m`; see S1 |
 | `ε` (state tolerance) | **`8 · 2^-scale_log2`** = 1.22e-4 | Floor + 8× margin. Measured 0 FP in-process; NOT a fleet measurement — see §6.9 |
-| `AUDIT_SAMPLE_SIZE` | 64 | Bounds the T1 privacy leak; DP accounting still outstanding |
+| `MAX_AUDIT_RECORDS_PER_ROUND` | 256 | The REAL T1 leak bound (`m × batch_size`, ~192 deployed). The legacy `AUDIT_SAMPLE_SIZE = 64` never matched the code. DP accounting still outstanding |
+| `AGGREGATOR_ENFORCE_EXCLUSION` | off | S6b enforcement; needs a chain-backed refresher to be useful |
+| `AGGREGATOR_EXCLUSION_WAIT_SECONDS` | 45 | How long a round waits for the chain's verdict before folding unexcluded |
+| `commit_grace_seconds` / cap | 20 / 180 | Open-phase commit quiescence (S6b-1) |
 | `MaxAuditCommittee` / `MinAuditCommitteeSize` | 7 / 3, sampled from the verifier pool | Independence from block production (P1) |
 | `MinWorkerBond` | `1_000` — secures `C_round ≤ 8` | Enforced against `λ · C_round / (P_audit · f_slash)` at task creation (S8) |
 | `EconomicSafetyMarginX100` (λ) | 300 (= 3.0) | Convention, not a derivation |

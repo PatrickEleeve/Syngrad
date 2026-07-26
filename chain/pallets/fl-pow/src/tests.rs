@@ -165,6 +165,7 @@ fn task(params: &PublicParams) -> TrainingTask {
         verification_profile: VerificationProfile::V1Norm,
         sketch_config: None,
         expected_round_cost: 0,
+        privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
     }
 }
 
@@ -682,6 +683,7 @@ fn pallet_verifies_and_stores_commitments() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -842,6 +844,7 @@ fn parent_hash_only_vrf_submission_is_rejected() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -915,6 +918,7 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
                 verification_profile: VerificationProfile::V2Sketch,
                 sketch_config: Some(sketch_config),
                 expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -984,6 +988,7 @@ fn set_public_params_rejects_malformed_setup() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -1083,6 +1088,7 @@ fn epoch_transition_updates_current_difficulty() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -1232,6 +1238,7 @@ fn duplicate_submission_is_rejected() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -1428,6 +1435,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
                 expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -1960,6 +1968,7 @@ fn setup_worker1_v1_task(params: &PublicParams, vrf_pair: &sr25519::Pair) {
             verification_profile: VerificationProfile::V1Norm,
             sketch_config: None,
             expected_round_cost: 0,
+            privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
         },
         10_000,
     ));
@@ -2140,6 +2149,7 @@ fn advance_task_epoch_rejects_v2_sketch_tasks() {
                 verification_profile: VerificationProfile::V2Sketch,
                 sketch_config: Some(v2_sketch_config()),
                 expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));

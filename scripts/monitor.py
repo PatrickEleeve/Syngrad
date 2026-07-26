@@ -481,6 +481,15 @@ _M8_COUNTER_FIELDS: tuple[tuple[str, str], ...] = (
         "flchain_leader_commit_window_expired_total",
         "leader_commit_window_expired",
     ),
+    # S6b: how many workers the chain's robust statistic actually kept out of
+    # the aggregate, and how often the round folded WITHOUT a verdict
+    # (enforcement silently degraded to observe-only — worth alerting on,
+    # since a persistently missing verdict means S6b is doing nothing).
+    ("flchain_workers_excluded_total", "workers_excluded"),
+    (
+        "flchain_exclusion_verdict_missing_total",
+        "exclusion_verdict_missing",
+    ),
     ("flchain_reward_accounting_total", "reward_accounting_total"),
     ("flchain_slash_accounting_total", "slash_accounting_total"),
 )

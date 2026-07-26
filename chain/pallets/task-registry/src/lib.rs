@@ -16,7 +16,7 @@ pub use pallet::*;
 pub use scheduler::{assign_shards, worker_score};
 pub use types::{
     DatasetCommitmentData, MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash,
-    ModelSpec, ModelSpecData, ShardAssignment, ShardAssignmentData, SketchConfig,
+    ModelSpec, ModelSpecData, PrivacyTier, ShardAssignment, ShardAssignmentData, SketchConfig,
     SupersededDatasetCommitment, TaskId, TaskProfile, TaskStatus, TrainingTask, TrainingTaskData,
     VerificationProfile, WorkerCapability, WorkerCapabilityData,
 };
@@ -89,6 +89,12 @@ pub struct CreateTaskParams<Name, Primes> {
     /// a dev/testnet escape hatch that production genesis must close.
     /// Trailing SCALE append.
     pub expected_round_cost: u128,
+    /// S7: the privacy tier this task runs under. Only
+    /// [`PrivacyTier::SpotCheck`] (T1) is accepted — T2/T3 are declared in
+    /// the type so the roadmap is legible, but a task created under them
+    /// would carry a privacy promise the chain cannot enforce (no
+    /// attestation verifier, no ZK step verifier). Trailing SCALE append.
+    pub privacy_tier: PrivacyTier,
 }
 
 #[frame_support::pallet]
@@ -636,6 +642,13 @@ pub mod pallet {
         /// `λ · expected_round_cost` — cheating on this task would be
         /// positive-EV, so the task is refused rather than run insecurely.
         InsufficientBondForRoundCost,
+        /// S7: the requested privacy tier is declared but not enforceable on
+        /// this chain (T2 needs an attestation verifier, T3 a ZK step
+        /// verifier). Rejected rather than silently downgraded to T1 — a
+        /// creator who believes no raw record leaves the silo, on a chain
+        /// whose audit path reveals them, is worse off than one who was told
+        /// no.
+        PrivacyTierUnsupported,
         /// S8: the task declared no round cost and this chain does not allow
         /// unpriced tasks (`AllowUnpricedTasks = false`).
         RoundCostRequired,
@@ -774,6 +787,14 @@ pub mod pallet {
                 params.sketch_config.as_ref(),
             )?;
             Self::ensure_economically_deterred(params.expected_round_cost)?;
+            // S7: refuse a tier whose promise nothing on this chain keeps.
+            // Silently downgrading to T1 would be worse than rejecting: the
+            // creator would believe raw records never leave the silo while
+            // the audit path reveals them exactly as it does for T1.
+            ensure!(
+                params.privacy_tier == crate::PrivacyTier::SpotCheck,
+                Error::<T>::PrivacyTierUnsupported
+            );
 
             let task_id = NextTaskId::<T>::get();
             PendingTasksByEpoch::<T>::try_mutate(params.epoch, |pending| -> DispatchResult {
@@ -809,6 +830,7 @@ pub mod pallet {
                 sketch_config: params.sketch_config,
                 expected_round_cost: params.expected_round_cost,
                 task_profile: params.task_profile,
+                privacy_tier: params.privacy_tier,
             };
 
             Tasks::<T>::insert(task_id, task);

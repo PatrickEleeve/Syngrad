@@ -349,9 +349,59 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 | RSA modulus bits | 2048 | 112-bit classical security (NIST SP 800-131A) |
 | Quantization bits | 16 (V1 norm path; 24 for V2 sketch) | Fixed-point precision (`PrivacyConfig.quantization_bits`) |
 | Security slack bits | 128 | Statistical hiding slack in Σ-protocols |
-| Audit probability | 5% | Negative EV for cheating over ~20 epochs |
+| Audit probability | 25% | Raised from 5% once P2b made an audit cost ~0.6% of a round (S8) |
 | DP noise multiplier | 0.8 default | Configurable; enforced through RDP accountant with default target ε = 100 and δ = 1e-5 |
-| Cosine sim threshold | 0.95 | Audit gradient match requirement |
+| Audit reveal budget | 256 records / audited round | `pott.MAX_AUDIT_RECORDS_PER_ROUND`; see "The audit reveals raw records" below |
+| Privacy tier | T1 SpotCheck | The only tier `create_task` accepts (S7); T2/T3 are declared but unenforceable |
+| ~~Cosine sim threshold~~ | ~~0.95~~ | SUPERSEDED by P2b — the audit compares recomputed parameter state under an L∞ tolerance ε, not gradient cosine similarity |
+
+---
+
+## The audit reveals raw records — bounded, but real
+
+This is the T1 (`PrivacyTier::SpotCheck`) bargain, and it is the one place
+where FLChain's privacy story has a deliberate hole. State it plainly.
+
+**What leaks.** When a worker is audited, its reveal opens the actual
+training records of the audited steps to the sampled committee: for each of
+`AuditedStepsPerRound` steps, the whole batch that produced it, with Merkle
+paths into the pre-committed `data_root`. These are raw records, not
+gradients and not noised statistics.
+
+**Why it cannot be sampled down.** Check 4 re-executes an optimizer step and
+compares the recomputed parameter state. Re-execution needs the WHOLE batch
+that produced the step — a subsample recomputes a different gradient and the
+comparison becomes meaningless. So "reveal fewer records per step" is not
+available; only "audit fewer steps" is, and that directly weakens detection
+(evasion probability `((k−j)/k)^m` rises with smaller `m`).
+
+**The real bound.** `AuditedStepsPerRound × batch_size` records per audited
+round. With the deployed `m = 3` and a batch of 64 that is **192 records** —
+not the "≤ 64" this document and `FLPOW_SECURITY.md` previously claimed by
+reusing the legacy `AUDIT_SAMPLE_SIZE` constant. The old figure was never
+what the code did. The bound is now enforced rather than asserted:
+`pott.MAX_AUDIT_RECORDS_PER_ROUND = 256` is checked in two places, because
+they do different jobs —
+
+* the **worker refuses to build** an over-budget reveal, which is the only
+  point at which the leak can actually be prevented (after publication the
+  records are out); and
+* the **auditor rejects** one, which makes a worker that ignores the cap
+  fail its audit instead of quietly leaking more than the tier promised.
+
+**What is NOT done.** This disclosure is bounded and pre-committed, but it
+is **not yet folded into the RDP accountant**. The ε reported by
+`dp.accountant` covers the DP-SGD noise on published gradients only; it does
+not account for records disclosed under audit. A deployment that cares about
+a true end-to-end ε must add a term for
+`P_audit × MAX_AUDIT_RECORDS_PER_ROUND` per round, and that term is not a
+Gaussian mechanism — it is a full disclosure of a subsample, which composes
+very differently. Until that lands, treat the audit channel as an
+accounted-for-count-but-not-for-ε leak.
+
+For silos that cannot accept this at all, the answer is not a smaller
+number: it is T2 (enclave) or T3 (ZK), both declared in `PrivacyTier` and
+both rejected by `create_task` today because neither has a verifier.
 
 ---
 
