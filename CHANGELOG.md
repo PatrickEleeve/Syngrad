@@ -6,6 +6,41 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Audit-disclosure ledger + threat-model correction
+
+**The T1 leak is now a tracked quantity.** The audit reveal was bounded and
+enforced at both ends but invisible — `PRIVACY.md` said plainly that the RDP
+accountant did not cover it. `dp.AuditDisclosureLedger` now counts, per
+worker and across restarts, how many raw records have actually been revealed
+and in how many audits. The worker charges it AFTER a successful publish (a
+failed publish that will be retried must not be billed, let alone billed
+twice) and derives the count from the payload rather than the nominal
+`AuditedStepsPerRound × batch_size` — a partial opening leaks less, and the
+nominal figure would overstate the leak for exactly the workers who leaked
+least.
+
+It is composed into `RDPAccountant`, not merged with it: `privacy_report()`
+returns both quantities separately labelled with
+`audit_disclosure_covered_by_epsilon: false`, and a test pins that
+disclosing records leaves ε untouched. **That separation is the point.**
+DP-SGD noise is a Gaussian mechanism and composes as one; an audit reveal is
+a full disclosure of a subsample with no σ to charge. A single combined
+number would read as an end-to-end privacy guarantee and would not be one —
+worse than reporting neither. State schema v1 → v2, with v1 files loading as
+zero disclosure rather than being rejected, so a worker upgrading mid-task
+does not lose its ε history over a field that did not exist yet.
+
+**`docs/THREAT_MODEL.md` was stale in the dangerous direction.** Five of its
+ranked risks still described the pre-remediation state — item 7 called
+training-correctness "the single largest open risk, and a mainnet blocker"
+for something the P1–P3 train closed, which would misdirect whoever plans
+next. Items 4 (residual), 5, 7, 8 and 9 rewritten to what shipped, each with
+its REAL residual kept rather than dropped; the audit reveal added as a
+first-class open risk; and a lead-in stating what is genuinely open, so a
+reader does not have to parse strikethroughs. Three rows of the defense
+table were stale too (audit still described as a 5% DPoS-delegate boolean
+vote, worker unbonding as a known gap, GRANDPA as a static set).
+
 ### S6b + S7: enforced exclusion and explicit privacy tiers (spec 28)
 
 **S6b — flagged workers actually leave the aggregate.** S6a published who

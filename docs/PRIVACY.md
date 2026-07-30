@@ -389,15 +389,33 @@ they do different jobs —
 * the **auditor rejects** one, which makes a worker that ignores the cap
   fail its audit instead of quietly leaking more than the tier promised.
 
-**What is NOT done.** This disclosure is bounded and pre-committed, but it
-is **not yet folded into the RDP accountant**. The ε reported by
-`dp.accountant` covers the DP-SGD noise on published gradients only; it does
-not account for records disclosed under audit. A deployment that cares about
-a true end-to-end ε must add a term for
-`P_audit × MAX_AUDIT_RECORDS_PER_ROUND` per round, and that term is not a
-Gaussian mechanism — it is a full disclosure of a subsample, which composes
-very differently. Until that lands, treat the audit channel as an
-accounted-for-count-but-not-for-ε leak.
+**It is now counted — and deliberately kept out of ε.**
+`dp.AuditDisclosureLedger` tracks, per worker and across restarts, how many
+raw records have actually been revealed and in how many audits. The worker
+charges the ledger **after** a successful publish (a failed publish that
+will be retried must not be billed, let alone billed twice) and counts what
+the payload actually carries rather than the nominal
+`AuditedStepsPerRound × batch_size` — a partial opening leaks less, and
+charging the nominal figure would overstate the leak for exactly the workers
+who leaked least.
+
+`RDPAccountant.privacy_report()` returns both quantities, separately
+labelled, with `audit_disclosure_covered_by_epsilon: false`.
+
+**Why they are not summed, and will not be.** This is a design decision, not
+a missing feature. DP-SGD noise is a Gaussian mechanism and composes as one.
+An audit reveal is a *full disclosure of a subsample*: the committee sees the
+records themselves, in the clear, with Merkle paths proving they are the
+committed ones. There is no σ to charge. Folding a count into an ε would
+produce a single number that reads as an end-to-end privacy guarantee and is
+not one — strictly worse than reporting the two side by side. An operator who
+needs a bound on this channel should cap lifetime disclosure per worker from
+the ledger, or route the silo to a tier where records never leave.
+
+**What is still NOT done.** The ledger is per-worker and local, with the same
+rollback caveat as the ε state: a fresh process cannot detect host-level
+rollback of the file, and the on-chain audit record is the authoritative
+history. There is no chain-enforced disclosure cap.
 
 For silos that cannot accept this at all, the answer is not a smaller
 number: it is T2 (enclave) or T3 (ZK), both declared in `PrivacyTier` and

@@ -48,8 +48,10 @@ What that does and does not buy, precisely:
   synthetic. That is a permanent limit of FL, not a roadmap item.
 * **The audit leaks raw records.** T1's bargain: ~192 records per audited
   round (`AuditedStepsPerRound × batch_size`), not the "≤ 64" earlier drafts
-  of this document claimed. Bounded and enforced now, but NOT yet folded
-  into the RDP accountant — see docs/PRIVACY.md.
+  of this document claimed. Bounded, enforced, and now COUNTED per worker
+  (`dp.AuditDisclosureLedger`) — but deliberately never folded into ε,
+  because a full disclosure of a subsample does not compose like a Gaussian
+  mechanism. See docs/PRIVACY.md.
 
 The committee that issues verdicts is no longer the block-producer set: it is
 sampled from a bonded verifier pool, votes commit–reveal, and a wrong verdict

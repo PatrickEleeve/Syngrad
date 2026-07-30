@@ -1211,8 +1211,42 @@ class FLWorker:
             except Exception:
                 self.audit_reveals[key] = reveal
                 raise
+            # T1 disclosure accounting (S7). Charged AFTER a successful
+            # publish and never before: this counts records that actually
+            # left the silo, so a publish that failed and will be retried
+            # must not be double-charged. Tracked separately from epsilon —
+            # an audit reveal is a full disclosure of a subsample, not a
+            # Gaussian mechanism, so the two are reported side by side and
+            # never summed (see dp.AuditDisclosureLedger).
+            self._charge_audit_disclosure(transcript)
             published += 1
         return published
+
+    def _charge_audit_disclosure(self, transcript: dict[str, Any] | None) -> None:
+        """Record the raw records this reveal disclosed, best-effort.
+
+        Counts what the payload ACTUALLY carries rather than the configured
+        `AuditedStepsPerRound × batch_size`: a partial opening discloses
+        less, and charging the nominal figure would overstate the leak for
+        exactly the workers who leaked least."""
+        if transcript is None:
+            return
+        accountant = getattr(self, "dp_accountant", None)
+        ledger = getattr(accountant, "audit_disclosure", None)
+        if ledger is None:
+            return
+        try:
+            records = sum(
+                len(step.get("batch") or []) for step in transcript.get("steps") or []
+            )
+        except (AttributeError, TypeError):
+            return
+        ledger.record_disclosure(records)
+        if self._dp_state_file:
+            try:
+                accountant.save_state(self._dp_state_file)
+            except Exception:  # noqa: BLE001 - accounting must not fail a publish
+                pass
 
     def _pott_audit_reveal(self, epoch: int, shard_index: int) -> dict[str, Any] | None:
         """The transcript opening for a selected audit, or `None`.

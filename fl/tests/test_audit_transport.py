@@ -238,3 +238,78 @@ def test_audit_worker_identity_matches_backend_storage_identity():
     client = object.__new__(SubstrateRPCClient)
     client._signer = SimpleNamespace(ss58_address="5Signer")
     assert client.audit_worker_identity("friendly-name") == "5Signer"
+
+
+# --------------------------------------------------------------------------
+# T1 disclosure accounting on publish (S7)
+# --------------------------------------------------------------------------
+
+
+class _DisclosureWorkerChain(_WorkerAuditChain):
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending = [{"worker": "5Signer", "epoch": 4, "shard_index": 1}]
+
+
+def _disclosure_worker(tmp_path, *, transcript):
+    from flchain_fl.dp import RDPAccountant
+
+    worker = object.__new__(FLWorker)
+    worker.config = SimpleNamespace(
+        chain=SimpleNamespace(task_id=TASK_ID),
+        worker=SimpleNamespace(worker_id="friendly-name"),
+    )
+    worker.chain_client = _DisclosureWorkerChain()
+    worker.audit_reveals = {("5Signer", TASK_ID, 4, 1): vars(_reveal(epoch=4, shard=1))}
+    worker.dp_accountant = RDPAccountant()
+    worker._dp_state_file = None
+    worker.pott_session = None
+    # Stand in for _pott_audit_reveal, whose real path needs a live session.
+    worker._pott_audit_reveal = lambda epoch, shard: transcript
+    return worker
+
+
+def test_publishing_a_reveal_charges_the_disclosure_ledger(tmp_path):
+    """The count must reflect what ACTUALLY left the silo, so it is charged
+    after a successful publish and derived from the payload rather than the
+    nominal AuditedStepsPerRound x batch_size."""
+    transcript = {
+        "steps": [
+            {"index": 0, "batch": [{"index": i} for i in range(64)]},
+            {"index": 7, "batch": [{"index": i} for i in range(64)]},
+        ]
+    }
+    worker = _disclosure_worker(tmp_path, transcript=transcript)
+
+    assert worker.publish_selected_audit_reveals(AuditRevealStore(tmp_path / "r")) == 1
+
+    ledger = worker.dp_accountant.audit_disclosure
+    assert ledger.disclosed_records == 128
+    assert ledger.audits == 1
+
+
+def test_a_reveal_without_a_transcript_discloses_no_records(tmp_path):
+    """A DP-only reveal carries policy evidence, not training records."""
+    worker = _disclosure_worker(tmp_path, transcript=None)
+
+    assert worker.publish_selected_audit_reveals(AuditRevealStore(tmp_path / "r")) == 1
+    assert worker.dp_accountant.audit_disclosure.disclosed_records == 0
+
+
+def test_a_failed_publish_is_not_charged(tmp_path):
+    """Charging before the publish would bill a worker for records that
+    never left, and the retry would then bill it a second time."""
+    worker = _disclosure_worker(
+        tmp_path, transcript={"steps": [{"batch": [{"index": 0}] * 64}]}
+    )
+
+    class _BrokenStore:
+        def publish(self, *args, **kwargs):
+            raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        worker.publish_selected_audit_reveals(_BrokenStore())
+
+    assert worker.dp_accountant.audit_disclosure.disclosed_records == 0
+    # Evidence retained for the retry.
+    assert ("5Signer", TASK_ID, 4, 1) in worker.audit_reveals
