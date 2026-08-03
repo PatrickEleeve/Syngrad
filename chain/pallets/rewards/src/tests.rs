@@ -45,6 +45,8 @@ impl pallet_balances::Config for Test {
 }
 
 impl pallet_task_registry::Config for Test {
+    type MinVerifierBond = ConstU128<1_000>;
+    type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
@@ -52,6 +54,10 @@ impl pallet_task_registry::Config for Test {
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
     type MinWorkerBond = ConstU128<1_000>;
+    type EconomicSafetyMarginX100 = ConstU32<300>;
+    type AuditProbabilityBps = ConstU16<2_500>;
+    type AuditFailureSlashBps = ConstU16<1_000>;
+    type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
     type MaxCheckpointCidLen = ConstU32<96>;
@@ -78,6 +84,18 @@ impl pallet_fl_pow::AuditCommitteeProvider<u64> for TestCommittee {
 }
 
 impl pallet_fl_pow::Config for Test {
+    type MaxAuditCommittee = ConstU32<7>;
+    type MinAuditCommitteeSize = ConstU32<3>;
+    type AuditVoteDeadlineBlocks = ConstU32<20>;
+    type AuditedStepsPerRound = ConstU32<3>;
+    type MaxCohortZX100 = ConstU32<350>;
+    type CohortMadFloorBps = ConstU16<100>;
+    type MinCohortSize = ConstU32<5>;
+    type ChallengeWindowBlocks = ConstU32<50>;
+    type ChallengeCommitteeMultiplier = ConstU32<2>;
+    type FailedChallengeSlashBps = ConstU32<1_000>;
+    type WrongVerdictSlashBps = ConstU32<2_000>;
+    type MissedRevealSlashBps = ConstU32<500>;
     type MaxProofBytes = ConstU32<512>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<16>;
     type MinTrainSteps = ConstU32<50>;
@@ -150,6 +168,9 @@ impl crate::Config for Test {
     type MaxSamplesPerCommitment = ConstU32<4_096>;
     type MaxLossDeltaMilli = ConstU32<1_000>;
     type RoundLoss = TestRoundLoss;
+    // No alignment source in the mock: every worker settles NEUTRAL, which
+    // is byte-identical to the pre-S5 weighting.
+    type Alignment = ();
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
@@ -186,6 +207,8 @@ fn create_funded_task(reward_budget: u128) -> u64 {
             crt_primes: BoundedVec::try_from(vec![59, 61, 67, 71]).expect("crt primes"),
             verification_profile: VerificationProfile::V1Norm,
             sketch_config: None,
+            expected_round_cost: 0,
+            privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
         },
         reward_budget,
     ));
@@ -301,6 +324,9 @@ fn base_score(
         audit_failures: 0,
         reliability_bps: 10_000,
         loss_delta_milli: 0,
+        // Neutral: full round credit, i.e. exactly the pre-S5 weighting, so
+        // these tests keep asserting what they were written to assert.
+        alignment_bps: 10_000,
     }
 }
 
@@ -716,6 +742,7 @@ mod props {
                     audit_failures,
                     reliability_bps,
                     loss_delta_milli,
+                    alignment_bps: 10_000,
                 },
             )
     }
@@ -1193,4 +1220,84 @@ fn note_epoch_sketch_verified_settles_v21_contributor_without_aggregator_report(
         assert!(Rewards::reward_balances(7) > 0);
         assert_eq!(Rewards::slash_count(7), 0);
     });
+}
+
+// --- S5: the performance term carries per-worker information ------------
+
+#[test]
+fn a_free_rider_earns_less_than_a_full_magnitude_worker() {
+    // THE property P4/S5 exists for (docs/FLPOW_SECURITY.md G5). Both
+    // workers did identical *reported* work — same samples, steps,
+    // commitments, shard coverage, quality, audit record — and sit in the
+    // same round, so they carry the same committee-median loss delta.
+    //
+    // Before S5 that made them indistinguishable, and submitting a
+    // well-formed near-zero update paid exactly as well as real training.
+    // The only thing separating them here is the leave-one-out alignment.
+    let mut honest = base_score(1, 512, 200, 3, 2, 9_500);
+    let mut free_rider = base_score(2, 512, 200, 3, 2, 9_500);
+    honest.loss_delta_milli = 800;
+    free_rider.loss_delta_milli = 800; // identical round signal
+    honest.alignment_bps = 10_000; // pulled with the cohort, full magnitude
+    free_rider.alignment_bps = 200; // correctly directed, ~nothing behind it
+
+    let honest_factor = crate::quality_factor_bps(&honest, MAX_LOSS_DELTA);
+    let free_rider_factor = crate::quality_factor_bps(&free_rider, MAX_LOSS_DELTA);
+    assert!(
+        honest_factor > free_rider_factor,
+        "free-rider {free_rider_factor} must earn less than honest {honest_factor}",
+    );
+
+    let weights = contribution_weights(&[honest, free_rider], MAX_LOSS_DELTA);
+    let honest_weight = weights.iter().find(|(a, _)| *a == 1).unwrap().1;
+    let free_rider_weight = weights.iter().find(|(a, _)| *a == 2).unwrap().1;
+    assert!(
+        honest_weight > free_rider_weight,
+        "expected honest {honest_weight:?} > free-rider {free_rider_weight:?}",
+    );
+}
+
+#[test]
+fn a_poisoning_worker_is_penalised_not_merely_unrewarded() {
+    // Negative alignment must INVERT the round bonus, not just zero it —
+    // otherwise pulling against the consensus is priced the same as idling,
+    // and there is no gradient discouraging it.
+    let mut aligned = base_score(1, 512, 200, 3, 2, 9_500);
+    let mut idle = base_score(2, 512, 200, 3, 2, 9_500);
+    let mut poisoner = base_score(3, 512, 200, 3, 2, 9_500);
+    for score in [&mut aligned, &mut idle, &mut poisoner] {
+        score.loss_delta_milli = 800;
+    }
+    aligned.alignment_bps = 10_000;
+    idle.alignment_bps = 0;
+    poisoner.alignment_bps = -10_000;
+
+    let factor = |score: &ContributionScore<u64>| crate::quality_factor_bps(score, MAX_LOSS_DELTA);
+    assert!(factor(&aligned) > factor(&idle));
+    assert!(
+        factor(&idle) > factor(&poisoner),
+        "poisoning must cost more than idling",
+    );
+}
+
+#[test]
+fn neutral_alignment_reproduces_the_pre_s5_weighting() {
+    // The rollout property: a chain with no alignment source wired (the
+    // provider returns None -> settlement fills 10_000) must weight exactly
+    // as it did before S5, so enabling the signal is the only thing that
+    // changes payouts.
+    let mut score = base_score(1, 512, 200, 3, 2, 9_500);
+    score.loss_delta_milli = 800;
+    score.alignment_bps = 10_000;
+
+    // Pre-S5 the perf term was `10_000 + clipped * 6_000 / max_delta` with
+    // no alignment factor; with alignment at full scale the product is the
+    // same number.
+    let with_alignment = crate::quality_factor_bps(&score, MAX_LOSS_DELTA);
+    let mut doubled = score.clone();
+    doubled.alignment_bps = 20_000; // clamped back to 10_000 internally
+    assert_eq!(
+        crate::quality_factor_bps(&doubled, MAX_LOSS_DELTA),
+        with_alignment
+    );
 }

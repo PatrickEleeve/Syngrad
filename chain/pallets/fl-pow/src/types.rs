@@ -232,6 +232,54 @@ pub struct DpPolicyData {
     pub accountant_id: u8,
 }
 
+/// Proof of Training Transcript binding (P2a of docs/FLPOW_SECURITY.md S1).
+/// New OPTIONAL surface appended to [`GradientCommitmentData`] — `None` = a
+/// pre-PoTT commitment, which the audit path must treat as **unauditable**
+/// (no transcript to spot-check), never as "passes".
+///
+/// Both fields travel together deliberately: a `transcript_root` without the
+/// `training_commitment` that fixes the dataset/model/hyperparameters it was
+/// produced under proves nothing, and vice versa. Encoding them as one
+/// `Option` makes "exactly one present" unrepresentable rather than a
+/// validation rule someone can forget.
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct TrainingTranscriptMetaData {
+    /// `H(data_root ‖ model_root ‖ hyper_hash ‖ H(seed))`
+    /// (`fl/flchain_fl/pott.py::training_commitment`).
+    ///
+    /// Opaque to the pallet by construction: the chain cannot check *which*
+    /// `data_root` was folded in. The audit path closes that by resolving
+    /// `data_root` from `task-registry::WorkerDatasetCommitments` and
+    /// recomputing this value — never by trusting the reveal payload.
+    pub training_commitment: [u8; 32],
+    /// Merkle root over the per-step transcript leaves
+    /// (`pott.py::transcript_leaf`), fixed before the worker learns which
+    /// steps the delayed beacon will select.
+    pub transcript_root: [u8; 32],
+    /// Number of leaves in `transcript_root`. Must equal `num_steps`: the
+    /// audit derives step indices modulo this, so a transcript shorter than
+    /// the claimed step count would let a worker be paid for `num_steps`
+    /// while only ever being probed over the steps it actually recorded.
+    pub num_leaves: u32,
+    /// Fixed-point exponent `s` used by every `state_hash` in the transcript.
+    /// Bound here as well as inside `hyper_hash` so a verifier can parse the
+    /// transcript without first reconstructing the hyperparameters.
+    /// **Perturbations below `2^-s` are invisible to the hash, so the audit
+    /// tolerance ε can never be set below one quantization unit.**
+    pub scale_log2: u8,
+}
+
 #[derive(
     Clone,
     Eq,
@@ -282,6 +330,10 @@ pub struct GradientCommitmentData<AccountId, Bytes> {
     /// attestation. Trailing optional SCALE append (same pattern as
     /// `vector_meta`).
     pub dp_policy: Option<DpPolicyData>,
+    /// PoTT binding (P2a): `Some` makes this round spot-checkable by the
+    /// audit committee; `None` = pre-PoTT commitment. Trailing optional
+    /// SCALE append.
+    pub transcript_meta: Option<TrainingTranscriptMetaData>,
 }
 
 #[derive(
@@ -322,6 +374,12 @@ pub struct AuditSelectionData<AccountId> {
     pub shard_index: u16,
     pub vrf_pre_output: [u8; 32],
     pub submitted_at: u64,
+    /// P2b: transcript leaf count carried forward from the commitment, so
+    /// resolving the delayed beacon can pin the audited step indices without
+    /// re-scanning `VerifiedCommitments` (a per-task BoundedVec, not a
+    /// per-worker map). `0` = the commitment carried no PoTT binding, which
+    /// makes the round unauditable. Trailing SCALE append.
+    pub num_leaves: u32,
 }
 
 #[derive(
@@ -368,6 +426,9 @@ pub struct WorkerRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerificationContext {
     pub min_train_steps: u32,
+    /// Upper bound on the self-reported `num_steps` (`Config::MaxTrainSteps`).
+    /// Previously unbounded — see docs/FLPOW_SECURITY.md Slice 0.
+    pub max_train_steps: u32,
     pub audit_probability: Perbill,
     pub max_norm_deviation_multiplier: u128,
     /// Minimum acceptable quantized DP sigma. Commitments declaring a smaller
@@ -381,18 +442,24 @@ pub struct VerificationContext {
     pub worker_record: Option<WorkerRecord>,
     /// The task_id used to construct the VRF input message.
     pub task_id: u64,
+    /// Whether `transcript_meta` is mandatory (P2a `RequireTranscript`).
+    /// `false` keeps pre-PoTT commitments acceptable — at the cost of them
+    /// being unauditable, which the audit path must score as a failure.
+    pub require_transcript: bool,
 }
 
 impl Default for VerificationContext {
     fn default() -> Self {
         Self {
             min_train_steps: 50,
+            max_train_steps: 500,
             audit_probability: Perbill::from_percent(5),
             max_norm_deviation_multiplier: 3,
             min_dp_sigma_quantized: 0,
             block_hash: [9u8; 32],
             worker_record: None,
             task_id: 0,
+            require_transcript: false,
         }
     }
 }

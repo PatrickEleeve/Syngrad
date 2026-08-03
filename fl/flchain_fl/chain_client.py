@@ -89,6 +89,10 @@ class InMemoryChainClient:
         # Local mirror of the immutable VRF registry used by the DP audit
         # beacon/proof path. Production stores these in FlPow.
         self.vrf_public_keys: dict[str, bytes] = {}
+        # S2 mirror: (task, worker) -> dataset commitment, with the same
+        # supersede-with-depth-1 semantics as
+        # `TaskRegistry.WorkerDatasetCommitments`.
+        self.dataset_commitments: dict[tuple[int, str], dict[str, Any]] = {}
 
     def create_task(
         self,
@@ -134,6 +138,66 @@ class InMemoryChainClient:
             self.vrf_public_keys[worker] = bytes(vrf_public_key)
 
     def register_worker(self, worker_id: str, **_: Any) -> None:
+        return None
+
+    def commit_task_dataset(
+        self,
+        task_id: int,
+        data_root: bytes | str,
+        n_records: int,
+        *,
+        worker_id: str = "",
+    ) -> str:
+        """S2 mirror of `TaskRegistry::commit_task_dataset`.
+
+        Effective from the task's NEXT epoch, and supersedes at most one prior
+        entry — the same shape the pallet enforces, so a test that passes here
+        is testing the real resolution rule.
+        """
+        if not int(n_records) or not any(_hash32_bytes(data_root)):
+            raise ValueError("dataset commitment must be non-empty")
+        key = (int(task_id), str(worker_id))
+        task = self.tasks.get(int(task_id))
+        epoch = int(getattr(task, "epoch", 0) or 0)
+        existing = self.dataset_commitments.get(key)
+        self.dataset_commitments[key] = {
+            "data_root": bytes(_hash32_bytes(data_root)),
+            "n_records": int(n_records),
+            "effective_from_epoch": epoch + 1,
+            "committed_at": 0,
+            "previous": (
+                {
+                    "data_root": existing["data_root"],
+                    "n_records": existing["n_records"],
+                    "effective_from_epoch": existing["effective_from_epoch"],
+                }
+                if existing
+                else None
+            ),
+        }
+        return "in-memory"
+
+    def get_dataset_commitment(
+        self, task_id: int, account: str | None = None
+    ) -> dict[str, Any] | None:
+        return self.dataset_commitments.get((int(task_id), str(account or "")))
+
+    def dataset_commitment_at(
+        self, task_id: int, epoch: int, account: str | None = None
+    ) -> tuple[bytes, int] | None:
+        """The commitment in force at `epoch`, or `None` = UNAUDITABLE.
+
+        `None` must be scored as a failed audit, never a pass: a worker with
+        no pre-commitment can fabricate a dataset after being selected.
+        """
+        entry = self.get_dataset_commitment(task_id, account)
+        if not entry:
+            return None
+        if int(epoch) >= int(entry["effective_from_epoch"]):
+            return entry["data_root"], entry["n_records"]
+        previous = entry.get("previous")
+        if previous and int(epoch) >= int(previous["effective_from_epoch"]):
+            return previous["data_root"], previous["n_records"]
         return None
 
     def proof_worker_bytes(self, worker_id: str | None = None) -> bytes:
@@ -332,6 +396,30 @@ class InMemoryChainClient:
         state["participants"] = sorted(openings)
         state["phase"] = "OpeningsVerified"
         return "openings_verified"
+
+    def set_round_excluded(
+        self, task_id: int, accounts: list[str], *, shard_index: int = 0
+    ) -> None:
+        """Test hook: stand in for S6a's on-chain robust statistic.
+
+        The real exclusion is computed inside `close_openings` by the
+        aggregation pallet's median/MAD pass over the opened coordinates.
+        Reimplementing that here would be a SECOND implementation of a
+        consensus rule that could drift from the Rust one, so the in-memory
+        double takes the verdict as an input instead — it exercises the
+        data-plane REACTION to an exclusion, never the decision itself."""
+        state = self.rounds.get((int(task_id), int(shard_index)))
+        if state is None:
+            raise ValueError(f"no round exists for task {task_id}")
+        state["excluded"] = [str(account) for account in accounts]
+
+    def get_round_excluded(self, task_id: int, *, shard_index: int = 0) -> list[str]:
+        """Accounts S6a flagged for the shard's current round. `[]` covers
+        both ABSENT (cohort too small to score) and EMPTY (nobody flagged)."""
+        state = self.rounds.get((int(task_id), int(shard_index)))
+        if state is None:
+            return []
+        return list(state.get("excluded", []))
 
     def propose_aggregate(
         self,
@@ -867,6 +955,8 @@ class SubstrateRPCClient:
         min_worker_stake: int = 1_000,
         reward_budget: int = 10_000,
         task_profile: str = "HorizontalAdapterFL",
+        expected_round_cost: int = 0,
+        privacy_tier: str = "SpotCheck",
     ) -> str:
         existing = self._query_value("TaskRegistry", "Tasks", [task_id])
         if existing is not None:
@@ -910,6 +1000,16 @@ class SubstrateRPCClient:
                     # carries a SEPARATE privacy claim (activations cross
                     # nodes) — see docs/THREAT_MODEL.md.
                     "task_profile": _task_profile_value(task_profile),
+                    # S8: declared compute cost of one honest round, in bond
+                    # units. `0` means unpriced and is accepted only where
+                    # genesis sets AllowUnpricedTasks (dev/testnet); a
+                    # production node REJECTS it. Every field of
+                    # CreateTaskParams must be present — compose_call builds
+                    # the SCALE struct positionally and a missing trailing
+                    # field is an encode error, not a defaulted one.
+                    "expected_round_cost": int(expected_round_cost),
+                    # S7: only SpotCheck (T1) is accepted on chain today.
+                    "privacy_tier": str(privacy_tier),
                 },
                 # Escrowed from the creator (signed origin); worker rewards
                 # for this task are drawn from it on-chain.
@@ -1214,6 +1314,61 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
+    def commit_task_dataset(
+        self, task_id: int, data_root: bytes | str, n_records: int
+    ) -> str:
+        """S2: pre-commit the Merkle root of this worker's local dataset shard
+        (docs/FLPOW_SECURITY.md S2).
+
+        Takes effect at the task's NEXT epoch, so it can never retroactively
+        cover a round already being audited. Requires the signer to be a live
+        registered worker AND present in the task's assignments — this repo has
+        no "join task" step, the scheduler attaches workers.
+        """
+        call = self._substrate.compose_call(
+            call_module="TaskRegistry",
+            call_function="commit_task_dataset",
+            call_params={
+                "task_id": int(task_id),
+                "data_root": list(_hash32_bytes(data_root)),
+                "n_records": int(n_records),
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def get_dataset_commitment(
+        self, task_id: int, account: str | None = None
+    ) -> dict[str, Any] | None:
+        """The live S2 dataset commitment for `(task, account)`, or `None`.
+
+        `None` means the worker is UNAUDITABLE for this task, not that it
+        passes: without a pre-commitment a selected worker can fabricate a
+        dataset after selection, which is the attack S2 exists to close.
+        """
+        target = self._resolve_account_id(account) if account else self.account_id
+        stored = self._query_value(
+            "TaskRegistry", "WorkerDatasetCommitments", [int(task_id), target]
+        )
+        if not stored:
+            return None
+        entry = stored if isinstance(stored, dict) else dict(stored)
+        previous = entry.get("previous")
+        return {
+            "data_root": bytes(_hash32_bytes(entry["data_root"])),
+            "n_records": int(entry["n_records"]),
+            "effective_from_epoch": int(entry["effective_from_epoch"]),
+            "committed_at": int(entry.get("committed_at", 0)),
+            "previous": (
+                {
+                    "data_root": bytes(_hash32_bytes(previous["data_root"])),
+                    "n_records": int(previous["n_records"]),
+                    "effective_from_epoch": int(previous["effective_from_epoch"]),
+                }
+                if previous
+                else None
+            ),
+        }
+
     def set_aggregator_endpoint(self, endpoint: str | bytes) -> str:
         """Advertise (or update) the signer's aggregator endpoint on-chain
         (spec 13 / M4 endpoint discovery). Requires an existing bond."""
@@ -1442,6 +1597,19 @@ class SubstrateRPCClient:
         )
         return [str(account) for account in (stored or [])]
 
+    def get_round_excluded(self, task_id: int, *, shard_index: int = 0) -> list[str]:
+        """Accounts the S6a robust statistic flagged for the shard's current
+        round (`Aggregation.RoundExcluded`), written by `close_openings`.
+
+        ABSENT and EMPTY mean different things and this returns `[]` for
+        both — callers that need the distinction must check the round phase.
+        An absent entry means the cohort was too small to score (median/MAD
+        are not estimators on 2-4 samples), NOT that everyone is clean."""
+        stored = self._query_value(
+            "Aggregation", "RoundExcluded", [task_id, int(shard_index)]
+        )
+        return [str(account) for account in (stored or [])]
+
     def get_round_openings(self, task_id: int, *, shard_index: int = 0) -> dict[str, dict[str, Any]]:
         """All verified V2.1 opening records of the shard's current round
         attempt: worker account -> {round_id, attempt, shard_index,
@@ -1651,6 +1819,100 @@ class SubstrateRPCClient:
         """Pending probabilistic-audit requests for a task."""
         result = self._query_value("FlPow", "PendingAudits", [task_id])
         return [dict(entry) for entry in (result or [])]
+
+    def audit_steps_for(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> list[int] | None:
+        """P2b: the transcript steps this audit probes, per the CHAIN.
+
+        `None` = the audit cannot be scoped: the delayed beacon has not
+        resolved, or the commitment carried no PoTT binding. The auditor
+        treats that as a FAILURE — an unauditable round is not a clean one.
+
+        Derived from the pinned beacon rather than recomputed from live
+        entropy: `AuditEntropy` keeps moving, and a verifier deriving
+        different steps than the worker revealed against would reject honest
+        reveals.
+        """
+        from .pott import derive_audit_steps
+
+        key = self._audit_key(task_id, worker, epoch, shard_index)
+        stored = self._query_value("FlPow", "AuditBeacons", ["0x" + key.hex()])
+        if not stored:
+            return None
+        beacon, num_leaves = (stored[0], stored[1]) if not isinstance(stored, dict) else (
+            stored["col0"],
+            stored["col1"],
+        )
+        num_leaves = int(num_leaves)
+        if num_leaves <= 0:
+            return None
+        count = int(self._constant("FlPow", "AuditedStepsPerRound", default=3))
+        return derive_audit_steps(bytes(_hash32_bytes(beacon)), num_leaves, count)
+
+    def get_commitment_transcript_meta(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> dict[str, Any] | None:
+        """The on-chain PoTT binding for one commitment, or `None`.
+
+        The auditor recomputes `training_commitment` against the chain's
+        `data_root` and compares it here, which is what turns the opaque hash
+        into a real binding on which dataset was trained.
+        """
+        target = self._resolve_account_id(worker) if worker else self.account_id
+        entries = self._query_value("FlPow", "VerifiedCommitments", [int(task_id)]) or []
+        for entry in entries:
+            record = entry if isinstance(entry, dict) else dict(entry)
+            if (
+                int(record.get("epoch", -1)) != int(epoch)
+                or int(record.get("shard_index", -1)) != int(shard_index)
+                or str(record.get("worker", "")) != str(target)
+            ):
+                continue
+            meta = record.get("transcript_meta")
+            if not meta:
+                return None
+            return {
+                "training_commitment": bytes(_hash32_bytes(meta["training_commitment"])),
+                "transcript_root": bytes(_hash32_bytes(meta["transcript_root"])),
+                "num_leaves": int(meta["num_leaves"]),
+                "scale_log2": int(meta["scale_log2"]),
+            }
+        return None
+
+    def account_pubkey(self, worker: str | None = None) -> bytes:
+        """The 32-byte public key behind an SS58 address or hex account id.
+
+        `audit_key` hashes the raw pubkey (the pallet's `AccountId` SCALE
+        encoding), so an SS58 string would produce a different digest and
+        every committee lookup would miss.
+        """
+        target = self._resolve_account_id(worker)
+        if target.startswith("0x"):
+            return bytes.fromhex(target[2:])
+        from substrateinterface import Keypair  # type: ignore[import-untyped]
+
+        return bytes(Keypair(ss58_address=target).public_key)
+
+    def _audit_key(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> bytes:
+        from .audit_committee import audit_key
+
+        return audit_key(
+            int(task_id),
+            self.account_pubkey(worker),
+            int(epoch),
+            int(shard_index),
+        )
+
+    def _constant(self, pallet: str, name: str, *, default: int) -> int:
+        try:
+            value = self._substrate.get_constant(pallet, name)
+        except Exception:  # noqa: BLE001 - an older runtime keeps the default
+            return default
+        raw = getattr(value, "value", value)
+        return int(raw) if raw is not None else default
 
     def resolve_audit(
         self,
@@ -2008,6 +2270,9 @@ class SubstrateRPCClient:
             "params_id": list(_hash32_bytes(payload.get("params_id", b"\x00" * 32))),
             "vector_meta": _encode_vector_meta(payload.get("vector_meta")),
             "dp_policy": _encode_dp_policy(payload.get("dp_policy")),
+            "transcript_meta": _encode_transcript_meta(
+                payload.get("transcript_meta"), num_steps=int(payload["num_steps"])
+            ),
         }
 
     def _submit_call(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
@@ -2748,6 +3013,36 @@ def _encode_dp_policy(policy: Any) -> dict[str, Any] | None:
         "sample_rate_milli": int(policy["sample_rate_milli"]),
         "clip_norm_quantized": int(policy["clip_norm_quantized"]),
         "accountant_id": int(policy["accountant_id"]),
+    }
+
+
+def _encode_transcript_meta(
+    meta: dict[str, Any] | None, *, num_steps: int
+) -> dict[str, Any] | None:
+    """Encode the optional P2a PoTT binding (docs/FLPOW_SECURITY.md S1).
+
+    ``None`` = a pre-PoTT commitment, which the chain accepts only while
+    ``RequireTranscript`` is off — and which no audit can spot-check.
+
+    `num_leaves` is taken from the caller's recorded transcript, not from
+    `num_steps`, and disagreement raises here rather than at the chain. The
+    pallet rejects a mismatch anyway; failing locally turns a wasted round
+    into an actionable error at the place that can explain it.
+    """
+    if meta is None:
+        return None
+    num_leaves = int(meta["num_leaves"])
+    if num_leaves != num_steps:
+        raise ValueError(
+            f"transcript has {num_leaves} leaves but the commitment declares "
+            f"{num_steps} steps; the chain derives audited step indices modulo "
+            "the leaf count, so these must agree"
+        )
+    return {
+        "training_commitment": list(_hash32_bytes(meta["training_commitment"])),
+        "transcript_root": list(_hash32_bytes(meta["transcript_root"])),
+        "num_leaves": num_leaves,
+        "scale_log2": int(meta["scale_log2"]),
     }
 
 

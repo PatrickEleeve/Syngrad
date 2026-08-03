@@ -44,7 +44,7 @@ def _patch_spec(
     fl_pow: dict, aggregation: dict, task_registry: dict | None = None
 ) -> dict:
     if task_registry is None:
-        task_registry = {"unbondingDelayBlocks": 201_600}
+        task_registry = {"unbondingDelayBlocks": 201_600, "allowUnpricedTasks": False}
     return {
         "name": "FLChain",
         "genesis": {
@@ -61,7 +61,7 @@ def _patch_spec(
 
 def test_patch_spec_production_ok():
     spec = _patch_spec(
-        {"dpBudgetLimitMilli": 100_000},
+        {"dpBudgetLimitMilli": 100_000, "requireTranscript": True},
         {"allowUnattestedFinalize": False},
     )
     violations, warnings = check_spec(spec)
@@ -76,18 +76,25 @@ def test_patch_spec_dev_flags_flagged():
         task_registry={},  # absent delay = instant unbonding = violation
     )
     violations, warnings = check_spec(spec)
-    assert len(violations) == 4
+    assert len(violations) == 6
     assert any("allowInsecureDemoParams" in v for v in violations)
     assert any("allowUnattestedFinalize" in v for v in violations)
     assert any("dpBudgetLimitMilli" in v for v in violations)
     assert any("unbondingDelayBlocks" in v for v in violations)
+    # P2a: the runtime default is the permissive rollout value, so an absent
+    # flag is a violation — a chain without it accepts unauditable rounds.
+    assert any("requireTranscript" in v for v in violations)
+    # S8: an unpriced task is one whose bond cannot be shown to deter it.
+    assert any("allowUnpricedTasks" in v for v in violations)
     assert warnings == []
 
 
 def test_patch_spec_missing_aggregation_flag_fails():
     # Runtime default for the bridge is the permissive dev value, so an
     # absent flag is a violation.
-    violations, _ = check_spec(_patch_spec({"dpBudgetLimitMilli": 100_000}, {}))
+    violations, _ = check_spec(
+        _patch_spec({"dpBudgetLimitMilli": 100_000, "requireTranscript": True}, {})
+    )
     assert any("absent" in v for v in violations)
 
 
@@ -99,6 +106,8 @@ def _raw_spec(
     unattested: str | None,
     budget: str | None = None,
     delay: str | None = "0x8013030000000000",  # SCALE u64 LE: 201_600
+    require_transcript: str | None = "0x01",
+    allow_unpriced: str | None = "0x00",
 ) -> dict:
     top: dict[str, str] = {"0xdeadbeef": "0x00"}
     if demo is not None:
@@ -109,6 +118,10 @@ def _raw_spec(
         top["0x" + storage_key("FlPow", "DpBudgetLimit")] = budget
     if delay is not None:
         top["0x" + storage_key("TaskRegistry", "UnbondingDelay")] = delay
+    if require_transcript is not None:
+        top["0x" + storage_key("FlPow", "RequireTranscript")] = require_transcript
+    if allow_unpriced is not None:
+        top["0x" + storage_key("TaskRegistry", "AllowUnpriced")] = allow_unpriced
     return {"genesis": {"raw": {"top": top}}}
 
 
@@ -124,20 +137,29 @@ def test_raw_spec_production_ok():
 def test_raw_spec_dev_flags_flagged():
     violations, warnings = check_spec(
         _raw_spec(
-            "0x01", "0x01", budget="0x0000000000000000", delay="0x0000000000000000"
+            "0x01",
+            "0x01",
+            budget="0x0000000000000000",
+            delay="0x0000000000000000",
+            require_transcript="0x00",
+            allow_unpriced="0x01",
         )
     )
-    assert len(violations) == 4
+    assert len(violations) == 6
     assert any("AllowDemoParams" in v for v in violations)
     assert any("AllowUnattested" in v for v in violations)
     assert any("DpBudgetLimit" in v for v in violations)
     assert any("UnbondingDelay" in v for v in violations)
+    assert any("RequireTranscript" in v for v in violations)
+    assert any("AllowUnpriced" in v for v in violations)
     assert warnings == []
 
 
 def test_raw_spec_missing_keys_fail():
-    violations, _ = check_spec(_raw_spec(None, None, delay=None))
-    assert len(violations) == 4
+    violations, _ = check_spec(
+        _raw_spec(None, None, delay=None, require_transcript=None, allow_unpriced=None)
+    )
+    assert len(violations) == 6
 
 
 def test_unrecognized_spec_raises():
@@ -155,7 +177,7 @@ def test_cli_fixture_roundtrip(tmp_path):
     good.write_text(
         json.dumps(
             _patch_spec(
-                {"dpBudgetLimitMilli": 100_000},
+                {"dpBudgetLimitMilli": 100_000, "requireTranscript": True},
                 {"allowUnattestedFinalize": False},
             )
         )

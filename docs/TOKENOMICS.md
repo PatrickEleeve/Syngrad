@@ -1,0 +1,139 @@
+# Tokenomics — the economic safety condition
+
+Scope note, up front: this document covers **S8 of `docs/FLPOW_SECURITY.md`**
+— the inequality that has to hold for cheating to be negative-EV, and the
+worked numbers behind it. It is not a full token-design document. The token
+table and reward formula in `CLAUDE.md` remain the reference for those; what
+was missing, and what this fills, is that *nothing stated or enforced the
+relationship between the bond, the slash and the audit rate*.
+
+---
+
+## 1. The condition
+
+Cheating is negative-EV only if the expected loss from being caught exceeds
+the cost of doing the work honestly, with margin:
+
+```
+P_audit · f_slash · Bond  >  λ · C_round
+```
+
+| Symbol | Meaning | Where it lives |
+|---|---|---|
+| `P_audit` | probability a submission is audited | `FlPow::AuditProbability` |
+| `f_slash` | fraction of bond slashed on audit failure | `SlashReason::AuditFailure::base_bps()` |
+| `Bond` | worker's at-risk stake | `TaskRegistry::MinWorkerBond` |
+| `C_round` | compute cost of one honest round | `TrainingTask.expected_round_cost` |
+| `λ` | safety margin (≥ 3) | `TaskRegistry::EconomicSafetyMarginX100` |
+
+**Enforced at task creation** (`ensure_economically_deterred`): a task whose
+declared `expected_round_cost` the configured bond cannot deter is
+**rejected**. Creation is the only honest place for the check — accepting
+such a task means running one where cheating is positive-EV *by
+construction*, and no amount of later auditing repairs that.
+
+`expected_round_cost` is stored on the task, so the value the check was
+evaluated against stays auditable afterwards. A check whose input is not
+recorded cannot be re-derived.
+
+---
+
+## 2. Why the audit rate could rise, and what it bought
+
+The single biggest lever here is not the bond — it is `P_audit`, and it moved
+only because P2b made auditing cheap.
+
+| | before P2b | after P2b |
+|---|---|---|
+| what an audit does | a committee votes | re-executes `m` of `k` steps |
+| cost of one audit | ~100% of a round (full re-execution) or nothing at all | **~0.6%** (`m=3`, `k=500`) |
+| affordable `P_audit` | 5% | **25%** |
+| bond required for the same deterrence | `B` | **`B / 5`** |
+
+This is the strongest argument for the transcript construction beyond
+soundness: cheap verification is what makes the economics close at a bond
+workers will actually post. At 5% audit rate the required bond is 5× larger
+for identical deterrence, which prices out exactly the small honest
+participants the network wants.
+
+---
+
+## 3. Worked numbers (7B reference workload)
+
+Deployed constants: `P_audit = 25%`, `f_slash = 10%`, `λ = 3.0`.
+
+```
+deterrent per unit of bond = 0.25 · 0.10 = 0.025
+max securable round cost   = 0.025 · Bond / 3.0 = Bond / 120
+required bond              = 120 · C_round
+```
+
+So **the bond must be 120× the cost of one round.** Reading that off for the
+reference workloads:
+
+| workload | `C_round` (bond units) | required `MinWorkerBond` |
+|---|---|---|
+| `demo` (smoke) | 1 | 120 |
+| `mnist-cnn`, k=50 | 10 | 1 200 |
+| 7B adapter, k=500 | 1 000 | 120 000 |
+
+**The checked-in `MinWorkerBond = 1_000` therefore secures round costs up to
+8 bond units.** That is fine for the demo and smoke profiles and is *not*
+enough for the 7B reference workload — a production chain running it must
+raise the bond to ~120 000, or the task is refused at creation. That refusal
+is the intended behaviour, not a limitation to work around: the alternative
+is a chain that accepts work it cannot secure.
+
+**What "bond units" are is a deployment decision.** The inequality is
+homogeneous — it constrains the *ratio* of bond to round cost, not the
+absolute scale — so a network sets `C_round` in whatever unit its bond is
+denominated in, and the condition holds regardless. What must not happen is
+`C_round` being declared in one unit and the bond configured in another;
+nothing on-chain can detect that, and it is the most likely way for this
+check to be satisfied on paper and meaningless in practice.
+
+---
+
+## 4. The constants must not drift
+
+The check reads task-registry constants that **mirror** parameters owned by
+other pallets:
+
+* `AuditProbabilityBps` must equal `FlPow::AuditProbability`
+* `AuditFailureSlashBps` must equal `SlashReason::AuditFailure::base_bps()`
+
+Substrate offers no way to make one pallet's constant *be* another's here
+(the dependency runs task-registry → fl-pow, not back), so this is enforced
+by test: `economic_constants_match_the_live_parameters`. Silent drift would
+leave the check looking enforced while comparing against numbers the network
+no longer uses — worse than not having it, because it produces false
+confidence.
+
+`scripts/check_prod_spec.py` additionally asserts
+`TaskRegistry.AllowUnpriced == false` on production genesis: an unpriced task
+(`expected_round_cost = 0`) is one whose bond **cannot be shown** to deter
+cheating, so permitting them re-opens the gap for any task that opts out.
+
+---
+
+## 5. What this does not cover
+
+Stated plainly, because an economic argument that hides its assumptions is
+worse than none:
+
+* **λ ≥ 3 is a convention, not a derivation.** It is not calibrated against
+  a measured attacker cost model; it is headroom against the estimate of
+  `C_round` being wrong by a factor of a few.
+* **`C_round` is creator-declared.** The chain cannot verify a task's true
+  compute cost. A creator who under-declares gets a task admitted at too low
+  a bond. What bounds this is that the creator is also the party funding the
+  reward budget, so under-declaring cost to weaken the security of one's own
+  task is self-defeating — but it is an incentive argument, not a mechanism.
+* **The condition is per-round and per-worker.** It does not price a
+  coordinated group amortising one fabrication across many identities, which
+  is Sybil resistance and rests on the bond being capital-costly, not on this
+  inequality.
+* **Slashing must actually be collectable.** That is A2's unbonding delay
+  (`TaskRegistry.UnbondingDelay > 0`, asserted in the production spec gate);
+  without it a cheater exits before the audit resolves and `f_slash · Bond`
+  is zero regardless of what this document says.

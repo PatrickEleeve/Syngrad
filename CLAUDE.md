@@ -2,11 +2,25 @@
 
 ## Project Overview
 
-FLChain is a decentralized large-scale compute network that replaces traditional Proof-of-Work's wasteful hash computation with useful Federated Learning training tasks. Miners earn rewards by contributing gradient updates to global model training, verified on-chain through a hybrid FL-PoW + DPoS consensus mechanism.
+FLChain is a decentralized large-scale compute network in which useful Federated
+Learning training — not wasteful hash computation — is what earns block rewards.
+Workers earn by contributing gradient updates to global model training, verified
+on-chain.
+
+**What secures the chain (read this before sizing the security budget).** Chain
+safety comes entirely from DPoS + Aura + GRANDPA. FL-PoW contributes NOTHING to
+block security: it is a proof-of-useful-*contribution* layer that governs reward
+eligibility and slashing, not a Sybil-resistance mechanism. Rewriting history
+costs an attacker stake, not training compute. "FL-PoW" keeps the name for
+continuity with the literature; read it as "verified useful work", never as
+"work that orders blocks".
 
 **Target scenario**: Distributed pre-training of general-purpose large language models (7B–70B parameters) across heterogeneous nodes, where private data never leaves its origin.
 
-**Core thesis**: Every unit of compute spent on consensus should produce real ML value. Block production (DPoS) is decoupled from compute verification (FL-PoW) so the chain stays fast while training stays useful.
+**Core thesis**: Compute spent to earn rewards should produce real ML value. Block
+production (DPoS) is decoupled from compute verification (FL-PoW) so the chain
+stays fast while training stays useful — and so that a training outage degrades
+rewards, never liveness.
 
 **Cryptographic foundation**: The verification layer is built on a Verifiable Secret Sharing (VSS) scheme over rings, based on Integer Commitments over Groups of Unknown Order. This approach is adapted from *"A Proof System for Rings"* (Chen, Guo, Liu — NYU Shanghai Capstone, Fall 2025, supervised by Mingyuan Wang). The key insight is that by proving input validity (range + modular consistency) via VSS *before* computation begins, the subsequent MPC/aggregation protocol only needs semi-honest security — dramatically reducing overhead. Gradients are committed as integers in an RSA group (no finite-field encoding overhead), and Σ-protocol NIZKs prove norm bounds and shard consistency natively over rings.
 
@@ -243,13 +257,21 @@ pub const BLOCK_TIME_MS: u64 = 3000;               // 3 second block time
 pub const NUM_DELEGATES: u32 = 21;                  // Active DPoS delegates
 pub const MIN_TRAIN_STEPS: u32 = 50;                // Minimum k (adaptive)
 pub const MAX_TRAIN_STEPS: u32 = 500;               // Upper bound for k
-pub const AUDIT_PROBABILITY: f64 = 0.05;            // 5% audit selection
-pub const AUDIT_SAMPLE_SIZE: usize = 64;            // Data points to re-check
-// NOT IMPLEMENTED. No re-execution or cosine comparison exists in the
-// tree: `vote_audit` records a committee-supplied boolean. See
-// docs/FLPOW_SECURITY.md (G2) for the gap and S1 for the design that
-// would make this constant meaningful.
-pub const COSINE_SIM_THRESHOLD: f64 = 0.95;         // (design target)
+pub const AUDIT_PROBABILITY: f64 = 0.25;            // 25% (raised in S8: P2b made
+                                                    // an audit cost ~0.6% of a round)
+// SUPERSEDED by P2b/S7. The real T1 leak is `AuditedStepsPerRound *
+// batch_size` records per audited round (~192 deployed), NOT 64 — check 4
+// re-executes a step and needs the WHOLE batch that produced it, so it
+// cannot be sampled down. The enforced bound is
+// `pott.MAX_AUDIT_RECORDS_PER_ROUND = 256`; see docs/PRIVACY.md.
+pub const AUDIT_SAMPLE_SIZE: usize = 64;            // (superseded, unused)
+// SUPERSEDED by P2b. The audit no longer compares gradient statistics by
+// cosine similarity — it re-executes `AuditedStepsPerRound` steps of the
+// worker's committed transcript and compares the recomputed parameter
+// state under an L-inf tolerance ε (see fl/flchain_fl/transcript_audit.py).
+// This constant is unused; kept only so the delta against the original
+// design is legible.
+pub const COSINE_SIM_THRESHOLD: f64 = 0.95;         // (superseded)
 pub const SLASH_FRACTION: Perbill = Perbill::from_percent(10);
 pub const MAX_GRADIENT_NORM: f64 = 10.0;            // Gradient clipping bound
 pub const MIN_WORKERS_PER_EPOCH: u32 = 10;          // Minimum for aggregation
@@ -262,6 +284,20 @@ pub const SECURITY_SLACK_BITS: u32 = 128;           // Slack ℓ for statistical
 // P_min = min over T-subsets of Π p_i — reconstruction uniqueness bound
 // L = randomness bound such that p_0 · L ≪ P_min
 // These are derived at task creation time based on num_shards and security parameter
+
+// === PoTT parameters (P2a, docs/FLPOW_SECURITY.md S1) ===
+// `TrainingTranscriptMetaData.scale_log2` — fixed-point exponent every
+// transcript state hash uses. Default 16 (`pott.DEFAULT_SCALE_LOG2`),
+// accepted range [8, 40]. CONSENSUS-RELEVANT and load-bearing for P2b:
+// perturbations below 2^-scale_log2 are invisible to a state hash, so the
+// audit tolerance ε can never be set below one quantization unit.
+// Quantization is `int(round(x * 2^s))` — IEEE-754 round-half-to-even — so a
+// Rust twin must NOT use `f64::round()` (half-away-from-zero).
+//
+// `FlPow::RequireTranscript` — genesis flag, default false for rollout.
+// Production genesis MUST set it true (`scripts/check_prod_spec.py` asserts
+// this): a chain that accepts commitments without a transcript binding has
+// no compute-integrity guarantee at all.
 ```
 
 ### Gradient Commitment Structure
@@ -563,18 +599,37 @@ Layer 3: Verifiable Secret Sharing — VSS (guarantees input validity)  [NEW]
    └── R_mod NIZK: shifted-base Σ-protocol proves S ≡ s_i (mod p_i)
    └── Decouples input validity from MPC computation phase
 
-Layer 4: Probabilistic Audit (INTENDED to guarantee computation integrity)
-   └── VRF-based random selection (5% of submissions)          [implemented]
+Layer 4: Probabilistic Audit (guarantees computation integrity)
+   └── VRF-based random selection (25% of submissions)         [implemented]
    └── DP policy/seed reveal verified against a pre-commitment [implemented]
-   └── Off-chain re-execution with deterministic seed          [NOT IMPLEMENTED]
-   └── Cosine similarity check on gradient statistics          [NOT IMPLEMENTED]
+   └── Sampled, bonded audit committee + commit-reveal votes   [implemented: P1]
+   └── Dataset pre-commitment (S2: commit_task_dataset)        [implemented: P2a]
+   └── Training-transcript commitment (S1: PoTT hash chain)    [implemented: P2a]
+   └── Beacon-selected step indices (AuditBeacons)             [implemented: P2b]
+   └── Off-chain re-execution of selected steps                [implemented: P2b]
+   └── Tolerance comparison on the recomputed state            [implemented: P2b]
+   └── Cohort-relative anomaly detection (flag-only)           [implemented: S4]
+   └── Leave-one-out per-worker contribution signal            [implemented: S5]
+   └── Robust outlier statistic on the opened projection       [implemented: S6a]
+   └── Verdict fraud proofs (challenge_audit_verdict)          [implemented: S3.3]
+   └── Economic safety condition enforced at task creation     [implemented: S8]
    └── Slashing for audit failures                             [implemented]
+   └── Excluding flagged workers from the aggregate            [DEFERRED: S6b]
+   └── TEE tier for silos that permit no leak                  [DEFERRED: P6]
 
-   ** The verdict today is a committee vote, not a re-execution: the chain
-   cannot currently distinguish real training from a well-formed
-   fabrication. docs/FLPOW_SECURITY.md is the analysis and the remediation
-   design (Proof of Training Transcript). Read it before relying on this
-   layer. **
+   ** The chain CAN now tell real training from a well-formed fabrication.
+   Four bounds on that, all documented in docs/FLPOW_SECURITY.md §0:
+
+   1. Detection is a SPOT CHECK, not a proof: skipping j/k steps evades all
+      m probes with probability ((k-j)/k)^m.
+   2. ε is calibrated IN-PROCESS only (0 false positives on one machine).
+      That proves the encode/restore path is exact, not the fleet spread.
+      Run scripts/calibrate_audit_epsilon.py across heterogeneous hardware
+      before production.
+   3. S6a DETECTS Byzantine updates but does not EXCLUDE them — flagged
+      workers still fold into the aggregate until S6b lands.
+   4. S8's economics rest on a creator-declared C_round and a conventional
+      lambda = 3, neither derived from a measured attacker model. **
 ```
 
 ### Why VSS Replaces EZKL/Groth16
@@ -1330,15 +1385,16 @@ cd fl && pytest tests/test_vss_prover.py tests/test_dh_secure_agg.py \
 
 7. **Pipeline parallelism over data parallelism for large models**: 7B+ models don't fit on a single GPU. Sharding by layer groups allows each worker to hold 1-2 shards in VRAM. Aggregation is per-shard, reducing communication overhead.
 
-8. **Probabilistic audit over full re-execution**: Full re-execution of every gradient is O(n × training_cost) — infeasible. 5% sampling with severe slashing is intended to make cheating negative-EV while keeping verification cost at O(0.05n).
+8. **Probabilistic audit over full re-execution**: Full re-execution of every gradient is O(n × training_cost) — infeasible. Sampling with severe slashing makes cheating negative-EV while keeping verification cost at O(P_audit · n).
 
-   **Status caveat**: the re-execution half of this argument is not
-   implemented (the audit verdict is a committee vote), the committee is
-   the validator set, and the bond/slash/audit-rate inequality the
-   "negative-EV" claim depends on is neither stated nor enforced anywhere.
-   See docs/FLPOW_SECURITY.md — the remediation design makes an audit cost
-   ~0.6% of a round, which is what lets the audit rate rise enough for the
-   economics to actually close.
+   **As implemented**: an audit re-executes `AuditedStepsPerRound` (3) of
+   the worker's `k` committed transcript steps — ~0.6% of the round at
+   k=500. That is what let `AUDIT_PROBABILITY` rise 5% → 25%, which in turn
+   cuts the bond the S8 safety condition demands by 5× for identical
+   deterrence. The inequality `P_audit · f_slash · Bond > λ · C_round` is
+   now enforced at task creation and asserted on production genesis; see
+   docs/TOKENOMICS.md for the worked numbers and the assumptions it rests
+   on.
 
 ---
 

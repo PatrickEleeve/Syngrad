@@ -1,6 +1,10 @@
 # FL-PoW Security Analysis and Remediation Design
 
-Status: **design document, not implemented.** This is the authoritative
+Status: **implemented through S6b and S7's structural half; only the T2/T3
+verifiers (P6) remain.** Every phase
+of the remediation train below is landed except the two the plan itself
+defers, each with stated unblock conditions. Section 6 records the residual
+risk that survives all of it. This is the authoritative
 analysis of what FLChain's "useful work" layer actually guarantees today,
 where it does not hold up, and a complete protocol design that closes the
 gaps. `docs/THREAT_MODEL.md` catalogues the deployed defenses; this document
@@ -14,26 +18,47 @@ GRANDPA over the DPoS set) is out of scope and unaffected.
 
 ## 0. The honest bottom line
 
-**Today the network cannot distinguish real training from a well-formed
-fabrication.** Everything the chain verifies about a submission is either
+**The chain can now distinguish real training from a well-formed
+fabrication** — an audit re-executes a beacon-selected slice of the worker's
+committed trajectory and compares the recomputed state under a tolerance.
+That was the mainnet blocker, and it is closed.
 
-* a statement about a number the worker *chose* (the range proof bounds a
-  quantized norm; the modular proof binds it to a shard), or
-* a self-reported field (`num_steps`, `num_samples`), or
-* a consistency check against the worker's own history.
+What that does and does not buy, precisely:
 
-The one mechanism that could catch fabrication — the probabilistic audit —
-is, in the deployed code, a committee **vote**: `vote_audit` records a
-`passed: bool` supplied by delegates. The cosine-similarity re-execution
-described in `CLAUDE.md` and `docs/CONSENSUS.md` exists in neither the Rust
-nor the Python tree. And the committee is the validator set
-(`DposAuditCommittee` reads `Dpos::active_delegates()`), so "useful work" is
-currently secured by trust in the same 2/3 that produce blocks — not by
-cryptography and not by economics.
+* **Detection is probabilistic, by design.** A worker skipping a fraction
+  `j/k` of its steps evades all `m` probes with probability `((k−j)/k)^m`.
+  With `m = 3` that is not a proof of computation, it is a spot check whose
+  evasion probability is bounded and priced.
+* **The pricing rests on two soft inputs.** The S8 bond inequality is
+  enforced, but against a creator-*declared* `C_round` and a conventional
+  λ = 3. Neither is derived from a measured attacker cost model.
+* **ε is calibrated in-process only.** Zero honest false positives on one
+  machine proves the encode/restore path is exact; it does not bound the
+  spread across heterogeneous fleet hardware. Run
+  `scripts/calibrate_audit_epsilon.py` with the audit half on different
+  hardware before a production rollout.
+* **Byzantine updates are now excluded, opt-in.** S6b removes flagged
+  workers from the aggregate by treating them as DROPPED (pairwise masks
+  cancel only over the exact survivor set, so exclusion has to be a drop).
+  Enforcement is off by default and degrades to observe-only if the chain's
+  verdict does not arrive in time — liveness beats enforcement at the
+  margin, and the reward-side consequence applies either way.
+* **Data authenticity remains unprovable.** S2 shows the records predate
+  audit selection; nothing shows they are real rather than plausible
+  synthetic. That is a permanent limit of FL, not a roadmap item.
+* **The audit leaks raw records.** T1's bargain: ~192 records per audited
+  round (`AuditedStepsPerRound × batch_size`), not the "≤ 64" earlier drafts
+  of this document claimed. Bounded, enforced, and now COUNTED per worker
+  (`dp.AuditDisclosureLedger`) — but deliberately never folded into ε,
+  because a full disclosure of a subsample does not compose like a Gaussian
+  mechanism. See docs/PRIVACY.md.
 
-Nothing here is exploitable *by an outsider*; it is a soundness gap that a
-participant with ordinary access can exploit for profit. It is therefore a
-mainnet blocker, not a research nicety.
+The committee that issues verdicts is no longer the block-producer set: it is
+sampled from a bonded verifier pool, votes commit–reveal, and a wrong verdict
+is slashable through `challenge_audit_verdict`. A colluding majority can
+still lie — but no longer undetectably or for free.
+
+For what remains after all of it, see §6.
 
 ---
 
@@ -71,10 +96,13 @@ the task profile, because it changes what the network promises data owners.
 | The opened coordinates match the committed update vector | **Yes** — spec 12 Merkle openings at chain-derived indices | Real and valuable: binds the *submitted vector* |
 | The aggregate equals the sum of committed updates | **Yes** — on-chain sketch recomputation | Real; catches a lying leader |
 | DP noise parameters match what was declared | **Yes** — `dp_noise_commitment` pre-commitment + selected reveal | Real; the one honest audit path that exists |
-| **`num_steps` training steps were performed** | **No** | Self-reported `u32`, compared only to a minimum (`verification.rs:123`) |
-| **The update came from the worker's real data** | **No** | No dataset commitment exists anywhere |
-| **The update is not adversarial** | **No** | Norm-bounded ≠ benign; no robust aggregation |
-| **The audit verdict reflects re-execution** | **No** | `vote_audit` takes a boolean; no re-execution code exists |
+| **`num_steps` training steps were performed** | **Partly** — P2a/P2b | The transcript binds the whole trajectory and an audit re-executes `m` of `k` steps. Not a proof of *all* `k`: skipping a fraction `j/k` evades all probes with probability `((k−j)/k)^m` |
+| **The update came from the worker's real data** | **Partly** — S2 | `data_root` is pre-committed and audits resolve it from the chain, so records provably predate selection. Cannot show the data is *authentic* rather than plausible synthetic — a permanent limit, see S2 |
+| **The update is not adversarial** | **Yes, opt-in** — S6a+S6b | The chain runs a robust statistic on the opened projection and publishes who it flags; the aggregator drops them from the fold (`AGGREGATOR_ENFORCE_EXCLUSION`). Degrades to observe-only if the verdict is late |
+| **The audit verdict reflects re-execution** | **Yes** — P2b | `TranscriptAuditor` re-executes beacon-selected steps; the committee votes that result and commits an evidence hash. Verdicts are challengeable (S3.3) |
+| **The verdict-makers are accountable** | **Yes** — P1 + S3.3 | Committees are sampled from a bonded verifier pool (not block producers) and vote commit–reveal; a wrong verdict is slashable via `challenge_audit_verdict` |
+| **The reward's α-term reflects individual work** | **Yes** — S5 | Leave-one-out alignment scales the round loss delta per worker, so a near-zero update forfeits the performance bonus |
+| **Cheating is negative-EV** | **Conditionally** — S8 | The bond inequality is enforced at task creation; it rests on a creator-declared `C_round` and a conventional λ = 3 (see docs/TOKENOMICS.md §5) |
 
 ---
 
@@ -101,15 +129,24 @@ the task profile, because it changes what the network promises data owners.
 The core construction. It replaces "trust that k steps happened" with
 "commit to the whole trajectory, then prove a random slice of it".
 
-**Pre-round commitment.** Before training, alongside the existing gradient
-commitment, the worker publishes
+**Trajectory commitment.** (The first draft called this "pre-round"; only
+`data_root` is genuinely committed before the round. `training_commitment`
+folds `num_steps`, so it is submitted in the SAME extrinsic as
+`transcript_root` — the binding that matters is that both are fixed before
+the worker learns which steps are audited, which the delayed beacon
+guarantees.) The worker publishes
 
 ```
 training_commitment = H( data_root ‖ model_root ‖ hyper_hash ‖ H(seed) )
 ```
 
 * `data_root` — Merkle root over the worker's local dataset shard (S2);
-  committed once at task join, not per round.
+  committed once per (worker, task) via a new `commit_task_dataset`
+  extrinsic. Note: **there is no "task join" in this codebase** — workers
+  register globally (`register_worker`) and are attached to tasks by the
+  deterministic scheduler (`assign_task` / `auto_assign_epoch_tasks`), so
+  the commitment needs its own call, gated on live registration AND presence
+  in `TaskAssignments`.
 * `model_root` — hash of the starting parameters. The chain already knows
   the canonical value (deterministic init + accumulated delta), so it can
   check this equals the round's expected checkpoint instead of trusting it.
@@ -120,8 +157,9 @@ training_commitment = H( data_root ‖ model_root ‖ hyper_hash ‖ H(seed) )
 step and commits the Merkle root with its submission:
 
 ```
-step_i        = ( i, state_hash_{i-1}, state_hash_i, grad_norm_i )
-state_hash_i  = H( θ_i )                       # exact hash of claimed params
+step_i         = ( i, state_hash_{i-1}, opt_hash_{i-1}, state_hash_i, grad_norm_i )
+state_hash_i   = H( encode_int_vector( quantize(θ_i, 2^s) ) )
+opt_hash_{i-1} = H( encode_int_vector( quantize(optimizer_state_{i-1}, 2^s) ) )
 transcript_root = MerkleRoot( step_0 … step_{k-1} )
 ```
 
@@ -129,12 +167,36 @@ The transcript is a **hash chain**: step *i+1*'s input state must be step
 *i*'s output state. This is what makes partial fabrication useless — see the
 soundness argument below.
 
+Two corrections to the first draft of this section, both found by reading the
+trainers this repo actually ships:
+
+* **`opt_hash` is not optional.** The first draft chained parameters only.
+  Two of the three model families in `model_zoo.py` use stateful optimizers —
+  `mnist-cnn` uses SGD with momentum, `lora` uses AdamW — so `θ_{i-1} → θ_i`
+  is **not** reproducible from parameters alone. Without the optimizer state
+  in the leaf, a single-step re-execution of those families cannot be
+  verified at all, and PoTT would only ever work for the `demo` family.
+* **`state_hash = H(θ)` is under-specified.** θ is a float tensor; a raw
+  float hash is neither reproducible across hardware nor comparable. Hash
+  the fixed-point encoding the repo already uses for committed vectors
+  (`gradient_quantizer.quantize_vector` then `sketch.encode_int_vector`,
+  16-byte big-endian two's complement), with the scale exponent `s` bound
+  into `hyper_hash`. Note for any reimplementation: `quantize_vector` uses
+  `int(round(x·scale))` — IEEE-754 round-half-to-even — so a Rust twin must
+  NOT use `f64::round()` (half-away-from-zero). **Consequence for the audit:
+  perturbations below `2^-s` are invisible to the hash, so ε can never be
+  set below one quantization unit.**
+
 **Audit.** When the delayed beacon selects a worker (the existing
 `AuditEntropyDelayBlocks` machinery), it also derives `m` step indices out
 of `k`. Within a deadline the worker reveals, for each selected step *i*:
 
 * the Merkle path of `step_i` in `transcript_root`;
-* `θ_{i-1}` (the claimed input state);
+* `θ_{i-1}` **and `θ_i`** (the claimed input AND output state — the first
+  draft revealed only the input, but the verifier's tolerance comparison in
+  check 2 needs the claimed output value, not just its hash);
+* `optimizer_state_{i-1}`, without which stateful optimizers cannot be
+  stepped;
 * the batch records used at step *i*, with Merkle paths into `data_root`;
 * `seed`, so batch selection is reproducible.
 
@@ -144,6 +206,21 @@ The verifier recomputes one optimizer step and accepts iff
 2. `‖ θ_i^recomputed − θ_i ‖_∞ ≤ ε`, **and**
 3. every revealed record's Merkle path verifies against `data_root`, **and**
 4. the batch indices equal `PRF(seed, i)` under the committed `batch_size`.
+   **This requires a loader change, not just a check**: today
+   `build_demo_trainer` uses `TorchDataLoader(..., shuffle=True)` and
+   `LocalTrainer.train_steps` cycles it, so batch composition is torch-RNG
+   driven and unreproducible. PoTT mode must swap in a PRF-indexed loader,
+   and the seed must be derived PER ROUND from the chain beacon (the pattern
+   `derive_dp_noise_seed` already uses) — a process-lifetime seed would also
+   train every epoch on an identical batch sequence, a training-quality
+   regression.
+
+Check 0, added in review: **the auditor reads `data_root` from the on-chain
+`WorkerDatasetCommitments`, never from the reveal payload**, and recomputes
+`training_commitment` against it. `training_commitment` is an opaque hash, so
+the pallet itself cannot verify the `data_root` folded into it matches the
+registry — this convention is what makes the S1↔S2 link real rather than an
+existence check.
 
 **Cost.** `m` forward/backward passes on one batch each, versus `k` for full
 re-execution. With `k = 500, m = 3` an audit costs **0.6%** of the round it
@@ -178,6 +255,129 @@ fields on `GradientCommitment`; a `reveal_training_steps` extrinsic (or DA
 publication with an on-chain hash, preferred for size); step-index
 derivation folded into the existing delayed-beacon audit selection.
 
+#### P2a as shipped (spec 25)
+
+`fl-pow` carries one trailing `Option<TrainingTranscriptMetaData>`
+(`chain/pallets/fl-pow/src/types.rs`) instead of two bare hashes. Two fields
+in it are additions to the design above, both because the chain would
+otherwise accept a binding no audit could act on:
+
+* **`num_leaves`, checked equal to `num_steps`.** The audit derives step
+  indices modulo the leaf count. A worker paid and difficulty-scored for
+  `k = 500` while recording 5 leaves would only ever be probed over those 5:
+  the audited fraction `m/k` silently becomes 100% of a trajectory 1% as long
+  as the one it was paid for. This is the check that keeps the evasion
+  probability `((k−j)/k)^m` meaningful.
+* **`scale_log2`, bounded to `[8, 40]`.** It is already inside `hyper_hash`,
+  but a verifier needs it to parse the transcript *before* reconstructing the
+  hyperparameters, and an unbounded value would let a worker pick a grid so
+  coarse that ε has no floor to sit above.
+
+What the pallet does **not** check, by construction: both roots are opaque
+hashes, so `validate_transcript_meta` establishes only that the binding is
+*usable by an auditor*, never that the transcript is correct. Soundness comes
+from P2b's re-execution.
+
+**Rollout gate.** `FlPow::RequireTranscript` (genesis-configured, default
+`false`) decides whether a commitment without the binding is accepted. A chain
+running with it `false` has **no compute-integrity guarantee at all** — and
+the audit path must score such a round as a failure, not a pass. Production
+genesis sets it `true`.
+
+#### P2b as shipped (spec 26)
+
+The re-execution path exists end to end and an adversarial fabrication is
+caught by it (`fl/tests/test_transcript_audit.py`).
+
+**ε calibration.** `scripts/calibrate_audit_epsilon.py` is the harness that
+produces this phase's exit number: it runs honest rounds, re-executes
+*every* step the way a committee member would, and reports the distribution
+of `‖θ_recomputed − θ_claimed‖_∞`.
+
+Measured in-process on one machine (x86-64, CPU torch):
+
+| model | samples | max deviation | FP rate at default ε |
+|---|---|---|---|
+| `demo` | 100 | 0.0 | 0.0% |
+| `mnist-cnn` (SGD+momentum) | 24 | 0.0 | 0.0% |
+
+`default_epsilon` = `8 · 2^-scale_log2` = 1.22e-4 at the default scale, which
+is ≥ the harness's recommendation on both families, and a test asserts that
+ordering so a future default cannot silently drop below what was measured.
+
+**What that number does and does not establish, stated plainly.** Zero
+in-process deviation proves the flatten/restore path is *exact* — the thing
+most likely to break and slash honest workers. It is **not** the fleet
+number: floating-point reassociation is the entire reason ε exists, so a
+one-machine measurement cannot bound the spread across different CPUs, GPUs,
+BLAS backends or thread counts. **Before a production rollout, run the
+harness with the audit half on different hardware than the training half.**
+Until that is done, the deployed ε rests on the quantization floor plus an
+8× margin, not on a measurement of the deployment's own heterogeneity.
+
+**Step selection.** `FlPow::AuditBeacons` pins `(beacon, num_leaves)` per
+audit in the same pass that draws the committee, and
+`audit_step_indices(beacon, num_leaves, m)` derives the probed steps.
+`AuditedStepsPerRound` is `m` (runtime default 3).
+
+Two things forced the design here:
+
+* **The entropy MUST be the delayed beacon.** A forced (no-baseline) audit
+  is deterministic — a worker knows its first submission will be audited —
+  so indices derivable from anything available at commitment-build time
+  would let it fabricate every step except the probed ones.
+* **The beacon is STORED, not recomputed.** `AuditEntropy` keeps moving, so
+  a verifier recomputing it a few blocks after the worker would derive
+  different steps and reject an honest reveal.
+
+`num_leaves` rides along in `AuditSelectionData` because there is no
+per-worker commitment map — only a per-task `BoundedVec` — and re-scanning
+it per lookup is not what a hot path should do.
+
+**Reveal.** `PottSession.build_audit_reveal` opens the transcript leaf and
+the batch records with Merkle paths, and carries `θ_{i-1}`,
+`optimizer_{i-1}`, `θ_i`, the seed, the dataset salt and the **hyper
+preimage**. The preimage is not optional: `hyper` is opaque, so an auditor
+given only the hash would have to take `batch_size` on trust from the party
+under audit; with it, a lie fails the `training_commitment` recomputation.
+
+**Retention, and its cost.** Check 1 is an EXACT hash match, so the worker
+must hand back the very vectors it hashed — it cannot re-derive them, and
+the audited steps are only known after training. `RoundStateStore` therefore
+retains `k · (2|θ| + |opt|)` floats per round. A round exceeding
+`PottConfig.max_state_bytes` retains nothing and **claims no transcript at
+all**, because advertising a `transcript_root` the worker cannot open
+promises an audit answer that never arrives — strictly worse than
+advertising nothing. Known gap: for large models this budget is the binding
+constraint. A checkpoint-every-C-steps scheme plus deterministic replay
+would cut it to `|θ|·k/C` at the cost of requiring bit-exact replay on the
+worker's own machine; not built, and the budget refusal is what keeps the
+gap visible rather than silent.
+
+**Verdict.** `TranscriptAuditor` runs checks 0–4 and `AuditCommitteeVoter`
+votes its result, committing `evidence_hash(findings)` — a digest, never the
+payload, which contains training records. A verifier with no re-executor
+still runs checks 0–3 but scores 5000 bps rather than a full pass, so
+"checked" and "could not check" stay distinguishable.
+
+**Transport, stated plainly.** The reveal travels through the shared
+filesystem mailbox (`AuditRevealStore`), whose size cap moved from 16 KiB to
+64 MiB because a transcript opening is `O(m·|θ|)` rather than a few scalars.
+That works when worker and auditor share a volume — the compose topology,
+where `audit-reveal-data` is now mounted into both. **A multi-machine
+deployment needs the reveal on the DA layer with only its hash on chain**,
+which is the shape this section calls "preferred for size". Not built.
+
+**Worker side.** Gated on `FLCHAIN_POTT=1`:
+`fl/flchain_fl/pott.py` (frozen encodings + recorder + durable store),
+`pott_session.py` (per-task/per-round orchestration),
+`data_loader.PrfIndexLoader` (reproducible batches),
+`LocalTrainer.transcript_recorder` (records `θ` **and** the optimizer state
+per step). PoTT setup failures degrade the round to an unauditable-but-valid
+submission rather than dropping real training on the floor — the accept/reject
+policy lives on-chain in `RequireTranscript`, which is the only place that can
+enforce it uniformly.
+
 ### S2 — Dataset pre-commitment *(closes G7)*
 
 At task join the worker publishes
@@ -196,7 +396,8 @@ whatever it submitted. With it, the revealed records provably predate the
 selection.
 
 **Privacy cost, stated plainly.** An audited worker reveals up to
-`AUDIT_SAMPLE_SIZE` (64) records. This must be charged to the privacy
+`MAX_AUDIT_RECORDS_PER_ROUND` (256) records — ~192 at the deployed
+`m = 3` and batch 64. This must be charged to the privacy
 budget: extend the RDP accountant with a reveal term and refuse further
 participation when the combined budget is exhausted. `docs/PRIVACY.md` must
 say that under the default profile, data leaves the silo *under audit*,
@@ -207,6 +408,36 @@ bounded and accounted — not never.
 *consistency*, never data *provenance*. Defense is task-level: the task
 creator vets participants, or requires out-of-band data attestation. This
 must be documented as a permanent limit, not a roadmap item.
+
+#### S2 as shipped (spec 25)
+
+`TaskRegistry::commit_task_dataset` (call 17) →
+`WorkerDatasetCommitments: (task, worker) -> DatasetCommitment`. Three
+details that only surface against the real code:
+
+* **"At task join" does not exist here.** Workers register globally
+  (`register_worker`) and the deterministic scheduler attaches them
+  (`assign_task` / `auto_assign_epoch_tasks`), so the commitment needs its
+  own call, gated on live registration AND presence in `TaskAssignments`.
+* **`effective_from_epoch = task.epoch + 1`, always.** A commitment that took
+  effect immediately would let a worker selected for audit publish a
+  fabricated dataset covering the very round it is being audited for —
+  exactly the attack this section exists to close.
+* **Depth-1 retention of the superseded entry.** A worker whose local shard
+  legitimately grows must be able to re-commit without failing an audit of
+  the round that ran under the old root. Retention is deliberately ONE: a
+  worker that re-commits twice inside the audit horizon loses the ability to
+  answer an audit of the oldest round, which fails *its own* audit. That is
+  self-punishing, not exploitable, so an unbounded history buys nothing.
+
+`Pallet::dataset_commitment_at(task, worker, epoch)` is what an auditor
+resolves check 0 against. It returns `None` for a round no commitment covers,
+and **`None` means UNAUDITABLE, which must be scored as a failure, never a
+pass** — a worker with no pre-commitment is precisely the one that can
+fabricate after selection.
+
+The privacy-budget reveal term above is still outstanding; P2b owns it,
+because P2a reveals nothing.
 
 ### S3 — Independent verification committee *(closes G3)*
 
@@ -231,20 +462,77 @@ Three changes, in increasing order of cost:
 Sampling must exclude the audited worker; excluding its delegation graph is
 best-effort and remains a residual.
 
+**Four blockers found in review, with their resolutions:**
+
+* **The reveal transport is consume-on-read.** `AuditRevealStore.consume()`
+  (`fl/flchain_fl/audit_transport.py:144`) `unlink()`s the mailbox entry, so
+  with a committee of size > 1 the first poller deletes it and the other
+  members see `reveal is None` → vote FAIL. On a 7-member committee that is
+  6 spurious failures, clearing ceil(2c/3) = 5 and slashing an honest
+  worker. **A non-destructive `peek()` is a prerequisite for any committee
+  larger than one**, not a nicety.
+* **Commit–reveal makes a premature vote irrevocable.** The existing driver
+  waits `AUDIT_REVEAL_GRACE_BLOCKS` because the worker only publishes after
+  seeing itself in `PendingAudits`. A voter that commits on its first poll
+  seals a FAIL the reveal would have refuted. The voter must not commit
+  while the reveal is absent and the grace window has not expired.
+* **`UnbondingDelay` defaults to 0** in the runtime and every mock, so a
+  verifier that skips its reveal can unbond before being slashed.
+  `unbond_verifier` must therefore ALWAYS park the bond in
+  `PendingVerifierUnbonds` and keep `VerifierBonds` until the claim,
+  regardless of the configured delay.
+* **A fresh production chain would have a 0% audit rate.** With the delegate
+  fallback switched off by genesis and a minimum committee size of 7, no
+  audit can be drawn until 7 verifiers bond. Use a **latch** instead of a
+  boolean: the delegate fallback is consulted only while the pool is below
+  the minimum, and flips off permanently once the pool has ever reached it.
+  And a pool-short forced audit is **never deleted and never silently
+  passed** — it stays pending, emits `AuditCommitteeUnavailable`, and drains
+  as `AuditInconclusive`. **"No committee available" is a coverage failure,
+  not a pass.**
+
 ### S4 — Cohort-relative anomaly detection *(closes G4)*
 
-Replace the self-referential check as the primary detector:
+Add a cohort-relative detector alongside the self-history one:
 
 ```
-z_i = |norm_i − median(norms of this task/epoch/shard)| / (1.4826 · MAD)
-reject if z_i > MaxCohortZ
+mad_eff = max(MAD, median · CohortMadFloorBps / 10_000)
+z_i     = |norm_i − median(norms of this task/epoch/shard)| / (1.4826 · mad_eff)
+if z_i > MaxCohortZ:  set should_audit  (NEVER reject)
 ```
 
-All inputs are already public on-chain (`gradient_norm_quantized`), so this
-costs one pass over the round's commitments. Keep the existing self-history
-check as a *secondary* detector for sudden change — it is genuinely useful
-for a compromised-but-previously-honest worker, and useless for a
-consistently dishonest one, which is exactly how it should be classified.
+Four things the first draft of this section got wrong, corrected here after
+reading the code:
+
+* **It cannot reject, and it cannot run at submit time as a gate.**
+  `submit_commitment` verifies ONE commitment; the cohort for
+  `(task, epoch, shard)` only exists once peers have submitted. A rejection
+  rule would be order-dependent — the adversary submits first and escapes
+  entirely, while an early outlier moves the baseline for later honest
+  workers. The check therefore sets `should_audit` and is complemented by a
+  deferred pass over the complete cohort. **A slash still only ever follows
+  a committee verdict**, which keeps the existing accountability model.
+* **"One pass over the round's commitments" is a PoV trap.** The only
+  on-chain home of `gradient_norm_quantized` is `VerifiedCommitments`, whose
+  entries carry range proofs with up to 8 auxiliary blobs of `MaxProofBytes`
+  — hundreds of KB per submission. A dedicated lean `CohortState` index
+  keyed `(task, epoch, shard)` holding only `(AccountId, u128)` pairs
+  (~2.5 KB at 64 members) is mandatory, not an optimisation.
+* **MAD = 0 is the common case, not an edge case.** Honest workers all clip
+  to the same `max_grad_norm`, so their norms cluster tightly and MAD is
+  frequently zero — an unfloored z is then infinite for every non-identical
+  member. Hence `mad_eff`, and skip the check entirely when `median == 0`.
+* **`MaxCohortZ` needs a cohort-size floor.** Median/MAD are not estimators
+  below ~5 samples. Below `MinCohortSize` the check is skipped and behaviour
+  is byte-identical to today. Single-worker and tiny-cohort rounds are
+  therefore explicitly unaffected — documented, not silently different.
+
+**"Replace" must not be read as "delete".** In the real code the
+self-history block (`verification.rs:216-237`) is a hard reject whose `else`
+branch sets `force_audit` for workers carrying the
+`NO_BASELINE_STD_SENTINEL` placeholder. Deleting it would remove the
+pre-baseline audit forcing. It stays behaviourally unchanged; only its
+classification changes — it detects *change*, not *quality*.
 
 Residual: a coordinated group large enough to move the median moves the
 baseline with it. Bound it by keeping the absolute `MAX_GRADIENT_NORM` gate
@@ -262,16 +550,42 @@ therefore not implemented as documented.
 
 **Fix, using data the chain already has.** Every participant's verified
 opened coordinates sit in `RoundOpenings` at the *same* chain-derived
-indices. Define
+indices.
+
+The first draft of this section proposed
 
 ```
-align_i = Σ_c  clamp(open_i[c], ±cap) · sign(agg[c])  /  Σ_c |clamp(open_i[c], ±cap)|
+align_i = Σ_c clamp(open_i[c], ±cap) · sign(agg[c]) / Σ_c |clamp(open_i[c], ±cap)|
 ```
 
-giving a per-worker alignment in `[−1, 1]`: a zero vector scores 0, an update
-pulling with the consensus scores positive, a poisoning update pulling
-against it scores negative. Cost is the same order as the aggregate-sketch
-sum already computed in `propose_aggregate` (≤ 256 coordinates × participants).
+**which does not deliver the property this section exists for**, on two
+counts found in review:
+
+* **It is magnitude-blind.** The expression is invariant to the scale of
+  `open_i` — a free-rider submitting a correctly-*directed* but tiny update
+  scores exactly the same as a worker doing full-magnitude honest work. That
+  is precisely the free-riding this section is meant to price.
+* **It is self-referential.** `agg` in `do_propose_aggregate` is the sum over
+  ALL participants *including worker i*, so every worker is partly aligned
+  with a total it contributed to — most visibly in a small cohort, where a
+  single worker is a large fraction of the sum.
+
+Corrected: score against the **leave-one-out** aggregate and keep magnitude,
+normalised by the cohort rather than by the worker's own norm:
+
+```
+loo_c    = agg[c] − open_i[c]                       # remove own contribution
+raw_i    = Σ_c clamp(open_i[c], ±cap) · sign(loo_c)  # signed, magnitude-carrying
+align_i  = raw_i / max(median_j(|raw_j|), 1)         # cohort-normalised, clamped to ±1
+```
+
+A zero vector scores 0; an update pulling with the consensus at typical
+magnitude scores ≈ +1; a poisoning update pulling against it scores
+negative; a tiny-but-aligned free-rider scores near 0, which is the whole
+point. All arithmetic is integer (`i128`, the wrapping semantics the sketch
+sum already uses) — no floats in the runtime. Cost is the same order as the
+aggregate-sketch sum already computed in `propose_aggregate`
+(≤ 256 coordinates × participants), plus one median over participants.
 
 Fold `align_i` into the performance term in place of the round constant, and
 keep the committee loss delta as a *round-level multiplier* (it correctly
@@ -305,6 +619,41 @@ same argument that makes the sketch a good norm estimator. It does not stop
 a slow, well-below-threshold, coordinated backdoor. That residual is real
 and should be monitored by S5's cross-round alignment history rather than
 claimed away.
+
+**S6 splits, and the data-plane half is DEFERRED.** Review found a genuine
+three-way deadlock in enforcing exclusion on the live data plane: the
+worker's post-opening drain blocks in `_submit_v2_data_plane`, which must
+return before `chain_openings.poll()` can submit the on-chain openings that
+`close_openings` needs to compute the exclusion that the aggregator is
+waiting on to fold, to make the anchor ready that the drain is waiting on.
+That is a redesign, not a patch.
+
+* **S6a (ships):** the chain-side statistic, the `RoundExcluded` set, and the
+  reporting — **observe-only**, no data-plane change. It makes exclusion
+  visible and gives S5 a partition to score against.
+* **S6b (SHIPPED):** actually removing excluded workers from the aggregate.
+  All four unblock conditions were resolved as stated:
+
+  1. The seed wait now drives `chain_openings.poll()` on every idle
+     iteration, so a worker parked on the aggregator keeps submitting the
+     on-chain openings the exclusion is computed from.
+  2. `RoundLeader._propose` gained the anchor-readiness gate; the
+     `Open`-phase gate became a commit-QUIESCENCE gate (close once the
+     committer set stops growing, with a hard cap). Moving the anchor check
+     also removed a latent bug: `_propose` used to fall back to a ZERO
+     transcript hash when the anchor was unready.
+  3. Exclusion state is cached per `(task, shard)` with an all-shards
+     barrier, written by the existing chain refresher OUTSIDE the service
+     lock — an RPC under that lock serialises the whole data plane.
+  4. The drain stays inside its armed watchdog window; the pump adds no
+     time to the round budget.
+
+  **The key realisation that made it tractable**: exclusion in a masked
+  aggregate is not a filter. Pairwise masks cancel only over the exact
+  survivor set, so dropping a term leaves the excluded worker's masks in the
+  total and corrupts every coordinate. Exclusion therefore had to be a
+  RETROACTIVE DROP — reusing the dropout reveal protocol wholesale — which
+  is also why the verdict must land before the seed is fixed, not after.
 
 ### S7 — Privacy tiers, chosen per task *(structures G7)*
 
@@ -364,15 +713,55 @@ Ordering is driven by what unblocks what: S2 is worthless without S1's
 audit, S1's audit is worthless without S3's honest verdict, and S8's
 economics only close once S1 makes audits cheap.
 
+Order below is the **review-corrected** one. The naive reading ("smallest
+first", or "P4 is cheap so do it first") is wrong for reasons that only
+surface against the real code; each is stated.
+
 | Phase | Contents | Exit criterion |
 |---|---|---|
-| **P0 — Truth in documentation** | S9; correct `CLAUDE.md`/`docs/CONSENSUS.md` so no doc describes unimplemented re-execution; add G1–G9 to `THREAT_MODEL.md` open risks | No document claims a guarantee the code does not provide |
-| **P1 — Make verdicts honest** | S3.1 + S3.2 (separate verifier registry, commit–reveal) | A colluding block-producer majority cannot by itself decide an audit; votes are provably independent |
-| **P2 — Make audits real** | S1 + S2 (transcript commitment, dataset commitment, step reveal, single-step re-execution) | A worker submitting a fabricated update is caught with the designed probability in an adversarial testnet run; ε calibrated on target hardware with a measured honest false-positive rate < 0.1% |
-| **P3 — Make cheating unprofitable** | S8 (bond condition, raised `P_audit`), S3.3 (verdict fraud proofs) | The inequality holds with λ ≥ 3 under production parameters and is CI-asserted |
-| **P4 — Make rewards mean something** | S5 (per-worker alignment), S4 (cohort anomaly) | A free-rider submitting well-formed near-zero updates earns measurably less than an honest worker in a live run |
-| **P5 — Bound poisoning** | S6 (robust statistics on the projection) | An injected bounded-norm backdoor is excluded, or its measured influence is within the documented bound |
-| **P6 — Tiered privacy** | S7 (T2 enclave path) | A T2 task completes a round with no raw record leaving the silo |
+| **P0 — Truth in documentation** ✅ | S9; correct `CLAUDE.md`/`docs/CONSENSUS.md`; add the gaps to `THREAT_MODEL.md` | No document claims a guarantee the code does not provide |
+| **Slice 0 — Audit-path hardening** ✅ | Make the forced-audit push soft-fail (it currently ends in `?`, so a full buffer REJECTS the commitment); add the `MaxTrainSteps` submission bound (`num_steps` has no upper bound today — `MaxTrainSteps` is used only by difficulty adjustment) | Three later slices stop needing their own copy of the same fix |
+| **P1 — Make verdicts honest** ✅ | S3.1 + S3.2 | A colluding block-producer majority cannot by itself decide an audit; votes are provably independent |
+| **P2a — Transcript plumbing** ✅ | S1/S2 commitments, the recorder, the PRF loader, the dataset commitment | A worker records a verifiable transcript; leaf format frozen (incl. `opt_hash`) so P2b never forces a second reset |
+| **P2b — Make audits real** ✅ | Step selection, DA reveal, single-step re-execution, evidence | A fabricated update is caught with the designed probability in an adversarial run; ε calibrated with a measured honest false-positive rate < 0.1% |
+| **S6a — Exclusion, observe-only** ✅ | Chain-side robust statistic + `RoundExcluded` | Outliers are identified and published; no data-plane behaviour change |
+| **P4 — Make rewards mean something** ✅ | S5 (leave-one-out alignment), S4 (cohort anomaly) | A free-rider submitting well-formed near-zero updates earns measurably less than an honest worker in a live run |
+| **P3 — Make cheating unprofitable** ✅ | S8 (bond condition, raised `P_audit`), S3.3 (verdict fraud proofs) | The inequality holds with λ ≥ 3 under production parameters and is CI-asserted |
+| **S6b — Exclusion, enforced** ✅ | Data-plane removal | A flagged worker's vector is masked out of the finalized aggregate; all four unblock conditions resolved |
+| **S7 — Tier declared + T1 enforced** ✅ | `PrivacyTier` on the task; reveal budget | Workers see the tier before joining; T2/T3 are REJECTED at creation rather than silently run as T1 |
+| **P6 — T2/T3 verifiers** | Attestation + ZK step verification | A T2 task completes a round with no raw record leaving the silo |
+
+**Why P1 precedes P2b and P4.** Both ship a mechanism whose only consequence
+is to *invoke the audit committee* — and that committee is currently the
+validator set voting in plaintext, where a lazy voter copies the first
+revealed verdict. Landing them first means shipping a detector wired to a
+verdict this document classifies as Critical-broken. P1 also removes one of
+P2b's blockers for free: a forced audit can currently be resolved before the
+beacon delay elapses, but once a vote requires a drawn committee, no
+committee ⇒ no vote ⇒ no premature resolution.
+
+**Why S6a precedes P4.** P4 scores every member of the frozen participant
+set; S6a is what partitions that set into included and excluded. If P4 lands
+first, an excluded worker simply has no alignment entry, which settlement
+reads as *neutral* — the same multiplier an honest worker gets. Landing S6a
+first lets P4 score excluded workers explicitly, which gives S6 a reward
+consequence without needing a slash.
+
+**One `spec_version` bump (23 → 24) for the whole train.** Every slice here
+is storage-layout-breaking (`ContributionScore` gains a trailing field;
+`GradientCommitmentData` gains two trailing `Option`s; `AuditSelectionData`
+grows), and the repo convention is testnet reset without migration — pay the
+reset once, not five times.
+
+> **Correction (P2a as shipped).** The train took two bumps, not one: P1
+> landed at 24 and P2a at **25**. The PoTT surfaces are additive and land as
+> ONE trailing `Option<TrainingTranscriptMetaData>` on
+> `GradientCommitmentData` (`training_commitment` + `transcript_root` +
+> `num_leaves` + `scale_log2`) rather than two bare `Option<[u8;32]>` —
+> either field alone proves nothing, so one `Option` makes "exactly one
+> present" unrepresentable instead of a validation rule someone can forget.
+> `num_leaves` and `scale_log2` are new relative to this section and are
+> load-bearing: see "P2a as shipped" under S1.
 
 P0 is documentation only and should land immediately — it is currently
 possible to read this repository and believe training correctness is
@@ -398,21 +787,44 @@ State these plainly; they do not go away.
    too-generous ε silently weakens S1.
 6. **Beacon grinding by consecutive colluding authors** (already documented
    in `THREAT_MODEL.md`) also biases S1's step selection.
+7. **Exclusion is opt-in and best-effort.** With
+   `AGGREGATOR_ENFORCE_EXCLUSION` off, S6b does nothing. With it on, a
+   verdict that misses the bounded wait degrades the round to observe-only.
+   A worker that registered no chain pubkey can never be joined to a chain
+   account and so can never be excluded at all.
+8. **The bond condition rests on a declared cost.** `expected_round_cost` is
+   creator-supplied and unverifiable on-chain; λ = 3 is a convention, not a
+   derivation. See docs/TOKENOMICS.md §5.
+9. **ε is calibrated in-process only.** Zero honest false positives on one
+   machine bounds the encode/restore path, not the fleet's floating-point
+   spread. The cross-hardware harness exists
+   (`--emit-reveals` / `--audit-reveals`); until someone RUNS it on
+   heterogeneous hardware, item 5 above is unquantified rather than merely
+   present.
 
 ---
 
 ## 7. Parameter appendix
 
-| Parameter | Today | Proposed | Rationale |
-|---|---|---|---|
-| `AuditProbability` | 5% | 25–50% | Affordable once an audit costs 0.6% of a round (S1) |
-| Audited steps `m` | — | 3–5 of `k` | Evasion probability `((k−j)/k)^m`; see S1 |
-| `ε` (state tolerance) | — | calibrated | Must be ≪ per-step update magnitude; measured, never guessed |
-| `AUDIT_SAMPLE_SIZE` | 64 (docs only) | 64, enforced | Bounds the T1 privacy leak; enters the DP budget |
-| Committee size | 21 (= validators) | 7–15 sampled from a verifier pool | Independence from block production |
-| `MinWorkerBond` | `1_000` (placeholder) | `λ · C_round / (P_audit · f_slash)` | S8 |
-| `MaxCohortZ` | — | ~4 | Cohort-relative anomaly gate (S4) |
-| `OutlierCoordBudget` | — | ~10% of opened coords | Robust-projection exclusion (S6) |
+Deployed values, as of spec 27.
+
+| Parameter | Deployed | Rationale |
+|---|---|---|
+| `AuditProbability` | **25%** (was 5%) | Affordable once an audit costs 0.6% of a round (S1) |
+| `AuditedStepsPerRound` (`m`) | **3** of `k` | Evasion probability `((k−j)/k)^m`; see S1 |
+| `ε` (state tolerance) | **`8 · 2^-scale_log2`** = 1.22e-4 | Floor + 8× margin. Measured 0 FP in-process; NOT a fleet measurement — see §6.9 |
+| `MAX_AUDIT_RECORDS_PER_ROUND` | 256 | The REAL T1 leak bound (`m × batch_size`, ~192 deployed). The legacy `AUDIT_SAMPLE_SIZE = 64` never matched the code. DP accounting still outstanding |
+| `AGGREGATOR_ENFORCE_EXCLUSION` | off | S6b enforcement; needs a chain-backed refresher to be useful |
+| `AGGREGATOR_EXCLUSION_WAIT_SECONDS` | 45 | How long a round waits for the chain's verdict before folding unexcluded |
+| `commit_grace_seconds` / cap | 20 / 180 | Open-phase commit quiescence (S6b-1) |
+| `MaxAuditCommittee` / `MinAuditCommitteeSize` | 7 / 3, sampled from the verifier pool | Independence from block production (P1) |
+| `MinWorkerBond` | `1_000` — secures `C_round ≤ 8` | Enforced against `λ · C_round / (P_audit · f_slash)` at task creation (S8) |
+| `EconomicSafetyMarginX100` (λ) | 300 (= 3.0) | Convention, not a derivation |
+| `MaxCohortZX100` | 350 (= 3.5) | Cohort-relative anomaly gate, FLAG-ONLY (S4) |
+| `MinCohortSize` | 5 | Median/MAD are not estimators below this |
+| `OutlierCoordBudgetBps` | 2 000 (20% of opened coords) | Robust-projection flagging, observe-only (S6a) |
+| `ChallengeWindowBlocks` | 600 (~30 min) | Must exceed independent re-execution time (S3.3) |
+| `ChallengeCommitteeMultiplier` | 2× | The second opinion must be harder to capture than the first |
 
 ---
 
@@ -424,5 +836,9 @@ State these plainly; they do not go away.
   accounting once S2 lands.
 * `docs/PRODUCTION_READINESS.md` — P1–P3 are mainnet blockers and outrank
   the remaining B1/B2 measurement work.
-* `docs/CONSENSUS.md`, `CLAUDE.md` — currently describe re-execution and a
-  cosine-similarity threshold that no code implements (P0).
+* `docs/TOKENOMICS.md` — S8's worked numbers and the assumptions the
+  economic argument rests on.
+* `docs/CONSENSUS.md`, `CLAUDE.md` — updated: `CLAUDE.md`'s Layer-4 block and
+  constants now match the implementation, and `COSINE_SIM_THRESHOLD` is
+  marked superseded (the audit compares recomputed parameter state under an
+  L∞ tolerance, not gradient cosine similarity).

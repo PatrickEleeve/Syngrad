@@ -36,10 +36,22 @@ pub enum VerificationError {
     DpPolicyInvalid,
     #[error("V2.1 vector metadata is invalid")]
     VectorMetaInvalid,
+    /// P2a: the PoTT binding is structurally unusable — see
+    /// `validate_transcript_meta`.
+    #[error("training transcript metadata is invalid")]
+    TranscriptMetaInvalid,
+    /// P2a: this chain requires the PoTT binding and the commitment omitted
+    /// it (`RequireTranscript`).
+    #[error("training transcript metadata is required on this chain")]
+    TranscriptMetaMissing,
     #[error("commitment epoch does not match task epoch")]
     EpochMismatch,
     #[error("worker did not satisfy minimum training steps")]
     InsufficientSteps,
+    /// `num_steps` exceeds `MaxTrainSteps` (self-reported and previously
+    /// unbounded; see docs/FLPOW_SECURITY.md Slice 0).
+    #[error("worker declared more training steps than MaxTrainSteps")]
+    ExcessiveSteps,
     #[error("unknown shard index")]
     UnknownShard,
     #[error("range proof value does not match commitment metadata")]
@@ -123,6 +135,16 @@ where
     if commitment.num_steps < context.min_train_steps.max(task.min_train_steps) {
         return Err(VerificationError::InsufficientSteps);
     }
+    // `num_steps` is self-reported and had NO upper bound: `MaxTrainSteps` was
+    // referenced only by difficulty adjustment, never as a submission gate. An
+    // unbounded value is a problem beyond implausibility — the Proof of
+    // Training Transcript design (docs/FLPOW_SECURITY.md S1) derives audited
+    // step indices modulo k, so an absurd k makes the audited fraction m/k
+    // vanish. Bound it here.
+    if commitment.num_steps > context.max_train_steps.max(task.min_train_steps) {
+        return Err(VerificationError::ExcessiveSteps);
+    }
+    validate_transcript_meta(commitment, context)?;
     // DP attestation: must be non-zero and have sufficient entropy
     if commitment.dp_noise_commitment.iter().all(|byte| *byte == 0) {
         return Err(VerificationError::DpAttestationInvalid);
@@ -380,6 +402,48 @@ where
     Ok(())
 }
 
+/// Structural validation of the P2a PoTT binding.
+///
+/// What the chain can check here is deliberately narrow: both roots are
+/// opaque hashes, so this is not "the transcript is correct" — it is "the
+/// transcript is *usable by an auditor*". The soundness of PoTT comes from
+/// the audit re-execution (P2b); these checks only remove the ways a worker
+/// could submit a binding that no audit can ever act on.
+///
+/// The load-bearing one is `num_leaves == num_steps`. The audit derives step
+/// indices modulo the leaf count, so a worker claiming `num_steps = 500` (and
+/// being paid and difficulty-scored for it) while recording 5 leaves would
+/// only ever be probed over those 5 — the audited fraction `m/k` would be
+/// silently 100% of a trajectory 1% as long as the one it was paid for.
+fn validate_transcript_meta<AccountId, Bytes>(
+    commitment: &GradientCommitmentData<AccountId, Bytes>,
+    context: &VerificationContext,
+) -> Result<(), VerificationError> {
+    let Some(meta) = commitment.transcript_meta.as_ref() else {
+        return if context.require_transcript {
+            Err(VerificationError::TranscriptMetaMissing)
+        } else {
+            Ok(())
+        };
+    };
+    if meta.training_commitment.iter().all(|byte| *byte == 0)
+        || meta.transcript_root.iter().all(|byte| *byte == 0)
+    {
+        return Err(VerificationError::TranscriptMetaInvalid);
+    }
+    if meta.num_leaves != commitment.num_steps {
+        return Err(VerificationError::TranscriptMetaInvalid);
+    }
+    // `scale_log2` bounds the audit tolerance from below (a perturbation
+    // under 2^-s is invisible to a state hash), so a worker must not be able
+    // to pick a degenerate grid. 8..=40 spans the usable fixed-point range
+    // for f32/f64 parameters; `DEFAULT_SCALE_LOG2` is 16.
+    if !(8..=40).contains(&meta.scale_log2) {
+        return Err(VerificationError::TranscriptMetaInvalid);
+    }
+    Ok(())
+}
+
 fn validate_commitment_profile<AccountId, Bytes, Name, Primes>(
     commitment: &GradientCommitmentData<AccountId, Bytes>,
     task: &TrainingTaskData<Name, Primes>,
@@ -494,4 +558,142 @@ fn decode_auxiliary_commitment<Bytes: AsRef<[u8]>>(
             z_r: decode_biguint(&payload.square_proof.z_r)?,
         },
     })
+}
+
+/// S4 — cohort-relative anomaly detection (docs/FLPOW_SECURITY.md).
+///
+/// The deployed check compares a worker against its OWN history, which a
+/// worker that has been consistently fabricating passes trivially: it is
+/// consistent with itself. This compares against the peers who trained the
+/// same shard of the same task in the same epoch.
+///
+/// ```text
+/// mad_eff = max(MAD, median · mad_floor_bps / 10_000)
+/// z       = |norm_i − median| / (1.4826 · mad_eff)
+/// ```
+///
+/// Four properties are load-bearing, each for a reason that only shows up
+/// against the real code:
+///
+/// * **It can only flag for audit, never reject.** `submit_commitment`
+///   verifies ONE commitment, and the cohort for `(task, epoch, shard)` only
+///   exists once peers have submitted. A rejection rule would be
+///   order-dependent: the adversary submits first and escapes entirely,
+///   while an early honest outlier moves the baseline for everyone after it.
+///   A slash still only ever follows a committee verdict.
+/// * **MAD = 0 is the common case.** Honest workers all clip to the same
+///   `max_grad_norm`, so norms cluster tightly and MAD is frequently zero —
+///   an unfloored z is then infinite for every worker that is not identical,
+///   i.e. the whole cohort.
+/// * **Below `min_cohort` it is skipped.** Median/MAD are not estimators on
+///   2–4 samples, and a tiny cohort is exactly where one honest worker looks
+///   anomalous. Single-worker rounds are therefore byte-identical to before.
+/// * **A zero median means no scale.** Skip rather than divide.
+///
+/// `1.4826` (the normal-consistency constant) is applied as `14826/10000` in
+/// integer arithmetic; the runtime has no floats.
+pub fn cohort_should_audit(
+    peer_norms: &[u128],
+    own_norm: u128,
+    max_z_x100: u32,
+    mad_floor_bps: u16,
+    min_cohort: u32,
+) -> bool {
+    if (peer_norms.len() as u32) < min_cohort.max(1) {
+        return false;
+    }
+    let mut sorted: Vec<u128> = peer_norms.to_vec();
+    sorted.sort_unstable();
+    let median = sorted[sorted.len() / 2];
+    if median == 0 {
+        return false;
+    }
+
+    let mut deviations: Vec<u128> = sorted
+        .iter()
+        .map(|norm| norm.abs_diff(median))
+        .collect::<Vec<_>>();
+    deviations.sort_unstable();
+    let mad = deviations[deviations.len() / 2];
+
+    // The floor must not vanish to zero through integer truncation, or a
+    // tightly-clustered cohort silently disables the check.
+    let floor = median
+        .saturating_mul(mad_floor_bps as u128)
+        .saturating_div(10_000)
+        .max(1);
+    let mad_eff = mad.max(floor);
+
+    // z > max_z  <=>  |norm - median| * 10_000 * 100 > max_z_x100 * 14_826 * mad_eff
+    let deviation = own_norm.abs_diff(median);
+    let Some(lhs) = deviation.checked_mul(1_000_000) else {
+        // A deviation this large is unambiguously anomalous; overflow here
+        // must not read as "within range".
+        return true;
+    };
+    let rhs = (max_z_x100 as u128)
+        .saturating_mul(14_826)
+        .saturating_mul(mad_eff);
+    lhs > rhs
+}
+
+#[cfg(test)]
+mod cohort_tests {
+    use super::cohort_should_audit;
+
+    const MAX_Z_X100: u32 = 350;
+    const FLOOR_BPS: u16 = 100;
+    const MIN_COHORT: u32 = 5;
+
+    fn check(peers: &[u128], own: u128) -> bool {
+        cohort_should_audit(peers, own, MAX_Z_X100, FLOOR_BPS, MIN_COHORT)
+    }
+
+    #[test]
+    fn a_typical_member_of_a_normal_cohort_is_not_flagged() {
+        let peers = [1_000u128, 1_010, 995, 1_005, 1_002, 998];
+        assert!(!check(&peers, 1_003));
+    }
+
+    #[test]
+    fn a_far_outlier_is_flagged() {
+        let peers = [1_000u128, 1_010, 995, 1_005, 1_002, 998];
+        assert!(check(&peers, 900_000));
+        // ...and symmetric on the low side: a near-zero norm among peers
+        // that all did real work is the free-rider signature.
+        assert!(check(&peers, 1));
+    }
+
+    #[test]
+    fn a_tightly_clustered_cohort_does_not_flag_everyone() {
+        // MAD = 0 here. Unfloored, z is infinite for anyone not exactly at
+        // the median — which is most of an honest cohort.
+        let peers = [1_000u128; 8];
+        assert!(!check(&peers, 1_000));
+        assert!(!check(&peers, 1_001), "one unit off must not be anomalous");
+        // The floor still lets a gross outlier through to audit.
+        assert!(check(&peers, 500_000));
+    }
+
+    #[test]
+    fn a_small_cohort_is_skipped_entirely() {
+        // Byte-identical to pre-S4 behaviour: a single-worker or tiny round
+        // is never flagged by this check, however extreme the value.
+        assert!(!check(&[1_000u128, 1_001], 999_999));
+        assert!(!check(&[], 999_999));
+    }
+
+    #[test]
+    fn a_zero_median_cohort_is_skipped() {
+        // No scale to normalise against; dividing would be meaningless.
+        assert!(!check(&[0u128; 8], 999_999));
+    }
+
+    #[test]
+    fn an_extreme_deviation_never_reads_as_within_range() {
+        // Overflow must resolve toward "audit this", because the opposite
+        // direction silently exempts the most extreme submissions there are.
+        let peers = [1u128; 8];
+        assert!(check(&peers, u128::MAX));
+    }
 }

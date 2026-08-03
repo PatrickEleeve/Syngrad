@@ -38,6 +38,8 @@ impl pallet_balances::Config for Test {
 }
 
 impl pallet_task_registry::Config for Test {
+    type MinVerifierBond = ConstU128<1_000>;
+    type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<32>;
     type MaxCrtPrimes = ConstU32<8>;
     type MaxAssignmentsPerTask = ConstU32<8>;
@@ -45,6 +47,10 @@ impl pallet_task_registry::Config for Test {
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
     type MinWorkerBond = ConstU128<1_000>;
+    type EconomicSafetyMarginX100 = ConstU32<300>;
+    type AuditProbabilityBps = ConstU16<2_500>;
+    type AuditFailureSlashBps = ConstU16<1_000>;
+    type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
     type MaxCheckpointCidLen = ConstU32<96>;
@@ -66,6 +72,11 @@ impl crate::Config for Test {
     type MaxOpeningProofDepth = ConstU32<40>;
     type MaxOpeningSaltBytes = ConstU32<64>;
     type MaxRoundParticipants = ConstU32<8>;
+    type OutlierTauX100 = ConstU32<350>;
+    type OutlierCoordBudgetBps = ConstU16<2_000>;
+    type OutlierMadFloorBps = ConstU16<100>;
+    type MinRobustCohort = ConstU32<5>;
+    type AlignmentCapX100 = ConstU32<400>;
     type CommitmentSource = MockCommitments;
     type SketchStatus = MockSketchStatus;
     type AttestationCommittee = MockCommittee;
@@ -200,6 +211,8 @@ fn task_params(
             VerificationProfile::V2Sketch => Some(v2_sketch_config()),
             VerificationProfile::V1Norm => None,
         },
+        expected_round_cost: 0,
+        privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
     }
 }
 
@@ -3414,5 +3427,122 @@ fn prune_removes_only_its_shard_entry_from_epoch_index() {
             1
         ));
         assert!(!Aggregation::is_epoch_round_finalized(task, epoch0));
+    });
+}
+
+// --- S6a: robust outlier statistic over the opened projection -----------
+
+#[test]
+fn s6a_scores_the_cohort_and_flags_a_coordinate_wise_outlier() {
+    // The point of S6a: an update that is norm-bounded (so every existing
+    // check passes) but wildly off-direction shows up in the random
+    // projection, and the chain publishes WHO. Observe-only — the flagged
+    // worker is still a participant and still folds into the aggregate.
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+
+        // Five workers pulling roughly together, plus one far off.
+        let honest: Vec<_> = (1u64..=5)
+            .map(|w| worker_vector(vec![10, -20, 30, -4, 5, 60, -7, 8], w as u8))
+            .collect();
+        let rogue = worker_vector(
+            vec![9_000, -9_000, 9_000, -9_000, 9_000, -9_000, 9_000, -9_000],
+            6,
+        );
+        for (index, vector) in honest.iter().enumerate() {
+            register_v2_commitment(task, epoch, info_for(index as u64 + 1, vector));
+        }
+        register_v2_commitment(task, epoch, info_for(6, &rogue));
+
+        let leader = run_to_seed_finalized(task);
+        for (index, vector) in honest.iter().enumerate() {
+            assert_ok!(Aggregation::submit_openings(
+                RuntimeOrigin::signed(index as u64 + 1),
+                task,
+                bounded_openings(openings_for(task, vector)),
+            ));
+        }
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(6),
+            task,
+            bounded_openings(openings_for(task, &rogue)),
+        ));
+        assert_ok!(Aggregation::close_openings(
+            RuntimeOrigin::signed(leader),
+            task,
+            vec![],
+        ));
+
+        assert_eq!(
+            Aggregation::round_excluded(task, 0).map(|v| v.to_vec()),
+            Some(vec![6]),
+        );
+        // OBSERVE-ONLY: the flagged worker is still in the participant set.
+        // If this ever changes without S6b's data-plane work, the aggregate
+        // and the on-chain sketch check disagree and every round fails.
+        assert!(
+            Aggregation::round_participants(task, 0)
+                .unwrap()
+                .contains(&6),
+            "S6a must not remove anyone from the aggregate",
+        );
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::Aggregation(crate::Event::RoundOutliersScored {
+                applicable: true,
+                excluded: 1,
+                cohort: 6,
+                ..
+            })
+        )));
+    });
+}
+
+#[test]
+fn s6a_leaves_a_small_cohort_unscored_rather_than_clean() {
+    // Median/MAD are not estimators on 2 samples. An ABSENT RoundExcluded is
+    // "unchecked"; an EMPTY one would read as "checked and clean", and an
+    // operator acting on that difference is exactly who this distinction
+    // protects.
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let wv1 = worker_vector(vec![11, -22, 33, -4, 5, 60, -7, 8], 1);
+        let wv2 = worker_vector(
+            vec![9_000, 9_000, 9_000, 9_000, 9_000, 9_000, 9_000, 9_000],
+            2,
+        );
+        register_v2_commitment(task, epoch, info_for(1, &wv1));
+        register_v2_commitment(task, epoch, info_for(2, &wv2));
+
+        let leader = run_to_seed_finalized(task);
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(1),
+            task,
+            bounded_openings(openings_for(task, &wv1)),
+        ));
+        assert_ok!(Aggregation::submit_openings(
+            RuntimeOrigin::signed(2),
+            task,
+            bounded_openings(openings_for(task, &wv2)),
+        ));
+        assert_ok!(Aggregation::close_openings(
+            RuntimeOrigin::signed(leader),
+            task,
+            vec![],
+        ));
+
+        assert!(
+            Aggregation::round_excluded(task, 0).is_none(),
+            "a cohort below MinRobustCohort must be UNSCORED, not scored clean",
+        );
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::Aggregation(crate::Event::RoundOutliersScored {
+                applicable: false,
+                ..
+            })
+        )));
     });
 }

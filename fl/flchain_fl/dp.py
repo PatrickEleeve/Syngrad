@@ -182,6 +182,67 @@ def attach_dp_to_model(model, optimizer, data_loader, config: DPConfig, *, epoch
 DEFAULT_ALPHAS: tuple[float, ...] = tuple(float(a) for a in range(2, 65))
 
 
+class AuditDisclosureLedger:
+    """Counts raw training records disclosed under audit (S7 tier T1).
+
+    **This is deliberately NOT part of the RDP accounting, and the two must
+    never be summed.** The DP-SGD noise on a published gradient is a
+    Gaussian mechanism and composes as one. An audit reveal is a *full
+    disclosure of a subsample*: the committee sees the records themselves,
+    in the clear, with Merkle paths proving they are the committed ones.
+    There is no sigma to charge. Folding a count into an epsilon would
+    produce a number that looks like an end-to-end privacy guarantee and is
+    not one — which is strictly worse than reporting the two separately.
+
+    So the ledger reports a COUNT, and `privacy_report` presents it beside
+    epsilon with both labelled. What an operator does with it is a policy
+    decision (cap total lifetime disclosure per worker, route
+    high-sensitivity silos to T2/T3); what the code guarantees is that the
+    quantity is tracked rather than invisible.
+
+    Monotone under `load`, for the same reason the RDP values are: a
+    restart must not be able to forget disclosure that already happened.
+    """
+
+    def __init__(self) -> None:
+        self._records: int = 0
+        self._audits: int = 0
+
+    @property
+    def disclosed_records(self) -> int:
+        """Total raw records revealed to audit committees so far."""
+        return self._records
+
+    @property
+    def audits(self) -> int:
+        """How many audit reveals this worker has published."""
+        return self._audits
+
+    def record_disclosure(self, records: int) -> None:
+        """Charge one audit reveal of ``records`` raw training records."""
+        count = int(records)
+        if count < 0:
+            raise ValueError("disclosed record count must be non-negative")
+        self._records += count
+        self._audits += 1
+
+    def state_dict(self) -> dict:
+        return {"disclosed_records": self._records, "audits": self._audits}
+
+    def load_state_dict(self, state: dict | None) -> None:
+        """Restore, keeping the LARGER of stored and current.
+
+        A missing key reads as zero so pre-ledger state files load cleanly;
+        the maximum makes a rolled-back file unable to lower the count
+        within a live process. As with epsilon, a fresh process cannot
+        detect host-level rollback — the on-chain audit record is the
+        rollback-resistant authority."""
+        if not state:
+            return
+        self._records = max(self._records, int(state.get("disclosed_records", 0)))
+        self._audits = max(self._audits, int(state.get("audits", 0)))
+
+
 class RDPAccountant:
     """Renyi Differential Privacy moments accountant.
 
@@ -213,6 +274,10 @@ class RDPAccountant:
         # Cumulative RDP epsilon at each alpha order.
         self._rdp_epsilons: list[float] = [0.0] * len(self.alphas)
         self._steps: int = 0
+        # Composed, not inherited or summed: see AuditDisclosureLedger. It
+        # shares this object's persistence so the two numbers cannot drift
+        # apart across restarts, and nothing else.
+        self.audit_disclosure = AuditDisclosureLedger()
 
     @property
     def steps(self) -> int:
@@ -419,7 +484,11 @@ class RDPAccountant:
     # Persistence (M7): conservative merge and atomic local restart state
     # ------------------------------------------------------------------
 
-    STATE_SCHEMA = "flchain-rdp-accountant-state-v1"
+    STATE_SCHEMA = "flchain-rdp-accountant-state-v2"
+    #: v1 files carry no audit-disclosure block; they load as zero rather
+    #: than being rejected, since a worker upgrading mid-task must not lose
+    #: its epsilon history over a field that did not exist yet.
+    LEGACY_STATE_SCHEMAS = ("flchain-rdp-accountant-state-v1",)
 
     def state_dict(self) -> dict:
         """JSON-serializable snapshot of the accountant state."""
@@ -428,6 +497,28 @@ class RDPAccountant:
             "alphas": list(self.alphas),
             "rdp_epsilons": list(self._rdp_epsilons),
             "steps": int(self._steps),
+            "audit_disclosure": self.audit_disclosure.state_dict(),
+        }
+
+    def privacy_report(self, target_epsilon: float, delta: float) -> dict:
+        """Both privacy quantities, side by side and separately labelled.
+
+        `epsilon` covers the DP-SGD noise on published gradients ONLY. It
+        does not and cannot cover `audit_disclosed_records` — see
+        AuditDisclosureLedger for why summing them would be wrong."""
+        return {
+            # additional_steps=0 makes this the CURRENT spend, not a
+            # projection — the accountant exposes no separate accessor.
+            "epsilon": self.projected_epsilon(
+                additional_steps=0, sigma=1.0, delta=delta
+            ),
+            "epsilon_covers": "DP-SGD noise on published gradients only",
+            "target_epsilon": float(target_epsilon),
+            "delta": float(delta),
+            "steps": int(self._steps),
+            "audit_disclosed_records": self.audit_disclosure.disclosed_records,
+            "audit_reveals": self.audit_disclosure.audits,
+            "audit_disclosure_covered_by_epsilon": False,
         }
 
     def load_state_dict(self, state: dict) -> None:
@@ -438,8 +529,9 @@ class RDPAccountant:
         process cannot detect host-level rollback of the file; production uses
         the on-chain DP budget as the rollback-resistant authority.
         """
-        if state.get("schema") not in (None, self.STATE_SCHEMA):
-            raise ValueError(f"unsupported accountant state schema: {state.get('schema')!r}")
+        schema = state.get("schema")
+        if schema not in (None, self.STATE_SCHEMA, *self.LEGACY_STATE_SCHEMAS):
+            raise ValueError(f"unsupported accountant state schema: {schema!r}")
         alphas = tuple(float(a) for a in state["alphas"])
         if alphas != self.alphas:
             raise ValueError("accountant state has a different alpha order set")
@@ -451,6 +543,8 @@ class RDPAccountant:
             for current, incoming in zip(self._rdp_epsilons, loaded)
         ]
         self._steps = max(self._steps, int(state.get("steps", 0)))
+        # Absent on v1 files; the ledger reads a missing block as zero.
+        self.audit_disclosure.load_state_dict(state.get("audit_disclosure"))
 
     def save_state(self, path: str) -> None:
         """Atomically persist the accountant state to ``path`` (JSON)."""

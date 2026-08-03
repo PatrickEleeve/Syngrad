@@ -15,10 +15,10 @@ use sp_runtime::RuntimeDebug;
 pub use pallet::*;
 pub use scheduler::{assign_shards, worker_score};
 pub use types::{
-    MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash, ModelSpec,
-    ModelSpecData, ShardAssignment, ShardAssignmentData, SketchConfig, TaskId, TaskProfile,
-    TaskStatus, TrainingTask, TrainingTaskData, VerificationProfile, WorkerCapability,
-    WorkerCapabilityData,
+    DatasetCommitmentData, MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash,
+    ModelSpec, ModelSpecData, PrivacyTier, ShardAssignment, ShardAssignmentData, SketchConfig,
+    SupersededDatasetCommitment, TaskId, TaskProfile, TaskStatus, TrainingTask, TrainingTaskData,
+    VerificationProfile, WorkerCapability, WorkerCapabilityData,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
@@ -26,6 +26,8 @@ pub type CrtPrimesOf<T> = BoundedVec<u64, <T as pallet::Config>::MaxCrtPrimes>;
 pub type TrainingTaskOf<T> = TrainingTaskData<ModelNameOf<T>, CrtPrimesOf<T>>;
 pub type WorkerCapabilityOf<T> = WorkerCapabilityData<<T as frame_system::Config>::AccountId>;
 pub type ShardAssignmentOf<T> = ShardAssignmentData<<T as frame_system::Config>::AccountId>;
+pub type DatasetCommitmentOf<T> =
+    DatasetCommitmentData<frame_system::pallet_prelude::BlockNumberFor<T>>;
 
 /// Named-reserve identifier for the worker registration bond. The rewards pallet
 /// slashes this same named reserve, so a caught worker actually loses stake.
@@ -38,6 +40,10 @@ pub const WORKER_RESERVE_ID: [u8; 8] = *b"flworker";
 /// aggregate, censorship, withholding). Bond custody stays here because the
 /// rewards pallet also gates on [`AggregatorBonds`].
 pub const AGGREGATOR_RESERVE_ID: [u8; 8] = *b"flaggreg";
+/// Named reserve for the AUDIT VERIFIER bond (P1 of docs/FLPOW_SECURITY.md).
+/// Separate from the aggregator and worker reserves so a verifier's stake is
+/// slashable for its verification duty alone.
+pub const VERIFIER_RESERVE_ID: [u8; 8] = *b"flverify";
 
 /// Maximum length (bytes) of a bonded aggregator's advertised endpoint
 /// (plain URL string for now; libp2p rendezvous is future work — see
@@ -70,6 +76,25 @@ pub struct CreateTaskParams<Name, Primes> {
     /// M6 (spec 15): data-plane profile — trailing SCALE append; pre-spec-15
     /// encoders append `0x00` (`HorizontalAdapterFL`).
     pub task_profile: types::TaskProfile,
+    /// S8: the creator's declared compute cost of ONE honest round, in the
+    /// same units as the bond (docs/FLPOW_SECURITY.md S8).
+    ///
+    /// This is what makes the economic safety condition checkable:
+    /// `P_audit · f_slash · MinWorkerBond > λ · C_round`. A task whose
+    /// declared cost the configured bond cannot deter is REJECTED at
+    /// creation, because accepting it would mean running a task where
+    /// cheating is positive-EV by construction.
+    ///
+    /// `0` opts out and is permitted only when `AllowUnpricedTasks` is set —
+    /// a dev/testnet escape hatch that production genesis must close.
+    /// Trailing SCALE append.
+    pub expected_round_cost: u128,
+    /// S7: the privacy tier this task runs under. Only
+    /// [`PrivacyTier::SpotCheck`] (T1) is accepted — T2/T3 are declared in
+    /// the type so the roadmap is legible, but a task created under them
+    /// would carry a privacy promise the chain cannot enforce (no
+    /// attestation verifier, no ZK step verifier). Trailing SCALE append.
+    pub privacy_tier: PrivacyTier,
 }
 
 #[frame_support::pallet]
@@ -82,7 +107,8 @@ pub mod pallet {
     use super::{
         AGGREGATOR_RESERVE_ID, CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData,
         ShardAssignmentOf, SketchConfig, TASK_RESERVE_ID, TaskId, TaskStatus, TrainingTaskOf,
-        VerificationProfile, WORKER_RESERVE_ID, WorkerCapabilityOf, assign_shards,
+        VERIFIER_RESERVE_ID, VerificationProfile, WORKER_RESERVE_ID, WorkerCapabilityOf,
+        assign_shards,
     };
     use sp_runtime::traits::{SaturatedConversion, Saturating, Zero};
 
@@ -134,6 +160,29 @@ pub mod pallet {
         #[pallet::constant]
         type MinAggregatorBond: Get<super::BalanceOf<Self>>;
 
+        /// S8: safety margin λ, ×100 (`300` = 3.0). The deterrent must
+        /// EXCEED the round cost by this factor, not merely match it.
+        #[pallet::constant]
+        type EconomicSafetyMarginX100: Get<u32>;
+
+        /// S8: the live audit selection probability in basis points. MUST
+        /// match `FlPow::AuditProbability`; drift makes the safety check
+        /// meaningless while still looking enforced.
+        #[pallet::constant]
+        type AuditProbabilityBps: Get<u16>;
+
+        /// S8: the `AuditFailure` slash fraction in basis points. MUST match
+        /// `SlashReason::AuditFailure::base_bps()` in the rewards pallet.
+        #[pallet::constant]
+        type AuditFailureSlashBps: Get<u16>;
+
+        /// S8: permit tasks that declare no round cost. Dev/testnet only —
+        /// production genesis must set this false, and
+        /// `scripts/check_prod_spec.py` asserts it, because an unpriced task
+        /// is one the bond cannot be shown to deter.
+        #[pallet::constant]
+        type AllowUnpricedTasks: Get<bool>;
+
         /// Default unbonding delay (blocks) between deregistration/unbond
         /// and the bond becoming claimable. Genesis-overridable via
         /// [`UnbondingDelay`]. MUST exceed the probabilistic-audit
@@ -160,6 +209,15 @@ pub mod pallet {
         /// registry.
         #[pallet::constant]
         type MaxAggregators: Get<u32>;
+
+        /// Minimum bond an audit verifier must reserve under
+        /// [`VERIFIER_RESERVE_ID`] (P1 of docs/FLPOW_SECURITY.md).
+        #[pallet::constant]
+        type MinVerifierBond: Get<super::BalanceOf<Self>>;
+
+        /// Maximum number of bonded verifiers in the sampling pool.
+        #[pallet::constant]
+        type MaxVerifiers: Get<u32>;
 
         /// DEPRECATED (M2): leader-timeout rotation moved to the
         /// flchain-aggregation pallet (`crank_round` bumps the round attempt,
@@ -268,6 +326,36 @@ pub mod pallet {
     pub type UnbondingDelay<T: Config> =
         StorageValue<_, BlockNumberFor<T>, ValueQuery, DefaultUnbondingDelay<T>>;
 
+    /// Verifiers that have reserved the [`VERIFIER_RESERVE_ID`] bond and may
+    /// therefore be drawn onto an audit committee (P1 of
+    /// docs/FLPOW_SECURITY.md). Value is the reserved amount.
+    ///
+    /// A verifier is deliberately NOT required to be a block producer: the
+    /// whole point of the registry is that the committee deciding audits is
+    /// not the same set that produces blocks.
+    #[pallet::storage]
+    #[pallet::getter(fn verifier_bonds)]
+    pub type VerifierBonds<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, super::BalanceOf<T>>;
+
+    /// Ordered registry of bonded verifiers, used for deterministic VRF
+    /// sampling of a per-audit committee.
+    #[pallet::storage]
+    #[pallet::getter(fn verifier_list)]
+    pub type VerifierList<T: Config> =
+        StorageValue<_, BoundedVec<T::AccountId, T::MaxVerifiers>, ValueQuery>;
+
+    /// Verifiers waiting out the unbonding delay. Unlike the worker and
+    /// aggregator paths, `unbond_verifier` ALWAYS parks here — even when the
+    /// configured delay is zero — because `VerifierBonds` is what
+    /// `slash_verifier_bond` needs to still be present at draw time. With the
+    /// runtime default of `UnbondingDelay = 0` a "release immediately" branch
+    /// would make skipping a reveal completely free.
+    #[pallet::storage]
+    #[pallet::getter(fn pending_verifier_unbond)]
+    pub type PendingVerifierUnbonds<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, BlockNumberFor<T>>;
+
     /// Block at which each evicted aggregator was removed from the
     /// leader-election registry (spec 23).
     ///
@@ -326,6 +414,25 @@ pub mod pallet {
             UnbondingDelay::<T>::put(self.unbonding_delay_blocks);
         }
     }
+
+    /// S2 dataset pre-commitments: `(task, worker) -> DatasetCommitment`.
+    ///
+    /// This is the registry check 0 of docs/FLPOW_SECURITY.md S1 reads from.
+    /// The auditor MUST resolve `data_root` here — never from the worker's
+    /// reveal payload — and recompute `training_commitment` against it.
+    /// `training_commitment` is an opaque hash, so the pallet itself cannot
+    /// check which `data_root` was folded into it; this convention is what
+    /// makes the S1↔S2 link real rather than an existence check.
+    #[pallet::storage]
+    #[pallet::getter(fn worker_dataset_commitment)]
+    pub type WorkerDatasetCommitments<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        Blake2_128Concat,
+        T::AccountId,
+        super::DatasetCommitmentOf<T>,
+    >;
 
     /// Account that created (and funded) each task. Task-lifecycle calls
     /// (`assign_task`, `complete_task`) accept this account or Root.
@@ -389,6 +496,28 @@ pub mod pallet {
         AggregatorEndpointSet {
             account: T::AccountId,
         },
+        /// P1: an account bonded as an audit verifier.
+        VerifierBonded {
+            account: T::AccountId,
+            amount: super::BalanceOf<T>,
+        },
+        /// P1: a verifier left the pool; the bond stays reserved (and
+        /// slashable) until `claim_unbonded_verifier` after the delay.
+        VerifierUnbonding {
+            account: T::AccountId,
+            release_at: BlockNumberFor<T>,
+        },
+        /// P1: a matured verifier unbond was released.
+        VerifierUnbonded {
+            account: T::AccountId,
+            amount: super::BalanceOf<T>,
+        },
+        /// P1: part of a verifier's bond was slashed (missed reveal, or a
+        /// verdict overturned on challenge).
+        VerifierSlashed {
+            account: T::AccountId,
+            amount: super::BalanceOf<T>,
+        },
         /// Part of an aggregator's `AGGREGATOR_RESERVE_ID` bond was slashed
         /// (proven misbehaviour reported by the aggregation pallet).
         AggregatorBondSlashed {
@@ -432,6 +561,19 @@ pub mod pallet {
         AggregatorUnbonded {
             account: T::AccountId,
             amount: super::BalanceOf<T>,
+        },
+        /// S2: a worker pre-committed the Merkle root of its local dataset
+        /// shard for a task. Takes effect at `effective_from_epoch`, never
+        /// the current one.
+        DatasetCommitted {
+            task_id: TaskId,
+            account: T::AccountId,
+            data_root: [u8; 32],
+            n_records: u32,
+            effective_from_epoch: u32,
+            /// True when this replaced an earlier commitment; the replaced
+            /// entry is retained (depth 1) for in-flight audits.
+            replaced: bool,
         },
     }
 
@@ -480,6 +622,36 @@ pub mod pallet {
         /// Spec 23: an evicted aggregator may not re-enter leader election
         /// until `UnbondingDelay` blocks have elapsed since the eviction.
         EvictionCooldownActive,
+        /// P1: the account already holds a verifier bond.
+        VerifierAlreadyBonded,
+        /// P1: the account is not a bonded verifier.
+        NotBondedVerifier,
+        /// P1: the verifier pool is full (`MaxVerifiers`).
+        TooManyVerifiers,
+        /// S2: `data_root` was all-zero, or `n_records` was zero. An empty
+        /// shard cannot answer any audit, so committing one is a
+        /// configuration error, not a valid state.
+        InvalidDatasetCommitment,
+        /// S2: the caller is not assigned to this task, so it has no shard to
+        /// commit. Registration alone is not enough — this codebase has no
+        /// "join task" step; the scheduler attaches workers.
+        WorkerNotAssignedToTask,
+        /// S2: the caller's worker registration is missing or inactive.
+        WorkerInactive,
+        /// S8: `P_audit · f_slash · MinWorkerBond` does not cover
+        /// `λ · expected_round_cost` — cheating on this task would be
+        /// positive-EV, so the task is refused rather than run insecurely.
+        InsufficientBondForRoundCost,
+        /// S7: the requested privacy tier is declared but not enforceable on
+        /// this chain (T2 needs an attestation verifier, T3 a ZK step
+        /// verifier). Rejected rather than silently downgraded to T1 — a
+        /// creator who believes no raw record leaves the silo, on a chain
+        /// whose audit path reveals them, is worse off than one who was told
+        /// no.
+        PrivacyTierUnsupported,
+        /// S8: the task declared no round cost and this chain does not allow
+        /// unpriced tasks (`AllowUnpricedTasks = false`).
+        RoundCostRequired,
     }
 
     #[pallet::call]
@@ -614,6 +786,15 @@ pub mod pallet {
                 params.verification_profile,
                 params.sketch_config.as_ref(),
             )?;
+            Self::ensure_economically_deterred(params.expected_round_cost)?;
+            // S7: refuse a tier whose promise nothing on this chain keeps.
+            // Silently downgrading to T1 would be worse than rejecting: the
+            // creator would believe raw records never leave the silo while
+            // the audit path reveals them exactly as it does for T1.
+            ensure!(
+                params.privacy_tier == crate::PrivacyTier::SpotCheck,
+                Error::<T>::PrivacyTierUnsupported
+            );
 
             let task_id = NextTaskId::<T>::get();
             PendingTasksByEpoch::<T>::try_mutate(params.epoch, |pending| -> DispatchResult {
@@ -647,7 +828,9 @@ pub mod pallet {
                 status: TaskStatus::Pending,
                 verification_profile: params.verification_profile,
                 sketch_config: params.sketch_config,
+                expected_round_cost: params.expected_round_cost,
                 task_profile: params.task_profile,
+                privacy_tier: params.privacy_tier,
             };
 
             Tasks::<T>::insert(task_id, task);
@@ -881,6 +1064,190 @@ pub mod pallet {
             Ok(())
         }
 
+        /// Reserve the audit-verifier bond, joining the sampling pool from
+        /// which per-audit committees are drawn (P1 of
+        /// docs/FLPOW_SECURITY.md).
+        ///
+        /// Deliberately open to any account with the bond: independence from
+        /// the block-producing set is the entire point. Being a validator
+        /// neither grants nor blocks verifier status.
+        #[pallet::call_index(14)]
+        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        pub fn bond_verifier(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            // A verifier waiting out its unbond may re-bond, cancelling it.
+            let rebonding = PendingVerifierUnbonds::<T>::take(&who).is_some();
+            ensure!(
+                rebonding || !VerifierBonds::<T>::contains_key(&who),
+                Error::<T>::VerifierAlreadyBonded
+            );
+
+            let bond = T::MinVerifierBond::get();
+            let held = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&VERIFIER_RESERVE_ID, &who);
+            if held < bond {
+                <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::reserve_named(
+                    &VERIFIER_RESERVE_ID,
+                    &who,
+                    bond.saturating_sub(held),
+                )
+                .map_err(|_| Error::<T>::InsufficientBond)?;
+            }
+            VerifierList::<T>::try_mutate(|list| -> DispatchResult {
+                if !list.contains(&who) {
+                    list.try_push(who.clone())
+                        .map_err(|_| Error::<T>::TooManyVerifiers)?;
+                }
+                Ok(())
+            })?;
+            VerifierBonds::<T>::insert(&who, bond);
+            Self::deposit_event(Event::VerifierBonded {
+                account: who,
+                amount: bond,
+            });
+            Ok(())
+        }
+
+        /// Leave the verifier pool. The bond stays RESERVED (and slashable)
+        /// until `claim_unbonded_verifier`.
+        ///
+        /// Unlike the worker/aggregator paths this ALWAYS parks the bond,
+        /// even when `UnbondingDelay` is zero — which it is on the runtime
+        /// default and in every mock. A zero-delay "release now" branch would
+        /// remove `VerifierBonds` immediately, after which the missed-reveal
+        /// slash finds nothing to slash and skipping a reveal is free.
+        #[pallet::call_index(15)]
+        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        pub fn unbond_verifier(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(
+                VerifierBonds::<T>::contains_key(&who),
+                Error::<T>::NotBondedVerifier
+            );
+            ensure!(
+                !PendingVerifierUnbonds::<T>::contains_key(&who),
+                Error::<T>::UnbondAlreadyPending
+            );
+            VerifierList::<T>::mutate(|list| {
+                if let Some(index) = list.iter().position(|entry| entry == &who) {
+                    list.remove(index);
+                }
+            });
+            let release_at = frame_system::Pallet::<T>::block_number()
+                .saturating_add(UnbondingDelay::<T>::get());
+            PendingVerifierUnbonds::<T>::insert(&who, release_at);
+            Self::deposit_event(Event::VerifierUnbonding {
+                account: who,
+                release_at,
+            });
+            Ok(())
+        }
+
+        /// Release a matured verifier unbond.
+        #[pallet::call_index(16)]
+        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        pub fn claim_unbonded_verifier(origin: OriginFor<T>) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            let release_at =
+                PendingVerifierUnbonds::<T>::get(&who).ok_or(Error::<T>::NoPendingUnbond)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= release_at,
+                Error::<T>::UnbondingDelayActive
+            );
+            PendingVerifierUnbonds::<T>::remove(&who);
+            VerifierBonds::<T>::remove(&who);
+            let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&VERIFIER_RESERVE_ID, &who);
+            let _ = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::unreserve_named(&VERIFIER_RESERVE_ID, &who, reserved);
+            Self::deposit_event(Event::VerifierUnbonded {
+                account: who,
+                amount: reserved,
+            });
+            Ok(())
+        }
+
+        /// S2: pre-commit the Merkle root of this worker's local dataset
+        /// shard for `task_id` (docs/FLPOW_SECURITY.md S2).
+        ///
+        /// `data_root` = `MerkleRoot(H(salt ‖ record_j))` over the shard;
+        /// `salt` is worker-chosen and revealed only under audit, so the
+        /// committed record hashes cannot be dictionary-attacked against a
+        /// public dataset. `n_records` is public and caps the `num_samples` a
+        /// commitment may declare.
+        ///
+        /// This needs its own call because **there is no "join task" step in
+        /// this codebase**: workers register globally and the deterministic
+        /// scheduler attaches them (`assign_task` / `auto_assign_epoch_tasks`),
+        /// so the call gates on live registration AND presence in
+        /// `TaskAssignments`.
+        ///
+        /// The commitment takes effect at `task.epoch + 1`, never the current
+        /// epoch. That is the whole point: a worker selected for audit must
+        /// not be able to publish a fabricated dataset that retroactively
+        /// covers the round being audited. Re-committing retains the replaced
+        /// entry (depth 1) so an audit of the previous epoch still resolves.
+        #[pallet::call_index(17)]
+        #[pallet::weight(Weight::from_parts(25_000, 0))]
+        pub fn commit_task_dataset(
+            origin: OriginFor<T>,
+            task_id: TaskId,
+            data_root: [u8; 32],
+            n_records: u32,
+        ) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(
+                data_root.iter().any(|byte| *byte != 0) && n_records > 0,
+                Error::<T>::InvalidDatasetCommitment
+            );
+            let task = Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(
+                task.status != TaskStatus::Completed,
+                Error::<T>::TaskAlreadyCompleted
+            );
+            let capability =
+                WorkerCapabilities::<T>::get(&who).ok_or(Error::<T>::WorkerNotRegistered)?;
+            ensure!(capability.active, Error::<T>::WorkerInactive);
+            ensure!(
+                TaskAssignments::<T>::get(task_id)
+                    .iter()
+                    .any(|assignment| assignment.worker_id == who),
+                Error::<T>::WorkerNotAssignedToTask
+            );
+
+            let effective_from_epoch = task.epoch.saturating_add(1);
+            let existing = WorkerDatasetCommitments::<T>::get(task_id, &who);
+            let previous = existing.map(|entry| super::SupersededDatasetCommitment {
+                data_root: entry.data_root,
+                n_records: entry.n_records,
+                effective_from_epoch: entry.effective_from_epoch,
+            });
+            let replaced = previous.is_some();
+            WorkerDatasetCommitments::<T>::insert(
+                task_id,
+                &who,
+                super::DatasetCommitmentData {
+                    data_root,
+                    n_records,
+                    effective_from_epoch,
+                    committed_at: frame_system::Pallet::<T>::block_number(),
+                    previous,
+                },
+            );
+            Self::deposit_event(Event::DatasetCommitted {
+                task_id,
+                account: who,
+                data_root,
+                n_records,
+                effective_from_epoch,
+                replaced,
+            });
+            Ok(())
+        }
+
         /// Reserve the aggregator bond, enabling this account to post round
         /// records (Phase A of docs/AGGREGATOR_DECENTRALIZATION.md).
         ///
@@ -979,6 +1346,65 @@ pub mod pallet {
             TaskAssignments::<T>::get(task_id)
         }
 
+        /// S8: reject a task whose declared round cost the configured bond
+        /// cannot deter (docs/FLPOW_SECURITY.md S8).
+        ///
+        /// ```text
+        /// P_audit · f_slash · MinWorkerBond  >  λ · C_round
+        /// ```
+        ///
+        /// Everything on the left is a runtime constant and `C_round` is
+        /// declared by the creator, so this is checkable at creation — and
+        /// creation is the only honest place for it. Accepting a task the
+        /// bond cannot secure means running a task where cheating is
+        /// positive-EV *by construction*, and no amount of later auditing
+        /// fixes that.
+        ///
+        /// The three constants MUST match their live counterparts
+        /// (`FlPow::AuditProbability`, the rewards `AuditFailure` slash);
+        /// the runtime asserts that in `economic_constants_match_the_live_
+        /// parameters`, because silent drift here makes the check
+        /// meaningless while still looking enforced.
+        fn ensure_economically_deterred(expected_round_cost: u128) -> DispatchResult {
+            if expected_round_cost == 0 {
+                // Unpriced task: permitted only where genesis says so.
+                ensure!(T::AllowUnpricedTasks::get(), Error::<T>::RoundCostRequired);
+                return Ok(());
+            }
+            let bond: u128 = T::MinWorkerBond::get().saturated_into();
+            // bond·P·f/10^8 >= λ_x100·C/100
+            //   <=> bond·P·f·100 >= λ_x100·C·10^8
+            let deterrent = bond
+                .saturating_mul(T::AuditProbabilityBps::get() as u128)
+                .saturating_mul(T::AuditFailureSlashBps::get() as u128)
+                .saturating_mul(100);
+            let required = (T::EconomicSafetyMarginX100::get() as u128)
+                .saturating_mul(expected_round_cost)
+                .saturating_mul(100_000_000);
+            ensure!(
+                deterrent >= required,
+                Error::<T>::InsufficientBondForRoundCost
+            );
+            Ok(())
+        }
+
+        /// The `(data_root, n_records)` this worker had committed for `epoch`
+        /// (S2 / S1 check 0), or `None` when it had committed nothing that
+        /// covers that epoch.
+        ///
+        /// `None` means **unauditable**, and an auditor must treat it as a
+        /// failed audit rather than a pass: a worker with no pre-commitment
+        /// can fabricate a dataset after being selected, which is exactly the
+        /// attack S2 exists to close.
+        pub fn dataset_commitment_at(
+            task_id: TaskId,
+            who: &T::AccountId,
+            epoch: u32,
+        ) -> Option<([u8; 32], u32)> {
+            WorkerDatasetCommitments::<T>::get(task_id, who)
+                .and_then(|entry| entry.resolve_at(epoch))
+        }
+
         fn ensure_root_or_task_creator(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             if ensure_root(origin.clone()).is_ok() {
                 return Ok(());
@@ -1044,6 +1470,41 @@ pub mod pallet {
                 remaining,
             });
             actual
+        }
+
+        /// Slash `bps` of a verifier's bond (P1: missed reveal, or a verdict
+        /// overturned on challenge). Returns the amount actually slashed.
+        ///
+        /// Works while the verifier is still bonded OR waiting out its
+        /// unbond — `unbond_verifier` deliberately keeps `VerifierBonds`
+        /// until the claim precisely so this stays reachable.
+        pub fn slash_verifier_bond(who: &T::AccountId, bps: u32) -> super::BalanceOf<T> {
+            if VerifierBonds::<T>::get(who).is_none() {
+                return Zero::zero();
+            }
+            let reserved = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&VERIFIER_RESERVE_ID, who);
+            if reserved.is_zero() || bps == 0 {
+                return Zero::zero();
+            }
+            let fraction = sp_runtime::Perbill::from_rational(bps.min(10_000), 10_000u32);
+            let amount = fraction * reserved;
+            if amount.is_zero() {
+                return Zero::zero();
+            }
+            let (_imbalance, _remainder) =
+                <T::Currency as frame_support::traits::NamedReservableCurrency<T::AccountId>>::slash_reserved_named(
+                    &VERIFIER_RESERVE_ID,
+                    who,
+                    amount,
+                );
+            VerifierBonds::<T>::insert(who, reserved.saturating_sub(amount));
+            Self::deposit_event(Event::VerifierSlashed {
+                account: who.clone(),
+                amount,
+            });
+            amount
         }
 
         /// Update a worker's chain-maintained reliability score from an

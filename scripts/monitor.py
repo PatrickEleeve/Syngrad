@@ -56,6 +56,17 @@ class NetworkStatus:
     #                                the denominator for DP-budget consumption.
     aggregation_active_rounds: int = -1
     dp_budget_limit_milli: int = -1
+    # P1 audit-coverage gauges (-1 = unqueried/unavailable):
+    #   verifier_pool_size        — bonded verifiers available for sampling.
+    #                               Below MinAuditCommitteeSize the chain
+    #                               cannot draw a committee at all.
+    #   audits_without_committee  — audits that could not be assigned one.
+    #   inconclusive_audits       — audits closed without a quorum.
+    # The last two are COVERAGE FAILURES, not passes: a rising count means
+    # the effective audit rate is falling toward zero.
+    verifier_pool_size: int = -1
+    audits_without_committee: int = -1
+    inconclusive_audits: int = -1
 
 
 DEFAULT_EPOCH_DURATION_BLOCKS = 200
@@ -165,6 +176,15 @@ def query_chain_status(
         # sinking the whole scrape to a disconnected status.
         aggregation_active_rounds = _safe_count_map(substrate, "Aggregation", "Rounds")
         dp_budget_limit_milli = _safe_query_int(substrate, "FlPow", "DpBudgetLimit")
+        # P1 (docs/FLPOW_SECURITY.md): audit COVERAGE, sourced from chain
+        # storage. An audit with no committee, or one that closed without a
+        # quorum, is a coverage failure — never a pass — so it has to be
+        # visible rather than inferred from silence.
+        verifier_pool_size = _safe_count_map(substrate, "TaskRegistry", "VerifierBonds")
+        audits_without_committee = _safe_query_int(
+            substrate, "FlPow", "AuditsWithoutCommittee"
+        )
+        inconclusive_audits = _safe_query_int(substrate, "FlPow", "InconclusiveAudits")
 
         return NetworkStatus(
             timestamp=now,
@@ -182,6 +202,9 @@ def query_chain_status(
             da_manifest_hash_match=da_match,
             aggregation_active_rounds=aggregation_active_rounds,
             dp_budget_limit_milli=dp_budget_limit_milli,
+            verifier_pool_size=verifier_pool_size,
+            audits_without_committee=audits_without_committee,
+            inconclusive_audits=inconclusive_audits,
         )
     except Exception:
         return NetworkStatus(
@@ -318,6 +341,13 @@ def render_prometheus_metrics(
         metrics.append(
             ("flchain_fl_pow_dp_budget_limit_milli", "gauge", status.dp_budget_limit_milli, None)
         )
+    # P1 audit coverage. Alert on these: a rising audits_without_committee or
+    # inconclusive_audits means the effective audit rate is decaying toward
+    # zero, which is a silent loss of the only check on fabricated training.
+    for metric_name, field in _P1_CHAIN_GAUGES:
+        value = getattr(status, field, -1)
+        if value >= 0:
+            metrics.append((metric_name, "gauge", value, None))
 
     rendered: list[str] = []
     seen: set[str] = set()
@@ -447,8 +477,28 @@ _M8_COUNTER_FIELDS: tuple[tuple[str, str], ...] = (
     ("flchain_loss_reports_total", "loss_reports_submitted"),
     ("flchain_leader_rounds_proposed_total", "leader_rounds_proposed"),
     ("flchain_leader_dropped_openers_total", "leader_dropped_openers"),
+    (
+        "flchain_leader_commit_window_expired_total",
+        "leader_commit_window_expired",
+    ),
+    # S6b: how many workers the chain's robust statistic actually kept out of
+    # the aggregate, and how often the round folded WITHOUT a verdict
+    # (enforcement silently degraded to observe-only — worth alerting on,
+    # since a persistently missing verdict means S6b is doing nothing).
+    ("flchain_workers_excluded_total", "workers_excluded"),
+    (
+        "flchain_exclusion_verdict_missing_total",
+        "exclusion_verdict_missing",
+    ),
     ("flchain_reward_accounting_total", "reward_accounting_total"),
     ("flchain_slash_accounting_total", "slash_accounting_total"),
+)
+#: P1: audit coverage, read straight from chain storage (not the sidecar
+#: report) because they must stay observable even if every sidecar is down.
+_P1_CHAIN_GAUGES: tuple[tuple[str, str], ...] = (
+    ("flchain_verifier_pool_size", "verifier_pool_size"),
+    ("flchain_audits_without_committee", "audits_without_committee"),
+    ("flchain_inconclusive_audits", "inconclusive_audits"),
 )
 _M8_GAUGE_FIELDS: tuple[tuple[str, str], ...] = (
     ("flchain_attestation_participation_ratio", "attestation_participation_ratio"),

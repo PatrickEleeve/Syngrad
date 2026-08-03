@@ -7,8 +7,8 @@ use frame_support::{
 use sp_runtime::BuildStorage;
 
 use crate::{
-    CreateTaskParams, ModelSpec, SketchConfig, TaskStatus, TrainingTask, VerificationProfile,
-    WorkerCapabilityData, assign_shards,
+    CreateTaskParams, ModelSpec, PrivacyTier, SketchConfig, TaskStatus, TrainingTask,
+    VerificationProfile, WorkerCapabilityData, assign_shards,
 };
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -38,6 +38,8 @@ impl pallet_balances::Config for Test {
 }
 
 impl crate::Config for Test {
+    type MinVerifierBond = ConstU128<1_000>;
+    type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<32>;
     type MaxCrtPrimes = ConstU32<8>;
     type MaxAssignmentsPerTask = ConstU32<8>;
@@ -45,6 +47,10 @@ impl crate::Config for Test {
     type AllowV1Tasks = frame_support::traits::ConstBool<true>;
     type Currency = Balances;
     type MinWorkerBond = ConstU128<1_000>;
+    type EconomicSafetyMarginX100 = ConstU32<300>;
+    type AuditProbabilityBps = ConstU16<2_500>;
+    type AuditFailureSlashBps = ConstU16<1_000>;
+    type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
     type MaxCheckpointCidLen = ConstU32<96>;
@@ -102,6 +108,8 @@ fn scheduler_assigns_every_shard() {
         status: TaskStatus::Pending,
         verification_profile: VerificationProfile::V1Norm,
         sketch_config: None,
+        expected_round_cost: 0,
+        privacy_tier: PrivacyTier::SpotCheck,
     };
     let workers = vec![
         WorkerCapabilityData {
@@ -161,6 +169,8 @@ fn pallet_registers_workers_and_assigns_tasks() {
                 crt_primes: BoundedVec::try_from(vec![59, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -191,6 +201,8 @@ fn pallet_accepts_v2_sketch_tasks_with_complete_config() {
                 crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
                 verification_profile: VerificationProfile::V2Sketch,
                 sketch_config: Some(v2_sketch_config()),
+                expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -223,6 +235,8 @@ fn pallet_rejects_v2_sketch_tasks_without_config() {
                     crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: None,
+                    expected_round_cost: 0,
+                    privacy_tier: PrivacyTier::SpotCheck,
                 },
                 BUDGET,
             ),
@@ -322,6 +336,8 @@ fn pallet_completes_task() {
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -362,6 +378,8 @@ fn auto_assign_pending_tasks_assigns_and_records_epoch() {
                 crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -416,6 +434,8 @@ fn auto_assign_skips_already_assigned_tasks() {
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -435,6 +455,8 @@ fn auto_assign_skips_already_assigned_tasks() {
                 crt_primes: BoundedVec::try_from(vec![61]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -465,6 +487,8 @@ fn auto_assign_does_nothing_with_no_workers() {
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -509,6 +533,8 @@ fn epoch_observer_processes_only_one_indexed_task() {
                     crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
                     verification_profile: VerificationProfile::V1Norm,
                     sketch_config: None,
+                    expected_round_cost: 0,
+                    privacy_tier: PrivacyTier::SpotCheck,
                 },
                 BUDGET,
             ));
@@ -567,6 +593,8 @@ fn epoch_observer_uses_epoch_index_only() {
                 crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -583,6 +611,8 @@ fn epoch_observer_uses_epoch_index_only() {
                 crt_primes: BoundedVec::try_from(vec![61]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -625,6 +655,8 @@ fn advance_task_epoch_unchecked_requires_assigned_state() {
                 crt_primes: BoundedVec::try_from(vec![59, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: PrivacyTier::SpotCheck,
             },
             BUDGET,
         ));
@@ -780,6 +812,8 @@ fn default_task_params(
         crt_primes: BoundedVec::try_from(vec![59]).expect("crt primes"),
         verification_profile: VerificationProfile::V1Norm,
         sketch_config: None,
+        expected_round_cost: 0,
+        privacy_tier: PrivacyTier::SpotCheck,
     }
 }
 
@@ -937,6 +971,8 @@ fn pallet_rejects_weak_v2_sketch_parameters() {
                         crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
                         verification_profile: VerificationProfile::V2Sketch,
                         sketch_config: Some(config),
+                        expected_round_cost: 0,
+                        privacy_tier: PrivacyTier::SpotCheck,
                     },
                     BUDGET,
                 ),
@@ -1213,5 +1249,365 @@ fn zero_delay_aggregator_unbond_releases_immediately() {
         assert_eq!(named_aggregator_reserve(9), 0);
         assert!(!crate::AggregatorBonds::<Test>::contains_key(9));
         assert!(crate::PendingAggregatorUnbonds::<Test>::get(9).is_none());
+    });
+}
+
+#[test]
+fn verifier_bond_stays_slashable_through_a_zero_delay_unbond() {
+    // P1 (docs/FLPOW_SECURITY.md) blocker B4: UnbondingDelay is 0 on the
+    // runtime default and in every mock. A "release immediately" branch would
+    // drop VerifierBonds at unbond time, after which the missed-reveal slash
+    // finds nothing — skipping a reveal would be free. unbond_verifier
+    // therefore ALWAYS parks the bond until the claim.
+    new_test_ext().execute_with(|| {
+        const VERIFIER: u64 = 42;
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)));
+        assert!(TaskRegistry::verifier_bonds(VERIFIER).is_some());
+        assert_eq!(TaskRegistry::verifier_list().to_vec(), vec![VERIFIER]);
+
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
+            VERIFIER
+        )));
+        // Out of the sampling pool immediately...
+        assert!(TaskRegistry::verifier_list().is_empty());
+        // ...but the bond is still there, and still slashable.
+        assert!(TaskRegistry::verifier_bonds(VERIFIER).is_some());
+        let slashed = TaskRegistry::slash_verifier_bond(&VERIFIER, 2_000);
+        assert!(slashed > 0, "a parked verifier bond must remain slashable");
+
+        // The claim releases whatever slashing left.
+        assert_ok!(TaskRegistry::claim_unbonded_verifier(
+            RuntimeOrigin::signed(VERIFIER)
+        ));
+        assert!(TaskRegistry::verifier_bonds(VERIFIER).is_none());
+        // Slashing an unbonded account is a no-op, not a panic.
+        assert_eq!(TaskRegistry::slash_verifier_bond(&VERIFIER, 2_000), 0);
+    });
+}
+
+#[test]
+fn verifier_registry_is_independent_of_block_producers() {
+    // The entire point of P1: bonding as a verifier neither requires nor
+    // implies any role in block production, and re-bonding cancels a pending
+    // unbond without double-reserving.
+    new_test_ext().execute_with(|| {
+        const VERIFIER: u64 = 43;
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)));
+        assert_noop!(
+            TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)),
+            crate::Error::<Test>::VerifierAlreadyBonded
+        );
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(
+            VERIFIER
+        )));
+        // Re-bonding cancels the unbond and restores the pool entry.
+        assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(VERIFIER)));
+        assert!(TaskRegistry::pending_verifier_unbond(VERIFIER).is_none());
+        assert_eq!(TaskRegistry::verifier_list().to_vec(), vec![VERIFIER]);
+
+        assert_noop!(
+            TaskRegistry::unbond_verifier(RuntimeOrigin::signed(99)),
+            crate::Error::<Test>::NotBondedVerifier
+        );
+    });
+}
+
+// --- S2 dataset pre-commitment (docs/FLPOW_SECURITY.md) -----------------
+
+/// Create a task, register `worker`, and assign it — `commit_task_dataset`
+/// gates on assignment, and this repo has no "join task" step.
+fn task_with_assigned_worker(worker: u64) -> crate::TaskId {
+    assert_ok!(TaskRegistry::register_worker(
+        RuntimeOrigin::signed(worker),
+        16,
+        1_000,
+        5_000,
+        1
+    ));
+    assert_ok!(TaskRegistry::create_task(
+        RuntimeOrigin::signed(CREATOR),
+        default_task_params(1),
+        BUDGET,
+    ));
+    let task_id = TaskRegistry::next_task_id() - 1;
+    assert_ok!(TaskRegistry::assign_task(
+        RuntimeOrigin::signed(CREATOR),
+        task_id
+    ));
+    task_id
+}
+
+#[test]
+fn dataset_commitment_takes_effect_only_from_the_next_epoch() {
+    // THE property S2 exists for: a worker selected for audit must not be
+    // able to publish a fabricated dataset that retroactively covers the
+    // round it is being audited for.
+    new_test_ext().execute_with(|| {
+        const WORKER: u64 = 7;
+        let task_id = task_with_assigned_worker(WORKER);
+        let current_epoch = TaskRegistry::tasks(task_id).expect("task").epoch;
+
+        assert_ok!(TaskRegistry::commit_task_dataset(
+            RuntimeOrigin::signed(WORKER),
+            task_id,
+            [3u8; 32],
+            128
+        ));
+
+        // The round already under way is NOT covered.
+        assert!(TaskRegistry::dataset_commitment_at(task_id, &WORKER, current_epoch).is_none());
+        assert_eq!(
+            TaskRegistry::dataset_commitment_at(task_id, &WORKER, current_epoch + 1),
+            Some(([3u8; 32], 128))
+        );
+    });
+}
+
+#[test]
+fn recommitting_retains_the_superseded_entry_for_in_flight_audits() {
+    new_test_ext().execute_with(|| {
+        const WORKER: u64 = 8;
+        let task_id = task_with_assigned_worker(WORKER);
+        let base = TaskRegistry::tasks(task_id).expect("task").epoch;
+
+        assert_ok!(TaskRegistry::commit_task_dataset(
+            RuntimeOrigin::signed(WORKER),
+            task_id,
+            [1u8; 32],
+            64
+        ));
+        assert_ok!(TaskRegistry::advance_task_epoch_unchecked(task_id));
+        assert_ok!(TaskRegistry::commit_task_dataset(
+            RuntimeOrigin::signed(WORKER),
+            task_id,
+            [2u8; 32],
+            96
+        ));
+
+        // An audit of the round that ran under the FIRST commitment still
+        // resolves; without retention it would look unauditable and the
+        // honest worker would be slashed for updating its shard.
+        assert_eq!(
+            TaskRegistry::dataset_commitment_at(task_id, &WORKER, base + 1),
+            Some(([1u8; 32], 64))
+        );
+        assert_eq!(
+            TaskRegistry::dataset_commitment_at(task_id, &WORKER, base + 2),
+            Some(([2u8; 32], 96))
+        );
+        // Nothing covers a round before the first commitment: `None` means
+        // UNAUDITABLE, which the auditor must score as a failure.
+        assert!(TaskRegistry::dataset_commitment_at(task_id, &WORKER, base).is_none());
+    });
+}
+
+#[test]
+fn dataset_commitment_requires_a_live_assigned_worker() {
+    new_test_ext().execute_with(|| {
+        const WORKER: u64 = 9;
+        const STRANGER: u64 = 10;
+        let task_id = task_with_assigned_worker(WORKER);
+
+        // Registered but never assigned to this task.
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(STRANGER),
+            16,
+            1_000,
+            5_000,
+            1
+        ));
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(
+                RuntimeOrigin::signed(STRANGER),
+                task_id,
+                [4u8; 32],
+                32
+            ),
+            crate::Error::<Test>::WorkerNotAssignedToTask
+        );
+
+        // Never registered at all.
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(RuntimeOrigin::signed(77), task_id, [4u8; 32], 32),
+            crate::Error::<Test>::WorkerNotRegistered
+        );
+
+        // Deactivated: an inactive worker trains nothing, so a commitment
+        // from one is a configuration error.
+        assert_ok!(TaskRegistry::set_worker_active(
+            RuntimeOrigin::signed(WORKER),
+            false
+        ));
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(
+                RuntimeOrigin::signed(WORKER),
+                task_id,
+                [4u8; 32],
+                32
+            ),
+            crate::Error::<Test>::WorkerInactive
+        );
+    });
+}
+
+#[test]
+fn degenerate_dataset_commitments_are_rejected() {
+    new_test_ext().execute_with(|| {
+        const WORKER: u64 = 11;
+        let task_id = task_with_assigned_worker(WORKER);
+        // An all-zero root or an empty shard can answer no audit at all.
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(
+                RuntimeOrigin::signed(WORKER),
+                task_id,
+                [0u8; 32],
+                32
+            ),
+            crate::Error::<Test>::InvalidDatasetCommitment
+        );
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(RuntimeOrigin::signed(WORKER), task_id, [5u8; 32], 0),
+            crate::Error::<Test>::InvalidDatasetCommitment
+        );
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(RuntimeOrigin::signed(WORKER), 999, [5u8; 32], 32),
+            crate::Error::<Test>::TaskNotFound
+        );
+    });
+}
+
+// --- S8: the economic safety condition ----------------------------------
+
+fn priced_params(
+    cost: u128,
+) -> CreateTaskParams<BoundedVec<u8, ConstU32<32>>, BoundedVec<u64, ConstU32<8>>> {
+    let mut params = default_task_params(1);
+    params.expected_round_cost = cost;
+    params
+}
+
+#[test]
+fn a_task_the_bond_cannot_deter_is_refused() {
+    // S8: P_audit * f_slash * MinWorkerBond > lambda * C_round. With the
+    // mock's bond 1_000, P 25%, f 10% and lambda 3.0, the deterrent is
+    // 1_000 * 0.25 * 0.10 = 25 and the largest securable round costs
+    // 25 / 3 = 8. Accepting a costlier task would mean running one where
+    // cheating is positive-EV BY CONSTRUCTION, which no amount of later
+    // auditing repairs.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            priced_params(8),
+            BUDGET,
+        ));
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), priced_params(9), BUDGET,),
+            crate::Error::<Test>::InsufficientBondForRoundCost
+        );
+    });
+}
+
+#[test]
+fn the_declared_round_cost_is_stored_for_later_audit() {
+    // A check whose input is not recorded cannot be re-derived: without the
+    // stored value nobody can confirm afterwards WHICH cost the task was
+    // admitted against.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            priced_params(8),
+            BUDGET,
+        ));
+        let task_id = TaskRegistry::next_task_id() - 1;
+        assert_eq!(TaskRegistry::tasks(task_id).unwrap().expected_round_cost, 8);
+    });
+}
+
+#[test]
+fn an_unpriced_task_is_allowed_only_where_genesis_permits_it() {
+    // The mock sets AllowUnpricedTasks = true (dev posture), so cost 0 is
+    // accepted here — and `scripts/check_prod_spec.py` asserts production
+    // genesis sets it false, because an unpriced task is one the bond cannot
+    // be SHOWN to deter.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            priced_params(0),
+            BUDGET,
+        ));
+    });
+}
+
+#[test]
+fn the_safety_margin_is_a_strict_multiple_not_a_bare_comparison() {
+    // lambda = 3.0 means the deterrent must EXCEED the cost threefold. A
+    // cost equal to the raw deterrent (25) must fail; only cost <= 25/3
+    // passes.
+    new_test_ext().execute_with(|| {
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), priced_params(25), BUDGET,),
+            crate::Error::<Test>::InsufficientBondForRoundCost
+        );
+    });
+}
+
+#[test]
+fn economic_constants_match_the_live_parameters() {
+    // The S8 check reads task-registry CONSTANTS that mirror parameters
+    // living in other pallets. Silent drift would leave the check looking
+    // enforced while comparing against numbers the network no longer uses,
+    // which is worse than not having it.
+    //
+    // Mirrors: FlPow::AuditProbability and the rewards
+    // `SlashReason::AuditFailure::base_bps()`. The mock uses the same values
+    // as the runtime, so asserting them here pins both.
+    use frame_support::traits::Get;
+    assert_eq!(
+        <<Test as crate::Config>::AuditProbabilityBps as Get<u16>>::get(),
+        2_500,
+        "must equal FlPow::AuditProbability (25%)",
+    );
+    assert_eq!(
+        <<Test as crate::Config>::AuditFailureSlashBps as Get<u16>>::get(),
+        1_000,
+        "must equal SlashReason::AuditFailure::base_bps() (10%)",
+    );
+}
+
+// --- S7: privacy tiers ---------------------------------------------------
+
+#[test]
+fn a_task_declaring_an_unenforceable_privacy_tier_is_refused() {
+    // T2 promises no raw record leaves the silo; T3 promises that plus no
+    // hardware trust. This chain has neither an attestation verifier nor a
+    // ZK step verifier, so it can keep neither promise. Accepting the task
+    // and running it as T1 anyway would be strictly worse than rejecting:
+    // the creator would believe their data never leaves while the audit path
+    // reveals records exactly as it does for T1.
+    new_test_ext().execute_with(|| {
+        for tier in [PrivacyTier::Enclave, PrivacyTier::ZeroKnowledge] {
+            let mut params = default_task_params(1);
+            params.privacy_tier = tier;
+            assert_noop!(
+                TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params, BUDGET),
+                crate::Error::<Test>::PrivacyTierUnsupported
+            );
+        }
+    });
+}
+
+#[test]
+fn the_default_tier_is_spot_check_and_is_stored_on_the_task() {
+    // Workers must be able to read the tier BEFORE joining — that is the
+    // entire point of making the trilemma choice an explicit field rather
+    // than an unstated property of the deployment.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+        let task = TaskRegistry::tasks(0).expect("task stored");
+        assert_eq!(task.privacy_tier, PrivacyTier::SpotCheck);
     });
 }

@@ -2,7 +2,7 @@ use crate as flchain_fl_pow;
 
 use frame_support::{
     BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl, parameter_types,
-    traits::{ConstBool, ConstU16, ConstU32, ConstU64},
+    traits::{ConstBool, ConstU16, ConstU32, ConstU64, ConstU128},
 };
 use sp_runtime::{BuildStorage, Perbill, traits::SaturatedConversion};
 
@@ -60,6 +60,8 @@ impl pallet_balances::Config for Test {
 }
 
 impl flchain_task_registry::Config for Test {
+    type MinVerifierBond = ConstU128<1_000>;
+    type MaxVerifiers = ConstU32<64>;
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
@@ -67,6 +69,10 @@ impl flchain_task_registry::Config for Test {
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
     type MinWorkerBond = frame_support::traits::ConstU128<1_000>;
+    type EconomicSafetyMarginX100 = ConstU32<300>;
+    type AuditProbabilityBps = ConstU16<2_500>;
+    type AuditFailureSlashBps = ConstU16<1_000>;
+    type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = frame_support::traits::ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
     type MaxCheckpointCidLen = frame_support::traits::ConstU32<96>;
@@ -92,6 +98,18 @@ parameter_types! {
 }
 
 impl crate::Config for Test {
+    type MaxAuditCommittee = ConstU32<7>;
+    type MinAuditCommitteeSize = ConstU32<3>;
+    type AuditVoteDeadlineBlocks = ConstU32<20>;
+    type AuditedStepsPerRound = ConstU32<3>;
+    type MaxCohortZX100 = ConstU32<350>;
+    type CohortMadFloorBps = ConstU16<100>;
+    type MinCohortSize = ConstU32<5>;
+    type ChallengeWindowBlocks = ConstU32<50>;
+    type ChallengeCommitteeMultiplier = ConstU32<2>;
+    type FailedChallengeSlashBps = ConstU32<1_000>;
+    type WrongVerdictSlashBps = ConstU32<2_000>;
+    type MissedRevealSlashBps = ConstU32<500>;
     type MaxProofBytes = ConstU32<512>;
     type MaxVerifiedCommitmentsPerTask = ConstU32<64>;
     type MinTrainSteps = ConstU32<50>;
@@ -146,6 +164,8 @@ fn task(params: &PublicParams) -> TrainingTask {
         status: TaskStatus::Assigned,
         verification_profile: VerificationProfile::V1Norm,
         sketch_config: None,
+        expected_round_cost: 0,
+        privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
     }
 }
 
@@ -306,6 +326,7 @@ fn encode_commitment(
             .unwrap_or([0u8; 32]),
         vector_meta: None,
         dp_policy: None,
+        transcript_meta: None,
     }
 }
 
@@ -400,6 +421,7 @@ fn encode_bounded_commitment<Name, Primes>(
             .unwrap_or([0u8; 32]),
         vector_meta: None,
         dp_policy: None,
+        transcript_meta: None,
     }
 }
 
@@ -426,6 +448,86 @@ fn commitment_verifies_for_valid_submission() {
     let outcome =
         verify_commitment(&commitment, &task, &encode_public_params(&params), &context).unwrap();
     assert!(outcome.audit_score.deconstruct() <= Perbill::one().deconstruct());
+}
+
+#[test]
+fn full_audit_buffer_does_not_reject_an_honest_commitment() {
+    // Slice 0 regression: the forced (no-baseline) audit push ended in `?`,
+    // so once a task's PendingAudits buffer filled, submit_commitment
+    // REJECTED otherwise-valid commitments — one worker's undrained audit
+    // queue denied service to everyone else on the task. Scheduling is now
+    // best-effort: the commitment lands, and the dropped audit is visible as
+    // an AuditDropped event.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let cap: u32 = 64; // mock MaxVerifiedCommitmentsPerTask
+        for index in 0..cap {
+            assert!(FlPow::schedule_audit(
+                0,
+                &(1_000u64 + index as u64),
+                1,
+                0,
+                0,
+                1
+            ));
+        }
+        assert_eq!(FlPow::pending_audits(0).len() as u32, cap);
+
+        // The buffer is full: a further schedule fails softly and is visible.
+        assert!(!FlPow::schedule_audit(0, &7777u64, 1, 0, 0, 1));
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::AuditDropped { worker: 7777, .. })
+        )));
+
+        // Dedupe: re-scheduling an already-pending audit is a no-op that
+        // reports success (it would otherwise resolve twice and double-count
+        // the worker's pass/fail tallies).
+        let before = FlPow::pending_audits(0).len();
+        assert!(FlPow::schedule_audit(0, &1_000u64, 1, 0, 0, 1));
+        assert_eq!(FlPow::pending_audits(0).len(), before);
+    });
+}
+
+#[test]
+fn excessive_steps_are_rejected() {
+    // Slice 0 (docs/FLPOW_SECURITY.md): num_steps is self-reported and had NO
+    // upper bound — MaxTrainSteps was referenced only by difficulty
+    // adjustment. PoTT derives audited step indices modulo k, so an absurd k
+    // dilutes the audited fraction m/k to nothing.
+    let params = PublicParams::demo(3, 2);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 1, task.epoch, 2_222, 21);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 1, &[9u8; 32]);
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 2_200,
+            std_norm_quantized: 25,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        max_train_steps: 500,
+        ..VerificationContext::default()
+    };
+
+    let absurd = encode_commitment(
+        &task,
+        &bundle,
+        worker.clone(),
+        1,
+        u32::MAX,
+        vrf_data.clone(),
+    );
+    assert_eq!(
+        verify_commitment(&absurd, &task, &encode_public_params(&params), &context).unwrap_err(),
+        VerificationError::ExcessiveSteps
+    );
+
+    // At the bound it still passes.
+    let at_bound = encode_commitment(&task, &bundle, worker, 1, 500, vrf_data);
+    assert!(verify_commitment(&at_bound, &task, &encode_public_params(&params), &context).is_ok());
 }
 
 #[test]
@@ -580,6 +682,8 @@ fn pallet_verifies_and_stores_commitments() {
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -654,6 +758,7 @@ fn pallet_verifies_and_stores_commitments() {
             params_id: [0u8; 32],
             vector_meta: None,
             dp_policy: None,
+            transcript_meta: None,
         };
 
         assert_ok!(FlPow::submit_commitment(
@@ -738,6 +843,8 @@ fn parent_hash_only_vrf_submission_is_rejected() {
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -810,6 +917,8 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V2Sketch,
                 sketch_config: Some(sketch_config),
+                expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -878,6 +987,8 @@ fn set_public_params_rejects_malformed_setup() {
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -976,6 +1087,8 @@ fn epoch_transition_updates_current_difficulty() {
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -1050,6 +1163,7 @@ fn epoch_transition_updates_current_difficulty() {
             params_id: [0u8; 32],
             vector_meta: None,
             dp_policy: None,
+            transcript_meta: None,
         };
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
@@ -1123,6 +1237,8 @@ fn duplicate_submission_is_rejected() {
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -1197,6 +1313,7 @@ fn duplicate_submission_is_rejected() {
             params_id: [0u8; 32],
             vector_meta: None,
             dp_policy: None,
+            transcript_meta: None,
         };
 
         assert_ok!(FlPow::submit_commitment(
@@ -1317,6 +1434,8 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V1Norm,
                 sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -1391,6 +1510,7 @@ fn advance_task_epoch_requires_current_epoch_commitment_then_advances() {
                 params_id: [0u8; 32],
                 vector_meta: None,
                 dp_policy: None,
+                transcript_meta: None,
             };
             FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment)
         };
@@ -1847,6 +1967,8 @@ fn setup_worker1_v1_task(params: &PublicParams, vrf_pair: &sr25519::Pair) {
             crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
             verification_profile: VerificationProfile::V1Norm,
             sketch_config: None,
+            expected_round_cost: 0,
+            privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
         },
         10_000,
     ));
@@ -2026,6 +2148,8 @@ fn advance_task_epoch_rejects_v2_sketch_tasks() {
                 crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
                 verification_profile: VerificationProfile::V2Sketch,
                 sketch_config: Some(v2_sketch_config()),
+                expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
             },
             10_000,
         ));
@@ -2038,5 +2162,700 @@ fn advance_task_epoch_rejects_v2_sketch_tasks() {
             crate::Error::<Test>::EpochAdvanceProfileMismatch,
         );
         assert_eq!(TaskRegistry::tasks(0).expect("task").epoch, 1);
+    });
+}
+
+// === P1b: sampled committees + commit-reveal voting ======================
+
+fn bond_verifiers(count: u64) -> Vec<u64> {
+    (0..count)
+        .map(|i| {
+            let who = 60 + i;
+            assert_ok!(TaskRegistry::bond_verifier(RuntimeOrigin::signed(who)));
+            who
+        })
+        .collect()
+}
+
+#[test]
+fn delegate_fallback_is_a_latch_not_a_switch() {
+    // P1 blocker B5: a plain genesis boolean has no bootstrap — with the
+    // fallback off, a fresh production chain has no bonded verifiers and
+    // therefore a 0% effective audit rate. A latch gives the bootstrap
+    // without leaving a permanent escape hatch back to validator-decided
+    // audits.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        // Pool empty: the bootstrap fallback applies and the audit still
+        // gets a (delegate-decided) committee, marked by an EMPTY entry.
+        assert!(FlPow::draw_audit_committee(0, &1u64, 1, 0));
+        let key = crate::audit_key(0, &1u64, 1, 0);
+        assert!(
+            FlPow::audit_committee_members(key)
+                .expect("entry")
+                .is_empty()
+        );
+        assert!(!FlPow::delegate_fallback_closed());
+
+        // Once the pool reaches the minimum, the latch closes permanently...
+        bond_verifiers(3);
+        assert!(FlPow::draw_audit_committee(0, &2u64, 1, 0));
+        assert!(FlPow::delegate_fallback_closed());
+        let key2 = crate::audit_key(0, &2u64, 1, 0);
+        let members = FlPow::audit_committee_members(key2).expect("committee");
+        assert_eq!(members.len(), 3, "sampled from the verifier pool");
+        assert!(
+            !members.contains(&2u64),
+            "the audited worker never sits on its own committee"
+        );
+
+        // ...and stays closed even if the pool shrinks below the minimum.
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(60)));
+        assert_ok!(TaskRegistry::unbond_verifier(RuntimeOrigin::signed(61)));
+        assert!(!FlPow::draw_audit_committee(0, &3u64, 1, 0));
+        let key3 = crate::audit_key(0, &3u64, 1, 0);
+        assert!(
+            FlPow::audit_committee_members(key3).is_none(),
+            "no committee: the audit stays pending, never silently passed"
+        );
+        assert_eq!(FlPow::audits_without_committee(), 1);
+    });
+}
+
+#[test]
+fn commit_reveal_replaces_copyable_plaintext_votes() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let verifiers = bond_verifiers(3);
+        assert!(FlPow::draw_audit_committee(0, &7u64, 1, 0));
+        let key = crate::audit_key(0, &7u64, 1, 0);
+
+        // A non-member cannot commit.
+        assert_noop!(
+            FlPow::commit_audit_vote(RuntimeOrigin::signed(555), 0, 7, 1, 0, [1u8; 32]),
+            crate::Error::<Test>::NotCommitteeMember
+        );
+
+        // The plaintext path is closed once a committee exists.
+        assert_noop!(
+            FlPow::vote_audit(RuntimeOrigin::signed(verifiers[0]), 0, 7, 1, 0, true, 9_000),
+            crate::Error::<Test>::CommitRevealRequired
+        );
+
+        // Commit, then reveal.
+        let nonce = [4u8; 32];
+        let commitment =
+            crate::audit_vote_commitment(&verifiers[0], &key, true, 9_000, &None, &nonce);
+        assert_ok!(FlPow::commit_audit_vote(
+            RuntimeOrigin::signed(verifiers[0]),
+            0,
+            7,
+            1,
+            0,
+            commitment
+        ));
+        // A reveal that does not match the commitment is rejected.
+        assert_noop!(
+            FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(verifiers[0]),
+                0,
+                7,
+                1,
+                0,
+                false,
+                9_000,
+                None,
+                nonce
+            ),
+            crate::Error::<Test>::AuditVoteMismatch
+        );
+        assert_ok!(FlPow::reveal_audit_vote(
+            RuntimeOrigin::signed(verifiers[0]),
+            0,
+            7,
+            1,
+            0,
+            true,
+            9_000,
+            None,
+            nonce
+        ));
+        assert_eq!(FlPow::audit_vote_reveals(key).len(), 1);
+
+        // Revealing without committing is impossible.
+        assert_noop!(
+            FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(verifiers[1]),
+                0,
+                7,
+                1,
+                0,
+                true,
+                9_000,
+                None,
+                nonce
+            ),
+            crate::Error::<Test>::AuditVoteNotCommitted
+        );
+    });
+}
+
+#[test]
+fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
+    // "No quorum" must never read as a pass, and a member that commits but
+    // never reveals is indistinguishable from withholding.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let verifiers = bond_verifiers(3);
+        assert!(FlPow::draw_audit_committee(0, &8u64, 1, 0));
+        let key = crate::audit_key(0, &8u64, 1, 0);
+
+        // One member commits and never reveals; nobody else votes.
+        let nonce = [5u8; 32];
+        let commitment =
+            crate::audit_vote_commitment(&verifiers[0], &key, true, 9_000, &None, &nonce);
+        assert_ok!(FlPow::commit_audit_vote(
+            RuntimeOrigin::signed(verifiers[0]),
+            0,
+            8,
+            1,
+            0,
+            commitment
+        ));
+        let bond_before = TaskRegistry::verifier_bonds(verifiers[0]).expect("bonded");
+
+        // Closing before the deadline is refused.
+        assert_noop!(
+            FlPow::close_audit_vote(RuntimeOrigin::signed(1), 0, 8, 1, 0),
+            crate::Error::<Test>::AuditVoteOpen
+        );
+
+        System::set_block_number(500);
+        assert_ok!(FlPow::close_audit_vote(
+            RuntimeOrigin::signed(1),
+            0,
+            8,
+            1,
+            0
+        ));
+
+        assert_eq!(FlPow::inconclusive_audits(), 1);
+        assert!(
+            TaskRegistry::verifier_bonds(verifiers[0]).expect("still bonded") < bond_before,
+            "commit-without-reveal must be slashed"
+        );
+        // State is drained.
+        assert!(FlPow::audit_committee_members(key).is_none());
+        assert!(FlPow::audit_vote_reveals(key).is_empty());
+    });
+}
+
+// --- P2a PoTT binding (docs/FLPOW_SECURITY.md S1) -----------------------
+
+fn pott_context(
+    task: &TrainingTaskData<Vec<u8>, Vec<u64>>,
+    vrf_pair: &sp_core::sr25519::Pair,
+) -> VerificationContext {
+    use sp_core::Pair as _;
+    VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        ..VerificationContext::default()
+    }
+}
+
+fn pott_commitment(
+    num_steps: u32,
+    meta: Option<crate::TrainingTranscriptMetaData>,
+) -> (
+    GradientCommitmentData<Vec<u8>, Vec<u8>>,
+    TrainingTaskData<Vec<u8>, Vec<u64>>,
+    crate::PublicParamsPayloadData<Vec<u8>>,
+    VerificationContext,
+) {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-pott".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let block_hash = [9u8; 32];
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &block_hash);
+    let mut commitment = encode_commitment(&task, &bundle, worker, 0, num_steps, vrf_data);
+    commitment.transcript_meta = meta;
+    let context = pott_context(&task, &vrf_pair);
+    (commitment, task, encode_public_params(&params), context)
+}
+
+fn valid_transcript_meta(num_leaves: u32) -> crate::TrainingTranscriptMetaData {
+    crate::TrainingTranscriptMetaData {
+        training_commitment: [11u8; 32],
+        transcript_root: [22u8; 32],
+        num_leaves,
+        scale_log2: 16,
+    }
+}
+
+#[test]
+fn transcript_meta_is_optional_until_the_chain_requires_it() {
+    // The rollout property: a pre-PoTT commitment still verifies while
+    // RequireTranscript is off, and is rejected the moment it is on. A chain
+    // running with it off has NO compute-integrity guarantee — the audit path
+    // must score such a round as a failure, not a pass.
+    let (commitment, task, params, context) = pott_commitment(60, None);
+    assert!(verify_commitment(&commitment, &task, &params, &context).is_ok());
+
+    let strict = VerificationContext {
+        require_transcript: true,
+        ..context
+    };
+    assert_eq!(
+        verify_commitment(&commitment, &task, &params, &strict).unwrap_err(),
+        crate::VerificationError::TranscriptMetaMissing
+    );
+}
+
+#[test]
+fn transcript_leaf_count_must_match_the_declared_steps() {
+    // THE load-bearing check. The audit derives step indices modulo the leaf
+    // count, so a worker paid and difficulty-scored for 60 steps while
+    // recording 5 leaves would only ever be probed over those 5 — the audited
+    // fraction m/k silently becomes 100% of a trajectory 8% as long as the one
+    // it was paid for.
+    let (commitment, task, params, context) = pott_commitment(60, Some(valid_transcript_meta(5)));
+    assert_eq!(
+        verify_commitment(&commitment, &task, &params, &context).unwrap_err(),
+        crate::VerificationError::TranscriptMetaInvalid
+    );
+
+    let (ok, task, params, context) = pott_commitment(60, Some(valid_transcript_meta(60)));
+    assert!(verify_commitment(&ok, &task, &params, &context).is_ok());
+}
+
+#[test]
+fn degenerate_transcript_meta_is_rejected() {
+    for meta in [
+        crate::TrainingTranscriptMetaData {
+            training_commitment: [0u8; 32],
+            ..valid_transcript_meta(60)
+        },
+        crate::TrainingTranscriptMetaData {
+            transcript_root: [0u8; 32],
+            ..valid_transcript_meta(60)
+        },
+        // scale_log2 bounds the audit tolerance from below (a perturbation
+        // under 2^-s is invisible to a state hash), so a degenerate grid
+        // would hand the adversary unbounded per-coordinate freedom.
+        crate::TrainingTranscriptMetaData {
+            scale_log2: 1,
+            ..valid_transcript_meta(60)
+        },
+        crate::TrainingTranscriptMetaData {
+            scale_log2: 200,
+            ..valid_transcript_meta(60)
+        },
+    ] {
+        let (commitment, task, params, context) = pott_commitment(60, Some(meta));
+        assert_eq!(
+            verify_commitment(&commitment, &task, &params, &context).unwrap_err(),
+            crate::VerificationError::TranscriptMetaInvalid
+        );
+    }
+}
+
+// --- P2b: audited step selection ----------------------------------------
+
+#[test]
+fn audit_step_indices_match_the_python_twin() {
+    // CROSS-LANGUAGE VECTORS, generated from
+    // `fl/flchain_fl/pott.py::derive_audit_steps`. The worker builds its
+    // reveal from the Python side and the chain decides what was in scope; if
+    // these drift, an honest worker reveals steps nobody asked for and is
+    // slashed. Regenerate BOTH sides together or not at all.
+    assert_eq!(
+        crate::audit_step_indices(&[0x01u8; 32], 50, 3),
+        vec![20, 23, 34]
+    );
+    assert_eq!(
+        crate::audit_step_indices(&[0xabu8; 32], 500, 3),
+        vec![192, 358, 479]
+    );
+    assert_eq!(
+        crate::audit_step_indices(&[0x00u8; 32], 7, 5),
+        vec![0, 1, 2, 4, 5]
+    );
+    // More steps requested than leaves: clamped, never a panic or a repeat.
+    assert_eq!(crate::audit_step_indices(&[0xffu8; 32], 1, 3), vec![0]);
+}
+
+#[test]
+fn audit_steps_are_distinct_and_beacon_dependent() {
+    let a = crate::audit_step_indices(&[0x11u8; 32], 500, 5);
+    let b = crate::audit_step_indices(&[0x12u8; 32], 500, 5);
+    assert_eq!(a.len(), 5);
+    assert!(a.windows(2).all(|w| w[0] < w[1]), "distinct and ascending");
+    assert_ne!(a, b, "a different beacon must probe different steps");
+    // Degenerate inputs return nothing rather than panicking: a commitment
+    // with no transcript has no steps to probe, and that is UNAUDITABLE —
+    // scored as a failure by the caller, never as a pass.
+    assert!(crate::audit_step_indices(&[0u8; 32], 0, 3).is_empty());
+    assert!(crate::audit_step_indices(&[0u8; 32], 10, 0).is_empty());
+}
+
+#[test]
+fn delayed_beacon_pins_the_audited_steps_for_every_drawn_audit() {
+    // The steps MUST come from the delayed beacon, not from anything
+    // available at submission time: a forced (no-baseline) audit is
+    // deterministic, so a worker able to derive the indices while building
+    // its commitment could fabricate every step except the probed ones.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        let worker = 42u64;
+        let key = crate::audit_key(0, &worker, 1, 0);
+        assert!(FlPow::audit_beacon(key).is_none());
+        assert!(FlPow::audit_steps_for(0, &worker, 1, 0).is_none());
+
+        // Pin as the resolution pass does, with a transcript of 50 leaves.
+        crate::AuditBeacons::<Test>::insert(key, ([0x01u8; 32], 50u32));
+        assert_eq!(
+            FlPow::audit_steps_for(0, &worker, 1, 0),
+            Some(vec![20, 23, 34])
+        );
+
+        // A commitment with NO PoTT binding pins num_leaves = 0, and that is
+        // unauditable — `None`, not an empty "everything passed" set.
+        crate::AuditBeacons::<Test>::insert(key, ([0x01u8; 32], 0u32));
+        assert!(FlPow::audit_steps_for(0, &worker, 1, 0).is_none());
+    });
+}
+
+// --- S4: cohort-relative anomaly ----------------------------------------
+
+#[test]
+fn the_deferred_sweep_catches_the_early_submitter_the_live_check_cannot() {
+    // THE reason the deferred sweep exists. The submit-time check is
+    // structurally order-dependent: the first MinCohortSize submitters of a
+    // shard see too few peers to be scored, so an adversary that submits
+    // FIRST escapes it entirely. Sweeping the completed cohort at the epoch
+    // boundary is what closes that hole.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const TASK: u64 = 0;
+        // Worker 1 submitted first with an absurd norm; workers 2..=7 are a
+        // normal cohort that arrived afterwards.
+        crate::CohortState::<Test>::mutate((TASK, 1u32, 0u16), |entries| {
+            entries.try_push((1u64, 9_000_000u128)).unwrap();
+            for worker in 2u64..=7 {
+                entries.try_push((worker, 1_000 + worker as u128)).unwrap();
+            }
+        });
+        assert!(FlPow::pending_audits(TASK).is_empty());
+
+        let flagged = FlPow::sweep_cohort_anomalies(TASK, 1, 0);
+        assert_eq!(flagged, 1, "only the outlier should be flagged");
+        let pending = FlPow::pending_audits(TASK);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].worker, 1);
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::CohortAnomaliesFlagged { flagged: 1, .. })
+        )));
+    });
+}
+
+#[test]
+fn a_normal_cohort_is_swept_without_flagging_anyone() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const TASK: u64 = 0;
+        crate::CohortState::<Test>::mutate((TASK, 1u32, 0u16), |entries| {
+            for worker in 1u64..=8 {
+                entries.try_push((worker, 1_000 + worker as u128)).unwrap();
+            }
+        });
+        assert_eq!(FlPow::sweep_cohort_anomalies(TASK, 1, 0), 0);
+        assert!(FlPow::pending_audits(TASK).is_empty());
+    });
+}
+
+#[test]
+fn sweeping_an_epoch_drains_its_cohort_index() {
+    // CohortState is keyed by epoch, so without the drain it grows without
+    // bound for the life of the chain.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        crate::CohortState::<Test>::mutate((0u64, 1u32, 0u16), |entries| {
+            for worker in 1u64..=8 {
+                entries.try_push((worker, 1_000 + worker as u128)).unwrap();
+            }
+        });
+        crate::CohortState::<Test>::mutate((0u64, 2u32, 0u16), |entries| {
+            entries.try_push((1u64, 1_000u128)).unwrap();
+        });
+
+        FlPow::sweep_all_cohorts(1);
+        assert!(
+            FlPow::cohort_norms((0u64, 1u32, 0u16)).is_empty(),
+            "the swept epoch must be drained",
+        );
+        assert_eq!(
+            FlPow::cohort_norms((0u64, 2u32, 0u16)).len(),
+            1,
+            "a LATER epoch's cohort must survive the sweep",
+        );
+    });
+}
+
+#[test]
+fn a_small_cohort_sweep_is_a_no_op() {
+    // Single-worker and tiny-cohort rounds must behave exactly as they did
+    // before S4 — documented, not silently different.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        crate::CohortState::<Test>::mutate((0u64, 1u32, 0u16), |entries| {
+            entries.try_push((1u64, 9_000_000u128)).unwrap();
+            entries.try_push((2u64, 1_000u128)).unwrap();
+        });
+        assert_eq!(FlPow::sweep_cohort_anomalies(0, 1, 0), 0);
+        assert!(FlPow::pending_audits(0).is_empty());
+    });
+}
+
+// === S3.3: verdict fraud proofs ==========================================
+
+/// Settle an audit verdict with a known set of voters, as `close_audit_vote`
+/// would, so a challenge has something to dispute.
+fn settle_verdict(worker: u64, verdict: bool, voters: &[(u64, bool)]) -> [u8; 32] {
+    let key = crate::audit_key(0, &worker, 1, 0);
+    let votes: Vec<(u64, bool)> = voters.to_vec();
+    crate::SettledAuditVotes::<Test>::insert(
+        key,
+        (
+            verdict,
+            BoundedVec::try_from(votes).expect("committee fits"),
+            System::block_number() + 50,
+        ),
+    );
+    key
+}
+
+#[test]
+fn an_overturned_verdict_slashes_the_majority_that_backed_it_but_not_dissenters() {
+    // THE property S3.3 exists for: the committee becomes ACCOUNTABLE, not
+    // merely trusted. A colluding majority can still lie — but no longer
+    // undetectably or for free.
+    //
+    // The asymmetry matters as much as the slash: a voter who dissented from
+    // the wrong verdict keeps its bond, which is what makes being an honest
+    // minority safe rather than merely brave.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 42;
+        let verifiers = bond_verifiers(12);
+        let challenger = verifiers[0];
+        // The original committee: three said PASS (wrongly), one dissented.
+        let wrong = verifiers[6];
+        let also_wrong = verifiers[7];
+        let dissenter = verifiers[8];
+        settle_verdict(
+            WORKER,
+            true,
+            &[(wrong, true), (also_wrong, true), (dissenter, false)],
+        );
+
+        assert_ok!(FlPow::challenge_audit_verdict(
+            RuntimeOrigin::signed(challenger),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+
+        // The challenge committee reaches the OPPOSITE verdict.
+        let key = crate::audit_key(0, &WORKER, 1, 0);
+        let challenge = crate::challenge_key(&key);
+        let committee = FlPow::audit_committee_members(challenge).expect("committee drawn");
+        assert!(
+            !committee.contains(&wrong) && !committee.contains(&dissenter),
+            "the original voters must not review themselves",
+        );
+        let votes: Vec<(u64, bool, u16)> = committee
+            .iter()
+            .map(|voter| (*voter, false, 0u16))
+            .collect();
+        crate::AuditVoteReveals::<Test>::insert(
+            challenge,
+            BoundedVec::try_from(votes).expect("fits"),
+        );
+        System::set_block_number(System::block_number() + 100);
+
+        let before = |who: u64| TaskRegistry::verifier_bonds(who).expect("bonded");
+        let (wrong_before, dissent_before) = (before(wrong), before(dissenter));
+        assert_ok!(FlPow::close_audit_challenge(
+            RuntimeOrigin::signed(999),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+
+        assert!(
+            TaskRegistry::verifier_bonds(wrong).expect("bonded") < wrong_before,
+            "a voter who backed the overturned verdict must be slashed",
+        );
+        assert_eq!(
+            TaskRegistry::verifier_bonds(dissenter).expect("bonded"),
+            dissent_before,
+            "a DISSENTING voter must keep its bond",
+        );
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::AuditChallengeResolved {
+                upheld: Some(false),
+                ..
+            })
+        )));
+    });
+}
+
+#[test]
+fn a_failed_challenge_slashes_the_challenger() {
+    // Without this a wrong challenge is free, and griefing every honest
+    // committee costs nothing.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 43;
+        let verifiers = bond_verifiers(12);
+        let challenger = verifiers[0];
+        settle_verdict(WORKER, true, &[(verifiers[6], true), (verifiers[7], true)]);
+
+        assert_ok!(FlPow::challenge_audit_verdict(
+            RuntimeOrigin::signed(challenger),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+        let challenge = crate::challenge_key(&crate::audit_key(0, &WORKER, 1, 0));
+        let committee = FlPow::audit_committee_members(challenge).expect("committee drawn");
+        // The challenge committee UPHOLDS the original verdict.
+        let votes: Vec<(u64, bool, u16)> =
+            committee.iter().map(|voter| (*voter, true, 0u16)).collect();
+        crate::AuditVoteReveals::<Test>::insert(
+            challenge,
+            BoundedVec::try_from(votes).expect("fits"),
+        );
+        System::set_block_number(System::block_number() + 100);
+
+        let before = TaskRegistry::verifier_bonds(challenger).expect("bonded");
+        assert_ok!(FlPow::close_audit_challenge(
+            RuntimeOrigin::signed(999),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+        assert!(
+            TaskRegistry::verifier_bonds(challenger).expect("bonded") < before,
+            "a failed challenge must cost the challenger",
+        );
+    });
+}
+
+#[test]
+fn an_inconclusive_challenge_slashes_nobody() {
+    // Failing to reach quorum is not evidence about who was right. Slashing
+    // on it would punish verifier UNAVAILABILITY, which is a liveness
+    // problem, not a fraud one.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 44;
+        let verifiers = bond_verifiers(12);
+        let challenger = verifiers[0];
+        let original = verifiers[6];
+        settle_verdict(WORKER, true, &[(original, true)]);
+
+        assert_ok!(FlPow::challenge_audit_verdict(
+            RuntimeOrigin::signed(challenger),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+        // No reveals at all: quorum is never reached.
+        System::set_block_number(System::block_number() + 100);
+        let (challenger_before, original_before) = (
+            TaskRegistry::verifier_bonds(challenger).expect("bonded"),
+            TaskRegistry::verifier_bonds(original).expect("bonded"),
+        );
+        assert_ok!(FlPow::close_audit_challenge(
+            RuntimeOrigin::signed(999),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+        assert_eq!(
+            TaskRegistry::verifier_bonds(challenger).expect("bonded"),
+            challenger_before
+        );
+        assert_eq!(
+            TaskRegistry::verifier_bonds(original).expect("bonded"),
+            original_before
+        );
+        assert!(System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::AuditChallengeResolved { upheld: None, .. })
+        )));
+    });
+}
+
+#[test]
+fn only_a_bonded_non_audited_party_may_challenge_and_only_once() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 45;
+        let verifiers = bond_verifiers(12);
+        settle_verdict(WORKER, true, &[(verifiers[6], true)]);
+
+        // Not a bonded verifier: the bond is what makes a wrong challenge
+        // cost something, so without one there is no challenge.
+        assert_noop!(
+            FlPow::challenge_audit_verdict(RuntimeOrigin::signed(777), 0, WORKER, 1, 0),
+            crate::Error::<Test>::NotBondedVerifier
+        );
+
+        assert_ok!(FlPow::challenge_audit_verdict(
+            RuntimeOrigin::signed(verifiers[0]),
+            0,
+            WORKER,
+            1,
+            0
+        ));
+        // One adjudication at a time.
+        assert_noop!(
+            FlPow::challenge_audit_verdict(RuntimeOrigin::signed(verifiers[1]), 0, WORKER, 1, 0),
+            crate::Error::<Test>::ChallengeAlreadyOpen
+        );
+    });
+}
+
+#[test]
+fn a_verdict_cannot_be_challenged_after_its_window_closes() {
+    // The window bounds how long the committee stays on the hook, and how
+    // long the settled votes have to be retained to hold it there.
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 46;
+        let verifiers = bond_verifiers(12);
+        settle_verdict(WORKER, true, &[(verifiers[6], true)]);
+        System::set_block_number(System::block_number() + 100);
+        assert_noop!(
+            FlPow::challenge_audit_verdict(RuntimeOrigin::signed(verifiers[0]), 0, WORKER, 1, 0),
+            crate::Error::<Test>::ChallengeWindowClosed
+        );
     });
 }

@@ -28,7 +28,28 @@ from .settlement import AuditReveal
 
 
 _SCHEMA = "flchain-dp-audit-reveal-v1"
-_MAX_REVEAL_BYTES = 16 * 1024
+#: Cap on one mailbox entry.
+#:
+#: 16 KiB sufficed while a reveal was only DP material (a seed, a sigma, a
+#: few scalars). A P2b transcript opening is structurally larger: `m` audited
+#: steps, each carrying `θ_{i-1}`, `optimizer_{i-1}` and `θ_i` plus the batch
+#: records and their Merkle paths — `O(m · |θ|)`. At the old cap every PoTT
+#: reveal beyond the toy model would have been rejected at publish time, and
+#: a reveal that cannot be published is an audit the worker fails.
+#:
+#: A cap still exists, because the mailbox is written by the party under
+#: audit: without one a worker could fill the auditor's disk instead of
+#: answering. Override with `FLCHAIN_AUDIT_REVEAL_MAX_BYTES` when the model
+#: family needs more — this is a resource bound, not a security boundary.
+#:
+#: Structural limitation, stated plainly: this transport is a shared
+#: FILESYSTEM. It works when worker and auditor share a volume, which is the
+#: local/compose topology. A multi-machine deployment needs the reveal to go
+#: through the DA layer with only its hash on chain — the shape
+#: docs/FLPOW_SECURITY.md S1 calls "preferred for size". Not built here.
+_MAX_REVEAL_BYTES = int(
+    os.getenv("FLCHAIN_AUDIT_REVEAL_MAX_BYTES", str(64 * 1024 * 1024))
+)
 
 
 class AuditRevealStoreError(ValueError):
@@ -113,6 +134,24 @@ class AuditRevealStore:
                 pass
         return destination
 
+    def peek(
+        self,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+    ) -> AuditReveal | None:
+        """Read the mailbox entry WITHOUT deleting it; ``None`` if absent.
+
+        Required by any committee larger than one. `consume` unlinks, so the
+        first member to poll deletes the entry and every other member then
+        sees ``None`` and votes FAIL — on a 7-member committee that is 6
+        spurious failures, which clears the ceil(2c/3) threshold and slashes
+        an HONEST worker. The per-verifier daemon must use this; `consume`
+        remains for the legacy single-operator loop, which owns the mailbox.
+        """
+        return self._read_entry(worker, task_id, epoch, shard_index, delete=False)
+
     def consume(
         self,
         worker: str,
@@ -125,7 +164,21 @@ class AuditRevealStore:
         A successfully read entry is deleted even when its JSON is malformed,
         preventing a poisoned file from being retried forever.  Validation
         errors are still raised so the operator can log and withhold a vote.
+
+        DESTRUCTIVE — safe only where exactly ONE reader exists. A sampled
+        committee must use `peek` instead.
         """
+        return self._read_entry(worker, task_id, epoch, shard_index, delete=True)
+
+    def _read_entry(
+        self,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        *,
+        delete: bool,
+    ) -> AuditReveal | None:
         key = _normalize_key(worker, task_id, epoch, shard_index)
         path = self._entry_path(*key)
         flags = os.O_RDONLY
@@ -140,11 +193,12 @@ class AuditRevealStore:
             with os.fdopen(descriptor, "rb") as handle:
                 encoded = handle.read(_MAX_REVEAL_BYTES + 1)
         finally:
-            try:
-                path.unlink()
-                self._fsync_directory()
-            except FileNotFoundError:
-                pass
+            if delete:
+                try:
+                    path.unlink()
+                    self._fsync_directory()
+                except FileNotFoundError:
+                    pass
 
         if len(encoded) > _MAX_REVEAL_BYTES:
             raise AuditRevealStoreError("audit reveal entry exceeds size limit")

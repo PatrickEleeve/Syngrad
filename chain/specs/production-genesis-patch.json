@@ -1,12 +1,14 @@
 {
   "flPow": {
     "allowInsecureDemoParams": false,
-    "dpBudgetLimitMilli": 100000
+    "dpBudgetLimitMilli": 100000,
+    "requireTranscript": true
   },
   "aggregation": {
     "allowUnattestedFinalize": false
   },
   "taskRegistry": {
-    "unbondingDelayBlocks": 201600
+    "unbondingDelayBlocks": 201600,
+    "allowUnpricedTasks": false
   }
 }

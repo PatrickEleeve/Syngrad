@@ -255,6 +255,13 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
             "flPow": {
                 "allowInsecureDemoParams": false,
                 "dpBudgetLimitMilli": 100_000,
+                // P2a (docs/FLPOW_SECURITY.md S1): commitments MUST carry the
+                // Proof of Training Transcript binding. Without it a
+                // commitment is unauditable — the chain cannot distinguish
+                // real training from a well-formed fabrication — so a
+                // production chain that leaves this false has no
+                // compute-integrity guarantee at all.
+                "requireTranscript": true,
             },
             // Phase-2 unattested-finalize bridge disabled on production chains.
             "aggregation": {
@@ -267,6 +274,11 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
             // at 6s blocks, matching production-genesis-patch.json.
             "taskRegistry": {
                 "unbondingDelayBlocks": 201_600,
+                // S8 (docs/FLPOW_SECURITY.md): every task must declare an
+                // expected_round_cost so the economic safety condition
+                // P_audit * f_slash * bond > lambda * C_round is checkable.
+                // An unpriced task is one the bond cannot be SHOWN to deter.
+                "allowUnpricedTasks": false,
             },
         }));
 

@@ -33,6 +33,14 @@ COUNTER_FIELDS = frozenset(
         "loss_reports_submitted",
         "leader_rounds_proposed",
         "leader_dropped_openers",
+        # S6b: the Open-phase commit window hit its hard cap instead of going
+        # quiescent — a worker committed and the set never settled.
+        "leader_commit_window_expired",
+        # S6b: workers removed from the aggregate on the chain's S6a verdict.
+        "workers_excluded",
+        # S6b: the round folded WITHOUT an exclusion verdict (bounded wait
+        # expired) — enforcement silently degraded to observe-only.
+        "exclusion_verdict_missing",
         "reward_accounting_total",
         "slash_accounting_total",
     }

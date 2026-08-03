@@ -3,7 +3,7 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **23** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **24** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -117,6 +117,55 @@ changes an interface listed here must update this file in the same commit.**
   `Pallet::note_worker_audit`, which finally maintains
   `WorkerCapabilities.reliability_bps`. Testnet reset, no migration; Python
   client minimum stays spec 21)
+  24 = FL-PoW Layer-4 train, Slice 0 (docs/FLPOW_SECURITY.md). fl-pow gained
+  the appended `ExcessiveSteps` error: `num_steps` is self-reported and was
+  previously UNBOUNDED (`MaxTrainSteps` was referenced only by difficulty
+  adjustment, never as a submission gate), which the PoTT audit design
+  cannot tolerate since it derives audited step indices modulo k.
+  `VerificationContext` gained `max_train_steps`. Audit scheduling moved to
+  a single best-effort `Pallet::schedule_audit` helper: a full per-task
+  `PendingAudits` buffer previously made the forced no-baseline push `?` and
+  REJECT an otherwise-valid commitment (one task's undrained audit queue
+  denied service to every worker on it); it now schedules best-effort,
+  deduplicates against an already-pending audit for the same
+  `(worker, epoch, shard)`, and emits `AuditDropped` rather than failing
+  silently or hard. Metadata-only change — no stored-value layout, call
+  index, extrinsic argument or event index changed; spec-23 clients
+  interoperate. NOTE: this is the first slice of a multi-slice train that
+  WILL break storage layout (P1/P2a/P2b/P4 append fields to
+  `GradientCommitmentData`, `AuditSelectionData` and `ContributionScore`);
+  the whole train shares this single spec bump and one testnet reset).
+  P1a — the audit-verifier registry: task-registry gained the
+  `VERIFIER_RESERVE_ID` (`flverify`) named reserve, `VerifierBonds` /
+  `VerifierList` / `PendingVerifierUnbonds` storage, the `MinVerifierBond` /
+  `MaxVerifiers` Config constants, NEW calls `bond_verifier` (idx 14),
+  `unbond_verifier` (idx 15), `claim_unbonded_verifier` (idx 16), appended
+  `VerifierBonded`/`VerifierUnbonding`/`VerifierUnbonded`/`VerifierSlashed`
+  events and `VerifierAlreadyBonded`/`NotBondedVerifier`/`TooManyVerifiers`
+  errors, plus `Pallet::slash_verifier_bond`. Task-registry call indices 8
+  and 9 stay RETIRED and were not reused. Unlike the worker/aggregator
+  paths, `unbond_verifier` ALWAYS parks the bond in
+  `PendingVerifierUnbonds` and keeps `VerifierBonds` until the claim, even
+  when `UnbondingDelay` is 0 (the runtime default): a zero-delay release
+  branch would make skipping an audit reveal free. New items only —
+  nothing existing changes layout.
+  P1b — sampled committees + commit-reveal: fl-pow gained `AuditCommittees`
+  / `AuditVoteCommits` / `AuditVoteReveals` / `AuditVoteDeadlines` (keyed by
+  `audit_key = blake2_256("FLCHAIN-AUDIT-KEY-V1" ‖ task ‖ worker ‖ epoch ‖
+  shard)`), the `DelegateFallbackClosed` LATCH, the
+  `AuditsWithoutCommittee`/`InconclusiveAudits` counters, the
+  `MaxAuditCommittee`/`MinAuditCommitteeSize`/`AuditVoteDeadlineBlocks`/
+  `MissedRevealSlashBps` Config constants, NEW calls `commit_audit_vote`
+  (idx 8), `reveal_audit_vote` (idx 9), `close_audit_vote` (idx 10), and
+  appended `AuditCommitteeDrawn`/`AuditCommitteeUnavailable`/
+  `AuditInconclusive`/`AuditVoteCommitted` events plus
+  `CommitRevealRequired`/`AuditVoteClosed`/`AuditVoteOpen`/
+  `AuditVoteNotCommitted`/`AuditVoteMismatch` errors. `vote_audit` (idx 4)
+  keeps its exact signature but now rejects with `CommitRevealRequired`
+  whenever a non-empty sampled committee exists for that audit. The vote
+  commitment preimage carries an `evidence_hash: Option<[u8;32]>` from day
+  one so P2b's re-execution evidence is commit-revealed too. Additive —
+  spec-23 clients interoperate for everything except audit voting
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).

@@ -77,7 +77,21 @@ pub struct ContributionScore<AccountId> {
     pub reliability_bps: u16,
     /// Clipped committee-median round loss delta (milli-units, positive =
     /// loss reduction) for the worker's V2 tasks this epoch — spec 14.
+    ///
+    /// This is a PER-ROUND value: identical for every worker in the task and
+    /// epoch. On its own it carries no individual information, which is why
+    /// `alignment_bps` scales it.
     pub loss_delta_milli: i32,
+    /// S5: this worker's leave-one-out alignment with the round's consensus
+    /// direction, in bps (±10_000). `10_000` = pulled with the cohort at
+    /// typical magnitude, `0` = contributed nothing (or no signal available),
+    /// negative = pulled against it.
+    ///
+    /// Scales `loss_delta_milli` in `score_multiplier`, which is what turns
+    /// the α = 0.6 term from a per-round constant into a per-worker signal.
+    /// A free-rider submitting a well-formed near-zero update lands near 0
+    /// here and forfeits the entire performance bonus.
+    pub alignment_bps: i32,
 }
 
 fn integer_sqrt(value: u128) -> u128 {
@@ -161,9 +175,17 @@ fn score_multiplier<AccountId>(
 
     // Performance (α-dominant, α = 0.6): clipped delta mapped to
     // [4_000, 16_000] bps. Positive delta = loss reduction = boost.
+    //
+    // S5: the round delta says whether the ROUND helped; the alignment says
+    // whether THIS worker pulled with it, and at what magnitude. Their
+    // product is the per-worker performance signal. Before this the term was
+    // a per-round constant, so free-riding with a well-formed near-zero
+    // update earned exactly as much as real work.
     let max_delta = max_loss_delta_milli.max(1) as i128;
     let clipped = (score.loss_delta_milli as i128).clamp(-max_delta, max_delta);
-    let perf_bps = (10_000i128 + clipped.saturating_mul(6_000) / max_delta) as u128;
+    let alignment = (score.alignment_bps as i128).clamp(-10_000, 10_000);
+    let effective = clipped.saturating_mul(alignment) / 10_000;
+    let perf_bps = (10_000i128 + effective.saturating_mul(6_000) / max_delta) as u128;
 
     (
         pass_numerator

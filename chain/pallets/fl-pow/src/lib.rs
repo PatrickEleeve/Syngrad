@@ -3,6 +3,9 @@
 // FRAME generics make some storage/closure return types inherently verbose;
 // factoring them into aliases hurts readability more than it helps here.
 #![allow(clippy::type_complexity)]
+// Extrinsics are flat argument lists by design (SCALE-encoded call data);
+// bundling them into structs would change the call encoding for no gain.
+#![allow(clippy::too_many_arguments)]
 
 mod difficulty;
 mod dp_budget;
@@ -19,6 +22,10 @@ pub use weights::WeightInfo;
 
 use codec::Encode;
 use frame_support::BoundedVec;
+// The pallet module has its own `use sp_std::vec::Vec`, but the free
+// functions below sit OUTSIDE it and compile under `no_std` in the wasm
+// runtime, where `Vec` is not in the prelude.
+use sp_std::vec::Vec;
 
 pub use difficulty::adjust_difficulty;
 pub use dp_budget::{DP_SIGMA_QUANT_SCALE, LN_INV_DELTA_MILLI, round_epsilon_milli};
@@ -29,8 +36,9 @@ pub use types::{
     GradientCommitment, GradientCommitmentData, IntegerCommitmentPayload,
     IntegerCommitmentPayloadData, ModProofPayload, ModProofPayloadData, NO_BASELINE_STD_SENTINEL,
     PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload, RangeProofPayloadData,
-    SquareProofPayloadData, V21_QUANTIZATION_VERSION, VectorCommitmentMetaData,
-    VerificationContext, VerificationOutcome, VrfOutput, VrfOutputData, WorkerRecord,
+    SquareProofPayloadData, TrainingTranscriptMetaData, V21_QUANTIZATION_VERSION,
+    VectorCommitmentMetaData, VerificationContext, VerificationOutcome, VrfOutput, VrfOutputData,
+    WorkerRecord,
 };
 pub(crate) use verification::validate_public_params_payload;
 pub use verification::{
@@ -134,6 +142,120 @@ pub(crate) fn derive_delayed_audit_output<AccountId: Encode>(
         .using_encoded(sp_io::hashing::blake2_256)
 }
 
+/// Domain separator for PoTT audit step selection. Must match
+/// `fl/flchain_fl/pott.py::_AUDIT_STEP_DOMAIN`.
+const AUDIT_STEP_DOMAIN: &[u8] = b"flchain-pott-audit-step-v1";
+
+/// SHA-256 over LENGTH-PREFIXED parts — the twin of `pott.py::_h`.
+///
+/// Deliberately not `blake2_256` and not plain concatenation: this must
+/// reproduce the Python byte-for-byte, and the 4-byte big-endian length
+/// prefix is what stops `("ab","c")` and `("a","bc")` colliding.
+fn pott_hash(parts: &[&[u8]]) -> [u8; 32] {
+    let mut buffer = Vec::new();
+    for part in parts {
+        buffer.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        buffer.extend_from_slice(part);
+    }
+    sp_io::hashing::sha2_256(&buffer)
+}
+
+/// The `m` transcript step indices an audit probes (P2b of
+/// docs/FLPOW_SECURITY.md S1). Twin of `pott.py::derive_audit_steps`.
+///
+/// `beacon` MUST be the DELAYED audit beacon. A forced (no-baseline) audit
+/// is deterministic — a worker knows its first submission will be audited —
+/// so indices derivable from anything available at submission time would let
+/// it fabricate every step except the probed ones, and the transcript would
+/// prove nothing.
+///
+/// Returns distinct indices, ascending.
+pub fn audit_step_indices(beacon: &[u8; 32], num_leaves: u32, count: u32) -> Vec<u32> {
+    if num_leaves == 0 || count == 0 {
+        return Vec::new();
+    }
+    let wanted = count.min(num_leaves) as usize;
+    let mut picked: Vec<u32> = Vec::with_capacity(wanted);
+    let mut counter: u32 = 0;
+    while picked.len() < wanted {
+        let digest = pott_hash(&[AUDIT_STEP_DOMAIN, beacon, &counter.to_be_bytes()]);
+        for chunk in digest.chunks_exact(4) {
+            if picked.len() >= wanted {
+                break;
+            }
+            let value = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let index = value % num_leaves;
+            if !picked.contains(&index) {
+                picked.push(index);
+            }
+        }
+        counter = counter.saturating_add(1);
+        if counter > num_leaves.saturating_mul(4).saturating_add(64) {
+            break; // pathological guard, mirrors the Python
+        }
+    }
+    picked.sort_unstable();
+    picked
+}
+
+/// S3.3: the key the CHALLENGE round of an audit votes under.
+///
+/// A separate digest over the same `audit_key`, so the challenge reuses the
+/// existing committee / commit / reveal / deadline maps without a single new
+/// storage item — and without any chance of a challenge vote being counted
+/// as an original one, which sharing a key would allow.
+pub fn challenge_key(audit: &[u8; 32]) -> [u8; 32] {
+    (b"FLCHAIN-AUDIT-CHALLENGE-V1".as_slice(), audit)
+        .encode()
+        .using_encoded(sp_io::hashing::blake2_256)
+}
+
+/// Digest identifying one audit — the storage key for its committee, vote
+/// commitments and reveals (P1 of docs/FLPOW_SECURITY.md).
+pub fn audit_key<AccountId: Encode>(
+    task_id: flchain_task_registry::TaskId,
+    worker: &AccountId,
+    epoch: u32,
+    shard_index: u16,
+) -> [u8; 32] {
+    (
+        b"FLCHAIN-AUDIT-KEY-V1".as_slice(),
+        task_id,
+        worker,
+        epoch,
+        shard_index,
+    )
+        .encode()
+        .using_encoded(sp_io::hashing::blake2_256)
+}
+
+/// The value a committee member commits to before revealing its verdict.
+///
+/// `evidence_hash` is in the preimage from day one even though nothing
+/// produces one yet: P2b's re-execution evidence must be commit-revealed
+/// too, or a lazy voter copies the first published digest — which is exactly
+/// the copying that commit-reveal exists to stop.
+pub fn audit_vote_commitment<AccountId: Encode>(
+    voter: &AccountId,
+    audit_key: &[u8; 32],
+    passed: bool,
+    audit_score_bps: u16,
+    evidence_hash: &Option<[u8; 32]>,
+    nonce: &[u8; 32],
+) -> [u8; 32] {
+    (
+        b"FLCHAIN-AUDIT-VOTE-COMMIT-V1".as_slice(),
+        voter,
+        audit_key,
+        passed,
+        audit_score_bps,
+        evidence_hash,
+        nonce,
+    )
+        .encode()
+        .using_encoded(sp_io::hashing::blake2_256)
+}
+
 #[frame_support::pallet]
 pub mod pallet {
     use flchain_task_registry::TaskStatus;
@@ -223,6 +345,83 @@ pub mod pallet {
         /// Maximum recorded votes per pending audit.
         #[pallet::constant]
         type MaxAuditVotes: Get<u32>;
+
+        /// P1: size of a sampled per-audit verification committee.
+        #[pallet::constant]
+        type MaxAuditCommittee: Get<u32>;
+
+        /// P1: the verifier pool must hold at least this many bonded
+        /// verifiers before a committee can be sampled from it. Below this
+        /// the DELEGATE FALLBACK applies — but only until the pool has ever
+        /// reached the threshold (see `DelegateFallbackClosed`).
+        #[pallet::constant]
+        type MinAuditCommitteeSize: Get<u32>;
+
+        /// P1: blocks a drawn committee has to commit + reveal its votes.
+        /// Must comfortably exceed the worker's reveal-publication latency:
+        /// a verifier that commits before the worker has published its
+        /// audit reveal seals a FAIL that the reveal would have refuted.
+        #[pallet::constant]
+        type AuditVoteDeadlineBlocks: Get<u32>;
+
+        /// P2b: how many transcript steps (`m`) one audit re-executes.
+        ///
+        /// This is the whole cost/soundness dial. A worker that skipped a
+        /// fraction `j/k` of its steps evades all `m` probes with probability
+        /// `((k−j)/k)^m`, while the audit costs `m/k` of the round — with
+        /// `k = 500, m = 3` that is 0.6%, which is what makes a high audit
+        /// rate affordable at all.
+        #[pallet::constant]
+        type AuditedStepsPerRound: Get<u32>;
+
+        /// S4: robust z cutoff for the cohort anomaly check, ×100
+        /// (`350` = 3.5). Exceeding it FLAGS FOR AUDIT — it never rejects.
+        #[pallet::constant]
+        type MaxCohortZX100: Get<u32>;
+
+        /// S4: floor on the cohort MAD, in basis points of the cohort
+        /// median. Honest workers all clip to the same `max_grad_norm`, so
+        /// their norms cluster and MAD is frequently zero; unfloored, z is
+        /// then infinite for every worker that is not identical.
+        #[pallet::constant]
+        type CohortMadFloorBps: Get<u16>;
+
+        /// S4: minimum peers before the cohort check runs. Median/MAD are
+        /// not estimators below ~5 samples, and single-worker rounds must
+        /// stay byte-identical to their pre-S4 behaviour.
+        #[pallet::constant]
+        type MinCohortSize: Get<u32>;
+
+        /// S3.3: blocks after a verdict settles during which it may be
+        /// disputed. Must exceed the time an independent party needs to
+        /// re-execute the revealed material, or the fraud proof is
+        /// theoretical.
+        #[pallet::constant]
+        type ChallengeWindowBlocks: Get<u32>;
+
+        /// S3.3: how many times larger the challenge committee is than the
+        /// original. The second opinion has to be harder to capture than the
+        /// first, or a majority that captured one captures both.
+        #[pallet::constant]
+        type ChallengeCommitteeMultiplier: Get<u32>;
+
+        /// S3.3: bond fraction slashed from a challenger whose challenge
+        /// failed. A costless wrong challenge is a griefing vector against
+        /// every honest committee.
+        #[pallet::constant]
+        type FailedChallengeSlashBps: Get<u32>;
+
+        /// S3.3: bond fraction slashed from each original voter whose
+        /// verdict was overturned. Dissenting voters are untouched — that
+        /// asymmetry is what makes an honest minority safe to be.
+        #[pallet::constant]
+        type WrongVerdictSlashBps: Get<u32>;
+
+        /// P1: bps of a verifier's bond slashed for committing a vote and
+        /// never revealing it (a committed-but-unrevealed vote is
+        /// indistinguishable from withholding).
+        #[pallet::constant]
+        type MissedRevealSlashBps: Get<u32>;
 
         /// Epochs that must elapse past a task's current epoch before
         /// permissionless pruning may reclaim that epoch's bounded storage.
@@ -328,6 +527,148 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// P1: the committee SAMPLED for one audit, keyed by the audit's digest
+    /// (`audit_key`). Drawn once, when the delayed beacon resolves the audit
+    /// selection, from the bonded verifier pool — NOT from the block
+    /// producers. Absent = no committee could be drawn (see
+    /// `AuditCommitteeUnavailable`), which is a coverage failure, never a
+    /// pass.
+    #[pallet::storage]
+    #[pallet::getter(fn audit_committee_members)]
+    pub type AuditCommittees<T: Config> =
+        StorageMap<_, Blake2_128Concat, [u8; 32], BoundedVec<T::AccountId, T::MaxAuditCommittee>>;
+
+    /// S4: lean per-cohort norm index, `(task, epoch, shard) -> [(worker,
+    /// norm)]`.
+    ///
+    /// A DEDICATED index, not an optimisation. The only other on-chain home
+    /// of `gradient_norm_quantized` is `VerifiedCommitments`, whose entries
+    /// carry range proofs with up to 8 auxiliary blobs of `MaxProofBytes` —
+    /// hundreds of KB per submission. Reading that vector to compute a
+    /// median would put the whole task's proof material in every block's
+    /// PoV. This holds `(AccountId, u128)` only: ~2.5 KB at 64 members.
+    #[pallet::storage]
+    #[pallet::getter(fn cohort_norms)]
+    pub type CohortState<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, flchain_task_registry::TaskId>,
+            NMapKey<Blake2_128Concat, u32>, // epoch
+            NMapKey<Blake2_128Concat, u16>, // shard_index
+        ),
+        BoundedVec<(T::AccountId, u128), T::MaxVerifiedCommitmentsPerTask>,
+        ValueQuery,
+    >;
+
+    /// S3.3: a settled audit's verdict and the votes behind it, retained
+    /// for the challenge window.
+    ///
+    /// `close_audit_vote` CLEARS the live vote maps, so without this there
+    /// is nothing left to hold the original committee accountable with — a
+    /// fraud proof that cannot name who voted wrongly cannot slash anyone,
+    /// which is the entire point of S3.3.
+    ///
+    /// Pruned when the challenge window closes; a challenge opened inside
+    /// the window keeps it alive until adjudication.
+    #[pallet::storage]
+    #[pallet::getter(fn settled_audit_votes)]
+    pub type SettledAuditVotes<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        [u8; 32],
+        (
+            bool, // settled verdict
+            BoundedVec<(T::AccountId, bool), T::MaxAuditCommittee>,
+            BlockNumberFor<T>, // challenge deadline
+        ),
+    >;
+
+    /// S3.3: an open challenge against a settled verdict —
+    /// `(challenger, the verdict being disputed)`.
+    ///
+    /// The challenger must be a BONDED VERIFIER, and that bond is the skin
+    /// in the game: a failed challenge slashes it. This deliberately reuses
+    /// the verifier bond rather than introducing a separate challenge
+    /// deposit — only parties who have already staked to verify may dispute
+    /// a verdict, and the slashing machinery already exists and is already
+    /// protected from instant-unbond escape (A2).
+    #[pallet::storage]
+    #[pallet::getter(fn audit_challenge)]
+    pub type AuditChallenges<T: Config> =
+        StorageMap<_, Blake2_128Concat, [u8; 32], (T::AccountId, bool)>;
+
+    /// P2b: the DELAYED audit beacon pinned for one audit, keyed by
+    /// `audit_key`. Written in the same pass that draws the committee.
+    ///
+    /// This is what both the audited worker and the committee feed to
+    /// `audit_step_indices` to agree on which transcript steps are probed.
+    /// It is stored rather than recomputed because `AuditEntropy` keeps
+    /// moving: a verifier recomputing it a few blocks later would derive
+    /// different steps from the worker and reject an honest reveal.
+    ///
+    /// Absent = the delayed beacon has not resolved yet, so no transcript
+    /// check is possible for this audit.
+    ///
+    /// Value is `(beacon, num_leaves)`: the leaf count travels with the
+    /// beacon because step indices are taken modulo it, and the alternative
+    /// (re-reading the commitment) means scanning a per-task BoundedVec —
+    /// there is no per-worker commitment map.
+    #[pallet::storage]
+    #[pallet::getter(fn audit_beacon)]
+    pub type AuditBeacons<T: Config> = StorageMap<_, Blake2_128Concat, [u8; 32], ([u8; 32], u32)>;
+
+    /// P1: `H(domain ‖ voter ‖ audit_key ‖ passed ‖ score ‖ evidence ‖ nonce)`
+    /// per committee member.
+    ///
+    /// Plaintext sequential voting let a later voter simply copy an earlier
+    /// one, so the ceil(2c/3) threshold assumed an independence it did not
+    /// have. Committing first makes the votes actually independent.
+    #[pallet::storage]
+    #[pallet::getter(fn audit_vote_commit)]
+    pub type AuditVoteCommits<T: Config> =
+        StorageDoubleMap<_, Blake2_128Concat, [u8; 32], Blake2_128Concat, T::AccountId, [u8; 32]>;
+
+    /// P1: revealed votes `(voter, passed, score_bps)` for one audit.
+    #[pallet::storage]
+    #[pallet::getter(fn audit_vote_reveals)]
+    pub type AuditVoteReveals<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        [u8; 32],
+        BoundedVec<(T::AccountId, bool, u16), T::MaxAuditCommittee>,
+        ValueQuery,
+    >;
+
+    /// P1: block by which an audit's committee must have committed AND
+    /// revealed. After it, `close_audit_vote` tallies whatever arrived.
+    #[pallet::storage]
+    #[pallet::getter(fn audit_vote_deadline)]
+    pub type AuditVoteDeadlines<T: Config> =
+        StorageMap<_, Blake2_128Concat, [u8; 32], BlockNumberFor<T>>;
+
+    /// P1 LATCH: once the bonded verifier pool has EVER reached
+    /// `MinAuditCommitteeSize`, the delegate fallback is closed permanently.
+    ///
+    /// A plain genesis boolean was the obvious design and is wrong: with the
+    /// fallback off, a fresh production chain has no bonded verifiers and
+    /// therefore a 0% effective audit rate until seven of them appear —
+    /// there is no bootstrap. A latch gives the bootstrap without leaving a
+    /// permanent escape hatch back to validator-decided audits.
+    #[pallet::storage]
+    #[pallet::getter(fn delegate_fallback_closed)]
+    pub type DelegateFallbackClosed<T: Config> = StorageValue<_, bool, ValueQuery>;
+
+    /// P1: audits whose committee could not be drawn, kept so operators can
+    /// see coverage loss instead of inferring it.
+    #[pallet::storage]
+    #[pallet::getter(fn audits_without_committee)]
+    pub type AuditsWithoutCommittee<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+    /// P1: audits closed without a quorum of revealed votes.
+    #[pallet::storage]
+    #[pallet::getter(fn inconclusive_audits)]
+    pub type InconclusiveAudits<T: Config> = StorageValue<_, u32, ValueQuery>;
+
     #[pallet::storage]
     #[pallet::getter(fn audit_results)]
     pub type AuditResults<T: Config> = StorageMap<
@@ -416,6 +757,19 @@ pub mod pallet {
     pub type AllowDemoParams<T: Config> =
         StorageValue<_, bool, ValueQuery, DefaultAllowInsecureDemoParams<T>>;
 
+    /// Whether commitments MUST carry the PoTT binding (`transcript_meta`)
+    /// to be accepted (P2a of docs/FLPOW_SECURITY.md S1). Genesis-configured,
+    /// same one-binary/two-policies pattern as [`AllowDemoParams`].
+    ///
+    /// Defaults to `false` so the existing devnet keeps running while the
+    /// worker side rolls out. A chain that leaves it `false` has NO
+    /// compute-integrity guarantee — a commitment without a transcript is
+    /// unauditable, and the audit path must score it as a failure rather than
+    /// a pass. Production genesis sets it `true`.
+    #[pallet::storage]
+    #[pallet::getter(fn require_transcript)]
+    pub type RequireTranscript<T: Config> = StorageValue<_, bool, ValueQuery>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -436,6 +790,75 @@ pub mod pallet {
             worker: T::AccountId,
             epoch: u32,
             shard_index: u16,
+        },
+        /// P1: a committee member committed to a verdict (still hidden).
+        AuditVoteCommitted {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            voter: T::AccountId,
+        },
+        /// P1: a verification committee was sampled from the bonded verifier
+        /// pool for this audit. `size` = 0 marks the bootstrap fallback (the
+        /// legacy delegate provider decides this one).
+        /// S3.3: a settled audit verdict is under dispute; a larger second
+        /// committee is now voting on the same material.
+        AuditVerdictChallenged {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            challenger: T::AccountId,
+            disputed_verdict: bool,
+        },
+        /// S3.3: the challenge was adjudicated. `upheld = Some(true)` means
+        /// the original verdict stood and the challenger was slashed;
+        /// `Some(false)` means it was overturned and the original majority
+        /// was slashed; `None` means the second committee failed to reach
+        /// quorum, which slashes NOBODY.
+        AuditChallengeResolved {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            challenger: T::AccountId,
+            upheld: Option<bool>,
+        },
+        /// S4: the deferred whole-cohort sweep flagged workers for audit.
+        /// Flag-only — a slash still requires a committee verdict.
+        CohortAnomaliesFlagged {
+            task_id: flchain_task_registry::TaskId,
+            epoch: u32,
+            shard_index: u16,
+            flagged: u32,
+            cohort: u32,
+        },
+        AuditCommitteeDrawn {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            size: u32,
+        },
+        /// P1: NO committee could be drawn — the verifier pool is below
+        /// `MinAuditCommitteeSize` and the delegate fallback latch is closed.
+        /// The audit stays PENDING; it is never silently passed. This is a
+        /// coverage failure operators must act on.
+        AuditCommitteeUnavailable {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            pool_size: u32,
+        },
+        /// P1: an audit closed without a quorum of revealed votes.
+        AuditInconclusive {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            revealed: u32,
         },
         /// Spec 23: a VRF-selected audit could NOT be scheduled because the
         /// task's pending-audit buffer is full. The audit will not run —
@@ -523,6 +946,13 @@ pub mod pallet {
         /// unknown quantization version, zero payload_root, or metadata on a
         /// V1 commitment).
         VectorMetaInvalid,
+        /// P2a: the PoTT binding is present but unusable by an auditor (zero
+        /// root, leaf count disagreeing with `num_steps`, or an out-of-range
+        /// `scale_log2`).
+        TranscriptMetaInvalid,
+        /// P2a: this chain runs with `RequireTranscript` and the commitment
+        /// carried no PoTT binding.
+        TranscriptMetaMissing,
         EpochMismatch,
         TaskNotAssigned,
         WorkerNotAssigned,
@@ -563,6 +993,37 @@ pub mod pallet {
         /// cranking them here would run the task epoch ahead of the live
         /// round and strand it (spec 18; observed live before the gate).
         EpochAdvanceProfileMismatch,
+        /// P1: a committee was sampled for this audit, so the plaintext
+        /// `vote_audit` path is closed — use commit/reveal.
+        CommitRevealRequired,
+        /// P1: the audit's commit/reveal window has closed.
+        AuditVoteClosed,
+        /// P1: the audit's commit/reveal window is still open.
+        AuditVoteOpen,
+        /// P1: revealing without a prior commitment.
+        AuditVoteNotCommitted,
+        /// S3.3: only a bonded verifier may dispute a verdict — the bond is
+        /// what makes a wrong challenge cost something.
+        NotBondedVerifier,
+        /// S3.3: the challenge window for this verdict has closed.
+        ChallengeWindowClosed,
+        /// S3.3: a challenge against this verdict is already being
+        /// adjudicated.
+        ChallengeAlreadyOpen,
+        /// S3.3: the audited worker cannot challenge the verdict on itself —
+        /// a free re-roll of a FAIL is not accountability.
+        SelfChallenge,
+        /// S3.3: the verifier pool cannot supply a challenge committee
+        /// larger than the original one. The challenge is REFUSED rather
+        /// than opened and left unadjudicable.
+        ChallengeCommitteeUnavailable,
+        /// P1: the reveal does not match the committed hash.
+        AuditVoteMismatch,
+        /// Slice 0 (docs/FLPOW_SECURITY.md): the self-reported `num_steps`
+        /// exceeds `MaxTrainSteps`. Previously unbounded — the PoTT audit
+        /// derives step indices modulo k, so an absurd k dilutes the audited
+        /// fraction to nothing.
+        ExcessiveSteps,
         /// Spec 23: the submitter holds a (persistent) task assignment but is
         /// no longer a REGISTERED worker — `deregister_worker` dropped its
         /// capabilities and the unbonding path releases its bond, so it has
@@ -580,6 +1041,11 @@ pub mod pallet {
         /// local chain specs set `0`; production omits it so it defaults to
         /// the strict `Config::MaxDpBudgetMilli`.
         pub dp_budget_limit_milli: u64,
+        /// Whether commitments must carry the PoTT binding (P2a). Dev/local
+        /// chain specs leave this `false` while the worker side rolls out;
+        /// production genesis sets it `true` — without it the chain has no
+        /// compute-integrity guarantee at all.
+        pub require_transcript: bool,
         #[serde(skip)]
         pub _config: core::marker::PhantomData<T>,
     }
@@ -589,6 +1055,7 @@ pub mod pallet {
             Self {
                 allow_insecure_demo_params: T::AllowInsecureDemoParams::get(),
                 dp_budget_limit_milli: T::MaxDpBudgetMilli::get(),
+                require_transcript: false,
                 _config: Default::default(),
             }
         }
@@ -599,6 +1066,7 @@ pub mod pallet {
         fn build(&self) {
             AllowDemoParams::<T>::put(self.allow_insecure_demo_params);
             DpBudgetLimit::<T>::put(self.dp_budget_limit_milli);
+            RequireTranscript::<T>::put(self.require_transcript);
         }
     }
 
@@ -724,12 +1192,14 @@ pub mod pallet {
 
             let context = VerificationContext {
                 min_train_steps: CurrentDifficultyK::<T>::get().max(T::MinTrainSteps::get()),
+                max_train_steps: T::MaxTrainSteps::get(),
                 audit_probability: T::AuditProbability::get(),
                 max_norm_deviation_multiplier: T::MaxNormDeviationMultiplier::get(),
                 min_dp_sigma_quantized: T::MinDpSigmaQuantized::get(),
                 block_hash: submission_context_hash,
                 worker_record,
                 task_id: commitment.task_id,
+                require_transcript: RequireTranscript::<T>::get(),
             };
             let outcome = verify_commitment(&commitment, &task, &params, &context)
                 .map_err(Self::map_verification_error)?;
@@ -750,9 +1220,47 @@ pub mod pallet {
                 dp_charge = Some((round_epsilon_milli, new_spent));
             }
 
+            // S4: cohort-relative anomaly. The self-history check above
+            // detects *change*; a worker that has fabricated consistently is
+            // consistent with itself and sails through it. This compares
+            // against the peers on the same shard of the same epoch.
+            //
+            // Flag-only, never reject: the cohort does not exist until peers
+            // have submitted, so a rejection rule would be order-dependent —
+            // the adversary submits first and escapes entirely. Early
+            // submitters are covered instead by the deferred whole-cohort
+            // sweep at the epoch boundary (`sweep_cohort_anomalies`).
+            let cohort_flag = {
+                let peers = CohortState::<T>::get((
+                    commitment.task_id,
+                    commitment.epoch,
+                    commitment.shard_index,
+                ));
+                let norms: Vec<u128> = peers.iter().map(|(_, norm)| *norm).collect();
+                crate::verification::cohort_should_audit(
+                    &norms,
+                    commitment.gradient_norm_quantized,
+                    T::MaxCohortZX100::get(),
+                    T::CohortMadFloorBps::get(),
+                    T::MinCohortSize::get(),
+                )
+            };
+            // Record this norm for the peers who submit after us. Full is
+            // not an error: the bound equals the per-task commitment cap, so
+            // it can only bind alongside a full commitment vector, and a
+            // missing entry only makes the statistic slightly less informed.
+            CohortState::<T>::mutate(
+                (commitment.task_id, commitment.epoch, commitment.shard_index),
+                |entries| {
+                    if !entries.iter().any(|(account, _)| account == &who) {
+                        let _ = entries.try_push((who.clone(), commitment.gradient_norm_quantized));
+                    }
+                },
+            );
+
             // A worker without a calibrated baseline is forced into the audit
             // set immediately rather than passed through on trust.
-            if outcome.should_audit {
+            if outcome.should_audit || cohort_flag {
                 PendingAudits::<T>::try_mutate(commitment.task_id, |entries| {
                     entries
                         .try_push(AuditRequestOf::<T> {
@@ -788,6 +1296,13 @@ pub mod pallet {
                         shard_index: commitment.shard_index,
                         vrf_pre_output: commitment.vrf_output.pre_output,
                         submitted_at: submission_block,
+                        // Carried forward so beacon resolution can pin the
+                        // audited steps without re-scanning the task's
+                        // commitment vector. 0 = no PoTT binding.
+                        num_leaves: commitment
+                            .transcript_meta
+                            .map(|meta| meta.num_leaves)
+                            .unwrap_or(0),
                     })
                     .map_err(|_| Error::<T>::TooManyPendingAudits)
             })?;
@@ -914,6 +1429,16 @@ pub mod pallet {
             audit_score_bps: u16,
         ) -> DispatchResult {
             let voter = ensure_signed(origin)?;
+            // P1: once a committee has been SAMPLED for this audit, the
+            // plaintext path is closed — a bare verdict is copyable by the
+            // next voter, which is what commit-reveal exists to prevent.
+            // The legacy path survives only for audits drawn during the
+            // bootstrap (empty committee entry) or before P1.
+            let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            ensure!(
+                !matches!(AuditCommittees::<T>::get(key), Some(ref m) if !m.is_empty()),
+                Error::<T>::CommitRevealRequired
+            );
             ensure!(
                 T::AuditCommittee::is_member(&voter),
                 Error::<T>::NotCommitteeMember
@@ -1081,6 +1606,365 @@ pub mod pallet {
         /// `TooManyPendingAudits`, and the task permanently rejects new
         /// commitments — the FL pipeline deadlocks. Permissionless once the
         /// retention window has elapsed; Root may prune earlier in emergencies.
+        /// P1: commit to an audit verdict without revealing it.
+        ///
+        /// `commitment` = `audit_vote_commitment(voter, audit_key, passed,
+        /// score_bps, evidence_hash, nonce)`. Plaintext sequential voting let
+        /// a later voter copy an earlier one, so the ceil(2c/3) threshold
+        /// assumed an independence it did not have.
+        #[pallet::call_index(8)]
+        #[pallet::weight(T::WeightInfo::resolve_audit())]
+        pub fn commit_audit_vote(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            commitment: [u8; 32],
+        ) -> DispatchResult {
+            let voter = ensure_signed(origin)?;
+            let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            ensure!(
+                Self::is_audit_voter(&key, &voter),
+                Error::<T>::NotCommitteeMember
+            );
+            ensure!(
+                !AuditVoteCommits::<T>::contains_key(key, &voter),
+                Error::<T>::DuplicateAuditVote
+            );
+            let deadline = AuditVoteDeadlines::<T>::get(key).ok_or(Error::<T>::AuditNotFound)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() < deadline,
+                Error::<T>::AuditVoteClosed
+            );
+            AuditVoteCommits::<T>::insert(key, &voter, commitment);
+            Self::deposit_event(Event::AuditVoteCommitted {
+                task_id,
+                worker,
+                epoch,
+                shard_index,
+                voter,
+            });
+            Ok(())
+        }
+
+        /// P1: reveal a previously committed audit verdict.
+        #[pallet::call_index(9)]
+        #[pallet::weight(T::WeightInfo::resolve_audit())]
+        pub fn reveal_audit_vote(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            passed: bool,
+            audit_score_bps: u16,
+            evidence_hash: Option<[u8; 32]>,
+            nonce: [u8; 32],
+        ) -> DispatchResult {
+            let voter = ensure_signed(origin)?;
+            let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            let committed =
+                AuditVoteCommits::<T>::get(key, &voter).ok_or(Error::<T>::AuditVoteNotCommitted)?;
+            let expected = super::audit_vote_commitment(
+                &voter,
+                &key,
+                passed,
+                audit_score_bps,
+                &evidence_hash,
+                &nonce,
+            );
+            ensure!(committed == expected, Error::<T>::AuditVoteMismatch);
+            AuditVoteReveals::<T>::try_mutate(key, |reveals| -> DispatchResult {
+                ensure!(
+                    !reveals.iter().any(|(existing, _, _)| existing == &voter),
+                    Error::<T>::DuplicateAuditVote
+                );
+                reveals
+                    .try_push((voter.clone(), passed, audit_score_bps))
+                    .map_err(|_| Error::<T>::TooManyAuditVotes)?;
+                Ok(())
+            })?;
+            Self::deposit_event(Event::AuditVoteCast {
+                task_id,
+                worker,
+                epoch,
+                shard_index,
+                voter,
+                passed,
+            });
+            Ok(())
+        }
+
+        /// P1: tally an audit once its window closed. Permissionless.
+        ///
+        /// Reaching quorum resolves the audit as usual. Falling short leaves
+        /// it `AuditInconclusive` — NOT a pass — and slashes every member
+        /// that committed a vote and never revealed it, which is otherwise
+        /// indistinguishable from withholding.
+        /// S3.3: dispute a settled audit verdict (docs/FLPOW_SECURITY.md).
+        ///
+        /// This is what converts the committee from *trusted* to
+        /// *accountable*. A colluding majority can still lie — but no longer
+        /// undetectably or for free: a larger second committee re-runs the
+        /// same (post-audit public) material, and whichever side is wrong
+        /// loses bond.
+        ///
+        /// The challenger must be a BONDED VERIFIER; its bond is the stake.
+        /// A challenge asserts the OPPOSITE of the settled verdict, so it
+        /// takes no verdict argument — there is nothing else it could mean.
+        #[pallet::call_index(11)]
+        #[pallet::weight(T::WeightInfo::resolve_audit())]
+        pub fn challenge_audit_verdict(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> DispatchResult {
+            let challenger = ensure_signed(origin)?;
+            ensure!(
+                flchain_task_registry::VerifierBonds::<T>::contains_key(&challenger),
+                Error::<T>::NotBondedVerifier
+            );
+            let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            let (settled, _votes, window_end) =
+                SettledAuditVotes::<T>::get(key).ok_or(Error::<T>::AuditNotFound)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() < window_end,
+                Error::<T>::ChallengeWindowClosed
+            );
+            ensure!(
+                !AuditChallenges::<T>::contains_key(key),
+                Error::<T>::ChallengeAlreadyOpen
+            );
+            // The audited worker cannot challenge the verdict on itself: a
+            // free option to re-roll a FAIL is not accountability.
+            ensure!(challenger != worker, Error::<T>::SelfChallenge);
+
+            let challenge = super::challenge_key(&key);
+            // A LARGER committee than the original — the point is to make
+            // the second opinion harder to capture than the first.
+            let drawn =
+                Self::draw_challenge_committee(challenge, task_id, &worker, epoch, shard_index);
+            ensure!(drawn, Error::<T>::ChallengeCommitteeUnavailable);
+
+            AuditChallenges::<T>::insert(key, (challenger.clone(), settled));
+            Self::deposit_event(Event::AuditVerdictChallenged {
+                task_id,
+                worker,
+                epoch,
+                shard_index,
+                challenger,
+                disputed_verdict: settled,
+            });
+            Ok(())
+        }
+
+        /// S3.3: adjudicate a challenge once its committee's window closed.
+        ///
+        /// The losing side is slashed: if the second committee overturns the
+        /// verdict, every original voter who backed the wrong side loses
+        /// bond; if it upholds it, the challenger does. An INCONCLUSIVE
+        /// second vote slashes nobody — failing to reach quorum is not
+        /// evidence about who was right, and slashing on it would punish
+        /// verifier unavailability.
+        #[pallet::call_index(12)]
+        #[pallet::weight(T::WeightInfo::resolve_audit())]
+        pub fn close_audit_challenge(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> DispatchResult {
+            ensure_signed(origin)?;
+            let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            let (challenger, disputed) =
+                AuditChallenges::<T>::get(key).ok_or(Error::<T>::AuditNotFound)?;
+            let challenge = super::challenge_key(&key);
+            let deadline =
+                AuditVoteDeadlines::<T>::get(challenge).ok_or(Error::<T>::AuditNotFound)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= deadline,
+                Error::<T>::AuditVoteOpen
+            );
+
+            let reveals = AuditVoteReveals::<T>::get(challenge);
+            let committee = AuditCommittees::<T>::get(challenge).unwrap_or_default();
+            let members = if committee.is_empty() {
+                T::AuditCommittee::member_count().max(1)
+            } else {
+                committee.len() as u32
+            };
+            let threshold = (2 * members).div_ceil(3).max(1);
+            let pass_votes = reveals.iter().filter(|(_, p, _)| *p).count() as u32;
+            let fail_votes = reveals.len() as u32 - pass_votes;
+            let second_verdict = if pass_votes >= threshold {
+                Some(true)
+            } else if fail_votes >= threshold {
+                Some(false)
+            } else {
+                None
+            };
+
+            let mut upheld = None;
+            if let Some(second) = second_verdict {
+                if second == disputed {
+                    // Verdict upheld: the challenge was wrong, and a
+                    // costless wrong challenge is a griefing vector against
+                    // every honest committee.
+                    upheld = Some(true);
+                    flchain_task_registry::Pallet::<T>::slash_verifier_bond(
+                        &challenger,
+                        T::FailedChallengeSlashBps::get(),
+                    );
+                } else {
+                    // Verdict OVERTURNED: slash the original voters who
+                    // backed it. Voters who dissented are untouched — that
+                    // asymmetry is what makes an honest minority safe to be.
+                    upheld = Some(false);
+                    if let Some((_, votes, _)) = SettledAuditVotes::<T>::get(key) {
+                        for (voter, voted) in votes.iter() {
+                            if *voted == disputed {
+                                flchain_task_registry::Pallet::<T>::slash_verifier_bond(
+                                    voter,
+                                    T::WrongVerdictSlashBps::get(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ =
+                AuditVoteCommits::<T>::clear_prefix(challenge, T::MaxAuditCommittee::get(), None);
+            AuditVoteReveals::<T>::remove(challenge);
+            AuditVoteDeadlines::<T>::remove(challenge);
+            AuditCommittees::<T>::remove(challenge);
+            AuditChallenges::<T>::remove(key);
+            SettledAuditVotes::<T>::remove(key);
+
+            Self::deposit_event(Event::AuditChallengeResolved {
+                task_id,
+                worker,
+                epoch,
+                shard_index,
+                challenger,
+                upheld,
+            });
+            Ok(())
+        }
+
+        #[pallet::call_index(10)]
+        #[pallet::weight(T::WeightInfo::resolve_audit())]
+        pub fn close_audit_vote(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> DispatchResult {
+            ensure_signed(origin)?;
+            let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            let deadline = AuditVoteDeadlines::<T>::get(key).ok_or(Error::<T>::AuditNotFound)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= deadline,
+                Error::<T>::AuditVoteOpen
+            );
+
+            let reveals = AuditVoteReveals::<T>::get(key);
+            let committee = AuditCommittees::<T>::get(key).unwrap_or_default();
+            // Slash commit-but-never-reveal.
+            for (voter, commitment) in AuditVoteCommits::<T>::iter_prefix(key) {
+                let _ = commitment;
+                if !reveals.iter().any(|(revealed, _, _)| revealed == &voter) {
+                    flchain_task_registry::Pallet::<T>::slash_verifier_bond(
+                        &voter,
+                        T::MissedRevealSlashBps::get(),
+                    );
+                }
+            }
+
+            let members = if committee.is_empty() {
+                T::AuditCommittee::member_count().max(1)
+            } else {
+                committee.len() as u32
+            };
+            let threshold = (2 * members).div_ceil(3).max(1);
+            let pass_votes = reveals.iter().filter(|(_, p, _)| *p).count() as u32;
+            let fail_votes = reveals.len() as u32 - pass_votes;
+            let verdict = if pass_votes >= threshold {
+                Some(true)
+            } else if fail_votes >= threshold {
+                Some(false)
+            } else {
+                None
+            };
+
+            let revealed = reveals.len() as u32;
+            // S3.3: retain the verdict and WHO voted which way before the
+            // live maps are cleared. Without this a later fraud proof could
+            // show the verdict was wrong but not name anyone to slash for
+            // it, which is the whole point of making the committee
+            // accountable rather than merely trusted.
+            if let Some(settled) = verdict {
+                let voted: Vec<(T::AccountId, bool)> = reveals
+                    .iter()
+                    .map(|(voter, passed, _)| (voter.clone(), *passed))
+                    .collect();
+                if let Ok(bounded) = BoundedVec::try_from(voted) {
+                    SettledAuditVotes::<T>::insert(
+                        key,
+                        (
+                            settled,
+                            bounded,
+                            frame_system::Pallet::<T>::block_number()
+                                .saturating_add(T::ChallengeWindowBlocks::get().into()),
+                        ),
+                    );
+                }
+            }
+            let _ = AuditVoteCommits::<T>::clear_prefix(key, T::MaxAuditCommittee::get(), None);
+            AuditVoteReveals::<T>::remove(key);
+            AuditVoteDeadlines::<T>::remove(key);
+            AuditCommittees::<T>::remove(key);
+            // P2b: the pinned beacon dies with the audit it selected steps
+            // for — it is round-scoped entropy, not a durable record.
+            AuditBeacons::<T>::remove(key);
+
+            match verdict {
+                Some(final_passed) => {
+                    let (score_sum, score_count) = reveals
+                        .iter()
+                        .filter(|(_, p, _)| *p == final_passed)
+                        .fold((0u64, 0u64), |(sum, count), (_, _, score)| {
+                            (sum + *score as u64, count + 1)
+                        });
+                    let audit_score_bps = (score_sum / score_count.max(1)) as u16;
+                    Self::finalize_audit(
+                        task_id,
+                        worker,
+                        epoch,
+                        shard_index,
+                        final_passed,
+                        audit_score_bps,
+                    )
+                }
+                None => {
+                    InconclusiveAudits::<T>::mutate(|count| *count = count.saturating_add(1));
+                    Self::deposit_event(Event::AuditInconclusive {
+                        task_id,
+                        worker,
+                        epoch,
+                        shard_index,
+                        revealed,
+                    });
+                    Ok(())
+                }
+            }
+        }
+
         #[pallet::call_index(7)]
         #[pallet::weight(T::WeightInfo::prune_audit_results(
             T::MaxVerifiedCommitmentsPerTask::get()
@@ -1188,8 +2072,11 @@ pub mod pallet {
                 VerificationError::CeremonyBindingInvalid => Error::<T>::CeremonyBindingInvalid,
                 VerificationError::DpPolicyInvalid => Error::<T>::DpPolicyInvalid,
                 VerificationError::VectorMetaInvalid => Error::<T>::VectorMetaInvalid,
+                VerificationError::TranscriptMetaInvalid => Error::<T>::TranscriptMetaInvalid,
+                VerificationError::TranscriptMetaMissing => Error::<T>::TranscriptMetaMissing,
                 VerificationError::EpochMismatch => Error::<T>::EpochMismatch,
                 VerificationError::InsufficientSteps => Error::<T>::InsufficientSteps,
+                VerificationError::ExcessiveSteps => Error::<T>::ExcessiveSteps,
                 VerificationError::UnknownShard => Error::<T>::UnknownShard,
                 VerificationError::RangeProofMismatch => Error::<T>::RangeProofMismatch,
                 VerificationError::RangeProofInvalid => Error::<T>::RangeProofInvalid,
@@ -1270,59 +2157,406 @@ pub mod pallet {
             for selection in selections {
                 let audit_output = derive_delayed_audit_output(&selection, &entropy);
                 let audit_score = evaluate(&audit_output);
-                if audit_score > T::AuditProbability::get() {
-                    continue;
+                if audit_score <= T::AuditProbability::get() {
+                    Self::schedule_audit(
+                        selection.task_id,
+                        &selection.worker,
+                        selection.epoch,
+                        selection.shard_index,
+                        audit_score.deconstruct(),
+                        selection.submitted_at,
+                    );
                 }
-
-                let worker = selection.worker.clone();
-                // A commitment can be BOTH force-audited (no baseline) and
-                // VRF-selected. Pushing twice let `finalize_audit` resolve
-                // the same audit twice, double-counting the worker's
-                // pass/fail tallies that feed the settlement multiplier.
-                if PendingAudits::<T>::get(selection.task_id)
+                // P1: every PENDING audit for this submission gets its
+                // committee drawn in the SAME pass — including a FORCED
+                // (no-baseline) audit that the VRF did not also select, which
+                // was queued back at submission time and would otherwise
+                // never acquire one.
+                //
+                // Drawing here rather than lazily at the first vote means the
+                // delayed beacon picks the committee, never a voter, and it
+                // closes the window in which a forced audit could resolve
+                // before its committee existed.
+                let pending = PendingAudits::<T>::get(selection.task_id)
                     .iter()
                     .any(|entry| {
-                        entry.worker == worker
+                        entry.worker == selection.worker
                             && entry.epoch == selection.epoch
                             && entry.shard_index == selection.shard_index
-                    })
-                {
-                    continue;
-                }
-                let scheduled = PendingAudits::<T>::try_mutate(selection.task_id, |entries| {
-                    entries
-                        .try_push(AuditRequestOf::<T> {
-                            worker: worker.clone(),
-                            task_id: selection.task_id,
-                            epoch: selection.epoch,
-                            shard_index: selection.shard_index,
-                            audit_score_parts: audit_score.deconstruct(),
-                            requested_at: selection.submitted_at,
-                        })
-                        .map_err(|_| Error::<T>::TooManyPendingAudits)
-                });
-
-                if scheduled.is_ok() {
-                    Self::deposit_event(Event::AuditScheduled {
-                        task_id: selection.task_id,
-                        worker,
-                        epoch: selection.epoch,
-                        shard_index: selection.shard_index,
                     });
-                } else {
-                    // The per-task buffer is full: this VRF-selected audit
-                    // will never run. Silently dropping it left NO on-chain
-                    // trace, so a task whose committee stopped resolving
-                    // audits quietly stopped being audited at all — the 5%
-                    // sampling that makes cheating negative-EV became 0%.
-                    Self::deposit_event(Event::AuditDropped {
-                        task_id: selection.task_id,
-                        worker: selection.worker.clone(),
-                        epoch: selection.epoch,
-                        shard_index: selection.shard_index,
-                    });
+                if pending {
+                    // P2b: pin the delayed beacon BEFORE the committee is
+                    // drawn, so the step indices exist for every audit that
+                    // acquires one. `AuditEntropy` keeps moving, so a
+                    // verifier recomputing this later would derive different
+                    // steps than the worker revealed against.
+                    let key = super::audit_key(
+                        selection.task_id,
+                        &selection.worker,
+                        selection.epoch,
+                        selection.shard_index,
+                    );
+                    AuditBeacons::<T>::insert(key, (audit_output, selection.num_leaves));
+                    Self::draw_audit_committee(
+                        selection.task_id,
+                        &selection.worker,
+                        selection.epoch,
+                        selection.shard_index,
+                    );
                 }
             }
+        }
+
+        /// S4: sweep every `(task, shard)` cohort of a finished epoch, then
+        /// drain the epoch's index.
+        ///
+        /// Draining is not just hygiene: `CohortState` is keyed by epoch, so
+        /// without it the map grows without bound for the life of the chain.
+        pub fn sweep_all_cohorts(epoch: u32) {
+            let keys: Vec<(flchain_task_registry::TaskId, u16)> = CohortState::<T>::iter_keys()
+                .filter(|(_, key_epoch, _)| *key_epoch == epoch)
+                .map(|(task_id, _, shard_index)| (task_id, shard_index))
+                .collect();
+            for (task_id, shard_index) in keys {
+                Self::sweep_cohort_anomalies(task_id, epoch, shard_index);
+                CohortState::<T>::remove((task_id, epoch, shard_index));
+            }
+        }
+
+        /// S4: re-score a COMPLETE cohort and flag anyone the submit-time
+        /// check could not have caught.
+        ///
+        /// This exists because the submit-time check is inherently
+        /// order-dependent: the first `MinCohortSize` submitters of a shard
+        /// see too few peers to be scored, so an adversary that submits
+        /// early escapes it entirely. Running once over the finished cohort
+        /// closes that, and is the only reason the submit-time check is
+        /// sound to deploy at all.
+        ///
+        /// Still flag-only. Audits are scheduled best-effort — a full buffer
+        /// drops the request with an event rather than aborting, since this
+        /// runs in a hook where there is no caller to return an error to.
+        pub fn sweep_cohort_anomalies(
+            task_id: flchain_task_registry::TaskId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> u32 {
+            let cohort = CohortState::<T>::get((task_id, epoch, shard_index));
+            let norms: Vec<u128> = cohort.iter().map(|(_, norm)| *norm).collect();
+            let mut flagged = 0u32;
+            let block = frame_system::Pallet::<T>::block_number()
+                .try_into()
+                .unwrap_or(0u64);
+            for (worker, norm) in cohort.iter() {
+                if !crate::verification::cohort_should_audit(
+                    &norms,
+                    *norm,
+                    T::MaxCohortZX100::get(),
+                    T::CohortMadFloorBps::get(),
+                    T::MinCohortSize::get(),
+                ) {
+                    continue;
+                }
+                if Self::schedule_audit(task_id, worker, epoch, shard_index, 0, block) {
+                    flagged = flagged.saturating_add(1);
+                }
+            }
+            if flagged > 0 {
+                Self::deposit_event(Event::CohortAnomaliesFlagged {
+                    task_id,
+                    epoch,
+                    shard_index,
+                    flagged,
+                    cohort: cohort.len() as u32,
+                });
+            }
+            flagged
+        }
+
+        /// P2b: the transcript step indices this audit probes, or `None` if
+        /// no transcript check is possible.
+        ///
+        /// `None` has two causes and both mean UNAUDITABLE, which the
+        /// committee must score as a failure rather than a pass: the delayed
+        /// beacon has not resolved (no pinned entropy), or the commitment
+        /// carried no PoTT binding at all (`num_leaves == 0`).
+        ///
+        /// Both the worker (building its reveal) and every committee member
+        /// (checking it) call this, so they cannot disagree about which steps
+        /// are in scope.
+        pub fn audit_steps_for(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> Option<Vec<u32>> {
+            let key = super::audit_key(task_id, worker, epoch, shard_index);
+            let (beacon, num_leaves) = AuditBeacons::<T>::get(key)?;
+            if num_leaves == 0 {
+                return None;
+            }
+            Some(super::audit_step_indices(
+                &beacon,
+                num_leaves,
+                T::AuditedStepsPerRound::get(),
+            ))
+        }
+
+        /// Draw the verification committee for one audit, once.
+        ///
+        /// Samples from the BONDED VERIFIER POOL (task-registry
+        /// `VerifierList`) using the delayed audit beacon — deliberately not
+        /// from the block producers, which is the whole point of P1.
+        ///
+        /// The delegate fallback is a BOOTSTRAP, gated by a latch: it applies
+        /// only while the pool has never reached `MinAuditCommitteeSize`.
+        /// Once it has, the latch closes permanently and audits are decided
+        /// by verifiers alone. Without the bootstrap a fresh production chain
+        /// would have a 0% effective audit rate until seven verifiers
+        /// appeared; without the latch the escape hatch back to
+        /// validator-decided audits would never close.
+        /// S3.3: sample the CHALLENGE committee, under its own key.
+        ///
+        /// Deliberately not a reuse of `draw_audit_committee`: that one is
+        /// keyed by the audit and capped at `MaxAuditCommittee`, while this
+        /// must be LARGER (`ChallengeCommitteeMultiplier`) and must exclude
+        /// the original committee — a second opinion from the same people is
+        /// not a second opinion.
+        ///
+        /// Returns false when the pool cannot supply a committee strictly
+        /// larger than the original; a challenge that cannot be adjudicated
+        /// is refused rather than opened and left hanging.
+        pub(crate) fn draw_challenge_committee(
+            challenge: [u8; 32],
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> bool {
+            if AuditCommittees::<T>::contains_key(challenge) {
+                return true;
+            }
+            let audit = super::audit_key(task_id, worker, epoch, shard_index);
+            let original: Vec<T::AccountId> = SettledAuditVotes::<T>::get(audit)
+                .map(|(_, votes, _)| votes.iter().map(|(voter, _)| voter.clone()).collect())
+                .unwrap_or_default();
+
+            let pool = flchain_task_registry::VerifierList::<T>::get();
+            let mut candidates: Vec<T::AccountId> = pool
+                .into_inner()
+                .into_iter()
+                // Exclude the audited worker AND everyone who already voted:
+                // asking the original committee to review itself is not
+                // accountability.
+                .filter(|account| account != worker && !original.contains(account))
+                .collect();
+
+            let target = (T::MinAuditCommitteeSize::get().max(1))
+                .saturating_mul(T::ChallengeCommitteeMultiplier::get().max(1))
+                .min(T::MaxAuditCommittee::get().max(1)) as usize;
+            if candidates.len() < target {
+                Self::deposit_event(Event::AuditCommitteeUnavailable {
+                    task_id,
+                    worker: worker.clone(),
+                    epoch,
+                    shard_index,
+                    pool_size: candidates.len() as u32,
+                });
+                return false;
+            }
+
+            let entropy = Self::audit_entropy();
+            let mut members: BoundedVec<T::AccountId, T::MaxAuditCommittee> = Default::default();
+            let mut cursor = 0u32;
+            while members.len() < target && !candidates.is_empty() {
+                let draw = (
+                    b"FLCHAIN-AUDIT-CHALLENGE-COMMITTEE-V1".as_slice(),
+                    challenge,
+                    entropy,
+                    cursor,
+                )
+                    .encode()
+                    .using_encoded(sp_io::hashing::blake2_256);
+                let pick = (u32::from_be_bytes([draw[0], draw[1], draw[2], draw[3]]) as usize)
+                    % candidates.len();
+                let member = candidates.remove(pick);
+                if members.try_push(member).is_err() {
+                    break;
+                }
+                cursor = cursor.saturating_add(1);
+            }
+            if members.is_empty() {
+                return false;
+            }
+            AuditCommittees::<T>::insert(challenge, members);
+            AuditVoteDeadlines::<T>::insert(
+                challenge,
+                frame_system::Pallet::<T>::block_number()
+                    .saturating_add(T::AuditVoteDeadlineBlocks::get().into()),
+            );
+            true
+        }
+
+        pub(crate) fn draw_audit_committee(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> bool {
+            let key = super::audit_key(task_id, worker, epoch, shard_index);
+            if AuditCommittees::<T>::contains_key(key) {
+                return true;
+            }
+            let pool = flchain_task_registry::VerifierList::<T>::get();
+            let target = T::MaxAuditCommittee::get().max(1) as usize;
+            let minimum = T::MinAuditCommitteeSize::get().max(1);
+
+            // Latch: the moment the pool is big enough, the fallback is gone.
+            if pool.len() as u32 >= minimum {
+                DelegateFallbackClosed::<T>::put(true);
+            }
+
+            let mut members: BoundedVec<T::AccountId, T::MaxAuditCommittee> = Default::default();
+            if pool.len() as u32 >= minimum {
+                // Deterministic sample without replacement, seeded by the
+                // delayed beacon so no single author picks the committee.
+                let entropy = Self::audit_entropy();
+                let mut candidates: Vec<T::AccountId> = pool.into_inner();
+                let mut cursor = 0u32;
+                while members.len() < target.min(candidates.len() + members.len())
+                    && !candidates.is_empty()
+                {
+                    let draw = (
+                        b"FLCHAIN-AUDIT-COMMITTEE-V1".as_slice(),
+                        key,
+                        entropy,
+                        cursor,
+                    )
+                        .encode()
+                        .using_encoded(sp_io::hashing::blake2_256);
+                    let pick = (u32::from_be_bytes([draw[0], draw[1], draw[2], draw[3]]) as usize)
+                        % candidates.len();
+                    let member = candidates.remove(pick);
+                    // The audited worker never sits on its own committee.
+                    if &member != worker && members.try_push(member).is_err() {
+                        break;
+                    }
+                    cursor = cursor.saturating_add(1);
+                }
+            } else if !DelegateFallbackClosed::<T>::get() {
+                // Bootstrap only: fall back to the delegate committee. Members
+                // are not enumerable through the provider, so the legacy
+                // `is_member` path stays in force for this audit — an EMPTY
+                // committee entry marks exactly that.
+                AuditCommittees::<T>::insert(key, members);
+                AuditVoteDeadlines::<T>::insert(
+                    key,
+                    frame_system::Pallet::<T>::block_number()
+                        .saturating_add(T::AuditVoteDeadlineBlocks::get().into()),
+                );
+                return true;
+            }
+
+            if members.is_empty() {
+                // Pool too small AND the fallback is closed. The audit stays
+                // PENDING — never deleted, never silently passed. "No
+                // committee available" is a coverage failure, not a pass.
+                AuditsWithoutCommittee::<T>::mutate(|count| *count = count.saturating_add(1));
+                Self::deposit_event(Event::AuditCommitteeUnavailable {
+                    task_id,
+                    worker: worker.clone(),
+                    epoch,
+                    shard_index,
+                    pool_size: flchain_task_registry::VerifierList::<T>::get().len() as u32,
+                });
+                return false;
+            }
+
+            let size = members.len() as u32;
+            AuditCommittees::<T>::insert(key, members);
+            AuditVoteDeadlines::<T>::insert(
+                key,
+                frame_system::Pallet::<T>::block_number()
+                    .saturating_add(T::AuditVoteDeadlineBlocks::get().into()),
+            );
+            Self::deposit_event(Event::AuditCommitteeDrawn {
+                task_id,
+                worker: worker.clone(),
+                epoch,
+                shard_index,
+                size,
+            });
+            true
+        }
+
+        /// Whether `who` may vote on this audit: a drawn committee member,
+        /// or — during the bootstrap, marked by an EMPTY committee entry —
+        /// a delegate under the legacy provider.
+        pub(crate) fn is_audit_voter(key: &[u8; 32], who: &T::AccountId) -> bool {
+            match AuditCommittees::<T>::get(key) {
+                Some(members) if !members.is_empty() => members.contains(who),
+                Some(_) => T::AuditCommittee::is_member(who),
+                None => false,
+            }
+        }
+
+        /// Queue an audit for `(task, worker, epoch, shard)`, best-effort.
+        ///
+        /// The single scheduling path for BOTH the forced (no-baseline)
+        /// audit at submission and the delayed VRF selection. Returns whether
+        /// the audit is now pending.
+        ///
+        /// * **Deduplicates** — a commitment can be both force-audited and
+        ///   VRF-selected; queueing it twice let `finalize_audit` resolve the
+        ///   same audit twice and double-count the worker's pass/fail
+        ///   tallies.
+        /// * **Never errors** — a full per-task buffer must not reject an
+        ///   otherwise valid commitment. It used to `?`, so one task's
+        ///   undrained audit queue rejected honest submissions outright.
+        /// * **Never silent** — a dropped audit emits `AuditDropped`, so a
+        ///   task whose effective audit rate has fallen to zero is visible.
+        pub(crate) fn schedule_audit(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            audit_score_parts: u32,
+            requested_at: u64,
+        ) -> bool {
+            if PendingAudits::<T>::get(task_id).iter().any(|entry| {
+                &entry.worker == worker && entry.epoch == epoch && entry.shard_index == shard_index
+            }) {
+                return true;
+            }
+            let pushed = PendingAudits::<T>::mutate(task_id, |entries| {
+                entries
+                    .try_push(AuditRequestOf::<T> {
+                        worker: worker.clone(),
+                        task_id,
+                        epoch,
+                        shard_index,
+                        audit_score_parts,
+                        requested_at,
+                    })
+                    .is_ok()
+            });
+            let event = if pushed {
+                Event::AuditScheduled {
+                    task_id,
+                    worker: worker.clone(),
+                    epoch,
+                    shard_index,
+                }
+            } else {
+                Event::AuditDropped {
+                    task_id,
+                    worker: worker.clone(),
+                    epoch,
+                    shard_index,
+                }
+            };
+            Self::deposit_event(event);
+            pushed
         }
 
         pub(crate) fn adjust_epoch_difficulty(epoch: u32) {
@@ -1365,5 +2599,10 @@ impl<T: pallet::Config> flchain_dpos::EpochObserver for pallet::Pallet<T> {
             return;
         }
         pallet::Pallet::<T>::adjust_epoch_difficulty(prev_epoch);
+        // S4: the epoch that just ended has a COMPLETE cohort, so sweep it
+        // for the outliers the submit-time check structurally could not
+        // catch — the first few submitters of each shard, who saw too small
+        // a cohort to be scored.
+        pallet::Pallet::<T>::sweep_all_cohorts(prev_epoch);
     }
 }
