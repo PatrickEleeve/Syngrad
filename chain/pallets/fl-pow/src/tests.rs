@@ -65,6 +65,7 @@ impl flchain_task_registry::Config for Test {
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
+    type MaxActiveTasks = ConstU32<64>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
@@ -121,6 +122,9 @@ impl crate::Config for Test {
     // Disabled by default for the general extrinsic-path tests; the dedicated
     // minimum-sigma tests exercise the gate via an explicit VerificationContext.
     type MinDpSigmaQuantized = ConstU64<0>;
+    type MaxDpSigmaQuantized = ConstU64<5_000_000>;
+    type MaxSamplesPerRound = ConstU32<1_000_000>;
+    type MaxVectorLen = ConstU32<2_000_000_000>;
     type AllowInsecureDemoParams = ConstBool<true>;
     type WeightInfo = ();
     type AuditEntropyDelayBlocks = ConstU32<1>;
@@ -210,6 +214,7 @@ fn prove_for<AccountId: Encode, Name, Primes>(
         seed,
         &proof_context(task, worker, shard_index, epoch),
     )
+    .expect("test secrets are within lift_prime and params are valid")
 }
 
 fn test_vrf_keypair() -> sr25519::Pair {
@@ -555,6 +560,44 @@ fn insufficient_steps_are_rejected() {
 }
 
 #[test]
+fn zero_or_huge_num_samples_is_rejected() {
+    // MED-6: num_samples is self-reported and becomes the reward-side
+    // contribution weight, so zero (work on no data) and absurd values must
+    // both be rejected.
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 1, task.epoch, 2_222, 21);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 1, &[9u8; 32]);
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 2_200,
+            std_norm_quantized: 25,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        max_samples_per_round: 1_000_000,
+        ..VerificationContext::default()
+    };
+    let payload = encode_public_params(&params);
+
+    let mut zero = encode_commitment(&task, &bundle, worker.clone(), 1, 60, vrf_data.clone());
+    zero.num_samples = 0;
+    assert_eq!(
+        verify_commitment(&zero, &task, &payload, &context).unwrap_err(),
+        VerificationError::InvalidNumSamples,
+    );
+
+    let mut huge = encode_commitment(&task, &bundle, worker, 1, 60, vrf_data);
+    huge.num_samples = 1_000_001;
+    assert_eq!(
+        verify_commitment(&huge, &task, &payload, &context).unwrap_err(),
+        VerificationError::InvalidNumSamples,
+    );
+}
+
+#[test]
 fn dp_sigma_below_minimum_is_rejected() {
     let params = PublicParams::demo(4, 3);
     let task = task(&params);
@@ -603,6 +646,41 @@ fn dp_sigma_at_minimum_is_accepted() {
     assert!(
         verify_commitment(&commitment, &task, &encode_public_params(&params), &context).is_ok()
     );
+}
+
+#[test]
+fn dp_sigma_above_maximum_is_rejected() {
+    // HIGH-3: sigma is the DP *billing* input, so an absurdly high self-report
+    // (e.g. 80.0 = 80_000_000 quantized) would collapse the per-round epsilon
+    // estimate to ~0 while the worker trains at a low sigma. The upper bound
+    // closes that loophole.
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    let mut commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    commitment.dp_sigma_quantized = 80_000_000; // sigma 80.0
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        max_dp_sigma_quantized: 5_000_000, // sigma 5.0
+        ..VerificationContext::default()
+    };
+
+    assert_eq!(
+        verify_commitment(&commitment, &task, &encode_public_params(&params), &context).unwrap_err(),
+        VerificationError::DpSigmaTooHigh,
+    );
+
+    // At the bound it still passes.
+    commitment.dp_sigma_quantized = 5_000_000;
+    assert!(verify_commitment(&commitment, &task, &encode_public_params(&params), &context).is_ok());
 }
 
 #[test]
@@ -1205,8 +1283,9 @@ fn epoch_transition_updates_current_difficulty() {
         assert_eq!(EpochSubmissionRange::<Test>::get(1), Some((1, 4)));
 
         <FlPow as EpochObserver>::on_new_epoch(2);
-        // With blocks 1..4, span = 4, round time = 4 * 3000 = 12000.
-        // new_k = 50 * 30000 / 12000 = 125, clamped to 62 via +25%.
+        // With blocks 1..4, span = 4, round time = 4 * 3000 = 12000, which the
+        // HIGH-2 anti-manipulation clamp lifts to the target/2 floor (15000).
+        // new_k = 50 * 30000 / 15000 = 100, clamped to 62 via +25%.
         assert_eq!(FlPow::current_difficulty_k(), 62);
     });
 }
@@ -1619,8 +1698,10 @@ fn prune_audit_results_reclaims_slots_for_settled_epochs() {
 
 fn v21_meta() -> VectorCommitmentMetaData {
     VectorCommitmentMetaData {
-        vector_len: 8,
-        chunk_count: 2,
+        // Must be >= the fixture's sketch_dim (128) — the cross-module HIGH-1
+        // binding rejects vectors shorter than the task's sketch.
+        vector_len: 128,
+        chunk_count: 32,
         quantization_version: crate::V21_QUANTIZATION_VERSION,
         payload_root: None,
     }
@@ -1688,7 +1769,14 @@ fn v21_vector_meta_rejects_malformed_fields() {
             ..v21_meta()
         },
         VectorCommitmentMetaData {
-            chunk_count: 9, // > vector_len
+            chunk_count: 129, // > vector_len (128)
+            ..v21_meta()
+        },
+        // Shorter than the task's sketch_dim (128) — the cross-module HIGH-1
+        // binding must reject it.
+        VectorCommitmentMetaData {
+            vector_len: 64,
+            chunk_count: 16,
             ..v21_meta()
         },
         VectorCommitmentMetaData {
@@ -2083,6 +2171,58 @@ fn dp_budget_disabled_charges_nothing() {
             worker1_shard0_commitment(&params, &vrf_pair),
         ));
         assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), 0);
+    });
+}
+
+#[test]
+fn zero_sigma_is_rejected_even_with_an_unbounded_budget() {
+    // MED-5 boundary: with `DpBudgetLimit == u64::MAX`, `round_epsilon_milli`
+    // for sigma 0 returns the u64::MAX infinite-spend sentinel, and
+    // `spent.saturating_add(u64::MAX) == u64::MAX` would pass a `<= u64::MAX`
+    // test exactly at the boundary. The noiseless submission must be rejected
+    // regardless of the configured limit.
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&params, &vrf_pair);
+        crate::DpBudgetLimit::<Test>::put(u64::MAX);
+
+        let mut commitment = worker1_shard0_commitment(&params, &vrf_pair);
+        commitment.dp_sigma_quantized = 0;
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
+            crate::Error::<Test>::DpBudgetExhausted,
+        );
+        assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), 0);
+    });
+}
+
+#[test]
+fn update_worker_record_rejects_absurd_std() {
+    // LOW-10: a std at or above MAX_WORKER_STD_QUANTIZED would make
+    // `allowed_deviation = multiplier * std` admit any plausible norm, so the
+    // extrinsic must refuse to write such a record.
+    new_test_ext().execute_with(|| {
+        assert_noop!(
+            FlPow::update_worker_record(RuntimeOrigin::root(), 1u64, 12_300, u128::MAX),
+            crate::Error::<Test>::InvalidWorkerRecordStats,
+        );
+        assert_noop!(
+            FlPow::update_worker_record(
+                RuntimeOrigin::root(),
+                1u64,
+                12_300,
+                crate::MAX_WORKER_STD_QUANTIZED,
+            ),
+            crate::Error::<Test>::InvalidWorkerRecordStats,
+        );
+        // A normal calibrated std is still accepted.
+        assert_ok!(FlPow::update_worker_record(
+            RuntimeOrigin::root(),
+            1u64,
+            12_300,
+            100,
+        ));
     });
 }
 

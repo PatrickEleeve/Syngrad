@@ -10,7 +10,7 @@ use sp_std::vec::Vec;
 use thiserror::Error;
 
 use crate::{
-    GradientCommitmentData, NO_BASELINE_STD_SENTINEL, PublicParamsPayloadData, VerificationContext,
+    GradientCommitmentData, MAX_WORKER_STD_QUANTIZED, PublicParamsPayloadData, VerificationContext,
     VerificationOutcome, verify_vrf_proof,
 };
 
@@ -68,6 +68,10 @@ pub enum VerificationError {
     DpAttestationInvalid,
     #[error("declared DP sigma is below the required minimum")]
     DpSigmaTooLow,
+    #[error("declared DP sigma exceeds the maximum allowed")]
+    DpSigmaTooHigh,
+    #[error("self-reported num_samples is zero or exceeds the per-round maximum")]
+    InvalidNumSamples,
     #[error("worker record is missing")]
     WorkerNotRegistered,
     #[error("commitment is a statistical anomaly")]
@@ -128,7 +132,7 @@ where
     if commitment.model_hash != task.model_hash {
         return Err(VerificationError::ModelMismatch);
     }
-    validate_commitment_profile(commitment, task, params_payload)?;
+    validate_commitment_profile(commitment, task, params_payload, context.max_vector_len)?;
     if commitment.epoch != task.epoch {
         return Err(VerificationError::EpochMismatch);
     }
@@ -143,6 +147,13 @@ where
     // vanish. Bound it here.
     if commitment.num_steps > context.max_train_steps.max(task.min_train_steps) {
         return Err(VerificationError::ExcessiveSteps);
+    }
+    // MED-6: `num_samples` is self-reported and passed straight to the rewards
+    // observer as the contribution weight, so it must be a positive, bounded
+    // count. Zero would pay a worker for work on no data; an unbounded value
+    // would let a worker inflate its contribution arbitrarily.
+    if commitment.num_samples == 0 || commitment.num_samples > context.max_samples_per_round {
+        return Err(VerificationError::InvalidNumSamples);
     }
     validate_transcript_meta(commitment, context)?;
     // DP attestation: must be non-zero and have sufficient entropy
@@ -160,13 +171,19 @@ where
     if distinct_bytes < 8 {
         return Err(VerificationError::DpAttestationInvalid);
     }
-    // Minimum-sigma gate: the DP layer is only meaningful if the worker
-    // actually injected noise. `dp_sigma_quantized` is a committed field bound
-    // into the `dp_noise_commitment` preimage by the worker, so a worker cannot
-    // claim a high sigma here while having used a lower one without that
-    // mismatch surfacing during audit re-execution.
+    // Sigma interval gate (HIGH-3): the DP layer is only meaningful if the
+    // worker actually injected noise, so `dp_sigma_quantized` must be within
+    // [min, max]. `dp_sigma_quantized` is a committed field bound into the
+    // `dp_noise_commitment` preimage, so a worker cannot claim a high sigma
+    // here while having used a lower one without that mismatch surfacing
+    // during audit re-execution — but it CAN claim an absurdly high sigma to
+    // make the on-chain per-round epsilon estimate collapse to ~0. The upper
+    // bound closes that billing loophole.
     if commitment.dp_sigma_quantized < context.min_dp_sigma_quantized {
         return Err(VerificationError::DpSigmaTooLow);
+    }
+    if commitment.dp_sigma_quantized > context.max_dp_sigma_quantized {
+        return Err(VerificationError::DpSigmaTooHigh);
     }
     // M7: when the commitment carries the policy-bound attestation, the
     // committed policy must be non-degenerate. (`None` = legacy preimage.)
@@ -235,7 +252,12 @@ where
     // against that sentinel is effectively a no-op — it would admit nearly any
     // value — so fall back to the absolute semantic bound and force these
     // pre-baseline submissions into the audit set rather than trusting them.
-    let has_baseline = worker_record.std_norm_quantized < NO_BASELINE_STD_SENTINEL;
+    //
+    // LOW-10: the bound is `MAX_WORKER_STD_QUANTIZED`, not the sentinel itself.
+    // A std just below the sentinel would still be "a baseline" under a
+    // sentinel test while making `allowed_deviation = multiplier * std` admit
+    // any plausible norm; `update_worker_record` also rejects such records.
+    let has_baseline = worker_record.std_norm_quantized < MAX_WORKER_STD_QUANTIZED;
     let mut force_audit = false;
     if has_baseline {
         // Saturating: both operands are governance-/record-controlled u128s, so
@@ -448,6 +470,7 @@ fn validate_commitment_profile<AccountId, Bytes, Name, Primes>(
     commitment: &GradientCommitmentData<AccountId, Bytes>,
     task: &TrainingTaskData<Name, Primes>,
     params_payload: &PublicParamsPayloadData<Bytes>,
+    max_vector_len: u32,
 ) -> Result<(), VerificationError>
 where
     Bytes: AsRef<[u8]>,
@@ -480,10 +503,21 @@ where
             }
             // V2.1 vector metadata (optional: None = legacy V2.0). New
             // fields, never reinterpreted old ones.
+            //
+            // Cross-module HIGH-1: `vector_len` is self-reported and the
+            // aggregation pallet opens `min(sketch_dim, vector_len)`
+            // coordinates against it. A vector SHORTER than the task's
+            // `sketch_dim` means the committed update covers fewer coordinates
+            // than the task's sketch samples — the worker would only ever be
+            // probed over the tiny vector it actually committed — so it is
+            // rejected. `max_vector_len` (Config::MaxVectorLen) is a sanity
+            // ceiling so an absurd length is not accepted untouched.
             if let Some(meta) = commitment.vector_meta.as_ref() {
                 if meta.vector_len == 0
                     || meta.chunk_count == 0
                     || meta.chunk_count > meta.vector_len
+                    || meta.vector_len < sketch_config.sketch_dim
+                    || meta.vector_len > max_vector_len
                     || meta.quantization_version != crate::types::V21_QUANTIZATION_VERSION
                 {
                     return Err(VerificationError::VectorMetaInvalid);

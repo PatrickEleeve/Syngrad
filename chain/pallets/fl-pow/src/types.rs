@@ -13,6 +13,17 @@ pub type VrfOutput = [u8; 32];
 /// submissions instead of trusting them. See `verification.rs`.
 pub const NO_BASELINE_STD_SENTINEL: u128 = 1_000_000_000;
 
+/// Upper bound on a *calibrated* `std_norm_quantized` (LOW-10).
+///
+/// `update_worker_record` rejects records declaring a larger std, and the
+/// verifier treats a std at or above this bound as "no baseline" (force
+/// audit) rather than trusting it. Without the bound, a std just below
+/// [`NO_BASELINE_STD_SENTINEL`] — which the sentinel test still treats as a
+/// baseline — would make `allowed_deviation = multiplier * std` admit any
+/// plausible gradient norm, silently disabling the statistical-anomaly gate.
+/// A real per-round norm std is orders of magnitude smaller than 1e6.
+pub const MAX_WORKER_STD_QUANTIZED: u128 = 1_000_000;
+
 /// VRF proof payload: contains the sr25519 VRF pre-output and proof that bind
 /// the audit randomness to the worker's registered public key and the
 /// commitment context `(task_id, epoch, shard_index, submission_context_hash)`.
@@ -435,6 +446,21 @@ pub struct VerificationContext {
     /// sigma are rejected, forcing workers to actually add differential-privacy
     /// noise rather than submitting a placeholder attestation.
     pub min_dp_sigma_quantized: u64,
+    /// Maximum acceptable quantized DP sigma (`Config::MaxDpSigmaQuantized`).
+    /// WITHOUT an upper bound the self-reported sigma is also the DP-billing
+    /// input: a worker could declare an absurd sigma (e.g. 80.0) to make the
+    /// on-chain per-round epsilon estimate collapse to ~0 while actually
+    /// training at a low sigma. Commitments above this cap are rejected.
+    pub max_dp_sigma_quantized: u64,
+    /// Upper bound on the self-reported `num_samples` (`Config::MaxSamplesPerRound`).
+    /// `num_samples` becomes the reward-side contribution weight, so it must
+    /// be a positive count and cannot be arbitrarily large.
+    pub max_samples_per_round: u32,
+    /// Upper bound on the committed vector length (`vector_meta.vector_len`,
+    /// `Config::MaxVectorLen`). The sketch only ever opens
+    /// `min(sketch_dim, vector_len)` coordinates, so an absurd vector_len
+    /// would otherwise be accepted untouched.
+    pub max_vector_len: u32,
     /// Domain-separated hash of chain context known at submission verification
     /// time. The pallet derives it from the parent hash and current block
     /// number before checking the worker VRF proof.
@@ -456,6 +482,9 @@ impl Default for VerificationContext {
             audit_probability: Perbill::from_percent(5),
             max_norm_deviation_multiplier: 3,
             min_dp_sigma_quantized: 0,
+            max_dp_sigma_quantized: 5_000_000,
+            max_samples_per_round: 1_000_000,
+            max_vector_len: 2_000_000_000,
             block_hash: [9u8; 32],
             worker_record: None,
             task_id: 0,
