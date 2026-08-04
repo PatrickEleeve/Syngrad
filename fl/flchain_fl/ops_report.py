@@ -269,5 +269,21 @@ class OpsReportWriter:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.path)
+            self._fsync_dir()
         finally:
             temporary.unlink(missing_ok=True)
+
+    def _fsync_dir(self) -> None:
+        """Best-effort fsync of the parent directory so the atomic rename is
+        durable (LOW-9). Some platforms refuse to open/fsync directories —
+        ignore those errors rather than fail the report write."""
+        try:
+            dir_fd = os.open(self.path.parent, os.O_RDONLY)
+        except OSError:  # pragma: no cover - platform-specific
+            return
+        try:
+            os.fsync(dir_fd)
+        except OSError:  # pragma: no cover - some filesystems reject dir fsync
+            pass
+        finally:
+            os.close(dir_fd)

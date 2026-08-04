@@ -175,6 +175,11 @@ def build_deployment(
         host.name: DEV_WORKER_SIGNER_URIS[index] for index, host in enumerate(workers)
     }
 
+    # Devnet ONLY: one shared aggregator auth token is embedded in every host's
+    # .env so workers can reach the aggregator. This is a private-devnet
+    # convenience; production must issue per-worker credentials over a secure
+    # channel (docs/DEPLOYMENT.md M2) — a leaked devnet token would expose the
+    # aggregator to any host that reads a .env.
     auth_token = aggregator_auth_token or secrets.token_urlsafe(32)
 
     bundles: list[HostBundle] = []
@@ -252,6 +257,11 @@ def build_deployment(
         }
         if spec.worker:
             env["CHAIN_SIGNER_URI"] = worker_signer_by_host[spec.name]
+            # Devnet ONLY: //Alice is the `local` chain spec's well-known dev
+            # sudo key. The production entrypoint refuses public dev-phrase
+            # keys (CHAIN_ALLOW_DEV_KEYS != 1) and requires a real
+            # mnemonic/seed CHAIN_SUDO_URI — never write a dev phrase into a
+            # production .env.
             env["CHAIN_SUDO_URI"] = "//Alice"
         if spec.aggregator:
             env["FLCHAIN_AGGREGATOR_PORT"] = str(aggregator_port)

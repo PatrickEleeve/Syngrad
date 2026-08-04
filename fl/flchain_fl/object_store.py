@@ -38,9 +38,10 @@ __all__ = [
 ]
 
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-]*$")
-DEFAULT_RETENTION_SECONDS = int(
-    os.getenv("FLCHAIN_DA_RETENTION_SECONDS", str(7 * 24 * 3600))
-)
+#: Default DA retention window. The env var is read at CONSTRUCTION time
+#: (``retention_seconds=None`` resolves it), not at import time, so a process
+#: that changes the environment before building a store sees the new value.
+DEFAULT_RETENTION_SECONDS = 7 * 24 * 3600
 
 
 class RetentionError(RuntimeError):
@@ -60,11 +61,15 @@ class LocalDirObjectStore:
         self,
         base_dir: str | Path,
         *,
-        retention_seconds: int = DEFAULT_RETENTION_SECONDS,
+        retention_seconds: int | None = None,
         label: str = "localdir",
     ) -> None:
         self.base_dir = Path(base_dir).expanduser().resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        if retention_seconds is None:
+            retention_seconds = int(
+                os.getenv("FLCHAIN_DA_RETENTION_SECONDS", str(DEFAULT_RETENTION_SECONDS))
+            )
         self.retention_seconds = max(0, int(retention_seconds))
         self.label = label
 
@@ -84,7 +89,18 @@ class LocalDirObjectStore:
     def put(self, key: str, data: bytes) -> None:
         path = self._path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(bytes(data))
+        # Atomic write: a concurrent reader must never observe a partially
+        # written object (MED-3). fsync before the rename so the bytes are
+        # durable, then os.replace swaps the name in place.
+        temporary = path.with_name(path.name + ".tmp")
+        try:
+            with temporary.open("wb") as handle:
+                handle.write(bytes(data))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def get(self, key: str) -> bytes:
         path = self._path(key)
@@ -150,7 +166,7 @@ class S3ObjectStore:
         prefix: str = "",
         endpoint_url: str | None = None,
         region_name: str | None = None,
-        retention_seconds: int = DEFAULT_RETENTION_SECONDS,
+        retention_seconds: int | None = None,
         label: str | None = None,
     ) -> None:
         try:
@@ -164,6 +180,10 @@ class S3ObjectStore:
             raise ValueError("bucket must be a plain bucket name (no credentials/URLs)")
         self.bucket = bucket
         self.prefix = prefix.strip("/")
+        if retention_seconds is None:
+            retention_seconds = int(
+                os.getenv("FLCHAIN_DA_RETENTION_SECONDS", str(DEFAULT_RETENTION_SECONDS))
+            )
         self.retention_seconds = max(0, int(retention_seconds))
         # Replica LABEL for manifests — never a credentialed URL.
         self.label = label or f"s3://{bucket}"

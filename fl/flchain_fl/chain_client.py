@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import json
 import os
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from ._encoding import int_to_bytes as _int_to_bytes
 from ._encoding import mapping_get as _mapping_get
@@ -812,7 +813,27 @@ class SubstrateRPCClient:
     ) -> None:
         if signer_uri is None:
             raise RuntimeError("CHAIN_SIGNER_URI must be passed explicitly for SubstrateRPCClient")
-        effective_sudo_uri = sudo_uri or signer_uri
+        if sudo_uri is not None:
+            effective_sudo_uri = sudo_uri
+        elif os.getenv("CHAIN_ALLOW_DEV_KEYS", "0") == "1":
+            # Dev-mode fallback ONLY: the dev phrase is public, so a devnet may
+            # reuse the signer key as Root. Never in production — the worker key
+            # would silently become the Sudo/Root authority for
+            # set_public_params / update_worker_record.
+            effective_sudo_uri = signer_uri
+            print(
+                "WARNING: CHAIN_SUDO_URI not configured; dev mode "
+                "(CHAIN_ALLOW_DEV_KEYS=1) falls back to the worker signer key — "
+                "that key is now the Sudo/Root authority.",
+                flush=True,
+            )
+        else:
+            raise RuntimeError(
+                "CHAIN_SUDO_URI must be configured explicitly for "
+                "SubstrateRPCClient; refusing to silently use the worker signer "
+                "key as the Sudo/Root authority. Set CHAIN_SUDO_URI (or "
+                "CHAIN_ALLOW_DEV_KEYS=1 for local tests only)."
+            )
         _validate_signer_uri("CHAIN_SIGNER_URI", signer_uri)
         _validate_signer_uri("CHAIN_SUDO_URI", effective_sudo_uri)
 
@@ -839,6 +860,9 @@ class SubstrateRPCClient:
 
         self._nonce_lock = threading.Lock()
         self._cached_nonces: dict[str, int] = {}
+        # Serializes connection swaps so concurrent ``_retry_rpc`` callers do
+        # not close each other's freshly rebuilt socket (LOW-1).
+        self._connection_lock = threading.Lock()
 
         # Keep the interface class + ws options so a wedged connection can be
         # rebuilt in-process by ``_reconnect`` (see ``_retry_rpc``) without
@@ -1714,7 +1738,10 @@ class SubstrateRPCClient:
 
         try:
             call = self._compose_round_call("submit_openings", shard_index, _params(True))
-        except Exception:  # noqa: BLE001 - older metadata: plain encoding
+        except (ValueError, TypeError, NotImplementedError):
+            # Older metadata: plain encoding. Only encoding-class failures fall
+            # back — a dead connection or a bug in `_params` must surface, not
+            # be masked by the alternative encoding.
             call = self._compose_round_call("submit_openings", shard_index, _params(False))
         return self._submit_call(call, keypair=self._signer)
 
@@ -2120,7 +2147,15 @@ class SubstrateRPCClient:
         )
         try:
             import flchain_privacy as rust_privacy
-
+        except ImportError as exc:
+            # Missing bindings are a deployment error, not a verification
+            # failure: silently returning False would slash every honest worker
+            # whose reveal cannot be checked.
+            raise ImportError(
+                "flchain_privacy bindings are required to verify DP VRF outputs "
+                "(verify_dp_vrf); install the compiled extension"
+            ) from exc
+        try:
             output = rust_privacy.verify_sr25519_vrf(
                 public_key,
                 int(task_id),
@@ -2130,7 +2165,21 @@ class SubstrateRPCClient:
                 bytes(pre_output),
                 bytes(proof),
             )
-        except (ImportError, AttributeError, TypeError, ValueError, RuntimeError):
+        except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+            # A malformed/incompatible binding call is NOT a deterministic
+            # verification failure — log it instead of silently reporting an
+            # invalid VRF proof (which the caller would treat as a slash).
+            print(
+                json.dumps(
+                    {
+                        "event": "dp_vrf_verify_error",
+                        "worker": str(worker),
+                        "error": str(exc)[:200],
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
             return False
         return output is not None and bytes(output) == bytes(expected_output)
 
@@ -2294,11 +2343,26 @@ class SubstrateRPCClient:
                 # Ambiguous: ask the node's transaction pool. Our extrinsic
                 # still pending means it is alive and WILL execute —
                 # resubmitting would run the call twice (a duplicate
-                # commitment, a second task, a second bond). Gone from the
-                # pool means it was dropped or replaced, and only a rebuilt
-                # extrinsic can land. When the pool cannot be read, assume
-                # the dangerous case and stop.
+                # commitment, a second task, a second bond).
                 if self._extrinsic_still_pending(exc.extrinsic_hash) is not False:
+                    raise
+                # Gone from the pool is NOT proof it never executed: it may
+                # have been included between the final inclusion poll and the
+                # timeout, then left the pool. Confirm it is absent from recent
+                # blocks before rebuilding. An unreadable scan (or a found
+                # extrinsic) is the dangerous case — refuse to resubmit.
+                try:
+                    head = self._retry_rpc(
+                        "get_chain_head", lambda: self._substrate.get_chain_head()
+                    )
+                    executed = self._scan_back_for_extrinsic(
+                        head=head,
+                        stop_at="",
+                        extrinsic_hash=exc.extrinsic_hash,
+                    )
+                except Exception:  # noqa: BLE001 - unknown chain state is not "safe to resubmit"
+                    executed = True
+                if executed:
                     raise
             except ConnectionError as exc:
                 last_exc = exc
@@ -2310,8 +2374,10 @@ class SubstrateRPCClient:
     def _extrinsic_still_pending(self, extrinsic_hash: str) -> bool | None:
         """Is ``extrinsic_hash`` still in the node's transaction pool?
 
-        ``True`` = alive (never resubmit), ``False`` = gone (safe to rebuild),
-        ``None`` = could not tell (treated as alive by callers)."""
+        ``True`` = alive (never resubmit), ``False`` = gone from the pool,
+        ``None`` = could not tell (treated as alive by callers). ``False``
+        alone is NOT enough to rebuild safely — the extrinsic may already have
+        been included (see ``_submit_call``'s block scan)."""
         try:
             pending = self._retry_rpc(
                 "author_pendingExtrinsics",
@@ -2373,6 +2439,11 @@ class SubstrateRPCClient:
                     extrinsic,
                     wait_for_inclusion=False,
                 ),
+                # Deterministic pool rejections (temporarily banned / priority
+                # too low / outdated) are NOT transport failures: let them
+                # propagate immediately so ``_submit_call`` can rebuild the
+                # extrinsic with a fresh nonce instead of burning RPC retries.
+                should_retry=_is_stale_connection_error,
             )
             if self._auto_seal:
                 self.seal_block()
@@ -2632,18 +2703,28 @@ class SubstrateRPCClient:
         Retrying on the SAME half-open socket would just time out (or re-raise)
         again; a fresh ``SubstrateInterface`` re-runs the handshake so the next
         ``_retry_rpc`` attempt has a live connection.
-        """
-        old = getattr(self, "_substrate", None)
-        if old is not None:
-            close = getattr(old, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:  # noqa: BLE001 - a dead socket may fail to close
-                    pass
-        self._substrate = self._connect_substrate()
 
-    def _retry_rpc(self, operation: str, invoke):
+        Serialized by ``_connection_lock`` so concurrent ``_retry_rpc`` callers
+        cannot close each other's freshly rebuilt socket (LOW-1).
+        """
+        with self._connection_lock:
+            old = getattr(self, "_substrate", None)
+            if old is not None:
+                close = getattr(old, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001 - a dead socket may fail to close
+                        pass
+            self._substrate = self._connect_substrate()
+
+    def _retry_rpc(
+        self,
+        operation: str,
+        invoke,
+        *,
+        should_retry: Callable[[BaseException], bool] | None = None,
+    ):
         attempt = 0
         delay = self._initial_backoff_seconds
         while True:
@@ -2653,6 +2734,12 @@ class SubstrateRPCClient:
                 if attempt >= self._max_retries:
                     raise
                 attempt += 1
+                # ``should_retry`` lets a caller exclude deterministic semantic
+                # failures from the retry loop (e.g. a pool rejection on the
+                # submit_extrinsic write path) — only transport-class errors
+                # are worth re-attempting there.
+                if should_retry is not None and not should_retry(exc):
+                    raise
                 # A stale/half-open websocket never heals on its own: rebuild the
                 # connection before retrying so the next attempt runs against a
                 # fresh socket instead of re-blocking on (or re-raising from) the
@@ -2928,9 +3015,13 @@ def _find_extrinsic_index(block_rpc: Any, extrinsic_hash: str) -> int | None:
 
 
 def _normalize_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:
+    # String hex handling is kept identical to ``_hash32_bytes``: a ``0x``
+    # prefix OR a bare 64-hex string decodes directly; anything else hashes.
     if isinstance(value, str):
         if value.startswith("0x"):
             raw = bytes.fromhex(value[2:])
+        elif all(c in "0123456789abcdef" for c in value.lower()) and len(value) == 64:
+            raw = bytes.fromhex(value)
         else:
             raw = hashlib.sha256(value.encode()).digest()
     else:
@@ -2943,10 +3034,10 @@ def _normalize_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:
 def _encode_vrf_output(value: Any) -> dict[str, Any]:
     """Encode a VRF pre-output+proof dict for on-chain submission.
 
-    Accepts either:
-      - A dict with 'pre_output' (hex str, 32 bytes) and 'proof' (hex str, 64 bytes)
-      - A legacy dict with 'output' and 'proof' (mapped best-effort for in-memory mode)
-      - A legacy raw 32-byte hex string (backwards compat for in-memory mode)
+    Strict: ``pre_output`` must be exactly 32 bytes and ``proof`` exactly
+    64 bytes (hex strings) — the on-chain ``VrfOutput`` layout. Mismatched
+    lengths raise rather than silently padding/truncating, so a corrupted
+    VRF proof can never slip through as a valid-looking zero-padded one.
     """
     if isinstance(value, dict) and "proof" in value:
         pre_output_hex = value.get("pre_output") or value.get("output")
@@ -2955,19 +3046,20 @@ def _encode_vrf_output(value: Any) -> dict[str, Any]:
         pre_output_bytes = bytes.fromhex(pre_output_hex)
         proof_bytes = bytes.fromhex(value["proof"])
         if len(pre_output_bytes) != 32:
-            pre_output_bytes = hashlib.sha256(pre_output_bytes).digest()
-        if len(proof_bytes) < 64:
-            proof_bytes = proof_bytes + b"\x00" * (64 - len(proof_bytes))
+            raise ValueError(
+                f"vrf_output pre_output must be exactly 32 bytes, got {len(pre_output_bytes)}"
+            )
+        if len(proof_bytes) != 64:
+            raise ValueError(
+                f"vrf_output proof must be exactly 64 bytes, got {len(proof_bytes)}"
+            )
         return {
             "pre_output": list(pre_output_bytes),
-            "proof": list(proof_bytes[:64]),
+            "proof": list(proof_bytes),
         }
-    # Legacy fallback: treat as raw VRF output, no proof
-    raw = _hex_or_hash32(value)
-    return {
-        "pre_output": raw,
-        "proof": [0] * 64,
-    }
+    raise ValueError(
+        "vrf_output must be a dict with a 32-byte 'pre_output' and a 64-byte 'proof'"
+    )
 
 
 def _hex_or_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:

@@ -25,12 +25,13 @@ without torch / grpc / substrate-interface — same policy as
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import threading
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Iterator
 
 __all__ = [
     "RECEIPT_DOMAIN",
@@ -62,6 +63,39 @@ SCOPE_OPENING = 1
 def blake2_256(data: bytes) -> bytes:
     """Substrate ``blake2_256``: blake2b with a 32-byte digest."""
     return hashlib.blake2b(data, digest_size=32).digest()
+
+
+@contextmanager
+def _exclusive_file_lock(path: str) -> Iterator[None]:
+    """Cross-process advisory lock (mirrors ``ops_report``'s lock pattern).
+
+    The receipts file is appended and compacted by the worker round loop AND
+    read by tooling in other processes; an ``fcntl.flock``/``msvcrt`` lock
+    serializes append + compact so a compact cannot interleave with another
+    process's append (MED-7)."""
+    with open(path, "a+b") as handle:
+        if os.name == "nt":  # pragma: no cover - platform-specific branch
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:  # pragma: no cover - exercised on Linux CI
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def receipt_digest(
@@ -178,8 +212,9 @@ class ReceiptStore:
 
     Receipts append to ``<directory>/receipts.jsonl``; when the file exceeds
     ``max_records`` entries it is compacted in place, keeping the newest
-    records. Thread-safe within one process (the worker submits chunks from
-    one round loop, but the store is also read by tooling).
+    records. Thread-safe within one process AND cross-process safe (an
+    ``fcntl``/``msvcrt`` lock serializes append + compact against tooling
+    reading the store from another process).
     """
 
     FILENAME = "receipts.jsonl"
@@ -197,13 +232,13 @@ class ReceiptStore:
         return os.path.join(self._directory, self.FILENAME)
 
     def append(self, receipt: Receipt) -> None:
-        with self._lock:
+        with self._lock, _exclusive_file_lock(self.path + ".lock"):
             with open(self.path, "a", encoding="utf-8") as handle:
                 handle.write(receipt.to_json() + "\n")
             self._compact_locked()
 
     def load(self) -> list[Receipt]:
-        with self._lock:
+        with self._lock, _exclusive_file_lock(self.path + ".lock"):
             return self._load_locked()
 
     def __len__(self) -> int:

@@ -34,7 +34,7 @@ import json
 import math
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from .da_checkpoint import RoundCheckpoint
 from .model_vector import VectorManifest, flatten_state, unflatten
@@ -120,6 +120,36 @@ def _require_torch() -> Any:
     return torch
 
 
+def _seeded_model_build(build: Callable[[], Any]) -> Any:
+    """Run a model builder under ``torch.manual_seed(0)`` WITHOUT disturbing
+    the process-global RNG.
+
+    The worker's trainers seed the global generator and draw the model init
+    from it (``nn.Linear`` / ``MnistCNN`` / PEFT LoRA-A all consume the global
+    RNG), so the verifier MUST replay that same global-RNG sequence to rebuild
+    the identical "deterministic init" the committed delta is added to. A
+    dedicated ``torch.Generator`` cannot drive ``nn.Linear``/PEFT init, so we
+    snapshot and restore the global state (CPU + CUDA) around the seed-0 draw
+    sequence instead — the global RNG is untouched once the builder returns
+    (MED-6)."""
+    torch = _require_torch()
+    rng_state = torch.get_rng_state()
+    cuda_states = None
+    if torch.cuda.is_available():
+        cuda_states = [
+            torch.cuda.get_rng_state(device)
+            for device in range(torch.cuda.device_count())
+        ]
+    try:
+        torch.manual_seed(0)
+        return build()
+    finally:
+        torch.set_rng_state(rng_state)
+        if cuda_states is not None:
+            for device, state in enumerate(cuda_states):
+                torch.cuda.set_rng_state(state, device)
+
+
 def _build_demo_eval_task(spec: ValidationSetSpec) -> _EvalTask:
     """Rebuild the demo regressor exactly as ``worker.build_demo_trainer``
     does (same ``torch.manual_seed(0)`` draw sequence with the default
@@ -130,20 +160,24 @@ def _build_demo_eval_task(spec: ValidationSetSpec) -> _EvalTask:
     import torch.nn as nn
 
     input_dim, output_dim, train_samples = 8, 1, 128
-    torch.manual_seed(0)
-    _ = torch.randn(train_samples, input_dim)  # training inputs (draw order)
-    true_weight = torch.randn(input_dim, output_dim)
-    _ = torch.randn(train_samples, output_dim)  # training label noise
 
-    class _DemoRegressor(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.linear = nn.Linear(input_dim, output_dim)
+    def _seeded() -> tuple[Any, Any]:
+        _ = torch.randn(train_samples, input_dim)  # training inputs (draw order)
+        true_weight = torch.randn(input_dim, output_dim)
+        _ = torch.randn(train_samples, output_dim)  # training label noise
 
-        def forward(self, input):  # noqa: A002 - trainer batch key
-            return self.linear(input)
+        class _DemoRegressor(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.linear = nn.Linear(input_dim, output_dim)
 
-    model = _DemoRegressor()  # init draws follow the data draws, as in worker
+            def forward(self, input):  # noqa: A002 - trainer batch key
+                return self.linear(input)
+
+        model = _DemoRegressor()  # init draws follow the data draws, as in worker
+        return true_weight, model
+
+    true_weight, model = _seeded_model_build(_seeded)
 
     generator = torch.Generator().manual_seed(int(spec.seed))
     x_val = torch.randn(int(spec.num_samples), input_dim, generator=generator)
@@ -174,8 +208,9 @@ def _build_mnist_eval_task(spec: ValidationSetSpec) -> _EvalTask:
 
     from .model_zoo import MnistCNN
 
-    torch.manual_seed(0)
-    model = MnistCNN()
+    # ``MnistCNN.__init__`` draws the whole init from the global RNG; run it
+    # under a saved/restored global state so the process RNG is untouched.
+    model = _seeded_model_build(MnistCNN)
 
     # Same prototypes as model_zoo.synthetic_mnist(seed=0) — its first draw.
     proto_generator = torch.Generator().manual_seed(0)
@@ -225,15 +260,19 @@ def _build_lora_eval_task(spec: ValidationSetSpec) -> _EvalTask:
     # evaluates against the exact same base weights.
     revision = params.get("revision") or None
 
-    torch.manual_seed(0)
-    model = transformers.AutoModelForCausalLM.from_pretrained(base, revision=revision)
-    lora_config = peft.LoraConfig(
-        task_type=peft.TaskType.CAUSAL_LM,
-        r=lora_r,
-        lora_alpha=lora_alpha,
-        lora_dropout=0.0,
-    )
-    model = peft.get_peft_model(model, lora_config)
+    def _seeded() -> Any:
+        model = transformers.AutoModelForCausalLM.from_pretrained(
+            base, revision=revision
+        )
+        lora_config = peft.LoraConfig(
+            task_type=peft.TaskType.CAUSAL_LM,
+            r=lora_r,
+            lora_alpha=lora_alpha,
+            lora_dropout=0.0,
+        )
+        return peft.get_peft_model(model, lora_config)
+
+    model = _seeded_model_build(_seeded)
     base_vector, manifest = flatten_trainable_state(model)
 
     # Same prototypes as model_zoo.synthetic_lm_batches(seed=0) — its

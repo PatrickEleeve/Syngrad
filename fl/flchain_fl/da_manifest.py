@@ -33,6 +33,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from .object_store import _SAFE_KEY_RE
+
 __all__ = [
     "MANIFEST_VERSION",
     "ENTRY_KINDS",
@@ -93,6 +95,14 @@ class DAEntry:
             raise ValueError(f"unknown DA entry kind: {self.kind}")
         if not isinstance(self.cid, str) or not self.cid:
             raise ValueError("DA entry cid must be a non-empty string")
+        # A cid is (re)used as an object-store key by consumers; constrain it
+        # with the same safe-key rule as the stores (LOW-6): no path
+        # separators/traversal (".."), safe charset.
+        if not _SAFE_KEY_RE.fullmatch(self.cid) or ".." in self.cid:
+            raise ValueError(
+                "DA entry cid must be a safe object key (no '..', no path "
+                f"separators): {self.cid!r}"
+            )
         if int(self.size) < 0:
             raise ValueError("DA entry size must be non-negative")
         digest = str(self.sha256).lower()
@@ -167,16 +177,25 @@ class DataAvailabilityManifest:
             raise ValueError("DA manifest must be a JSON object")
         if int(obj.get("version", -1)) != MANIFEST_VERSION:
             raise ValueError(f"unsupported DA manifest version: {obj.get('version')}")
-        entries = [
-            DAEntry(
-                kind=str(raw["kind"]),
-                cid=str(raw["cid"]),
-                size=int(raw["size"]),
-                sha256=str(raw["sha256"]),
-                replicas=[str(r) for r in raw.get("replicas", [])],
+        raw_entries = obj.get("entries")
+        if not isinstance(raw_entries, list):
+            raise ValueError("DA manifest 'entries' must be a JSON array")
+        entries: list[DAEntry] = []
+        for raw in raw_entries:
+            if not isinstance(raw, dict):
+                raise ValueError("DA manifest entries must be JSON objects")
+            replicas = raw.get("replicas")
+            if replicas is not None and not isinstance(replicas, list):
+                raise ValueError("DA entry 'replicas' must be a JSON array")
+            entries.append(
+                DAEntry(
+                    kind=str(raw["kind"]),
+                    cid=str(raw["cid"]),
+                    size=int(raw["size"]),
+                    sha256=str(raw["sha256"]),
+                    replicas=[str(r) for r in replicas] if replicas else [],
+                )
             )
-            for raw in obj.get("entries", [])
-        ]
         manifest = cls(
             task_id=int(obj["task_id"]),
             round_id=int(obj["round_id"]),
