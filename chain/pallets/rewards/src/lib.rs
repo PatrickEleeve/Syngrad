@@ -241,6 +241,16 @@ pub mod pallet {
     #[pallet::pallet]
     pub struct Pallet<T>(_);
 
+    /// Internal reward ledger, credited only by epoch settlement (and root
+    /// `fund_account`) and debited by slashing.
+    ///
+    /// DESIGN NOTE (LOW-8): there is currently NO in-chain extrinsic that
+    /// redeems this balance into a spendable free balance — the redemption
+    /// path lives outside this crate (off-chain bridge / payout layer;
+    /// **needs confirmation**). The ledger is the chain's authoritative
+    /// rewards claim, kept in the rewards pallet rather than the balances
+    /// pallet so slashing can claw it back atomically; adding a minimal
+    /// permissionless `claim_rewards` extrinsic is deferred follow-up work.
     #[pallet::storage]
     #[pallet::getter(fn reward_balances)]
     pub type RewardBalances<T: Config> =
@@ -251,6 +261,11 @@ pub mod pallet {
     pub type ReputationScores<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
+    /// Cumulative number of slashes ever applied to an account. Kept for
+    /// telemetry/dashboards; the applied-fraction ESCALATION uses a windowed
+    /// count of RECENT slashes from [`SlashHistory`] instead (see
+    /// `recent_slash_offences`), so a clean period resets the multiplier
+    /// rather than escalating to the 80% cap forever (LOW-7).
     #[pallet::storage]
     #[pallet::getter(fn slash_count)]
     pub type SlashCount<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
@@ -346,6 +361,29 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// Per-(epoch, worker) marker that the AuditFailure penalty has already
+    /// been applied for this epoch — either by the settlement flag gate or by
+    /// the late-audit path in `FlPowObserver::on_audit_resolved`.
+    ///
+    /// Kept separate from [`EpochAuditFailures`] because that flag is removed
+    /// together with the rest of the epoch worker state once a worker is
+    /// slashed; this marker deliberately SURVIVES `remove_epoch_worker_state`
+    /// so a batch of late audit verdicts for the same (epoch, worker) cannot
+    /// stack slashes (MED-3). The per-epoch key bounds the accumulation: it is
+    /// written once per slashed (epoch, worker), the same footprint as
+    /// `SettledEpochs` / `EpochSketchChainVerified`.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_audit_failure_slashed)]
+    pub type EpochAuditFailureSlashed<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        Blake2_128Concat,
+        T::AccountId,
+        bool,
+        ValueQuery,
+    >;
+
     /// Resolved audit tallies `(passed, failed)` per (epoch, worker),
     /// fed by fl-pow's `on_audit_resolved` observer notifications (spec 14).
     /// Folded into the ContributionWeight audit pass-rate multiplier at
@@ -363,9 +401,11 @@ pub mod pallet {
     >;
 
     /// Maximum distinct V2 tasks tracked per (epoch, worker). Assignment is
-    /// bounded per task and epochs are short, so this is generous; if a
-    /// worker somehow exceeds it, further tasks are not tracked (and thus
-    /// not round-gated) but the sketch-status gate still applies.
+    /// bounded per task and epochs are short, so this is generous. Exceeding
+    /// it is an intentional boundary: the extra tasks are not tracked (and
+    /// thus not round-gated), but [`EpochSketchTasksOverflow`] is set so
+    /// settlement refuses to pay the whole contribution — a V2 contribution
+    /// with an unverifiable round gate must not settle (LOW-5).
     pub type MaxSketchTasksPerEpochWorker = frame_support::traits::ConstU32<16>;
 
     /// V2 (sketch-profile) tasks a worker contributed verified commitments to
@@ -382,6 +422,25 @@ pub mod pallet {
         Blake2_128Concat,
         T::AccountId,
         BoundedVec<flchain_task_registry::TaskId, MaxSketchTasksPerEpochWorker>,
+        ValueQuery,
+    >;
+
+    /// Overflow marker: set when a worker's distinct V2 sketch tasks for an
+    /// epoch exceeded [`MaxSketchTasksPerEpochWorker`] (the `BoundedVec`
+    /// rejected an extra task id). That worker then has a sketch task whose
+    /// aggregation-round finalization is NOT tracked, so the round-finalized
+    /// gate in `v2_sketch_slash_reason` can no longer be satisfied for the
+    /// whole contribution — settlement treats it like a missing sketch
+    /// opening rather than silently settling unverifiable work (LOW-5).
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_sketch_tasks_overflow)]
+    pub type EpochSketchTasksOverflow<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        Blake2_128Concat,
+        T::AccountId,
+        bool,
         ValueQuery,
     >;
 
@@ -507,6 +566,20 @@ pub mod pallet {
         /// This extrinsic remains only for legacy V2.0 tasks (commitments
         /// without vector metadata) and will be removed with V2.0 support
         /// (see docs/COMPAT.md).
+        ///
+        /// OWNERSHIP CONSTRAINT (MED-4): this report is not scoped to a task,
+        /// so it cannot bind a reported (epoch, worker) to the reporting
+        /// aggregator's own round. A bonded aggregator must therefore report
+        /// only workers whose epoch it actually aggregated — a false
+        /// `SketchMismatch`/`PayloadInconsistency` report that slashes an
+        /// innocent worker is aggregator misbehaviour, accounted for NOT here
+        /// but by the aggregation pallet's independent leader-slashing
+        /// (wrong-aggregate / conflicting-proposal / selective-omission /
+        /// withholding) and by the task-registry aggregator bond. For V2.1
+        /// rounds this hole is closed outright: the chain verifies and writes
+        /// `Verified` itself, and the [`Error::SketchStatusChainVerified`]
+        /// gate below prevents this legacy path from downgrading a
+        /// chain-verified worker.
         #[pallet::call_index(9)]
         #[pallet::weight(Weight::from_parts(30_000_000, 0))]
         pub fn record_epoch_sketch_status(
@@ -563,13 +636,42 @@ pub mod pallet {
         }
     }
 
+    /// Slash-escalation window in epochs (LOW-7): only slashes recorded
+    /// within this many epochs of the current one count toward `apply_slash`'s
+    /// prior-offence multiplier. A worker's escalation resets after a clean
+    /// period instead of climbing to the 80% cap and staying there forever.
+    const SLASH_ESCALATION_WINDOW_EPOCHS: u32 = 10;
+
     impl<T: Config> Pallet<T> {
         pub fn balance_of(account: &T::AccountId) -> u128 {
             RewardBalances::<T>::get(account)
         }
 
         pub fn reputation_of(account: &T::AccountId) -> u32 {
-            ReputationScores::<T>::get(account).max(DEFAULT_REPUTATION)
+            // Raw stored value. DEFAULT_REPUTATION is only the initial value
+            // for first-time accounts; a slashed worker's score is allowed to
+            // sit far below it. The old `.max(DEFAULT_REPUTATION)` floor made
+            // every slash below 7_000 a no-op on read, cancelling the penalty
+            // (HIGH-2).
+            if ReputationScores::<T>::contains_key(account) {
+                ReputationScores::<T>::get(account)
+            } else {
+                DEFAULT_REPUTATION
+            }
+        }
+
+        /// Number of slashes recorded in the last
+        /// [`SLASH_ESCALATION_WINDOW_EPOCHS`] epochs ending at `now_epoch`,
+        /// used to escalate the applied slash fraction. Windowed so a worker's
+        /// multiplier resets after a clean period (LOW-7); the unbounded
+        /// cumulative [`SlashCount`] stays for telemetry only.
+        pub(crate) fn recent_slash_offences(account: &T::AccountId, now_epoch: u32) -> u32 {
+            Self::slash_history(account)
+                .iter()
+                .filter(|record| {
+                    now_epoch.saturating_sub(record.epoch) <= SLASH_ESCALATION_WINDOW_EPOCHS
+                })
+                .count() as u32
         }
 
         pub(crate) fn slash_account_for_reason(
@@ -577,11 +679,11 @@ pub mod pallet {
             reason: SlashReason,
             epoch: u32,
         ) {
-            let prior_offences = Self::slash_count(&account);
+            let prior_offences = Self::recent_slash_offences(&account, epoch);
             let current_balance = Self::reward_balances(&account);
             let outcome = apply_slash(current_balance, &reason, prior_offences);
             RewardBalances::<T>::insert(&account, outcome.remaining_balance);
-            SlashCount::<T>::insert(&account, prior_offences.saturating_add(1));
+            SlashCount::<T>::insert(&account, Self::slash_count(&account).saturating_add(1));
 
             // Slash the reserved on-chain worker bond by the same fraction, so a
             // worker with zero internal reward balance still faces a real
@@ -607,7 +709,10 @@ pub mod pallet {
                 }
             }
 
-            let current_reputation = Self::reputation_scores(&account).max(DEFAULT_REPUTATION);
+            // HIGH-2: read the RAW stored score — no `.max(DEFAULT_REPUTATION)`
+            // floor, or every slash below 7_000 would be cancelled on the next
+            // update. `saturating_sub` floors the result at 0.
+            let current_reputation = Self::reputation_scores(&account);
             let updated_reputation = current_reputation.saturating_sub(reason.reputation_penalty());
             ReputationScores::<T>::insert(&account, updated_reputation);
 
@@ -685,8 +790,12 @@ pub mod pallet {
             EpochAuditStats::<T>::remove(epoch, account);
             EpochSketchStatus::<T>::remove(epoch, account);
             EpochSketchTasks::<T>::remove(epoch, account);
+            EpochSketchTasksOverflow::<T>::remove(epoch, account);
             EpochContributions::<T>::remove(epoch, account);
             EpochWorkerCommitments::<T>::remove(epoch, account);
+            // Deliberately NOT removed: `EpochAuditFailureSlashed` must survive
+            // so a later late-audit verdict for this (epoch, worker) cannot
+            // slash again (MED-3).
         }
 
         /// Settle rewards for the previous epoch.
@@ -735,6 +844,10 @@ pub mod pallet {
             for contribution in contributions.into_iter() {
                 let account = contribution.account.clone();
                 if EpochAuditFailures::<T>::get(prev_epoch, &account) {
+                    // MED-3 idempotency marker: set BEFORE the slash so a later
+                    // late audit verdict for this same (epoch, worker) cannot
+                    // stack another penalty.
+                    EpochAuditFailureSlashed::<T>::insert(prev_epoch, &account, true);
                     Self::slash_account_for_reason(
                         account.clone(),
                         SlashReason::AuditFailure,
@@ -846,12 +959,16 @@ pub mod pallet {
 
             let mut num_recipients = 0u32;
             for (account, weight) in weights.into_iter() {
-                if !eligible_contributions
+                let Some(entry) = eligible_contributions
                     .iter()
-                    .any(|entry| entry.account == account)
-                {
+                    .find(|entry| entry.account == account)
+                else {
                     continue;
-                }
+                };
+
+                // This worker's OWN quality factor in bps (0..=10_000),
+                // independent of whoever else settles in the same batch.
+                let quality = quality_factor_bps(entry, max_delta_milli);
 
                 let weight_parts: u32 = weight.deconstruct();
                 let mut reward = total_reward_pool
@@ -864,30 +981,28 @@ pub mod pallet {
                 // batching was the caller's choice. The cap depends only on
                 // the worker's own record, making split batches never more
                 // profitable than the honest full-batch settlement.
-                if let Some(entry) = eligible_contributions
-                    .iter()
-                    .find(|entry| entry.account == account)
-                {
-                    let quality = quality_factor_bps(entry, max_delta_milli) as u128;
-                    let solo_cap = T::BaseRewardPerCommitment::get()
-                        .saturating_mul(entry.commitment_count as u128)
-                        .saturating_mul(quality)
-                        .saturating_div(10_000);
-                    reward = reward.min(solo_cap);
-                }
+                let solo_cap = T::BaseRewardPerCommitment::get()
+                    .saturating_mul(entry.commitment_count as u128)
+                    .saturating_mul(quality as u128)
+                    .saturating_div(10_000);
+                reward = reward.min(solo_cap);
 
                 RewardBalances::<T>::mutate(&account, |balance| {
                     *balance = balance.saturating_add(reward);
                 });
 
-                // `weight_parts` is Perbill PARTS (0..1_000_000_000) but
-                // `update_reputation` scores on the MAX_REPUTATION (10_000
-                // bps) scale and clamps its input — feeding parts straight
-                // in saturated the score for every contributor above
-                // 0.001%, so reputation carried no signal at all. Convert
-                // parts -> bps (1e9 -> 1e4) first.
-                let contribution_score = weight_parts / 100_000;
-                let current = Self::reputation_scores(&account).max(DEFAULT_REPUTATION);
+                // Reputation is driven by the worker's OWN quality factor
+                // (bps, same 10_000 scale as MAX_REPUTATION), NOT by the
+                // batch-normalized ContributionWeight: `weight_parts` is
+                // 1_000_000_000 for a singleton batch but 1/8 of that inside
+                // an 8-worker batch, so feeding it to `update_reputation`
+                // would let the permissionless settlement caller choose every
+                // worker's reputation by picking the batch size (HIGH-1).
+                // Quality is batch-size independent, so splitting or merging
+                // settlement batches yields identical reputation increments.
+                // The raw stored score is read without a DEFAULT floor (HIGH-2).
+                let contribution_score = quality.min(MAX_REPUTATION);
+                let current = Self::reputation_scores(&account);
                 let updated = update_reputation(current, contribution_score, false);
                 ReputationScores::<T>::insert(&account, updated.min(MAX_REPUTATION));
 
@@ -899,6 +1014,7 @@ pub mod pallet {
                 EpochContributions::<T>::remove(prev_epoch, &account);
                 EpochWorkerCommitments::<T>::remove(prev_epoch, &account);
                 EpochSketchTasks::<T>::remove(prev_epoch, &account);
+                EpochSketchTasksOverflow::<T>::remove(prev_epoch, &account);
                 EpochSketchStatus::<T>::remove(prev_epoch, &account);
                 EpochAuditStats::<T>::remove(prev_epoch, &account);
                 num_recipients = num_recipients.saturating_add(1);
@@ -947,7 +1063,7 @@ pub mod pallet {
 
         fn v2_sketch_slash_reason(epoch: u32, account: &T::AccountId) -> Option<SlashReason> {
             let sketch_tasks = EpochSketchTasks::<T>::get(epoch, account);
-            if sketch_tasks.is_empty() {
+            if sketch_tasks.is_empty() && !EpochSketchTasksOverflow::<T>::get(epoch, account) {
                 return None;
             }
 
@@ -955,10 +1071,14 @@ pub mod pallet {
             // contribution must not settle for an epoch whose aggregation
             // round never reached `Finalized`. An unfinalized round means
             // there is no accountable on-chain aggregate for the epoch, so
-            // treat it exactly like a missing sketch verification.
-            if !sketch_tasks
-                .iter()
-                .all(|task_id| T::RoundFinalized::is_finalized(*task_id, epoch))
+            // treat it exactly like a missing sketch verification. An
+            // overflowed sketch-task list means at least one sketch task's
+            // round state is untracked — the gate is unverifiable, so the
+            // same result applies (LOW-5).
+            if EpochSketchTasksOverflow::<T>::get(epoch, account)
+                || !sketch_tasks
+                    .iter()
+                    .all(|task_id| T::RoundFinalized::is_finalized(*task_id, epoch))
             {
                 return Some(SlashReason::MissingSketchOpening);
             }
@@ -1001,6 +1121,14 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         num_steps: u32,
         requires_sketch: bool,
     ) {
+        // LOW-6 / spec 23: a commitment for an epoch that already finished
+        // settling can never be paid (the pool for it is gone), so neither
+        // record it nor draw task escrow for it — drawing would burn escrow
+        // with no possible recipient.
+        if pallet::SettledEpochs::<T>::get(epoch) {
+            return;
+        }
+
         // fl-pow guarantees uniqueness per (worker, task, epoch, shard), so
         // each call may count one unit of shard coverage; duplicates cannot
         // inflate contributions.
@@ -1026,9 +1154,12 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
             pallet::EpochSketchTasks::<T>::mutate(epoch, worker, |tasks| {
                 if !tasks.contains(&task_id) {
                     // On overflow (>16 distinct V2 tasks per worker-epoch) the
-                    // extra task is not round-gated; the sketch-status gate
-                    // still applies to the whole contribution.
-                    let _ = tasks.try_push(task_id);
+                    // extra task cannot be tracked, so its round-finalized gate
+                    // is unverifiable; mark the overflow so settlement refuses
+                    // to settle the whole contribution (LOW-5).
+                    if tasks.try_push(task_id).is_err() {
+                        pallet::EpochSketchTasksOverflow::<T>::insert(epoch, worker, true);
+                    }
                 }
             });
         }
@@ -1077,8 +1208,20 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
             // unclaimed reward ledger, the reserved bond and reputation are
             // all still reachable.
             if !pallet::EpochContributions::<T>::contains_key(epoch, worker) {
-                Self::slash_account_for_reason(worker.clone(), SlashReason::AuditFailure, epoch);
-                Self::remove_epoch_worker_state(epoch, worker);
+                // MED-3: the per-(epoch, worker) marker makes this path
+                // idempotent — the failure was already penalised either at
+                // settlement (the flag gate above) or by an earlier late
+                // verdict, so a batch of late audit failures cannot stack
+                // slashes.
+                if !pallet::EpochAuditFailureSlashed::<T>::get(epoch, worker) {
+                    pallet::EpochAuditFailureSlashed::<T>::insert(epoch, worker, true);
+                    Self::slash_account_for_reason(
+                        worker.clone(),
+                        SlashReason::AuditFailure,
+                        epoch,
+                    );
+                    Self::remove_epoch_worker_state(epoch, worker);
+                }
             }
         }
     }

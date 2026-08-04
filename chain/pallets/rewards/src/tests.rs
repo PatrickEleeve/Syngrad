@@ -50,6 +50,7 @@ impl pallet_task_registry::Config for Test {
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
+    type MaxActiveTasks = ConstU32<64>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
@@ -105,6 +106,9 @@ impl pallet_fl_pow::Config for Test {
     type AuditProbability = AuditProbability;
     type MaxNormDeviationMultiplier = MaxNormDeviationMultiplier;
     type MinDpSigmaQuantized = ConstU64<0>;
+    type MaxDpSigmaQuantized = ConstU64<5_000_000>;
+    type MaxSamplesPerRound = ConstU32<1_000_000>;
+    type MaxVectorLen = ConstU32<2_000_000_000>;
     type AllowInsecureDemoParams = ConstBool<true>;
     type WeightInfo = ();
     type AuditEntropyDelayBlocks = ConstU32<1>;
@@ -541,6 +545,160 @@ fn late_audit_failure_slashes_after_the_epoch_already_settled() {
         // An audit that resolves BEFORE settlement keeps the old path: the
         // flag is set and settlement does the slashing (no double penalty).
         assert_eq!(Rewards::slash_count(7), 1);
+    });
+}
+
+#[test]
+fn late_audit_failure_does_not_stack_slashes_within_an_epoch() {
+    // MED-3 regression: the late-audit path must be idempotent per
+    // (epoch, worker). After the contribution is gone, each additional audit
+    // failure for the same epoch must not slash again.
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::slash_count(7), 0);
+
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+
+        assert_eq!(Rewards::slash_count(7), 1);
+    });
+}
+
+#[test]
+fn audit_failure_before_and_after_settlement_does_not_double_slash() {
+    // MED-3 regression: a failure that resolves BEFORE settlement is slashed
+    // by the flag gate; a second verdict that lands AFTER settlement (when the
+    // contribution is already gone) must not slash again.
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+
+        // Fails BEFORE settlement: the flag is set, settlement does the slash.
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(Rewards::reward_balances(7), 9_000);
+
+        // A second verdict lands AFTER settlement: must not slash again.
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(Rewards::reward_balances(7), 9_000);
+    });
+}
+
+#[test]
+fn reputation_is_batch_size_independent() {
+    // HIGH-1 regression: reputation must not depend on how the permissionless
+    // settlement caller batches the epoch — the same worker must reach the
+    // same reputation whether settled in a full batch or one at a time.
+    let rep_together = new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 10, 0, 256, 90, false);
+        note_commitment(task, 1, 20, 1, 128, 60, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        Rewards::reputation_scores(10)
+    });
+
+    let rep_alone = new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 10, 0, 256, 90, false);
+        note_commitment(task, 1, 20, 1, 128, 60, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            1,
+        ));
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            1,
+        ));
+        Rewards::reputation_scores(10)
+    });
+
+    assert_eq!(
+        rep_alone, rep_together,
+        "reputation must not depend on settlement batch size"
+    );
+}
+
+#[test]
+fn commitment_for_settled_epoch_does_not_draw_escrow_or_record() {
+    // LOW-6 regression: a verified commitment that lands after its epoch
+    // finished settling can never be paid (the pool is gone). It must not
+    // record a contribution nor draw task escrow, which would burn funding
+    // with no possible recipient.
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 10, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert!(Rewards::settled_epoch(1));
+        let escrow_after = TaskRegistry::task_reward_escrow(task);
+
+        // A late-verifying commitment for the now-settled epoch.
+        note_commitment(task, 1, 20, 1, 256, 90, false);
+
+        assert!(Rewards::epoch_contributions(1, 20).is_none());
+        assert_eq!(Rewards::epoch_reward_pool(1), 0);
+        assert_eq!(TaskRegistry::task_reward_escrow(task), escrow_after);
+    });
+}
+
+#[test]
+fn overflow_of_sketch_tasks_marks_contribution_unsettleable() {
+    // LOW-5 regression: when a worker's distinct V2 sketch tasks exceed
+    // MaxSketchTasksPerEpochWorker (16), the overflow must be recorded and
+    // the whole contribution refused at settlement — otherwise an untracked
+    // sketch task's round-finalized gate could be silently skipped.
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        // 17 distinct V2 tasks in one epoch: 16 tracked + 1 overflowed.
+        // Small per-task budget so 17 tasks fit within CREATOR's genesis
+        // balance.
+        let mut tasks = Vec::new();
+        for _ in 0..17 {
+            tasks.push(create_funded_task(10_000));
+        }
+        for task in &tasks {
+            note_commitment(*task, 1, 7, 0, 256, 90, true);
+        }
+
+        assert_eq!(Rewards::epoch_sketch_tasks(1, 7).len(), 16);
+        assert!(Rewards::epoch_sketch_tasks_overflow(1, 7));
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(
+            Rewards::slash_history(7)[0].reason,
+            SlashReason::MissingSketchOpening
+        );
+        assert_eq!(Rewards::reward_balances(7), 9_000);
     });
 }
 
@@ -1082,6 +1240,7 @@ fn settle_epoch_rewards_updates_reputation() {
         assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 10, 0));
 
         let initial_rep = Rewards::reputation_scores(10);
+        assert_eq!(initial_rep, DEFAULT_REPUTATION);
 
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 10, 0, 128, 60, false);
@@ -1092,9 +1251,18 @@ fn settle_epoch_rewards_updates_reputation() {
             8,
         ));
 
-        // Reputation should have been updated (increased or at least maintained).
+        // HIGH-1/HIGH-2: reputation now follows the worker's OWN quality
+        // factor (batch-size independent) and is no longer floored at
+        // DEFAULT_REPUTATION. This worker is unregistered in the task
+        // registry, so it settles with the default reliability (5_000 in the
+        // mock) and no audits; its quality factor is
+        //   (1 + 0)/(1 + 0 + 0) * (5_000 + 5_000/2) * 10_000 / best
+        //     = 75_000_000 / (1 * 10_000 * 16_000)
+        //     = 4_687 bps,
+        // and the blended update is (7_000*7 + 4_687*3)/10 = 6_306.
         let updated_rep = Rewards::reputation_scores(10);
-        assert!(updated_rep >= initial_rep);
+        assert_eq!(updated_rep, 6_306);
+        assert!(updated_rep < DEFAULT_REPUTATION);
     });
 }
 
