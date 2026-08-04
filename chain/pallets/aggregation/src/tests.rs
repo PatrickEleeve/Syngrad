@@ -43,6 +43,7 @@ impl pallet_task_registry::Config for Test {
     type MaxModelNameLen = ConstU32<32>;
     type MaxCrtPrimes = ConstU32<8>;
     type MaxAssignmentsPerTask = ConstU32<8>;
+    type MaxActiveTasks = ConstU32<8>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
@@ -171,6 +172,33 @@ fn clear_mock_commitments() {
     SKETCH_VERIFIED.with(|cell| cell.borrow_mut().clear());
 }
 
+/// Ensure a synthetic legacy V2.0 commitment (no vector metadata) exists for
+/// `shard` of the task's current epoch, so the legacy skip path
+/// (`propose_aggregate` from `SeedFinalized`) has a non-empty participant set
+/// (MED-1: a shard with zero verified commitments must not finalize an empty
+/// round). No-op when the test already registered a commitment for that
+/// (task, epoch, shard) — the V2.1 tests are untouched.
+fn ensure_legacy_commitment(task_id: u64, shard: u16) {
+    let epoch = TaskRegistry::tasks(task_id).unwrap().epoch;
+    let registered = V2_COMMITMENTS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|(t, e, info)| *t == task_id && *e == epoch && info.shard_index == shard)
+    });
+    if !registered {
+        register_v2_commitment(
+            task_id,
+            epoch,
+            crate::V2CommitmentInfo {
+                worker: 1,
+                shard_index: shard,
+                update_root: [1u8; 32],
+                vector_len: None,
+            },
+        );
+    }
+}
+
 fn sketch_verified_log() -> Vec<(u32, u64)> {
     SKETCH_VERIFIED.with(|cell| cell.borrow().clone())
 }
@@ -187,8 +215,8 @@ fn v2_sketch_config() -> SketchConfig {
     SketchConfig {
         quantization_bits: 24,
         max_l2_norm_quantized: 10 * (1u128 << 24),
-        sketch_dim: 128,
-        opened_coords_per_round: 128,
+        sketch_dim: FIXTURE_SKETCH_DIM as u32,
+        opened_coords_per_round: FIXTURE_SKETCH_DIM as u32,
         params_id: [7u8; 32],
         min_worker_stake: 1_000,
     }
@@ -282,6 +310,7 @@ fn other_aggregator(leader: u64) -> u64 {
 
 /// Drive the current attempt from Open all the way to Finalized.
 fn run_round_to_finalized(task_id: u64) {
+    ensure_legacy_commitment(task_id, 0);
     let leader = current_leader(task_id);
     assert_ok!(Aggregation::close_commits(
         RuntimeOrigin::signed(leader),
@@ -489,6 +518,7 @@ fn full_happy_path_finalizes_checkpoint_and_advances_epoch() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
         let epoch_before = TaskRegistry::tasks(task).expect("task").epoch;
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -594,6 +624,7 @@ fn illegal_and_duplicate_transitions_are_rejected() {
             RuntimeOrigin::signed(ANYONE),
             task
         ));
+        ensure_legacy_commitment(task, 0);
         let leader = current_leader(task);
 
         // Skipping forward is rejected.
@@ -691,6 +722,7 @@ fn oversized_checkpoint_cid_is_rejected() {
             RuntimeOrigin::signed(leader),
             task
         ));
+        ensure_legacy_commitment(task, 0);
         assert_noop!(
             Aggregation::propose_aggregate(
                 RuntimeOrigin::signed(leader),
@@ -766,6 +798,7 @@ fn finalize_unattested_is_gated_by_chain_flag() {
             RuntimeOrigin::signed(leader),
             task
         ));
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::propose_aggregate(
             RuntimeOrigin::signed(leader),
             task,
@@ -1349,13 +1382,32 @@ fn merkle_proof_for(values: &[i128], salts: &[Vec<u8>], index: usize) -> Vec<[u8
     proof
 }
 
+/// The fixture sketch dimension (matches `v2_sketch_config().sketch_dim`).
+/// The pallet rejects `vector_len < sketch_dim` (HIGH-1), so every committed
+/// test vector must be at least this long.
+const FIXTURE_SKETCH_DIM: usize = 128;
+
 struct WorkerVector {
     values: Vec<i128>,
     salts: Vec<Vec<u8>>,
     root: [u8; 32],
 }
 
+/// Pad a short value list to `FIXTURE_SKETCH_DIM` by cycling it, so every
+/// committed vector is at least as long as the task's `sketch_dim` (the
+/// pallet rejects `vector_len < sketch_dim` since HIGH-1). The derived
+/// coordinates cover all indices, so the per-coordinate pattern of the short
+/// list is preserved exactly — tests keep their original semantics.
+fn sketch_len_values(values: &[i128]) -> Vec<i128> {
+    let mut out = Vec::with_capacity(FIXTURE_SKETCH_DIM);
+    for i in 0..FIXTURE_SKETCH_DIM {
+        out.push(values[i % values.len()]);
+    }
+    out
+}
+
 fn worker_vector(values: Vec<i128>, salt_seed: u8) -> WorkerVector {
+    let values = sketch_len_values(&values);
     let salts: Vec<Vec<u8>> = (0..values.len())
         .map(|index| vec![salt_seed, index as u8, 0xA5, 0x5A])
         .collect();
@@ -1382,8 +1434,14 @@ fn round_coords(task_id: u64, vector_len: u64) -> Vec<binding::SignedCoordinate>
     let seed = state.seed.expect("seed finalized");
     let ctx = Aggregation::round_context(task_id, 0).expect("ctx");
     let opening_seed = binding::derive_opening_seed(&seed, &ctx.hash());
-    // sketch_dim = 128 in the fixture config; count = min(128, vector_len).
-    binding::derive_signed_coordinates(&opening_seed, vector_len, 128).expect("coords")
+    // count = min(FIXTURE_SKETCH_DIM, vector_len); every committed test
+    // vector is padded to FIXTURE_SKETCH_DIM, so this is FIXTURE_SKETCH_DIM.
+    binding::derive_signed_coordinates(
+        &opening_seed,
+        vector_len,
+        FIXTURE_SKETCH_DIM as u32,
+    )
+    .expect("coords")
 }
 
 fn openings_for(task_id: u64, wv: &WorkerVector) -> Vec<CoordinateOpeningOf<Test>> {
@@ -2030,6 +2088,7 @@ fn v21_sketch_mismatch_challenges_attempt_and_recovers() {
 /// Drive the current attempt from `Open` to `Attesting` (legacy V2.0 skip:
 /// no verified commitments registered) and return (leader, proposal_hash).
 fn run_round_to_attesting(task_id: u64) -> (u64, [u8; 32]) {
+    ensure_legacy_commitment(task_id, 0);
     let leader = current_leader(task_id);
     assert_ok!(Aggregation::close_commits(
         RuntimeOrigin::signed(leader),
@@ -2910,6 +2969,7 @@ fn shard_leader(task_id: u64, shard: u16) -> u64 {
 /// Drive shard `shard`'s current attempt from Open to Attesting via the
 /// legacy V2.0 skip (no commitments registered for the shard).
 fn run_shard_round_to_attesting(task_id: u64, shard: u16) {
+    ensure_legacy_commitment(task_id, shard);
     let leader = shard_leader(task_id, shard);
     assert_ok!(Aggregation::close_commits_shard(
         RuntimeOrigin::signed(leader),
@@ -3256,17 +3316,22 @@ fn shard_rounds_scope_participants_to_their_shard() {
             ),
             crate::Error::<Test>::OpeningsRequired,
         );
-        // … while shard 0 (no shard-0 commitments) may still use it.
-        assert_ok!(Aggregation::propose_aggregate_shard(
-            RuntimeOrigin::signed(leader0),
-            task,
-            0,
-            [1u8; 32],
-            [2u8; 32],
-            [3u8; 32],
-            b"bafy".to_vec(),
-            [4u8; 32],
-        ));
+        // … while shard 0, which has NO shard-0 commitments at all, cannot
+        // use the legacy skip either (MED-1: an empty round must not
+        // finalize and write an arbitrary checkpoint).
+        assert_noop!(
+            Aggregation::propose_aggregate_shard(
+                RuntimeOrigin::signed(leader0),
+                task,
+                0,
+                [1u8; 32],
+                [2u8; 32],
+                [3u8; 32],
+                b"bafy".to_vec(),
+                [4u8; 32],
+            ),
+            crate::Error::<Test>::OpeningsRequired,
+        );
     });
 }
 
