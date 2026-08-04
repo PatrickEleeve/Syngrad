@@ -40,6 +40,11 @@ pub enum TaskStatus {
     Pending,
     Assigned,
     Completed,
+    /// NOTE(MED-6): reserved for a future cancel extrinsic — there is no
+    /// write point today, so a task can never actually reach this state.
+    /// Cancellation with an escrow refund is deliberately NOT implemented:
+    /// rewards are drawn from the creator's `TASK_RESERVE_ID` reserve by
+    /// burning it, so no refund path exists by design (see `draw_task_reward`).
     Cancelled,
 }
 

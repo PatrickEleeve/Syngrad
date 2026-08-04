@@ -43,6 +43,7 @@ impl crate::Config for Test {
     type MaxModelNameLen = ConstU32<32>;
     type MaxCrtPrimes = ConstU32<8>;
     type MaxAssignmentsPerTask = ConstU32<8>;
+    type MaxActiveTasks = ConstU32<8>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = frame_support::traits::ConstBool<true>;
     type Currency = Balances;
@@ -323,6 +324,15 @@ fn self_reported_reliability_does_not_boost_scheduler_score() {
 #[test]
 fn pallet_completes_task() {
     new_test_ext().execute_with(|| {
+        // MED-3: only an Assigned task is completeable, so register a worker
+        // and assign before completing.
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
             CreateTaskParams {
@@ -342,10 +352,156 @@ fn pallet_completes_task() {
             BUDGET,
         ));
 
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
         assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::root(), 0));
         assert_eq!(
             TaskRegistry::tasks(0).expect("task exists").status,
             TaskStatus::Completed
+        );
+    });
+}
+
+#[test]
+fn assign_task_rejects_already_assigned_tasks() {
+    // HIGH-1: a task may be assigned exactly once — re-assigning an Assigned
+    // task would overwrite its live schedule.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_noop!(
+            TaskRegistry::assign_task(RuntimeOrigin::root(), 0),
+            crate::Error::<Test>::TaskNotAssignable
+        );
+    });
+}
+
+#[test]
+fn complete_task_requires_assigned_state() {
+    // MED-3: a Pending task (never scheduled) and a Completed task (already
+    // done) cannot be completed.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+
+        // Pending -> not completeable.
+        assert_noop!(
+            TaskRegistry::complete_task(RuntimeOrigin::root(), 0),
+            crate::Error::<Test>::TaskNotAssignable
+        );
+
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::root(), 0));
+
+        // Completed -> TaskAlreadyCompleted (and per-task index storage is
+        // released by HIGH-2).
+        assert_noop!(
+            TaskRegistry::complete_task(RuntimeOrigin::root(), 0),
+            crate::Error::<Test>::TaskAlreadyCompleted
+        );
+        assert!(TaskRegistry::task_assignments(0).is_empty());
+        assert!(TaskRegistry::task_creators(0).is_none());
+        assert_eq!(TaskRegistry::task_reward_escrow(0), 0);
+        assert_eq!(TaskRegistry::active_task_count(), 0);
+    });
+}
+
+#[test]
+fn complete_task_releases_per_task_storage_and_frees_a_slot() {
+    // HIGH-2: completed tasks are cleaned up, so the active-task counter
+    // decrements and the freed slot can be reused.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+        for _ in 0..8 {
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(1),
+                BUDGET,
+            ));
+        }
+        assert_eq!(TaskRegistry::active_task_count(), 8);
+        // Cap reached.
+        assert_noop!(
+            TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(1),
+                BUDGET,
+            ),
+            crate::Error::<Test>::TooManyActiveTasks
+        );
+
+        // Completing frees a slot.
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::root(), 0));
+        assert_eq!(TaskRegistry::active_task_count(), 7);
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+        assert_eq!(TaskRegistry::active_task_count(), 8);
+    });
+}
+
+#[test]
+fn create_task_rejects_invalid_crt_primes() {
+    // MED-7: pairwise-distinct, >1 primes only.
+    new_test_ext().execute_with(|| {
+        // Duplicate prime.
+        let mut dup = default_task_params(1);
+        dup.num_shards = 2;
+        dup.crt_primes = BoundedVec::try_from(vec![59, 59]).expect("crt primes");
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), dup, BUDGET),
+            crate::Error::<Test>::InvalidCrtPrimes
+        );
+
+        // A "prime" of 1 (and a duplicate) is invalid.
+        let mut one = default_task_params(1);
+        one.num_shards = 2;
+        one.crt_primes = BoundedVec::try_from(vec![1, 59]).expect("crt primes");
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), one, BUDGET),
+            crate::Error::<Test>::InvalidCrtPrimes
+        );
+    });
+}
+
+#[test]
+fn create_task_rejects_zero_min_train_steps() {
+    // LOW-14: a zero-step task trains nothing.
+    new_test_ext().execute_with(|| {
+        let mut params = default_task_params(1);
+        params.min_train_steps = 0;
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params, BUDGET),
+            crate::Error::<Test>::InvalidMinTrainSteps
         );
     });
 }
@@ -629,6 +785,84 @@ fn epoch_observer_uses_epoch_index_only() {
         );
         assert_eq!(TaskRegistry::pending_tasks_by_epoch(9).len(), 1);
         assert!(TaskRegistry::pending_tasks_by_epoch(8).is_empty());
+    });
+}
+
+#[test]
+fn epoch_observer_falls_back_to_previous_epoch_backlog() {
+    // MED-8: the observer processes a bounded number of tasks per transition;
+    // when the current epoch's index is empty it drains the previous epoch's
+    // still-pending backlog so a lagging epoch cannot stall forever.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            48,
+            2_000,
+            9_500,
+            2,
+        ));
+        for _ in 0..3 {
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(7),
+                BUDGET,
+            ));
+        }
+
+        // Epoch 7 transition: one task assigned, two still pending.
+        <TaskRegistry as flchain_dpos::EpochObserver>::on_new_epoch(7);
+        assert_eq!(
+            TaskRegistry::tasks(0).expect("task exists").status,
+            TaskStatus::Assigned
+        );
+        assert_eq!(TaskRegistry::pending_tasks_by_epoch(7).len(), 2);
+
+        // Epoch 8 transition: index empty, so the observer drains epoch 7's
+        // backlog by one more task.
+        <TaskRegistry as flchain_dpos::EpochObserver>::on_new_epoch(8);
+        assert_eq!(
+            TaskRegistry::tasks(1).expect("task exists").status,
+            TaskStatus::Assigned
+        );
+        assert_eq!(
+            TaskRegistry::tasks(2).expect("task exists").status,
+            TaskStatus::Pending
+        );
+        assert_eq!(TaskRegistry::pending_tasks_by_epoch(7).len(), 1);
+    });
+}
+
+#[test]
+fn signed_auto_assign_cannot_schedule_future_epoch() {
+    // LOW-11: an arbitrary signed account may only crank the current or an
+    // already-expired epoch, never a future one.
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            48,
+            2_000,
+            9_500,
+            2,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(9),
+            BUDGET,
+        ));
+
+        // Observer has reached epoch 7.
+        <TaskRegistry as flchain_dpos::EpochObserver>::on_new_epoch(7);
+        assert_noop!(
+            TaskRegistry::auto_assign_epoch_tasks(RuntimeOrigin::signed(1), 9, 1),
+            crate::Error::<Test>::EpochNotCurrent
+        );
+
+        // The current epoch is allowed (even though its index is empty here).
+        assert_ok!(TaskRegistry::auto_assign_epoch_tasks(
+            RuntimeOrigin::signed(1),
+            7,
+            1,
+        ));
     });
 }
 
