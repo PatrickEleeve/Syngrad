@@ -92,6 +92,7 @@ pub mod pallet {
 
     use frame_support::{BoundedVec, pallet_prelude::*, traits::ReservableCurrency};
     use frame_system::pallet_prelude::*;
+    use sp_runtime::traits::Saturating;
 
     use super::{DelegateCandidate, Delegation, EpochObserver, elect_delegates};
     use crate::weights::WeightInfo;
@@ -305,13 +306,19 @@ pub mod pallet {
                 return;
             }
 
-            let delegate_ids = elect_delegates(
-                &Pallet::<T>::effective_candidates(),
-                T::MaxActiveDelegates::get() as usize,
-            )
-            .into_iter()
-            .map(|candidate| candidate.delegate_id)
-            .collect::<Vec<_>>();
+            // Same keyed-candidate filter the session planner applies: a
+            // genesis delegate without session keys would be dropped by
+            // pallet-session and silently shrink the authority set.
+            use frame_support::traits::Contains;
+            let keyed = Pallet::<T>::effective_candidates()
+                .into_iter()
+                .filter(|candidate| T::SessionKeyRegistered::contains(&candidate.delegate_id))
+                .collect::<Vec<_>>();
+
+            let delegate_ids = elect_delegates(&keyed, T::MaxActiveDelegates::get() as usize)
+                .into_iter()
+                .map(|candidate| candidate.delegate_id)
+                .collect::<Vec<_>>();
 
             let active =
                 BoundedVec::<T::AccountId, T::MaxActiveDelegates>::truncate_from(delegate_ids);
@@ -396,6 +403,10 @@ pub mod pallet {
             // Funds stay reserved through the unbonding delay so a pending
             // offence report can still slash them.
             Self::queue_unbond(&who, candidate.stake)?;
+            // Delegations to the removed candidate are no longer backed by an
+            // active candidacy; clear them so they cannot re-activate on a
+            // later re-registration.
+            Self::clear_delegations_for(&who);
             CandidateCount::<T>::mutate(|count| *count = count.saturating_sub(1));
 
             Self::deposit_event(Event::CandidateRemoved { account: who });
@@ -429,9 +440,16 @@ pub mod pallet {
             // it as such and report what really moved.
             let unreleased = T::StakeCurrency::unreserve(&who, matured);
             let released = matured.saturating_sub(unreleased);
-            ensure!(released > 0, Error::<T>::StakeReleaseFailed);
             if UnbondingQueue::<T>::get(&who).is_empty() {
                 UnbondingQueue::<T>::remove(&who);
+            }
+            // The matured chunks were dropped from the queue above. If the
+            // account's reserve was drained externally (e.g. a prior slash
+            // consumed it), there is nothing left to release; the chunks are
+            // still processed so a permanently-unreleasable chunk cannot
+            // strand the queue.
+            if released == 0 {
+                return Ok(());
             }
             Self::deposit_event(Event::UnbondWithdrawn {
                 account: who,
@@ -445,13 +463,11 @@ pub mod pallet {
         pub fn run_election(origin: OriginFor<T>) -> DispatchResult {
             ensure_root(origin)?;
 
-            let candidates = Self::effective_candidates();
-            ensure!(!candidates.is_empty(), Error::<T>::NoCandidates);
-
-            let delegate_ids = elect_delegates(&candidates, T::MaxActiveDelegates::get() as usize)
-                .into_iter()
-                .map(|candidate| candidate.delegate_id)
-                .collect::<Vec<_>>();
+            // Route through the same key-filtered election the session
+            // planner uses, and record the result as planned too, so this
+            // manual election cannot diverge from (or be silently overwritten
+            // by) the next session boundary.
+            let delegate_ids = Self::plan_election().ok_or(Error::<T>::NoCandidates)?;
 
             let delegate_count = delegate_ids.len() as u32;
             let active =
@@ -567,8 +583,8 @@ pub mod pallet {
             if amount == 0 {
                 return Ok(());
             }
-            let withdrawable_at =
-                <frame_system::Pallet<T>>::block_number() + T::UnbondingDelayBlocks::get().into();
+            let withdrawable_at = <frame_system::Pallet<T>>::block_number()
+                .saturating_add(T::UnbondingDelayBlocks::get().into());
             UnbondingQueue::<T>::try_mutate(account, |chunks| -> DispatchResult {
                 if chunks.try_push((amount, withdrawable_at)).is_err() {
                     // The queue is full. MERGE into the newest chunk and
@@ -593,17 +609,48 @@ pub mod pallet {
             Ok(())
         }
 
+        /// Drop every delegation targeting `removed` when it leaves candidacy.
+        /// The delegators' funds are queued for unbonding (they stay reserved
+        /// and slashable through the delay) and the removed account's
+        /// `DelegatedStake` is zeroed, so a stale delegation cannot silently
+        /// re-activate if the account re-registers later.
+        fn clear_delegations_for(removed: &T::AccountId) {
+            let stale: Vec<_> = Delegations::<T>::iter()
+                .filter(|(_, delegation)| &delegation.delegate_id == removed)
+                .collect();
+            for (delegator, delegation) in stale {
+                Delegations::<T>::remove(&delegator);
+                DelegatedStake::<T>::mutate(removed, |total| {
+                    *total = total.saturating_sub(delegation.amount);
+                });
+                let _ = Self::queue_unbond(&delegator, delegation.amount);
+            }
+        }
+
         /// Plan the validator set for `session`: elect over keyed candidates.
         /// Returns `None` (keep the previous set) when no keyed candidate
         /// exists — pallet-session must never receive an empty set.
         pub fn plan_new_session(session: u32) -> Option<Vec<T::AccountId>> {
+            let planned = Self::plan_election();
+            if planned.is_none() {
+                Self::deposit_event(Event::ElectionSkippedEmptySet { session });
+            }
+            planned
+        }
+
+        /// Elect over keyed candidates and store the result as the planned
+        /// set. Returns `None` (keep the previous set) when no keyed
+        /// candidate exists. Shared by the session-driven planner, the manual
+        /// `run_election` extrinsic and genesis so every election applies the
+        /// same `SessionKeyRegistered` filter and keeps `ActiveDelegates` and
+        /// `PlannedDelegates` from diverging.
+        fn plan_election() -> Option<Vec<T::AccountId>> {
             use frame_support::traits::Contains;
             let candidates: Vec<_> = Self::effective_candidates()
                 .into_iter()
                 .filter(|candidate| T::SessionKeyRegistered::contains(&candidate.delegate_id))
                 .collect();
             if candidates.is_empty() {
-                Self::deposit_event(Event::ElectionSkippedEmptySet { session });
                 return None;
             }
             let delegate_ids = elect_delegates(&candidates, T::MaxActiveDelegates::get() as usize)
@@ -661,6 +708,28 @@ pub mod pallet {
                     candidate.stake = candidate.stake.saturating_sub(fraction * candidate.stake);
                     Candidates::<T>::insert(offender, candidate);
                 }
+                // The offender's reserved balance also backs any delegation it
+                // placed. Keep the delegate's tracked effective stake (and the
+                // delegation record) in sync with the slashed portion so
+                // `DelegatedStake` cannot outlive the underlying reserve.
+                if let Some(delegation) = Delegations::<T>::get(offender) {
+                    let slashed = fraction * delegation.amount;
+                    let remaining = delegation.amount.saturating_sub(slashed);
+                    DelegatedStake::<T>::mutate(&delegation.delegate_id, |total| {
+                        *total = total.saturating_sub(slashed);
+                    });
+                    if remaining == 0 {
+                        Delegations::<T>::remove(offender);
+                    } else {
+                        Delegations::<T>::insert(
+                            offender,
+                            Delegation {
+                                delegate_id: delegation.delegate_id,
+                                amount: remaining,
+                            },
+                        );
+                    }
+                }
                 Self::deposit_event(Event::CandidateSlashed {
                     account: offender.clone(),
                     amount: slash_amount,
@@ -671,6 +740,9 @@ pub mod pallet {
             if let Some(candidate) = Candidates::<T>::take(offender) {
                 CandidateCount::<T>::mutate(|count| *count = count.saturating_sub(1));
                 let _ = Self::queue_unbond(offender, candidate.stake);
+                // Clear delegations targeting the evicted candidate (see
+                // `clear_delegations_for`).
+                Self::clear_delegations_for(offender);
                 Self::deposit_event(Event::CandidateRemoved {
                     account: offender.clone(),
                 });
