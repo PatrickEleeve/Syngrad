@@ -127,7 +127,10 @@ def test_verifier_advisory_participant_root_never_rejects_alone():
     verifier = RoundVerifier(client, 0)
     verdict = verifier.check_round()
     assert verdict.dimensions["sketch"] == "ok"
-    assert verdict.dimensions["participant_root"] == "unverified"
+    # LOW-16: with a frozen participant set, a mismatched participant_root is
+    # recorded as "mismatch" (distinct from "unverified") — but it stays
+    # ADVISORY: it must never reject the round by itself.
+    assert verdict.dimensions["participant_root"] == "mismatch"
     assert verdict.approve is True
 
 

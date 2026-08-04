@@ -78,9 +78,27 @@ def test_store_round_trip_is_atomic_private_and_consuming(tmp_path):
 class _AuditChain:
     def __init__(self) -> None:
         self.pending = [
-            {"worker": "alice", "task_id": TASK_ID, "epoch": 3, "shard_index": 2},
-            {"worker": "bob", "task_id": TASK_ID, "epoch": 3, "shard_index": 1},
+            # `requested_at` must be present: the operator loop now treats a
+            # MISSING requested_at as already past its reveal deadline (older
+            # storage shape) and resolves it as a failure instead of skipping.
+            # Both entries carry a recent requested_at so the "awaiting
+            # reveal" skip path is exercised rather than the expired path.
+            {
+                "worker": "alice",
+                "task_id": TASK_ID,
+                "epoch": 3,
+                "shard_index": 2,
+                "requested_at": 0,
+            },
+            {
+                "worker": "bob",
+                "task_id": TASK_ID,
+                "epoch": 3,
+                "shard_index": 1,
+                "requested_at": 0,
+            },
         ]
+        self._block = 0
         reveal = _reveal()
         self.commitments = [
             {
@@ -96,6 +114,9 @@ class _AuditChain:
             }
         ]
         self.resolved: list[dict] = []
+
+    def get_block_number(self) -> int:
+        return self._block
 
     def list_pending_audits(self, task_id):
         return list(self.pending) if int(task_id) == TASK_ID else []

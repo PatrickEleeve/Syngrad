@@ -18,7 +18,7 @@ def test_commitment_bundle_verifies():
     bundle = prover.commit_and_prove(
         gradient_norm=1.5,
         shard_index=2,
-        dp_noise_seed=b"seed",
+        dp_noise_seed=b"\x01" * 32,
         dp_sigma=0.8,
     )
 
@@ -35,7 +35,7 @@ def test_commitment_bundle_rejects_out_of_range_secret():
         prover.commit_and_prove(
             gradient_norm=4.0,
             shard_index=0,
-            dp_noise_seed=b"seed",
+            dp_noise_seed=b"\x01" * 32,
             dp_sigma=0.8,
         )
 
@@ -45,7 +45,7 @@ def test_commitment_exposes_and_binds_quantized_dp_sigma():
     params = PublicParams.demo(config.crt_primes)
     prover = VSSProver(params=params, config=config)
 
-    seed = b"dp-binding-seed"
+    seed = b"\x01" * 32
     bundle = prover.commit_and_prove(
         gradient_norm=1.5, shard_index=2, dp_noise_seed=seed, dp_sigma=0.8
     )
@@ -86,7 +86,7 @@ def test_rust_backend_bundle_verifies():
     bundle = prover.commit_and_prove(
         gradient_norm=1.5,
         shard_index=2,
-        dp_noise_seed=b"seed",
+        dp_noise_seed=b"\x01" * 32,
         dp_sigma=0.8,
     )
 
@@ -116,7 +116,7 @@ def test_local_python_vss_fallback_can_be_explicitly_allowed(monkeypatch):
     bundle = prover.commit_and_prove(
         gradient_norm=1.5,
         shard_index=0,
-        dp_noise_seed=b"seed",
+        dp_noise_seed=b"\x01" * 32,
         dp_sigma=0.8,
     )
 

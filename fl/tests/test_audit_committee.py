@@ -64,7 +64,15 @@ def test_voter_never_commits_before_the_grace_window_expires():
     # IS — and would slash an honest worker.
     chain = _FakeChain(committee=[ME.hex()], deadline=100, block=1)
     voter = AuditCommitteeVoter(
-        chain, account_pubkey=ME, reveal_store=_Store(present=False), grace_blocks=20
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=False),
+        grace_blocks=20,
+        # MED-7: a voter without an evaluator/auditor ABSTAINS on a missing
+        # reveal even after grace, rather than rubber-stamping a FAIL it
+        # cannot substantiate. Inject an auditor so the grace-window expiry
+        # still produces a decision (the auditor scores the missing reveal).
+        auditor=_Auditor(passed=False),
     )
 
     events = voter.run_once(0)
@@ -87,7 +95,13 @@ def test_voter_peeks_and_never_consumes_the_reveal():
     store = _Store(present=True)
     chain = _FakeChain(committee=[ME.hex()], deadline=100, block=1)
     voter = AuditCommitteeVoter(
-        chain, account_pubkey=ME, reveal_store=store, grace_blocks=20
+        chain,
+        account_pubkey=ME,
+        reveal_store=store,
+        grace_blocks=20,
+        # MED-7: an auditor is required to substantiate the verdict; without
+        # one the voter abstains and never reaches the commit path.
+        auditor=_Auditor(passed=True),
     )
 
     assert not hasattr(store, "consume"), "the voter must not need consume at all"
@@ -105,6 +119,9 @@ def test_commit_then_reveal_round_trips_the_on_chain_hash(tmp_path):
         reveal_store=_Store(present=True),
         grace_blocks=0,
         state_path=state,
+        # MED-7: an auditor substantiates the committed verdict; without one
+        # the voter abstains and no commitment is produced.
+        auditor=_Auditor(passed=True),
     )
     voter.run_once(0)
     (_task, _worker, _epoch, _shard, commitment) = chain.commits[0]
@@ -112,7 +129,11 @@ def test_commit_then_reveal_round_trips_the_on_chain_hash(tmp_path):
     # A fresh voter (restart) must still owe — and be able to produce — the
     # reveal, because an unrevealed commitment is slashed on-chain.
     resumed = AuditCommitteeVoter(
-        chain, account_pubkey=ME, reveal_store=_Store(present=True), state_path=state
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        state_path=state,
+        auditor=_Auditor(passed=True),
     )
     resumed.run_once(0)
     assert len(chain.reveals) == 1

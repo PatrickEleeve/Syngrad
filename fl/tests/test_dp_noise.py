@@ -9,32 +9,50 @@ can reproduce it. Regression guard against the previous low-entropy,
 from flchain_fl.dp import DP_SEED_BYTES, DifferentialPrivacy, gaussian_from_seed
 from flchain_fl.vss_prover import verify_dp_noise_commitment, _dp_noise_commitment
 
+import pytest
 
-def test_privatize_norm_returns_full_width_random_seed():
+
+def test_privatize_norm_requires_and_returns_the_chain_derived_seed():
     dp = DifferentialPrivacy(max_gradient_norm=1.0, sigma=0.8)
-    _, seed_a = dp.privatize_norm(1.5)
-    _, seed_b = dp.privatize_norm(1.5)
-    assert isinstance(seed_a, bytes)
-    assert len(seed_a) == DP_SEED_BYTES == 32
-    # Genuine randomness: two draws must differ.
-    assert seed_a != seed_b
+    # HIGH-1: the legacy seed=None fresh-random path was removed — a caller
+    # must pass the M7 chain-derived seed so the noise is bound to the
+    # beacon/VRF the commitment is later judged against.
+    with pytest.raises(ValueError, match="chain-derived DP noise seed"):
+        dp.privatize_norm(1.5)
+    # A caller-supplied 32-byte seed is returned unchanged.
+    seed = b"\x01" * DP_SEED_BYTES
+    _, returned = dp.privatize_norm(1.5, seed=seed)
+    assert isinstance(returned, bytes)
+    assert len(returned) == DP_SEED_BYTES == 32
+    assert returned == seed
+    # A short / self-chosen seed is rejected.
+    with pytest.raises(ValueError, match="exactly 32 bytes"):
+        dp.privatize_norm(1.5, seed=b"too-short")
 
 
 def test_noise_is_reproducible_from_seed():
     dp = DifferentialPrivacy(max_gradient_norm=2.0, sigma=1.1)
     std = dp.noise_std()
+    seed = b"\x02" * DP_SEED_BYTES
     # The noise that privatize_norm applied is exactly gaussian_from_seed(seed).
-    privatized, seed = dp.privatize_norm(1.0)
+    privatized, _seed = dp.privatize_norm(1.0, seed=seed)
+    assert _seed == seed
     clipped = min(1.0, 2.0)
     expected_noise = gaussian_from_seed(seed, 0.0, std)
     assert privatized == max(0.0, clipped + expected_noise)
     # Deterministic: recomputing from the same seed yields the same noise.
     assert gaussian_from_seed(seed, 0.0, std) == expected_noise
+    # Different seeds give (overwhelmingly likely) different privatized norms.
+    other_seed = b"\x03" * DP_SEED_BYTES
+    other_privatized, _ = dp.privatize_norm(1.0, seed=other_seed)
+    assert other_privatized != privatized
 
 
 def test_dp_noise_commitment_binds_the_committed_seed():
     dp = DifferentialPrivacy(max_gradient_norm=1.0, sigma=0.8)
-    _, seed = dp.privatize_norm(0.9)
+    seed = b"\x04" * DP_SEED_BYTES
+    _, returned = dp.privatize_norm(0.9, seed=seed)
+    assert returned == seed
     commitment = _dp_noise_commitment(seed, 0.8)
     assert verify_dp_noise_commitment(
         dp_noise_seed=seed, dp_sigma=0.8, dp_noise_commitment=commitment

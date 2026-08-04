@@ -104,7 +104,7 @@ class TestCommitmentVerifyRoundtrip:
         bundle = prover.commit_and_prove(
             gradient_norm=gradient_norm,
             shard_index=shard_index,
-            dp_noise_seed=b"test-seed",
+            dp_noise_seed=b"\x01" * 32,
             dp_sigma=0.8,
         )
 
@@ -125,7 +125,7 @@ class TestCommitmentVerifyRoundtrip:
         bundle = prover.commit_and_prove(
             gradient_norm=gradient_norm,
             shard_index=0,
-            dp_noise_seed=b"prop-seed",
+            dp_noise_seed=b"\x02" * 32,
             dp_sigma=0.8,
         )
 

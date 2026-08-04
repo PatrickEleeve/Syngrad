@@ -96,7 +96,9 @@ def test_build_round_manifest_publishes_objects_with_matching_hashes():
         epoch=9,
         transcript_bytes=transcript,
         checkpoint_bytes=checkpoint,
-        checkpoint_cid="sha256:deadbeef",
+        # LOW-6: a checkpoint cid is reused as an object-store key, so it must
+        # be a safe key (no ':' / path separators).
+        checkpoint_cid="bafy-checkpoint-cid",
         replicas=["s3://replica-a"],
     )
     assert manifest_key(1, 2, 1) in objects

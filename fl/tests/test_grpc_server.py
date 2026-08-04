@@ -19,6 +19,15 @@ from flchain_fl.sketch import (
 )
 
 
+def _dp_seed(label: str) -> bytes:
+    """Deterministic 32-byte DP noise seed stand-in for tests.
+
+    HIGH-1: production requires the M7 chain-derived 32-byte seed; these
+    tests only need a fixed-width seed that is distinct per worker/label.
+    """
+    return hashlib.sha256(label.encode()).digest()
+
+
 @pytest.fixture(autouse=True)
 def allow_local_insecure_modes(monkeypatch):
     monkeypatch.setenv("FLCHAIN_ALLOW_LEGACY_VSS", "1")
@@ -72,7 +81,7 @@ def test_aggregator_grpc_server_accepts_worker_flow():
         bundle = prover.commit_and_prove(
             gradient_norm=1.75,
             shard_index=0,
-            dp_noise_seed=b"grpc-seed",
+            dp_noise_seed=_dp_seed("grpc-seed"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-a", 9, 3, 0),
         )
@@ -229,7 +238,7 @@ def test_aggregator_grpc_server_accepts_rust_vss_commitment():
         bundle = prover.commit_and_prove(
             gradient_norm=1.75,
             shard_index=0,
-            dp_noise_seed=b"grpc-rust-seed",
+            dp_noise_seed=_dp_seed("grpc-rust-seed"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-rust", 10, 4, 0),
         )
@@ -274,7 +283,7 @@ def test_aggregator_grpc_server_accepts_negative_masked_norm():
         bundle = prover.commit_and_prove(
             gradient_norm=0.0,
             shard_index=shard_index,
-            dp_noise_seed=b"grpc-negative-seed",
+            dp_noise_seed=_dp_seed("grpc-negative-seed"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-z", 11, 5, shard_index),
         )
@@ -321,7 +330,7 @@ def test_aggregator_grpc_server_rejects_invalid_commitment():
         bundle = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=0,
-            dp_noise_seed=b"grpc-bad-seed",
+            dp_noise_seed=_dp_seed("grpc-bad-seed"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-bad", 12, 6, 0),
         )
@@ -358,7 +367,7 @@ def test_aggregator_grpc_server_rejects_context_replay():
         bundle = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=0,
-            dp_noise_seed=b"grpc-replay-seed",
+            dp_noise_seed=_dp_seed("grpc-replay-seed"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-replay", 15, 10, 0),
         )
@@ -396,7 +405,7 @@ def test_aggregator_grpc_server_rejects_proof_worker_mismatch():
         bundle = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=0,
-            dp_noise_seed=b"grpc-proof-worker-seed",
+            dp_noise_seed=_dp_seed("grpc-proof-worker-seed"),
             dp_sigma=0.8,
             proof_context=_proof_context("different-worker", 15, 10, 0),
         )
@@ -433,7 +442,7 @@ def test_aggregator_grpc_server_rejects_unassigned_shard():
         bundle = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=1,
-            dp_noise_seed=b"grpc-shard-seed",
+            dp_noise_seed=_dp_seed("grpc-shard-seed"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-shard", 16, 10, 1),
         )
@@ -471,7 +480,7 @@ def test_aggregator_grpc_server_rejects_missing_dh_peer_key():
         bundle = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=0,
-            dp_noise_seed=b"grpc-missing-key-seed",
+            dp_noise_seed=_dp_seed("grpc-missing-key-seed"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-a", 17, 10, 0),
         )
@@ -513,7 +522,7 @@ def test_aggregator_grpc_server_dh_masked_submissions_aggregate_correctly():
         bundle_a = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=0,
-            dp_noise_seed=b"grpc-dh-a",
+            dp_noise_seed=_dp_seed("grpc-dh-a"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-a", 13, 7, 0),
         )
@@ -521,7 +530,7 @@ def test_aggregator_grpc_server_dh_masked_submissions_aggregate_correctly():
         bundle_b = prover.commit_and_prove(
             gradient_norm=2.50,
             shard_index=shard_b,
-            dp_noise_seed=b"grpc-dh-b",
+            dp_noise_seed=_dp_seed("grpc-dh-b"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-b", 13, 7, shard_b),
         )
@@ -582,7 +591,7 @@ def test_aggregator_grpc_server_recovers_dh_dropout_with_unmask_shares():
         bundle_a = prover.commit_and_prove(
             gradient_norm=1.25,
             shard_index=0,
-            dp_noise_seed=b"grpc-dh-dropout-a",
+            dp_noise_seed=_dp_seed("grpc-dh-dropout-a"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-a", 18, 18, 0),
         )
@@ -590,7 +599,7 @@ def test_aggregator_grpc_server_recovers_dh_dropout_with_unmask_shares():
         bundle_b = prover.commit_and_prove(
             gradient_norm=2.50,
             shard_index=shard_b,
-            dp_noise_seed=b"grpc-dh-dropout-b",
+            dp_noise_seed=_dp_seed("grpc-dh-dropout-b"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-b", 18, 18, shard_b),
         )
@@ -718,7 +727,7 @@ def test_retrying_submit_does_not_duplicate_submission():
         bundle = prover.commit_and_prove(
             gradient_norm=1.75,
             shard_index=0,
-            dp_noise_seed=b"grpc-retry-submit",
+            dp_noise_seed=_dp_seed("grpc-retry-submit"),
             dp_sigma=0.8,
             proof_context=_proof_context("worker-once", 14, 9, 0),
         )
