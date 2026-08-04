@@ -18,7 +18,9 @@ fn wasm_binary() -> Result<&'static [u8], String> {
 fn chain_properties() -> Properties {
     let mut properties = Properties::new();
     properties.insert("tokenDecimals".into(), 12.into());
-    properties.insert("tokenSymbol".into(), "FLC".into());
+    // LOW-6: the on-chain Compute Token is $CMP per the token table in
+    // CLAUDE.md / docs/TOKENOMICS.md — keep the symbol aligned with the docs.
+    properties.insert("tokenSymbol".into(), "CMP".into());
     properties
 }
 
@@ -68,6 +70,72 @@ fn session_keys(seed: &str) -> serde_json::Value {
     ])
 }
 
+/// Build an `AccountId` from an operator-supplied seed URI or mnemonic.
+/// `Pair::from_string` accepts both a mnemonic phrase and a `//dev`-style
+/// SURI. Used ONLY for the public testnet, where the deployer supplies real
+/// secrets via `FLCHAIN_TESTNET_SUDO_SEED` / `FLCHAIN_TESTNET_VALIDATOR_SEEDS`;
+/// dev/local specs keep using `account_id_from_seed` (well-known `//Alice`
+/// etc.).
+fn account_id_from_uri(uri: &str) -> flchain_runtime::AccountId {
+    let pair = sr25519::Pair::from_string(uri, None)
+        .expect("operator-supplied testnet seed is a valid SURI/mnemonic");
+    AccountPublic::from(MultiSigner::from(pair.public())).into_account()
+}
+
+/// Session-keys genesis triple for one operator validator SURI, mirroring
+/// `session_keys` but deriving from the raw SURI (not a `//`-prefixed dev
+/// name). The same SURI seeds both the Aura (sr25519) and GRANDPA (ed25519)
+/// keys, matching how the dev template derives them; production deployments
+/// typically rotate these to two distinct secrets per validator node.
+fn session_keys_from_uri(uri: &str) -> serde_json::Value {
+    let account = account_id_from_uri(uri);
+    let aura = sr25519::Pair::from_string(uri, None)
+        .expect("operator-supplied testnet seed is a valid SURI/mnemonic")
+        .public();
+    let grandpa = ed25519::Pair::from_string(uri, None)
+        .expect("operator-supplied testnet seed is a valid SURI/mnemonic")
+        .public();
+    serde_json::json!([
+        account,
+        account_id_from_uri(uri),
+        {
+            "aura": aura,
+            "grandpa": grandpa,
+        }
+    ])
+}
+
+fn endowed_account_uri(uri: &str, balance: u128) -> serde_json::Value {
+    serde_json::json!([account_id_from_uri(uri), balance])
+}
+
+fn dpos_candidate_uri(uri: &str, stake: u128, reputation: u32) -> serde_json::Value {
+    serde_json::json!({
+        "delegate_id": account_id_from_uri(uri),
+        "stake": stake,
+        "reputation": reputation,
+    })
+}
+
+/// Well-known development seed NAMES that MUST NOT seed a `ChainType::Live`
+/// chain: their private keys are public (every `//name` SURI derives from the
+/// empty seed), so a chain governed by them can be upgraded, stalled or
+/// finalized by anyone.
+const DEV_SEED_NAMES: &[&str] = &[
+    "Alice", "Bob", "Charlie", "Dave", "Eve", "Ferdie", "One", "Two", "Three",
+    "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten",
+];
+
+/// True when `uri` is a `//<dev-name>...` SURI backed by a well-known public
+/// key (including derived paths such as `//Alice//stash`).
+fn is_dev_seed_uri(uri: &str) -> bool {
+    uri.trim()
+        .strip_prefix("//")
+        .and_then(|rest| rest.split("//").next())
+        .map(|name| DEV_SEED_NAMES.contains(&name))
+        .unwrap_or(false)
+}
+
 pub fn development_config() -> Result<ChainSpec, String> {
     Ok(ChainSpec::builder(wasm_binary()?, Default::default())
         .with_name("FLChain Development")
@@ -96,15 +164,24 @@ pub fn development_config() -> Result<ChainSpec, String> {
                     session_keys("Alice"),
                 ],
             },
+            // MED-4: the runtime now defaults these security flags to the
+            // STRICT production values, so dev/local specs must explicitly
+            // opt back into the permissive dev posture.
+            "aggregation": {
+                "allowUnattestedFinalize": true,
+            },
+            "taskRegistry": {
+                "allowUnpricedTasks": true,
+            },
             // Dev chain accepts the fast insecure demo RSA group so the local
             // smoke path works without minutes-long safe-prime generation.
             // Production chain specs omit this (defaults to strict / false).
             "flPow": {
                 "allowInsecureDemoParams": true,
                 // M7: dev/local chains disable the conservative on-chain DP
-                // budget ceiling. Production uses the checked-in explicit
-                // 100000 milli-epsilon policy, which admits one default
-                // sigma=0.8 / 50-step round under the conservative bound.
+                // budget ceiling. The public testnet uses an explicit
+                // 300000 milli-epsilon policy, which admits ~3 default
+                // sigma=0.8 / 50-step rounds under the conservative bound.
                 "dpBudgetLimitMilli": 0,
             },
         }))
@@ -148,14 +225,23 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
                     session_keys("Charlie"),
                 ],
             },
+            // MED-4: the runtime now defaults these security flags to the
+            // STRICT production values, so dev/local specs must explicitly
+            // opt back into the permissive dev posture.
+            "aggregation": {
+                "allowUnattestedFinalize": true,
+            },
+            "taskRegistry": {
+                "allowUnpricedTasks": true,
+            },
             // Local testnet accepts the fast insecure demo RSA group. Production
             // chain specs omit this (defaults to strict / false).
             "flPow": {
                 "allowInsecureDemoParams": true,
                 // M7: dev/local chains disable the conservative on-chain DP
-                // budget ceiling. Production uses the checked-in explicit
-                // 100000 milli-epsilon policy, which admits one default
-                // sigma=0.8 / 50-step round under the conservative bound.
+                // budget ceiling. The public testnet uses an explicit
+                // 300000 milli-epsilon policy, which admits ~3 default
+                // sigma=0.8 / 50-step rounds under the conservative bound.
                 "dpBudgetLimitMilli": 0,
             },
         }))
@@ -207,17 +293,88 @@ fn public_testnet_telemetry() -> Result<Option<TelemetryEndpoints>, String> {
     Ok(Some(endpoints))
 }
 
+/// Operator-supplied public-testnet keys, via `FLCHAIN_TESTNET_SUDO_SEED` (one
+/// SURI/mnemonic) and `FLCHAIN_TESTNET_VALIDATOR_SEEDS` (comma-separated
+/// SURI/mnemonics).
+///
+/// A `ChainType::Live` spec must NEVER be built from the well-known dev seeds
+/// (`//Alice`, `//Bob`, ...) — those private keys are public, so a chain
+/// governed by them can be upgraded or stalled by anyone. Returns `Err` when
+/// the operator leaves them unset or passes a dev seed, so the testnet spec
+/// fails closed instead of shipping a runnable-but-capturable genesis.
+fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
+    let sudo = std::env::var("FLCHAIN_TESTNET_SUDO_SEED")
+        .map_err(|_| {
+            "FLCHAIN_TESTNET_SUDO_SEED is unset: a ChainType::Live public testnet \
+             requires an operator-supplied sudo key (well-known dev seeds are \
+             forbidden)"
+                .to_string()
+        })?
+        .trim()
+        .to_string();
+    if sudo.is_empty() || is_dev_seed_uri(&sudo) {
+        return Err(format!(
+            "FLCHAIN_TESTNET_SUDO_SEED must be a real operator key, got {sudo:?} \
+             (well-known dev seeds are forbidden on a Live chain)"
+        ));
+    }
+
+    let raw = std::env::var("FLCHAIN_TESTNET_VALIDATOR_SEEDS").map_err(|_| {
+        "FLCHAIN_TESTNET_VALIDATOR_SEEDS is unset: a ChainType::Live public testnet \
+         requires operator-supplied validator keys (well-known dev seeds are forbidden)"
+            .to_string()
+    })?;
+    let mut validators = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if is_dev_seed_uri(entry) {
+            return Err(format!(
+                "FLCHAIN_TESTNET_VALIDATOR_SEEDS contains well-known dev seed {entry:?}"
+            ));
+        }
+        validators.push(entry.to_string());
+    }
+    if validators.is_empty() {
+        return Err("FLCHAIN_TESTNET_VALIDATOR_SEEDS has no validator entries".to_string());
+    }
+    Ok((sudo, validators))
+}
+
 /// Public testnet chain spec: production security posture (strict RSA params,
 /// no unattested finalize, explicit on-chain DP budget) plus operator-supplied
-/// bootnodes + telemetry via `FLCHAIN_BOOTNODES` / `FLCHAIN_TELEMETRY_URL`.
+/// sudo/validator keys and bootnodes + telemetry from the environment.
 ///
-/// The genesis validator/sudo set below uses well-known dev seeds as a runnable
-/// bootstrap TEMPLATE. For a real public deployment, `build-spec` this into a
-/// raw spec and replace the sudo key + session keys with rotated production
-/// keys (see docs/DEPLOYMENT.md → "Public testnet node operators"). The
-/// production security flags here match `chain/specs/production-genesis-patch.json`
-/// and are enforced by `scripts/check_prod_spec.py`.
+/// HIGH-1: unlike the dev/local specs, this builder REFUSES the well-known dev
+/// seeds. The deployer must supply the sudo and validator keys via
+/// `FLCHAIN_TESTNET_SUDO_SEED` / `FLCHAIN_TESTNET_VALIDATOR_SEEDS` (real
+/// SURIs/mnemonics), so a `ChainType::Live` genesis can never be built from
+/// public private keys. The production security flags here match
+/// `chain/specs/production-genesis-patch.json` and are enforced by
+/// `scripts/check_prod_spec.py`.
 pub fn public_testnet_config() -> Result<ChainSpec, String> {
+    let (sudo_seed, validator_seeds) = public_testnet_authorities()?;
+
+    // Endow the sudo account and every validator; the DPoS candidate set is
+    // the validator set itself (stake/reputation descend like the old dev
+    // template, without hardcoding a fixed validator count).
+    let mut balances = vec![endowed_account_uri(&sudo_seed, 1_000_000_000_000_000u128)];
+    let mut candidates = Vec::new();
+    for (i, seed) in validator_seeds.iter().enumerate() {
+        balances.push(endowed_account_uri(seed, 1_000_000_000_000_000u128));
+        candidates.push(dpos_candidate_uri(
+            seed,
+            1_000_000u128.saturating_sub((i as u128) * 200_000u128).max(100_000),
+            9_500u32.saturating_sub((i as u32) * 500).max(5_000),
+        ));
+    }
+    let session_keys = validator_seeds
+        .iter()
+        .map(|seed| session_keys_from_uri(seed))
+        .collect::<Vec<_>>();
+
     let mut builder = ChainSpec::builder(wasm_binary()?, Default::default())
         .with_name("FLChain Public Testnet")
         .with_id("flchain-testnet")
@@ -226,35 +383,26 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
         .with_properties(chain_properties())
         .with_genesis_config_patch(serde_json::json!({
             "sudo": {
-                "key": account_id_from_seed("Alice"),
+                "key": account_id_from_uri(&sudo_seed),
             },
             "balances": {
-                "balances": [
-                    endowed_account("Alice", 1_000_000_000_000_000u128),
-                    endowed_account("Bob", 1_000_000_000_000_000u128),
-                    endowed_account("Charlie", 1_000_000_000_000_000u128),
-                ],
+                "balances": balances,
             },
             "dpos": {
-                "candidates": [
-                    dpos_candidate("Alice", 1_000_000, 9_500),
-                    dpos_candidate("Bob", 800_000, 9_000),
-                    dpos_candidate("Charlie", 600_000, 8_500),
-                ],
+                "candidates": candidates,
             },
             "session": {
-                "keys": [
-                    session_keys("Alice"),
-                    session_keys("Bob"),
-                    session_keys("Charlie"),
-                ],
+                "keys": session_keys,
             },
             // Production security posture (must match production-genesis-patch.json):
             // strict RSA params (no fast insecure demo group), an explicit
             // nonzero on-chain DP budget ceiling.
             "flPow": {
                 "allowInsecureDemoParams": false,
-                "dpBudgetLimitMilli": 100_000,
+                // MED-2: raised from the 100000 runtime default (one default
+                // sigma=0.8 / 50-step round) to ~3 default rounds, still
+                // enforcing exhaustion thereafter.
+                "dpBudgetLimitMilli": 300_000,
                 // P2a (docs/FLPOW_SECURITY.md S1): commitments MUST carry the
                 // Proof of Training Transcript binding. Without it a
                 // commitment is unauditable — the chain cannot distinguish

@@ -56,7 +56,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    spec_version: 28,
+    // 29: task-registry gains a genesis-configurable `AllowUnpriced` storage
+    // value, and the runtime defaults for `AllowUnpricedTasks` /
+    // `AllowUnattestedFinalize` flip to strict (MED-4); `MinWorkerBond` rises
+    // to keep the S8 deterrent above the reward cap (MED-3).
+    spec_version: 29,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -306,21 +310,32 @@ impl pallet_task_registry::Config for Runtime {
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
+    // Hard cap on concurrently active tasks; bounds per-task index storage.
+    type MaxActiveTasks = ConstU32<10_000>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<false>;
     type Currency = Balances;
     // Worker registration bond (reserved under WORKER_RESERVE_ID, slashable).
-    type MinWorkerBond = ConstU128<1_000>;
+    // MED-3: raised 1_000 -> 15_000 so the S8 expected penalty
+    // P_audit * f_slash * bond = 0.25 * 0.10 * 15_000 = 375 exceeds 3x the
+    // BaseRewardPerCommitment (3 * 100 = 300) with margin, and the max
+    // admissible expected_round_cost rises 8.33 -> 125 so a task's declared
+    // round cost can actually cover its per-commitment reward. Dev/local
+    // chain specs and tests fund workers far above this, so the barrier only
+    // moves in token terms (~1.5e-8 CMP at 12 decimals).
+    type MinWorkerBond = ConstU128<15_000>;
     // S8 economic safety: P_audit * f_slash * bond > lambda * C_round.
     // These MUST track their live counterparts — asserted in
     // `economic_constants_match_the_live_parameters`.
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
     type AuditFailureSlashBps = ConstU16<1_000>;
-    // Dev default. Production genesis sets this false; check_prod_spec.py
-    // asserts it, because an unpriced task is one the bond cannot be shown
-    // to deter.
-    type AllowUnpricedTasks = ConstBool<true>;
+    // MED-4: STRICT default. Unpriced tasks (expected_round_cost = 0) are
+    // rejected unless genesis explicitly sets `allowUnpricedTasks: true` —
+    // dev/local chain specs do that; `scripts/check_prod_spec.py` fails a
+    // production spec that leaves it true, because an unpriced task is one
+    // the bond cannot be shown to deter.
+    type AllowUnpricedTasks = ConstBool<false>;
     // Aggregator bond backing on-chain round records (AGGREGATOR_RESERVE_ID).
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = ConstU64<0>;
@@ -337,6 +352,12 @@ impl pallet_task_registry::Config for Runtime {
     // DEPRECATED (M2): rotation moved to the aggregation pallet's
     // PhaseTimeoutBlocks; kept only for Config source-compatibility.
     type RoundLeaderTimeoutBlocks = ConstU32<40>;
+    // LOW-7 (deferred): task-registry extrinsics carry HARDCODED weights
+    // (`#[pallet::weight(Weight::from_parts(...))]`), and no `WeightInfo`
+    // is wired here. This is a benchmark/weight-accuracy debt, not a
+    // functional gap — the fixed budgets are large enough to be safe but
+    // over-charge heavy calls. A dedicated benchmark pass should generate
+    // `pallet_task_registry::weights::SubstrateWeight` and wire it here.
 }
 
 /// M3 adapter: the aggregation pallet's view of fl-pow's verified V2
@@ -418,11 +439,11 @@ impl pallet_aggregation::Config for Runtime {
     // (finality typically lags 2-3 blocks). Heuristic depth, not a finality
     // proof: see the pallet docs for the residual-trust note.
     type SeedFinalityLagBlocks = ConstU32<5>;
-    // TEMPORARY Phase-2 bridge until Phase 4 attestation: this runtime
-    // serves the devnet, so the genesis default allows unattested
-    // finalization. Production chain specs MUST set the aggregation
-    // genesis flag `allow_unattested_finalize: false`.
-    type AllowUnattestedFinalize = ConstBool<true>;
+    // MED-4: STRICT default. The Phase-2 unattested-finalize bridge is OFF
+    // unless genesis explicitly sets `aggregation.allowUnattestedFinalize:
+    // true` — dev/local chain specs do that. Production specs get the strict
+    // value for free (check_prod_spec.py still requires it present + false).
+    type AllowUnattestedFinalize = ConstBool<false>;
     // === M3: V2.1 vector-commitment binding ===
     // Covers task-registry's MAX_V2_SKETCH_DIM (256) opened coordinates.
     type MaxOpenedCoords = ConstU32<256>;
@@ -491,6 +512,19 @@ impl pallet_fl_pow::Config for Runtime {
     // Minimum DP sigma floor: sigma >= 0.1 at the worker's 1e6 fixed-point
     // quantization scale (see fl/flchain_fl/vss_prover.py::DP_SIGMA_QUANT_SCALE).
     type MinDpSigmaQuantized = ConstU64<100_000>;
+    // Maximum DP sigma cap (sigma 5.0): closes the HIGH-3 billing loophole
+    // where a self-reported absurd sigma (e.g. 80.0) makes the on-chain
+    // per-round epsilon estimate collapse to ~0 while the worker actually
+    // trains at a low sigma. 5.0 is far above any realistic production noise
+    // multiplier while still letting the on-chain DP budget bite.
+    type MaxDpSigmaQuantized = ConstU64<5_000_000>;
+    // Self-reported per-round sample count upper bound (MED-6): num_samples is
+    // the reward-side contribution weight, so it must be positive and bounded.
+    type MaxSamplesPerRound = ConstU32<1_000_000>;
+    // Sanity ceiling for the committed vector length (vector_meta.vector_len),
+    // well above the largest representable model-shard update vector this
+    // chain targets (7B model / 4 shards ~ 1.75B coordinates).
+    type MaxVectorLen = ConstU32<2_000_000_000>;
     // The canonical runtime rejects the hardcoded small RSA demo group.
     // Tests and pallet mocks opt into demo params explicitly.
     type AllowInsecureDemoParams = ConstBool<false>;
@@ -541,6 +575,13 @@ impl pallet_fl_pow::Config for Runtime {
     // The default worker policy (sigma 0.8, 50 steps) costs ~81.5 epsilon
     // under this intentionally coarse no-subsampling bound, so 100 permits
     // one default round while still enforcing exhaustion thereafter.
+    //
+    // MED-2: "~1 round per task" is the INTENDED conservative upper bound
+    // for the runtime default — a deliberate anti-abuse ceiling, not an
+    // oversight. The public testnet chain spec raises it via the genesis flag
+    // (`dpBudgetLimitMilli: 300_000`, ~3 default rounds) while keeping the
+    // exhaustion guarantee; multi-round tasks beyond that are a per-chain
+    // deployment decision, not a runtime default.
     type MaxDpBudgetMilli = ConstU64<100_000>;
 }
 
@@ -755,7 +796,14 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
     // Build the full runtime genesis (session/timestamp/aura/grandpa
     // included) so pallets observe post-genesis-session state; start at
     // block 1 like a live chain.
-    let mut ext: sp_io::TestExternalities = RuntimeGenesisConfig::default()
+    let mut genesis = RuntimeGenesisConfig::default();
+    // MED-4: the runtime now defaults the permissive flags OFF. The test
+    // externalities are a DEV-flavoured chain (unpriced tasks, unattested
+    // finalize), so re-opt into the dev posture explicitly, mirroring what
+    // `chain_spec::development_config` / `local_testnet_config` do.
+    genesis.task_registry.allow_unpriced_tasks = true;
+    genesis.aggregation.allow_unattested_finalize = true;
+    let mut ext: sp_io::TestExternalities = genesis
         .build_storage()
         .expect("runtime storage")
         .into();
@@ -768,7 +816,7 @@ mod tests {
     use frame_support::{assert_noop, assert_ok, traits::Currency};
 
     use super::{
-        AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, RuntimeOrigin, System,
+        AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, Runtime, RuntimeOrigin, System,
         TaskRegistry, new_test_ext,
     };
     use flchain_fl_pow::PublicParamsPayloadData;
@@ -779,6 +827,79 @@ mod tests {
 
     fn account(seed: u8) -> AccountId {
         sp_runtime::AccountId32::new([seed; 32])
+    }
+
+    /// Seed a minimal legacy (V2.0, `vector_meta = None`) V2Sketch commitment
+    /// into fl-pow's verified set so an aggregation round has one on-chain
+    /// participant. MED-1 forbids proposing/finalizing a round with zero
+    /// verified commitments (an empty round would let a leader mint an
+    /// arbitrary `checkpoint_cid`), so wiring tests must seed one the way
+    /// the aggregation pallet's own tests register a legacy commitment.
+    /// The proofs are empty blobs: `shard_commitments` only reads
+    /// `(worker, shard, update_root, vector_len)` from this storage, and
+    /// legacy (non-V2.1) commitments never have their proofs re-verified at
+    /// propose time.
+    fn seed_legacy_commitment(worker: AccountId) {
+        use flchain_fl_pow::{
+            AuxiliaryCommitmentPayloadData, BlobOf, GradientCommitmentData, GradientCommitmentOf,
+            IntegerCommitmentPayloadData, ModProofPayloadData, RangeProofPayloadData,
+            SquareProofPayloadData,
+        };
+        use frame_support::traits::ConstU32;
+
+        let empty: BlobOf<Runtime> = Default::default();
+        let aux = || AuxiliaryCommitmentPayloadData {
+            value: empty.clone(),
+            invert_blinding: false,
+            square_proof: SquareProofPayloadData {
+                root_commitment: empty.clone(),
+                t_root: empty.clone(),
+                t_consistency: empty.clone(),
+                z_w: empty.clone(),
+                z_r: empty.clone(),
+            },
+        };
+        let range_proof = RangeProofPayloadData {
+            claimed_value: 0,
+            lower: [aux(), aux(), aux(), aux()],
+            upper: [aux(), aux(), aux(), aux()],
+        };
+        let mod_proof = ModProofPayloadData {
+            claimed_value: 0,
+            shard_prime: 0,
+            shard_residue: 0,
+            commitment_t: empty.clone(),
+            response_zk: empty.clone(),
+            response_zr: empty.clone(),
+        };
+        let commitment: GradientCommitmentOf<Runtime> = GradientCommitmentData {
+            worker,
+            task_id: 0,
+            shard_index: 0,
+            epoch: 1,
+            gradient_commitment: IntegerCommitmentPayloadData { value: empty.clone() },
+            range_proof,
+            public_mod_proof: mod_proof.clone(),
+            mod_proof,
+            gradient_norm_quantized: 0,
+            num_samples: 1,
+            num_steps: 50,
+            dp_sigma_quantized: 0,
+            dp_noise_commitment: [0u8; 32],
+            vrf_output: Default::default(),
+            submitted_at: 0,
+            model_hash: [1u8; 32],
+            verification_profile: VerificationProfile::V2Sketch,
+            update_root: [1u8; 32],
+            masked_payload_hash: [0u8; 32],
+            params_id: [0u8; 32],
+            vector_meta: None,
+            dp_policy: None,
+            transcript_meta: None,
+        };
+        let list: BoundedVec<GradientCommitmentOf<Runtime>, ConstU32<64>> =
+            BoundedVec::try_from(vec![commitment]).expect("one commitment fits the bound");
+        flchain_fl_pow::pallet::VerifiedCommitments::<Runtime>::insert(0, list);
     }
 
     fn fund(account: &AccountId, amount: u128) {
@@ -826,6 +947,17 @@ mod tests {
             fund(&alice, 2_000);
             fund(&bob, 2_000);
             fund(&carol, 2_000);
+
+            // The DPoS election filter (`SessionKeyRegistered`) only admits
+            // candidates with session keys on record; give each one a key
+            // triple so the manual `run_election` can promote them.
+            let dummy_keys = super::SessionKeys {
+                aura: sp_core::sr25519::Public::from_raw([1u8; 32]).into(),
+                grandpa: sp_core::ed25519::Public::from_raw([2u8; 32]).into(),
+            };
+            for who in [alice.clone(), bob.clone(), carol.clone()] {
+                pallet_session::NextKeys::<super::Runtime>::insert(who, dummy_keys.clone());
+            }
 
             assert_ok!(Dpos::register_candidate(
                 RuntimeOrigin::root(),
@@ -930,6 +1062,10 @@ mod tests {
                 RuntimeOrigin::signed(aggregator.clone()),
                 Some(b"aggregator:8080".to_vec()),
             ));
+            // MED-1: an empty round can no longer be proposed — seed one
+            // verified legacy commitment for (task 0, epoch 1, shard 0) so
+            // the round has an on-chain participant to anchor the checkpoint.
+            seed_legacy_commitment(alice.clone());
 
             // Permissionless crank opens round 1; the single bonded
             // aggregator leads it through to unattested finalization
@@ -1040,12 +1176,12 @@ mod tests {
         use sp_runtime::BuildStorage;
 
         let mut genesis = super::RuntimeGenesisConfig::default();
-        // Explicit production policy. NOTE: only the fl-pow defaults are
-        // strict — `Aggregation::allow_unattested_finalize` defaults to
-        // TRUE (the dev bridge) so local stacks work out of the box, so a
-        // production spec MUST set it false explicitly (enforced by
-        // scripts/check_prod_spec.py, which fails on an ABSENT flag for
-        // exactly this reason). This test pins all three.
+        // Explicit production policy. NOTE: the runtime now defaults ALL of
+        // these to the STRICT values (MED-4: fl-pow demo params, the
+        // aggregation unattested bridge, and task-registry unpriced tasks are
+        // off unless genesis opts in), so the fields below pin what a
+        // production spec gets — check_prod_spec.py additionally requires the
+        // aggregation flag to be PRESENT and false. This test pins all three.
         genesis.fl_pow.allow_insecure_demo_params = false;
         genesis.fl_pow.dp_budget_limit_milli = 100_000;
         genesis.aggregation.allow_unattested_finalize = false;
@@ -1100,7 +1236,10 @@ mod tests {
                     crt_primes: BoundedVec::try_from(vec![wide.crt_primes[0]]).expect("crt primes"),
                     verification_profile: VerificationProfile::V2Sketch,
                     sketch_config: Some(sketch),
-                    expected_round_cost: 0,
+                    // MED-4: unpriced tasks (cost 0) are REJECTED under the
+                    // strict production posture, so declare a real round cost
+                    // within the S8 bound (8 <= 125 with MinWorkerBond 15_000).
+                    expected_round_cost: 8,
                     privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
                 },
                 10_000,

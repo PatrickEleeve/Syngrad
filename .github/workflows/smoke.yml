@@ -113,8 +113,15 @@ jobs:
       # this before: the spec silently shipped without the A2 unbonding
       # delay while its doc comment claimed parity with
       # chain/specs/production-genesis-patch.json.
+      #
+      # HIGH-1: the builder now REFUSES well-known dev seeds and requires
+      # operator-supplied sudo/validator keys via the environment. CI
+      # supplies throwaway operator-shaped SURIs just to exercise the
+      # builder; a real deployment passes real mnemonics/secrets.
       - name: Check built-in testnet spec is production-safe
         run: |
+          FLCHAIN_TESTNET_SUDO_SEED="//ci-sudo-$(date +%s)" \
+          FLCHAIN_TESTNET_VALIDATOR_SEEDS="//ci-validator-0-$(date +%s),//ci-validator-1-$(date +%s),//ci-validator-2-$(date +%s)" \
           ./target/release/flchain-node build-spec --chain testnet --raw > /tmp/testnet-raw.json
           python3 scripts/check_prod_spec.py /tmp/testnet-raw.json
 
