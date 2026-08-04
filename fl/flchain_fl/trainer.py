@@ -174,8 +174,14 @@ class LocalTrainer:
                 try:
                     batch = next(data_iter)
                 except StopIteration:
-                    # Data loader is empty -- nothing to train on.
-                    break
+                    # Data loader is empty -- nothing to train on. MED-10: fail
+                    # loudly instead of returning a zero-sample "success" that
+                    # the worker would commit (or retry forever) while silently
+                    # wasting the round and the DP budget.
+                    raise RuntimeError(
+                        "data loader is empty: cannot perform the requested "
+                        f"{num_steps} training steps"
+                    ) from None
 
             # Move tensors to model device if batch is a dict of tensors.
             if isinstance(batch, dict):

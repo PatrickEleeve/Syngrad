@@ -355,7 +355,7 @@ class FedAvgChain(_BASE_STRATEGY):
             Aggregated model update in the same format as ``FitResult.model_update``.
         """
         if not results:
-            return {}
+            raise ValueError("weighted_average requires at least one result")
 
         weight_sum = sum(weights)
         if weight_sum == 0.0:
@@ -371,12 +371,19 @@ class FedAvgChain(_BASE_STRATEGY):
 
         aggregated: dict[str, Any] = {}
         for key in all_keys:
+            # HIGH-3: a key absent from some workers must not be diluted by the
+            # FULL global weight sum — renormalise over the workers that DID
+            # report it, so a missing parameter keeps its true weighted mean
+            # instead of being silently shrunk.
             values_and_weights = [
                 (r.model_update[key], w)
                 for r, w in zip(results, weights)
                 if key in r.model_update
             ]
             if not values_and_weights:
+                continue
+            present_weight_sum = sum(w for _, w in values_and_weights)
+            if present_weight_sum == 0.0:
                 continue
 
             first_val, _ = values_and_weights[0]
@@ -385,8 +392,14 @@ class FedAvgChain(_BASE_STRATEGY):
                 # Try torch.Tensor aggregation
                 import torch  # type: ignore[import-not-found]
                 if isinstance(first_val, torch.Tensor):
+                    for val, _w in values_and_weights[1:]:
+                        if val.shape != first_val.shape:
+                            raise ValueError(
+                                f"shape mismatch for parameter {key!r}: expected "
+                                f"{tuple(first_val.shape)}, got {tuple(val.shape)}"
+                            )
                     agg = sum(v * w for v, w in values_and_weights)  # type: ignore[assignment]
-                    aggregated[key] = agg / weight_sum
+                    aggregated[key] = agg / present_weight_sum
                     continue
             except ImportError:
                 pass
@@ -394,22 +407,41 @@ class FedAvgChain(_BASE_STRATEGY):
             # Numeric scalar
             if isinstance(first_val, (int, float)):
                 agg_scalar = sum(v * w for v, w in values_and_weights)
-                aggregated[key] = agg_scalar / weight_sum
+                aggregated[key] = agg_scalar / present_weight_sum
                 continue
 
             # List of numerics (e.g. flattened tensor)
             if isinstance(first_val, list) and first_val and isinstance(first_val[0], (int, float)):
                 length = len(first_val)
+                for val, _w in values_and_weights[1:]:
+                    if not isinstance(val, list) or not val or not isinstance(val[0], (int, float)):
+                        raise ValueError(
+                            f"shape mismatch for parameter {key!r}: expected a list "
+                            f"of numerics, got {type(val).__name__}"
+                        )
+                    if len(val) != length:
+                        raise ValueError(
+                            f"shape mismatch for parameter {key!r}: expected length "
+                            f"{length}, got {len(val)}"
+                        )
                 agg_list = [0.0] * length
                 for val, w in values_and_weights:
-                    if len(val) == length:
-                        for i, v in enumerate(val):
-                            agg_list[i] += v * w
-                aggregated[key] = [x / weight_sum for x in agg_list]
+                    for i, v in enumerate(val):
+                        agg_list[i] += v * w
+                aggregated[key] = [x / present_weight_sum for x in agg_list]
                 continue
 
             # Fallback: use value from first result
             aggregated[key] = first_val
+
+        # LOW-14: an all-empty aggregate is almost always a caller bug (every
+        # worker reported an empty model_update). Reject it loudly instead of
+        # returning an empty dict that callers would upload as a checkpoint.
+        if not aggregated:
+            raise ValueError(
+                "weighted_average produced an empty aggregate: every result's "
+                "model_update was empty"
+            )
 
         return aggregated
 
@@ -495,15 +527,22 @@ class FedAvgChain(_BASE_STRATEGY):
         When a ``chain_client`` is configured, the on-chain state is the
         authoritative source.  Otherwise the ``verified`` flag on the result
         object is used.
+
+        LOW-15: no chain client exposes ``is_commitment_verified`` (the
+        strategy keys the lookup by ``server_round``, but the chain clients
+        key verified commitments by ``(task_id, epoch, shard_index)`` and the
+        strategy has no ``task_id``), so a configured chain_client used to
+        silently filter EVERY result via the always-False ``getattr`` default.
+        Fall back to the result's ``verified`` flag when the chain client does
+        not implement the check instead of discarding everything.
         """
+        checker = None
+        if self.chain_client is not None:
+            checker = getattr(self.chain_client, "is_commitment_verified", None)
         verified: list[FitResult] = []
         for r in results:
-            if self.chain_client is not None:
-                is_ok = bool(
-                    getattr(self.chain_client, "is_commitment_verified", lambda *_: False)(
-                        r.worker_id, server_round
-                    )
-                )
+            if checker is not None:
+                is_ok = bool(checker(r.worker_id, server_round))
             else:
                 is_ok = r.verified
 

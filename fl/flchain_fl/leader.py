@@ -486,10 +486,10 @@ class RoundLeader:
                 self._previous_delta = delta
                 self._pending_delta = None
             return
-        # A later round only exists because the pending one finalized; a
-        # later ATTEMPT of the same round means the pending one did not.
-        if round_id > pending_round:
-            self._previous_delta = delta
+        # MED-8: the chain moved past the pending (round, attempt) WITHOUT
+        # finalizing it (challenge / timeout / leader rotation). Do NOT
+        # advance the baseline — a re-proposal must re-derive its round_delta
+        # from the last ACCEPTED aggregate, never from one the chain rejected.
         self._pending_delta = None
 
     def _recover_previous_delta(self, round_id: int) -> list[float]:

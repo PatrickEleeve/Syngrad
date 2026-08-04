@@ -22,6 +22,7 @@ committee — configure the operator with the committee keys it controls.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -53,6 +54,10 @@ class AuditOutcome:
     shard_index: int
     passed: bool
     reason: str
+    # MED-7: ``False`` when the outcome is NOT a vote — the reveal simply has
+    # not arrived yet and the on-chain audit was left pending (a grace state),
+    # as opposed to a resolved failure verdict.
+    resolved: bool = True
 
 
 PASS_SCORE_BPS = 10_000
@@ -95,12 +100,21 @@ class AuditorDaemon:
         self,
         task_id: int,
         reveals: dict[tuple[str, int, int, int], AuditReveal],
+        *,
+        fail_on_missing_reveal: bool = True,
     ) -> list[AuditOutcome]:
         """Resolve every pending audit for ``task_id``.
 
         ``reveals`` maps ``(worker, task_id, epoch, shard_index)`` to ONLY the
         secret derivation material. Commitment, quantized sigma and policy are
         always read from chain storage; a worker may not self-report them.
+
+        MED-7: a missing reveal is only a FAILURE verdict when the caller has
+        explicitly decided the reveal window elapsed (``fail_on_missing_reveal``).
+        Otherwise (the ``wait_and_resolve`` grace path) the audit is left
+        pending on-chain and reported with ``resolved=False`` — lateness alone
+        must not cast a failure vote, because a reveal that simply has not
+        arrived yet would wrongly mark the worker slashable.
         """
         outcomes: list[AuditOutcome] = []
         commitments = self._chain.list_commitments(task_id)
@@ -110,6 +124,21 @@ class AuditorDaemon:
             shard_index = int(entry["shard_index"])
             reveal = reveals.get((worker, task_id, epoch, shard_index))
             if reveal is None:
+                if not fail_on_missing_reveal:
+                    # Reveal not yet arrived: do NOT vote. Leave the on-chain
+                    # audit pending for a later pass.
+                    outcomes.append(
+                        AuditOutcome(
+                            worker=worker,
+                            task_id=task_id,
+                            epoch=epoch,
+                            shard_index=shard_index,
+                            passed=False,
+                            reason="worker DP reveal not yet available (audit pending)",
+                            resolved=False,
+                        )
+                    )
+                    continue
                 passed, reason = False, "worker did not reveal DP audit material"
             else:
                 commitment = next(
@@ -201,6 +230,13 @@ class AuditorDaemon:
         so right after a round the queue may still be empty. Polls until at
         least one audit appears or the timeout passes (a round may genuinely
         select none), then resolves everything present.
+
+        MED-7: audits whose reveal has not arrived yet are NOT failed — they
+        are left pending on-chain and excluded from the returned list (a
+        ``resolved=False`` outcome would otherwise be counted as a failure by
+        callers that only distinguish pass/fail). The production audit loop
+        re-drives them on a later pass, where ``resolve_pending`` votes
+        failure only once the reveal deadline has elapsed.
         """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -219,7 +255,8 @@ class AuditorDaemon:
                 reveal = reveal_provider(*key)
                 if reveal is not None:
                     selected[key] = reveal
-        return self.resolve_pending(task_id, selected)
+        outcomes = self.resolve_pending(task_id, selected, fail_on_missing_reveal=False)
+        return [outcome for outcome in outcomes if outcome.resolved]
 
 
 @dataclass
@@ -251,6 +288,25 @@ class SettlementDriver:
             if int(commitment.get("epoch", -1)) == int(epoch)
         )
 
+    def _count_epoch_recipients(self, epoch: int, task_id: int | None) -> int:
+        """Distinct workers with a verified commitment this epoch.
+
+        Mirrors the rewards pallet's ``EpochContributions`` entries (one per
+        worker per epoch), used to bound the settle pagination loop. Unknown
+        (no task) yields 0, which falls back to a single settle call."""
+        if task_id is None:
+            return 0
+        try:
+            commitments = self._chain.list_commitments(task_id)
+        except Exception:  # noqa: BLE001 - best-effort bound for the loop
+            return 0
+        workers = {
+            str(commitment.get("worker") or commitment.get("worker_id") or "")
+            for commitment in commitments
+            if int(commitment.get("epoch", -1)) == int(epoch)
+        }
+        return len(workers)
+
     def settle(
         self,
         epoch: int,
@@ -259,8 +315,28 @@ class SettlementDriver:
         max_recipients: int = 32,
         workers: list[str] | None = None,
     ) -> SettlementSnapshot:
-        """Settle ``epoch`` (rewards + reputation + slashes) and prune it."""
-        self._chain.settle_epoch_rewards_batch(epoch=epoch, max_recipients=max_recipients)
+        """Settle ``epoch`` (rewards + reputation + slashes) and prune it.
+
+        MED-6: ``settle_epoch_rewards_batch`` settles at most
+        ``max_recipients`` workers per call (the pallet removes each settled
+        worker's contribution and marks the epoch settled once every entry is
+        drained). Drive the WHOLE epoch to completion with a pagination loop
+        instead of settling a single 32-recipient slice; repeated calls are
+        idempotent once the epoch is marked settled, so the loop is bounded by
+        the observed recipient count plus one final call.
+        """
+        batch_size = max(1, int(max_recipients))
+        expected_recipients = self._count_epoch_recipients(epoch, task_id)
+        # ceil(expected / batch) calls drain every contribution: each call
+        # removes up to ``batch`` entries from the pallet's EpochContributions
+        # and the call that drains the last entry also marks the epoch settled.
+        # Repeated calls are idempotent, so an over-budget is harmless while an
+        # under-budget would leave the epoch only partially settled.
+        iterations = max(1, (expected_recipients + batch_size - 1) // batch_size)
+        for _ in range(iterations):
+            self._chain.settle_epoch_rewards_batch(
+                epoch=epoch, max_recipients=batch_size
+            )
         if task_id is not None:
             # The settled epoch's slots can be reclaimed; keep the current one.
             # Pruning is retention-gated on-chain (RetentionNotElapsed while

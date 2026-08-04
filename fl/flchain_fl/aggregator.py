@@ -5,6 +5,7 @@ import hashlib
 import hmac
 from dataclasses import dataclass
 import json
+import math
 import os
 import threading
 from threading import Lock
@@ -64,6 +65,10 @@ DEFAULT_MAX_GRPC_MESSAGE_BYTES = int(
 # RPC; invariant = deliberate status codes only, never UNKNOWN/INTERNAL).
 DEFAULT_MAX_CHUNKS_PER_WORKER = int(os.getenv("AGGREGATOR_MAX_CHUNKS_PER_WORKER", "4096"))
 DEFAULT_MAX_CHUNK_BYTES = int(os.getenv("AGGREGATOR_MAX_CHUNK_BYTES", str(2 * 1024 * 1024)))
+# MED-12: GetGlobalModel legacy limit=0 means "whole vector", which exceeds the
+# gRPC message limit for large models. Both ends clamp limit=0 to this page
+# size so a bounded page is served instead of an unbounded whole-vector reply.
+DEFAULT_GLOBAL_MODEL_PAGE_SIZE = int(os.getenv("AGGREGATOR_GLOBAL_MODEL_PAGE_SIZE", "65536"))
 # M6 streaming data plane: per-stream frame budget (backpressure — the sync
 # server consumes frames serially off a bounded queue; past this budget the
 # stream aborts with RESOURCE_EXHAUSTED and the client resumes via
@@ -588,6 +593,20 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._v2_stream_hashes_by_round: dict[tuple[int, int], dict[str, dict[str, bytes]]] = {}
         # (survivor, dropped) -> raw encoded signed stream (hash-verified)
         self._v2_unmask_streams_by_round: dict[tuple[int, int], dict[tuple[str, str], bytes]] = {}
+        # Finalize is split into a lock-held snapshot collection and a
+        # lock-free aggregation/fold so a large round's heavy numpy work
+        # (chunk reassembly, sketch audit, state persistence) never blocks
+        # the service lock. The snapshot is collected under ``self._lock``;
+        # ``_run_pending_finalize`` executes it under ``self._finalize_lock``
+        # so two RPC threads cannot double-finalize the same round.
+        self._pending_finalize: dict[tuple[int, int], dict[str, Any]] = {}
+        self._finalize_lock = Lock()
+        # Hard cap on how long a below-quorum round waits for stragglers
+        # before it is abandoned and its state reclaimed
+        # (AGGREGATOR_ROUND_ABORT_SECONDS).
+        self._v2_round_abort_seconds = max(
+            0.0, float(os.getenv("AGGREGATOR_ROUND_ABORT_SECONDS", "600") or 600)
+        )
         # One aggregator instance serves one model architecture (model_cid is
         # fixed at construction), so the accumulated global state is a single
         # record even when on-chain tasks rotate per round. Restored from the
@@ -608,6 +627,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             }
             if state["rounds"] < 0 or len(state["delta"]) != state["vector_length"]:
                 raise ValueError("inconsistent global-model state")
+            if not all(math.isfinite(value) for value in state["delta"]):
+                raise ValueError("global-model state contains non-finite delta values")
         except FileNotFoundError:
             return None
         except Exception as exc:  # noqa: BLE001 - corrupt state must not brick startup
@@ -1054,23 +1075,30 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         grpc.StatusCode.INVALID_ARGUMENT,
                         f"DH unmask commitments must be 32 bytes: {', '.join(bad_commitment_peers)}",
                     )
-            submissions = self._submissions_by_round.setdefault(key, {})
-            if len(submissions) >= MAX_SUBMISSIONS_PER_ROUND and request.worker_id not in submissions:
-                context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "round submission limit reached")
-            existing_submission = submissions.get(request.worker_id)
-            if existing_submission is not None:
-                if _same_submission(request, existing_submission):
-                    return worker_pb2.MaskedGradientResponse(
-                        accepted=True,
-                        total_received=len(submissions),
-                    )
-                context.abort(grpc.StatusCode.ALREADY_EXISTS, "worker already submitted for this round")
+            submissions = self._submissions_by_round.get(key)
+            if submissions is not None:
+                if len(submissions) >= MAX_SUBMISSIONS_PER_ROUND and request.worker_id not in submissions:
+                    context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "round submission limit reached")
+                existing_submission = submissions.get(request.worker_id)
+                if existing_submission is not None:
+                    if _same_submission(request, existing_submission):
+                        return worker_pb2.MaskedGradientResponse(
+                            accepted=True,
+                            total_received=len(submissions),
+                        )
+                    context.abort(grpc.StatusCode.ALREADY_EXISTS, "worker already submitted for this round")
 
         verified, reason = _verify_proto_commitment(request.commitment, self.public_params)
         if not verified:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, reason)
 
         with self._lock:
+            # LOW-18: a submission that arrives after the round was finalized
+            # can no longer affect the aggregate. Accept it as an idempotent
+            # no-op rather than recreating orphan round state (``setdefault``)
+            # that finalize already consumed and would never clean up.
+            if key in self._v2_round_results:
+                return worker_pb2.MaskedGradientResponse(accepted=True, total_received=0)
             submissions = self._submissions_by_round.setdefault(key, {})
             if len(submissions) >= MAX_SUBMISSIONS_PER_ROUND and request.worker_id not in submissions:
                 context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "round submission limit reached")
@@ -1312,8 +1340,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         timed_out = complete != set(workers)
         if timed_out:
             deadline = self._v2_round_deadline_seconds
-            if deadline is None or started is None:
+            if started is None:
                 return
+            # LOW-17: with no explicit round deadline configured, fall back to
+            # the hard abort cap so a single straggler can never wedge the
+            # round indefinitely (previously deadline=None waited forever).
+            # A non-positive abort cap opts back out (wait for everyone).
+            if deadline is None:
+                deadline = self._v2_round_abort_seconds
+                if deadline <= 0:
+                    return
             if time.monotonic() - started < deadline:
                 return
         # S6b — enforced exclusion. Removing a worker from a MASKED aggregate
@@ -1353,6 +1389,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             # stalls instead of folding a 2-worker "aggregate". A statistic
             # that flags most of the cohort is far likelier to be miscalibrated
             # than to have caught a majority attack.
+            #
+            # LOW-17: the wait is BOUNDED. An unrecoverable round that waits
+            # forever wedges every worker parked in GetRoundSketchSeed and
+            # leaks per-round state until epoch retention reaps it; past the
+            # hard abort cap the round is abandoned and its state reclaimed.
+            if (
+                self._v2_round_abort_seconds > 0
+                and started is not None
+                and time.monotonic() - started >= self._v2_round_abort_seconds
+            ):
+                self._abandon_round_locked(key, epoch, workers)
+                self._ops_report.increment("rounds_abandoned_below_quorum")
             return
         if excluded:
             self._ops_report.increment("workers_excluded", len(excluded))
@@ -1368,6 +1416,37 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "DataUpload",
                 max(0.0, self._v2_seed_fixed_at[key] - started),
             )
+
+    def _abandon_round_locked(self, key: tuple[int, int], epoch: int, workers: dict) -> None:
+        """Hard-abort a round that can never reach quorum (LOW-17).
+
+        Clears the round's V2 state so workers stop polling a doomed round and
+        memory is reclaimed. No ``_v2_round_results`` entry is written — an
+        abandoned round has no anchor — so ``GetRoundAnchor`` keeps answering
+        ``ready=False`` and the epoch advances to the next round naturally."""
+        for state in (
+            self._chunks_by_round,
+            self._round_seed_by_round,
+            self._v2_first_chunk_at,
+            self._v2_seed_fixed_at,
+            self._v2_survivors_by_round,
+            self._v2_dropped_by_round,
+            self._v2_stream_hashes_by_round,
+            self._v2_unmask_streams_by_round,
+            self._pending_finalize,
+        ):
+            state.pop(key, None)
+        print(
+            json.dumps(
+                {
+                    "event": "aggregator_round_abandoned",
+                    "task_id": int(key[0]),
+                    "epoch": int(key[1]),
+                    "registered_workers": len(workers),
+                }
+            ),
+            flush=True,
+        )
 
     def _demote_unrecoverable_survivors_locked(
         self,
@@ -1442,17 +1521,31 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         )
 
     def _maybe_finalize_v2_round_locked(self, key: tuple[int, int], context) -> None:
-        """Finalize once the seed is fixed, every survivor's opening is in, and
-        every survivor × dropped mask-stream reveal has been verified."""
-        if key in self._v2_round_results:
+        """Collect the finalize snapshot once the seed is fixed, every
+        survivor's opening is in, and every required survivor × dropped
+        mask-stream reveal has been verified.
+
+        Masking is SHARD-GROUP scoped when the data plane is partitioned
+        (`_group_peers_locked` only ever pairs same-group peers), so a
+        survivor is only expected to hold reveals for dropped peers in ITS OWN
+        group. Requiring every cross-group pair here (as the aggregation step
+        does) lets a round finalize — the per-group aggregation in
+        ``_finalize_v2_round_from_snapshot`` skips cross-group pairs, so the
+        gate must match it.
+
+        Only the lightweight gate + snapshot collection run under
+        ``self._lock``; the heavy aggregation runs lock-free via
+        :meth:`_run_pending_finalize` (see MED-5)."""
+        if key in self._v2_round_results or key in self._pending_finalize:
             return
         round_seed = self._round_seed_by_round.get(key)
         if round_seed is None:
             return
         _, epoch = key
+        workers_by_epoch = self._workers_by_epoch.get(epoch, {})
         survivors = self._v2_survivors_by_round.get(key)
         if survivors is None:
-            survivors = set(self._workers_by_epoch.get(epoch, {}))
+            survivors = set(workers_by_epoch)
         if not survivors:
             return
         openings = self._sketch_openings_by_round.get(key, {})
@@ -1460,11 +1553,49 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             return
         dropped = self._v2_dropped_by_round.get(key, set())
         reveals = self._v2_unmask_streams_by_round.get(key, {})
-        for survivor in survivors:
-            for dropped_id in dropped:
-                if (survivor, dropped_id) not in reveals:
-                    return
-        self._finalize_v2_round_locked(key, round_seed, context)
+        if self._shard_partitioned():
+            group_of = {
+                worker_id: self._expected_shard_for(workers_by_epoch[worker_id])
+                for worker_id in survivors | dropped
+                if worker_id in workers_by_epoch
+            }
+            for survivor in survivors:
+                own_group = group_of.get(survivor, 0)
+                for dropped_id in dropped:
+                    if group_of.get(dropped_id, 0) != own_group:
+                        continue  # never masked across groups: no reveal expected
+                    if (survivor, dropped_id) not in reveals:
+                        return
+        else:
+            for survivor in survivors:
+                for dropped_id in dropped:
+                    if (survivor, dropped_id) not in reveals:
+                        return
+        # Snapshot the round state for lock-free aggregation. The round is
+        # complete at this point (all chunks in, all openings in, all reveals
+        # in), so no further writes to these collections can occur.
+        self._pending_finalize[key] = {
+            "round_seed": round_seed,
+            "survivors": survivors,
+            "dropped": dropped,
+            "reveals": reveals,
+            "chunks_by_worker": self._chunks_by_round.get(key, {}),
+            "openings": openings,
+            "workers_by_epoch": workers_by_epoch,
+        }
+
+    def _run_pending_finalize(self, key: tuple[int, int], context) -> None:
+        """Execute a collected finalize snapshot outside the service lock.
+
+        Only one RPC thread wins the ``_finalize_lock``; the other finds an
+        empty queue and returns. The heavy compute in
+        ``_finalize_v2_round_from_snapshot`` therefore runs at most once per
+        round and never while ``self._lock`` is held."""
+        with self._finalize_lock:
+            snapshot = self._pending_finalize.pop(key, None)
+            if snapshot is None:
+                return
+        self._finalize_v2_round_from_snapshot(key, snapshot, context)
 
     def GetRoundSketchSeed(self, request, context):  # noqa: N802
         self._authorize(context)
@@ -1564,6 +1695,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 return worker_pb2.VectorUnmaskResponse(accepted=True)
             reveals[reveal_key] = stream_bytes
             self._maybe_finalize_v2_round_locked(key, context)
+        # MED-5: the heavy finalize compute (chunk reassembly, aggregation,
+        # sketch audit, fold) runs lock-free off the snapshot collected above.
+        self._run_pending_finalize(key, context)
         return worker_pb2.VectorUnmaskResponse(accepted=True)
 
     def GetGlobalModel(self, request, context):  # noqa: N802
@@ -1582,9 +1716,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.OUT_OF_RANGE,
                     f"offset {offset} is beyond vector length {vector_length}",
                 )
-            # limit=0 keeps the legacy whole-vector response; large models
-            # should page (fetch_global_model on the client does this).
-            end = vector_length if limit == 0 else min(vector_length, offset + limit)
+            # MED-12: limit=0 historically returned the whole vector, which
+            # exceeds the gRPC message limit for large models. Clamp it to a
+            # bounded page so the server never sends an unbounded reply; the
+            # client's fetch_global_model pages explicitly.
+            page_size = (
+                DEFAULT_GLOBAL_MODEL_PAGE_SIZE if limit == 0 else int(limit)
+            )
+            end = min(vector_length, offset + page_size)
             return worker_pb2.GlobalModelResponse(
                 rounds_aggregated=int(state["rounds"]),
                 vector_length=vector_length,
@@ -1670,29 +1809,50 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             # Drive the round to completion: when the shared seed is fixed,
             # every survivor's opening is in, and every survivor × dropped
             # mask-stream reveal has been verified, unmask + verify + fold
-            # the mean delta into the global model.
+            # the mean delta into the global model. The snapshot is collected
+            # under the lock; the heavy aggregation runs lock-free below.
             self._maybe_finalize_v2_round_locked(key, context)
+
+        # MED-5: finalize compute runs outside the service lock.
+        self._run_pending_finalize(key, context)
 
         return worker_pb2.SketchOpeningResponse(accepted=True, **receipt)
 
-    def _finalize_v2_round_locked(self, key: tuple[int, int], round_seed: bytes, context) -> None:
+    def _finalize_v2_round_from_snapshot(
+        self, key: tuple[int, int], snapshot: dict[str, Any], context
+    ) -> None:
         """Unmask the vector aggregate, audit it against the openings, and
         fold the FedAvg mean delta into the global model.
 
-        Runs once per round, after all chunks are in (seed fixed) and all
-        registered workers' shared-seed openings verified individually against
-        their on-chain update roots."""
+        Runs once per round, lock-free, on a snapshot collected under
+        ``self._lock`` (MED-5). The heavy compute — chunk reassembly, numpy
+        aggregation, sketch audit — stays off the service lock; only the fold
+        into ``self._global_model``, the result record, and the round-state
+        teardown re-acquire ``self._lock``."""
         if key in self._v2_round_results:
             return
         task_id, epoch = key
-        workers = self._workers_by_epoch.get(epoch, {})
-        survivors = self._v2_survivors_by_round.get(key)
-        if survivors is None:
-            survivors = set(workers)
-        dropped = self._v2_dropped_by_round.get(key, set())
-        reveals = self._v2_unmask_streams_by_round.get(key, {})
-        chunks_by_worker = self._chunks_by_round.get(key, {})
-        openings = self._sketch_openings_by_round.get(key, {})
+        round_seed = snapshot["round_seed"]
+        survivors = snapshot["survivors"]
+        dropped = snapshot["dropped"]
+        reveals = snapshot["reveals"]
+        chunks_by_worker = snapshot["chunks_by_worker"]
+        openings = snapshot["openings"]
+        workers_by_epoch = snapshot["workers_by_epoch"]
+
+        # LOW-16: the quantization bits and per-coordinate byte width are a
+        # cross-end contract (worker quantizes with 1<<bits, aggregator
+        # dequantizes with the same 1<<bits after decoding int_bytes-wide
+        # residues). A bits value that cannot round-trip through the signed
+        # int_bytes encoding is a deployment misconfiguration; fail loudly at
+        # the first round instead of silently scaling the model.
+        max_bits = 8 * self._v2_int_bytes - 1
+        if self._v2_quantization_bits > max_bits:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"v2_quantization_bits {self._v2_quantization_bits} exceeds the "
+                f"{max_bits} bits representable in {self._v2_int_bytes}-byte residues",
+            )
 
         # 1. Reassemble each survivor's full masked vector from its chunks
         # (raw bytes — the aggregation helper works on encoded residues).
@@ -1736,19 +1896,26 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # group, so unmasking runs per group; workers never masked (and never
         # reveal) across groups. Legacy single-group rounds keep one group.
         if self._shard_partitioned():
-            # Take the LOWEST available chunk index, not literally chunk 0:
-            # survivors always have a complete run, but a DROPPED worker may
-            # have uploaded only a later chunk, and indexing [0] raised an
-            # unhandled KeyError that wedged finalization for the round.
-            group_of = {
-                worker_id: int(
-                    chunks_by_worker[worker_id][min(chunks_by_worker[worker_id])][
-                        "shard_index"
-                    ]
-                )
-                for worker_id in sorted(survivors) + sorted(dropped)
-                if chunks_by_worker.get(worker_id)
-            }
+            # HIGH-2: group membership comes from the worker's REGISTERED
+            # shard, not its chunk payload — a worker that dropped before
+            # uploading any chunk has no chunk record, and defaulting it to
+            # group 0 left its masks uncancelled (and the sketch audit
+            # permanently failed) whenever it was registered to a different
+            # shard. Fall back to the chunk payload only when the worker
+            # record is unavailable (tests / restarted epochs).
+            group_of: dict[str, int] = {}
+            for worker_id in sorted(survivors) + sorted(dropped):
+                record = workers_by_epoch.get(worker_id)
+                if record is not None:
+                    group_of[worker_id] = self._expected_shard_for(record)
+                elif chunks_by_worker.get(worker_id):
+                    group_of[worker_id] = int(
+                        chunks_by_worker[worker_id][min(chunks_by_worker[worker_id])][
+                            "shard_index"
+                        ]
+                    )
+                else:
+                    group_of[worker_id] = 0
         else:
             group_of = {
                 worker_id: 0 for worker_id in sorted(survivors) + sorted(dropped)
@@ -1841,26 +2008,20 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             tracked_length = vector_length
             folds = [(0, mean_delta)]
 
-        if self._global_model is None:
-            self._global_model = {
-                "rounds": 0,
-                "vector_length": tracked_length,
-                "delta": [0.0] * tracked_length,
-            }
-        if self._global_model["vector_length"] != tracked_length:
-            context.abort(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                "vector length does not match the tracked global model",
-            )
-        delta = self._global_model["delta"]
+        # MED-9: reject non-finite fold deltas before they poison the tracked
+        # global model. A NaN/Inf here means the aggregate overflowed or the
+        # quantized scale was degenerate — folding it in would corrupt every
+        # later round.
         for fold_offset, fold_delta in folds:
             for offset, step in enumerate(fold_delta):
                 index = fold_offset + offset
                 if index >= tracked_length:
-                    break  # zero-padding of the last shard's window
-                delta[index] += step
-        self._global_model["rounds"] += 1
-        self._persist_global_model_locked()
+                    break
+                if not math.isfinite(float(step)):
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"non-finite mean-delta at coordinate {index}",
+                    )
 
         # Anchor material for the on-chain RoundRecord (Phase A of
         # docs/AGGREGATOR_DECENTRALIZATION.md) — computed before the round
@@ -1881,40 +2042,66 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             checkpoint_cid=None,
         )
 
-        self._v2_round_results[key] = {
-            "task_id": task_id,
-            "epoch": epoch,
-            "num_workers": n,
-            "vector_length": vector_length,
-            # Per-shard rounds (phase 5): lets shard leaders derive their
-            # window (shard * vector_length, vector_length) for the DA
-            # checkpoint's confinement declaration.
-            "shard_ranges": self._shard_partitioned(),
-            "aggregate_quantized": aggregate,
-            "mean_delta": mean_delta,
-            "round_seed": round_seed,
-            "survivors": participant_ids,
-            "dropped": sorted(dropped),
-            "participant_set_hash": participant_hash,
-            "transcript_hash": transcript_hash,
-            "aggregate_sketch_hash": sketch_hasher.digest(),
-        }
-        fixed_at = self._v2_seed_fixed_at.get(key)
-        if fixed_at is not None:
-            self._ops_report.set_mapping_value(
-                "round_phase_durations",
-                "SketchOpening",
-                max(0.0, time.monotonic() - fixed_at),
-            )
-        # Round state is consumed; drop it so memory does not grow per round.
-        self._chunks_by_round.pop(key, None)
-        self._round_seed_by_round.pop(key, None)
-        self._v2_first_chunk_at.pop(key, None)
-        self._v2_seed_fixed_at.pop(key, None)
-        self._v2_survivors_by_round.pop(key, None)
-        self._v2_dropped_by_round.pop(key, None)
-        self._v2_stream_hashes_by_round.pop(key, None)
-        self._v2_unmask_streams_by_round.pop(key, None)
+        # Commit under the service lock: fold into the global model, persist,
+        # record the round result, and consume per-round state.
+        with self._lock:
+            if key in self._v2_round_results:
+                return
+            if self._global_model is None:
+                self._global_model = {
+                    "rounds": 0,
+                    "vector_length": tracked_length,
+                    "delta": [0.0] * tracked_length,
+                }
+            if self._global_model["vector_length"] != tracked_length:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "vector length does not match the tracked global model",
+                )
+            delta = self._global_model["delta"]
+            for fold_offset, fold_delta in folds:
+                for offset, step in enumerate(fold_delta):
+                    index = fold_offset + offset
+                    if index >= tracked_length:
+                        break  # zero-padding of the last shard's window
+                    delta[index] += step
+            self._global_model["rounds"] += 1
+            self._persist_global_model_locked()
+
+            self._v2_round_results[key] = {
+                "task_id": task_id,
+                "epoch": epoch,
+                "num_workers": n,
+                "vector_length": vector_length,
+                # Per-shard rounds (phase 5): lets shard leaders derive their
+                # window (shard * vector_length, vector_length) for the DA
+                # checkpoint's confinement declaration.
+                "shard_ranges": self._shard_partitioned(),
+                "aggregate_quantized": aggregate,
+                "mean_delta": mean_delta,
+                "round_seed": round_seed,
+                "survivors": participant_ids,
+                "dropped": sorted(dropped),
+                "participant_set_hash": participant_hash,
+                "transcript_hash": transcript_hash,
+                "aggregate_sketch_hash": sketch_hasher.digest(),
+            }
+            fixed_at = self._v2_seed_fixed_at.get(key)
+            if fixed_at is not None:
+                self._ops_report.set_mapping_value(
+                    "round_phase_durations",
+                    "SketchOpening",
+                    max(0.0, time.monotonic() - fixed_at),
+                )
+            # Round state is consumed; drop it so memory does not grow per round.
+            self._chunks_by_round.pop(key, None)
+            self._round_seed_by_round.pop(key, None)
+            self._v2_first_chunk_at.pop(key, None)
+            self._v2_seed_fixed_at.pop(key, None)
+            self._v2_survivors_by_round.pop(key, None)
+            self._v2_dropped_by_round.pop(key, None)
+            self._v2_stream_hashes_by_round.pop(key, None)
+            self._v2_unmask_streams_by_round.pop(key, None)
 
     def v2_round_result(self, task_id: int, epoch: int) -> dict[str, Any] | None:
         """Test/inspection hook: the finalized V2 round record, if any."""
