@@ -129,7 +129,10 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
 
     head = substrate.get_chain_head()
     header = _value_of(substrate.get_block_header(head))
-    block_height = _as_int((header or {}).get("header", {}).get("number", 0))
+    # The header may be returned as {header: {...}} or directly as {...};
+    # fall back the same way monitor._extract_block_height does.
+    header_value = header.get("header", header) if isinstance(header, dict) else header
+    block_height = _as_int((header_value or {}).get("number", 0))
 
     current_epoch = _as_int(_query_value(substrate, "Dpos", "CurrentEpoch"))
     epoch_start_block = _as_int(_query_value(substrate, "Dpos", "EpochStartBlock"))

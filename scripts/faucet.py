@@ -43,6 +43,10 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
+#: Maximum accepted HTTP request body (the faucet only takes a small JSON
+#: document, so anything larger is rejected rather than buffered).
+MAX_BODY_BYTES = 1024
+
 # --- ss58 validation (pure Python, stdlib only) -----------------------------
 
 _SS58_PREFIX = b"SS58PRE"
@@ -180,8 +184,13 @@ class FaucetRateLimiter:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps(payload), encoding="utf-8")
             tmp.replace(self._state_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            # Persistence is best-effort, but a silent failure would let
+            # cooldowns reset on restart — make it visible.
+            print(
+                f"faucet: failed to persist rate-limit state: {exc}",
+                file=sys.stderr,
+            )
 
     # -- window maintenance (call under lock) --
     def _prune_global(self, now: float) -> None:
@@ -310,6 +319,7 @@ class FaucetService:
         self._clock = clock
         self._substrate = substrate
         self._signer = signer
+        self._last_submit_nonce: int | None = None
         self._nonce_lock = threading.Lock()
         self._limiter = limiter or FaucetRateLimiter(
             cooldown_seconds=config.cooldown_seconds,
@@ -361,6 +371,7 @@ class FaucetService:
         with self._nonce_lock:
             addr = self._signer.ss58_address
             nonce = self._substrate.get_account_nonce(addr)
+            self._last_submit_nonce = nonce
             extrinsic = self._substrate.create_signed_extrinsic(
                 call=call, keypair=self._signer, nonce=nonce
             )
@@ -368,6 +379,30 @@ class FaucetService:
                 extrinsic, wait_for_inclusion=True
             )
         return str(getattr(receipt, "extrinsic_hash", receipt))
+
+    def _nonce_advanced(self) -> bool:
+        """True if the signer's nonce moved past the last attempted transfer.
+
+        Used to disambiguate a failed dispense: if the nonce advanced, the
+        extrinsic was accepted into the pool or a block and a retry would
+        double-send, so the reservation MUST stay. When the outcome cannot be
+        confirmed (not connected / RPC error) it is treated as advanced — the
+        safe side against double-sending.
+        """
+        if self._substrate is None or self._signer is None:
+            # Never connected -> nothing was submitted -> rollback is safe.
+            return False
+        try:
+            current = int(self._substrate.get_account_nonce(self._signer.ss58_address))
+        except Exception:
+            return True
+        # `self._last_submit_nonce` can legitimately be 0 (a first transfer),
+        # which is falsy — `or -1` would misread it as "no prior submit" and
+        # treat a confirmed-not-submitted failure (nonce still 0) as advanced,
+        # wrongly keeping the rate-limit reservation on a retry. Only a None
+        # (never attempted) falls back to -1.
+        last = self._last_submit_nonce if self._last_submit_nonce is not None else -1
+        return current > int(last)
 
     def dispense(self, address: str) -> dict[str, Any]:
         """Validate, rate-limit, and transfer to *address*.
@@ -395,8 +430,14 @@ class FaucetService:
         try:
             tx_hash = self._transfer(address)
         except Exception:
-            # Transfer failed: release the reservation so the caller may retry.
-            self._limiter.rollback(limiter_key, now)
+            # A failure after the extrinsic was composed may still mean the
+            # transfer landed (submit-RPC timeout / inclusion-wait failure).
+            # Confirm by nonce before releasing the reservation: if the
+            # signer's nonce advanced, the drip was accepted and a retry would
+            # double-send — keep the cooldown slot. Only a confirmed
+            # not-submitted failure rolls the reservation back.
+            if not self._nonce_advanced():
+                self._limiter.rollback(limiter_key, now)
             raise
         return {
             "ok": True,
@@ -426,14 +467,23 @@ def _make_handler(service: FaucetService) -> type[BaseHTTPRequestHandler]:
             qs = parse_qs(parsed.query)
             if "address" in qs and qs["address"]:
                 return qs["address"][0]
-            length = int(self.headers.get("Content-Length", 0) or 0)
-            if length:
+            raw_length = self.headers.get("Content-Length")
+            if raw_length:
                 try:
-                    data = json.loads(self.rfile.read(length).decode("utf-8"))
-                    if isinstance(data, dict) and isinstance(data.get("address"), str):
-                        return data["address"]
+                    length = int(raw_length)
                 except ValueError:
+                    # Malformed Content-Length — reject as a bad request.
                     return None
+                if length < 0 or length > MAX_BODY_BYTES:
+                    # Over the body cap (or nonsensical): reject, don't buffer.
+                    return None
+                if length:
+                    try:
+                        data = json.loads(self.rfile.read(length).decode("utf-8"))
+                        if isinstance(data, dict) and isinstance(data.get("address"), str):
+                            return data["address"]
+                    except ValueError:
+                        return None
             return None
 
         def _handle(self) -> None:

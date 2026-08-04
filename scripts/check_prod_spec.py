@@ -307,9 +307,10 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
             "flPow.requireTranscript is absent or false (commitments without a "
             "training transcript are unauditable; production must require it)"
         )
-    # S8 (docs/FLPOW_SECURITY.md): the runtime default is the PERMISSIVE dev
-    # value, so production patches must set it explicitly. An unpriced task
-    # is one whose bond cannot be shown to deter cheating.
+    # S8 (docs/FLPOW_SECURITY.md): an unpriced task is one whose bond cannot
+    # be shown to deter cheating. The runtime default is now STRICT (false,
+    # MED-4); production patches should still set the field explicitly so the
+    # posture is self-documenting and survives any future default flip.
     if bool(task_registry.get("allowUnpricedTasks", True)):
         violations.append(
             "taskRegistry.allowUnpricedTasks is absent or true (tasks may declare "

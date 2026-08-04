@@ -98,9 +98,18 @@ def main() -> int:
         ):
             if not env.get(key):
                 findings.append(f"production mode requires {key}")
+        # Mirror chain_client._validate_signer_uri: ANY bare `//path` URI is
+        # derived from the well-known public substrate dev phrase — not just
+        # the six named accounts (`//Alice//stash`, `//prod-signer`, ...).
+        allow_dev_keys = env.get("CHAIN_ALLOW_DEV_KEYS") == "1"
         for key in ("CHAIN_SIGNER_URI", "CHAIN_SUDO_URI"):
-            if env.get(key) in PUBLIC_DEV_KEYS:
-                findings.append(f"production mode rejects public dev key {key}={env[key]}")
+            uri = env.get(key)
+            if (
+                uri
+                and (uri.startswith("//") or uri in PUBLIC_DEV_KEYS)
+                and not allow_dev_keys
+            ):
+                findings.append(f"production mode rejects public dev key {key}={uri}")
         if env.get("FLCHAIN_ALLOW_PUBLIC_BIND") != "1":
             for key in sorted(PUBLIC_BIND_VARS):
                 if env.get(key) in {"0.0.0.0", "::"}:

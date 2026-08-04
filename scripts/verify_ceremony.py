@@ -127,17 +127,44 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        transcript_path = ceremony.get("transcript_path")
+        transcript_path = str(ceremony.get("transcript_path") or "")
         if not transcript_path:
             print(
                 "VIOLATION: ceremony binding references no transcript file",
                 file=sys.stderr,
             )
             return 1
-        resolved = Path(args.params_file).resolve().parent / str(transcript_path)
-        transcript = json.loads(resolved.read_text(encoding="utf-8"))
+        # Resolved relative to the params file's directory; only a plain
+        # filename is accepted (path-traversal guard, as in deploy_task).
+        if (
+            transcript_path.startswith("/")
+            or "/" in transcript_path
+            or "\\" in transcript_path
+        ):
+            print(
+                "VIOLATION: ceremony binding transcript_path must be a plain "
+                "filename, not a path",
+                file=sys.stderr,
+            )
+            return 1
+        resolved = Path(args.params_file).resolve().parent / transcript_path
+        try:
+            transcript = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(
+                f"VIOLATION: could not read ceremony transcript {resolved}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
     else:
-        transcript = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
+        try:
+            transcript = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(
+                f"VIOLATION: could not read transcript {args.transcript}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
 
     violations = check_transcript(
         transcript,

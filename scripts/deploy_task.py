@@ -38,10 +38,23 @@ def validate_production_ceremony(
     """Fail closed unless the embedded binding has a real, valid transcript."""
     if not ceremony:
         raise ValueError("production deployment requires an embedded ceremony binding")
-    transcript_name = ceremony.get("transcript_path")
+    transcript_name = str(ceremony.get("transcript_path") or "")
     if not transcript_name:
         raise ValueError("production ceremony binding is missing transcript_path")
-    transcript_path = Path(params_file).resolve().parent / str(transcript_name)
+    # The transcript path is resolved relative to the params file's directory;
+    # only accept a plain filename so an embedded binding cannot point outside
+    # that directory (path traversal).
+    if (
+        transcript_name.startswith("/")
+        or "/" in transcript_name
+        or "\\" in transcript_name
+        or "\x00" in transcript_name
+    ):
+        raise ValueError(
+            "production ceremony transcript_path must be a plain filename, "
+            "not a path (refusing path traversal)"
+        )
+    transcript_path = Path(params_file).resolve().parent / transcript_name
     validation = validate_transcript(transcript_path, allow_single_party=False)
     if validation.transcript_hash != str(ceremony.get("transcript_hash", "")).lower():
         raise ValueError("referenced transcript hash does not match the params ceremony block")
@@ -195,6 +208,8 @@ def main() -> int:
         )
 
     task = client._query_value("TaskRegistry", "Tasks", [args.task_id])
+    if task is None:
+        raise SystemExit(f"task {args.task_id} does not exist on chain")
     sketch = task.get("sketch_config") if isinstance(task, dict) else None
     if isinstance(sketch, dict) and "Some" in sketch:
         sketch = sketch["Some"]
@@ -212,7 +227,9 @@ def main() -> int:
     result = {
         "task_id": args.task_id,
         "model": args.model,
-        "normalized_model_hash": client._query_value("TaskRegistry", "Tasks", [args.task_id])["model_hash"],
+        "normalized_model_hash": (
+            task["model_hash"] if isinstance(task, dict) else None
+        ),
         "crt_primes": list(crt_primes),
         "threshold": threshold,
         "params_id": (

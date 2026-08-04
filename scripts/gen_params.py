@@ -132,6 +132,19 @@ def main() -> int:
         import json
         from datetime import datetime, timezone
 
+        # The embedded binding is resolved relative to the params file's
+        # directory (deploy_task.py: Path(params_file).parent / transcript_path)
+        # and that resolution only accepts a plain filename, so force the
+        # transcript into the SAME directory as --out and store its basename.
+        out_path = Path(args.out).resolve()
+        transcript_path = Path(args.ceremony_transcript).resolve()
+        if transcript_path.parent != out_path.parent:
+            raise SystemExit(
+                f"ceremony transcript must be in the same directory as the "
+                f"params file ({out_path.parent}) so its binding resolves "
+                f"relative to it; move it there and re-run"
+            )
+
         transcript = build_ceremony_transcript(
             params,
             participants=args.participant or ["single-party-dev"],
@@ -149,7 +162,7 @@ def main() -> int:
         params_doc["ceremony"] = {
             "transcript_hash": transcript["transcript_hash"],
             "params_id": transcript["params_id"],
-            "transcript_path": str(Path(args.ceremony_transcript).name),
+            "transcript_path": transcript_path.name,
         }
         with open(args.out, "w", encoding="utf-8") as handle:
             json.dump(params_doc, handle, indent=2, sort_keys=True)

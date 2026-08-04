@@ -45,7 +45,7 @@ import time
 import traceback
 
 from flchain_fl.audit_transport import AuditRevealStore, AuditRevealStoreError
-from flchain_fl.chain_client import SubstrateRPCClient
+from flchain_fl.chain_client import SubstrateRPCClient, _validate_signer_uri
 from flchain_fl.settlement import AuditorDaemon, PASS_SCORE_BPS, SettlementDriver
 
 RPC_URL = os.getenv("CHAIN_RPC_URL", "ws://node:9944")
@@ -97,15 +97,32 @@ def build_chain() -> SubstrateRPCClient:
     # OPERATOR_SIGNER_URI gives the operator its own key so it never shares
     # a nonce sequence with a worker (see docs/SOAK_M1_RESULTS.md §7.5);
     # CHAIN_SIGNER_URI stays as the fallback for existing deployments.
-    signer_uri = (
-        os.getenv("OPERATOR_SIGNER_URI")
-        or os.getenv("CHAIN_SIGNER_URI")
-        or "//Alice"
-    )
+    signer_uri = os.getenv("OPERATOR_SIGNER_URI") or os.getenv("CHAIN_SIGNER_URI")
+    sudo_uri = os.getenv("CHAIN_SUDO_URI")
+    if DEPLOYMENT_MODE == "production":
+        # Never fall back to the well-known dev keys in production: a bare
+        # `//Alice` signer would cast committee votes with a public key.
+        if not signer_uri:
+            raise RuntimeError(
+                "OPERATOR_SIGNER_URI (or CHAIN_SIGNER_URI) is required in "
+                "production; refusing to fall back to the well-known dev key"
+            )
+        if not sudo_uri:
+            raise RuntimeError(
+                "CHAIN_SUDO_URI is required in production; refusing to fall "
+                "back to the well-known dev key"
+            )
+        signer_env = (
+            "OPERATOR_SIGNER_URI"
+            if os.getenv("OPERATOR_SIGNER_URI")
+            else "CHAIN_SIGNER_URI"
+        )
+        _validate_signer_uri(signer_env, signer_uri)
+        _validate_signer_uri("CHAIN_SUDO_URI", sudo_uri)
     return SubstrateRPCClient(
         RPC_URL,
-        signer_uri=signer_uri,
-        sudo_uri=os.getenv("CHAIN_SUDO_URI", "//Alice"),
+        signer_uri=signer_uri or "//Alice",
+        sudo_uri=sudo_uri or "//Alice",
         auto_seal=False,
     )
 
@@ -115,6 +132,7 @@ def validate_audit_transport_config(
     deployment_mode: str,
     reveal_directory: str | None,
     allow_unverified_audits: bool,
+    committee_uris: list[str] | None = None,
 ) -> None:
     """Reject unsafe audit-loop settings before any vote is cast."""
     if deployment_mode.strip().lower() != "production":
@@ -127,6 +145,10 @@ def validate_audit_transport_config(
         raise RuntimeError(
             "FLCHAIN_DP_AUDIT_REVEAL_DIR is required in production"
         )
+    # The `//Alice,//Bob,//Charlie` default is the local/dev committee and
+    # must never reach production: those keys are public.
+    for uri in committee_uris or []:
+        _validate_signer_uri("OPERATOR_COMMITTEE_URIS", uri)
 
 
 class _SinglePendingAuditChain:
@@ -204,11 +226,18 @@ def drain_pending_audits(
                 )
             else:
                 requested_at = entry.get("requested_at")
-                expired = False
-                if requested_at is not None and hasattr(chain, "get_block_number"):
+                # The pallet always sets requested_at when scheduling an audit,
+                # but if it is ever absent (older storage shape) do not skip
+                # the entry forever — treat it as past its deadline and let the
+                # failed-reveal path resolve it.
+                if requested_at is None:
+                    expired = True
+                elif hasattr(chain, "get_block_number"):
                     expired = int(chain.get_block_number()) >= int(requested_at) + max(
                         1, int(reveal_grace_blocks)
                     )
+                else:
+                    expired = False
                 if expired:
                     daemon = AuditorDaemon(
                         _SinglePendingAuditChain(chain, entry),
@@ -253,13 +282,30 @@ def drain_pending_audits(
     return resolved, skipped, bypassed
 
 
+def _build_chain_with_retry() -> SubstrateRPCClient:
+    while True:
+        try:
+            return build_chain()
+        except OSError as exc:
+            # Startup dependency (node not up yet) — keep retrying instead of
+            # dying on first boot. Config errors (RuntimeError/SystemExit) are
+            # not caught here and fail fast.
+            print(
+                f"operator startup dependency unavailable: {exc}; "
+                f"retrying in {INTERVAL}s",
+                flush=True,
+            )
+            time.sleep(INTERVAL)
+
+
 def main() -> None:
     validate_audit_transport_config(
         deployment_mode=DEPLOYMENT_MODE,
         reveal_directory=REVEAL_DIRECTORY,
         allow_unverified_audits=ALLOW_UNVERIFIED_AUDITS,
+        committee_uris=COMMITTEE_URIS,
     )
-    chain = build_chain()
+    chain = _build_chain_with_retry()
     driver = SettlementDriver(chain)
     reveal_store = (
         AuditRevealStore(REVEAL_DIRECTORY) if REVEAL_DIRECTORY else None
@@ -273,27 +319,23 @@ def main() -> None:
     )
     while True:
         try:
-            # 0. DEVNET WORKAROUND: the fl-pow pallet has no prune path for
-            # AuditResults (unlike VerifiedCommitments); once the bounded vec
-            # fills, resolve_audit fails forever and the FL pipeline deadlocks
-            # (observed live at epoch 74). Until the runtime adds
-            # prune_audit_results, clear the storage via sudo before it fills.
+            # 0. AuditResults is a bounded vec; once it fills, resolve_audit
+            # fails forever and the FL pipeline deadlocks. Reclaim near the cap
+            # via the runtime's signed prune_audit_results (the same path
+            # SettlementDriver.settle uses at settle time) instead of a sudo
+            # kill_storage. Retention-gated on-chain (RetentionNotElapsed) —
+            # tolerate and let a later pass retry. Production relies solely on
+            # the per-epoch settle prune; the ad-hoc emergency prune is
+            # dev-only.
             results = chain._query_value("FlPow", "AuditResults", [TASK_ID]) or []
-            if len(results) > 32:
-                sub = chain._substrate
-                key = sub.create_storage_key("FlPow", "AuditResults", [TASK_ID])
-                inner = sub.compose_call(
-                    call_module="System",
-                    call_function="kill_storage",
-                    call_params={"keys": [key.to_hex()]},
-                )
-                call = sub.compose_call(
-                    call_module="Sudo", call_function="sudo", call_params={"call": inner.value}
-                )
-                nonce = sub.get_account_nonce(chain._sudo_signer.ss58_address)
-                ext = sub.create_signed_extrinsic(call=call, keypair=chain._sudo_signer, nonce=nonce)
-                sub.submit_extrinsic(ext, wait_for_inclusion=False)
-                print(f"audit-results近上限({len(results)}), kill_storage submitted", flush=True)
+            if len(results) > 32 and DEPLOYMENT_MODE != "production":
+                try:
+                    chain.prune_audit_results(
+                        TASK_ID, before_epoch=chain.get_task_epoch(TASK_ID) + 1
+                    )
+                except Exception as exc:  # noqa: BLE001 - retention window
+                    if "RetentionNotElapsed" not in str(exc):
+                        traceback.print_exc()
 
             # 0b. Drive round/epoch progress, split by verification profile
             # (spec 11):
