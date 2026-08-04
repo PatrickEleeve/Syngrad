@@ -818,7 +818,7 @@ Deployed values, as of spec 27.
 | `AGGREGATOR_EXCLUSION_WAIT_SECONDS` | 45 | How long a round waits for the chain's verdict before folding unexcluded |
 | `commit_grace_seconds` / cap | 20 / 180 | Open-phase commit quiescence (S6b-1) |
 | `MaxAuditCommittee` / `MinAuditCommitteeSize` | 7 / 3, sampled from the verifier pool | Independence from block production (P1) |
-| `MinWorkerBond` | `1_000` — secures `C_round ≤ 8` | Enforced against `λ · C_round / (P_audit · f_slash)` at task creation (S8) |
+| `MinWorkerBond` | `15_000` — secures `C_round ≤ 125` | Enforced against `λ · C_round / (P_audit · f_slash)` at task creation (S8); expected penalty 0.25·0.10·15 000 = 375 > 3× `BaseRewardPerCommitment` |
 | `EconomicSafetyMarginX100` (λ) | 300 (= 3.0) | Convention, not a derivation |
 | `MaxCohortZX100` | 350 (= 3.5) | Cohort-relative anomaly gate, FLAG-ONLY (S4) |
 | `MinCohortSize` | 5 | Median/MAD are not estimators below this |
