@@ -26,9 +26,11 @@ use crate::secure_agg::shamir::reconstruct_secret;
 
 /// Reconstruct a dropped worker's X25519 private key from signed shares.
 ///
-/// Only signature-valid shares are used; if at least `threshold` of them are
-/// present and the reconstructed key matches `dealer.x25519_public_key`, the
-/// 32-byte private key is returned.
+/// Only signature-valid shares are used; forged/tampered/replayed shares are
+/// SKIPPED rather than aborting the whole round (a single bad share must not
+/// prevent recovery while enough valid shares remain). If at least `threshold`
+/// valid shares are present and the reconstructed key matches
+/// `dealer.x25519_public_key`, the 32-byte private key is returned.
 pub fn reconstruct_dropped_key(
     round: u64,
     dealer: &DealerInfo,
@@ -39,7 +41,12 @@ pub fn reconstruct_dropped_key(
     let mut valid = Vec::with_capacity(submitted.len());
     let mut seen = Vec::with_capacity(submitted.len());
     for signed in submitted {
-        let share = verify_key_share(round, dealer, signed)?;
+        // Skip forged/tampered/replayed shares; a single invalid share must
+        // not abort recovery for every holder as long as enough valid shares
+        // remain to cross the threshold below.
+        let Ok(share) = verify_key_share(round, dealer, signed) else {
+            continue;
+        };
         if seen.contains(&share.holder_id) {
             continue;
         }
@@ -317,24 +324,44 @@ mod tests {
     }
 
     #[test]
-    fn forged_share_aborts_recovery() {
+    fn forged_share_is_skipped_recovery_succeeds() {
+        let round = 9u64;
+        let dropped = make_participant("d", 1);
+        let h1 = make_participant("h1", 2);
+        let h2 = make_participant("h2", 3);
+        let h3 = make_participant("h3", 4);
+
+        let dealer = dealer_of(&dropped);
+        let shares =
+            split_secret(&dropped.dh_private, 2, &[h1.holder_id, h2.holder_id, h3.holder_id])
+                .unwrap();
+        let mut forged =
+            sign_key_shares(&dropped.identity_signing, round, &dealer, &shares).unwrap();
+        // Tamper with ONE share's signature; it must be skipped, not abort the
+        // round, and the two remaining valid shares must still reconstruct.
+        forged[0].signature[0] ^= 0xff;
+
+        let key = reconstruct_dropped_key(round, &dealer, 2, &forged).unwrap();
+        assert_eq!(key, dropped.dh_private);
+    }
+
+    #[test]
+    fn all_shares_forged_yields_insufficient_shares() {
         let round = 9u64;
         let dropped = make_participant("d", 1);
         let holder = make_participant("h", 2);
-        let attacker = make_participant("x", 3);
 
         let dealer = dealer_of(&dropped);
         let shares = split_secret(&dropped.dh_private, 1, &[holder.holder_id]).unwrap();
-        // Attacker re-signs the shares with its own key but the dealer still
-        // advertises the honest identity key, so verification must fail.
         let mut forged =
             sign_key_shares(&dropped.identity_signing, round, &dealer, &shares).unwrap();
-        // Tamper with the signature bytes.
+        // Tamper with the signature bytes of the only submitted share.
         forged[0].signature[0] ^= 0xff;
-        let _ = attacker;
 
+        // With no valid share remaining, recovery must fail CLOSED rather than
+        // reconstruct from garbage.
         let err = reconstruct_dropped_key(round, &dealer, 1, &forged).unwrap_err();
-        assert!(matches!(err, SecureAggError::InvalidShareSignature(_)));
+        assert!(matches!(err, SecureAggError::InsufficientShares { .. }));
     }
 
     #[test]

@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
 use flchain_privacy::{
-    DealerInfo, DroppedWorker, aggregate_masked_values, center_lift, derive_pairwise_mask,
-    derive_pairwise_mask_with_context, generate_dh_keypair, generate_identity_keypair, mask_scalar,
-    mask_vector_mod, minimum_threshold, recover_aggregate, sign_key_shares, split_secret,
-    sum_masked_values,
+    DealerInfo, DroppedWorker, SecureAggError, aggregate_masked_values, center_lift,
+    derive_pairwise_mask, derive_pairwise_mask_with_context, generate_dh_keypair,
+    generate_identity_keypair, mask_scalar, mask_vector_mod, minimum_threshold, recover_aggregate,
+    sign_key_shares, split_secret, sum_masked_values,
 };
 
 #[test]
@@ -277,6 +277,48 @@ fn masked_values_cancel_for_various_n() {
 
 /// Dropout recovery works in the same modular space: after one worker drops,
 /// recovering and cancelling its residual masks yields the survivor sum.
+#[test]
+fn center_lift_zero_modulus_does_not_panic() {
+    // Regression: `mask_modulus_bits == 0` used to underflow the shift
+    // `1u128 << (bits - 1)` and panic. Z_{2^0} = Z_1 = {0}, so every
+    // accumulator maps to 0.
+    for acc in [0u64, 1, 1_000_000, u64::MAX] {
+        assert_eq!(center_lift(acc, 0), 0);
+    }
+}
+
+#[test]
+fn low_order_or_non_canonical_peer_public_key_is_rejected() {
+    let own = generate_dh_keypair();
+    let round = 7u64;
+
+    // All-zero public key (the u = 0 low-order point).
+    let zero = [0u8; 32];
+    assert!(matches!(
+        derive_pairwise_mask(&own.private_key, &zero, round, 6),
+        Err(SecureAggError::InvalidPeerPublicKey)
+    ));
+
+    // u = 1 low-order point: canonical encoding but produces an all-zero
+    // shared secret, so it must be rejected after the DH.
+    let one = {
+        let mut pk = [0u8; 32];
+        pk[0] = 1;
+        pk
+    };
+    assert!(matches!(
+        derive_pairwise_mask(&own.private_key, &one, round, 6),
+        Err(SecureAggError::InvalidPeerPublicKey)
+    ));
+
+    // Non-canonical encoding: u >= 2^255 - 19 (0xff... with the top bit set).
+    let non_canonical = [0xffu8; 32];
+    assert!(matches!(
+        derive_pairwise_mask(&own.private_key, &non_canonical, round, 6),
+        Err(SecureAggError::InvalidPeerPublicKey)
+    ));
+}
+
 #[test]
 fn masked_values_cancel_with_one_dropout_modular() {
     let round = 1234u64;

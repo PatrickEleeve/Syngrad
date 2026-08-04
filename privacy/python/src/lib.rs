@@ -817,15 +817,15 @@ fn py_prove_secret<'py>(
     context: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let s = pybytes_to_canonical_biguint(secret, "secret")?;
-    if s >= BigUint::from(params.inner.lift_prime) {
-        return Err(PyValueError::new_err("secret must be less than lift_prime"));
-    }
     let proof_context = proof_context_from_optional_dict(context)?;
+    // `prove_secret` validates the parameters and the secret range and returns
+    // an error (rather than panicking) when they are invalid.
     let bundle = if proof_context == ProofContext::empty() {
         prove_secret(&params.inner, s, seed)
     } else {
         prove_secret_with_context(&params.inner, s, seed, &proof_context)
-    };
+    }
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
     vss_bundle_to_dict(py, &bundle)
 }
 

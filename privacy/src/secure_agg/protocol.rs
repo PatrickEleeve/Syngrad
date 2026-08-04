@@ -3,6 +3,31 @@ use std::collections::HashMap;
 use crate::secure_agg::masking::{DEFAULT_MASK_MODULUS_BITS, center_lift};
 use crate::secure_agg::{SecureAggError, mask_scalar, minimum_threshold, public_key_from_private};
 
+/// TEST/SIMULATION-ONLY helper. Do NOT use in production.
+///
+/// # SECURITY WARNING — never run this on the aggregator
+///
+/// This function collects every worker's PRIVATE X25519 key into one place
+/// (`private_keys`) and masks each worker's value against its peers. In the
+/// real protocol a worker masks its OWN value locally with its own private key
+/// and only ever sends the masked result to the aggregator; private keys must
+/// never leave the worker, so the aggregator must never be able to call this.
+/// It exists only for round-trip tests and simulation harnesses that emulate
+/// the full set of participants in one process.
+///
+/// # Masking-convention caveat (incompatible with dropout recovery)
+///
+/// This helper adds masks only over the ACTIVE set (`values.keys()`), i.e. the
+/// survivors' own peer set, and requires the private key of every active
+/// worker. That is a DIFFERENT convention from
+/// [`recover_aggregate`](crate::secure_agg::recover_aggregate) /
+/// [`dropped_worker_residual`](crate::secure_agg::dropped_worker_residual),
+/// which assume the masks were computed over the FULL participant set and that
+/// each dropped worker's residual pairwise masks are cancelled from the
+/// survivor sum. The two conventions are NOT interchangeable: do not feed the
+/// output of this helper into the dropout-recovery functions, and do not mix
+/// the full-set masking assumption of `recover_aggregate` with the survivor-
+/// set masking performed here.
 pub fn aggregate_masked_values(
     round: u64,
     values: &HashMap<String, i64>,

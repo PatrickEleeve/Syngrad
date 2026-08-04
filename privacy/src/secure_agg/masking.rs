@@ -30,6 +30,12 @@ pub fn center_lift(acc: u64, mask_modulus_bits: u32) -> i64 {
     if mask_modulus_bits >= 64 {
         return acc as i64;
     }
+    // `mask_modulus_bits == 0` is degenerate: Z_{2^0} = Z_1 = {0}, so every
+    // accumulator reduces to 0. Guard before `mask_modulus_bits - 1` below,
+    // which would underflow and panic in debug builds.
+    if mask_modulus_bits == 0 {
+        return 0;
+    }
     let modulus = 1u128 << mask_modulus_bits;
     let half = 1u128 << (mask_modulus_bits - 1);
     let reduced = u128::from(acc) & (modulus - 1);
@@ -56,6 +62,8 @@ pub enum SecureAggError {
     MissingPrivateKey(String),
     #[error("missing public key for peer {0}")]
     MissingPeerKey(String),
+    #[error("peer X25519 public key is invalid (zero or non-canonical low-order point)")]
+    InvalidPeerPublicKey,
     #[error("private key does not match public key for worker {0}")]
     KeyMismatch(String),
     #[error("insufficient active participants: got {active}, need at least {required}")]
@@ -80,6 +88,49 @@ pub enum SecureAggError {
     ReconstructionMismatch(String),
     #[error("no surviving holders submitted shares for dropped worker {0}")]
     NoSharesForDropped(String),
+}
+
+/// Validate a peer X25519 public key before using it in a Diffie-Hellman.
+///
+/// x25519-dalek does not validate incoming public keys: a low-order (or
+/// all-zero) u-coordinate silently produces a zero shared secret, which would
+/// let a malicious peer force a known mask onto a victim. This rejects:
+///   - the all-zero 32-byte encoding,
+///   - non-canonical encodings: the 255th bit set, or the 255-bit
+///     little-endian u-coordinate `>= 2^255 - 19`.
+///
+/// The remaining low-order u-coordinates (e.g. `u = 1`) are caught after the
+/// DH by checking the shared secret is non-zero in [`derive_pairwise_mask`] &
+/// co. (a cofactor-cleared scalar times any low-order point is the identity,
+/// i.e. an all-zero shared secret).
+fn is_valid_peer_public_key(peer_public_key: &[u8; 32]) -> bool {
+    if peer_public_key.iter().all(|&b| b == 0) {
+        return false;
+    }
+    // Canonical X25519 u-coordinate: bit 255 is always 0 (u < 2^255).
+    if peer_public_key[31] & 0x80 != 0 {
+        return false;
+    }
+    // u must be < p = 2^255 - 19. Little-endian bytes of p:
+    // [0xed, 0xff, ..., 0xff, 0x7f].
+    const P_LE: [u8; 32] = [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, //
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, //
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, //
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, //
+    ];
+    let mut u = *peer_public_key;
+    u[31] &= 0x7f; // the top bit is not part of the u-coordinate
+    for i in (0..32).rev() {
+        if u[i] < P_LE[i] {
+            return true;
+        }
+        if u[i] > P_LE[i] {
+            return false;
+        }
+    }
+    // u == p, i.e. not < p: non-canonical.
+    false
 }
 
 pub fn generate_dh_keypair() -> DhKeypair {
@@ -108,10 +159,19 @@ pub fn derive_pairwise_mask(
     if !(1..=8).contains(&mask_bytes) {
         return Err(SecureAggError::InvalidMaskBytes);
     }
+    if !is_valid_peer_public_key(peer_public_key) {
+        return Err(SecureAggError::InvalidPeerPublicKey);
+    }
 
     let secret = StaticSecret::from(*private_key);
     let peer = PublicKey::from(*peer_public_key);
     let shared_secret = secret.diffie_hellman(&peer);
+    // Reject low-order points (u = 1, ...): a cofactor-cleared scalar times a
+    // low-order point is the identity, i.e. an all-zero shared secret that an
+    // attacker could force a known mask from.
+    if shared_secret.as_bytes().iter().all(|&b| b == 0) {
+        return Err(SecureAggError::InvalidPeerPublicKey);
+    }
 
     expand_mask(shared_secret.as_bytes(), round, mask_bytes, &[])
 }
@@ -134,10 +194,17 @@ pub fn derive_pairwise_mask_with_context(
     if public_key_from_private(private_key) != *own_public_key {
         return Err(SecureAggError::KeyMismatch(own_worker_id.to_string()));
     }
+    if !is_valid_peer_public_key(peer_public_key) {
+        return Err(SecureAggError::InvalidPeerPublicKey);
+    }
 
     let secret = StaticSecret::from(*private_key);
     let peer = PublicKey::from(*peer_public_key);
     let shared_secret = secret.diffie_hellman(&peer);
+    // Reject low-order points (see [`derive_pairwise_mask`]).
+    if shared_secret.as_bytes().iter().all(|&b| b == 0) {
+        return Err(SecureAggError::InvalidPeerPublicKey);
+    }
     let transcript = pair_context_transcript(
         own_worker_id,
         own_public_key,
@@ -231,9 +298,16 @@ pub fn derive_pairwise_mask_stream_seed(
     if public_key_from_private(private_key) != *own_public_key {
         return Err(SecureAggError::KeyMismatch(own_worker_id.to_string()));
     }
+    if !is_valid_peer_public_key(peer_public_key) {
+        return Err(SecureAggError::InvalidPeerPublicKey);
+    }
     let secret = StaticSecret::from(*private_key);
     let peer = PublicKey::from(*peer_public_key);
     let shared_secret = secret.diffie_hellman(&peer);
+    // Reject low-order points (see [`derive_pairwise_mask`]).
+    if shared_secret.as_bytes().iter().all(|&b| b == 0) {
+        return Err(SecureAggError::InvalidPeerPublicKey);
+    }
     let transcript = pair_context_transcript(
         own_worker_id,
         own_public_key,
