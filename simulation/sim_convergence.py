@@ -80,9 +80,16 @@ def clip_gradient(grad: float, max_norm: float) -> float:
     return grad
 
 
-def add_dp_noise(grad: float, sigma: float, max_norm: float) -> tuple[float, float]:
-    """Add calibrated Gaussian noise for DP."""
-    noise = random.gauss(0, sigma * max_norm)
+def add_dp_noise(grad: float, sigma: float, max_norm: float, num_grads: int) -> tuple[float, float]:
+    """Add calibrated Gaussian noise for DP.
+
+    Noise std = sigma * max_norm / num_grads. This matches standard DP-SGD /
+    Opacus semantics: ``sigma * C`` noise is added to the per-sample gradient
+    SUM, which is then divided by the batch size to obtain the average. Without
+    the ``/ num_grads`` factor, sigma here would be n× the Opacus noise
+    multiplier used by sim_privacy_budget.py.
+    """
+    noise = random.gauss(0, sigma * max_norm / num_grads)
     return grad + noise, abs(noise)
 
 
@@ -115,11 +122,14 @@ def simulate_round(
     # Aggregate (FedAvg)
     if gradients:
         avg_grad = statistics.mean(gradients)
+        # Add DP noise to the aggregate. Noise std = sigma*C/len so sigma has
+        # the same meaning as the Opacus noise multiplier in sim_privacy_budget.
+        avg_grad, dp_noise = add_dp_noise(avg_grad, config.dp_sigma, config.max_grad_norm, len(gradients))
     else:
+        # No accepted gradients (e.g. --honest 0 and every Byzantine filtered):
+        # nothing to aggregate, and no batch to calibrate noise against.
         avg_grad = 0.0
-
-    # Add DP noise to aggregate
-    avg_grad, dp_noise = add_dp_noise(avg_grad, config.dp_sigma, config.max_grad_norm)
+        dp_noise = 0.0
 
     # SGD update
     new_param = param - config.learning_rate * avg_grad
@@ -174,11 +184,11 @@ def print_summary(results: list[RoundResult], config: ConvergenceConfig) -> None
     target_50 = initial_loss * 0.5
     rounds_to_50 = next((r.round_num for r in results if r.loss < target_50), None)
     print("  Convergence Speed:")
-    print(f"    Rounds to 50% reduction: {rounds_to_50 if rounds_to_50 else 'N/A'}")
+    print(f"    Rounds to 50% reduction: {rounds_to_50 if rounds_to_50 is not None else 'N/A'}")
 
     target_90 = initial_loss * 0.1
     rounds_to_90 = next((r.round_num for r in results if r.loss < target_90), None)
-    print(f"    Rounds to 90% reduction: {rounds_to_90 if rounds_to_90 else 'N/A'}")
+    print(f"    Rounds to 90% reduction: {rounds_to_90 if rounds_to_90 is not None else 'N/A'}")
     print()
 
     # Byzantine impact
@@ -213,6 +223,9 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--csv", default=None, help="Write per-round records to this CSV path")
     args = parser.parse_args()
+
+    if args.rounds < 1:
+        parser.error("--rounds must be >= 1")
 
     random.seed(args.seed)
 

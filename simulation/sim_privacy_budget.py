@@ -42,17 +42,25 @@ def compute_rdp_alpha(sigma: float, alpha: float) -> float:
     Compute RDP guarantee for a single Gaussian mechanism step.
     RDP at order α: ε(α) = α / (2σ²)
     """
+    if sigma <= 0.0:
+        return float("inf")
     return alpha / (2.0 * sigma * sigma)
 
 
 def rdp_to_dp(rdp_epsilon: float, alpha: float, delta: float) -> float:
     """
     Convert RDP guarantee to (ε, δ)-DP via the optimal conversion.
-    ε = rdp_ε - (log(δ) + log(α-1)) / (α-1) + log(1 - 1/α)
+
+    ε = rdp_ε - log(δ) / (α-1) + log(1 - 1/α)
+
+    Matches ``flchain_fl.dp.RDPAccountant._rdp_to_dp`` exactly (the ``+log(1 -
+    1/α)`` term tightens the bound; an older version omitted it).
     """
     if alpha <= 1:
         return float("inf")
-    return rdp_epsilon + math.log(1.0 / delta) / (alpha - 1) - math.log(alpha) / (alpha - 1)
+    if delta <= 0.0:
+        return float("inf")
+    return rdp_epsilon - math.log(delta) / (alpha - 1) + math.log(1.0 - 1.0 / alpha)
 
 
 def subsampling_rate(batch_size: int, dataset_size: int) -> float:
@@ -60,25 +68,80 @@ def subsampling_rate(batch_size: int, dataset_size: int) -> float:
     return min(1.0, batch_size / dataset_size)
 
 
+def _log_sum_exp(values: list[float]) -> float:
+    """Numerically stable ``log(sum(exp(values)))``."""
+    finite = [v for v in values if v != float("-inf")]
+    if not finite:
+        return float("-inf")
+    m = max(finite)
+    if m == float("inf"):
+        return float("inf")
+    total = 0.0
+    for v in values:
+        total += math.exp(v - m)
+    return m + math.log(total)
+
+
 def rdp_subsampled(sigma: float, alpha: float, q: float) -> float:
     """
-    RDP for subsampled Gaussian mechanism (tight bound).
-    Simplified: uses the Poisson subsampling amplification.
-    For small q: ε_subsampled(α) ≈ q² · α / (2σ²)
+    RDP for the subsampled Gaussian mechanism (Mironov et al. 2019).
+
+    Implements the full integer-order binomial upper bound, matching
+    ``flchain_fl.dp.RDPAccountant._subsampled_gaussian_rdp``::
+
+        R_alpha <= 1/(alpha-1) *
+            log( sum_{k=0}^{alpha} C(alpha, k) (1-q)^{alpha-k} q^k
+                                   * exp( (k^2 - k) / (2 sigma^2) ) )
+
+    rather than the leading-order ``q^2 * alpha / (2 sigma^2)`` term, which
+    materially under-counts privacy spend as ``q`` grows. The sum is evaluated
+    in log-space (log-sum-exp) for numerical stability. At ``q >= 1`` the bound
+    collapses to the exact Gaussian RDP ``alpha / (2 sigma^2)``.
     """
-    base_rdp = compute_rdp_alpha(sigma, alpha)
+    if sigma <= 0.0:
+        return float("inf")
+    if q <= 0.0:
+        return 0.0
     if q >= 1.0:
-        return base_rdp
-    # Subsampling amplification (first-order approximation)
-    return min(base_rdp, q * q * alpha / (2.0 * sigma * sigma) + q * base_rdp)
+        return compute_rdp_alpha(sigma, alpha)
+
+    # The closed-form bound is defined for integer orders; round non-integer
+    # alpha up (RDP is monotone in the order, so this stays an upper bound).
+    a_int = int(alpha) if float(alpha).is_integer() else int(math.ceil(alpha))
+    if a_int < 2:
+        a_int = 2
+
+    log_q = math.log(q)
+    log_1mq = math.log1p(-q)
+    two_sigma_sq = 2.0 * sigma * sigma
+
+    log_terms: list[float] = []
+    for k in range(a_int + 1):
+        log_binom = (
+            math.lgamma(a_int + 1)
+            - math.lgamma(k + 1)
+            - math.lgamma(a_int - k + 1)
+        )
+        log_term = (
+            log_binom
+            + (a_int - k) * log_1mq
+            + k * log_q
+            + (k * k - k) / two_sigma_sq
+        )
+        log_terms.append(log_term)
+
+    return _log_sum_exp(log_terms) / (a_int - 1.0)
 
 
 def simulate_budget(config: PrivacyConfig) -> list[dict]:
     """Simulate privacy budget accumulation over training rounds."""
     q = subsampling_rate(config.batch_size, config.dataset_size)
 
-    # Try multiple RDP orders and pick the tightest
-    alphas = [1.5, 2, 3, 4, 5, 8, 16, 32, 64]
+    # Try multiple RDP orders and pick the tightest.
+    # Integer orders 2..=64 match fl/flchain_fl/dp.py DEFAULT_ALPHAS — the
+    # closed-form subsampled-Gaussian binomial bound is only defined for
+    # integer alpha.
+    alphas = list(range(2, 65))
 
     results = []
 
@@ -91,7 +154,7 @@ def simulate_budget(config: PrivacyConfig) -> list[dict]:
             # Accumulate RDP epsilon over rounds (linear composition)
             rdp_eps = round_num * rdp_subsampled(config.noise_multiplier, alpha, q)
             # Convert to (ε, δ)-DP
-            dp_eps = rdp_to_dp(rdp_eps, alpha, config.target_delta)
+            dp_eps = max(0.0, rdp_to_dp(rdp_eps, alpha, config.target_delta))
             if dp_eps < best_epsilon:
                 best_epsilon = dp_eps
                 best_alpha = alpha
@@ -184,6 +247,13 @@ def main():
     parser.add_argument("--workers", type=int, default=20)
     parser.add_argument("--csv", default=None, help="Write per-round records to this CSV path")
     args = parser.parse_args()
+
+    if args.sigma <= 0:
+        parser.error("--sigma must be > 0 (RDP formulas divide by sigma^2)")
+    if args.dataset_size <= 0:
+        parser.error("--dataset-size must be > 0 (subsampling rate q = batch/size)")
+    if args.batch_size <= 0:
+        parser.error("--batch-size must be > 0")
 
     config = PrivacyConfig(
         target_epsilon=args.target_epsilon,
