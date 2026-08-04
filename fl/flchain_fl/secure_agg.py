@@ -86,6 +86,12 @@ class SimpleMaskingProtocol:
     when the ``cryptography`` package is not available.  Masks are
     derived deterministically from (worker_id, peer_id, round_id) via
     SHA-256, so they cancel on summation across all participants.
+
+    **This provides NO privacy guarantee (LOW-11).** Every mask is a public
+    function of ``(worker_id, peer_id, round_id)``, so any observer can
+    recompute all masks and strip them from the aggregate. It is DISABLED by
+    default and only runs when ``FLCHAIN_ALLOW_SIMPLE_AGG=1`` is set
+    explicitly — never enable it for real privacy-sensitive workloads.
     """
 
     @staticmethod
@@ -331,8 +337,20 @@ class DHMaskingProtocol:
         _, X25519PublicKey = cls._get_x25519()
         HKDF, SHA256 = cls._get_hkdf()
 
+        # LOW-12: reject malformed / all-zero / low-order peer public keys.
+        # A low-order point makes the ECDH shared secret all-zero, so the
+        # attacker could force a mask to a known value and break the pairwise
+        # cancellation guarantee. RFC 7748 requires dropping an all-zero
+        # shared secret.
+        peer_public_key_bytes = bytes(peer_public_key_bytes)
+        if len(peer_public_key_bytes) != 32:
+            raise ValueError("X25519 public keys must be exactly 32 bytes")
+        if not any(peer_public_key_bytes):
+            raise ValueError("all-zero X25519 public key rejected")
         peer_pk = X25519PublicKey.from_public_bytes(peer_public_key_bytes)
         shared_secret: bytes = private_key.exchange(peer_pk)
+        if not any(shared_secret):
+            raise ValueError("peer X25519 public key is a low-order point")
 
         info = b"flchain-mask:" + struct.pack(">Q", round_id)
         derived = HKDF(
@@ -597,15 +615,35 @@ class ThresholdUnmaskCoordinator:
         identity_public_key: bytes,
         threshold: int,
     ) -> None:
-        """Register a dropped worker whose masks must be cancelled."""
+        """Register a dropped worker whose masks must be cancelled.
+
+        Registration is IMMUTABLE (MED-10): re-registering the same worker
+        with the same public keys and threshold is an idempotent no-op, but a
+        different key or threshold is rejected rather than silently
+        overwriting the dealer the shares were verified against. The threshold
+        is fixed by the protocol at registration time.
+        """
         if threshold < 1:
             raise ValueError("threshold must be at least 1")
-        self._dealers[worker_id] = DealerRegistration(
+        registration = DealerRegistration(
             worker_id=worker_id,
             x25519_public_key=bytes(x25519_public_key),
             identity_public_key=bytes(identity_public_key),
             threshold=int(threshold),
         )
+        existing = self._dealers.get(worker_id)
+        if existing is not None:
+            if (
+                existing.x25519_public_key != registration.x25519_public_key
+                or existing.identity_public_key != registration.identity_public_key
+                or existing.threshold != registration.threshold
+            ):
+                raise ValueError(
+                    f"dropped worker {worker_id} is already registered with "
+                    "different public keys or threshold; registration is immutable"
+                )
+            return
+        self._dealers[worker_id] = registration
         self._shares.setdefault(worker_id, {})
 
     def submit_share(self, dropped_worker_id: str, signed_share: dict) -> bool:

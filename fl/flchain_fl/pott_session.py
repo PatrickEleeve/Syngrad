@@ -103,15 +103,42 @@ class PottSession:
     def _load_or_create_salt(self) -> bytes:
         """The salt MUST survive restarts: it is an input to `data_root`, so a
         regenerated salt silently invalidates the on-chain commitment and every
-        audit served against it."""
+        audit served against it.
+
+        A missing file creates a fresh salt; a PRESENT but corrupted file
+        (unreadable JSON, malformed hex, or a width other than 32 bytes) is a
+        loud error, never a silent regeneration (LOW-14) — the new salt would
+        break the already-committed dataset root.
+        """
         if self._salt is not None:
             return self._salt
         try:
             with open(self.salt_path, "rb") as handle:
-                self._salt = bytes.fromhex(json.loads(handle.read().decode())["salt"])
-                return self._salt
-        except (FileNotFoundError, KeyError, ValueError):
+                salt_hex = json.loads(handle.read().decode())["salt"]
+        except FileNotFoundError:
             pass
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"dataset salt file {self.salt_path} is unreadable ({exc}); "
+                "refusing to regenerate a salt that would invalidate the "
+                "on-chain dataset commitment"
+            ) from exc
+        else:
+            try:
+                salt = bytes.fromhex(salt_hex)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"dataset salt file {self.salt_path} holds malformed hex "
+                    f"({exc}); refusing to regenerate the salt"
+                ) from exc
+            if len(salt) != 32:
+                raise ValueError(
+                    f"dataset salt file {self.salt_path} holds a "
+                    f"{len(salt)}-byte salt, not 32; refusing to regenerate "
+                    "a salt that would invalidate the on-chain commitment"
+                )
+            self._salt = salt
+            return salt
         salt = secrets.token_bytes(32)
         tmp = f"{self.salt_path}.tmp"
         with open(tmp, "wb") as handle:

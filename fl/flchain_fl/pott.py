@@ -562,6 +562,14 @@ class TranscriptRecorder:
     ) -> bytes:
         scale = self._transcript.scale_log2
         before = state_hash(state_before, scale_log2=scale)
+        # LOW-13: step 0 must depart from the committed model_root. A
+        # recorder that starts anywhere else produces a transcript whose first
+        # leaf cannot be anchored to the model the task committed, so the
+        # auditor would (correctly) reject it later — fail here instead.
+        if int(index) == 0 and before != self._transcript.model_root:
+            raise ValueError(
+                "step 0 state_before does not match the committed model_root"
+            )
         # Chain check: this step's input must be the previous step's output.
         # A recorder that silently accepted a break would produce a transcript
         # no auditor could ever validate.

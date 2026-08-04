@@ -54,11 +54,16 @@ def derive_signed_coordinates(seed: bytes, vector_len: int, count: int) -> list[
         ).digest()
         counter += 1
         index = int.from_bytes(digest[:8], "big") % vector_len
-        if index in seen:
-            continue
-        seen.add(index)
-        sign = 1 if digest[8] & 1 == 0 else -1
-        selected.append(SignedCoordinate(index=index, sign=sign))
+        if index not in seen:
+            seen.add(index)
+            sign = 1 if digest[8] & 1 == 0 else -1
+            selected.append(SignedCoordinate(index=index, sign=sign))
+        # Pathological guard (LOW-15): when vector_len is tiny, collisions
+        # are frequent and the rejection loop could spin for a long time; stop
+        # once far more draws were tried than the space can need (same rule as
+        # pott.derive_batch_indices).
+        if counter > 4 * vector_len + 64:
+            break
 
     return selected
 

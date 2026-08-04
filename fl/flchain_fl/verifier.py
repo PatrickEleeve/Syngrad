@@ -459,11 +459,15 @@ class RoundVerifier:
             dimensions["sketch"] = "unverified"
 
         # --- participant_root dimension (advisory only) --------------------
+        # LOW-16: a real mismatch is recorded as "mismatch" (distinct from
+        # "unverified"), but it stays ADVISORY: legacy aggregators derive
+        # participant_root from gRPC worker-id strings, so a mismatch is not
+        # proof of misbehaviour and is excluded from the approve verdict below.
         if participants:
             canonical = participant_root_from_accounts(participants)
             declared = _as_bytes32(proposal.get("participant_root"))
             dimensions["participant_root"] = (
-                "ok" if canonical == declared else "unverified"
+                "ok" if canonical == declared else "mismatch"
             )
         else:
             dimensions["participant_root"] = "unverified"
@@ -479,7 +483,16 @@ class RoundVerifier:
         else:
             dimensions["da"] = "unverified"
 
-        verified = [value for value in dimensions.values() if value != "unverified"]
+        # The participant_root dimension is ADVISORY (spec 13): legacy
+        # aggregators derive it from gRPC worker-id strings, so a mismatch is
+        # not proof of misbehaviour and must never reject a round by itself.
+        # It is reported as ok/mismatch for observability but excluded from
+        # the binding verdict.
+        verified = [
+            value
+            for dim, value in dimensions.items()
+            if value != "unverified" and dim != "participant_root"
+        ]
         if not verified:
             approve: bool | None = None  # abstain
         else:

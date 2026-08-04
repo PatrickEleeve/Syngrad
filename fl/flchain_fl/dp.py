@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 import os
-import secrets
 
 # Width of the genuine random DP noise seed committed on-chain.
 DP_SEED_BYTES = 32
@@ -92,14 +91,20 @@ class DifferentialPrivacy:
         actually reproducible at audit time (unlike the previous low-entropy
         ``H(nonce:clipped:sigma:noise)`` seed derived *from* the noise).
 
-        ``seed=None`` draws a fresh random seed (legacy behavior); M7 workers
-        pass a chain-mixed seed from :func:`derive_dp_noise_seed`, using an
-        immutable registered-key VRF over a delayed finalized chain beacon.
+        ``seed`` is REQUIRED and MUST be the M7 chain-mixed seed from
+        :func:`derive_dp_noise_seed` — a SHA-256 mix of the registered-key VRF
+        output and the delayed finalized chain beacon. The legacy
+        ``seed=None`` fresh-random path was removed (HIGH-1): it let a caller
+        inject a self-chosen seed and thereby pick the noise independently of
+        the beacon/VRF binding the commitment is later judged against.
         """
         clipped = max(0.0, min(gradient_norm, self.max_gradient_norm))
         if seed is None:
-            seed = secrets.token_bytes(DP_SEED_BYTES)
-        elif len(seed) != DP_SEED_BYTES:
+            raise ValueError(
+                "privatize_norm requires the M7 chain-derived DP noise seed; "
+                "call derive_dp_noise_seed(...) and pass the result"
+            )
+        if len(seed) != DP_SEED_BYTES:
             raise ValueError(f"seed must be exactly {DP_SEED_BYTES} bytes")
         noise = gaussian_from_seed(seed, 0.0, self.noise_std())
         privatized = max(0.0, clipped + noise)

@@ -6,6 +6,7 @@ import os
 import secrets
 from typing import Any
 
+from .dp import DP_SEED_BYTES
 from .gradient_quantizer import GradientQuantizer
 
 try:
@@ -146,15 +147,34 @@ def verify_dp_noise_commitment(
 
 
 def _challenge(label: bytes, *values: int | bytes) -> int:
+    """Fiat-Shamir challenge over ``label ‖ context ‖ values``.
+
+    Every part is length-prefixed with a u64 BE length before hashing, which
+    makes the encoding injective: a bare concatenation of variable-width
+    integers is not (``(1, 2)`` and ``(258,)`` would collide). The byte layout
+    mirrors the Rust twin's ``hash_to_biguint`` (``privacy/src/commitment/
+    rsa_group.rs``), which length-prefixes each transcript part the same way,
+    so no Rust-side change is needed — the Rust encoding is already injective.
+    """
     hasher = hashlib.sha256()
-    hasher.update(label)
+    for part in _challenge_parts(label, *values):
+        hasher.update(len(part).to_bytes(8, "big"))
+        hasher.update(part)
+    return int.from_bytes(hasher.digest(), "big")
+
+
+def _challenge_parts(label: bytes, *values: int | bytes):
+    """Yield the part bytes fed to :func:`_challenge`.
+
+    Integers encode as minimal big-endian bytes (``b"\\x00"`` for zero),
+    matching the Rust ``biguint_bytes``; bytes pass through unchanged.
+    """
+    yield label
     for value in values:
         if isinstance(value, bytes):
-            hasher.update(value)
-            continue
-        width = max(1, (value.bit_length() + 7) // 8)
-        hasher.update(value.to_bytes(width, "big"))
-    return int.from_bytes(hasher.digest(), "big")
+            yield bytes(value)
+        else:
+            yield _int_to_bytes(int(value))
 
 
 def _mod_inverse(value: int, modulus: int) -> int:
@@ -514,6 +534,11 @@ class CommitmentBundle:
         if lhs != rhs:
             return False
 
+        # The shard modulus must be one of the task's CRT primes (MED-4): a
+        # proof over an out-of-set prime would let a worker claim a residue
+        # modulo a modulus nobody assigned to this shard.
+        if self.mod_proof.shard_prime not in params.crt_primes:
+            return False
         residue = self.quantized_norm % self.mod_proof.shard_prime
         if residue != self.mod_proof.shard_residue:
             return False
@@ -587,6 +612,17 @@ class VSSProver:
         quantized_norm = self._quantize_and_validate_gradient_norm(gradient_norm)
         if proof_context is not None and proof_context.shard_index != shard_index:
             raise ValueError("proof context shard_index does not match commitment shard_index")
+        # HIGH-1: the DP noise seed MUST be the M7 chain-derived 32-byte seed
+        # (mix of the registered-key VRF output and the delayed finalized
+        # chain beacon). Accepting an arbitrary/self-chosen seed here would let
+        # a caller pick the noise independently of the binding the committee
+        # later re-executes. The worker obtains it via derive_dp_noise_seed.
+        if dp_noise_seed is None or len(dp_noise_seed) != DP_SEED_BYTES:
+            raise ValueError(
+                f"dp_noise_seed must be exactly {DP_SEED_BYTES} bytes and "
+                "derived from the chain beacon/registration-key VRF "
+                "(derive_dp_noise_seed)"
+            )
 
         if self.config.use_rust_backend:
             return self._commit_and_prove_with_rust_backend(
@@ -604,13 +640,18 @@ class VSSProver:
             )
 
         shard_prime = self.config.crt_primes[shard_index]
-        randomness = secrets.randbits(64) + 2
+        # MED-8: this pure-Python VSS fallback is local-development only
+        # (production forces the Rust backend via _rust_vss_required) and its
+        # statistical hiding is weaker than the Rust backend's rsa_bits+128
+        # blinding. Bump the blinding to 256 bits so a demo cannot silently
+        # ship with 64-bit hiding. Do NOT rely on this path for production.
+        randomness = secrets.randbits(256) + 2
         commitment = (
             pow(self.params.generator_g, quantized_norm, self.params.rsa_modulus)
             * pow(self.params.generator_h, randomness, self.params.rsa_modulus)
         ) % self.params.rsa_modulus
 
-        range_blinding = secrets.randbits(64) + 3
+        range_blinding = secrets.randbits(256) + 3
         range_t = pow(self.params.generator_h, range_blinding, self.params.rsa_modulus)
         range_challenge = _challenge(
             b"flchain-range-v1",
@@ -630,8 +671,8 @@ class VSSProver:
 
         residue = quantized_norm % shard_prime
         quotient = (quantized_norm - residue) // shard_prime
-        blind_k = secrets.randbits(64) + 5
-        blind_r = secrets.randbits(64) + 7
+        blind_k = secrets.randbits(256) + 5
+        blind_r = secrets.randbits(256) + 7
         g_tilde = pow(self.params.generator_g, shard_prime, self.params.rsa_modulus)
         mod_t = (
             pow(g_tilde, blind_k, self.params.rsa_modulus)
