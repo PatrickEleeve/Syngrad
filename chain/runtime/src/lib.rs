@@ -452,6 +452,10 @@ impl pallet_aggregation::Config for Runtime {
     type MaxOpeningSaltBytes = ConstU32<64>;
     // Aligned with fl-pow's MaxVerifiedCommitmentsPerTask.
     type MaxRoundParticipants = ConstU32<64>;
+    // One alignment entry per (shard, worker) across up to 16 shards per task
+    // (task-registry MaxCrtPrimes) — the per-epoch ledger must not fill up
+    // after the first shard's participants (Codex P2).
+    type MaxAlignmentEntriesPerEpoch = ConstU32<1024>;
     // S6a robust outlier statistic (docs/FLPOW_SECURITY.md S6). OBSERVE-ONLY:
     // flagged workers are published but still fold into the aggregate.
     // 3.5 MAD is the conventional robust-z cutoff; a worker must exceed it on

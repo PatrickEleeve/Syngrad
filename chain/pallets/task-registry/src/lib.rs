@@ -645,6 +645,10 @@ pub mod pallet {
         InvalidCrtPrimes,
         TaskNotFound,
         NoWorkersRegistered,
+        /// Codex P2: registered workers exist but not every model shard could
+        /// be placed (every remaining worker is at its concurrency cap), so
+        /// assigning would leave shards that can never be trained.
+        NotEnoughWorkers,
         TooManyAssignments,
         TooManyActiveWorkers,
         TooManyPendingTasks,
@@ -970,6 +974,13 @@ pub mod pallet {
             ensure!(!workers.is_empty(), Error::<T>::NoWorkersRegistered);
 
             let assignments = assign_shards(&task, &workers);
+            // Codex P2: never commit a PARTIAL schedule. If the shards that
+            // could not be placed are still marked Assigned, the task runs
+            // with shards no worker can ever commit or aggregate.
+            ensure!(
+                assignments.len() as u32 == task.model.num_shards as u32,
+                Error::<T>::NotEnoughWorkers
+            );
             let assignments =
                 BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(assignments)
                     .map_err(|_| Error::<T>::TooManyAssignments)?;
@@ -1803,10 +1814,11 @@ pub mod pallet {
                 }
 
                 let assignments = assign_shards(&task, &workers);
-                if assignments.is_empty() {
-                    // Every candidate worker is at its concurrency cap; no
-                    // shard could be placed. Leave the task Pending so it can
-                    // be retried once a worker frees up.
+                if assignments.len() < task.model.num_shards as usize {
+                    // Codex P2: not every model shard could be placed (every
+                    // remaining worker is at its concurrency cap). Leave the
+                    // task Pending so it can be retried once capacity frees up
+                    // rather than running with shards that can never commit.
                     continue;
                 }
 

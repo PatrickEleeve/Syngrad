@@ -126,14 +126,22 @@ const DEV_SEED_NAMES: &[&str] = &[
     "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten",
 ];
 
-/// True when `uri` is a `//<dev-name>...` SURI backed by a well-known public
-/// key (including derived paths such as `//Alice//stash`).
+/// True when `uri` is backed by a well-known public key and must never govern
+/// a `ChainType::Live` chain.
+///
+/// The rule is broader than the named dev accounts: Substrate treats ANY
+/// `//<path>` SURI without a mnemonic as derived from the well-known empty
+/// dev phrase, so `//ci-sudo-…`, `//prod-signer` or `//Alice//stash` all have
+/// publicly reproducible private keys. Reject every `//`-prefixed SURI, not
+/// just the canonical names.
 fn is_dev_seed_uri(uri: &str) -> bool {
-    uri.trim()
-        .strip_prefix("//")
-        .and_then(|rest| rest.split("//").next())
-        .map(|name| DEV_SEED_NAMES.contains(&name))
-        .unwrap_or(false)
+    let uri = uri.trim();
+    if uri.starts_with("//") {
+        return true;
+    }
+    // Belt-and-suspenders: a bare well-known dev name is not a valid mnemonic
+    // and can only be a misconfiguration.
+    DEV_SEED_NAMES.contains(&uri)
 }
 
 pub fn development_config() -> Result<ChainSpec, String> {

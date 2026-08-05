@@ -303,6 +303,21 @@
 
 ---
 
+## 5b. Codex PR 审查第二轮（2026-08-05）
+
+PR #71 提交后 Codex 自动审查提出 4 条反馈，全部核实属实并已修复：
+
+| # | 严重度 | 位置 | 问题 | 修复 |
+|---|---|---|---|---|
+| 1 | P1 | `chain/node/src/chain_spec.rs` `is_dev_seed_uri` | 只按 `DEV_SEED_NAMES` 查名字，任意 `//<name>` 派生 SURI（如 `//ci-sudo-…`）都能通过；而 Substrate 把所有无助记词的 `//` SURI 视为公开 dev 短语派生 | 拒绝**所有** `//` 前缀 SURI；CI 改用合法 BIP39 助记词（`test…junk` 等） |
+| 2 | P2 | `task-registry` `assign_task`/`auto_assign` | `assign_shards` 在 worker 并发上限耗尽时 `break` 返回部分分配，任务仍被标记 Assigned，未放置的分片永远无法训练/聚合 | 新增 `NotEnoughWorkers`；手动/自动分配均要求 `assignments.len() == num_shards`，否则保持 Pending |
+| 3 | P2 | `aggregation` `RoundAlignment` | 单有界向量按 `MaxRoundParticipants`（64）计，多分片任务的 (shard, worker) 条目首个分片即填满，后续分片分数被 `try_push` 静默丢弃 | 新增 `MaxAlignmentEntriesPerEpoch`（64×16=1024），存储按该容量扩容 |
+| 4 | P2 | `fl/flchain_fl/worker.py` DH 重试 | `"missing DH unmask commitments" in str(exc).lower()` needle 含大写 "DH"，与全小写 haystack 永不匹配，重试分支不触发 | needle 改小写 `"missing dh …"` |
+
+验证：Python `pytest tests/` → 528 passed；Rust `cargo test --workspace` → 351 passed / 2 ignored。
+
+---
+
 ## 6. 待办建议
 
 1. **专项权重 benchmark**：为 task-registry（及 dpos）生成 `SubstrateWeight` 并接线 runtime。

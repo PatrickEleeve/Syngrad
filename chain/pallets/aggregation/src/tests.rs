@@ -73,6 +73,7 @@ impl crate::Config for Test {
     type MaxOpeningProofDepth = ConstU32<40>;
     type MaxOpeningSaltBytes = ConstU32<64>;
     type MaxRoundParticipants = ConstU32<8>;
+    type MaxAlignmentEntriesPerEpoch = ConstU32<64>;
     type OutlierTauX100 = ConstU32<350>;
     type OutlierCoordBudgetBps = ConstU16<2_000>;
     type OutlierMadFloorBps = ConstU16<100>;

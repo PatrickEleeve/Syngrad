@@ -116,12 +116,14 @@ jobs:
       #
       # HIGH-1: the builder now REFUSES well-known dev seeds and requires
       # operator-supplied sudo/validator keys via the environment. CI
-      # supplies throwaway operator-shaped SURIs just to exercise the
-      # builder; a real deployment passes real mnemonics/secrets.
+      # supplies throwaway mnemonics just to exercise the builder; a real
+      # deployment passes real secrets. (These must be mnemonic phrases, not
+      # `//<name>` SURIs — the builder rejects every `//`-prefixed SURI as a
+      # publicly-derivable dev key.)
       - name: Check built-in testnet spec is production-safe
         run: |
-          FLCHAIN_TESTNET_SUDO_SEED="//ci-sudo-$(date +%s)" \
-          FLCHAIN_TESTNET_VALIDATOR_SEEDS="//ci-validator-0-$(date +%s),//ci-validator-1-$(date +%s),//ci-validator-2-$(date +%s)" \
+          FLCHAIN_TESTNET_SUDO_SEED="test test test test test test test test test test test junk" \
+          FLCHAIN_TESTNET_VALIDATOR_SEEDS="abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about,legal winner thank year wave sausage worth useful legal winner thank yellow,letter advice cage absurd amount doctor acoustic avoid letter advice cage above" \
           ./target/release/flchain-node build-spec --chain testnet --raw > /tmp/testnet-raw.json
           python3 scripts/check_prod_spec.py /tmp/testnet-raw.json
 

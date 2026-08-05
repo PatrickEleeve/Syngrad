@@ -283,6 +283,15 @@ pub mod pallet {
         #[pallet::constant]
         type MaxRoundParticipants: Get<u32>;
 
+        /// S5 (Codex P2): capacity of the per-(task, epoch) alignment ledger.
+        /// It holds one entry per (shard, worker) for EVERY shard of a
+        /// multi-shard task, so it must scale with the participant cap × the
+        /// max number of shards per task — not with `MaxRoundParticipants`
+        /// alone (a single-shard cap would silently drop later shards' scores
+        /// once the vector fills).
+        #[pallet::constant]
+        type MaxAlignmentEntriesPerEpoch: Get<u32>;
+
         /// S6a: deviation multiple for the robust outlier statistic, ×100
         /// (`350` = 3.5·MAD). Integer because the runtime has no floats.
         #[pallet::constant]
@@ -564,7 +573,7 @@ pub mod pallet {
         TaskId,
         Blake2_128Concat,
         u32, // epoch
-        BoundedVec<(ShardIndex, T::AccountId, i32), T::MaxRoundParticipants>,
+        BoundedVec<(ShardIndex, T::AccountId, i32), T::MaxAlignmentEntriesPerEpoch>,
         ValueQuery,
     >;
 
@@ -2297,10 +2306,10 @@ pub mod pallet {
                 // line of defence, see HIGH-2 note there.)
                 entries.retain(|(shard, _, _)| *shard != shard_index);
                 for (worker, score) in participants.iter().zip(scores.iter()) {
-                    // Full is not an error worth aborting a round for: the
-                    // bound equals the participant cap, so it can only bind
-                    // on a multi-shard task, and a missing entry degrades
-                    // that worker to neutral.
+                    // The bound (`MaxAlignmentEntriesPerEpoch`) scales with
+                    // the participant cap × max shards, so it only binds under
+                    // an adversarially crowded multi-shard task; a dropped
+                    // entry degrades that worker's S5 signal to neutral.
                     let _ = entries.try_push((shard_index, worker.clone(), *score));
                 }
             });

@@ -380,7 +380,7 @@ class AggregatorClient:
             except grpc.RpcError as exc:
                 if (
                     self._secure_agg_protocol == "dh"
-                    and "missing DH unmask commitments" in str(exc).lower()
+                    and "missing dh unmask commitments" in str(exc).lower()
                 ):
                     last_error = exc
                     continue  # a peer keyed up after our snapshot: re-fetch and retry
