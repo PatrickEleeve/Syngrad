@@ -236,7 +236,29 @@ pub mod pallet {
     }
 
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
+
+    /// HIGH-2 (Codex P2): `ActiveTaskCount` is a new `ValueQuery` counter. On
+    /// upgrade it must be seeded from existing non-completed tasks or the
+    /// creation gate would permit `MaxActiveTasks` extra tasks on a live chain.
+    pub(crate) const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+
+    #[pallet::hooks]
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_runtime_upgrade() -> Weight {
+            if StorageVersion::get::<Pallet<T>>() < STORAGE_VERSION {
+                let active = Tasks::<T>::iter()
+                    .filter(|(_, task)| task.status != TaskStatus::Completed)
+                    .count() as u32;
+                ActiveTaskCount::<T>::put(active);
+                STORAGE_VERSION.put::<Pallet<T>>();
+                Weight::from_parts(u64::from(active.saturating_mul(10_000)), 0)
+            } else {
+                Weight::zero()
+            }
+        }
+    }
 
     #[pallet::storage]
     #[pallet::getter(fn next_task_id)]

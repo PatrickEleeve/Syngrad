@@ -55,6 +55,7 @@ impl crate::Config for Test {
     type SessionKeyRegistered = frame_support::traits::Everything;
     type UnbondingDelayBlocks = ConstU32<20>;
     type MaxUnbondingChunks = ConstU32<4>;
+    type MaxDelegationsPerCleanup = ConstU32<8>;
     type EpochObservers = MockEpochObserver;
     type StakeCurrency = Balances;
     type WeightInfo = ();

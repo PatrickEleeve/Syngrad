@@ -126,6 +126,13 @@ pub mod pallet {
         #[pallet::constant]
         type MaxUnbondingChunks: Get<u32>;
 
+        /// Maximum delegations processed per `clear_delegations_for` call
+        /// (candidate unregister / slash eviction). The bound keeps a popular
+        /// candidate's delegator set from blowing a fixed extrinsic weight
+        /// (Codex P1); any remainder is finished by `crank_delegation_cleanup`.
+        #[pallet::constant]
+        type MaxDelegationsPerCleanup: Get<u32>;
+
         /// Tuple of pallets that observe epoch transitions.
         type EpochObservers: EpochObserver;
 
@@ -162,6 +169,13 @@ pub mod pallet {
     #[pallet::getter(fn delegated_stake)]
     pub type DelegatedStake<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, u128, ValueQuery>;
+
+    /// Candidate whose delegation cleanup hit `MaxDelegationsPerCleanup` and
+    /// still has stale delegations to clear. Finished by the permissionless
+    /// `crank_delegation_cleanup` extrinsic (Codex P1).
+    #[pallet::storage]
+    #[pallet::getter(fn delegation_cleanup_pending)]
+    pub type DelegationCleanupPending<T: Config> = StorageValue<_, T::AccountId, OptionQuery>;
 
     #[pallet::storage]
     #[pallet::getter(fn election_round)]
@@ -458,6 +472,18 @@ pub mod pallet {
             Ok(())
         }
 
+        #[pallet::call_index(6)]
+        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        pub fn crank_delegation_cleanup(origin: OriginFor<T>) -> DispatchResult {
+            ensure_signed(origin)?;
+            // Codex P1: finish a bounded delegation cleanup left over from a
+            // candidate unregister / slash eviction that hit its per-call cap.
+            if let Some(removed) = DelegationCleanupPending::<T>::get() {
+                Self::clear_delegations_for(&removed);
+            }
+            Ok(())
+        }
+
         #[pallet::call_index(2)]
         #[pallet::weight(T::WeightInfo::run_election(T::MaxCandidates::get()))]
         pub fn run_election(origin: OriginFor<T>) -> DispatchResult {
@@ -615,15 +641,36 @@ pub mod pallet {
         /// `DelegatedStake` is zeroed, so a stale delegation cannot silently
         /// re-activate if the account re-registers later.
         fn clear_delegations_for(removed: &T::AccountId) {
-            let stale: Vec<_> = Delegations::<T>::iter()
-                .filter(|(_, delegation)| &delegation.delegate_id == removed)
-                .collect();
+            // Codex P1: bound the work per call — a popular candidate can have
+            // arbitrarily many delegators, which must not blow a fixed
+            // extrinsic weight. Leftover delegations are finished by the
+            // permissionless `crank_delegation_cleanup` extrinsic.
+            let max = T::MaxDelegationsPerCleanup::get();
+            let mut processed = 0u32;
+            let mut more = false;
+            let mut stale: Vec<_> = Vec::new();
+            for (delegator, delegation) in Delegations::<T>::iter() {
+                if &delegation.delegate_id != removed {
+                    continue;
+                }
+                if processed >= max {
+                    more = true;
+                    break;
+                }
+                stale.push((delegator, delegation));
+                processed += 1;
+            }
             for (delegator, delegation) in stale {
                 Delegations::<T>::remove(&delegator);
                 DelegatedStake::<T>::mutate(removed, |total| {
                     *total = total.saturating_sub(delegation.amount);
                 });
                 let _ = Self::queue_unbond(&delegator, delegation.amount);
+            }
+            if more {
+                DelegationCleanupPending::<T>::put(removed.clone());
+            } else if DelegationCleanupPending::<T>::get().as_ref() == Some(removed) {
+                DelegationCleanupPending::<T>::kill();
             }
         }
 
@@ -692,6 +739,15 @@ pub mod pallet {
             }
             for (amount, _) in UnbondingQueue::<T>::get(offender).iter() {
                 slashable = slashable.saturating_add(*amount);
+            }
+            // Codex P2: the offender's reserved balance also backs any
+            // delegation it placed with another candidate. Include that in the
+            // slash base so the proportional reduction of `Delegations` /
+            // `DelegatedStake` below is covered by the actual `slash_reserved`
+            // — otherwise the delegate's tracked stake would be written down
+            // by funds that were never slashed, stranding the difference.
+            if let Some(delegation) = Delegations::<T>::get(offender) {
+                slashable = slashable.saturating_add(delegation.amount);
             }
             let slash_amount = fraction * slashable;
             if slash_amount > 0 {

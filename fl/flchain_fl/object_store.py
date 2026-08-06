@@ -92,7 +92,12 @@ class LocalDirObjectStore:
         # Atomic write: a concurrent reader must never observe a partially
         # written object (MED-3). fsync before the rename so the bytes are
         # durable, then os.replace swaps the name in place.
-        temporary = path.with_name(path.name + ".tmp")
+        # A UNIQUE temp name per write: two publishers retrying the same key
+        # concurrently must not share one `<name>.tmp` — one os.replace would
+        # unlink the other writer's temp file (Codex P2).
+        temporary = path.with_name(
+            f"{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+        )
         try:
             with temporary.open("wb") as handle:
                 handle.write(bytes(data))

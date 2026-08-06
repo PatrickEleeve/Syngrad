@@ -343,6 +343,20 @@ PR #71 提交后 Codex 自动审查提出 4 条反馈，全部核实属实并已
 
 ---
 
+## 5e. Codex PR 审查第五轮（2026-08-06，第三次 `@codex review`）
+
+| # | 严重度 | 位置 | 问题 | 修复 |
+|---|---|---|---|---|
+| 1 | P1 | `aggregation` `RoundAlignment` | MED-3 把存储条目从 `(AccountId, i32)` 改为 `(ShardIndex, AccountId, i32)`，spec-28→29 升级时旧字节按新类型解码即错 | 新增 `#[pallet::storage_version]` + `on_runtime_upgrade` 迁移：版本 1 清空 `RoundAlignment`（每 epoch 的临时分数数据，可安全丢弃） |
+| 2 | P1 | `dpos` `clear_delegations_for` | 热门候选注销/slash 时全局扫描所有委托，在固定权重下做无界写+unbond 工作（DoS） | 新增 `MaxDelegationsPerCleanup`（64）有界处理 + `DelegationCleanupPending` 标记 + permissionless `crank_delegation_cleanup` 续跑 |
+| 3 | P2 | `task-registry` `ActiveTaskCount` | 新计数器 ValueQuery 升级后从 0 起，不反映已有任务，创建门槛被绕过 | `on_runtime_upgrade` 迁移：遍历 `Tasks` 统计非 Completed 任务初始化计数器 |
+| 4 | P2 | `dpos` `slash_offender` | slash 基数不含外发委托，但新代码按比例削减委托账本 → 被减的委托资金实际未被 slash，账目滞留 | 把 offender 外发委托金额纳入 `slashable` 基数，使 `slash_reserved` 与实际账本削减一致 |
+| 5 | P2 | `fl/flchain_fl/object_store.py` | 并发写同一 key 共用 `<name>.tmp`，一个 `os.replace` 删掉另一个写者的临时文件 | 临时文件名加 `pid + monotonic_ns` 唯一后缀 |
+
+验证（本轮）：Python 定向 60 passed；全量 `pytest tests/` → 528 passed / 43 skipped；Rust `cargo test --workspace` → 351 passed / 2 ignored。
+
+---
+
 ## 6. 待办建议
 
 1. **专项权重 benchmark**：为 task-registry（及 dpos）生成 `SubstrateWeight` 并接线 runtime。

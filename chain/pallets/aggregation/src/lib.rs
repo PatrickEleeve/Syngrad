@@ -384,7 +384,28 @@ pub mod pallet {
     }
 
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
+
+    /// S5 alignment-ledger SCALE layout changed this release (MED-3): entries
+    /// went from `(AccountId, i32)` pairs to `(ShardIndex, AccountId, i32)`
+    /// triples. A chain upgrading with existing entries would mis-decode the
+    /// old bytes as the new triple, so version 1 clears the ledger — alignment
+    /// is per-epoch ephemeral score data, safe to drop (Codex P1).
+    pub(crate) const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+
+    #[pallet::hooks]
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_runtime_upgrade() -> Weight {
+            if StorageVersion::get::<Pallet<T>>() < STORAGE_VERSION {
+                RoundAlignment::<T>::remove_all(None);
+                STORAGE_VERSION.put::<Pallet<T>>();
+                Weight::from_parts(10_000, 0)
+            } else {
+                Weight::zero()
+            }
+        }
+    }
 
     /// Live (or most recent terminal) round state per `(task, shard)`
     /// (per-shard rounds, spec 21; shard 0 = legacy task-scoped round).

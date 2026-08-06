@@ -301,6 +301,10 @@ impl pallet_dpos::Config for Runtime {
     // reserved (slashable) until every possible equivocation report expires.
     type UnbondingDelayBlocks = ConstU32<1_400>;
     type MaxUnbondingChunks = ConstU32<8>;
+    // Bound per-call delegation cleanup on candidate unregister/slash so a
+    // popular candidate cannot blow the fixed extrinsic weight (Codex P1);
+    // leftovers are drained by `crank_delegation_cleanup`.
+    type MaxDelegationsPerCleanup = ConstU32<64>;
     type EpochObservers = (TaskRegistry, Rewards, FlPow);
     type StakeCurrency = Balances;
     type WeightInfo = pallet_dpos::weights::SubstrateWeight<Runtime>;
