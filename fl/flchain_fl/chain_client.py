@@ -828,14 +828,16 @@ class SubstrateRPCClient:
                 flush=True,
             )
         else:
-            raise RuntimeError(
-                "CHAIN_SUDO_URI must be configured explicitly for "
-                "SubstrateRPCClient; refusing to silently use the worker signer "
-                "key as the Sudo/Root authority. Set CHAIN_SUDO_URI (or "
-                "CHAIN_ALLOW_DEV_KEYS=1 for local tests only)."
-            )
+            # No explicit sudo key and not dev mode: STILL allow the client to
+            # start. Most clients (leader, verifier, monitor, worker) never
+            # issue Root calls, so demanding CHAIN_SUDO_URI at construction
+            # would block them in production (Codex P1). The requirement is
+            # enforced lazily when a Root-wrapped call is actually attempted —
+            # see `_require_sudo`.
+            effective_sudo_uri = None
         _validate_signer_uri("CHAIN_SIGNER_URI", signer_uri)
-        _validate_signer_uri("CHAIN_SUDO_URI", effective_sudo_uri)
+        if effective_sudo_uri is not None:
+            _validate_signer_uri("CHAIN_SUDO_URI", effective_sudo_uri)
 
         try:
             from substrateinterface import Keypair, SubstrateInterface  # type: ignore[import-untyped]
@@ -873,7 +875,11 @@ class SubstrateRPCClient:
         try:
             self._substrate = self._connect_substrate()
             self._signer = Keypair.create_from_uri(signer_uri)
-            self._sudo_signer = Keypair.create_from_uri(effective_sudo_uri)
+            self._sudo_signer = (
+                Keypair.create_from_uri(effective_sudo_uri)
+                if effective_sudo_uri is not None
+                else None
+            )
         except Exception as exc:
             raise ConnectionError(
                 f"Failed to connect to Substrate node at {rpc_url}: {exc}"
@@ -1105,7 +1111,7 @@ class SubstrateRPCClient:
                 "transcript_hash": list(transcript_bytes),
             },
         )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+        return self._submit_call(call, keypair=self._require_sudo(), sudo=True)
 
     def get_public_params(self, task_id: int) -> PublicParams | None:
         """Reconstruct the on-chain VSS public parameters for ``task_id``.
@@ -1168,7 +1174,7 @@ class SubstrateRPCClient:
                 "std_norm_quantized": std_norm_quantized,
             },
         )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+        return self._submit_call(call, keypair=self._require_sudo(), sudo=True)
 
     def bootstrap_demo_state(
         self,
@@ -2324,6 +2330,25 @@ class SubstrateRPCClient:
             ),
         }
 
+    def _require_sudo(self) -> Any:
+        """Return the Root/sudo signing keypair, raising if none was configured.
+
+        Root-wrapped calls (``set_public_params``, ``update_worker_record``,
+        …) must never silently fall back to the worker signer key in
+        production — that would make the worker key the chain's Root
+        authority. The requirement is enforced HERE, lazily, so clients that
+        never make Root calls (leader, verifier, monitor, worker) can start
+        without a ``CHAIN_SUDO_URI`` (Codex P1).
+        """
+        if self._sudo_signer is None:
+            raise RuntimeError(
+                "This call requires the Sudo/Root key, but CHAIN_SUDO_URI was "
+                "not configured (and CHAIN_ALLOW_DEV_KEYS is off). Set "
+                "CHAIN_SUDO_URI to an operator key, or CHAIN_ALLOW_DEV_KEYS=1 "
+                "for local tests only."
+            )
+        return self._sudo_signer
+
     def _submit_call(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
         """Submit a call, retrying WITH A FRESH NONCE on failures where the
         extrinsic never executed (inclusion timeout, temporary ban, stale
@@ -2416,7 +2441,7 @@ class SubstrateRPCClient:
                     call_function="sudo",
                     call_params={"call": call.value},
                 )
-                signing_keypair = self._sudo_signer
+                signing_keypair = self._require_sudo()
 
             with self._nonce_lock:
                 addr = signing_keypair.ss58_address

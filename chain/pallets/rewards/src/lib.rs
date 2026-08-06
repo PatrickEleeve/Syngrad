@@ -711,8 +711,10 @@ pub mod pallet {
 
             // HIGH-2: read the RAW stored score — no `.max(DEFAULT_REPUTATION)`
             // floor, or every slash below 7_000 would be cancelled on the next
-            // update. `saturating_sub` floors the result at 0.
-            let current_reputation = Self::reputation_scores(&account);
+            // update. `saturating_sub` floors the result at 0. For an account
+            // with no entry at all (Codex P2), `reputation_of` supplies the
+            // DEFAULT base instead of the raw 0.
+            let current_reputation = Self::reputation_of(&account);
             let updated_reputation = current_reputation.saturating_sub(reason.reputation_penalty());
             ReputationScores::<T>::insert(&account, updated_reputation);
 
@@ -1000,9 +1002,11 @@ pub mod pallet {
                 // worker's reputation by picking the batch size (HIGH-1).
                 // Quality is batch-size independent, so splitting or merging
                 // settlement batches yields identical reputation increments.
-                // The raw stored score is read without a DEFAULT floor (HIGH-2).
+                // The raw stored score is read without a DEFAULT floor (HIGH-2);
+                // an account with no entry yet (Codex P2) starts from the
+                // DEFAULT base via `reputation_of`, not from raw 0.
                 let contribution_score = quality.min(MAX_REPUTATION);
-                let current = Self::reputation_scores(&account);
+                let current = Self::reputation_of(&account);
                 let updated = update_reputation(current, contribution_score, false);
                 ReputationScores::<T>::insert(&account, updated.min(MAX_REPUTATION));
 

@@ -318,6 +318,18 @@ PR #71 提交后 Codex 自动审查提出 4 条反馈，全部核实属实并已
 
 ---
 
+## 5c. Codex PR 审查第三轮（2026-08-06，`@codex review` 触发复审）
+
+| # | 严重度 | 位置 | 问题 | 修复 |
+|---|---|---|---|---|
+| 1 | P1 | `fl/flchain_fl/chain_client.py` | HIGH-1 修复过严：生产模式构造客户端即强制要求 `CHAIN_SUDO_URI`，导致 leader/verifier/monitor 等从不做 Root 调用的客户端无法启动 | 改为**懒校验**：构造允许无 sudo_uri 通过，新增 `_require_sudo()`，仅当 `set_public_params`/`update_worker_record`/sudo 提交真正发起时才抛错要求配置 |
+| 2 | P1 | `scripts/validate_deployment_env.py` | 生产校验中 `CHAIN_ALLOW_DEV_KEYS=1` 会抑制所有 `//` 派生键检查，绕过 fail-closed | 生产模式对 `CHAIN_ALLOW_DEV_KEYS=1` 本身判为 finding，且不再用它抑制 dev 键检查 |
+| 3 | P2 | `chain/pallets/rewards/src/lib.rs:715,1005` | 首次结算/罚款时读原始 `ReputationScores` ValueQuery，新注册 worker（仅 Root `fund_account` 才初始化）读到 0 而非 DEFAULT | 改用 `reputation_of`：未初始化账户返回 DEFAULT 基数，已初始化仍读原始值（保留 HIGH-2 语义） |
+
+验证（本轮）：Python 定向测试 52 passed；全量 `pytest tests/` → 528 passed / 43 skipped；Rust `cargo test --workspace` → 351 passed / 2 ignored。
+
+---
+
 ## 6. 待办建议
 
 1. **专项权重 benchmark**：为 task-registry（及 dpos）生成 `SubstrateWeight` 并接线 runtime。
