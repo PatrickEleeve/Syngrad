@@ -403,9 +403,11 @@ pub mod pallet {
     /// Maximum distinct V2 tasks tracked per (epoch, worker). Assignment is
     /// bounded per task and epochs are short, so this is generous. Exceeding
     /// it is an intentional boundary: the extra tasks are not tracked (and
-    /// thus not round-gated), but [`EpochSketchTasksOverflow`] is set so
-    /// settlement refuses to pay the whole contribution — a V2 contribution
-    /// with an unverifiable round gate must not settle (LOW-5).
+    /// thus not round-gated), so [`EpochSketchTasksOverflow`] is set and
+    /// settlement EXCLUDES the whole contribution from payout — a V2
+    /// contribution with an unverifiable round gate must not settle. The
+    /// worker is NOT slashed for overflowing: an honest worker may
+    /// legitimately join more sketch tasks than the tracker holds (Codex P2).
     pub type MaxSketchTasksPerEpochWorker = frame_support::traits::ConstU32<16>;
 
     /// V2 (sketch-profile) tasks a worker contributed verified commitments to
@@ -429,9 +431,9 @@ pub mod pallet {
     /// epoch exceeded [`MaxSketchTasksPerEpochWorker`] (the `BoundedVec`
     /// rejected an extra task id). That worker then has a sketch task whose
     /// aggregation-round finalization is NOT tracked, so the round-finalized
-    /// gate in `v2_sketch_slash_reason` can no longer be satisfied for the
-    /// whole contribution — settlement treats it like a missing sketch
-    /// opening rather than silently settling unverifiable work (LOW-5).
+    /// gate is unverifiable for the whole contribution — settlement EXCLUDES
+    /// it from payout (no silent settlement of unverifiable work) WITHOUT
+    /// slashing the honest worker (Codex P2, LOW-5).
     #[pallet::storage]
     #[pallet::getter(fn epoch_sketch_tasks_overflow)]
     pub type EpochSketchTasksOverflow<T: Config> = StorageDoubleMap<
@@ -856,6 +858,13 @@ pub mod pallet {
                         prev_epoch,
                     );
                     Self::remove_epoch_worker_state(prev_epoch, &account);
+                } else if EpochSketchTasksOverflow::<T>::get(prev_epoch, &account) {
+                    // Codex P2: the sketch-task tracker overflowed — an HONEST
+                    // worker can legitimately contribute to more sketch tasks
+                    // than the tracker holds. Exclude the whole contribution
+                    // (its round gate is unverifiable) but do NOT slash: the
+                    // worker did nothing wrong.
+                    Self::remove_epoch_worker_state(prev_epoch, &account);
                 } else if let Some(reason) = Self::v2_sketch_slash_reason(prev_epoch, &account) {
                     Self::slash_account_for_reason(account.clone(), reason, prev_epoch);
                     Self::remove_epoch_worker_state(prev_epoch, &account);
@@ -1067,7 +1076,7 @@ pub mod pallet {
 
         fn v2_sketch_slash_reason(epoch: u32, account: &T::AccountId) -> Option<SlashReason> {
             let sketch_tasks = EpochSketchTasks::<T>::get(epoch, account);
-            if sketch_tasks.is_empty() && !EpochSketchTasksOverflow::<T>::get(epoch, account) {
+            if sketch_tasks.is_empty() {
                 return None;
             }
 
@@ -1075,14 +1084,12 @@ pub mod pallet {
             // contribution must not settle for an epoch whose aggregation
             // round never reached `Finalized`. An unfinalized round means
             // there is no accountable on-chain aggregate for the epoch, so
-            // treat it exactly like a missing sketch verification. An
-            // overflowed sketch-task list means at least one sketch task's
-            // round state is untracked — the gate is unverifiable, so the
-            // same result applies (LOW-5).
-            if EpochSketchTasksOverflow::<T>::get(epoch, account)
-                || !sketch_tasks
-                    .iter()
-                    .all(|task_id| T::RoundFinalized::is_finalized(*task_id, epoch))
+            // treat it exactly like a missing sketch verification. (Tracker
+            // overflow is NOT a slash: it is handled in settlement as an
+            // exclude-without-punish — Codex P2.)
+            if !sketch_tasks
+                .iter()
+                .all(|task_id| T::RoundFinalized::is_finalized(*task_id, epoch))
             {
                 return Some(SlashReason::MissingSketchOpening);
             }

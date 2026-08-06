@@ -330,6 +330,19 @@ PR #71 提交后 Codex 自动审查提出 4 条反馈，全部核实属实并已
 
 ---
 
+## 5d. Codex PR 审查第四轮（2026-08-06，第二次 `@codex review`）
+
+| # | 严重度 | 位置 | 问题 | 修复 |
+|---|---|---|---|---|
+| 1 | P1 | `fl/flchain_fl/audit_committee.py` | commit 在落链前持久化，瞬态 RPC 错误后 `_pending` 仍标记为已提交，下一 pass 直接 reveal 一个链上从未收到的投票（可被罚） | `PendingVote` 增加 `committed` 状态：仅当 extrinsic 已入块（或确定性 duplicate 证明已入块）才置 true；未提交的 pending 下一 pass 重试 commit 而非 reveal |
+| 2 | P1 | `task-registry` `auto_assign_epoch_tasks` | LOW-11 限制 `epoch <= current`，而默认部署流程在链 epoch 0 时创建 epoch-1 任务，签名 assign 被 `EpochNotCurrent` 拒绝 | 放宽为 `epoch <= current + 1`（saturating_add），保留对任意远未来 epoch 的封堵 |
+| 3 | P1 | `task-registry` `complete_task` | 完成时删除 `TaskRewardEscrow` 账本但不 unreserve/burn，创建者保留资金永久滞留 | 完成时 `slash_reserved_named(TASK_RESERVE_ID, …)` 燃烧剩余 escrow（符合"奖励由燃烧 reserve 发放、无退款"设计） |
+| 4 | P2 | `rewards` `v2_sketch_slash_reason`/结算 | LOW-5 把 tracker overflow（诚实 worker 单 epoch 参与 >16 个 V2 任务）当作 `MissingSketchOpening` slash | 结算循环把 overflow 单独处理为**排除贡献不结算、不惩罚**；`v2_sketch_slash_reason` 仅处理已跟踪任务的 round-finalized 门 |
+
+验证（本轮）：Python 定向 60 passed；全量 `pytest tests/` → 528 passed / 43 skipped；Rust `cargo test --workspace` → 351 passed / 2 ignored。
+
+---
+
 ## 6. 待办建议
 
 1. **专项权重 benchmark**：为 task-registry（及 dpos）生成 `SubstrateWeight` 并接线 runtime。

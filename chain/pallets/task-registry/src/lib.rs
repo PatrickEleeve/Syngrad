@@ -666,8 +666,9 @@ pub mod pallet {
         WorkerNotRegistered,
         /// Epoch advancement requires the task to be in the Assigned state.
         TaskNotAssignable,
-        /// LOW-11: a signed account may only auto-assign the current or an
-        /// already-expired epoch, never a future one.
+        /// LOW-11: a signed account may only auto-assign the current epoch,
+        /// the upcoming one (`current + 1`), or an already-expired one — never
+        /// arbitrarily far into the future.
         EpochNotCurrent,
         /// The task epoch counter would overflow.
         EpochOverflow,
@@ -1022,11 +1023,19 @@ pub mod pallet {
 
             // HIGH-2: release the per-task index storage so completed tasks
             // cannot accumulate unbounded records. Leftover reward escrow is
-            // deliberately forfeited (this pallet has no refund path — see
-            // `draw_task_reward` / MED-6).
+            // forfeited by design (this pallet has no refund path — see
+            // `draw_task_reward` / MED-6). It must be BURNED here: deleting
+            // the ledger without unreserving/slashing would leave the
+            // creator's reserved balance stranded forever with no way to
+            // release it (Codex P1).
             TaskAssignments::<T>::remove(task_id);
-            TaskCreators::<T>::remove(task_id);
-            TaskRewardEscrow::<T>::remove(task_id);
+            let creator = TaskCreators::<T>::take(task_id);
+            let leftover = TaskRewardEscrow::<T>::take(task_id);
+            if let Some(creator) = creator {
+                let _ = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                    T::AccountId,
+                >>::slash_reserved_named(&TASK_RESERVE_ID, &creator, leftover);
+            }
             ActiveTaskCount::<T>::mutate(|count| *count = count.saturating_sub(1));
 
             Self::deposit_event(Event::TaskCompleted { task_id });
@@ -1050,11 +1059,14 @@ pub mod pallet {
                 return Ok(());
             }
             ensure_signed(origin)?;
-            // LOW-11: a signed account may only crank the CURRENT epoch or an
-            // already-expired one — never jump ahead to schedule a future
-            // epoch the chain has not reached.
+            // LOW-11 (Codex P1): a signed account may only crank the current
+            // epoch, the upcoming one, or an already-expired one. The
+            // `current + 1` window keeps the default deploy flow working (a
+            // task created for the next epoch before it starts, e.g.
+            // deploy_task.py at chain epoch 0 for epoch 1) while still
+            // blocking arbitrarily-far-ahead scheduling.
             ensure!(
-                epoch <= Self::current_epoch(),
+                epoch <= Self::current_epoch().saturating_add(1),
                 Error::<T>::EpochNotCurrent
             );
             Self::auto_assign_pending_tasks_bounded(epoch, max_tasks);

@@ -667,10 +667,11 @@ fn commitment_for_settled_epoch_does_not_draw_escrow_or_record() {
 
 #[test]
 fn overflow_of_sketch_tasks_marks_contribution_unsettleable() {
-    // LOW-5 regression: when a worker's distinct V2 sketch tasks exceed
-    // MaxSketchTasksPerEpochWorker (16), the overflow must be recorded and
-    // the whole contribution refused at settlement — otherwise an untracked
-    // sketch task's round-finalized gate could be silently skipped.
+    // LOW-5 + Codex P2 regression: when a worker's distinct V2 sketch tasks
+    // exceed MaxSketchTasksPerEpochWorker (16), the overflow must be recorded
+    // and the whole contribution EXCLUDED from payout (an untracked sketch
+    // task's round-finalized gate cannot be verified) — but the honest worker
+    // is NOT slashed for overflowing.
     new_test_ext().execute_with(|| {
         assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
         // 17 distinct V2 tasks in one epoch: 16 tracked + 1 overflowed.
@@ -693,12 +694,12 @@ fn overflow_of_sketch_tasks_marks_contribution_unsettleable() {
             8,
         ));
 
-        assert_eq!(Rewards::slash_count(7), 1);
-        assert_eq!(
-            Rewards::slash_history(7)[0].reason,
-            SlashReason::MissingSketchOpening
-        );
-        assert_eq!(Rewards::reward_balances(7), 9_000);
+        // No slash: the overflow is a capacity boundary, not a withheld
+        // sketch (Codex P2).
+        assert_eq!(Rewards::slash_count(7), 0);
+        // And no payout: the unverifiable contribution is excluded, so the
+        // funded balance is untouched.
+        assert_eq!(Rewards::reward_balances(7), 10_000);
     });
 }
 

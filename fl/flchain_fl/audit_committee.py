@@ -107,6 +107,11 @@ class PendingVote:
     evidence_hash: bytes | None
     nonce: bytes
     committed_at: int = 0
+    # True once the commit extrinsic is actually in (or a deterministic
+    # duplicate proved it already was). A vote persisted but not yet
+    # committed must be RE-COMMITTED on the next pass, never revealed —
+    # revealing a vote the chain never saw is itself slashable (Codex P1).
+    committed: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -119,6 +124,7 @@ class PendingVote:
             "evidence_hash": self.evidence_hash.hex() if self.evidence_hash else None,
             "nonce": self.nonce.hex(),
             "committed_at": self.committed_at,
+            "committed": self.committed,
         }
 
     @classmethod
@@ -134,6 +140,7 @@ class PendingVote:
             evidence_hash=bytes.fromhex(evidence) if evidence else None,
             nonce=bytes.fromhex(obj["nonce"]),
             committed_at=int(obj.get("committed_at", 0)),
+            committed=bool(obj.get("committed", False)),
         )
 
 
@@ -241,10 +248,17 @@ class AuditCommitteeVoter:
             if deadline is None:
                 continue
 
-            # Reveal first: an unrevealed commitment is slashable.
+            # Reveal first: an unrevealed commitment is slashable. But only
+            # reveal a vote whose commit actually landed — a persisted-but-
+            # never-submitted vote (transient error on an earlier pass) is
+            # re-committed instead, so we never reveal a vote the chain has
+            # no commitment for (Codex P1).
             pending = self._pending.get(key_hex)
             if pending is not None:
-                events.append(self._reveal(key_hex, pending))
+                if pending.committed:
+                    events.append(self._reveal(key_hex, pending))
+                else:
+                    events.append(self._commit(key_hex, pending))
                 continue
 
             if now >= int(deadline):
@@ -334,7 +348,14 @@ class AuditCommitteeVoter:
                 marker in message
                 for marker in ("duplicateauditvote", "auditvoteclosed", "auditnotfound")
             ):
+                # Transient RPC/transport error before inclusion: keep the
+                # pending entry UNCOMMITTED so the next pass re-attempts the
+                # commit instead of revealing a vote the chain never saw.
                 raise
+        # The extrinsic is in (or a deterministic duplicate says it already
+        # was) — only now is the vote safe to reveal.
+        vote.committed = True
+        self._save_state()
         return {
             "event": "audit_vote_committed",
             "audit_key": key_hex,
