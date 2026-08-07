@@ -132,6 +132,13 @@ pub mod pallet {
         #[pallet::constant]
         type MaxActiveTasks: Get<u32>;
 
+        /// Supplies the CURRENT chain epoch (Codex P2): the storage migration
+        /// seeds `CurrentEpoch` from this so a live upgrade during epoch N>1
+        /// doesn't leave the signed auto-assign gate stuck at epoch 0 until
+        /// the next session transition. Wired to the dpos pallet's
+        /// `current_epoch()` in the runtime.
+        type EpochProvider: frame_support::traits::Get<u32>;
+
         /// Initial scheduler reliability assigned to newly registered workers.
         ///
         /// Workers may report hardware capacity, but reliability must come from
@@ -260,6 +267,10 @@ pub mod pallet {
                     }
                 }
                 ActiveTaskCount::<T>::put(active);
+                // Codex P2: seed CurrentEpoch from the live dpos epoch so a
+                // signed auto-assign on a chain upgraded mid-epoch isn't stuck
+                // at epoch 0 until the next session transition.
+                CurrentEpoch::<T>::put(T::EpochProvider::get());
                 STORAGE_VERSION.put::<Pallet<T>>();
                 let per_key = T::DbWeight::get().reads_writes(1, 1).ref_time();
                 Weight::from_parts(per_key.saturating_mul(scanned).saturating_add(10_000), 0)

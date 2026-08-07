@@ -370,6 +370,19 @@ PR #71 提交后 Codex 自动审查提出 4 条反馈，全部核实属实并已
 
 ---
 
+## 5g. Codex PR 审查第七轮（2026-08-07，对第五轮修复的精化）
+
+| # | 严重度 | 位置 | 问题 | 修复 |
+|---|---|---|---|---|
+| 1 | P1 | `dpos` genesis | runtime 构建顺序 Dpos 在 Session 前，genesis 时 `NextKeys` 未填充，`SessionKeyRegistered` 过滤会拒绝所有候选并写空 `ActiveDelegates` | genesis 不再应用该过滤（Session genesis 作为 SessionManager 调 `plan_election` 时 key 已就绪会正确覆盖），注释说明顺序 |
+| 2 | P1 | `dpos` 清理游标 | 每轮 crank 都从头扫描 `Delegations`，候选委托靠后时 `more` 恒真 → 活锁 | 存储改为 `(candidate, cursor)` 队列，用 `blake2_128_concat` 原始键 + `iter_from` 从上次位置续扫 |
+| 3 | P2 | `dpos` 清理队列满 | 16 个候选已排队时新候选 `try_push` 失败被丢弃，其候选已移除 → 委托无清理路径 | `clear_delegations_for` 返回 Result，`unregister_candidate` 在队列满时返回 `CleanupQueueFull` 拒绝注销（回滚） |
+| 4 | P2 | `task-registry` 迁移 | 迁移只初始化 `ActiveTaskCount`，`CurrentEpoch` 仍是 0，签名 auto-assign 卡到下次 session | 新增 `EpochProvider: Get<u32>` 关联类型（runtime 接 dpos `current_epoch()`），迁移时一并初始化 `CurrentEpoch` |
+
+验证（本轮）：Rust `cargo test --workspace` → 351 passed / 2 ignored；Python 无改动，仍 528 passed。
+
+---
+
 ## 6. 待办建议
 
 1. **专项权重 benchmark**：为 task-registry（及 dpos）生成 `SubstrateWeight` 并接线 runtime。

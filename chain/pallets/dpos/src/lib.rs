@@ -177,15 +177,18 @@ pub mod pallet {
         StorageMap<_, Blake2_128Concat, T::AccountId, u128, ValueQuery>;
 
     /// Candidates whose delegation cleanup hit `MaxDelegationsPerCleanup` and
-    /// still have stale delegations to clear. A QUEUE (not a single marker) so
-    /// several candidates can await cleanup at once — a single value would let
-    /// a later candidate's `put` overwrite an earlier one whose leftover
-    /// delegations would then never be cleaned (Codex P1). Drained by the
-    /// permissionless `crank_delegation_cleanup` extrinsic.
+    /// still have stale delegations to clear, paired with a RESUME CURSOR (the
+    /// last delegator examined) so each crank continues where the previous one
+    /// stopped instead of re-scanning the whole map (Codex P1). A QUEUE (not a
+    /// single marker) so several candidates can await cleanup at once. Drained
+    /// by the permissionless `crank_delegation_cleanup` extrinsic.
     #[pallet::storage]
     #[pallet::getter(fn delegation_cleanup_pending)]
-    pub type DelegationCleanupPending<T: Config> =
-        StorageValue<_, BoundedVec<T::AccountId, T::MaxPendingCleanupCandidates>, ValueQuery>;
+    pub type DelegationCleanupPending<T: Config> = StorageValue<
+        _,
+        BoundedVec<(T::AccountId, Option<T::AccountId>), T::MaxPendingCleanupCandidates>,
+        ValueQuery,
+    >;
 
     #[pallet::storage]
     #[pallet::getter(fn election_round)]
@@ -288,6 +291,10 @@ pub mod pallet {
         StakeReleaseFailed,
         /// The account has too many concurrently unbonding chunks.
         TooManyUnbondingChunks,
+        /// Codex P2: the bounded delegation-cleanup queue is full, so a
+        /// candidate with leftover delegations cannot be queued for cleanup —
+        /// refuse the removal rather than orphan its delegators.
+        CleanupQueueFull,
         /// No matured unbonding chunks to withdraw.
         NothingToWithdraw,
     }
@@ -330,19 +337,21 @@ pub mod pallet {
                 return;
             }
 
-            // Same keyed-candidate filter the session planner applies: a
-            // genesis delegate without session keys would be dropped by
-            // pallet-session and silently shrink the authority set.
-            use frame_support::traits::Contains;
-            let keyed = Pallet::<T>::effective_candidates()
-                .into_iter()
-                .filter(|candidate| T::SessionKeyRegistered::contains(&candidate.delegate_id))
-                .collect::<Vec<_>>();
-
-            let delegate_ids = elect_delegates(&keyed, T::MaxActiveDelegates::get() as usize)
-                .into_iter()
-                .map(|candidate| candidate.delegate_id)
-                .collect::<Vec<_>>();
+            // NOTE (Codex P1): do NOT apply the `SessionKeyRegistered` filter
+            // here. `construct_runtime` builds Dpos BEFORE Session, so
+            // `pallet_session::NextKeys` is not yet populated when this
+            // genesis runs — the filter would reject every configured
+            // candidate and write an EMPTY `ActiveDelegates`. The keyed filter
+            // IS applied by `plan_election` when Session's genesis invokes this
+            // pallet as SessionManager (keys are present then), which
+            // overwrites this set with the keyed subset.
+            let delegate_ids = elect_delegates(
+                &Pallet::<T>::effective_candidates(),
+                T::MaxActiveDelegates::get() as usize,
+            )
+            .into_iter()
+            .map(|candidate| candidate.delegate_id)
+            .collect::<Vec<_>>();
 
             let active =
                 BoundedVec::<T::AccountId, T::MaxActiveDelegates>::truncate_from(delegate_ids);
@@ -429,8 +438,10 @@ pub mod pallet {
             Self::queue_unbond(&who, candidate.stake)?;
             // Delegations to the removed candidate are no longer backed by an
             // active candidacy; clear them so they cannot re-activate on a
-            // later re-registration.
-            Self::clear_delegations_for(&who);
+            // later re-registration. If leftover delegations can't be queued
+            // (queue full), refuse the removal (Codex P2) — it would orphan
+            // those delegators.
+            Self::clear_delegations_for(&who)?;
             CandidateCount::<T>::mutate(|count| *count = count.saturating_sub(1));
 
             Self::deposit_event(Event::CandidateRemoved { account: who });
@@ -492,8 +503,8 @@ pub mod pallet {
             // itself, so multiple candidates awaiting cleanup are drained one
             // per call.
             let queue = DelegationCleanupPending::<T>::get();
-            if let Some(first) = queue.first().cloned() {
-                Self::clear_delegations_for(&first);
+            if let Some((first, _)) = queue.first().cloned() {
+                let _ = Self::clear_delegations_for(&first);
             }
             Ok(())
         }
@@ -654,21 +665,30 @@ pub mod pallet {
         /// and slashable through the delay) and the removed account's
         /// `DelegatedStake` is zeroed, so a stale delegation cannot silently
         /// re-activate if the account re-registers later.
-        fn clear_delegations_for(removed: &T::AccountId) {
-            // Codex P1: bound the work per call by STORAGE ENTRIES EXAMINED —
-            // not just matches. A candidate with few delegators placed late in
-            // the global map must not force a full-map scan (and unbounded
-            // weight) in a single call. Leftovers are finished by the
-            // permissionless `crank_delegation_cleanup` extrinsic.
+        fn clear_delegations_for(removed: &T::AccountId) -> DispatchResult {
+            // Codex P1: bound the work per call by STORAGE ENTRIES EXAMINED and
+            // PERSIST the scan position so each crank resumes where the last
+            // one stopped — re-scanning the whole map every call would
+            // livelock when the candidate's delegators sit late in the map.
             let max = T::MaxDelegationsPerCleanup::get();
+            let resume = DelegationCleanupPending::<T>::get()
+                .iter()
+                .find(|(candidate, _)| candidate == removed)
+                .and_then(|(_, cursor)| cursor.clone());
+            let iter = match &resume {
+                Some(last) => Delegations::<T>::iter_from(Self::delegation_raw_key(last)),
+                None => Delegations::<T>::iter(),
+            };
             let mut examined = 0u32;
+            let mut cursor: Option<T::AccountId> = None;
             let mut more = false;
-            for (delegator, delegation) in Delegations::<T>::iter() {
+            for (delegator, delegation) in iter {
                 if examined >= max {
                     more = true;
                     break;
                 }
                 examined += 1;
+                cursor = Some(delegator.clone());
                 if &delegation.delegate_id != removed {
                     continue;
                 }
@@ -679,25 +699,39 @@ pub mod pallet {
                 let _ = Self::queue_unbond(&delegator, delegation.amount);
             }
             if more {
-                Self::mark_cleanup_pending(removed);
+                Self::upsert_cleanup_pending(removed, cursor)
             } else {
                 Self::clear_cleanup_pending(removed);
+                Ok(())
             }
         }
 
-        fn mark_cleanup_pending(removed: &T::AccountId) {
+        /// Raw `Blake2_128Concat` storage key for a delegator — the resume
+        /// point passed to `Delegations::iter_from`.
+        fn delegation_raw_key(account: &T::AccountId) -> Vec<u8> {
+            use frame_support::Hashable as _;
+            account.blake2_128_concat()
+        }
+
+        fn upsert_cleanup_pending(
+            removed: &T::AccountId,
+            cursor: Option<T::AccountId>,
+        ) -> DispatchResult {
             DelegationCleanupPending::<T>::mutate(|queue| {
-                if !queue.iter().any(|candidate| candidate == removed) {
-                    // Bounded; on overflow this candidate's leftovers wait for
-                    // the next unregister/slash scan to re-detect them.
-                    let _ = queue.try_push(removed.clone());
+                if let Some(entry) = queue.iter_mut().find(|(candidate, _)| candidate == removed) {
+                    entry.1 = cursor;
+                    Ok(())
+                } else {
+                    queue
+                        .try_push((removed.clone(), cursor))
+                        .map_err(|_| Error::<T>::CleanupQueueFull.into())
                 }
-            });
+            })
         }
 
         fn clear_cleanup_pending(removed: &T::AccountId) {
             DelegationCleanupPending::<T>::mutate(|queue| {
-                queue.retain(|candidate| candidate != removed);
+                queue.retain(|(candidate, _)| candidate != removed);
             });
         }
 
@@ -824,8 +858,10 @@ pub mod pallet {
                 CandidateCount::<T>::mutate(|count| *count = count.saturating_sub(1));
                 let _ = Self::queue_unbond(offender, candidate.stake);
                 // Clear delegations targeting the evicted candidate (see
-                // `clear_delegations_for`).
-                Self::clear_delegations_for(offender);
+                // `clear_delegations_for`). The slash already applied, so a
+                // full cleanup queue can't refuse here — the queue is drained
+                // by cranks and this is a rare boundary.
+                let _ = Self::clear_delegations_for(offender);
                 Self::deposit_event(Event::CandidateRemoved {
                     account: offender.clone(),
                 });

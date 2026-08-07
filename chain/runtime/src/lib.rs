@@ -311,12 +311,23 @@ impl pallet_dpos::Config for Runtime {
     type WeightInfo = pallet_dpos::weights::SubstrateWeight<Runtime>;
 }
 
+/// Reads the live dpos epoch so the task-registry storage migration can seed
+/// its `CurrentEpoch` on a mid-epoch upgrade (Codex P2).
+pub struct DposEpochProvider;
+impl frame_support::traits::Get<u32> for DposEpochProvider {
+    fn get() -> u32 {
+        pallet_dpos::Pallet::<Runtime>::current_epoch()
+    }
+}
+
 impl pallet_task_registry::Config for Runtime {
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
     // Hard cap on concurrently active tasks; bounds per-task index storage.
     type MaxActiveTasks = ConstU32<10_000>;
+    // Seeds task-registry CurrentEpoch from dpos on storage migration (Codex P2).
+    type EpochProvider = DposEpochProvider;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<false>;
     type Currency = Balances;

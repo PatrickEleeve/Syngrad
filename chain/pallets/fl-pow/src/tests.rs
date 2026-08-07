@@ -66,6 +66,7 @@ impl flchain_task_registry::Config for Test {
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
     type MaxActiveTasks = ConstU32<64>;
+    type EpochProvider = ConstU32<0>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
