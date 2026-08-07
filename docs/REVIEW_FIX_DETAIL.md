@@ -357,6 +357,19 @@ PR #71 提交后 Codex 自动审查提出 4 条反馈，全部核实属实并已
 
 ---
 
+## 5f. Codex PR 审查第六轮（2026-08-07，对第四轮修复的精化）
+
+| # | 严重度 | 位置 | 问题 | 修复 |
+|---|---|---|---|---|
+| 1 | P1 | `dpos` `clear_delegations_for` | 上轮修复只限"匹配数"未限"扫描条目数"——候选匹配少或靠后时仍全表扫描，权重无界 | 改为按**扫描条目数**限界（`MaxDelegationsPerCleanup` 即每次扫描上限），断点置 pending 标记续跑 |
+| 2 | P1 | `dpos` `DelegationCleanupPending` | 待清理标记是单值：候选 A 未清完、B 又离开时 `put` 覆盖 A，A 残留委托失去清理路径 | 改为**有界队列**（`MaxPendingCleanupCandidates`=16，BoundedVec），crank 逐头处理 |
+| 3 | P1 | `aggregation` 迁移权重 | 迁移删除全部 `RoundAlignment` key 却只报 10000 权重，低估工作 | 先 `iter().count()` 统计 key 数，按 `count × per_key`（`DbWeight`）计权重 |
+| 4 | P1 | `task-registry` 迁移权重 | 迁移扫描全部 `Tasks` 却只按 active 数计权重（1 万条已完成任务报 0） | 改为按**扫描的全部记录数**计权重 |
+
+验证（本轮）：Rust `cargo test --workspace` → 351 passed / 2 ignored（首次遇 rustc ICE 增量缓存偶发，禁用增量后通过）；Python 无改动，仍 528 passed。
+
+---
+
 ## 6. 待办建议
 
 1. **专项权重 benchmark**：为 task-registry（及 dpos）生成 `SubstrateWeight` 并接线 runtime。

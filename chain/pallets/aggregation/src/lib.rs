@@ -398,9 +398,14 @@ pub mod pallet {
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_runtime_upgrade() -> Weight {
             if StorageVersion::get::<Pallet<T>>() < STORAGE_VERSION {
+                // Charge for EVERY key actually cleared: RoundAlignment has no
+                // key-count bound, so the delete work scales with historical
+                // epochs (Codex P1) and must be reported as such.
+                let count = RoundAlignment::<T>::iter().count() as u64;
                 RoundAlignment::<T>::remove_all(None);
                 STORAGE_VERSION.put::<Pallet<T>>();
-                Weight::from_parts(10_000, 0)
+                let per_key = T::DbWeight::get().reads_writes(1, 2).ref_time();
+                Weight::from_parts(per_key.saturating_mul(count).saturating_add(10_000), 0)
             } else {
                 Weight::zero()
             }

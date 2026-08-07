@@ -305,6 +305,7 @@ impl pallet_dpos::Config for Runtime {
     // popular candidate cannot blow the fixed extrinsic weight (Codex P1);
     // leftovers are drained by `crank_delegation_cleanup`.
     type MaxDelegationsPerCleanup = ConstU32<64>;
+    type MaxPendingCleanupCandidates = ConstU32<16>;
     type EpochObservers = (TaskRegistry, Rewards, FlPow);
     type StakeCurrency = Balances;
     type WeightInfo = pallet_dpos::weights::SubstrateWeight<Runtime>;

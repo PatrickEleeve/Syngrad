@@ -248,12 +248,21 @@ pub mod pallet {
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_runtime_upgrade() -> Weight {
             if StorageVersion::get::<Pallet<T>>() < STORAGE_VERSION {
-                let active = Tasks::<T>::iter()
-                    .filter(|(_, task)| task.status != TaskStatus::Completed)
-                    .count() as u32;
+                // Charge for every Tasks record SCANNED, not just the active
+                // ones — a chain with many completed tasks still decodes all
+                // of them during the migration (Codex P1).
+                let mut scanned = 0u64;
+                let mut active = 0u32;
+                for (_, task) in Tasks::<T>::iter() {
+                    scanned += 1;
+                    if task.status != TaskStatus::Completed {
+                        active += 1;
+                    }
+                }
                 ActiveTaskCount::<T>::put(active);
                 STORAGE_VERSION.put::<Pallet<T>>();
-                Weight::from_parts(u64::from(active.saturating_mul(10_000)), 0)
+                let per_key = T::DbWeight::get().reads_writes(1, 1).ref_time();
+                Weight::from_parts(per_key.saturating_mul(scanned).saturating_add(10_000), 0)
             } else {
                 Weight::zero()
             }

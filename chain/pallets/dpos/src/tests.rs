@@ -56,6 +56,7 @@ impl crate::Config for Test {
     type UnbondingDelayBlocks = ConstU32<20>;
     type MaxUnbondingChunks = ConstU32<4>;
     type MaxDelegationsPerCleanup = ConstU32<8>;
+    type MaxPendingCleanupCandidates = ConstU32<4>;
     type EpochObservers = MockEpochObserver;
     type StakeCurrency = Balances;
     type WeightInfo = ();
