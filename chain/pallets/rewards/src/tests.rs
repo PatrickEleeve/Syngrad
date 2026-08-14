@@ -3,15 +3,16 @@ use crate as flchain_rewards;
 use flchain_fl_pow as pallet_fl_pow;
 use flchain_task_registry as pallet_task_registry;
 use frame_support::{
-    BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl, parameter_types,
-    traits::{ConstBool, ConstU16, ConstU32, ConstU64, ConstU128},
+    assert_noop, assert_ok, construct_runtime, derive_impl, parameter_types,
+    traits::{ConstBool, ConstU128, ConstU16, ConstU32, ConstU64},
+    BoundedVec,
 };
 use sp_runtime::BuildStorage;
 use sp_runtime::Perbill;
 
 use crate::{
-    ContributionScore, DEFAULT_REPUTATION, SketchVerificationStatus, SlashReason,
-    contribution_weights,
+    contribution_weights, ContributionScore, SketchVerificationStatus, SlashReason,
+    DEFAULT_REPUTATION,
 };
 use pallet_fl_pow::FlPowObserver;
 use pallet_task_registry::{CreateTaskParams, VerificationProfile};
@@ -126,6 +127,19 @@ std::thread_local! {
     /// answers in the real runtime).
     static FINALIZED_ROUNDS: std::cell::RefCell<std::collections::BTreeSet<(u64, u32)>> =
         const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    static CHAIN_EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Mock DPoS/session epoch used as the slash-escalation clock.
+pub struct TestChainEpoch;
+impl frame_support::traits::Get<u32> for TestChainEpoch {
+    fn get() -> u32 {
+        CHAIN_EPOCH.with(|cell| cell.get())
+    }
+}
+
+fn set_chain_epoch(epoch: u32) {
+    CHAIN_EPOCH.with(|cell| cell.set(epoch));
 }
 
 /// Mock of the aggregation pallet's round-finalized settlement gate.
@@ -176,11 +190,13 @@ impl crate::Config for Test {
     // No alignment source in the mock: every worker settles NEUTRAL, which
     // is byte-identical to the pre-S5 weighting.
     type Alignment = ();
+    type ChainEpoch = TestChainEpoch;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
     FINALIZED_ROUNDS.with(|set| set.borrow_mut().clear());
     ROUND_LOSS.with(|map| map.borrow_mut().clear());
+    CHAIN_EPOCH.with(|cell| cell.set(0));
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .expect("mock storage");
@@ -552,8 +568,8 @@ fn late_audit_failure_slashes_after_the_epoch_already_settled() {
 #[test]
 fn late_audit_failure_does_not_stack_slashes_within_an_epoch() {
     // MED-3 regression: the late-audit path must be idempotent per
-    // (epoch, worker). After the contribution is gone, each additional audit
-    // failure for the same epoch must not slash again.
+    // (task, epoch, worker). After the contribution is gone, each additional
+    // audit failure for the same task-epoch must not slash again.
     new_test_ext().execute_with(|| {
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 7, 0, 256, 90, false);
@@ -597,6 +613,78 @@ fn audit_failure_before_and_after_settlement_does_not_double_slash() {
         <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
         assert_eq!(Rewards::slash_count(7), 1);
         assert_eq!(Rewards::reward_balances(7), 9_000);
+    });
+}
+
+#[test]
+fn late_audit_failure_on_a_second_task_is_not_suppressed() {
+    // Codex P2: the idempotency marker is per (task, epoch, worker). A
+    // penalty for task A at training epoch 1 must not swallow a later
+    // failure on task B that also happens to be at epoch 1.
+    new_test_ext().execute_with(|| {
+        let task_a = create_funded_task(100_000);
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_a, 1, 7, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 1);
+
+        // Contribution for epoch 1 is already gone. A late failure on a
+        // different task at the same training-epoch number must still slash.
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_b, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 2);
+    });
+}
+
+#[test]
+fn slash_escalation_uses_chain_epoch_not_task_epoch() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        set_chain_epoch(5);
+        // Task-local epochs 100 then 1 would invert a training-epoch window.
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            100,
+        ));
+        let first_bps = Rewards::slash_history(7)[0].applied_bps;
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            1,
+        ));
+        let second = &Rewards::slash_history(7)[1];
+        assert_eq!(second.chain_epoch, 5);
+        assert!(second.applied_bps > first_bps);
+    });
+}
+
+#[test]
+fn slash_escalation_resets_after_chain_epoch_window() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        set_chain_epoch(1);
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            1,
+        ));
+        let first_bps = Rewards::slash_history(7)[0].applied_bps;
+        set_chain_epoch(1 + 11);
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            2,
+        ));
+        assert_eq!(Rewards::slash_history(7)[1].applied_bps, first_bps);
     });
 }
 

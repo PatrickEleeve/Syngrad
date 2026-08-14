@@ -653,6 +653,7 @@ impl pallet_rewards::Config for Runtime {
     type MaxLossDeltaMilli = ConstU32<1_000>;
     type RoundLoss = AggregationRoundLoss;
     type Alignment = AggregationAlignment;
+    type ChainEpoch = DposEpochProvider;
 }
 
 pub type Executive = frame_executive::Executive<
