@@ -1682,6 +1682,55 @@ fn settle_epoch_rewards_batch_processes_only_requested_limit() {
 }
 
 #[test]
+fn touched_task_cleanup_is_batched_across_settle_calls() {
+    // Codex P1: draining the last contribution used to walk every
+    // EpochTouchedTasks key and clear_prefix(u32::MAX). Bound that walk
+    // to the settle batch size so a later call finishes the remainder.
+    new_test_ext().execute_with(|| {
+        let tasks: Vec<u64> = (0..3).map(|_| create_funded_task(100_000)).collect();
+        for (index, task) in tasks.iter().enumerate() {
+            note_commitment(*task, 1, 10 + index as u64, 0, 128, 50, false);
+        }
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            2,
+        ));
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            2,
+        ));
+        assert_eq!(Rewards::last_settled_epoch(), 0);
+        let remaining = crate::EpochTouchedTasks::<Test>::iter_prefix(1).count();
+        assert_eq!(remaining, 1);
+        assert_eq!(
+            tasks
+                .iter()
+                .filter(|task| Rewards::task_epoch_settled(**task, 1))
+                .count(),
+            2
+        );
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            2,
+        ));
+        assert_eq!(Rewards::last_settled_epoch(), 1);
+        assert!(
+            crate::EpochTouchedTasks::<Test>::iter_prefix(1)
+                .next()
+                .is_none()
+        );
+        for task in tasks {
+            assert!(Rewards::task_epoch_settled(task, 1));
+        }
+    });
+}
+
+#[test]
 fn note_epoch_sketch_verified_settles_v21_contributor_without_aggregator_report() {
     // M3 (spec 12): the on-chain openings + sketch check write Verified
     // directly (via the aggregation pallet's SketchStatusNotifier runtime

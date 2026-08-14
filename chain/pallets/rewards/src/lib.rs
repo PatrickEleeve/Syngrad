@@ -782,10 +782,17 @@ pub mod pallet {
         /// double settlement is prevented by `LastSettledEpoch` and the
         /// removal of processed contribution entries.
         #[pallet::call_index(7)]
-        #[pallet::weight(
+        #[pallet::weight({
+            let n = (*max_recipients).min(T::MaxRewardRecipients::get()).max(1);
             Weight::from_parts(100_000_000, 0)
-                .saturating_mul(u64::from((*max_recipients).min(T::MaxRewardRecipients::get()).max(1)))
-        )]
+                .saturating_mul(u64::from(n))
+                .saturating_add(T::DbWeight::get().reads_writes(
+                    // Contribution walk plus bounded touched-task cleanup
+                    // (Codex P1): n prefix reads and n marker/alignment writes.
+                    2u64.saturating_add(u64::from(n).saturating_mul(2)),
+                    u64::from(n).saturating_mul(3).saturating_add(2),
+                ))
+        })]
         pub fn settle_epoch_rewards_batch(
             origin: OriginFor<T>,
             epoch: u32,
@@ -1147,16 +1154,27 @@ pub mod pallet {
             Self::settle_epoch_rewards_batch_internal(prev_epoch, T::MaxRewardRecipients::get());
         }
 
-        /// Mark `epoch` as fully settled (the double-settlement gate) and
-        /// keep the informational high-water mark in step.
-        fn mark_epoch_settled(epoch: u32) {
-            SettledEpochs::<T>::insert(epoch, true);
-            for (task_id, _) in EpochTouchedTasks::<T>::iter_prefix(epoch) {
+        /// Copy at most `limit` touched tasks into [`TaskSettledEpochs`] and
+        /// consume their alignment. Returns true once the prefix is empty
+        /// and the epoch-number gate can close (Codex P1).
+        fn mark_epoch_settled(epoch: u32, limit: u32) -> bool {
+            let bound = limit.max(1);
+            let tasks: Vec<flchain_task_registry::TaskId> =
+                EpochTouchedTasks::<T>::iter_prefix(epoch)
+                    .take(bound as usize)
+                    .map(|(task_id, _)| task_id)
+                    .collect();
+            for task_id in tasks {
                 TaskSettledEpochs::<T>::insert(task_id, epoch, true);
                 T::Alignment::consume_alignment(task_id, epoch);
+                EpochTouchedTasks::<T>::remove(epoch, task_id);
             }
-            let _ = EpochTouchedTasks::<T>::clear_prefix(epoch, u32::MAX, None);
+            if EpochTouchedTasks::<T>::iter_prefix(epoch).next().is_some() {
+                return false;
+            }
+            SettledEpochs::<T>::insert(epoch, true);
             LastSettledEpoch::<T>::mutate(|last| *last = (*last).max(epoch));
+            true
         }
 
         pub fn settle_epoch_rewards_batch_internal(prev_epoch: u32, max_recipients: u32) -> u32 {
@@ -1176,8 +1194,9 @@ pub mod pallet {
                     .next()
                     .is_none()
                 {
-                    Self::mark_epoch_settled(prev_epoch);
-                    EpochRewardPool::<T>::remove(prev_epoch);
+                    if Self::mark_epoch_settled(prev_epoch, limit as u32) {
+                        EpochRewardPool::<T>::remove(prev_epoch);
+                    }
                     Self::deposit_event(Event::EpochRewardsSettled {
                         epoch: prev_epoch,
                         num_recipients: 0,
@@ -1220,8 +1239,9 @@ pub mod pallet {
                     .next()
                     .is_none()
                 {
-                    Self::mark_epoch_settled(prev_epoch);
-                    EpochRewardPool::<T>::remove(prev_epoch);
+                    if Self::mark_epoch_settled(prev_epoch, limit as u32) {
+                        EpochRewardPool::<T>::remove(prev_epoch);
+                    }
                 }
                 Self::deposit_event(Event::EpochRewardsSettled {
                     epoch: prev_epoch,
@@ -1379,10 +1399,11 @@ pub mod pallet {
                 .next()
                 .is_none()
             {
-                Self::mark_epoch_settled(prev_epoch);
-                // Drop any pool residue (e.g. funding drawn for workers that
-                // were later slashed) — the escrow behind it is already burned.
-                EpochRewardPool::<T>::remove(prev_epoch);
+                if Self::mark_epoch_settled(prev_epoch, limit as u32) {
+                    // Drop any pool residue (e.g. funding drawn for workers that
+                    // were later slashed) — the escrow behind it is already burned.
+                    EpochRewardPool::<T>::remove(prev_epoch);
+                }
             }
             Self::deposit_event(Event::EpochRewardsSettled {
                 epoch: prev_epoch,
