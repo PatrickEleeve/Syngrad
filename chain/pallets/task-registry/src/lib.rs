@@ -934,6 +934,7 @@ pub mod pallet {
             );
 
             let task_id = NextTaskId::<T>::get();
+            let next_id = task_id.checked_add(1).ok_or(Error::<T>::TaskIdOverflow)?;
             PendingTasksByEpoch::<T>::try_mutate(params.epoch, |pending| -> DispatchResult {
                 pending
                     .try_push(task_id)
@@ -948,9 +949,7 @@ pub mod pallet {
             .map_err(|_| Error::<T>::InsufficientRewardBudget)?;
             TaskCreators::<T>::insert(task_id, &creator);
             TaskRewardEscrow::<T>::insert(task_id, reward_budget);
-            // LOW-12: fail loudly on id exhaustion rather than silently
-            // wrapping the counter and reusing task ids.
-            NextTaskId::<T>::put(task_id.checked_add(1).ok_or(Error::<T>::TaskIdOverflow)?);
+            NextTaskId::<T>::put(next_id);
 
             let task = super::TrainingTaskData {
                 id: task_id,

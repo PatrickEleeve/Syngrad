@@ -472,6 +472,26 @@ fn complete_task_releases_per_task_storage_and_frees_a_slot() {
 }
 
 #[test]
+fn create_task_rejects_id_overflow_before_mutating() {
+    // Codex P3: TaskIdOverflow must fire before pending/escrow writes.
+    new_test_ext().execute_with(|| {
+        crate::NextTaskId::<Test>::put(u64::MAX);
+        assert_noop!(
+            TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(5),
+                BUDGET,
+            ),
+            crate::Error::<Test>::TaskIdOverflow
+        );
+        assert!(TaskRegistry::tasks(u64::MAX).is_none());
+        assert!(TaskRegistry::pending_tasks_by_epoch(5).is_empty());
+        assert!(TaskRegistry::task_creators(u64::MAX).is_none());
+        assert_eq!(TaskRegistry::next_task_id(), u64::MAX);
+    });
+}
+
+#[test]
 fn create_task_rejects_invalid_crt_primes() {
     // MED-7: pairwise-distinct, >1 primes only.
     new_test_ext().execute_with(|| {

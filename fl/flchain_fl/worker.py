@@ -1591,8 +1591,10 @@ class FLWorker:
         }
         # The VRF is signed over the predicted inclusion block's context; if the
         # extrinsic slips to a later block the chain rejects it with
-        # VrfProofInvalid (spec-16 fl-pow error 0x1e). Re-sign against the new head and
-        # retry rather than failing the round on an inclusion race.
+        # VrfProofInvalid. Re-sign against the new head and retry rather than
+        # failing the round on an inclusion race. Hex discriminants are
+        # fallbacks when metadata decode is unavailable; keep both the
+        # current (0x23) and historical (0x1e) encodings.
         last_error: Exception | None = None
         submission_index = None
         for _ in range(3):
@@ -1611,7 +1613,14 @@ class FLWorker:
                 break
             except ConnectionError as exc:
                 message = str(exc).lower()
-                if "vrfproofinvalid" not in message and "0x1e000000" not in message:
+                if not any(
+                    marker in message
+                    for marker in (
+                        "vrfproofinvalid",
+                        "0x23000000",
+                        "0x1e000000",
+                    )
+                ):
                     raise
                 last_error = exc
         if last_error is not None:
