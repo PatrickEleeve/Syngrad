@@ -125,7 +125,13 @@ class FedAvgChain(_BASE_STRATEGY):
         proceed.  Raises ``RuntimeError`` when the threshold is not met.
     chain_client:
         Optional chain client used for on-chain commitment lookups.  When
-        *None* the ``verified`` flag on each ``FitResult`` is used directly.
+        *None* the ``verified`` flag on each ``FitResult`` is used (offline
+        / simulation). When a client is configured, worker-supplied
+        ``verified`` is ignored and missing authoritative lookups fail closed.
+    task_id:
+        On-chain task used to key verified-commitment lookups.
+    shard_index:
+        Shard used to key verified-commitment lookups (default 0).
     """
 
     def __init__(
@@ -136,6 +142,8 @@ class FedAvgChain(_BASE_STRATEGY):
         shapley_seed: int | bytes | str | None = None,
         min_fit_clients: int = 1,
         chain_client: Any = None,
+        task_id: int | None = None,
+        shard_index: int = 0,
     ) -> None:
         if _FLWR_AVAILABLE:
             super().__init__()
@@ -144,6 +152,8 @@ class FedAvgChain(_BASE_STRATEGY):
         self.shapley_seed = shapley_seed
         self.min_fit_clients = min_fit_clients
         self.chain_client = chain_client
+        self.task_id = None if task_id is None else int(task_id)
+        self.shard_index = int(shard_index)
 
         # Checkpoints: round → CID
         self._checkpoint_cids: dict[int, str] = {}
@@ -162,8 +172,8 @@ class FedAvgChain(_BASE_STRATEGY):
 
         Steps:
         1. Normalise inputs to ``FitResult`` objects.
-        2. Filter: only accept results with ``verified=True`` (or confirmed
-           on-chain via ``chain_client`` when available).
+        2. Filter: only accept results whose on-chain commitment is
+           verified (or ``verified=True`` when no chain client is configured).
         3. Guard: abort if fewer than ``min_fit_clients`` remain.
         4. Compute Shapley weights.
         5. Produce weighted-average model update.
@@ -524,28 +534,17 @@ class FedAvgChain(_BASE_STRATEGY):
     ) -> list[FitResult]:
         """Return only results whose on-chain commitment has been verified.
 
-        When a ``chain_client`` is configured, the on-chain state is the
-        authoritative source.  Otherwise the ``verified`` flag on the result
-        object is used.
-
-        LOW-15: no chain client exposes ``is_commitment_verified`` (the
-        strategy keys the lookup by ``server_round``, but the chain clients
-        key verified commitments by ``(task_id, epoch, shard_index)`` and the
-        strategy has no ``task_id``), so a configured chain_client used to
-        silently filter EVERY result via the always-False ``getattr`` default.
-        Fall back to the result's ``verified`` flag when the chain client does
-        not implement the check instead of discarding everything.
+        A configured ``chain_client`` is the only authoritative source. The
+        worker-supplied ``verified`` flag is used only when no chain client
+        is attached; missing task/epoch context or a missing lookup fails
+        closed (Codex P1).
         """
-        checker = None
-        if self.chain_client is not None:
-            checker = getattr(self.chain_client, "is_commitment_verified", None)
         verified: list[FitResult] = []
         for r in results:
-            if checker is not None:
-                is_ok = bool(checker(r.worker_id, server_round))
-            else:
+            if self.chain_client is None:
                 is_ok = r.verified
-
+            else:
+                is_ok = self._chain_commitment_verified(r)
             if is_ok:
                 verified.append(r)
             else:
@@ -555,6 +554,79 @@ class FedAvgChain(_BASE_STRATEGY):
                     r.worker_id,
                 )
         return verified
+
+    def _resolve_task_id(self, result: FitResult) -> int | None:
+        if self.task_id is not None:
+            return int(self.task_id)
+        raw = result.metadata.get("task_id")
+        if raw is None:
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _resolve_epoch(self, result: FitResult, task_id: int) -> int | None:
+        raw = result.metadata.get("epoch")
+        if raw is not None:
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return None
+        reader = getattr(self.chain_client, "get_task_epoch", None)
+        if not callable(reader):
+            return None
+        try:
+            return int(reader(int(task_id)))
+        except Exception:  # noqa: BLE001 - missing epoch is fail-closed
+            return None
+
+    def _resolve_shard(self, result: FitResult) -> int:
+        raw = result.metadata.get("shard_index")
+        if raw is not None:
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return int(self.shard_index)
+        return int(self.shard_index)
+
+    def _chain_commitment_verified(self, result: FitResult) -> bool:
+        task_id = self._resolve_task_id(result)
+        if task_id is None:
+            return False
+        epoch = self._resolve_epoch(result, task_id)
+        if epoch is None:
+            return False
+        shard_index = self._resolve_shard(result)
+        checker = getattr(self.chain_client, "is_commitment_verified", None)
+        if callable(checker):
+            try:
+                return bool(
+                    checker(
+                        result.worker_id,
+                        int(task_id),
+                        int(epoch),
+                        int(shard_index),
+                    )
+                )
+            except TypeError:
+                return False
+            except Exception:  # noqa: BLE001 - lookup failure is fail-closed
+                return False
+        lister = getattr(self.chain_client, "list_commitments", None)
+        if not callable(lister):
+            return False
+        try:
+            from .chain_client import _commitment_is_verified
+
+            return _commitment_is_verified(
+                lister(int(task_id)) or [],
+                worker_id=result.worker_id,
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+            )
+        except Exception:  # noqa: BLE001 - lookup failure is fail-closed
+            return False
 
 
 # ---------------------------------------------------------------------------

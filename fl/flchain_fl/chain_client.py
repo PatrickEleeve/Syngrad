@@ -16,6 +16,33 @@ from .vss_prover import CommitmentBundle, PublicParams
 PUBLIC_DEV_KEY_URIS = frozenset({"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"})
 
 
+def _commitment_is_verified(
+    commitments: list[Any],
+    *,
+    worker_id: str,
+    epoch: int,
+    shard_index: int = 0,
+    identities: set[str] | None = None,
+) -> bool:
+    """Whether ``list_commitments`` contains a matching verified record."""
+    aliases = {str(worker_id or "")}
+    if identities:
+        aliases.update(str(item) for item in identities if item)
+    aliases.discard("")
+    if not aliases:
+        return False
+    for raw in commitments or []:
+        record = dict(raw) if not isinstance(raw, dict) else raw
+        if int(record.get("epoch", -1)) != int(epoch):
+            continue
+        if int(record.get("shard_index", 0)) != int(shard_index):
+            continue
+        account = str(record.get("worker") or record.get("worker_id") or "")
+        if account in aliases:
+            return True
+    return False
+
+
 def _validate_signer_uri(label: str, value: str) -> None:
     if not value:
         raise RuntimeError(f"{label} is required for Substrate RPC signing")
@@ -250,6 +277,21 @@ class InMemoryChainClient:
         if task_id not in self.tasks:
             return []
         return list(self.tasks[task_id].submissions)
+
+    def is_commitment_verified(
+        self,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int = 0,
+    ) -> bool:
+        """Authoritative (task, epoch, shard, worker) lookup for FedAvgChain."""
+        return _commitment_is_verified(
+            self.list_commitments(int(task_id)),
+            worker_id=worker_id,
+            epoch=epoch,
+            shard_index=shard_index,
+        )
 
     def list_pending_audits(self, task_id: int) -> list[dict[str, Any]]:
         """Pending probabilistic-audit requests for a task.
@@ -1276,6 +1318,29 @@ class SubstrateRPCClient:
     def list_commitments(self, task_id: int) -> list[dict[str, Any]]:
         result = self._query_value("FlPow", "VerifiedCommitments", [task_id])
         return list(result or [])
+
+    def is_commitment_verified(
+        self,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int = 0,
+    ) -> bool:
+        """Authoritative (task, epoch, shard, worker) lookup for FedAvgChain."""
+        identities = {str(worker_id or "")}
+        resolver = getattr(self, "_resolve_account_id", None)
+        if callable(resolver) and worker_id:
+            try:
+                identities.add(str(resolver(worker_id)))
+            except Exception:  # noqa: BLE001 - unknown identity just fails closed
+                pass
+        return _commitment_is_verified(
+            self.list_commitments(int(task_id)),
+            worker_id=worker_id,
+            epoch=epoch,
+            shard_index=shard_index,
+            identities=identities,
+        )
 
     def get_task_epoch(self, task_id: int) -> int:
         """Return the task's current on-chain training epoch."""

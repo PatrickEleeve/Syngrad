@@ -1,3 +1,4 @@
+from flchain_fl.chain_client import InMemoryChainClient
 from flchain_fl.strategy import FedAvgChain, FedAvgChainStrategy, FitResult
 
 
@@ -23,3 +24,104 @@ def test_shapley_permutations_are_clamped_positive():
     strategy = FedAvgChain(shapley_permutations=0)
 
     assert strategy.shapley_permutations == 1
+
+
+def test_chain_client_is_fail_closed_without_authoritative_lookup():
+    class _NoLookup:
+        pass
+
+    strategy = FedAvgChain(chain_client=_NoLookup(), task_id=1)
+    kept = strategy._filter_verified(
+        [FitResult("w", num_samples=1, loss=0.0, model_update={"x": 1.0}, verified=True)],
+        server_round=3,
+    )
+    assert kept == []
+
+
+def test_chain_client_uses_task_epoch_shard_lookup():
+    class _Chain:
+        def __init__(self):
+            self.calls: list[tuple] = []
+
+        def is_commitment_verified(self, worker_id, task_id, epoch, shard_index=0):
+            self.calls.append((worker_id, task_id, epoch, shard_index))
+            return worker_id == "honest"
+
+    chain = _Chain()
+    strategy = FedAvgChain(chain_client=chain, task_id=7, shard_index=1)
+    results = [
+        FitResult(
+            "honest",
+            num_samples=1,
+            loss=0.0,
+            model_update={"x": 1.0},
+            verified=False,
+            metadata={"epoch": 4},
+        ),
+        FitResult(
+            "liar",
+            num_samples=1,
+            loss=0.0,
+            model_update={"x": 1.0},
+            verified=True,
+            metadata={"epoch": 4},
+        ),
+    ]
+    kept = strategy._filter_verified(results, server_round=99)
+    assert [item.worker_id for item in kept] == ["honest"]
+    assert chain.calls == [("honest", 7, 4, 1), ("liar", 7, 4, 1)]
+
+
+def test_in_memory_chain_lookup_keys_task_epoch_shard():
+    client = InMemoryChainClient()
+    client.create_task(1, "aa" * 32)
+    client.submit_commitment(
+        1,
+        {
+            "worker_id": "honest",
+            "epoch": 2,
+            "shard_index": 0,
+            "model_hash": "aa" * 32,
+            "num_samples": 1,
+            "num_steps": 1,
+            "dp_noise_commitment": "00" * 32,
+            "vrf_output": "11" * 32,
+            "quantized_norm": 1,
+            "commitment": {},
+        },
+    )
+    strategy = FedAvgChain(chain_client=client, task_id=1)
+    kept = strategy._filter_verified(
+        [
+            FitResult(
+                "honest",
+                num_samples=1,
+                loss=0.0,
+                model_update={"x": 1.0},
+                verified=False,
+                metadata={"epoch": 2, "shard_index": 0},
+            ),
+            FitResult(
+                "honest",
+                num_samples=1,
+                loss=0.0,
+                model_update={"x": 1.0},
+                verified=True,
+                metadata={"epoch": 3, "shard_index": 0},
+            ),
+        ],
+        server_round=1,
+    )
+    assert [item.metadata["epoch"] for item in kept] == [2]
+
+
+def test_offline_strategy_still_uses_result_verified_flag():
+    strategy = FedAvgChain()
+    kept = strategy._filter_verified(
+        [
+            FitResult("a", num_samples=1, loss=0.0, model_update={"x": 1.0}, verified=True),
+            FitResult("b", num_samples=1, loss=0.0, model_update={"x": 1.0}, verified=False),
+        ],
+        server_round=1,
+    )
+    assert [item.worker_id for item in kept] == ["a"]
