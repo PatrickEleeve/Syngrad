@@ -643,3 +643,19 @@ def test_masking_peers_scoped_to_shard_group(monkeypatch):
     monkeypatch.setenv("FLCHAIN_SHARD_RANGES", "0")
     legacy = _register(service, "w-a0", 1, shard=0)
     assert set(legacy.peer_worker_ids) == {"w-b0", "w-c1", "w-d1"}
+
+
+def test_abandoned_tombstone_clears_when_a_new_attempt_opens():
+    service = AggregatorWorkerService(min_steps=1)
+    key = (7, 3)
+    with service._lock:
+        service._abandon_round_locked(key, 3, {"worker-0": object()})
+        assert service._v2_round_results[key]["abandoned"] is True
+    # Same attempt: tombstone stays (no receipt-context change).
+    service.set_receipt_context(7, round_id=1, attempt=1)
+    with service._lock:
+        assert service._v2_round_results[key]["abandoned"] is True
+    # crank_round opened a new attempt: workers may upload again.
+    service.set_receipt_context(7, round_id=1, attempt=2)
+    with service._lock:
+        assert key not in service._v2_round_results

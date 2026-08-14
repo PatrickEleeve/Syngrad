@@ -704,10 +704,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         experiment loop when the chain round opens; per-shard rounds bind
         each shard's context independently)."""
         with self._lock:
-            self._receipt_context[(int(task_id), int(shard_index))] = (
-                int(round_id),
-                int(attempt),
-            )
+            key = (int(task_id), int(shard_index))
+            new_ctx = (int(round_id), int(attempt))
+            previous = self._receipt_context.get(key)
+            self._receipt_context[key] = new_ctx
+            # A new on-chain attempt must drop the previous attempt's abort
+            # tombstone so workers can upload again (Codex P1).
+            if previous is not None and previous != new_ctx:
+                self._clear_abandoned_results_locked(int(task_id))
 
     def receipt_context_tasks(self) -> set[int]:
         """Task ids this server has seen registrations for — the set the
@@ -1445,21 +1449,29 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if dropped and key not in self._v2_reveal_phase_at:
             self._v2_reveal_phase_at[key] = time.monotonic()
 
+    def _clear_abandoned_results_locked(self, task_id: int) -> None:
+        """Drop abort tombstones for ``task_id`` so a later attempt can run."""
+        for result_key, record in list(self._v2_round_results.items()):
+            if result_key[0] == int(task_id) and record.get("abandoned"):
+                self._v2_round_results.pop(result_key, None)
+
     def _abandon_round_locked(self, key: tuple[int, int], epoch: int, workers: dict) -> None:
         """Hard-abort a round that can never reach quorum (LOW-17).
 
-        Writes a terminal tombstone into ``_v2_round_results`` so retries
-        cannot recreate the same (task, epoch) upload state and loop another
-        abort window (Codex P1). GetRoundAnchor stays ``ready=False`` (no
-        fake aggregate); the operator ``crank_round`` advances the on-chain
-        attempt once its deadline elapses.
+        Writes a terminal tombstone into ``_v2_round_results`` so retries of
+        the SAME on-chain attempt cannot recreate upload state and loop
+        another abort window. ``set_receipt_context`` clears that tombstone
+        when ``crank_round`` opens a new attempt (Codex P1).
         """
+        ctx = self._receipt_context.get((int(key[0]), 0), (0, 0))
         self._v2_round_results[key] = {
             "abandoned": True,
             "task_id": int(key[0]),
             "epoch": int(epoch),
             "num_workers": 0,
             "registered_workers": len(workers),
+            "round_id": int(ctx[0]),
+            "attempt": int(ctx[1]),
         }
         for state in (
             self._chunks_by_round,
@@ -1480,6 +1492,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     "event": "aggregator_round_abandoned",
                     "task_id": int(key[0]),
                     "epoch": int(key[1]),
+                    "round_id": int(ctx[0]),
+                    "attempt": int(ctx[1]),
                     "registered_workers": len(workers),
                 }
             ),
