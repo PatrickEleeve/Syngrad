@@ -606,6 +606,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # so two RPC threads cannot double-finalize the same round.
         self._pending_finalize: dict[tuple[int, int], dict[str, Any]] = {}
         self._finalize_lock = Lock()
+        self._liveness_stop: threading.Event | None = None
+        self._liveness_thread: threading.Thread | None = None
         # Hard cap on how long a below-quorum round waits for stragglers
         # before it is abandoned and its state reclaimed
         # (AGGREGATOR_ROUND_ABORT_SECONDS).
@@ -1445,9 +1447,13 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             return self._v2_round_abort_seconds
         return None
 
-    def _note_reveal_phase_locked(self, key: tuple[int, int]) -> None:
+    def _note_reveal_phase_locked(
+        self, key: tuple[int, int], *, reset: bool = False
+    ) -> None:
         dropped = self._v2_dropped_by_round.get(key) or set()
-        if dropped and key not in self._v2_reveal_phase_at:
+        if not dropped:
+            return
+        if reset or key not in self._v2_reveal_phase_at:
             self._v2_reveal_phase_at[key] = time.monotonic()
 
     def _clear_abandoned_results_locked(self, task_id: int) -> None:
@@ -1577,11 +1583,67 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 self._abandon_round_locked(key, epoch, workers)
                 self._ops_report.increment("rounds_abandoned_below_quorum")
             return
+        previous_dropped = set(self._v2_dropped_by_round.get(key, set()))
         self._v2_survivors_by_round[key] = remaining
-        self._v2_dropped_by_round[key] = (
-            self._v2_dropped_by_round.get(key, set()) | (survivors - remaining)
+        self._v2_dropped_by_round[key] = previous_dropped | (survivors - remaining)
+        # New dropouts after survivors already opened: restart the reveal
+        # window so they have time to submit the extra unmask streams
+        # (Codex P1).
+        self._note_reveal_phase_locked(
+            key, reset=self._v2_dropped_by_round[key] != previous_dropped
         )
-        self._note_reveal_phase_locked(key)
+
+    def _tick_live_rounds_locked(self) -> None:
+        """Apply seed-fix / opening / reveal timeouts without a caller key.
+
+        Survivors stop making data-plane RPCs after they open, so a missing
+        opener would never be dropped if we only ticked on their requests
+        (Codex P1)."""
+        live = (
+            set(self._chunks_by_round)
+            | set(self._round_seed_by_round)
+            | set(self._v2_seed_fixed_at)
+        )
+        live -= {key for key, record in self._v2_round_results.items()}
+        for key in list(live):
+            self._maybe_fix_round_seed_locked(key)
+            self._maybe_drop_non_openers_locked(key)
+            self._maybe_drop_non_revealers_locked(key)
+
+    def start_liveness_poller(self, interval: float = 0.1) -> None:
+        if self._liveness_thread is not None:
+            return
+        self._liveness_stop = threading.Event()
+        interval = max(0.05, float(interval))
+
+        def _run() -> None:
+            assert self._liveness_stop is not None
+            while not self._liveness_stop.wait(interval):
+                try:
+                    with self._lock:
+                        self._tick_live_rounds_locked()
+                except Exception as exc:  # noqa: BLE001
+                    print(
+                        json.dumps(
+                            {
+                                "event": "aggregator_liveness_poll_error",
+                                "error": str(exc)[:200],
+                            }
+                        ),
+                        flush=True,
+                    )
+
+        self._liveness_thread = threading.Thread(
+            target=_run, name="aggregator-liveness", daemon=True
+        )
+        self._liveness_thread.start()
+
+    def stop_liveness_poller(self) -> None:
+        if self._liveness_stop is not None:
+            self._liveness_stop.set()
+        if self._liveness_thread is not None:
+            self._liveness_thread.join(timeout=1.0)
+            self._liveness_thread = None
 
     def _missing_unmask_revealers_locked(self, key: tuple[int, int]) -> set[str]:
         """Survivors that still owe a same-group unmask reveal."""
@@ -1735,11 +1797,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             workers = self._workers_by_epoch.get(int(request.epoch), {})
             if request.worker_id not in workers:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
-            # Deadlines are applied lazily: survivor polls are what move a
-            # round past a dropout (there is no background timer thread).
-            self._maybe_fix_round_seed_locked(key)
-            self._maybe_drop_non_openers_locked(key)
-            self._maybe_drop_non_revealers_locked(key)
+            # Drive opening/reveal timeouts for every live round, not just
+            # this caller's key — survivors stop RPCing after they open
+            # (Codex P1).
+            self._tick_live_rounds_locked()
             seed = self._round_seed_by_round.get(key)
             if seed is None:
                 result = self._v2_round_results.get(key)
@@ -2262,6 +2323,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
         _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
         with self._lock:
+            self._tick_live_rounds_locked()
             record = self._v2_round_results.get((int(request.task_id), int(request.epoch)))
         if record is None or record.get("abandoned") or "participant_set_hash" not in record:
             return worker_pb2.RoundAnchorResponse(ready=False)
@@ -2986,6 +3048,7 @@ class AggregatorGrpcServer:
         return self._service
 
     def start(self) -> int:
+        self._service.start_liveness_poller()
         self._server.start()
         return self._bound_port
 
@@ -2993,6 +3056,7 @@ class AggregatorGrpcServer:
         self._server.wait_for_termination()
 
     def stop(self, grace: float = 0.0) -> None:
+        self._service.stop_liveness_poller()
         self._server.stop(grace)
 
 

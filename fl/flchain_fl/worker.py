@@ -2551,6 +2551,47 @@ def _submit_v2_data_plane(
     aggregator_client.submit_sketch_opening(
         worker_id=worker_id, task_id=task_id, epoch=epoch, opening=opening
     )
+    # A peer may upload chunks then vanish before opening. After the
+    # opening deadline the aggregator adds them to `dropped`, and
+    # survivors must reveal extra unmask streams. Keep polling until the
+    # round anchor is ready (Codex P1).
+    known_dropped = set(dropped_worker_ids)
+    watch_deadline = time.monotonic() + max(float(seed_timeout), 60.0)
+    while time.monotonic() < watch_deadline:
+        if on_wait is not None:
+            try:
+                on_wait()
+            except Exception:  # noqa: BLE001 - retried next iteration
+                pass
+        try:
+            seed_resp = aggregator_client.get_round_sketch_seed(
+                worker_id=worker_id, task_id=task_id, epoch=epoch
+            )
+        except Exception:  # noqa: BLE001
+            seed_resp = None
+        if seed_resp is not None and getattr(seed_resp, "ready", False):
+            current_dropped = {
+                str(worker) for worker in seed_resp.dropped_worker_ids
+            }
+            extra = current_dropped - known_dropped
+            if extra:
+                aggregator_client.reveal_vector_unmask(
+                    worker_id=worker_id,
+                    task_id=task_id,
+                    epoch=epoch,
+                    dropped_worker_ids=sorted(extra),
+                    vector_length=len(v2_update["quantized_values"]),
+                )
+                known_dropped |= extra
+        try:
+            anchor = aggregator_client.get_round_anchor(
+                worker_id=worker_id, task_id=task_id, epoch=epoch
+            )
+            if getattr(anchor, "ready", False):
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.2)
 
 
 def _resolve_min_local_steps(chain_client, configured_steps: int) -> int:

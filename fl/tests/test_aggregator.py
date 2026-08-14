@@ -42,6 +42,21 @@ def test_pending_finalize_is_restored_when_aggregation_raises():
     assert stub._pending_finalize[(0, 1)]["round_seed"] == b"s"
 
 
+def test_drop_non_openers_resets_the_reveal_window():
+    service = AggregatorWorkerService(min_steps=1, v2_round_deadline_seconds=0.0)
+    key = (1, 1)
+    service._v2_seed_fixed_at[key] = time.monotonic() - 1.0
+    service._v2_survivors_by_round[key] = {"a", "b"}
+    service._v2_dropped_by_round[key] = set()
+    service._sketch_openings_by_round[key] = {"a": {}}
+    service._v2_stream_hashes_by_round[key] = {"a": {"b": b"h"}}
+    service._workers_by_epoch[1] = {}
+    service._v2_reveal_phase_at[key] = 1.0
+    service._maybe_drop_non_openers_locked(key)
+    assert "b" in service._v2_dropped_by_round[key]
+    assert service._v2_reveal_phase_at[key] > 1.0
+
+
 def test_persist_global_model_reraises_so_the_fold_can_roll_back(tmp_path):
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("x")
