@@ -1616,10 +1616,11 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
-        /// Drop at most [`ALIGNMENT_MIGRATE_LIMIT`] legacy `RoundAlignment`
-        /// keys per block. Values are still the old `(AccountId, i32)` pairs
-        /// and cannot be decoded as triples, so this uses raw `clear` rather
-        /// than a typed iterator (Codex P1).
+        /// Visit at most [`ALIGNMENT_MIGRATE_LIMIT`] `RoundAlignment` keys
+        /// per block. Legacy `(AccountId, i32)` values cannot decode as the
+        /// new triples and are deleted; already-migrated triples are kept
+        /// so a live round that writes alignment mid-upgrade is not wiped
+        /// (Codex P1).
         pub(crate) fn migrate_round_alignment_batch() -> Weight {
             if StorageVersion::get::<Pallet<T>>() >= STORAGE_VERSION {
                 return Weight::zero();
@@ -1629,15 +1630,29 @@ pub mod pallet {
             let mut previous: Vec<u8> = RoundAlignmentMigrateCursor::<T>::get()
                 .map(|cursor| cursor.into_inner())
                 .unwrap_or_else(|| prefix.to_vec());
+            let mut visited = 0u32;
             let mut removed = 0u32;
             let mut reads = 2u64;
             let mut finished = false;
-            while removed < ALIGNMENT_MIGRATE_LIMIT {
+            while visited < ALIGNMENT_MIGRATE_LIMIT {
                 match sp_io::storage::next_key(&previous) {
                     Some(next) if next.starts_with(&prefix) => {
+                        visited = visited.saturating_add(1);
                         reads = reads.saturating_add(1);
-                        frame_support::storage::unhashed::kill(&next);
-                        removed = removed.saturating_add(1);
+                        let already_new = frame_support::storage::unhashed::get_raw(&next)
+                            .map(|raw| {
+                                reads = reads.saturating_add(1);
+                                BoundedVec::<
+                                    (ShardIndex, T::AccountId, i32),
+                                    T::MaxAlignmentEntriesPerEpoch,
+                                >::decode(&mut &raw[..])
+                                .is_ok()
+                            })
+                            .unwrap_or(false);
+                        if !already_new {
+                            frame_support::storage::unhashed::kill(&next);
+                            removed = removed.saturating_add(1);
+                        }
                         previous = next;
                     }
                     _ => {

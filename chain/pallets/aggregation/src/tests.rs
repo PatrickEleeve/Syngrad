@@ -3527,19 +3527,56 @@ fn alignment_ledger_migration_is_batched_across_blocks() {
         let _ = <Aggregation as Hooks<u64>>::on_runtime_upgrade();
         assert_eq!(StorageVersion::get::<Aggregation>(), StorageVersion::new(0));
         assert!(crate::RoundAlignmentMigrateCursor::<Test>::get().is_some());
-        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 3);
+        // New-format triples are skipped, not deleted (Codex P1).
+        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 5);
 
         let _ = <Aggregation as Hooks<u64>>::on_initialize(1);
         assert_eq!(StorageVersion::get::<Aggregation>(), StorageVersion::new(0));
-        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 1);
+        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 5);
 
         let _ = <Aggregation as Hooks<u64>>::on_initialize(2);
         assert_eq!(StorageVersion::get::<Aggregation>(), StorageVersion::new(1));
-        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 0);
+        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 5);
         assert_eq!(
             <Aggregation as Hooks<u64>>::on_initialize(3),
             Weight::zero()
         );
+    });
+}
+
+#[test]
+fn alignment_migration_preserves_new_format_entries() {
+    // Codex P1: a live round may write the new triple layout while the
+    // walker is still running. Those keys must survive.
+    new_test_ext().execute_with(|| {
+        use codec::Encode;
+        use frame_support::storage::unhashed;
+        use frame_support::traits::{Hooks, StorageVersion};
+
+        let new_entry: BoundedVec<(u16, u64, i32), ConstU32<64>> =
+            BoundedVec::try_from(vec![(0, 7u64, 1_000)]).expect("one entry");
+        crate::RoundAlignment::<Test>::insert(1u64, 1u32, new_entry.clone());
+
+        // A compact-length-prefixed pair list cannot decode as triples.
+        #[derive(Encode, Debug)]
+        struct LegacyPair(u64, i32);
+        let old: BoundedVec<LegacyPair, ConstU32<64>> =
+            BoundedVec::try_from(vec![LegacyPair(9, -1)]).expect("one pair");
+        unhashed::put_raw(
+            &crate::RoundAlignment::<Test>::hashed_key_for(2u64, 2u32),
+            &old.encode(),
+        );
+
+        StorageVersion::new(0).put::<Aggregation>();
+        let _ = <Aggregation as Hooks<u64>>::on_runtime_upgrade();
+        // Two keys, test limit 2: one visit finishes the prefix.
+        let _ = <Aggregation as Hooks<u64>>::on_initialize(1);
+        assert_eq!(StorageVersion::get::<Aggregation>(), StorageVersion::new(1));
+        assert_eq!(
+            crate::RoundAlignment::<Test>::get(1u64, 1u32).into_inner(),
+            vec![(0, 7u64, 1_000)]
+        );
+        assert!(crate::RoundAlignment::<Test>::get(2u64, 2u32).is_empty());
     });
 }
 
