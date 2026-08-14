@@ -582,7 +582,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._unmask_commitments_by_round: dict[tuple[int, int], dict[str, dict[str, bytes]]] = {}
         # First accepted DH submission freezes the epoch's masking cohort so
         # a later registrant cannot expand pairwise masks (Codex P1).
-        self._frozen_mask_cohort_by_epoch: dict[int, set[str]] = {}
+        self._frozen_mask_cohort: dict[tuple[int, int], set[str]] = {}
         self._unmask_shares_by_round: dict[tuple[int, int], dict[str, dict[str, int]]] = {}
         # V2 closed loop: delayed shared sketch seed per round, and the running
         # global model state per task (accumulated mean delta over rounds).
@@ -1075,7 +1075,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"peer DH key shares are missing: {', '.join(missing_peer_keys)}",
                     )
-                frozen = self._frozen_mask_cohort_by_epoch.get(int(request.epoch))
+                cohort_key = (int(request.epoch), int(expected_shard or 0))
+                frozen = self._frozen_mask_cohort.get(cohort_key)
                 if frozen is None:
                     expected_commitment_peers = set(group)
                 else:
@@ -1160,8 +1161,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             }
             if self._secure_agg_protocol == "dh":
                 live_workers = self._workers_by_epoch.get(request.epoch, {})
-                self._frozen_mask_cohort_by_epoch.setdefault(
-                    int(request.epoch),
+                worker_record = live_workers.get(request.worker_id)
+                shard = (
+                    self._expected_shard_for(worker_record)
+                    if worker_record is not None
+                    else 0
+                )
+                self._frozen_mask_cohort.setdefault(
+                    (int(request.epoch), int(shard or 0)),
                     set(self._group_peers_locked(live_workers, request.worker_id))
                     | {request.worker_id},
                 )
@@ -1868,14 +1875,24 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 return
         try:
             self._finalize_v2_round_from_snapshot(key, snapshot, context)
-        except Exception:
-            # Keep the snapshot until finalize actually commits a result.
-            # Otherwise a persist/abort failure leaves GetRoundAnchor
-            # unready and idempotent retries never re-enter finalize
-            # (Codex P1).
-            with self._finalize_lock:
-                if key not in self._pending_finalize and key not in self._v2_round_results:
-                    self._pending_finalize[key] = snapshot
+        except Exception as exc:
+            if _is_transient_finalize_error(exc):
+                # Persist/transport faults can succeed on retry (Codex P1).
+                with self._finalize_lock:
+                    if key not in self._pending_finalize and key not in self._v2_round_results:
+                        self._pending_finalize[key] = snapshot
+            else:
+                # Sketch/vector mismatches are deterministic on this
+                # snapshot; requeueing would spin the liveness poller.
+                with self._lock:
+                    if key not in self._v2_round_results:
+                        self._v2_round_results[key] = {
+                            "abandoned": True,
+                            "finalize_failed": True,
+                            "task_id": int(key[0]),
+                            "epoch": int(key[1]),
+                            "error": str(exc)[:200],
+                        }
             raise
 
     def GetRoundSketchSeed(self, request, context):  # noqa: N802
@@ -2469,7 +2486,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             # and therefore only ever masks against — its own shard group's
             # keys, so each group's pairwise masks cancel independently.
             group = set(self._group_peers_locked(workers, request.worker_id))
-            frozen = self._frozen_mask_cohort_by_epoch.get(int(request.epoch))
+            record = workers.get(request.worker_id)
+            shard = self._expected_shard_for(record) if record is not None else 0
+            frozen = self._frozen_mask_cohort.get((int(request.epoch), int(shard or 0)))
             if frozen is not None:
                 group = {worker_id for worker_id in group if worker_id in frozen}
             peer_keys = {
@@ -2724,8 +2743,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._workers_by_epoch.pop(epoch, None)
         for epoch in [epoch for epoch in self._public_keys_by_epoch if epoch <= cutoff]:
             self._public_keys_by_epoch.pop(epoch, None)
-        for epoch in [epoch for epoch in self._frozen_mask_cohort_by_epoch if epoch <= cutoff]:
-            self._frozen_mask_cohort_by_epoch.pop(epoch, None)
+        for key in [cohort_key for cohort_key in self._frozen_mask_cohort if cohort_key[0] <= cutoff]:
+            self._frozen_mask_cohort.pop(key, None)
         for round_key in [key for key in self._unmask_shares_by_round if key[1] <= cutoff]:
             self._unmask_shares_by_round.pop(round_key, None)
         for round_key in [key for key in self._unmask_commitments_by_round if key[1] <= cutoff]:
@@ -3380,6 +3399,24 @@ def _select_secure_agg_protocol(protocol: str) -> str:
     if requested == "simple" and os.getenv("FLCHAIN_ALLOW_SIMPLE_AGG", "0") != "1":
         raise ValueError("simple secure aggregation is disabled unless FLCHAIN_ALLOW_SIMPLE_AGG=1")
     return requested
+
+
+def _is_transient_finalize_error(exc: BaseException) -> bool:
+    """Whether finalize should requeue the snapshot (persist/transport)."""
+    code_fn = getattr(exc, "code", None)
+    if callable(code_fn) and grpc is not None:
+        try:
+            status = code_fn()
+        except Exception:  # noqa: BLE001
+            status = None
+        if status in (
+            grpc.StatusCode.INVALID_ARGUMENT,
+            grpc.StatusCode.FAILED_PRECONDITION,
+            grpc.StatusCode.ALREADY_EXISTS,
+            grpc.StatusCode.OUT_OF_RANGE,
+        ):
+            return False
+    return True
 
 
 def _minimum_survivors(total_workers: int) -> int:

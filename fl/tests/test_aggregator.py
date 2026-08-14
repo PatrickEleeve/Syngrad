@@ -2,6 +2,7 @@ import json
 import threading
 import time
 
+import grpc
 import pytest
 
 from flchain_fl.aggregator import AggregatorWorkerService, SecureAggregator
@@ -41,6 +42,28 @@ def test_pending_finalize_is_restored_when_aggregation_raises():
     with pytest.raises(RuntimeError, match="persist failed"):
         AggregatorWorkerService._run_pending_finalize(stub, (0, 1), None)
     assert stub._pending_finalize[(0, 1)]["round_seed"] == b"s"
+
+
+def test_deterministic_finalize_failure_is_not_requeued():
+    class _Abort(Exception):
+        def code(self):
+            return grpc.StatusCode.FAILED_PRECONDITION
+
+    class _Stub:
+        def __init__(self):
+            self._finalize_lock = threading.Lock()
+            self._lock = threading.Lock()
+            self._pending_finalize = {(0, 1): {"round_seed": b"s"}}
+            self._v2_round_results = {}
+
+        def _finalize_v2_round_from_snapshot(self, key, snapshot, context):
+            raise _Abort("aggregate sketch mismatch")
+
+    stub = _Stub()
+    with pytest.raises(_Abort):
+        AggregatorWorkerService._run_pending_finalize(stub, (0, 1), None)
+    assert (0, 1) not in stub._pending_finalize
+    assert stub._v2_round_results[(0, 1)]["finalize_failed"] is True
 
 
 def test_post_opening_watch_covers_host_deadline_and_abort_cap(monkeypatch):

@@ -304,19 +304,13 @@ class AggregatorClient:
         # INVALID_ARGUMENT ("missing DH unmask commitments"). Re-fetch the
         # peer keys (refreshing the snapshot) and retry, bounded.
         last_error: Exception | None = None
-        frozen_peer_keys: dict[str, bytes] | None = None
         for _attempt in range(3):
             unmask_commitments: dict[str, bytes] = {}
             if self._secure_agg_protocol == "dh":
+                # Refresh keys until the first accepted submission. After
+                # that the aggregator has frozen the cohort, so ShareKey
+                # only returns that set (Codex P1).
                 peer_keys = self.share_key(worker_id, epoch)
-                if frozen_peer_keys is None:
-                    frozen_peer_keys = dict(peer_keys)
-                else:
-                    # Do not remask against peers that joined after this
-                    # worker's first snapshot: accepted submissions used the
-                    # earlier cohort and cannot grow their opposite masks
-                    # (Codex P1).
-                    peer_keys = dict(frozen_peer_keys)
                 private_key, public_key = self._ensure_dh_keypair(epoch)
                 round_id = _secure_agg_round_id(task_id, epoch)
                 masked_norm = weighted_norm
