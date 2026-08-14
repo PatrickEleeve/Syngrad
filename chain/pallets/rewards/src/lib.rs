@@ -151,6 +151,16 @@ pub struct SlashRecord {
     pub chain_epoch: u32,
 }
 
+/// Pre-`chain_epoch` layout. `on_runtime_upgrade` decodes existing
+/// `SlashHistory` values as this type before rewriting them.
+#[derive(Encode, Decode, Clone)]
+struct LegacySlashRecord {
+    reason: SlashReason,
+    amount: u128,
+    applied_bps: u16,
+    epoch: u32,
+}
+
 #[derive(
     Clone,
     Copy,
@@ -248,7 +258,44 @@ pub mod pallet {
     }
 
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
+
+    /// Version 1: `SlashRecord` gained `chain_epoch`; `TaskSettledEpochs`
+    /// scopes the commitment gate per task (Codex P1).
+    pub(crate) const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+
+    #[pallet::hooks]
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_runtime_upgrade() -> Weight {
+            if StorageVersion::get::<Pallet<T>>() >= STORAGE_VERSION {
+                return Weight::zero();
+            }
+            let mut rewritten = 0u64;
+            SlashHistory::<T>::translate::<
+                BoundedVec<super::LegacySlashRecord, T::MaxSlashHistory>,
+                _,
+            >(|_account, old| {
+                rewritten = rewritten.saturating_add(1);
+                let converted: sp_std::vec::Vec<SlashRecord> = old
+                    .into_iter()
+                    .map(|record| SlashRecord {
+                        reason: record.reason,
+                        amount: record.amount,
+                        applied_bps: record.applied_bps,
+                        epoch: record.epoch,
+                        // Unknown at upgrade time; 0 ages out of the window
+                        // instead of treating every historical slash as "now".
+                        chain_epoch: 0,
+                    })
+                    .collect();
+                Some(BoundedVec::truncate_from(converted))
+            });
+            STORAGE_VERSION.put::<Pallet<T>>();
+            let per_key = T::DbWeight::get().reads_writes(1, 1).ref_time();
+            Weight::from_parts(per_key.saturating_mul(rewritten).saturating_add(10_000), 0)
+        }
+    }
 
     /// Internal reward ledger, credited only by epoch settlement (and root
     /// `fund_account`) and debited by slashing.
@@ -307,6 +354,37 @@ pub mod pallet {
     #[pallet::storage]
     #[pallet::getter(fn settled_epoch)]
     pub type SettledEpochs<T: Config> = StorageMap<_, Blake2_128Concat, u32, bool, ValueQuery>;
+
+    /// Per-(task, training-epoch) commitment gate (Codex P1). `SettledEpochs`
+    /// only means the current contribution map for that epoch *number* has
+    /// been drained; a later task that independently reaches the same
+    /// training-epoch number must still be able to record. Once THIS task's
+    /// epoch is marked here, further commitments for it are ignored.
+    #[pallet::storage]
+    #[pallet::getter(fn task_epoch_settled)]
+    pub type TaskSettledEpochs<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        flchain_task_registry::TaskId,
+        Blake2_128Concat,
+        u32,
+        bool,
+        ValueQuery,
+    >;
+
+    /// Tasks that recorded a contribution for `epoch` since the last drain.
+    /// Copied into [`TaskSettledEpochs`] when the epoch's contribution map
+    /// becomes empty.
+    #[pallet::storage]
+    pub type EpochTouchedTasks<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        Blake2_128Concat,
+        flchain_task_registry::TaskId,
+        bool,
+        ValueQuery,
+    >;
 
     /// Sketch statuses that the CHAIN itself verified (written by
     /// [`Pallet::note_epoch_sketch_verified`] after on-chain V2.1 opening +
@@ -868,6 +946,10 @@ pub mod pallet {
         /// keep the informational high-water mark in step.
         fn mark_epoch_settled(epoch: u32) {
             SettledEpochs::<T>::insert(epoch, true);
+            for (task_id, _) in EpochTouchedTasks::<T>::iter_prefix(epoch) {
+                TaskSettledEpochs::<T>::insert(task_id, epoch, true);
+            }
+            let _ = EpochTouchedTasks::<T>::clear_prefix(epoch, u32::MAX, None);
             LastSettledEpoch::<T>::mutate(|last| *last = (*last).max(epoch));
         }
 
@@ -1190,9 +1272,13 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         // settling can never be paid (the pool for it is gone), so neither
         // record it nor draw task escrow for it — drawing would burn escrow
         // with no possible recipient.
-        if pallet::SettledEpochs::<T>::get(epoch) {
+        if pallet::TaskSettledEpochs::<T>::get(task_id, epoch) {
             return;
         }
+        // A newly seen task reopens the epoch-number drain flag so a later
+        // permissionless settle can pay it (Codex P1).
+        pallet::SettledEpochs::<T>::remove(epoch);
+        pallet::EpochTouchedTasks::<T>::insert(epoch, task_id, true);
 
         // fl-pow guarantees uniqueness per (worker, task, epoch, shard), so
         // each call may count one unit of shard coverage; duplicates cannot

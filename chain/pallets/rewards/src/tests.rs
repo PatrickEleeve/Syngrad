@@ -833,6 +833,42 @@ fn settlement_watermark_is_per_epoch_not_global() {
 }
 
 #[test]
+fn second_task_at_same_training_epoch_still_records_after_first_settles() {
+    // Codex P1: settling task A's epoch 1 must not make task B's epoch 1
+    // commitments hit the settled-epoch early return.
+    new_test_ext().execute_with(|| {
+        let task_a = create_funded_task(100_000);
+        note_commitment(task_a, 1, 10, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert!(Rewards::settled_epoch(1));
+        assert!(Rewards::task_epoch_settled(task_a, 1));
+
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_b, 1, 20, 0, 256, 90, false);
+        assert!(Rewards::epoch_contributions(1, 20).is_some());
+        assert!(!Rewards::settled_epoch(1));
+        assert!(!Rewards::task_epoch_settled(task_b, 1));
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert!(Rewards::reward_balances(20) > 0);
+        assert!(Rewards::task_epoch_settled(task_b, 1));
+        // The already-settled task still cannot record a late commitment.
+        let escrow = TaskRegistry::task_reward_escrow(task_a);
+        note_commitment(task_a, 1, 11, 0, 256, 90, false);
+        assert!(Rewards::epoch_contributions(1, 11).is_none());
+        assert_eq!(TaskRegistry::task_reward_escrow(task_a), escrow);
+    });
+}
+
+#[test]
 fn legacy_sketch_report_cannot_clobber_chain_verified_status() {
     // Spec 23 regression: bonding an aggregator is permissionless, so the
     // legacy V2.0 report must not be able to downgrade a chain-verified
