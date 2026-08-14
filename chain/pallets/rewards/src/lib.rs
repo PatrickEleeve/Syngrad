@@ -508,8 +508,10 @@ pub mod pallet {
     >;
 
     /// Settlement-time marker that the AuditFailure slash for this
-    /// `(epoch, worker)` already covers overflowed (untracked) task IDs.
-    /// A late verdict for an omitted ID must not slash again (Codex P2).
+    /// `(epoch, worker)` already covers overflowed (untracked) task IDs
+    /// recorded in [`EpochAuditOverflowedTasks`] *before* that settlement.
+    /// A late verdict for one of those omitted IDs must not slash again
+    /// (Codex P2).
     #[pallet::storage]
     #[pallet::getter(fn epoch_audit_failure_overflow_slashed)]
     pub type EpochAuditFailureOverflowSlashed<T: Config> = StorageDoubleMap<
@@ -518,6 +520,23 @@ pub mod pallet {
         u32,
         Blake2_128Concat,
         T::AccountId,
+        bool,
+        ValueQuery,
+    >;
+
+    /// Task IDs that failed the BoundedVec tracker *before* settlement
+    /// covered the overflow. Late verdicts for these IDs are treated as
+    /// already penalised; a later task at the same epoch number is not
+    /// (Codex P2).
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_audit_overflowed_task)]
+    pub type EpochAuditOverflowedTasks<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, u32>,
+            NMapKey<Blake2_128Concat, T::AccountId>,
+            NMapKey<Blake2_128Concat, flchain_task_registry::TaskId>,
+        ),
         bool,
         ValueQuery,
     >;
@@ -939,6 +958,15 @@ pub mod pallet {
                 if !tasks.contains(&task_id) {
                     if tasks.try_push(task_id).is_err() {
                         EpochAuditFailedTasksOverflow::<T>::insert(epoch, worker, true);
+                        // Only IDs omitted BEFORE settlement are covered by
+                        // the overflow slash. A post-settlement new task
+                        // must still be penalised (Codex P2).
+                        if !EpochAuditFailureOverflowSlashed::<T>::get(epoch, worker) {
+                            EpochAuditOverflowedTasks::<T>::insert(
+                                (epoch, worker.clone(), task_id),
+                                true,
+                            );
+                        }
                     }
                 }
             });
@@ -962,15 +990,16 @@ pub mod pallet {
         }
 
         /// True when this (task, epoch, worker) has already been penalised —
-        /// either the per-task marker, or a settlement slash that covered
-        /// overflowed (untracked) task IDs.
+        /// the per-task marker, or a settlement overflow slash that covered
+        /// THIS omitted task ID (not every future task at the same epoch).
         pub(crate) fn audit_failure_already_penalized(
             task_id: flchain_task_registry::TaskId,
             epoch: u32,
             worker: &T::AccountId,
         ) -> bool {
             EpochAuditFailureSlashed::<T>::get((task_id, epoch, worker.clone()))
-                || EpochAuditFailureOverflowSlashed::<T>::get(epoch, worker)
+                || (EpochAuditFailureOverflowSlashed::<T>::get(epoch, worker)
+                    && EpochAuditOverflowedTasks::<T>::get((epoch, worker.clone(), task_id)))
         }
 
         pub(crate) fn slash_account_for_reason(
@@ -1521,7 +1550,6 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
             }
         });
         if !passed {
-            pallet::EpochAuditFailures::<T>::insert(epoch, worker, true);
             Self::note_audit_failed_task(epoch, worker, task_id);
             // Spec 23: settlement is a PERMISSIONLESS crank, so nothing
             // orders it after audit resolution — a worker can settle epoch E
@@ -1531,7 +1559,10 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
             // slashed), apply the AuditFailure penalty right here: the
             // unclaimed reward ledger, the reserved bond and reputation are
             // all still reachable.
-            if !pallet::EpochContributions::<T>::contains_key(epoch, worker) {
+            if pallet::EpochContributions::<T>::contains_key(epoch, worker) {
+                // Live contribution: settlement consumes this flag.
+                pallet::EpochAuditFailures::<T>::insert(epoch, worker, true);
+            } else {
                 // MED-3 / Codex P2: idempotent per (task, epoch, worker) so
                 // another task that happens to share this training-epoch
                 // number is not suppressed by an earlier penalty — unless

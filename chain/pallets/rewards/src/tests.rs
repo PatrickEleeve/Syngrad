@@ -673,6 +673,42 @@ fn overflowed_failed_task_ids_do_not_double_slash_after_settlement() {
         <Rewards as FlPowObserver<u64>>::on_audit_resolved(omitted, 1, &7, false);
         assert_eq!(Rewards::slash_count(7), 1);
         assert!(Rewards::epoch_audit_failure_slashed((omitted, 1, 7u64)));
+
+        // A later task at the same training-epoch number is NOT covered by
+        // the overflow-settlement marker (Codex P2).
+        let extra = create_funded_task(10_000);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(extra, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 2);
+    });
+}
+
+#[test]
+fn late_already_penalized_audit_does_not_poison_a_later_task() {
+    // Codex P2: a duplicate late verdict must not leave EpochAuditFailures
+    // set. A later contribution at the same training-epoch number would
+    // otherwise be slashed at settlement despite never failing an audit.
+    new_test_ext().execute_with(|| {
+        let task_a = create_funded_task(100_000);
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_a, 1, 7, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(!Rewards::epoch_audit_failures(1, 7));
+
+        note_commitment(task_b, 1, 7, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(Rewards::reward_balances(7) > 0);
     });
 }
 

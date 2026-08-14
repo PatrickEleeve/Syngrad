@@ -29,7 +29,9 @@ const OPENING_VERIFY_REF_TIME: u64 = 200_000_000;
 const MAX_ASSUMED_OPENERS: u64 = 256;
 
 pub trait WeightInfo {
-    fn crank_round() -> Weight;
+    /// `participants` is the configured `MaxRoundParticipants` bound:
+    /// a timeout retry clears that many `RoundOpenings` entries.
+    fn crank_round(participants: u32) -> Weight;
     fn close_commits() -> Weight;
     fn finalize_seed() -> Weight;
     fn propose_aggregate() -> Weight;
@@ -51,11 +53,13 @@ pub trait WeightInfo {
 pub struct SubstrateWeight<T>(PhantomData<T>);
 
 impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
-    fn crank_round() -> Weight {
+    fn crank_round(participants: u32) -> Weight {
         // Reads: round, task, bonded aggregators, interval, block number;
-        // writes: round state (+ outcome on timeout close).
+        // writes: round state (+ outcome on timeout close) plus a full
+        // RoundOpenings prefix clear (Codex P1).
+        let n = participants as u64;
         T::DbWeight::get()
-            .reads_writes(5, 2)
+            .reads_writes(5, 2u64.saturating_add(n))
             .saturating_add(Weight::from_parts(50_000_000, 0))
     }
 
@@ -167,8 +171,11 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 
 /// Unit weights for mocks/tests (fixed, non-zero).
 impl WeightInfo for () {
-    fn crank_round() -> Weight {
-        Weight::from_parts(50_000_000, 0)
+    fn crank_round(participants: u32) -> Weight {
+        Weight::from_parts(
+            50_000_000u64.saturating_add((participants as u64).saturating_mul(1_000)),
+            0,
+        )
     }
     fn close_commits() -> Weight {
         Weight::from_parts(20_000_000, 0)

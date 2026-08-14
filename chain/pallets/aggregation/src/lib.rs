@@ -1141,7 +1141,7 @@ pub mod pallet {
         /// use [`Call::crank_round_shard`] (same for every task-scoped call
         /// below and its `*_shard` twin — spec 21).
         #[pallet::call_index(0)]
-        #[pallet::weight(T::WeightInfo::crank_round())]
+        #[pallet::weight(T::WeightInfo::crank_round(T::MaxRoundParticipants::get()))]
         pub fn crank_round(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::do_crank_round(origin, task_id, 0)
         }
@@ -1449,7 +1449,7 @@ pub mod pallet {
 
         /// [`Call::crank_round`] for an explicit shard.
         #[pallet::call_index(14)]
-        #[pallet::weight(T::WeightInfo::crank_round())]
+        #[pallet::weight(T::WeightInfo::crank_round(T::MaxRoundParticipants::get()))]
         pub fn crank_round_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
