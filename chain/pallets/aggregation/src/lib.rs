@@ -587,7 +587,8 @@ pub mod pallet {
 
     /// S5: per-worker leave-one-out alignment (bps, ±10_000) for the round
     /// attempt, keyed `(task, epoch)` so settlement can read it after the
-    /// round's per-shard state has been cleared.
+    /// round's per-shard state has been cleared. `prune_round` does not
+    /// remove this map; rewards settlement consumes it.
     ///
     /// This is what gives the α = 0.6 reward term individual information.
     /// Before it, every worker in a task/epoch carried the identical
@@ -2019,16 +2020,11 @@ pub mod pallet {
             AttemptHistory::<T>::remove((task_id, shard_index, round_id));
             RoundLossReports::<T>::remove((task_id, shard_index, round_id));
             RoundLossValidationSet::<T>::remove((task_id, shard_index, round_id));
-            // MED-2: prune the S5 alignment this shard recorded for the
-            // pruned round's epoch. Pruning requires the round to be Settled
-            // or Closed past the retention window, by which point the epoch's
-            // rewards have settled — the alignment is dead weight and would
-            // otherwise accumulate per (task, epoch, shard) forever.
-            if let Some(epoch) = outcome.task_epoch {
-                RoundAlignment::<T>::mutate(task_id, epoch, |entries| {
-                    entries.retain(|(shard, _, _)| *shard != shard_index);
-                });
-            }
+            // S5 scoring is consumed by reward settlement, not by this
+            // prune. `RoundPhase::Settled` only means the aggregation
+            // outcome was marked settled; `settle_epoch_rewards_batch` may
+            // not have run yet. Dropping alignment here would make the
+            // rewards pallet treat the worker as neutral 10_000 (Codex P1).
             // Drop THIS shard round's entry from the epoch index (other
             // shards' rounds share the epoch's list). Keep the key even
             // when the list becomes empty: a missing key means "this
@@ -2283,6 +2279,13 @@ pub mod pallet {
             } else {
                 None
             }
+        }
+
+        /// Drop the S5 scoring record after rewards settlement has read it.
+        /// `prune_round` leaves this map in place so a permissionless prune
+        /// cannot neutralize unpaid alignment (Codex P1).
+        pub fn consume_round_alignment(task_id: TaskId, epoch: u32) {
+            RoundAlignment::<T>::remove(task_id, epoch);
         }
 
         /// S6a: run the robust statistic over the frozen cohort's opened

@@ -683,6 +683,41 @@ fn overflowed_failed_task_ids_do_not_double_slash_after_settlement() {
 }
 
 #[test]
+fn late_audit_of_a_settled_task_does_not_flag_a_live_sibling() {
+    // Codex P2: after A settles, a later contribution for task B at the
+    // same training-epoch number must not make a late failed audit of A
+    // look like a live contribution. That would set the task-agnostic
+    // EpochAuditFailures flag and exclude B at settlement.
+    new_test_ext().execute_with(|| {
+        let task_a = create_funded_task(100_000);
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_a, 1, 7, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        let paid_after_a = Rewards::reward_balances(7);
+        assert!(paid_after_a > 0);
+
+        note_commitment(task_b, 1, 7, 0, 256, 90, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(!Rewards::epoch_audit_failures(1, 7));
+        let after_a_penalty = Rewards::reward_balances(7);
+        assert!(after_a_penalty < paid_after_a);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(Rewards::reward_balances(7) > after_a_penalty);
+    });
+}
+
+#[test]
 fn late_already_penalized_audit_does_not_poison_a_later_task() {
     // Codex P2: a duplicate late verdict must not leave EpochAuditFailures
     // set. A later contribution at the same training-epoch number would

@@ -1464,34 +1464,39 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._v2_reveal_phase_at[key] = time.monotonic()
 
     def _clear_abandoned_results_locked(self, task_id: int) -> None:
-        """Drop abort tombstones and leftover attempt-scoped state for ``task_id``.
+        """Drop abort tombstones and leftover state of abandoned attempts.
 
         A new on-chain attempt regenerates the shared seed, so retained
         openings/submissions from the abandoned attempt collide with the
-        retry and ``SubmitSketchOpening`` returns ``ALREADY_EXISTS``
+        retry and ``SubmitSketchOpening`` returns ``ALREADY_EXISTS``.
+        Only keys that still carry an abandoned result are cleared, so a
+        sequential shard-context refresh cannot wipe a live sibling epoch
         (Codex P1).
         """
         task_id = int(task_id)
-        for result_key, record in list(self._v2_round_results.items()):
-            if result_key[0] == task_id and record.get("abandoned"):
-                self._v2_round_results.pop(result_key, None)
-        for state in (
-            self._chunks_by_round,
-            self._submissions_by_round,
-            self._sketch_openings_by_round,
-            self._unmask_commitments_by_round,
-            self._unmask_shares_by_round,
-            self._round_seed_by_round,
-            self._v2_first_chunk_at,
-            self._v2_seed_fixed_at,
-            self._v2_reveal_phase_at,
-            self._v2_survivors_by_round,
-            self._v2_dropped_by_round,
-            self._v2_stream_hashes_by_round,
-            self._v2_unmask_streams_by_round,
-            self._pending_finalize,
-        ):
-            for key in [round_key for round_key in state if round_key[0] == task_id]:
+        abandoned_keys = [
+            result_key
+            for result_key, record in self._v2_round_results.items()
+            if result_key[0] == task_id and record.get("abandoned")
+        ]
+        for key in abandoned_keys:
+            self._v2_round_results.pop(key, None)
+            for state in (
+                self._chunks_by_round,
+                self._submissions_by_round,
+                self._sketch_openings_by_round,
+                self._unmask_commitments_by_round,
+                self._unmask_shares_by_round,
+                self._round_seed_by_round,
+                self._v2_first_chunk_at,
+                self._v2_seed_fixed_at,
+                self._v2_reveal_phase_at,
+                self._v2_survivors_by_round,
+                self._v2_dropped_by_round,
+                self._v2_stream_hashes_by_round,
+                self._v2_unmask_streams_by_round,
+                self._pending_finalize,
+            ):
                 state.pop(key, None)
 
     def _abandon_round_locked(self, key: tuple[int, int], epoch: int, workers: dict) -> None:

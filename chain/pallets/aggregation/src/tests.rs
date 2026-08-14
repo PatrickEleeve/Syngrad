@@ -1222,6 +1222,64 @@ fn settled_closed_rounds_prune_only_after_retention() {
     });
 }
 
+#[test]
+fn prune_preserves_round_alignment_until_rewards_consume_it() {
+    // Codex P1: aggregation `Settled` is not reward settlement. A
+    // permissionless prune past retention must leave the S5 scores so
+    // `settle_epoch_rewards_batch` does not treat missing alignment as
+    // neutral 10_000.
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).expect("task").epoch;
+
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        run_round_to_finalized(task);
+        assert_ok!(Aggregation::settle_round(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        System::set_block_number(System::block_number() + 5);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        run_round_to_finalized(task);
+        System::set_block_number(System::block_number() + 5);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+
+        // Plant after later cranks: `open_round` clears THIS epoch's shard
+        // entries, so an earlier insert would not survive the setup.
+        let entry: BoundedVec<(u16, u64, i32), ConstU32<64>> =
+            BoundedVec::try_from(vec![(0, 7u64, 200)]).expect("one entry");
+        crate::RoundAlignment::<Test>::insert(task, epoch, entry);
+
+        assert_ok!(Aggregation::prune_round(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        assert_eq!(
+            Aggregation::round_alignment(task, epoch).into_inner(),
+            vec![(0, 7u64, 200)]
+        );
+        assert_eq!(
+            Aggregation::worker_alignment_bps(task, epoch, &7),
+            Some(200)
+        );
+
+        Aggregation::consume_round_alignment(task, epoch);
+        assert!(Aggregation::round_alignment(task, epoch).is_empty());
+        assert_eq!(Aggregation::worker_alignment_bps(task, epoch, &7), None);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // M8 (spec 17): governance emergency pause
 // ---------------------------------------------------------------------------

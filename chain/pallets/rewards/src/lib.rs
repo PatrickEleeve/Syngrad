@@ -83,6 +83,10 @@ pub trait AlignmentProvider<AccountId> {
         epoch: u32,
         worker: &AccountId,
     ) -> Option<i32>;
+
+    /// Drop the scoring record after this epoch's rewards have been paid.
+    /// Aggregation prune must not delete it earlier (Codex P1).
+    fn consume_alignment(_task_id: flchain_task_registry::TaskId, _epoch: u32) {}
 }
 
 impl<AccountId> AlignmentProvider<AccountId> for () {
@@ -1149,6 +1153,7 @@ pub mod pallet {
             SettledEpochs::<T>::insert(epoch, true);
             for (task_id, _) in EpochTouchedTasks::<T>::iter_prefix(epoch) {
                 TaskSettledEpochs::<T>::insert(task_id, epoch, true);
+                T::Alignment::consume_alignment(task_id, epoch);
             }
             let _ = EpochTouchedTasks::<T>::clear_prefix(epoch, u32::MAX, None);
             LastSettledEpoch::<T>::mutate(|last| *last = (*last).max(epoch));
@@ -1559,8 +1564,13 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
             // slashed), apply the AuditFailure penalty right here: the
             // unclaimed reward ledger, the reserved bond and reputation are
             // all still reachable.
-            if pallet::EpochContributions::<T>::contains_key(epoch, worker) {
-                // Live contribution: settlement consumes this flag.
+            if pallet::EpochContributions::<T>::contains_key(epoch, worker)
+                && !pallet::TaskSettledEpochs::<T>::get(task_id, epoch)
+            {
+                // Live contribution for THIS task's epoch: settlement
+                // consumes this flag. A later task that reused the same
+                // training-epoch number must not inherit a settled task's
+                // late audit (Codex P2).
                 pallet::EpochAuditFailures::<T>::insert(epoch, worker, true);
             } else {
                 // MED-3 / Codex P2: idempotent per (task, epoch, worker) so
@@ -1575,7 +1585,11 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
                         SlashReason::AuditFailure,
                         epoch,
                     );
-                    Self::remove_epoch_worker_state(epoch, worker);
+                    // A live sibling contribution at this training-epoch
+                    // number belongs to another task; do not wipe it.
+                    if !pallet::EpochContributions::<T>::contains_key(epoch, worker) {
+                        Self::remove_epoch_worker_state(epoch, worker);
+                    }
                 } else if !pallet::EpochAuditFailureSlashed::<T>::get((
                     task_id,
                     epoch,

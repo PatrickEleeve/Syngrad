@@ -700,7 +700,8 @@ def test_masking_peers_scoped_to_shard_group(monkeypatch):
 def test_abandoned_tombstone_clears_when_a_new_attempt_opens():
     service = AggregatorWorkerService(min_steps=1)
     key = (7, 3)
-    other = (8, 3)
+    other_task = (8, 3)
+    live_epoch = (7, 4)
     with service._lock:
         service._abandon_round_locked(key, 3, {"worker-0": object()})
         assert service._v2_round_results[key]["abandoned"] is True
@@ -708,7 +709,8 @@ def test_abandoned_tombstone_clears_when_a_new_attempt_opens():
         # new seed would otherwise collide with these records.
         service._sketch_openings_by_round[key] = {"worker-0": {"opening_bytes": b"old"}}
         service._submissions_by_round[key] = {"worker-0": {"epoch": 3}}
-        service._sketch_openings_by_round[other] = {"other": {"opening_bytes": b"keep"}}
+        service._sketch_openings_by_round[other_task] = {"other": {"opening_bytes": b"keep"}}
+        service._sketch_openings_by_round[live_epoch] = {"live": {"opening_bytes": b"keep"}}
     # Same attempt: tombstone stays (no receipt-context change).
     service.set_receipt_context(7, round_id=1, attempt=1)
     with service._lock:
@@ -720,7 +722,8 @@ def test_abandoned_tombstone_clears_when_a_new_attempt_opens():
         assert key not in service._v2_round_results
         assert key not in service._sketch_openings_by_round
         assert key not in service._submissions_by_round
-        assert other in service._sketch_openings_by_round
+        assert other_task in service._sketch_openings_by_round
+        assert live_epoch in service._sketch_openings_by_round
 
 
 def test_drop_non_revealers_resets_the_reveal_window():

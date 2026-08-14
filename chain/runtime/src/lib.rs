@@ -638,6 +638,10 @@ impl pallet_rewards::AlignmentProvider<AccountId> for AggregationAlignment {
     ) -> Option<i32> {
         Aggregation::worker_alignment_bps(task_id, epoch, worker)
     }
+
+    fn consume_alignment(task_id: pallet_task_registry::TaskId, epoch: u32) {
+        Aggregation::consume_round_alignment(task_id, epoch);
+    }
 }
 
 impl pallet_rewards::Config for Runtime {
@@ -824,10 +828,8 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
     // `chain_spec::development_config` / `local_testnet_config` do.
     genesis.task_registry.allow_unpriced_tasks = true;
     genesis.aggregation.allow_unattested_finalize = true;
-    let mut ext: sp_io::TestExternalities = genesis
-        .build_storage()
-        .expect("runtime storage")
-        .into();
+    let mut ext: sp_io::TestExternalities =
+        genesis.build_storage().expect("runtime storage").into();
     ext.execute_with(|| System::set_block_number(1));
     ext
 }
@@ -898,7 +900,9 @@ mod tests {
             task_id: 0,
             shard_index: 0,
             epoch: 1,
-            gradient_commitment: IntegerCommitmentPayloadData { value: empty.clone() },
+            gradient_commitment: IntegerCommitmentPayloadData {
+                value: empty.clone(),
+            },
             range_proof,
             public_mod_proof: mod_proof.clone(),
             mod_proof,
