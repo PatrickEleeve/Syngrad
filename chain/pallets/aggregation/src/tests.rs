@@ -3507,6 +3507,42 @@ fn prune_removes_only_its_shard_entry_from_epoch_index() {
     });
 }
 
+#[test]
+fn alignment_ledger_migration_is_batched_across_blocks() {
+    // Codex P1: clearing RoundAlignment must not walk the whole prefix in
+    // a single upgrade block. Tests use a 2-key batch so five entries
+    // take three hooks to finish.
+    new_test_ext().execute_with(|| {
+        use frame_support::traits::{Hooks, StorageVersion};
+        use frame_support::weights::Weight;
+
+        for epoch in 1u32..=5 {
+            let entry: BoundedVec<(u16, u64, i32), ConstU32<64>> =
+                BoundedVec::try_from(vec![(0, 1u64, 100)]).expect("one entry");
+            crate::RoundAlignment::<Test>::insert(epoch as u64, epoch, entry);
+        }
+        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 5);
+
+        StorageVersion::new(0).put::<Aggregation>();
+        let _ = <Aggregation as Hooks<u64>>::on_runtime_upgrade();
+        assert_eq!(StorageVersion::get::<Aggregation>(), StorageVersion::new(0));
+        assert!(crate::RoundAlignmentMigrateCursor::<Test>::get().is_some());
+        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 3);
+
+        let _ = <Aggregation as Hooks<u64>>::on_initialize(1);
+        assert_eq!(StorageVersion::get::<Aggregation>(), StorageVersion::new(0));
+        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 1);
+
+        let _ = <Aggregation as Hooks<u64>>::on_initialize(2);
+        assert_eq!(StorageVersion::get::<Aggregation>(), StorageVersion::new(1));
+        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 0);
+        assert_eq!(
+            <Aggregation as Hooks<u64>>::on_initialize(3),
+            Weight::zero()
+        );
+    });
+}
+
 // --- S6a: robust outlier statistic over the opened projection -----------
 
 #[test]

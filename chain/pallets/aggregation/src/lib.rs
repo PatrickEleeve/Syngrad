@@ -187,6 +187,7 @@ pub mod pallet {
     use codec::Encode;
     use flchain_task_registry::{TaskId, TaskStatus, VerificationProfile};
     use frame_support::pallet_prelude::*;
+    use frame_support::traits::ConstU32;
     use frame_system::pallet_prelude::*;
 
     use crate::weights::WeightInfo;
@@ -394,30 +395,22 @@ pub mod pallet {
     /// is per-epoch ephemeral score data, safe to drop (Codex P1).
     pub(crate) const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
+    /// Keys cleared per block while dropping the pre-triple alignment
+    /// ledger. Tests use a tighter bound so the cursor path is exercised
+    /// (Codex P1).
+    #[cfg(not(test))]
+    const ALIGNMENT_MIGRATE_LIMIT: u32 = 64;
+    #[cfg(test)]
+    const ALIGNMENT_MIGRATE_LIMIT: u32 = 2;
+
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_runtime_upgrade() -> Weight {
-            if StorageVersion::get::<Pallet<T>>() < STORAGE_VERSION {
-                // Do not use the typed iterator: stored values are still
-                // `(AccountId, i32)` pairs and cannot decode as the new
-                // triples. `clear` deletes raw prefix keys and reports the
-                // actual backend removals for weight (Codex P1).
-                let mut removed = 0u64;
-                let mut maybe_cursor: Option<Vec<u8>> = None;
-                loop {
-                    let result = RoundAlignment::<T>::clear(u32::MAX, maybe_cursor.as_deref());
-                    removed = removed.saturating_add(u64::from(result.backend));
-                    match result.maybe_cursor {
-                        Some(cursor) => maybe_cursor = Some(cursor),
-                        None => break,
-                    }
-                }
-                STORAGE_VERSION.put::<Pallet<T>>();
-                let per_key = T::DbWeight::get().reads_writes(1, 2).ref_time();
-                Weight::from_parts(per_key.saturating_mul(removed).saturating_add(10_000), 0)
-            } else {
-                Weight::zero()
-            }
+            Self::migrate_round_alignment_batch()
+        }
+
+        fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
+            Self::migrate_round_alignment_batch()
         }
     }
 
@@ -615,6 +608,12 @@ pub mod pallet {
         BoundedVec<(ShardIndex, T::AccountId, i32), T::MaxAlignmentEntriesPerEpoch>,
         ValueQuery,
     >;
+
+    /// Cursor of the in-flight v0→v1 `RoundAlignment` prefix clear.
+    /// Absent once [`STORAGE_VERSION`] is current.
+    #[pallet::storage]
+    pub(crate) type RoundAlignmentMigrateCursor<T: Config> =
+        StorageValue<_, BoundedVec<u8, ConstU32<512>>, OptionQuery>;
 
     /// Participant set frozen at `close_openings` (workers whose openings
     /// verified; dropped workers excluded) for the shard's current round
@@ -1617,6 +1616,47 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
+        /// Drop at most [`ALIGNMENT_MIGRATE_LIMIT`] legacy `RoundAlignment`
+        /// keys per block. Values are still the old `(AccountId, i32)` pairs
+        /// and cannot be decoded as triples, so this uses raw `clear` rather
+        /// than a typed iterator (Codex P1).
+        pub(crate) fn migrate_round_alignment_batch() -> Weight {
+            if StorageVersion::get::<Pallet<T>>() >= STORAGE_VERSION {
+                return Weight::zero();
+            }
+            use frame_support::storage::StoragePrefixedMap;
+            let prefix = RoundAlignment::<T>::final_prefix();
+            let mut previous: Vec<u8> = RoundAlignmentMigrateCursor::<T>::get()
+                .map(|cursor| cursor.into_inner())
+                .unwrap_or_else(|| prefix.to_vec());
+            let mut removed = 0u32;
+            let mut reads = 2u64;
+            let mut finished = false;
+            while removed < ALIGNMENT_MIGRATE_LIMIT {
+                match sp_io::storage::next_key(&previous) {
+                    Some(next) if next.starts_with(&prefix) => {
+                        reads = reads.saturating_add(1);
+                        frame_support::storage::unhashed::kill(&next);
+                        removed = removed.saturating_add(1);
+                        previous = next;
+                    }
+                    _ => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            if finished {
+                RoundAlignmentMigrateCursor::<T>::kill();
+                STORAGE_VERSION.put::<Pallet<T>>();
+            } else if let Ok(cursor) = BoundedVec::<u8, ConstU32<512>>::try_from(previous) {
+                RoundAlignmentMigrateCursor::<T>::put(cursor);
+            }
+            T::DbWeight::get()
+                .reads_writes(reads, u64::from(removed).saturating_add(2))
+                .saturating_add(Weight::from_parts(10_000, 0))
+        }
+
         /// Body of `crank_round` / `crank_round_shard`.
         fn do_crank_round(
             origin: OriginFor<T>,
