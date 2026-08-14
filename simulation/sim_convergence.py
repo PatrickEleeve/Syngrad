@@ -80,17 +80,15 @@ def clip_gradient(grad: float, max_norm: float) -> float:
     return grad
 
 
-def add_dp_noise(grad: float, sigma: float, max_norm: float, num_grads: int) -> tuple[float, float]:
-    """Add calibrated Gaussian noise for DP.
+def add_local_dp_noise(grad: float, sigma: float, max_norm: float) -> tuple[float, float]:
+    """Add one worker's local DP-SGD noise: N(0, (sigma * C)^2).
 
-    Noise std = sigma * max_norm / num_grads. This matches standard DP-SGD /
-    Opacus semantics: ``sigma * C`` noise is added to the per-sample gradient
-    SUM, which is then divided by the batch size to obtain the average. Without
-    the ``/ num_grads`` factor, sigma here would be n× the Opacus noise
-    multiplier used by sim_privacy_budget.py.
+    FedAvg of independent worker noises has aggregate std
+    ``sigma * C * sqrt(num_noisy) / num_accepted``, not ``sigma * C / N``
+    (Codex P2).
     """
-    noise = random.gauss(0, sigma * max_norm / num_grads)
-    return grad + noise, abs(noise)
+    noise = random.gauss(0, sigma * max_norm)
+    return grad + noise, noise
 
 
 def simulate_round(
@@ -100,13 +98,16 @@ def simulate_round(
 ) -> RoundResult:
     """Simulate one federated learning round."""
     gradients = []
+    local_noises: list[float] = []
     filtered = 0
 
-    # Honest workers
+    # Honest workers apply local DP noise before FedAvg.
     for _ in range(config.num_honest):
         grad = honest_gradient(param, config.optimal_param, config.noise_std)
         grad = clip_gradient(grad, config.max_grad_norm)
+        grad, noise = add_local_dp_noise(grad, config.dp_sigma, config.max_grad_norm)
         gradients.append(grad)
+        local_noises.append(noise)
 
     # Byzantine workers (some detected by VSS, others slip through)
     for _ in range(config.num_byzantine):
@@ -119,12 +120,11 @@ def simulate_round(
         else:
             gradients.append(grad)
 
-    # Aggregate (FedAvg)
+    # Aggregate (FedAvg). Honest local noises average to std
+    # sigma*C*sqrt(num_honest)/num_accepted.
     if gradients:
         avg_grad = statistics.mean(gradients)
-        # Add DP noise to the aggregate. Noise std = sigma*C/len so sigma has
-        # the same meaning as the Opacus noise multiplier in sim_privacy_budget.
-        avg_grad, dp_noise = add_dp_noise(avg_grad, config.dp_sigma, config.max_grad_norm, len(gradients))
+        dp_noise = abs(sum(local_noises) / len(gradients)) if local_noises else 0.0
     else:
         # No accepted gradients (e.g. --honest 0 and every Byzantine filtered):
         # nothing to aggregate, and no batch to calibrate noise against.
