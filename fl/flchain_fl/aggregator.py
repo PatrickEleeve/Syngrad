@@ -489,6 +489,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         v2_int_bytes: int = 16,
         v2_quantization_bits: int = 24,
         v2_round_deadline_seconds: float | None = None,
+        v2_round_abort_seconds: float | None = None,
         receipt_signer: Any | None = None,
         max_chunks_per_worker: int = DEFAULT_MAX_CHUNKS_PER_WORKER,
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
@@ -587,6 +588,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         )
         self._v2_first_chunk_at: dict[tuple[int, int], float] = {}
         self._v2_seed_fixed_at: dict[tuple[int, int], float] = {}
+        # When the first dropout is recorded, reveal obligations start. The
+        # opening/reveal hard cap is measured from this instant (or from seed
+        # fixation when workers were already dropped at seed time).
+        self._v2_reveal_phase_at: dict[tuple[int, int], float] = {}
         self._v2_survivors_by_round: dict[tuple[int, int], set[str]] = {}
         self._v2_dropped_by_round: dict[tuple[int, int], set[str]] = {}
         # owner -> peer -> H(signed stream contribution), precommitted on chunk 0
@@ -604,9 +609,11 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # Hard cap on how long a below-quorum round waits for stragglers
         # before it is abandoned and its state reclaimed
         # (AGGREGATOR_ROUND_ABORT_SECONDS).
-        self._v2_round_abort_seconds = max(
-            0.0, float(os.getenv("AGGREGATOR_ROUND_ABORT_SECONDS", "600") or 600)
-        )
+        if v2_round_abort_seconds is None:
+            abort_raw = os.getenv("AGGREGATOR_ROUND_ABORT_SECONDS", "600") or "600"
+            self._v2_round_abort_seconds = max(0.0, float(abort_raw))
+        else:
+            self._v2_round_abort_seconds = max(0.0, float(v2_round_abort_seconds))
         # One aggregator instance serves one model architecture (model_cid is
         # fixed at construction), so the accumulated global state is a single
         # record even when on-chain tasks rotate per round. Restored from the
@@ -1416,6 +1423,25 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "DataUpload",
                 max(0.0, self._v2_seed_fixed_at[key] - started),
             )
+        self._note_reveal_phase_locked(key)
+
+    def _effective_round_deadline_seconds(self) -> float | None:
+        """Configured opening/reveal deadline, falling back to the hard abort.
+
+        Default deploys leave ``AGGREGATOR_V2_ROUND_DEADLINE_SECONDS`` unset,
+        so without this fallback seed fixation would wait forever for an
+        opening or unmask reveal (Codex P1).
+        """
+        if self._v2_round_deadline_seconds is not None:
+            return self._v2_round_deadline_seconds
+        if self._v2_round_abort_seconds > 0:
+            return self._v2_round_abort_seconds
+        return None
+
+    def _note_reveal_phase_locked(self, key: tuple[int, int]) -> None:
+        dropped = self._v2_dropped_by_round.get(key) or set()
+        if dropped and key not in self._v2_reveal_phase_at:
+            self._v2_reveal_phase_at[key] = time.monotonic()
 
     def _abandon_round_locked(self, key: tuple[int, int], epoch: int, workers: dict) -> None:
         """Hard-abort a round that can never reach quorum (LOW-17).
@@ -1429,6 +1455,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._round_seed_by_round,
             self._v2_first_chunk_at,
             self._v2_seed_fixed_at,
+            self._v2_reveal_phase_at,
             self._v2_survivors_by_round,
             self._v2_dropped_by_round,
             self._v2_stream_hashes_by_round,
@@ -1499,7 +1526,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         remaining survivors must reveal their mask streams vs them too."""
         if key in self._v2_round_results:
             return
-        deadline = self._v2_round_deadline_seconds
+        deadline = self._effective_round_deadline_seconds()
         fixed_at = self._v2_seed_fixed_at.get(key)
         survivors = self._v2_survivors_by_round.get(key)
         if deadline is None or fixed_at is None or not survivors:
@@ -1509,16 +1536,81 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if not non_openers or time.monotonic() - fixed_at < deadline:
             return
         remaining = self._demote_unrecoverable_survivors_locked(
-            key, survivors - non_openers, self._v2_dropped_by_round.get(key, set()) | non_openers
+            key,
+            survivors - non_openers,
+            self._v2_dropped_by_round.get(key, set()) | non_openers,
+            workers=self._workers_by_epoch.get(key[1], {}),
         )
         _, epoch = key
         workers = self._workers_by_epoch.get(epoch, {})
         if len(remaining) < _minimum_survivors(len(workers)):
+            if (
+                self._v2_round_abort_seconds > 0
+                and time.monotonic() - fixed_at >= self._v2_round_abort_seconds
+            ):
+                self._abandon_round_locked(key, epoch, workers)
+                self._ops_report.increment("rounds_abandoned_below_quorum")
             return
         self._v2_survivors_by_round[key] = remaining
         self._v2_dropped_by_round[key] = (
             self._v2_dropped_by_round.get(key, set()) | (survivors - remaining)
         )
+        self._note_reveal_phase_locked(key)
+
+    def _missing_unmask_revealers_locked(self, key: tuple[int, int]) -> set[str]:
+        """Survivors that still owe a same-group unmask reveal."""
+        _, epoch = key
+        workers_by_epoch = self._workers_by_epoch.get(epoch, {})
+        survivors = self._v2_survivors_by_round.get(key) or set()
+        dropped = self._v2_dropped_by_round.get(key, set())
+        reveals = self._v2_unmask_streams_by_round.get(key, {})
+        if not survivors or not dropped:
+            return set()
+        group_of: dict[str, int] = {}
+        if self._shard_partitioned():
+            group_of = {
+                worker_id: self._expected_shard_for(workers_by_epoch[worker_id])
+                for worker_id in survivors | dropped
+                if worker_id in workers_by_epoch
+            }
+        missing: set[str] = set()
+        for survivor in survivors:
+            own_group = group_of.get(survivor, 0)
+            for dropped_id in dropped:
+                if group_of and group_of.get(dropped_id, 0) != own_group:
+                    continue
+                if (survivor, dropped_id) not in reveals:
+                    missing.add(survivor)
+                    break
+        return missing
+
+    def _maybe_drop_non_revealers_locked(self, key: tuple[int, int]) -> None:
+        """Reveal-phase dropout: a survivor that withholds an unmask stream
+        after the deadline cannot wedge the round (Codex P1)."""
+        if key in self._v2_round_results:
+            return
+        deadline = self._effective_round_deadline_seconds()
+        started = self._v2_reveal_phase_at.get(key)
+        if deadline is None or started is None:
+            return
+        if time.monotonic() - started < deadline:
+            return
+        missing = self._missing_unmask_revealers_locked(key)
+        if not missing:
+            return
+        survivors = self._v2_survivors_by_round.get(key) or set()
+        dropped = self._v2_dropped_by_round.get(key, set())
+        _, epoch = key
+        workers = self._workers_by_epoch.get(epoch, {})
+        remaining = self._demote_unrecoverable_survivors_locked(
+            key, survivors - missing, dropped | missing, workers=workers
+        )
+        if len(remaining) < _minimum_survivors(len(workers)):
+            self._abandon_round_locked(key, epoch, workers)
+            self._ops_report.increment("rounds_abandoned_below_quorum")
+            return
+        self._v2_survivors_by_round[key] = remaining
+        self._v2_dropped_by_round[key] = dropped | (survivors - remaining)
 
     def _maybe_finalize_v2_round_locked(self, key: tuple[int, int], context) -> None:
         """Collect the finalize snapshot once the seed is fixed, every
@@ -1611,6 +1703,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             # round past a dropout (there is no background timer thread).
             self._maybe_fix_round_seed_locked(key)
             self._maybe_drop_non_openers_locked(key)
+            self._maybe_drop_non_revealers_locked(key)
             seed = self._round_seed_by_round.get(key)
             if seed is None:
                 result = self._v2_round_results.get(key)
@@ -1641,6 +1734,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._prepare_epoch_locked(request.epoch, context)
             self._maybe_fix_round_seed_locked(key)
             self._maybe_drop_non_openers_locked(key)
+            self._maybe_drop_non_revealers_locked(key)
             survivors = self._v2_survivors_by_round.get(key)
             if survivors is None:
                 context.abort(
@@ -1811,6 +1905,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             # mask-stream reveal has been verified, unmask + verify + fold
             # the mean delta into the global model. The snapshot is collected
             # under the lock; the heavy aggregation runs lock-free below.
+            self._maybe_drop_non_openers_locked(key)
+            self._maybe_drop_non_revealers_locked(key)
             self._maybe_finalize_v2_round_locked(key, context)
 
         # MED-5: finalize compute runs outside the service lock.
@@ -2753,6 +2849,7 @@ class AggregatorGrpcServer:
         v2_int_bytes: int = 16,
         v2_quantization_bits: int = 24,
         v2_round_deadline_seconds: float | None = None,
+        v2_round_abort_seconds: float | None = None,
         receipt_signer: Any | None = None,
         max_chunks_per_worker: int = DEFAULT_MAX_CHUNKS_PER_WORKER,
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
@@ -2794,6 +2891,7 @@ class AggregatorGrpcServer:
             v2_int_bytes=v2_int_bytes,
             v2_quantization_bits=v2_quantization_bits,
             v2_round_deadline_seconds=v2_round_deadline_seconds,
+            v2_round_abort_seconds=v2_round_abort_seconds,
             receipt_signer=receipt_signer,
             max_chunks_per_worker=max_chunks_per_worker,
             max_chunk_bytes=max_chunk_bytes,

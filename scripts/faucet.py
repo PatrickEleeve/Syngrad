@@ -319,7 +319,6 @@ class FaucetService:
         self._clock = clock
         self._substrate = substrate
         self._signer = signer
-        self._last_submit_nonce: int | None = None
         self._nonce_lock = threading.Lock()
         self._limiter = limiter or FaucetRateLimiter(
             cooldown_seconds=config.cooldown_seconds,
@@ -357,8 +356,13 @@ class FaucetService:
             except TypeError:
                 self._substrate = SubstrateInterface(url=self._config.rpc_url)
 
-    def _transfer(self, dest: str) -> str:
-        """Compose, sign, and submit a Balances transfer; return the tx hash."""
+    def _transfer(self, dest: str, attempted: dict[str, int | None] | None = None) -> str:
+        """Compose, sign, and submit a Balances transfer; return the tx hash.
+
+        ``attempted["nonce"]`` is filled with this request's signer nonce
+        *before* submit so a failed transfer can still be correlated without
+        a shared ``_last_submit_nonce`` (Codex P2).
+        """
         self._ensure_connected()
         call = self._substrate.compose_call(
             call_module="Balances",
@@ -370,39 +374,44 @@ class FaucetService:
         # same nonce would produce a colliding (rejected) extrinsic.
         with self._nonce_lock:
             addr = self._signer.ss58_address
-            nonce = self._substrate.get_account_nonce(addr)
-            self._last_submit_nonce = nonce
-            extrinsic = self._substrate.create_signed_extrinsic(
-                call=call, keypair=self._signer, nonce=nonce
-            )
-            receipt = self._substrate.submit_extrinsic(
-                extrinsic, wait_for_inclusion=True
-            )
+            nonce = int(self._substrate.get_account_nonce(addr))
+            if attempted is not None:
+                attempted["nonce"] = nonce
+            try:
+                extrinsic = self._substrate.create_signed_extrinsic(
+                    call=call, keypair=self._signer, nonce=nonce
+                )
+                receipt = self._substrate.submit_extrinsic(
+                    extrinsic, wait_for_inclusion=True
+                )
+            except Exception:
+                # Decide inclusion before releasing the lock so a concurrent
+                # dispense cannot move the signer nonce and make this request
+                # attribute that advancement to itself (Codex P2).
+                if attempted is not None:
+                    attempted["advanced"] = self._nonce_advanced(nonce)
+                raise
         return str(getattr(receipt, "extrinsic_hash", receipt))
 
-    def _nonce_advanced(self) -> bool:
-        """True if the signer's nonce moved past the last attempted transfer.
+    def _nonce_advanced(self, attempted_nonce: int | None) -> bool:
+        """True if the signer's nonce moved past *this request's* attempted nonce.
 
-        Used to disambiguate a failed dispense: if the nonce advanced, the
-        extrinsic was accepted into the pool or a block and a retry would
-        double-send, so the reservation MUST stay. When the outcome cannot be
-        confirmed (not connected / RPC error) it is treated as advanced — the
-        safe side against double-sending.
+        Used to disambiguate a failed dispense: if the nonce advanced past the
+        nonce this request submitted, the extrinsic was accepted into the pool
+        or a block and a retry would double-send, so the reservation MUST stay.
+        When the outcome cannot be confirmed (RPC error) it is treated as
+        advanced — the safe side against double-sending. A request that never
+        reserved a nonce (``None``) has not submitted and may roll back.
         """
+        if attempted_nonce is None:
+            return False
         if self._substrate is None or self._signer is None:
-            # Never connected -> nothing was submitted -> rollback is safe.
             return False
         try:
             current = int(self._substrate.get_account_nonce(self._signer.ss58_address))
         except Exception:
             return True
-        # `self._last_submit_nonce` can legitimately be 0 (a first transfer),
-        # which is falsy — `or -1` would misread it as "no prior submit" and
-        # treat a confirmed-not-submitted failure (nonce still 0) as advanced,
-        # wrongly keeping the rate-limit reservation on a retry. Only a None
-        # (never attempted) falls back to -1.
-        last = self._last_submit_nonce if self._last_submit_nonce is not None else -1
-        return current > int(last)
+        return current > int(attempted_nonce)
 
     def dispense(self, address: str) -> dict[str, Any]:
         """Validate, rate-limit, and transfer to *address*.
@@ -427,16 +436,20 @@ class FaucetService:
                 f"{decision.retry_after:.0f}s",
                 retry_after=decision.retry_after,
             )
+        attempted: dict[str, int | bool | None] = {"nonce": None, "advanced": None}
         try:
-            tx_hash = self._transfer(address)
+            tx_hash = self._transfer(address, attempted)
         except Exception:
             # A failure after the extrinsic was composed may still mean the
             # transfer landed (submit-RPC timeout / inclusion-wait failure).
-            # Confirm by nonce before releasing the reservation: if the
-            # signer's nonce advanced, the drip was accepted and a retry would
-            # double-send — keep the cooldown slot. Only a confirmed
-            # not-submitted failure rolls the reservation back.
-            if not self._nonce_advanced():
+            # Prefer the in-lock verdict (`advanced`); fall back to a
+            # request-local nonce check if submit failed before that ran.
+            advanced = attempted.get("advanced")
+            if advanced is None:
+                advanced = self._nonce_advanced(
+                    attempted["nonce"] if isinstance(attempted["nonce"], int) else None
+                )
+            if not advanced:
                 self._limiter.rollback(limiter_key, now)
             raise
         return {

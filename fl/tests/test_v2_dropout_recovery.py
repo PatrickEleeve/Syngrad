@@ -26,7 +26,13 @@ SKETCH_DIM = 4
 DEADLINE = 0.3
 
 
-def _start_stack(num_workers: int, vector_length: int):
+def _start_stack(
+    num_workers: int,
+    vector_length: int,
+    *,
+    deadline: float | None = DEADLINE,
+    abort: float | None = None,
+):
     server = AggregatorGrpcServer(
         port=0,
         min_steps=1,
@@ -34,7 +40,8 @@ def _start_stack(num_workers: int, vector_length: int):
         v2_vector_length=vector_length,
         v2_sketch_dim=SKETCH_DIM,
         v2_quantization_bits=QUANT_BITS,
-        v2_round_deadline_seconds=DEADLINE,
+        v2_round_deadline_seconds=deadline,
+        v2_round_abort_seconds=abort,
     )
     bound_port = server.start()
     clients = []
@@ -222,5 +229,37 @@ def test_dropout_after_chunks_before_opening_recovers():
         assert result["aggregate_quantized"] == expected_sum
         assert result["survivors"] == ["worker-0", "worker-1"]
         assert result["dropped"] == ["worker-2"]
+    finally:
+        server.stop()
+
+
+def test_opening_deadline_falls_back_to_abort_cap_when_unset():
+    """Default deploys leave AGGREGATOR_V2_ROUND_DEADLINE_SECONDS unset.
+    The hard abort cap must still drop a survivor that never opens (Codex P1)."""
+    vectors = [
+        [11, -22, 33, -4],
+        [7, 8, -9, 10],
+        [100, -200, 300, -400],
+    ]
+    server, clients = _start_stack(3, len(vectors[0]), deadline=None, abort=0.3)
+    try:
+        committed = [_submit_vector(clients[i], i, vectors[i]) for i in range(3)]
+        seed, dropped = clients[0].wait_for_round_sketch(
+            worker_id="worker-0", task_id=TASK_ID, epoch=EPOCH, timeout=5
+        )
+        assert dropped == []
+        for index in range(2):
+            salts, update_root = committed[index]
+            _open(clients[index], index, vectors[index], salts, update_root, seed)
+
+        deadline = time.monotonic() + 5
+        while True:
+            _, dropped = clients[0].wait_for_round_sketch(
+                worker_id="worker-0", task_id=TASK_ID, epoch=EPOCH, timeout=5
+            )
+            if dropped == ["worker-2"] or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        assert dropped == ["worker-2"]
     finally:
         server.stop()

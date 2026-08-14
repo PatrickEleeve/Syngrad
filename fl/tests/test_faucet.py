@@ -322,3 +322,15 @@ def test_dispense_rolls_back_on_transfer_failure(tmp_path):
     # (it will also fail while the fake keeps failing, but is NOT rate-limited).
     with pytest.raises(RuntimeError):
         service.dispense(ALICE)
+
+
+def test_failed_dispense_uses_request_local_nonce(tmp_path):
+    clock = _Clock()
+    service, substrate = _make_service(tmp_path, clock, fail_submit=True)
+    with pytest.raises(RuntimeError):
+        service.dispense(ALICE)
+    # Another address can succeed after the failure is flipped; Alice's
+    # rollback was decided from her own attempted nonce, not a shared field.
+    substrate.fail_submit = False
+    assert service.dispense(BOB)["ok"] is True
+    assert service.dispense(ALICE)["ok"] is True

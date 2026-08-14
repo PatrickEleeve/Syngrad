@@ -355,6 +355,15 @@ fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
 /// Two SURIs that derive the same AccountId would insert a duplicate DPoS
 /// candidate while `CandidateCount` still counts the vector length, and the
 /// session-keys / balances lists would contain the same account twice.
+fn unique_endowment_account_count(sudo_seed: &str, validator_seeds: &[String]) -> usize {
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(account_id_from_uri(sudo_seed));
+    for seed in validator_seeds {
+        seen.insert(account_id_from_uri(seed));
+    }
+    seen.len()
+}
+
 fn reject_duplicate_validator_accounts(seeds: &[String]) -> Result<(), String> {
     let mut seen = std::collections::BTreeSet::new();
     for seed in seeds {
@@ -386,10 +395,20 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
     // Endow the sudo account and every validator; the DPoS candidate set is
     // the validator set itself (stake/reputation descend like the old dev
     // template, without hardcoding a fixed validator count).
-    let mut balances = vec![endowed_account_uri(&sudo_seed, 1_000_000_000_000_000u128)];
+    // Sudo may also be a validator (the old Alice-as-both template); endow
+    // each derived account only once or pallet_balances rejects genesis
+    // (Codex P2).
+    const ENDOWMENT: u128 = 1_000_000_000_000_000u128;
+    let mut endowed_accounts = std::collections::BTreeSet::new();
+    let mut balances = Vec::new();
+    for seed in std::iter::once(&sudo_seed).chain(validator_seeds.iter()) {
+        let account = account_id_from_uri(seed);
+        if endowed_accounts.insert(account) {
+            balances.push(endowed_account_uri(seed, ENDOWMENT));
+        }
+    }
     let mut candidates = Vec::new();
     for (i, seed) in validator_seeds.iter().enumerate() {
-        balances.push(endowed_account_uri(seed, 1_000_000_000_000_000u128));
         candidates.push(dpos_candidate_uri(
             seed,
             1_000_000u128
@@ -491,5 +510,13 @@ mod tests {
             MNEMONIC_B.to_string()
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn sudo_overlapping_a_validator_is_endowed_once() {
+        use super::unique_endowment_account_count;
+        let sudo = MNEMONIC_A.to_string();
+        let validators = vec![MNEMONIC_A.to_string(), MNEMONIC_B.to_string()];
+        assert_eq!(unique_endowment_account_count(&sudo, &validators), 2);
     }
 }
