@@ -784,6 +784,47 @@ pub mod pallet {
     const SLASH_ESCALATION_WINDOW_EPOCHS: u32 = 10;
 
     impl<T: Config> Pallet<T> {
+        fn convert_legacy_slash_history(
+            old: BoundedVec<super::LegacySlashRecord, T::MaxSlashHistory>,
+        ) -> BoundedVec<SlashRecord, T::MaxSlashHistory> {
+            BoundedVec::truncate_from(
+                old.into_iter()
+                    .map(|record| SlashRecord {
+                        reason: record.reason,
+                        amount: record.amount,
+                        applied_bps: record.applied_bps,
+                        epoch: record.epoch,
+                        // Unknown at upgrade time; 0 ages out of the
+                        // window instead of treating every historical
+                        // slash as "now".
+                        chain_epoch: 0,
+                    })
+                    .collect(),
+            )
+        }
+
+        /// Rewrite a single account's `SlashHistory` if it is still in the
+        /// pre-v1 4-field layout. A slash that lands before the batched
+        /// walker reaches this key would otherwise decode-fail into the
+        /// ValueQuery default and drop prior escalation records (Codex P1).
+        pub(crate) fn ensure_slash_history_migrated(account: &T::AccountId) {
+            if StorageVersion::get::<Pallet<T>>() >= STORAGE_VERSION {
+                return;
+            }
+            let key = SlashHistory::<T>::hashed_key_for(account);
+            let Some(raw) = frame_support::storage::unhashed::get_raw(&key) else {
+                return;
+            };
+            if BoundedVec::<SlashRecord, T::MaxSlashHistory>::decode(&mut &raw[..]).is_ok() {
+                return;
+            }
+            if let Ok(old) =
+                BoundedVec::<super::LegacySlashRecord, T::MaxSlashHistory>::decode(&mut &raw[..])
+            {
+                SlashHistory::<T>::insert(account, Self::convert_legacy_slash_history(old));
+            }
+        }
+
         /// Rewrite at most [`SLASH_HISTORY_MIGRATE_LIMIT`] legacy
         /// `SlashHistory` values (4-field records) into the current 5-field
         /// layout. Walks raw storage order so each block resumes after the
@@ -824,22 +865,7 @@ pub mod pallet {
                                 >::decode(
                                     &mut &raw[..]
                                 ) {
-                                    let converted: Vec<SlashRecord> = old
-                                        .into_iter()
-                                        .map(|record| SlashRecord {
-                                            reason: record.reason,
-                                            amount: record.amount,
-                                            applied_bps: record.applied_bps,
-                                            epoch: record.epoch,
-                                            // Unknown at upgrade time; 0 ages
-                                            // out of the window instead of
-                                            // treating every historical slash
-                                            // as "now".
-                                            chain_epoch: 0,
-                                        })
-                                        .collect();
-                                    let new_val: BoundedVec<SlashRecord, T::MaxSlashHistory> =
-                                        BoundedVec::truncate_from(converted);
+                                    let new_val = Self::convert_legacy_slash_history(old);
                                     new_val.using_encoded(|bytes| {
                                         frame_support::storage::unhashed::put_raw(&next, bytes);
                                     });
@@ -894,6 +920,7 @@ pub mod pallet {
         /// `now_chain_epoch`. Training-epoch numbers are not comparable
         /// across tasks (Codex P2).
         pub(crate) fn recent_slash_offences(account: &T::AccountId, now_chain_epoch: u32) -> u32 {
+            Self::ensure_slash_history_migrated(account);
             Self::slash_history(account)
                 .iter()
                 .filter(|record| {
@@ -951,6 +978,10 @@ pub mod pallet {
             reason: SlashReason,
             epoch: u32,
         ) {
+            // Migrate this account first: `recent_slash_offences` and the
+            // mutate below both decode as the 5-field record. A still-legacy
+            // value would fail-decode to empty and drop prior slashes.
+            Self::ensure_slash_history_migrated(&account);
             let prior_offences = Self::recent_slash_offences(&account, T::ChainEpoch::get());
             let current_balance = Self::reward_balances(&account);
             let outcome = apply_slash(current_balance, &reason, prior_offences);

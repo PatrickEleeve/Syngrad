@@ -747,6 +747,47 @@ fn slash_history_migration_is_batched_across_blocks() {
 }
 
 #[test]
+fn slash_migrates_legacy_history_on_access() {
+    // Codex P1: a slash against an account the batch walker has not yet
+    // reached must rewrite that account's 4-field history, not decode-fail
+    // into an empty default and drop prior escalation records.
+    new_test_ext().execute_with(|| {
+        use codec::Encode;
+        use frame_support::storage::unhashed;
+        use frame_support::traits::StorageVersion;
+
+        StorageVersion::new(0).put::<Rewards>();
+        let old: BoundedVec<crate::LegacySlashRecord, ConstU32<4>> =
+            BoundedVec::try_from(vec![crate::LegacySlashRecord {
+                reason: SlashReason::AuditFailure,
+                amount: 10,
+                applied_bps: 1_000,
+                epoch: 3,
+            }])
+            .expect("one record fits");
+        unhashed::put_raw(
+            &crate::SlashHistory::<Test>::hashed_key_for(7u64),
+            &old.encode(),
+        );
+
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            4,
+        ));
+
+        let history = Rewards::slash_history(7);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].epoch, 3);
+        assert_eq!(history[0].chain_epoch, 0);
+        assert_eq!(history[0].amount, 10);
+        assert_eq!(history[1].epoch, 4);
+    });
+}
+
+#[test]
 fn slash_escalation_resets_after_chain_epoch_window() {
     new_test_ext().execute_with(|| {
         assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));

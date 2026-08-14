@@ -140,7 +140,14 @@ class PendingVote:
             evidence_hash=bytes.fromhex(evidence) if evidence else None,
             nonce=bytes.fromhex(obj["nonce"]),
             committed_at=int(obj.get("committed_at", 0)),
-            committed=bool(obj.get("committed", False)),
+            # Legacy records omit `committed` and were written only after
+            # `commit_audit_vote` succeeded. Default those to True so a
+            # rolling upgrade does not re-submit (and then drop on
+            # AuditVoteClosed) a vote the chain already has (Codex P1).
+            # Newly pre-persisted records always write the key as False.
+            committed=(
+                bool(obj["committed"]) if "committed" in obj else True
+            ),
         )
 
 

@@ -23,6 +23,10 @@ pub trait WeightInfo {
     fn on_new_epoch(candidates: u32) -> Weight;
     /// Weight of a non-boundary `on_initialize` block (a single storage read).
     fn on_initialize_noop() -> Weight;
+    /// Permissionless leftover-delegation cleanup crank. `limit` is the
+    /// configured `MaxDelegationsPerCleanup` bound (worst-case entries
+    /// scanned and rewritten in one call).
+    fn crank_delegation_cleanup(limit: u32) -> Weight;
 }
 
 /// `DbWeight`-derived weights. Conservative upper bounds scaled by the pallet
@@ -76,6 +80,19 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     fn on_initialize_noop() -> Weight {
         T::DbWeight::get().reads(1)
     }
+
+    fn crank_delegation_cleanup(limit: u32) -> Weight {
+        let n = limit as u64;
+        // Worst case: scan `limit` Delegation entries; each match removes
+        // the record, updates DelegatedStake, and mutates the unbonding
+        // queue. Plus the cleanup-queue / overflow map reads and writes.
+        T::DbWeight::get()
+            .reads_writes(
+                n.saturating_mul(3).saturating_add(4),
+                n.saturating_mul(3).saturating_add(4),
+            )
+            .saturating_add(Weight::from_parts(n.saturating_mul(15_000), 0))
+    }
 }
 
 /// Unit weights for mocks/tests (fixed, non-zero).
@@ -100,5 +117,11 @@ impl WeightInfo for () {
     }
     fn on_initialize_noop() -> Weight {
         Weight::from_parts(1_000, 0)
+    }
+    fn crank_delegation_cleanup(limit: u32) -> Weight {
+        Weight::from_parts(
+            (limit as u64).saturating_mul(50_000).saturating_add(20_000),
+            0,
+        )
     }
 }

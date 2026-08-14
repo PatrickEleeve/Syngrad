@@ -2,11 +2,11 @@ use crate as flchain_dpos;
 
 use frame_support::{
     assert_noop, assert_ok, construct_runtime, derive_impl,
-    traits::{ConstU128, ConstU32, Currency, ReservableCurrency},
+    traits::{ConstU32, ConstU128, Currency, ReservableCurrency},
 };
 use sp_runtime::BuildStorage;
 
-use crate::{delegate_for_slot, elect_delegates, DelegateCandidate, EpochObserver};
+use crate::{DelegateCandidate, EpochObserver, delegate_for_slot, elect_delegates};
 
 type Block = frame_system::mocking::MockBlock<Test>;
 

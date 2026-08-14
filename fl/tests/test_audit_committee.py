@@ -6,6 +6,7 @@ import pytest
 
 from flchain_fl.audit_committee import (
     AuditCommitteeVoter,
+    PendingVote,
     audit_key,
     vote_commitment,
 )
@@ -248,6 +249,29 @@ def test_an_audit_the_chain_cannot_scope_still_reaches_the_auditor():
     voter.run_once(0)
     assert auditor.calls[0]["steps"] is None
     assert len(chain.commits) == 1
+
+
+def test_legacy_pending_vote_defaults_to_committed():
+    # Records persisted by the previous version have no `committed` field
+    # and were written only after commit_audit_vote succeeded. Defaulting
+    # those to False would re-submit the commit and, in the reveal phase,
+    # drop the vote on AuditVoteClosed (Codex P1).
+    payload = {
+        "task_id": 1,
+        "worker": "w1",
+        "epoch": 1,
+        "shard_index": 0,
+        "passed": True,
+        "audit_score_bps": 10_000,
+        "evidence_hash": None,
+        "nonce": "aa" * 32,
+        "committed_at": 42,
+    }
+    assert PendingVote.from_json(payload).committed is True
+    payload["committed"] = False
+    assert PendingVote.from_json(payload).committed is False
+    payload["committed"] = True
+    assert PendingVote.from_json(payload).committed is True
 
 
 def test_closed_audit_commit_is_not_marked_committed():

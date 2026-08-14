@@ -90,11 +90,11 @@ pub struct Delegation<AccountId> {
 pub mod pallet {
     use alloc::vec::Vec;
 
-    use frame_support::{pallet_prelude::*, traits::ReservableCurrency, BoundedVec};
+    use frame_support::{BoundedVec, pallet_prelude::*, traits::ReservableCurrency};
     use frame_system::pallet_prelude::*;
     use sp_runtime::traits::Saturating;
 
-    use super::{elect_delegates, DelegateCandidate, Delegation, EpochObserver};
+    use super::{DelegateCandidate, Delegation, EpochObserver, elect_delegates};
     use crate::weights::WeightInfo;
 
     #[pallet::config]
@@ -513,7 +513,9 @@ pub mod pallet {
         }
 
         #[pallet::call_index(6)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::crank_delegation_cleanup(
+            T::MaxDelegationsPerCleanup::get()
+        ))]
         pub fn crank_delegation_cleanup(origin: OriginFor<T>) -> DispatchResult {
             ensure_signed(origin)?;
             // Codex P1: finish a bounded delegation cleanup left over from a
