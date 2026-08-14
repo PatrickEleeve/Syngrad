@@ -439,7 +439,11 @@ pub mod pallet {
         }
 
         #[pallet::call_index(1)]
-        #[pallet::weight(T::WeightInfo::unregister_candidate())]
+        #[pallet::weight(
+            T::WeightInfo::unregister_candidate().saturating_add(
+                T::WeightInfo::crank_delegation_cleanup(T::MaxDelegationsPerCleanup::get())
+            )
+        )]
         #[frame_support::transactional]
         pub fn unregister_candidate(
             origin: OriginFor<T>,

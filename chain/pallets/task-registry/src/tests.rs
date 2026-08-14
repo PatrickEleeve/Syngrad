@@ -1204,6 +1204,42 @@ fn active_task_count_migration_is_batched_across_blocks() {
 }
 
 #[test]
+fn create_and_complete_are_gated_during_active_task_migration() {
+    // Codex P1: a live create/complete during the multi-block walk must
+    // not mutate ActiveTaskCount that the final put(tally) would overwrite.
+    new_test_ext().execute_with(|| {
+        use frame_support::traits::{Hooks, StorageVersion};
+
+        for _ in 0..5 {
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(1),
+                BUDGET,
+            ));
+        }
+        StorageVersion::new(0).put::<TaskRegistry>();
+        let _ = <TaskRegistry as Hooks<u64>>::on_runtime_upgrade();
+        assert_eq!(
+            StorageVersion::get::<TaskRegistry>(),
+            StorageVersion::new(0)
+        );
+        assert!(crate::ActiveTaskMigrateCursor::<Test>::get().is_some());
+        assert_noop!(
+            TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(1),
+                BUDGET,
+            ),
+            crate::Error::<Test>::StorageMigrationInProgress,
+        );
+        assert_noop!(
+            TaskRegistry::complete_task(RuntimeOrigin::signed(CREATOR), 0),
+            crate::Error::<Test>::StorageMigrationInProgress,
+        );
+    });
+}
+
+#[test]
 fn draw_task_reward_burns_escrowed_reserve() {
     new_test_ext().execute_with(|| {
         assert_ok!(TaskRegistry::create_task(

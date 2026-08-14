@@ -685,6 +685,9 @@ pub mod pallet {
         TooManyPendingTasks,
         /// HIGH-2: the concurrent task cap (`MaxActiveTasks`) was reached.
         TooManyActiveTasks,
+        /// The v0→v1 `ActiveTaskCount` rewrite is still walking `Tasks`.
+        /// Create/complete would race the final tally write (Codex P1).
+        StorageMigrationInProgress,
         CrtPrimeCountMismatch,
         TaskAlreadyCompleted,
         V1TaskNotAllowed,
@@ -882,6 +885,7 @@ pub mod pallet {
             reward_budget: BalanceOf<T>,
         ) -> DispatchResult {
             let creator = ensure_signed(origin)?;
+            Self::ensure_storage_migrated()?;
             ensure!(
                 reward_budget >= T::MinTaskRewardBudget::get(),
                 Error::<T>::InsufficientRewardBudget
@@ -1028,8 +1032,12 @@ pub mod pallet {
         }
 
         #[pallet::call_index(4)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(
+            Weight::from_parts(25_000_000, 0)
+                .saturating_add(T::DbWeight::get().reads_writes(8, 8))
+        )]
         pub fn complete_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
+            Self::ensure_storage_migrated()?;
             Self::ensure_root_or_task_creator(origin, task_id)?;
 
             Tasks::<T>::try_mutate(task_id, |task| -> DispatchResult {
@@ -1527,6 +1535,17 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
+        fn ensure_storage_migrated() -> DispatchResult {
+            // Cursor present ⇔ a multi-block walk is in flight. A missing
+            // cursor is either "never started" (fresh chain) or "finished"
+            // (version already current); both may create/complete.
+            ensure!(
+                ActiveTaskMigrateCursor::<T>::get().is_none(),
+                Error::<T>::StorageMigrationInProgress
+            );
+            Ok(())
+        }
+
         /// Walk at most [`ACTIVE_TASK_MIGRATE_LIMIT`] `Tasks` keys per block
         /// and count non-completed ones. The upgrade block only starts the
         /// walk; `on_initialize` continues it so a large completed-task
