@@ -2205,22 +2205,18 @@ class SubstrateRPCClient:
                 bytes(pre_output),
                 bytes(proof),
             )
-        except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
-            # A malformed/incompatible binding call is NOT a deterministic
-            # verification failure — log it instead of silently reporting an
-            # invalid VRF proof (which the caller would treat as a slash).
-            print(
-                json.dumps(
-                    {
-                        "event": "dp_vrf_verify_error",
-                        "worker": str(worker),
-                        "error": str(exc)[:200],
-                    },
-                    sort_keys=True,
-                ),
-                flush=True,
-            )
+        except ValueError:
+            # Genuinely malformed proof/input from the worker.
             return False
+        except (AttributeError, TypeError, RuntimeError) as exc:
+            # Stale/incompatible flchain_privacy or an internal verifier
+            # crash is a deployment fault. Returning False would make the
+            # auditor vote fail and slash an honest worker (Codex P1).
+            raise RuntimeError(
+                "DP VRF verifier is unavailable or incompatible; "
+                "defer the audit instead of treating this as a bad proof: "
+                f"{exc}"
+            ) from exc
         return output is not None and bytes(output) == bytes(expected_output)
 
     def get_peer_count(self) -> int:

@@ -160,6 +160,23 @@ def test_auditor_forwards_committee_uris():
     assert chain.resolved[0]["committee_uris"] == ["//Alice", "//Bob"]
 
 
+def test_auditor_defers_when_dp_vrf_verifier_is_unavailable():
+    # Codex P1: a stale/incompatible flchain_privacy must not become a
+    # fail vote that slashes an honest worker.
+    class _BrokenVrf(_FakeChain):
+        def verify_dp_vrf(self, worker, **kwargs):
+            raise RuntimeError("flchain_privacy verify_sr25519_vrf missing")
+
+    chain = _BrokenVrf(pending=[_pending()], commitments=[_commitment()])
+    outcomes = AuditorDaemon(chain).resolve_pending(
+        7, {("alice", 7, 1, 0): _reveal()}
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0].resolved is False
+    assert "verifier unavailable" in outcomes[0].reason
+    assert chain.resolved == []
+
+
 def test_auditor_fails_when_verified_chain_commitment_is_missing():
     chain = _FakeChain(pending=[_pending()], commitments=[])
     outcomes = AuditorDaemon(chain).resolve_pending(

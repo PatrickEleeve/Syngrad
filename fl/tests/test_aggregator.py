@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 
 import pytest
@@ -21,6 +22,24 @@ def test_aggregator_computes_weighted_average():
     assert result.num_workers == 2
     assert result.total_samples == 40
     assert result.weighted_average_quantized_norm == 175.0
+
+
+def test_pending_finalize_is_restored_when_aggregation_raises():
+    # Codex P1: popping the snapshot before finalize means a persist/abort
+    # failure would leave GetRoundAnchor unready with no retry path.
+    class _Stub:
+        def __init__(self):
+            self._finalize_lock = threading.Lock()
+            self._pending_finalize = {(0, 1): {"round_seed": b"s"}}
+            self._v2_round_results = {}
+
+        def _finalize_v2_round_from_snapshot(self, key, snapshot, context):
+            raise RuntimeError("persist failed")
+
+    stub = _Stub()
+    with pytest.raises(RuntimeError, match="persist failed"):
+        AggregatorWorkerService._run_pending_finalize(stub, (0, 1), None)
+    assert stub._pending_finalize[(0, 1)]["round_seed"] == b"s"
 
 
 def test_aggregator_rejects_duplicate_worker_submissions():

@@ -1712,7 +1712,17 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             snapshot = self._pending_finalize.pop(key, None)
             if snapshot is None:
                 return
-        self._finalize_v2_round_from_snapshot(key, snapshot, context)
+        try:
+            self._finalize_v2_round_from_snapshot(key, snapshot, context)
+        except Exception:
+            # Keep the snapshot until finalize actually commits a result.
+            # Otherwise a persist/abort failure leaves GetRoundAnchor
+            # unready and idempotent retries never re-enter finalize
+            # (Codex P1).
+            with self._finalize_lock:
+                if key not in self._pending_finalize and key not in self._v2_round_results:
+                    self._pending_finalize[key] = snapshot
+            raise
 
     def GetRoundSketchSeed(self, request, context):  # noqa: N802
         self._authorize(context)
