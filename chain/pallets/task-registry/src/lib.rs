@@ -1081,10 +1081,24 @@ pub mod pallet {
         }
 
         #[pallet::call_index(5)]
-        #[pallet::weight(
-            Weight::from_parts(30_000, 0)
-                .saturating_mul(u64::from((*max_tasks).min(T::MaxAssignmentsPerTask::get()).max(1)))
-        )]
+        #[pallet::weight({
+            // Codex P1: `assign_shards` can probe every worker for every
+            // shard, and this crank does that for up to `max_tasks` tasks.
+            // Charge the nested probes plus the worst-case worker/task
+            // reads and assignment writes — not a flat 30k * tasks.
+            let tasks = u64::from((*max_tasks).min(T::MaxAssignmentsPerTask::get()).max(1));
+            let bound = u64::from(T::MaxAssignmentsPerTask::get());
+            let probes = tasks.saturating_mul(bound).saturating_mul(bound);
+            T::DbWeight::get()
+                .reads_writes(
+                    bound.saturating_add(tasks.saturating_mul(2)).saturating_add(2),
+                    tasks.saturating_mul(3).saturating_add(1),
+                )
+                .saturating_add(Weight::from_parts(
+                    probes.saturating_mul(5_000).saturating_add(20_000_000),
+                    0,
+                ))
+        })]
         /// Permissionless bounded assignment crank: anybody may push pending
         /// tasks of `epoch` through the deterministic scheduler.
         pub fn auto_assign_epoch_tasks(
