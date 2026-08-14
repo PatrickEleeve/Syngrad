@@ -582,12 +582,8 @@ class FedAvgChain(_BASE_STRATEGY):
             return None
 
     def _resolve_shard(self, result: FitResult) -> int:
-        raw = result.metadata.get("shard_index")
-        if raw is not None:
-            try:
-                return int(raw)
-            except (TypeError, ValueError):
-                return int(self.shard_index)
+        del result
+        # Worker-supplied shard_index is not authoritative (Codex P1).
         return int(self.shard_index)
 
     def _chain_commitment_verified(self, result: FitResult) -> bool:

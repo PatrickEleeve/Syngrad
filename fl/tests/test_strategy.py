@@ -115,6 +115,41 @@ def test_in_memory_chain_lookup_keys_task_epoch_shard():
     assert [item.metadata["epoch"] for item in kept] == [2]
 
 
+def test_chain_lookup_ignores_worker_supplied_shard_index():
+    client = InMemoryChainClient()
+    client.create_task(1, "aa" * 32)
+    client.submit_commitment(
+        1,
+        {
+            "worker_id": "honest",
+            "epoch": 2,
+            "shard_index": 0,
+            "model_hash": "aa" * 32,
+            "num_samples": 1,
+            "num_steps": 1,
+            "dp_noise_commitment": "00" * 32,
+            "vrf_output": "11" * 32,
+            "quantized_norm": 1,
+            "commitment": {},
+        },
+    )
+    strategy = FedAvgChain(chain_client=client, task_id=1, shard_index=1)
+    kept = strategy._filter_verified(
+        [
+            FitResult(
+                "honest",
+                num_samples=1,
+                loss=0.0,
+                model_update={"x": 1.0},
+                verified=True,
+                metadata={"epoch": 2, "shard_index": 0},
+            )
+        ],
+        server_round=1,
+    )
+    assert kept == []
+
+
 def test_offline_strategy_still_uses_result_verified_flag():
     strategy = FedAvgChain()
     kept = strategy._filter_verified(
