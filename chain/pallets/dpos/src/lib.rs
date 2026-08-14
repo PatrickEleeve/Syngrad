@@ -12,7 +12,9 @@ mod benchmarking;
 #[cfg(test)]
 mod tests;
 
+use crate::weights::WeightInfo;
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+use frame_support::traits::Get;
 use scale_info::TypeInfo;
 use sp_runtime::RuntimeDebug;
 
@@ -1003,9 +1005,17 @@ where
             let (offender, ()) = &details.offender;
             pallet::Pallet::<T>::slash_offender(offender, *fraction);
         }
-        frame_support::weights::Weight::from_parts(
-            10_000_u64.saturating_mul(offenders.len() as u64),
-            0,
+        let n = offenders.len() as u64;
+        // Each offender that was a candidate may run a full cleanup batch
+        // (Codex P1). Charge that bound once per offender plus the slash
+        // bookkeeping.
+        <T as pallet::Config>::WeightInfo::crank_delegation_cleanup(
+            <T as pallet::Config>::MaxDelegationsPerCleanup::get(),
         )
+        .saturating_mul(n)
+        .saturating_add(frame_support::weights::Weight::from_parts(
+            10_000_u64.saturating_mul(n),
+            0,
+        ))
     }
 }

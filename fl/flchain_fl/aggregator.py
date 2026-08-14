@@ -664,8 +664,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
 
     def _persist_global_model_locked(self) -> None:
         """Atomically persist the accumulated global model (call under
-        ``self._lock`` right after a fold). Best-effort: a failed write is
-        loud but never fails the round."""
+        ``self._lock`` right after a fold). Failures are logged and
+        re-raised so the caller can roll back the in-memory fold."""
         if not self._state_file or self._global_model is None:
             return
         try:
@@ -693,6 +693,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 ),
                 flush=True,
             )
+            raise
 
     # === M4 signed receipts ================================================
 
@@ -2173,31 +2174,46 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             checkpoint_cid=None,
         )
 
-        # Commit under the service lock: fold into the global model, persist,
-        # record the round result, and consume per-round state.
+        # Commit under the service lock: fold into a COPY of the global
+        # model, persist, then swap. Mutating in place before persist
+        # would double-count the same round if persist/teardown fails and
+        # the snapshot is retried (Codex P1).
         with self._lock:
             if key in self._v2_round_results:
                 return
             if self._global_model is None:
-                self._global_model = {
+                live = {
                     "rounds": 0,
                     "vector_length": tracked_length,
                     "delta": [0.0] * tracked_length,
                 }
-            if self._global_model["vector_length"] != tracked_length:
+            else:
+                live = self._global_model
+            if live["vector_length"] != tracked_length:
                 context.abort(
                     grpc.StatusCode.FAILED_PRECONDITION,
                     "vector length does not match the tracked global model",
                 )
-            delta = self._global_model["delta"]
+            working = {
+                "rounds": int(live["rounds"]),
+                "vector_length": int(live["vector_length"]),
+                "delta": list(live["delta"]),
+            }
+            delta = working["delta"]
             for fold_offset, fold_delta in folds:
                 for offset, step in enumerate(fold_delta):
                     index = fold_offset + offset
                     if index >= tracked_length:
                         break  # zero-padding of the last shard's window
                     delta[index] += step
-            self._global_model["rounds"] += 1
-            self._persist_global_model_locked()
+            working["rounds"] += 1
+            previous = self._global_model
+            self._global_model = working
+            try:
+                self._persist_global_model_locked()
+            except Exception:
+                self._global_model = previous
+                raise
 
             self._v2_round_results[key] = {
                 "task_id": task_id,

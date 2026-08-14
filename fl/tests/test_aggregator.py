@@ -42,6 +42,15 @@ def test_pending_finalize_is_restored_when_aggregation_raises():
     assert stub._pending_finalize[(0, 1)]["round_seed"] == b"s"
 
 
+def test_persist_global_model_reraises_so_the_fold_can_roll_back(tmp_path):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    service = AggregatorWorkerService(min_steps=1, state_file=str(blocker / "model.json"))
+    service._global_model = {"rounds": 1, "vector_length": 1, "delta": [0.0]}
+    with pytest.raises(Exception):
+        service._persist_global_model_locked()
+
+
 def test_aggregator_rejects_duplicate_worker_submissions():
     aggregator = SecureAggregator()
 
