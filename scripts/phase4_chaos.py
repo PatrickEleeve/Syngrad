@@ -86,7 +86,7 @@ def run_chaos(args: argparse.Namespace) -> dict[str, Any]:
             bundle = prover.commit_and_prove(
                 gradient_norm=1.0 + index * 0.25,
                 shard_index=shard_index,
-                dp_noise_seed=f"chaos-{worker_id}".encode(),
+                dp_noise_seed=hashlib.sha256(f"chaos-{worker_id}".encode()).digest(),
                 dp_sigma=0.8,
                 proof_context=_proof_context(worker_id, task_id, epoch, shard_index),
             )

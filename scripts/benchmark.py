@@ -27,6 +27,7 @@ proof timings (tiny modulus); generate real parameters with
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import statistics
@@ -121,7 +122,7 @@ def bench_vss_prove(
         prover.commit_and_prove(
             gradient_norm=2.5,
             shard_index=0,
-            dp_noise_seed=b"bench_seed_1234",
+            dp_noise_seed=hashlib.sha256(b"bench_seed_1234").digest(),
             dp_sigma=1.1,
         )
 
@@ -142,7 +143,7 @@ def bench_vss_verify(
     bundle = prover.commit_and_prove(
         gradient_norm=2.5,
         shard_index=0,
-        dp_noise_seed=b"bench_seed_1234",
+        dp_noise_seed=hashlib.sha256(b"bench_seed_1234").digest(),
         dp_sigma=1.1,
     )
 

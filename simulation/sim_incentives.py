@@ -19,7 +19,7 @@ import os
 import random
 import statistics
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -40,6 +40,7 @@ class Worker:
     reputation: int = 7000          # Default reputation (basis points)
     balance: int = 0
     slash_count: int = 0
+    slash_epochs: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -64,6 +65,7 @@ class IncentiveConfig:
     audit_escalation_bps: int = 250                   # AuditFailure::escalation_bps
     byzantine_escalation_bps: int = 500               # ByzantineGradient::escalation_bps
     max_slash_bps: int = 8000
+    slash_escalation_window_epochs: int = 10
     max_reputation: int = 10000
     audit_reputation_penalty: int = 2000              # AuditFailure::reputation_penalty
     byzantine_reputation_penalty: int = 4000          # ByzantineGradient::reputation_penalty
@@ -110,7 +112,9 @@ def compute_score(worker: Worker, shapley_weight: float, config: IncentiveConfig
     return max(0.0, raw)
 
 
-def detect_and_slash(worker: Worker, config: IncentiveConfig) -> tuple[bool, int]:
+def detect_and_slash(
+    worker: Worker, epoch: int, config: IncentiveConfig
+) -> tuple[bool, int]:
     """Attempt to detect cheating and compute slash amount."""
     detected = False
 
@@ -137,10 +141,21 @@ def detect_and_slash(worker: Worker, config: IncentiveConfig) -> tuple[bool, int
     else:
         base_bps = config.audit_slash_bps
         escalation_bps = config.audit_escalation_bps
-    applied_bps = min(base_bps + worker.slash_count * escalation_bps, config.max_slash_bps)
+    recent = sum(
+        1
+        for offence_epoch in worker.slash_epochs
+        if epoch - offence_epoch <= config.slash_escalation_window_epochs
+    )
+    applied_bps = min(base_bps + recent * escalation_bps, config.max_slash_bps)
     slash_amount = (worker.stake * applied_bps) // 10000
 
     return True, slash_amount
+
+
+def quality_factor_bps(contribution: float, config: IncentiveConfig) -> int:
+    """Worker-local quality on the 0..=10_000 scale (batch-size independent)."""
+    del config
+    return int(max(0.0, min(1.0, float(contribution))) * 10_000)
 
 
 def update_reputation(worker: Worker, was_slashed: bool, contribution_score: float, config: IncentiveConfig) -> None:
@@ -155,7 +170,7 @@ def update_reputation(worker: Worker, was_slashed: bool, contribution_score: flo
         )
         worker.reputation = max(0, worker.reputation - penalty)
     else:
-        contrib_rep = int(contribution_score * config.max_reputation)
+        contrib_rep = int(contribution_score)
         worker.reputation = (worker.reputation * 7 + contrib_rep * 3) // 10
         worker.reputation = min(config.max_reputation, worker.reputation)
 
@@ -173,10 +188,11 @@ def simulate_epoch(workers: list[Worker], epoch: int, config: IncentiveConfig) -
     total_slashed = 0
     slashed_ids = set()
     for worker in workers:
-        detected, slash_amount = detect_and_slash(worker, config)
+        detected, slash_amount = detect_and_slash(worker, epoch, config)
         if detected:
             worker.stake -= slash_amount
             worker.slash_count += 1
+            worker.slash_epochs.append(epoch)
             total_slashed += slash_amount
             update_reputation(worker, was_slashed=True, contribution_score=0, config=config)
             slashed_ids.add(worker.worker_id)
@@ -198,7 +214,12 @@ def simulate_epoch(workers: list[Worker], epoch: int, config: IncentiveConfig) -
             reward = 0
         worker.balance += reward
         total_rewarded += reward
-        update_reputation(worker, was_slashed=False, contribution_score=weights[worker.worker_id], config=config)
+        update_reputation(
+            worker,
+            was_slashed=False,
+            contribution_score=quality_factor_bps(contributions[worker.worker_id], config),
+            config=config,
+        )
 
     return {
         "epoch": epoch,
