@@ -183,6 +183,37 @@ def test_chain_lookup_ignores_worker_supplied_shard_index():
     assert kept == []
 
 
+def test_chain_lookup_maps_flower_cid_to_on_chain_account():
+    class _Chain:
+        def is_commitment_verified(self, worker_id, task_id, epoch, shard_index=0):
+            del task_id, epoch, shard_index
+            return worker_id == "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+
+        def get_task_epoch(self, task_id):
+            del task_id
+            return 1
+
+    strategy = FedAvgChain(
+        chain_client=_Chain(),
+        task_id=1,
+        worker_accounts={"flower-cid": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"},
+    )
+    kept = strategy._filter_verified(
+        [FitResult("flower-cid", num_samples=1, loss=0.0, model_update={"x": 1.0})],
+        server_round=1,
+    )
+    assert [item.worker_id for item in kept] == ["flower-cid"]
+    missing = FedAvgChain(
+        chain_client=_Chain(),
+        task_id=1,
+        worker_accounts={"other": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"},
+    )._filter_verified(
+        [FitResult("flower-cid", num_samples=1, loss=0.0, model_update={"x": 1.0})],
+        server_round=1,
+    )
+    assert missing == []
+
+
 def test_offline_strategy_still_uses_result_verified_flag():
     strategy = FedAvgChain()
     kept = strategy._filter_verified(

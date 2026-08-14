@@ -135,6 +135,10 @@ class FedAvgChain(_BASE_STRATEGY):
         client's ``get_task_epoch`` is used. Worker metadata is ignored.
     shard_index:
         Shard used to key verified-commitment lookups (default 0).
+    worker_accounts:
+        Optional mapping from Flower transport CIDs to on-chain worker
+        accounts. Required when the chain client resolves SS58/hex
+        identities and Flower CIDs differ from those accounts.
     """
 
     def __init__(
@@ -148,6 +152,7 @@ class FedAvgChain(_BASE_STRATEGY):
         task_id: int | None = None,
         epoch: int | None = None,
         shard_index: int = 0,
+        worker_accounts: dict[str, str] | None = None,
     ) -> None:
         if _FLWR_AVAILABLE:
             super().__init__()
@@ -159,6 +164,11 @@ class FedAvgChain(_BASE_STRATEGY):
         self.task_id = None if task_id is None else int(task_id)
         self.epoch = None if epoch is None else int(epoch)
         self.shard_index = int(shard_index)
+        self.worker_accounts = (
+            None
+            if worker_accounts is None
+            else {str(cid): str(account) for cid, account in worker_accounts.items()}
+        )
 
         # Checkpoints: round → CID
         self._checkpoint_cids: dict[int, str] = {}
@@ -583,6 +593,13 @@ class FedAvgChain(_BASE_STRATEGY):
         # Worker-supplied shard_index is not authoritative (Codex P1).
         return int(self.shard_index)
 
+    def _resolve_worker_account(self, result: FitResult) -> str | None:
+        cid = str(result.worker_id)
+        if self.worker_accounts is not None:
+            mapped = self.worker_accounts.get(cid)
+            return str(mapped) if mapped else None
+        return cid
+
     def _chain_commitment_verified(self, result: FitResult) -> bool:
         task_id = self._resolve_task_id(result)
         if task_id is None:
@@ -591,12 +608,15 @@ class FedAvgChain(_BASE_STRATEGY):
         if epoch is None:
             return False
         shard_index = self._resolve_shard(result)
+        account = self._resolve_worker_account(result)
+        if not account:
+            return False
         checker = getattr(self.chain_client, "is_commitment_verified", None)
         if callable(checker):
             try:
                 return bool(
                     checker(
-                        result.worker_id,
+                        account,
                         int(task_id),
                         int(epoch),
                         int(shard_index),
@@ -614,7 +634,7 @@ class FedAvgChain(_BASE_STRATEGY):
 
             return _commitment_is_verified(
                 lister(int(task_id)) or [],
-                worker_id=result.worker_id,
+                worker_id=account,
                 epoch=int(epoch),
                 shard_index=int(shard_index),
             )

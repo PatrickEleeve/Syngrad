@@ -199,7 +199,7 @@ pub mod pallet {
     use super::{
         AlignmentProvider, ContributionScore, DEFAULT_REPUTATION, MAX_REPUTATION,
         RoundFinalizedProvider, RoundLossProvider, SketchVerificationStatus, SlashReason,
-        SlashRecord, apply_slash, contribution_weights, quality_factor_bps, update_reputation,
+        SlashRecord, apply_slash, quality_factor_bps, update_reputation,
     };
 
     #[pallet::config]
@@ -1252,23 +1252,7 @@ pub mod pallet {
                 return 0;
             }
 
-            // Pay this batch from the epoch's funded pool: at most
-            // base-per-commitment for the batch's commitments, and never more
-            // than what task escrows actually funded (reward conservation).
-            let pool_request = T::BaseRewardPerCommitment::get().saturating_mul(
-                eligible_contributions
-                    .iter()
-                    .map(|entry| entry.commitment_count as u128)
-                    .sum::<u128>(),
-            );
-            let pool_remaining = EpochRewardPool::<T>::get(prev_epoch);
-            let total_reward_pool = pool_request.min(pool_remaining);
-            EpochRewardPool::<T>::insert(
-                prev_epoch,
-                pool_remaining.saturating_sub(total_reward_pool),
-            );
-
-            // Spec 14: complete the scoring inputs before weighting —
+            // Spec 14: complete the scoring inputs before paying —
             //  * audit pass/fail tallies from fl-pow's observer notifications,
             //  * the chain-maintained task-registry reliability score,
             //  * the committee-median round loss delta (clipped) averaged
@@ -1330,37 +1314,22 @@ pub mod pallet {
                 };
             }
 
-            let weights = contribution_weights(&eligible_contributions, max_delta_milli);
-
+            // Payouts are worker-local (quality × commitments × base), never
+            // normalized inside the batch. Permissionless cranks can pick
+            // any batch size; a relative weight would change the amount
+            // (Codex P1).
+            eligible_contributions.sort_by(|left, right| left.account.cmp(&right.account));
+            let mut pool_remaining = EpochRewardPool::<T>::get(prev_epoch);
             let mut num_recipients = 0u32;
-            for (account, weight) in weights.into_iter() {
-                let Some(entry) = eligible_contributions
-                    .iter()
-                    .find(|entry| entry.account == account)
-                else {
-                    continue;
-                };
-
-                // This worker's OWN quality factor in bps (0..=10_000),
-                // independent of whoever else settles in the same batch.
+            for entry in eligible_contributions.iter() {
                 let quality = quality_factor_bps(entry, max_delta_milli);
-
-                let weight_parts: u32 = weight.deconstruct();
-                let mut reward = total_reward_pool
-                    .saturating_mul(weight_parts as u128)
-                    .saturating_div(Perbill::one().deconstruct() as u128);
-                // Cap by this worker's OWN quality factor. Weights are
-                // normalized within the batch, so a singleton batch weighted
-                // to 1.0 and paid the full base entitlement with no quality
-                // multiplier — and settlement is permissionless, so the
-                // batching was the caller's choice. The cap depends only on
-                // the worker's own record, making split batches never more
-                // profitable than the honest full-batch settlement.
-                let solo_cap = T::BaseRewardPerCommitment::get()
+                let reward = T::BaseRewardPerCommitment::get()
                     .saturating_mul(entry.commitment_count as u128)
                     .saturating_mul(quality as u128)
-                    .saturating_div(10_000);
-                reward = reward.min(solo_cap);
+                    .saturating_div(10_000)
+                    .min(pool_remaining);
+                pool_remaining = pool_remaining.saturating_sub(reward);
+                let account = entry.account.clone();
 
                 RewardBalances::<T>::mutate(&account, |balance| {
                     *balance = balance.saturating_add(reward);
@@ -1396,6 +1365,7 @@ pub mod pallet {
                 EpochAuditStats::<T>::remove(prev_epoch, &account);
                 num_recipients = num_recipients.saturating_add(1);
             }
+            EpochRewardPool::<T>::insert(prev_epoch, pool_remaining);
 
             if EpochContributions::<T>::iter_prefix(prev_epoch)
                 .next()
