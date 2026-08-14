@@ -668,6 +668,13 @@ class InMemoryChainClient:
         state = self.rounds.get((int(task_id), int(shard_index)))
         return dict(state) if state is not None else None
 
+    def get_round_outcome(
+        self, task_id: int, round_id: int, *, shard_index: int = 0
+    ) -> dict[str, Any] | None:
+        """Archived outcome for a finished `(task, shard, round)`."""
+        outcome = self.round_outcomes.get((int(task_id), int(shard_index), int(round_id)))
+        return dict(outcome) if outcome is not None else None
+
     def get_dp_noise_beacon(self, task_id: int) -> tuple[int, bytes]:
         """Synthetic non-zero chain beacon for in-memory worker tests."""
         state = self.rounds.get((int(task_id), 0)) or {}
@@ -1783,6 +1790,21 @@ class SubstrateRPCClient:
         if state is None:
             return None
         record = dict(state)
+        record["phase"] = _round_phase_value(record.get("phase"))
+        return record
+
+    def get_round_outcome(
+        self, task_id: int, round_id: int, *, shard_index: int = 0
+    ) -> dict[str, Any] | None:
+        """Archived ``Aggregation.RoundOutcomes`` for a finished round."""
+        outcome = self._query_value(
+            "Aggregation",
+            "RoundOutcomes",
+            [int(task_id), int(shard_index), int(round_id)],
+        )
+        if outcome is None:
+            return None
+        record = dict(outcome)
         record["phase"] = _round_phase_value(record.get("phase"))
         return record
 
@@ -3263,6 +3285,7 @@ class ShardScopedChain:
         "submit_round_challenge": "shard_index",
         "report_round_loss": "shard_index",
         "get_round": "shard_index",
+        "get_round_outcome": "shard_index",
         "get_round_participants": "shard_index",
         "get_round_openings": "shard_index",
         "get_canonical_checkpoint": "shard_index",

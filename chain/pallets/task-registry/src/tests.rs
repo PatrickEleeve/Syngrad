@@ -1,15 +1,14 @@
 use crate as flchain_task_registry;
 
 use frame_support::{
-    assert_noop, assert_ok, construct_runtime, derive_impl,
-    traits::{ConstU128, ConstU16, ConstU32},
-    BoundedVec,
+    BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl,
+    traits::{ConstU16, ConstU32, ConstU128},
 };
 use sp_runtime::BuildStorage;
 
 use crate::{
-    assign_shards, CreateTaskParams, ModelSpec, PrivacyTier, SketchConfig, TaskStatus,
-    TrainingTask, VerificationProfile, WorkerCapabilityData,
+    CreateTaskParams, ModelSpec, PrivacyTier, SketchConfig, TaskStatus, TrainingTask,
+    VerificationProfile, WorkerCapabilityData, assign_shards,
 };
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -1158,6 +1157,53 @@ fn create_task_escrows_reward_budget_from_creator() {
 }
 
 #[test]
+fn active_task_count_migration_is_batched_across_blocks() {
+    // Codex P1: seeding ActiveTaskCount must not walk the whole Tasks map
+    // in a single upgrade block. Tests use a 2-key batch so five tasks
+    // take three hooks to finish.
+    new_test_ext().execute_with(|| {
+        use frame_support::traits::{Hooks, StorageVersion};
+        use frame_support::weights::Weight;
+
+        for _ in 0..5 {
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(1),
+                BUDGET,
+            ));
+        }
+        assert_eq!(TaskRegistry::active_task_count(), 5);
+
+        StorageVersion::new(0).put::<TaskRegistry>();
+        crate::ActiveTaskCount::<Test>::kill();
+        assert_eq!(TaskRegistry::active_task_count(), 0);
+
+        let _ = <TaskRegistry as Hooks<u64>>::on_runtime_upgrade();
+        assert_eq!(
+            StorageVersion::get::<TaskRegistry>(),
+            StorageVersion::new(0)
+        );
+
+        let _ = <TaskRegistry as Hooks<u64>>::on_initialize(1);
+        assert_eq!(
+            StorageVersion::get::<TaskRegistry>(),
+            StorageVersion::new(0)
+        );
+
+        let _ = <TaskRegistry as Hooks<u64>>::on_initialize(2);
+        assert_eq!(
+            StorageVersion::get::<TaskRegistry>(),
+            StorageVersion::new(1)
+        );
+        assert_eq!(TaskRegistry::active_task_count(), 5);
+        assert_eq!(
+            <TaskRegistry as Hooks<u64>>::on_initialize(3),
+            Weight::zero()
+        );
+    });
+}
+
+#[test]
 fn draw_task_reward_burns_escrowed_reserve() {
     new_test_ext().execute_with(|| {
         assert_ok!(TaskRegistry::create_task(
@@ -1288,12 +1334,14 @@ fn task_profile_defaults_and_experimental_profile_is_stored_and_flagged() {
         ));
         let task = TaskRegistry::tasks(0).expect("task stored");
         assert_eq!(task.task_profile, TaskProfile::HorizontalAdapterFL);
-        assert!(!frame_system::Pallet::<Test>::events()
-            .iter()
-            .any(|record| matches!(
-                record.event,
-                RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile { .. })
-            )));
+        assert!(
+            !frame_system::Pallet::<Test>::events()
+                .iter()
+                .any(|record| matches!(
+                    record.event,
+                    RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile { .. })
+                ))
+        );
 
         // Experimental profile: stored and loudly flagged by event.
         let mut params = default_task_params(6);
@@ -1305,12 +1353,16 @@ fn task_profile_defaults_and_experimental_profile_is_stored_and_flagged() {
         ));
         let task = TaskRegistry::tasks(1).expect("task stored");
         assert_eq!(task.task_profile, TaskProfile::ModelParallelExperimental);
-        assert!(frame_system::Pallet::<Test>::events()
-            .iter()
-            .any(|record| matches!(
-                record.event,
-                RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile { task_id: 1 })
-            )));
+        assert!(
+            frame_system::Pallet::<Test>::events()
+                .iter()
+                .any(|record| matches!(
+                    record.event,
+                    RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile {
+                        task_id: 1
+                    })
+                ))
+        );
     });
 }
 

@@ -15,10 +15,10 @@ use sp_runtime::RuntimeDebug;
 pub use pallet::*;
 pub use scheduler::{assign_shards, worker_score};
 pub use types::{
-    DatasetCommitmentData, ModelHash, ModelSpec, ModelSpecData, PrivacyTier, ShardAssignment,
-    ShardAssignmentData, SketchConfig, SupersededDatasetCommitment, TaskId, TaskProfile,
-    TaskStatus, TrainingTask, TrainingTaskData, VerificationProfile, WorkerCapability,
-    WorkerCapabilityData, MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM,
+    DatasetCommitmentData, MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash,
+    ModelSpec, ModelSpecData, PrivacyTier, ShardAssignment, ShardAssignmentData, SketchConfig,
+    SupersededDatasetCommitment, TaskId, TaskProfile, TaskStatus, TrainingTask, TrainingTaskData,
+    VerificationProfile, WorkerCapability, WorkerCapabilityData,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
@@ -99,16 +99,18 @@ pub struct CreateTaskParams<Name, Primes> {
 
 #[frame_support::pallet]
 pub mod pallet {
-    use frame_support::{pallet_prelude::*, weights::Weight, BoundedVec};
+    use frame_support::storage::StoragePrefixedMap;
+    use frame_support::traits::ConstU32;
+    use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
     use frame_system::pallet_prelude::*;
     use sp_std::vec::Vec;
 
     use super::BalanceOf;
     use super::{
-        assign_shards, CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData,
-        ShardAssignmentOf, SketchConfig, TaskId, TaskStatus, TrainingTaskOf, VerificationProfile,
-        WorkerCapabilityOf, AGGREGATOR_RESERVE_ID, TASK_RESERVE_ID, VERIFIER_RESERVE_ID,
-        WORKER_RESERVE_ID,
+        AGGREGATOR_RESERVE_ID, CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData,
+        ShardAssignmentOf, SketchConfig, TASK_RESERVE_ID, TaskId, TaskStatus, TrainingTaskOf,
+        VERIFIER_RESERVE_ID, VerificationProfile, WORKER_RESERVE_ID, WorkerCapabilityOf,
+        assign_shards,
     };
     use sp_runtime::traits::{SaturatedConversion, Saturating, Zero};
 
@@ -156,9 +158,9 @@ pub mod pallet {
         /// Staking currency for the worker registration bond. Must support named
         /// reserves so the rewards pallet can slash the bond specifically.
         type Currency: frame_support::traits::NamedReservableCurrency<
-            Self::AccountId,
-            ReserveIdentifier = [u8; 8],
-        >;
+                Self::AccountId,
+                ReserveIdentifier = [u8; 8],
+            >;
 
         /// Bond a worker must reserve at registration. Reserved under
         /// [`WORKER_RESERVE_ID`] and slashable on audit failure / misbehaviour,
@@ -251,32 +253,21 @@ pub mod pallet {
     /// creation gate would permit `MaxActiveTasks` extra tasks on a live chain.
     pub(crate) const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
+    /// Tasks visited per block while seeding `ActiveTaskCount`. Tests use a
+    /// tighter bound so the cursor path is exercised (Codex P1).
+    #[cfg(not(test))]
+    const ACTIVE_TASK_MIGRATE_LIMIT: u32 = 64;
+    #[cfg(test)]
+    const ACTIVE_TASK_MIGRATE_LIMIT: u32 = 2;
+
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_runtime_upgrade() -> Weight {
-            if StorageVersion::get::<Pallet<T>>() < STORAGE_VERSION {
-                // Charge for every Tasks record SCANNED, not just the active
-                // ones — a chain with many completed tasks still decodes all
-                // of them during the migration (Codex P1).
-                let mut scanned = 0u64;
-                let mut active = 0u32;
-                for (_, task) in Tasks::<T>::iter() {
-                    scanned += 1;
-                    if task.status != TaskStatus::Completed {
-                        active += 1;
-                    }
-                }
-                ActiveTaskCount::<T>::put(active);
-                // Codex P2: seed CurrentEpoch from the live dpos epoch so a
-                // signed auto-assign on a chain upgraded mid-epoch isn't stuck
-                // at epoch 0 until the next session transition.
-                CurrentEpoch::<T>::put(T::EpochProvider::get());
-                STORAGE_VERSION.put::<Pallet<T>>();
-                let per_key = T::DbWeight::get().reads_writes(1, 1).ref_time();
-                Weight::from_parts(per_key.saturating_mul(scanned).saturating_add(10_000), 0)
-            } else {
-                Weight::zero()
-            }
+            Self::migrate_active_task_count_batch()
+        }
+
+        fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
+            Self::migrate_active_task_count_batch()
         }
     }
 
@@ -303,6 +294,17 @@ pub mod pallet {
     #[pallet::storage]
     #[pallet::getter(fn tasks)]
     pub type Tasks<T: Config> = StorageMap<_, Blake2_128Concat, TaskId, TrainingTaskOf<T>>;
+
+    /// Raw storage key of the last `Tasks` entry visited by the v0→v1
+    /// `ActiveTaskCount` rewrite. Absent once [`STORAGE_VERSION`] is current.
+    #[pallet::storage]
+    pub(crate) type ActiveTaskMigrateCursor<T: Config> =
+        StorageValue<_, BoundedVec<u8, ConstU32<512>>, OptionQuery>;
+
+    /// Running non-completed tally for the in-flight `ActiveTaskCount`
+    /// rewrite. Written to [`ActiveTaskCount`] only when the walk finishes.
+    #[pallet::storage]
+    pub(crate) type ActiveTaskMigrateCount<T: Config> = StorageValue<_, u32, ValueQuery>;
 
     #[pallet::storage]
     #[pallet::getter(fn worker_capabilities)]
@@ -1525,6 +1527,72 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
+        /// Walk at most [`ACTIVE_TASK_MIGRATE_LIMIT`] `Tasks` keys per block
+        /// and count non-completed ones. The upgrade block only starts the
+        /// walk; `on_initialize` continues it so a large completed-task
+        /// history cannot blow the block weight (Codex P1).
+        pub(crate) fn migrate_active_task_count_batch() -> Weight {
+            if StorageVersion::get::<Pallet<T>>() >= STORAGE_VERSION {
+                return Weight::zero();
+            }
+
+            let prefix = Tasks::<T>::final_prefix();
+            let starting = ActiveTaskMigrateCursor::<T>::get().is_none();
+            let mut previous: Vec<u8> = ActiveTaskMigrateCursor::<T>::get()
+                .map(|cursor| cursor.into_inner())
+                .unwrap_or_else(|| prefix.to_vec());
+            let mut tally = ActiveTaskMigrateCount::<T>::get();
+            let mut visited = 0u32;
+            let mut reads = 2u64;
+            let mut writes = 0u64;
+            let mut finished = false;
+
+            if starting {
+                // Cheap: seed CurrentEpoch on the first batch so a mid-epoch
+                // upgrade is not stuck at 0 until the scan finishes.
+                CurrentEpoch::<T>::put(T::EpochProvider::get());
+                writes = writes.saturating_add(1);
+            }
+
+            while visited < ACTIVE_TASK_MIGRATE_LIMIT {
+                match sp_io::storage::next_key(&previous) {
+                    Some(next) if next.starts_with(&prefix) => {
+                        visited = visited.saturating_add(1);
+                        reads = reads.saturating_add(1);
+                        if let Some(raw) = frame_support::storage::unhashed::get_raw(&next) {
+                            reads = reads.saturating_add(1);
+                            if let Ok(task) = TrainingTaskOf::<T>::decode(&mut &raw[..]) {
+                                if task.status != TaskStatus::Completed {
+                                    tally = tally.saturating_add(1);
+                                }
+                            }
+                        }
+                        previous = next;
+                    }
+                    _ => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+
+            if finished {
+                ActiveTaskCount::<T>::put(tally);
+                ActiveTaskMigrateCursor::<T>::kill();
+                ActiveTaskMigrateCount::<T>::kill();
+                STORAGE_VERSION.put::<Pallet<T>>();
+                writes = writes.saturating_add(4);
+            } else if let Ok(cursor) = BoundedVec::<u8, ConstU32<512>>::try_from(previous) {
+                ActiveTaskMigrateCursor::<T>::put(cursor);
+                ActiveTaskMigrateCount::<T>::put(tally);
+                writes = writes.saturating_add(2);
+            }
+
+            T::DbWeight::get()
+                .reads_writes(reads, writes)
+                .saturating_add(Weight::from_parts(10_000, 0))
+        }
+
         pub fn assignments_for(
             task_id: TaskId,
         ) -> BoundedVec<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask> {
