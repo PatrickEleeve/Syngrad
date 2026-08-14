@@ -151,10 +151,10 @@ pub struct SlashRecord {
     pub chain_epoch: u32,
 }
 
-/// Pre-`chain_epoch` layout. `on_runtime_upgrade` decodes existing
+/// Pre-`chain_epoch` layout. The v0→v1 migration decodes existing
 /// `SlashHistory` values as this type before rewriting them.
-#[derive(Encode, Decode, Clone)]
-struct LegacySlashRecord {
+#[derive(Encode, Decode, Clone, RuntimeDebug)]
+pub(crate) struct LegacySlashRecord {
     reason: SlashReason,
     amount: u128,
     applied_bps: u16,
@@ -182,7 +182,8 @@ pub enum SketchVerificationStatus {
 
 #[frame_support::pallet]
 pub mod pallet {
-    use frame_support::traits::NamedReservableCurrency;
+    use frame_support::storage::StoragePrefixedMap;
+    use frame_support::traits::{ConstU32, NamedReservableCurrency};
     use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
     use frame_system::pallet_prelude::*;
     use sp_runtime::Perbill;
@@ -265,35 +266,23 @@ pub mod pallet {
     /// scopes the commitment gate per task (Codex P1).
     pub(crate) const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
+    /// Keys visited per block while rewriting legacy `SlashHistory` values.
+    /// Small enough that the upgrade block cannot exceed its weight budget;
+    /// `on_initialize` continues the walk until the prefix is exhausted
+    /// (Codex P1). Tests use a tighter bound so the cursor path is exercised.
+    #[cfg(not(test))]
+    const SLASH_HISTORY_MIGRATE_LIMIT: u32 = 64;
+    #[cfg(test)]
+    const SLASH_HISTORY_MIGRATE_LIMIT: u32 = 2;
+
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_runtime_upgrade() -> Weight {
-            if StorageVersion::get::<Pallet<T>>() >= STORAGE_VERSION {
-                return Weight::zero();
-            }
-            let mut rewritten = 0u64;
-            SlashHistory::<T>::translate::<
-                BoundedVec<super::LegacySlashRecord, T::MaxSlashHistory>,
-                _,
-            >(|_account, old| {
-                rewritten = rewritten.saturating_add(1);
-                let converted: sp_std::vec::Vec<SlashRecord> = old
-                    .into_iter()
-                    .map(|record| SlashRecord {
-                        reason: record.reason,
-                        amount: record.amount,
-                        applied_bps: record.applied_bps,
-                        epoch: record.epoch,
-                        // Unknown at upgrade time; 0 ages out of the window
-                        // instead of treating every historical slash as "now".
-                        chain_epoch: 0,
-                    })
-                    .collect();
-                Some(BoundedVec::truncate_from(converted))
-            });
-            STORAGE_VERSION.put::<Pallet<T>>();
-            let per_key = T::DbWeight::get().reads_writes(1, 1).ref_time();
-            Weight::from_parts(per_key.saturating_mul(rewritten).saturating_add(10_000), 0)
+            Self::migrate_slash_history_batch()
+        }
+
+        fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
+            Self::migrate_slash_history_batch()
         }
     }
 
@@ -335,6 +324,12 @@ pub mod pallet {
         BoundedVec<SlashRecord, T::MaxSlashHistory>,
         ValueQuery,
     >;
+
+    /// Raw storage key of the last `SlashHistory` entry visited by the
+    /// v0→v1 multi-block rewrite. Absent once [`STORAGE_VERSION`] is current.
+    #[pallet::storage]
+    pub(crate) type SlashHistoryMigrateCursor<T: Config> =
+        StorageValue<_, BoundedVec<u8, ConstU32<512>>, OptionQuery>;
 
     /// Highest epoch number that finished settling — informational only
     /// (telemetry / dashboards). NOT a gate: see [`SettledEpochs`].
@@ -789,6 +784,94 @@ pub mod pallet {
     const SLASH_ESCALATION_WINDOW_EPOCHS: u32 = 10;
 
     impl<T: Config> Pallet<T> {
+        /// Rewrite at most [`SLASH_HISTORY_MIGRATE_LIMIT`] legacy
+        /// `SlashHistory` values (4-field records) into the current 5-field
+        /// layout. Walks raw storage order so each block resumes after the
+        /// last visited key; the pallet version is bumped only when the
+        /// prefix is exhausted (Codex P1).
+        pub(crate) fn migrate_slash_history_batch() -> Weight {
+            if StorageVersion::get::<Pallet<T>>() >= STORAGE_VERSION {
+                return Weight::zero();
+            }
+
+            let prefix = SlashHistory::<T>::final_prefix();
+            let mut previous: Vec<u8> = SlashHistoryMigrateCursor::<T>::get()
+                .map(|cursor| cursor.into_inner())
+                .unwrap_or_else(|| prefix.to_vec());
+
+            let mut visited = 0u32;
+            let mut rewritten = 0u32;
+            let mut reads = 1u64;
+            let mut writes = 0u64;
+            let mut finished = false;
+
+            while visited < SLASH_HISTORY_MIGRATE_LIMIT {
+                match sp_io::storage::next_key(&previous) {
+                    Some(next) if next.starts_with(&prefix) => {
+                        visited = visited.saturating_add(1);
+                        reads = reads.saturating_add(1);
+                        if let Some(raw) = frame_support::storage::unhashed::get_raw(&next) {
+                            reads = reads.saturating_add(1);
+                            let already_new =
+                                BoundedVec::<SlashRecord, T::MaxSlashHistory>::decode(
+                                    &mut &raw[..],
+                                )
+                                .is_ok();
+                            if !already_new {
+                                if let Ok(old) = BoundedVec::<
+                                    super::LegacySlashRecord,
+                                    T::MaxSlashHistory,
+                                >::decode(
+                                    &mut &raw[..]
+                                ) {
+                                    let converted: Vec<SlashRecord> = old
+                                        .into_iter()
+                                        .map(|record| SlashRecord {
+                                            reason: record.reason,
+                                            amount: record.amount,
+                                            applied_bps: record.applied_bps,
+                                            epoch: record.epoch,
+                                            // Unknown at upgrade time; 0 ages
+                                            // out of the window instead of
+                                            // treating every historical slash
+                                            // as "now".
+                                            chain_epoch: 0,
+                                        })
+                                        .collect();
+                                    let new_val: BoundedVec<SlashRecord, T::MaxSlashHistory> =
+                                        BoundedVec::truncate_from(converted);
+                                    new_val.using_encoded(|bytes| {
+                                        frame_support::storage::unhashed::put_raw(&next, bytes);
+                                    });
+                                    writes = writes.saturating_add(1);
+                                    rewritten = rewritten.saturating_add(1);
+                                }
+                            }
+                        }
+                        previous = next;
+                    }
+                    _ => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+
+            if finished {
+                SlashHistoryMigrateCursor::<T>::kill();
+                STORAGE_VERSION.put::<Pallet<T>>();
+                writes = writes.saturating_add(2);
+            } else if let Ok(cursor) = BoundedVec::<u8, ConstU32<512>>::try_from(previous) {
+                SlashHistoryMigrateCursor::<T>::put(cursor);
+                writes = writes.saturating_add(1);
+            }
+
+            let _ = rewritten;
+            T::DbWeight::get()
+                .reads_writes(reads, writes)
+                .saturating_add(Weight::from_parts(10_000, 0))
+        }
+
         pub fn balance_of(account: &T::AccountId) -> u128 {
             RewardBalances::<T>::get(account)
         }

@@ -1,10 +1,10 @@
 use sc_network::config::MultiaddrWithPeerId;
 use sc_service::{ChainType, GenericChainSpec, Properties};
 use sc_telemetry::TelemetryEndpoints;
-use sp_core::{ed25519, sr25519, Pair};
+use sp_core::{Pair, ed25519, sr25519};
 use sp_runtime::{
-    traits::{IdentifyAccount, Verify},
     MultiSigner,
+    traits::{IdentifyAccount, Verify},
 };
 
 pub type ChainSpec = GenericChainSpec;
@@ -76,10 +76,10 @@ fn session_keys(seed: &str) -> serde_json::Value {
 /// secrets via `FLCHAIN_TESTNET_SUDO_SEED` / `FLCHAIN_TESTNET_VALIDATOR_SEEDS`;
 /// dev/local specs keep using `account_id_from_seed` (well-known `//Alice`
 /// etc.).
-fn account_id_from_uri(uri: &str) -> flchain_runtime::AccountId {
+fn account_id_from_uri(uri: &str) -> Result<flchain_runtime::AccountId, String> {
     let pair = sr25519::Pair::from_string(uri, None)
-        .expect("operator-supplied testnet seed is a valid SURI/mnemonic");
-    AccountPublic::from(MultiSigner::from(pair.public())).into_account()
+        .map_err(|err| format!("invalid testnet seed URI {uri:?}: {err}"))?;
+    Ok(AccountPublic::from(MultiSigner::from(pair.public())).into_account())
 }
 
 /// Session-keys genesis triple for one operator validator SURI, mirroring
@@ -87,34 +87,38 @@ fn account_id_from_uri(uri: &str) -> flchain_runtime::AccountId {
 /// name). The same SURI seeds both the Aura (sr25519) and GRANDPA (ed25519)
 /// keys, matching how the dev template derives them; production deployments
 /// typically rotate these to two distinct secrets per validator node.
-fn session_keys_from_uri(uri: &str) -> serde_json::Value {
-    let account = account_id_from_uri(uri);
+fn session_keys_from_uri(uri: &str) -> Result<serde_json::Value, String> {
+    let account = account_id_from_uri(uri)?;
     let aura = sr25519::Pair::from_string(uri, None)
-        .expect("operator-supplied testnet seed is a valid SURI/mnemonic")
+        .map_err(|err| format!("invalid testnet Aura seed URI {uri:?}: {err}"))?
         .public();
     let grandpa = ed25519::Pair::from_string(uri, None)
-        .expect("operator-supplied testnet seed is a valid SURI/mnemonic")
+        .map_err(|err| format!("invalid testnet GRANDPA seed URI {uri:?}: {err}"))?
         .public();
-    serde_json::json!([
+    Ok(serde_json::json!([
         account,
-        account_id_from_uri(uri),
+        account_id_from_uri(uri)?,
         {
             "aura": aura,
             "grandpa": grandpa,
         }
-    ])
+    ]))
 }
 
-fn endowed_account_uri(uri: &str, balance: u128) -> serde_json::Value {
-    serde_json::json!([account_id_from_uri(uri), balance])
+fn endowed_account_uri(uri: &str, balance: u128) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!([account_id_from_uri(uri)?, balance]))
 }
 
-fn dpos_candidate_uri(uri: &str, stake: u128, reputation: u32) -> serde_json::Value {
-    serde_json::json!({
-        "delegate_id": account_id_from_uri(uri),
+fn dpos_candidate_uri(
+    uri: &str,
+    stake: u128,
+    reputation: u32,
+) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "delegate_id": account_id_from_uri(uri)?,
         "stake": stake,
         "reputation": reputation,
-    })
+    }))
 }
 
 /// Well-known development seed NAMES that MUST NOT seed a `ChainType::Live`
@@ -355,19 +359,22 @@ fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
 /// Two SURIs that derive the same AccountId would insert a duplicate DPoS
 /// candidate while `CandidateCount` still counts the vector length, and the
 /// session-keys / balances lists would contain the same account twice.
-fn unique_endowment_account_count(sudo_seed: &str, validator_seeds: &[String]) -> usize {
+fn unique_endowment_account_count(
+    sudo_seed: &str,
+    validator_seeds: &[String],
+) -> Result<usize, String> {
     let mut seen = std::collections::BTreeSet::new();
-    seen.insert(account_id_from_uri(sudo_seed));
+    seen.insert(account_id_from_uri(sudo_seed)?);
     for seed in validator_seeds {
-        seen.insert(account_id_from_uri(seed));
+        seen.insert(account_id_from_uri(seed)?);
     }
-    seen.len()
+    Ok(seen.len())
 }
 
 fn reject_duplicate_validator_accounts(seeds: &[String]) -> Result<(), String> {
     let mut seen = std::collections::BTreeSet::new();
     for seed in seeds {
-        let account = account_id_from_uri(seed);
+        let account = account_id_from_uri(seed)?;
         if !seen.insert(account) {
             return Err(format!(
                 "FLCHAIN_TESTNET_VALIDATOR_SEEDS contains duplicate validator \
@@ -402,9 +409,9 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
     let mut endowed_accounts = std::collections::BTreeSet::new();
     let mut balances = Vec::new();
     for seed in std::iter::once(&sudo_seed).chain(validator_seeds.iter()) {
-        let account = account_id_from_uri(seed);
+        let account = account_id_from_uri(seed)?;
         if endowed_accounts.insert(account) {
-            balances.push(endowed_account_uri(seed, ENDOWMENT));
+            balances.push(endowed_account_uri(seed, ENDOWMENT)?);
         }
     }
     let mut candidates = Vec::new();
@@ -415,12 +422,13 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
                 .saturating_sub((i as u128) * 200_000u128)
                 .max(100_000),
             9_500u32.saturating_sub((i as u32) * 500).max(5_000),
-        ));
+        )?);
     }
     let session_keys = validator_seeds
         .iter()
         .map(|seed| session_keys_from_uri(seed))
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
+    let sudo_account = account_id_from_uri(&sudo_seed)?;
 
     let mut builder = ChainSpec::builder(wasm_binary()?, Default::default())
         .with_name("FLChain Public Testnet")
@@ -430,7 +438,7 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
         .with_properties(chain_properties())
         .with_genesis_config_patch(serde_json::json!({
             "sudo": {
-                "key": account_id_from_uri(&sudo_seed),
+                "key": sudo_account,
             },
             "balances": {
                 "balances": balances,
@@ -505,11 +513,10 @@ mod tests {
 
     #[test]
     fn accepts_distinct_validator_accounts() {
-        assert!(reject_duplicate_validator_accounts(&[
-            MNEMONIC_A.to_string(),
-            MNEMONIC_B.to_string()
-        ])
-        .is_ok());
+        assert!(
+            reject_duplicate_validator_accounts(&[MNEMONIC_A.to_string(), MNEMONIC_B.to_string()])
+                .is_ok()
+        );
     }
 
     #[test]
@@ -517,6 +524,18 @@ mod tests {
         use super::unique_endowment_account_count;
         let sudo = MNEMONIC_A.to_string();
         let validators = vec![MNEMONIC_A.to_string(), MNEMONIC_B.to_string()];
-        assert_eq!(unique_endowment_account_count(&sudo, &validators), 2);
+        assert_eq!(
+            unique_endowment_account_count(&sudo, &validators).expect("valid SURIs"),
+            2
+        );
+    }
+
+    #[test]
+    fn malformed_testnet_seed_uri_returns_error() {
+        let err = super::account_id_from_uri("%%%not-a-seed%%%").expect_err("typo must not panic");
+        assert!(
+            err.contains("invalid testnet seed URI"),
+            "unexpected diagnostic: {err}"
+        );
     }
 }

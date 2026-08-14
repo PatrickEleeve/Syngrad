@@ -702,6 +702,51 @@ fn slash_escalation_uses_chain_epoch_not_task_epoch() {
 }
 
 #[test]
+fn slash_history_migration_is_batched_across_blocks() {
+    // Codex P1: the v0→v1 SlashHistory rewrite must not walk the whole map
+    // in a single upgrade block. Tests use a 2-key batch so five accounts
+    // take three hooks to finish.
+    new_test_ext().execute_with(|| {
+        use codec::Encode;
+        use frame_support::storage::unhashed;
+        use frame_support::traits::{Hooks, StorageVersion};
+        use frame_support::weights::Weight;
+
+        StorageVersion::new(0).put::<Rewards>();
+        for account in 1u64..=5 {
+            let old: BoundedVec<crate::LegacySlashRecord, ConstU32<4>> =
+                BoundedVec::try_from(vec![crate::LegacySlashRecord {
+                    reason: SlashReason::AuditFailure,
+                    amount: 10,
+                    applied_bps: 1_000,
+                    epoch: 3,
+                }])
+                .expect("one record fits");
+            let key = crate::SlashHistory::<Test>::hashed_key_for(account);
+            unhashed::put_raw(&key, &old.encode());
+        }
+
+        let _ = <Rewards as Hooks<u64>>::on_runtime_upgrade();
+        assert_eq!(StorageVersion::get::<Rewards>(), StorageVersion::new(0));
+
+        let _ = <Rewards as Hooks<u64>>::on_initialize(1);
+        assert_eq!(StorageVersion::get::<Rewards>(), StorageVersion::new(0));
+
+        let _ = <Rewards as Hooks<u64>>::on_initialize(2);
+        assert_eq!(StorageVersion::get::<Rewards>(), StorageVersion::new(1));
+
+        for account in 1u64..=5 {
+            let history = Rewards::slash_history(account);
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].epoch, 3);
+            assert_eq!(history[0].chain_epoch, 0);
+            assert_eq!(history[0].amount, 10);
+        }
+        assert_eq!(<Rewards as Hooks<u64>>::on_initialize(3), Weight::zero());
+    });
+}
+
+#[test]
 fn slash_escalation_resets_after_chain_epoch_window() {
     new_test_ext().execute_with(|| {
         assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
