@@ -12,11 +12,11 @@ use scale_info::TypeInfo;
 use sp_runtime::RuntimeDebug;
 
 pub use contribution::{
-    contribution_weights, quality_factor_bps, ContributionScore, DEFAULT_MAX_LOSS_DELTA_MILLI,
+    ContributionScore, DEFAULT_MAX_LOSS_DELTA_MILLI, contribution_weights, quality_factor_bps,
 };
 pub use pallet::*;
-pub use reputation::{update_reputation, DEFAULT_REPUTATION, MAX_REPUTATION};
-pub use slashing::{apply_slash, SlashOutcome, SlashReason};
+pub use reputation::{DEFAULT_REPUTATION, MAX_REPUTATION, update_reputation};
+pub use slashing::{SlashOutcome, SlashReason, apply_slash};
 
 /// DEPRECATED spec-14 alias for [`contribution_weights`] (`shapley.rs` was
 /// renamed to `contribution.rs`; "Shapley" survives only as the algorithm
@@ -182,19 +182,19 @@ pub enum SketchVerificationStatus {
 
 #[frame_support::pallet]
 pub mod pallet {
-    use frame_support::traits::{ConstU32, NamedReservableCurrency};
-    use frame_support::{pallet_prelude::*, weights::Weight, BoundedVec};
+    use frame_support::traits::NamedReservableCurrency;
+    use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
     use frame_system::pallet_prelude::*;
-    use sp_runtime::traits::Zero;
     use sp_runtime::Perbill;
+    use sp_runtime::traits::Zero;
     use sp_std::vec::Vec;
 
     use flchain_task_registry::WORKER_RESERVE_ID;
 
     use super::{
-        apply_slash, contribution_weights, quality_factor_bps, update_reputation,
-        AlignmentProvider, ContributionScore, RoundFinalizedProvider, RoundLossProvider,
-        SketchVerificationStatus, SlashReason, SlashRecord, DEFAULT_REPUTATION, MAX_REPUTATION,
+        AlignmentProvider, ContributionScore, DEFAULT_REPUTATION, MAX_REPUTATION,
+        RoundFinalizedProvider, RoundLossProvider, SketchVerificationStatus, SlashReason,
+        SlashRecord, apply_slash, contribution_weights, quality_factor_bps, update_reputation,
     };
 
     #[pallet::config]
@@ -211,9 +211,9 @@ pub mod pallet {
         /// reserve) the task-registry pallet reserves the worker bond in, so
         /// slashing here actually reduces the worker's reserved stake.
         type Currency: frame_support::traits::NamedReservableCurrency<
-            Self::AccountId,
-            ReserveIdentifier = [u8; 8],
-        >;
+                Self::AccountId,
+                ReserveIdentifier = [u8; 8],
+            >;
 
         /// Reward units drawn from the task's escrow per verified commitment.
         /// The epoch reward pool only ever contains what was actually drawn
@@ -472,10 +472,17 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// Maximum distinct audit-failed tasks tracked per (epoch, worker).
+    /// Exceeding it sets [`EpochAuditFailedTasksOverflow`] so omitted IDs
+    /// cannot collect a second AuditFailure slash after settlement (Codex P2).
+    pub type MaxAuditFailedTasksPerEpochWorker = frame_support::traits::ConstU32<16>;
+
     /// Tasks that produced an audit failure for `(epoch, worker)`. Settlement
     /// copies these into [`EpochAuditFailureSlashed`] so a late verdict for
     /// the same task does not double-slash, while a later task that happens
-    /// to share the same training-epoch number can still be penalised.
+    /// to share the same training-epoch number can still be penalised —
+    /// unless the tracker overflowed, in which case omitted IDs are covered
+    /// by [`EpochAuditFailureOverflowSlashed`].
     #[pallet::storage]
     #[pallet::getter(fn epoch_audit_failed_tasks)]
     pub type EpochAuditFailedTasks<T: Config> = StorageDoubleMap<
@@ -484,7 +491,39 @@ pub mod pallet {
         u32,
         Blake2_128Concat,
         T::AccountId,
-        BoundedVec<flchain_task_registry::TaskId, ConstU32<16>>,
+        BoundedVec<flchain_task_registry::TaskId, MaxAuditFailedTasksPerEpochWorker>,
+        ValueQuery,
+    >;
+
+    /// Overflow marker: set when a worker's distinct audit-failed tasks for
+    /// an epoch exceeded [`MaxAuditFailedTasksPerEpochWorker`]. The extra
+    /// task IDs are not in [`EpochAuditFailedTasks`], so settlement cannot
+    /// copy them into [`EpochAuditFailureSlashed`]; [`mark_known_failed_tasks_slashed`]
+    /// therefore also sets [`EpochAuditFailureOverflowSlashed`].
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_audit_failed_tasks_overflow)]
+    pub type EpochAuditFailedTasksOverflow<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        Blake2_128Concat,
+        T::AccountId,
+        bool,
+        ValueQuery,
+    >;
+
+    /// Settlement-time marker that the AuditFailure slash for this
+    /// `(epoch, worker)` already covers overflowed (untracked) task IDs.
+    /// A late verdict for an omitted ID must not slash again (Codex P2).
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_audit_failure_overflow_slashed)]
+    pub type EpochAuditFailureOverflowSlashed<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        Blake2_128Concat,
+        T::AccountId,
+        bool,
         ValueQuery,
     >;
 
@@ -788,7 +827,9 @@ pub mod pallet {
         ) {
             EpochAuditFailedTasks::<T>::mutate(epoch, worker, |tasks| {
                 if !tasks.contains(&task_id) {
-                    let _ = tasks.try_push(task_id);
+                    if tasks.try_push(task_id).is_err() {
+                        EpochAuditFailedTasksOverflow::<T>::insert(epoch, worker, true);
+                    }
                 }
             });
         }
@@ -805,6 +846,21 @@ pub mod pallet {
             for task_id in EpochAuditFailedTasks::<T>::get(epoch, worker) {
                 Self::mark_task_audit_slashed(task_id, epoch, worker);
             }
+            if EpochAuditFailedTasksOverflow::<T>::get(epoch, worker) {
+                EpochAuditFailureOverflowSlashed::<T>::insert(epoch, worker, true);
+            }
+        }
+
+        /// True when this (task, epoch, worker) has already been penalised —
+        /// either the per-task marker, or a settlement slash that covered
+        /// overflowed (untracked) task IDs.
+        pub(crate) fn audit_failure_already_penalized(
+            task_id: flchain_task_registry::TaskId,
+            epoch: u32,
+            worker: &T::AccountId,
+        ) -> bool {
+            EpochAuditFailureSlashed::<T>::get((task_id, epoch, worker.clone()))
+                || EpochAuditFailureOverflowSlashed::<T>::get(epoch, worker)
         }
 
         pub(crate) fn slash_account_for_reason(
@@ -929,9 +985,11 @@ pub mod pallet {
             EpochSketchTasksOverflow::<T>::remove(epoch, account);
             EpochContributions::<T>::remove(epoch, account);
             EpochWorkerCommitments::<T>::remove(epoch, account);
-            // Deliberately NOT removed: `EpochAuditFailureSlashed` must survive
-            // so a later late-audit verdict for this (epoch, worker) cannot
-            // slash again (MED-3).
+            // Deliberately NOT removed: `EpochAuditFailureSlashed`,
+            // `EpochAuditFailedTasksOverflow` and
+            // `EpochAuditFailureOverflowSlashed` must survive so a later
+            // late-audit verdict for this (epoch, worker) cannot slash
+            // again (MED-3 / Codex P2).
         }
 
         /// Settle rewards for the previous epoch.
@@ -1362,8 +1420,10 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
             if !pallet::EpochContributions::<T>::contains_key(epoch, worker) {
                 // MED-3 / Codex P2: idempotent per (task, epoch, worker) so
                 // another task that happens to share this training-epoch
-                // number is not suppressed by an earlier penalty.
-                if !pallet::EpochAuditFailureSlashed::<T>::get((task_id, epoch, worker.clone())) {
+                // number is not suppressed by an earlier penalty — unless
+                // the failed-task tracker overflowed at settlement, in
+                // which case omitted IDs are treated as already slashed.
+                if !Self::audit_failure_already_penalized(task_id, epoch, worker) {
                     Self::mark_task_audit_slashed(task_id, epoch, worker);
                     Self::slash_account_for_reason(
                         worker.clone(),
@@ -1371,6 +1431,12 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
                         epoch,
                     );
                     Self::remove_epoch_worker_state(epoch, worker);
+                } else if !pallet::EpochAuditFailureSlashed::<T>::get((
+                    task_id,
+                    epoch,
+                    worker.clone(),
+                )) {
+                    Self::mark_task_audit_slashed(task_id, epoch, worker);
                 }
             }
         }

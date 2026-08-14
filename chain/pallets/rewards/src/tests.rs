@@ -3,16 +3,15 @@ use crate as flchain_rewards;
 use flchain_fl_pow as pallet_fl_pow;
 use flchain_task_registry as pallet_task_registry;
 use frame_support::{
-    assert_noop, assert_ok, construct_runtime, derive_impl, parameter_types,
-    traits::{ConstBool, ConstU128, ConstU16, ConstU32, ConstU64},
-    BoundedVec,
+    BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl, parameter_types,
+    traits::{ConstBool, ConstU16, ConstU32, ConstU64, ConstU128},
 };
 use sp_runtime::BuildStorage;
 use sp_runtime::Perbill;
 
 use crate::{
-    contribution_weights, ContributionScore, SketchVerificationStatus, SlashReason,
-    DEFAULT_REPUTATION,
+    ContributionScore, DEFAULT_REPUTATION, SketchVerificationStatus, SlashReason,
+    contribution_weights,
 };
 use pallet_fl_pow::FlPowObserver;
 use pallet_task_registry::{CreateTaskParams, VerificationProfile};
@@ -637,6 +636,43 @@ fn late_audit_failure_on_a_second_task_is_not_suppressed() {
         // different task at the same training-epoch number must still slash.
         <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_b, 1, &7, false);
         assert_eq!(Rewards::slash_count(7), 2);
+    });
+}
+
+#[test]
+fn overflowed_failed_task_ids_do_not_double_slash_after_settlement() {
+    // Codex P2: EpochAuditFailedTasks is a BoundedVec of 16. A 17th
+    // pre-settlement failure is dropped by try_push; without an overflow
+    // marker, a late verdict for that omitted task would miss
+    // EpochAuditFailureSlashed and slash again.
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        let mut tasks = Vec::new();
+        for _ in 0..17 {
+            tasks.push(create_funded_task(10_000));
+        }
+        for task in &tasks {
+            note_commitment(*task, 1, 7, 0, 256, 90, false);
+            <Rewards as FlPowObserver<u64>>::on_audit_resolved(*task, 1, &7, false);
+        }
+        assert_eq!(Rewards::epoch_audit_failed_tasks(1, 7).len(), 16);
+        assert!(Rewards::epoch_audit_failed_tasks_overflow(1, 7));
+        assert_eq!(Rewards::slash_count(7), 0);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(Rewards::epoch_audit_failure_overflow_slashed(1, 7));
+
+        // Late verdict for the omitted 17th task must not slash again.
+        let omitted = tasks[16];
+        assert!(!tasks[..16].contains(&omitted));
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(omitted, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(Rewards::epoch_audit_failure_slashed((omitted, 1, 7u64)));
     });
 }
 

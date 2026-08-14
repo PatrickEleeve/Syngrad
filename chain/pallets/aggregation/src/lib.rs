@@ -405,8 +405,7 @@ pub mod pallet {
                 let mut removed = 0u64;
                 let mut maybe_cursor: Option<Vec<u8>> = None;
                 loop {
-                    let result =
-                        RoundAlignment::<T>::clear(u32::MAX, maybe_cursor.as_deref());
+                    let result = RoundAlignment::<T>::clear(u32::MAX, maybe_cursor.as_deref());
                     removed = removed.saturating_add(u64::from(result.backend));
                     match result.maybe_cursor {
                         Some(cursor) => maybe_cursor = Some(cursor),
@@ -487,9 +486,13 @@ pub mod pallet {
     /// single-shard tasks that is every `Finalized` round with a one-entry
     /// list, exactly the pre-spec-21 behaviour. Consumed by the rewards
     /// pallet's `RoundFinalizedProvider` settlement gate and the
-    /// cross-shard `epoch_round_loss_delta` aggregation (spec 22); each
-    /// entry is removed when its producing round is pruned (the key goes
-    /// with the last entry).
+    /// cross-shard `epoch_round_loss_delta` aggregation (spec 22). Each
+    /// shard entry is dropped when its producing round is pruned; the KEY
+    /// is retained (possibly as an empty list) so
+    /// [`Pallet::is_epoch_round_finalized`] stays true after the last
+    /// producing round is reclaimed. Removing the key would make a later
+    /// reward crank treat the epoch as never-finalized and slash honest
+    /// V2 workers for `MissingSketchOpening` (Codex P1).
     #[pallet::storage]
     #[pallet::getter(fn finalized_epoch_rounds)]
     pub type FinalizedEpochRounds<T: Config> = StorageDoubleMap<
@@ -1972,18 +1975,16 @@ pub mod pallet {
                 });
             }
             // Drop THIS shard round's entry from the epoch index (other
-            // shards' rounds share the epoch's list); the key goes with the
-            // last entry.
+            // shards' rounds share the epoch's list). Keep the key even
+            // when the list becomes empty: a missing key means "this
+            // epoch never finalized", which would make a later reward
+            // crank slash MissingSketchOpening (Codex P1).
             if let Some(epoch) = outcome.task_epoch
                 && let Some(mut entries) = FinalizedEpochRounds::<T>::get(task_id, epoch)
                 && entries.contains(&(shard_index, round_id))
             {
                 entries.retain(|entry| *entry != (shard_index, round_id));
-                if entries.is_empty() {
-                    FinalizedEpochRounds::<T>::remove(task_id, epoch);
-                } else {
-                    FinalizedEpochRounds::<T>::insert(task_id, epoch, entries);
-                }
+                FinalizedEpochRounds::<T>::insert(task_id, epoch, entries);
             }
             Self::deposit_event(Event::RoundPruned {
                 task_id,

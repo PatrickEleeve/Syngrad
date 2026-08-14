@@ -269,9 +269,9 @@ pub mod pallet {
 
     use super::{
         AuditCommitteeProvider, AuditRequestOf, AuditResultOf, AuditSelectionOf, FlPowObserver,
-        GradientCommitmentOf, MAX_WORKER_STD_QUANTIZED, PublicParamsOf, VerificationContext,
-        VerificationError, WorkerRecord, audit_submission_context_hash, derive_delayed_audit_output,
-        evaluate, validate_public_params_payload, verify_commitment,
+        GradientCommitmentOf, MAX_WORKER_STD_QUANTIZED, NO_BASELINE_STD_SENTINEL, PublicParamsOf,
+        VerificationContext, VerificationError, WorkerRecord, audit_submission_context_hash,
+        derive_delayed_audit_output, evaluate, validate_public_params_payload, verify_commitment,
     };
     use crate::weights::WeightInfo;
 
@@ -1005,9 +1005,9 @@ pub mod pallet {
         InvalidNumSamples,
         WorkerRecordMissing,
         /// LOW-10: `update_worker_record` received a `std_norm_quantized` at or
-        /// above [`MAX_WORKER_STD_QUANTIZED`] — a value that would make the
-        /// deviation test admit any plausible norm, or that lies in the
-        /// no-baseline sentinel range.
+        /// above [`MAX_WORKER_STD_QUANTIZED`] that is not the exact
+        /// [`NO_BASELINE_STD_SENTINEL`]. A calibrated std that large would
+        /// make the deviation test admit any plausible norm.
         InvalidWorkerRecordStats,
         StatisticalAnomaly,
         VrfKeyMissing,
@@ -1159,11 +1159,13 @@ pub mod pallet {
             ensure_root(origin)?;
             // LOW-10: a calibrated std at or above MAX_WORKER_STD_QUANTIZED
             // would make `allowed_deviation = multiplier * std` admit any
-            // plausible gradient norm (and the sentinel range is reserved for
-            // the no-baseline marker). Reject it here so such a record cannot
-            // be written through the extrinsic.
+            // plausible gradient norm. The exact no-baseline sentinel is the
+            // one exception: bootstrap / first-round workers use it so the
+            // verifier falls back to the absolute bound and forces an audit
+            // (Codex P2). Reject every other value in the sentinel range.
             ensure!(
-                std_norm_quantized < MAX_WORKER_STD_QUANTIZED,
+                std_norm_quantized < MAX_WORKER_STD_QUANTIZED
+                    || std_norm_quantized == NO_BASELINE_STD_SENTINEL,
                 Error::<T>::InvalidWorkerRecordStats
             );
             let existing_vrf_key = WorkerRecords::<T>::get(&worker).and_then(|r| r.vrf_public_key);

@@ -1199,8 +1199,15 @@ fn settled_closed_rounds_prune_only_after_retention() {
         ));
         assert!(Aggregation::round_outcomes((task, 0, 1)).is_none());
         assert!(Aggregation::attempt_history((task, 0, 1)).is_empty());
-        // The pruned round's epoch->round settlement index entry goes too.
-        assert!(!Aggregation::is_epoch_round_finalized(task, 1));
+        // The index KEY survives prune so a later reward crank still sees
+        // the epoch as finalized (Codex P1). The shard entry itself is gone.
+        assert!(Aggregation::is_epoch_round_finalized(task, 1));
+        assert_eq!(
+            Aggregation::finalized_epoch_rounds(task, 1)
+                .expect("epoch index survives prune")
+                .into_inner(),
+            vec![]
+        );
         // Checkpoint pointer untouched by pruning (holds its own CID copy).
         assert!(Aggregation::canonical_checkpoint(task, 0).is_some());
 
@@ -1438,12 +1445,8 @@ fn round_coords(task_id: u64, vector_len: u64) -> Vec<binding::SignedCoordinate>
     let opening_seed = binding::derive_opening_seed(&seed, &ctx.hash());
     // count = min(FIXTURE_SKETCH_DIM, vector_len); every committed test
     // vector is padded to FIXTURE_SKETCH_DIM, so this is FIXTURE_SKETCH_DIM.
-    binding::derive_signed_coordinates(
-        &opening_seed,
-        vector_len,
-        FIXTURE_SKETCH_DIM as u32,
-    )
-    .expect("coords")
+    binding::derive_signed_coordinates(&opening_seed, vector_len, FIXTURE_SKETCH_DIM as u32)
+        .expect("coords")
 }
 
 fn openings_for(task_id: u64, wv: &WorkerVector) -> Vec<CoordinateOpeningOf<Test>> {
@@ -3480,7 +3483,8 @@ fn prune_removes_only_its_shard_entry_from_epoch_index() {
         );
         assert!(Aggregation::is_epoch_round_finalized(task, epoch0));
 
-        // Pruning the last entry removes the key.
+        // Pruning the last shard entry keeps the key (empty list) so the
+        // rewards settlement gate stays true (Codex P1).
         System::set_block_number(System::block_number() + 100);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
@@ -3493,7 +3497,13 @@ fn prune_removes_only_its_shard_entry_from_epoch_index() {
             1,
             1
         ));
-        assert!(!Aggregation::is_epoch_round_finalized(task, epoch0));
+        assert!(Aggregation::is_epoch_round_finalized(task, epoch0));
+        assert_eq!(
+            Aggregation::finalized_epoch_rounds(task, epoch0)
+                .expect("key retained")
+                .into_inner(),
+            vec![]
+        );
     });
 }
 

@@ -675,13 +675,16 @@ fn dp_sigma_above_maximum_is_rejected() {
     };
 
     assert_eq!(
-        verify_commitment(&commitment, &task, &encode_public_params(&params), &context).unwrap_err(),
+        verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
+            .unwrap_err(),
         VerificationError::DpSigmaTooHigh,
     );
 
     // At the bound it still passes.
     commitment.dp_sigma_quantized = 5_000_000;
-    assert!(verify_commitment(&commitment, &task, &encode_public_params(&params), &context).is_ok());
+    assert!(
+        verify_commitment(&commitment, &task, &encode_public_params(&params), &context).is_ok()
+    );
 }
 
 #[test]
@@ -2217,6 +2220,26 @@ fn update_worker_record_rejects_absurd_std() {
             ),
             crate::Error::<Test>::InvalidWorkerRecordStats,
         );
+        // Values BETWEEN the calibrated cap and the sentinel are still
+        // rejected (they would look like a baseline to a looser check
+        // while making allowed_deviation admit any plausible norm).
+        assert_noop!(
+            FlPow::update_worker_record(
+                RuntimeOrigin::root(),
+                1u64,
+                12_300,
+                crate::MAX_WORKER_STD_QUANTIZED.saturating_add(1),
+            ),
+            crate::Error::<Test>::InvalidWorkerRecordStats,
+        );
+        // The exact no-baseline sentinel is the bootstrap marker and must
+        // be writable (Codex P2).
+        assert_ok!(FlPow::update_worker_record(
+            RuntimeOrigin::root(),
+            1u64,
+            12_300,
+            crate::NO_BASELINE_STD_SENTINEL,
+        ));
         // A normal calibrated std is still accepted.
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),

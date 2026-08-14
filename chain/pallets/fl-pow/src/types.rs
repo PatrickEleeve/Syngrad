@@ -15,7 +15,8 @@ pub const NO_BASELINE_STD_SENTINEL: u128 = 1_000_000_000;
 
 /// Upper bound on a *calibrated* `std_norm_quantized` (LOW-10).
 ///
-/// `update_worker_record` rejects records declaring a larger std, and the
+/// `update_worker_record` rejects records declaring a larger std, except
+/// the exact [`NO_BASELINE_STD_SENTINEL`] bootstrap marker, and the
 /// verifier treats a std at or above this bound as "no baseline" (force
 /// audit) rather than trusting it. Without the bound, a std just below
 /// [`NO_BASELINE_STD_SENTINEL`] — which the sentinel test still treats as a

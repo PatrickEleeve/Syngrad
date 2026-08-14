@@ -215,7 +215,8 @@ pub struct RoundOutcomeData<AccountId, BlockNumber, Cid> {
     /// observed at finalize time (the finalize advanced the task into
     /// `task_epoch + 1`). `None` for `Closed` rounds — they never advanced
     /// an epoch. Mirrors the `FinalizedEpochRounds` index entry so pruning
-    /// can clean it up.
+    /// can drop this shard from the list (the key itself is kept so the
+    /// rewards settlement gate still sees the epoch as finalized).
     pub task_epoch: Option<u32>,
     /// Committee-median loss-delta report for this round (spec 14):
     /// `(loss_delta_milli, validation_set_hash)` where positive delta =
