@@ -3641,6 +3641,36 @@ fn alignment_migration_preserves_new_format_entries() {
     });
 }
 
+#[test]
+fn live_alignment_mutate_preserves_unmigrated_legacy_scores() {
+    // Codex P1: a sibling shard may write alignment while the cursor
+    // migration has not yet visited this key. Decode the legacy pairs
+    // first so ValueQuery does not replace them with an empty vector.
+    new_test_ext().execute_with(|| {
+        use codec::Encode;
+        use frame_support::storage::unhashed;
+
+        #[derive(Encode, Debug)]
+        struct LegacyPair(u64, i32);
+        let old: BoundedVec<LegacyPair, ConstU32<64>> =
+            BoundedVec::try_from(vec![LegacyPair(9, -1)]).expect("one pair");
+        unhashed::put_raw(
+            &crate::RoundAlignment::<Test>::hashed_key_for(1u64, 1u32),
+            &old.encode(),
+        );
+
+        Aggregation::ensure_round_alignment_migrated(1, 1);
+        crate::RoundAlignment::<Test>::mutate(1u64, 1u32, |entries| {
+            entries.retain(|(shard, _, _)| *shard != 1);
+            let _ = entries.try_push((1, 8u64, 500));
+        });
+        assert_eq!(
+            crate::RoundAlignment::<Test>::get(1u64, 1u32).into_inner(),
+            vec![(0, 9u64, -1), (1, 8u64, 500)]
+        );
+    });
+}
+
 // --- S6a: robust outlier statistic over the opened projection -----------
 
 #[test]

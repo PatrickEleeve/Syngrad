@@ -266,6 +266,28 @@ def test_promote_pending_delta_on_round_advance_when_prior_finalized(tmp_path):
     assert leader._pending_delta is None
 
 
+def test_promote_pending_delta_reads_this_shards_outcome(tmp_path):
+    # Codex P1: a shard-N leader must not adopt a shard-0 Finalized
+    # outcome with the same round id.
+    client, anchor, store, _ = _setup(tmp_path)
+    leader = RoundLeader(
+        client,
+        0,
+        anchor=anchor,
+        store=store,
+        commit_grace_seconds=0.0,
+        shard_index=1,
+    )
+    accepted = [0.5, -0.25]
+    leader._pending_delta = ((1, 1), list(accepted))
+    leader._previous_delta = None
+    client.round_outcomes[(0, 0, 1)] = {"phase": "Finalized"}
+    client.round_outcomes[(0, 1, 1)] = {"phase": "Closed"}
+    leader._promote_pending_delta({"round_id": 2, "attempt": 1, "phase": "Open"})
+    assert leader._previous_delta is None
+    assert leader._pending_delta is None
+
+
 def test_restarted_leader_recovers_previous_delta_from_its_store(tmp_path):
     client, anchor, store, leader = _setup(tmp_path)
 

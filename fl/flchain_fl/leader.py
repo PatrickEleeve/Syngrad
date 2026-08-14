@@ -507,7 +507,13 @@ class RoundLeader:
         if getter is None:
             return None
         try:
-            outcome = getter(self._task_id, round_id)
+            try:
+                outcome = getter(
+                    self._task_id, round_id, shard_index=self._shard_index
+                )
+            except TypeError:
+                # ShardScopedChain already binds shard_index.
+                outcome = getter(self._task_id, round_id)
         except Exception:  # noqa: BLE001 — a missing/pruned outcome is not fatal
             return None
         if not outcome:

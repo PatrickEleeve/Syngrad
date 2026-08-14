@@ -2284,6 +2284,7 @@ pub mod pallet {
             // average across the shards it contributed to. Single-shard
             // tasks (the common case) have exactly one entry and are
             // unchanged.
+            Self::ensure_round_alignment_migrated(task_id, epoch);
             let entries = RoundAlignment::<T>::get(task_id, epoch);
             let mut sum: i64 = 0;
             let mut count: i64 = 0;
@@ -2305,6 +2306,44 @@ pub mod pallet {
         /// cannot neutralize unpaid alignment (Codex P1).
         pub fn consume_round_alignment(task_id: TaskId, epoch: u32) {
             RoundAlignment::<T>::remove(task_id, epoch);
+        }
+
+        /// Rewrite a still-legacy `(AccountId, i32)` value as shard-0
+        /// triples before any typed `get`/`mutate`. A live writer that
+        /// decoded the old bytes as the new layout would see `ValueQuery`'s
+        /// empty default and overwrite unpaid sibling scores (Codex P1).
+        pub(crate) fn ensure_round_alignment_migrated(task_id: TaskId, epoch: u32) {
+            use codec::Decode;
+            let key = RoundAlignment::<T>::hashed_key_for(task_id, epoch);
+            let Some(raw) = frame_support::storage::unhashed::get_raw(&key) else {
+                return;
+            };
+            if BoundedVec::<
+                (ShardIndex, T::AccountId, i32),
+                T::MaxAlignmentEntriesPerEpoch,
+            >::decode(&mut &raw[..])
+            .is_ok()
+            {
+                return;
+            }
+            let Ok(legacy) =
+                BoundedVec::<(T::AccountId, i32), T::MaxAlignmentEntriesPerEpoch>::decode(
+                    &mut &raw[..],
+                )
+            else {
+                return;
+            };
+            let migrated = BoundedVec::<
+                (ShardIndex, T::AccountId, i32),
+                T::MaxAlignmentEntriesPerEpoch,
+            >::truncate_from(
+                legacy
+                    .into_inner()
+                    .into_iter()
+                    .map(|(account, score)| (0, account, score))
+                    .collect::<Vec<_>>(),
+            );
+            frame_support::storage::unhashed::put(&key, &migrated);
         }
 
         /// S6a: run the robust statistic over the frozen cohort's opened
@@ -2412,6 +2451,7 @@ pub mod pallet {
             else {
                 return;
             };
+            Self::ensure_round_alignment_migrated(task_id, epoch);
             RoundAlignment::<T>::mutate(task_id, epoch, |entries| {
                 // HIGH-2: drop this shard's stale entries from a previously
                 // failed attempt before writing the fresh scores, so a score
@@ -3196,6 +3236,7 @@ pub mod pallet {
             // shard's (task, epoch) entries; the new attempt re-records them
             // at `close_openings`, so rewards settle only the cohort that
             // actually finalizes.
+            Self::ensure_round_alignment_migrated(task_id, task.epoch);
             RoundAlignment::<T>::mutate(task_id, task.epoch, |entries| {
                 entries.retain(|(shard, _, _)| *shard != shard_index);
             });
