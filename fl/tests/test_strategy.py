@@ -47,6 +47,10 @@ def test_chain_client_uses_task_epoch_shard_lookup():
             self.calls.append((worker_id, task_id, epoch, shard_index))
             return worker_id == "honest"
 
+        def get_task_epoch(self, task_id):
+            del task_id
+            return 4
+
     chain = _Chain()
     strategy = FedAvgChain(chain_client=chain, task_id=7, shard_index=1)
     results = [
@@ -90,6 +94,7 @@ def test_in_memory_chain_lookup_keys_task_epoch_shard():
             "commitment": {},
         },
     )
+    client.tasks[1].epoch = 2
     strategy = FedAvgChain(chain_client=client, task_id=1)
     kept = strategy._filter_verified(
         [
@@ -99,20 +104,48 @@ def test_in_memory_chain_lookup_keys_task_epoch_shard():
                 loss=0.0,
                 model_update={"x": 1.0},
                 verified=False,
-                metadata={"epoch": 2, "shard_index": 0},
+                metadata={"epoch": 99, "shard_index": 0},
             ),
+        ],
+        server_round=1,
+    )
+    assert [item.worker_id for item in kept] == ["honest"]
+
+
+def test_chain_lookup_ignores_worker_supplied_epoch():
+    client = InMemoryChainClient()
+    client.create_task(1, "aa" * 32)
+    client.submit_commitment(
+        1,
+        {
+            "worker_id": "honest",
+            "epoch": 2,
+            "shard_index": 0,
+            "model_hash": "aa" * 32,
+            "num_samples": 1,
+            "num_steps": 1,
+            "dp_noise_commitment": "00" * 32,
+            "vrf_output": "11" * 32,
+            "quantized_norm": 1,
+            "commitment": {},
+        },
+    )
+    # Chain is still on epoch 1; worker metadata claims the old verified epoch.
+    strategy = FedAvgChain(chain_client=client, task_id=1)
+    kept = strategy._filter_verified(
+        [
             FitResult(
                 "honest",
                 num_samples=1,
                 loss=0.0,
                 model_update={"x": 1.0},
                 verified=True,
-                metadata={"epoch": 3, "shard_index": 0},
-            ),
+                metadata={"epoch": 2},
+            )
         ],
         server_round=1,
     )
-    assert [item.metadata["epoch"] for item in kept] == [2]
+    assert kept == []
 
 
 def test_chain_lookup_ignores_worker_supplied_shard_index():

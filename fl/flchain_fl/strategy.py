@@ -130,6 +130,9 @@ class FedAvgChain(_BASE_STRATEGY):
         ``verified`` is ignored and missing authoritative lookups fail closed.
     task_id:
         On-chain task used to key verified-commitment lookups.
+    epoch:
+        Training epoch used to key lookups. When omitted, the chain
+        client's ``get_task_epoch`` is used. Worker metadata is ignored.
     shard_index:
         Shard used to key verified-commitment lookups (default 0).
     """
@@ -143,6 +146,7 @@ class FedAvgChain(_BASE_STRATEGY):
         min_fit_clients: int = 1,
         chain_client: Any = None,
         task_id: int | None = None,
+        epoch: int | None = None,
         shard_index: int = 0,
     ) -> None:
         if _FLWR_AVAILABLE:
@@ -153,6 +157,7 @@ class FedAvgChain(_BASE_STRATEGY):
         self.min_fit_clients = min_fit_clients
         self.chain_client = chain_client
         self.task_id = None if task_id is None else int(task_id)
+        self.epoch = None if epoch is None else int(epoch)
         self.shard_index = int(shard_index)
 
         # Checkpoints: round → CID
@@ -556,23 +561,15 @@ class FedAvgChain(_BASE_STRATEGY):
         return verified
 
     def _resolve_task_id(self, result: FitResult) -> int | None:
+        del result
         if self.task_id is not None:
             return int(self.task_id)
-        raw = result.metadata.get("task_id")
-        if raw is None:
-            return None
-        try:
-            return int(raw)
-        except (TypeError, ValueError):
-            return None
+        return None
 
     def _resolve_epoch(self, result: FitResult, task_id: int) -> int | None:
-        raw = result.metadata.get("epoch")
-        if raw is not None:
-            try:
-                return int(raw)
-            except (TypeError, ValueError):
-                return None
+        del result
+        if self.epoch is not None:
+            return int(self.epoch)
         reader = getattr(self.chain_client, "get_task_epoch", None)
         if not callable(reader):
             return None
