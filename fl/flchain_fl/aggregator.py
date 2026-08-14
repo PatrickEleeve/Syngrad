@@ -2018,9 +2018,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             # exceeds the gRPC message limit for large models. Clamp it to a
             # bounded page so the server never sends an unbounded reply; the
             # client's fetch_global_model pages explicitly.
-            page_size = (
-                DEFAULT_GLOBAL_MODEL_PAGE_SIZE if limit == 0 else int(limit)
-            )
+            requested = DEFAULT_GLOBAL_MODEL_PAGE_SIZE if limit == 0 else int(limit)
+            page_size = min(requested, DEFAULT_GLOBAL_MODEL_PAGE_SIZE)
             end = min(vector_length, offset + page_size)
             return worker_pb2.GlobalModelResponse(
                 rounds_aggregated=int(state["rounds"]),

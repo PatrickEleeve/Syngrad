@@ -1,7 +1,7 @@
 use sc_network::config::MultiaddrWithPeerId;
 use sc_service::{ChainType, GenericChainSpec, Properties};
 use sc_telemetry::TelemetryEndpoints;
-use sp_core::{Pair, ed25519, sr25519};
+use sp_core::{Pair, crypto::DEV_PHRASE, ed25519, sr25519};
 use sp_runtime::{
     MultiSigner,
     traits::{IdentifyAccount, Verify},
@@ -145,7 +145,12 @@ fn is_dev_seed_uri(uri: &str) -> bool {
     }
     // Belt-and-suspenders: a bare well-known dev name is not a valid mnemonic
     // and can only be a misconfiguration.
-    DEV_SEED_NAMES.contains(&uri)
+    if DEV_SEED_NAMES.contains(&uri) {
+        return true;
+    }
+    // Canonical public development mnemonic, with or without a derivation
+    // path (`DEV_PHRASE//Alice`). `Pair::from_string` accepts both.
+    uri == DEV_PHRASE || uri.starts_with(&format!("{DEV_PHRASE}/"))
 }
 
 pub fn development_config() -> Result<ChainSpec, String> {
@@ -537,5 +542,17 @@ mod tests {
             err.contains("invalid testnet seed URI"),
             "unexpected diagnostic: {err}"
         );
+    }
+
+    #[test]
+    fn rejects_canonical_development_mnemonic() {
+        use super::is_dev_seed_uri;
+        use sp_core::crypto::DEV_PHRASE;
+
+        assert!(is_dev_seed_uri(DEV_PHRASE));
+        assert!(is_dev_seed_uri(&format!("{DEV_PHRASE}//Alice")));
+        assert!(is_dev_seed_uri(&format!("{DEV_PHRASE}/1")));
+        assert!(is_dev_seed_uri("//Alice"));
+        assert!(!is_dev_seed_uri(MNEMONIC_A));
     }
 }

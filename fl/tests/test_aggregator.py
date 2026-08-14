@@ -476,6 +476,29 @@ def test_global_model_state_load_rejects_inconsistent_vector(tmp_path):
     assert service._global_model is None
 
 
+def test_get_global_model_clamps_explicit_oversize_limit(monkeypatch):
+    import flchain_fl.aggregator as agg
+    from flchain_fl.proto import worker_pb2
+
+    monkeypatch.setattr(agg, "DEFAULT_GLOBAL_MODEL_PAGE_SIZE", 4)
+    service = AggregatorWorkerService(min_steps=1)
+    service._global_model = {
+        "rounds": 2,
+        "vector_length": 10,
+        "delta": [float(i) for i in range(10)],
+    }
+    response = service.GetGlobalModel(
+        worker_pb2.GlobalModelRequest(
+            worker_id="worker-a",
+            task_id=1,
+            offset=0,
+            limit=10,
+        ),
+        _FakeContext(),
+    )
+    assert list(response.accumulated_delta) == [0.0, 1.0, 2.0, 3.0]
+
+
 def test_global_model_state_disabled_without_state_file():
     service = AggregatorWorkerService()
     service._global_model = {"rounds": 1, "vector_length": 1, "delta": [1.0]}

@@ -931,9 +931,10 @@ class AggregatorClient:
         MED-12: ``limit=0`` is clamped to a bounded page size instead of
         returning the whole vector, so a single call can never exceed the gRPC
         message limit. Use :meth:`fetch_global_model` to page the full vector."""
-        page_limit = (
+        requested = (
             DEFAULT_GLOBAL_MODEL_PAGE_SIZE if limit is None or int(limit) <= 0 else int(limit)
         )
+        page_limit = min(requested, DEFAULT_GLOBAL_MODEL_PAGE_SIZE)
         request = worker_pb2.GlobalModelRequest(
             worker_id=worker_id,
             task_id=task_id,
