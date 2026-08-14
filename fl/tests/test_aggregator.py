@@ -700,14 +700,39 @@ def test_masking_peers_scoped_to_shard_group(monkeypatch):
 def test_abandoned_tombstone_clears_when_a_new_attempt_opens():
     service = AggregatorWorkerService(min_steps=1)
     key = (7, 3)
+    other = (8, 3)
     with service._lock:
         service._abandon_round_locked(key, 3, {"worker-0": object()})
         assert service._v2_round_results[key]["abandoned"] is True
+        # Leftover from the abandoned attempt (or an in-flight retry): a
+        # new seed would otherwise collide with these records.
+        service._sketch_openings_by_round[key] = {"worker-0": {"opening_bytes": b"old"}}
+        service._submissions_by_round[key] = {"worker-0": {"epoch": 3}}
+        service._sketch_openings_by_round[other] = {"other": {"opening_bytes": b"keep"}}
     # Same attempt: tombstone stays (no receipt-context change).
     service.set_receipt_context(7, round_id=1, attempt=1)
     with service._lock:
         assert service._v2_round_results[key]["abandoned"] is True
+        assert key in service._sketch_openings_by_round
     # crank_round opened a new attempt: workers may upload again.
     service.set_receipt_context(7, round_id=1, attempt=2)
     with service._lock:
         assert key not in service._v2_round_results
+        assert key not in service._sketch_openings_by_round
+        assert key not in service._submissions_by_round
+        assert other in service._sketch_openings_by_round
+
+
+def test_drop_non_revealers_resets_the_reveal_window():
+    service = AggregatorWorkerService(min_steps=1, v2_round_deadline_seconds=0.0)
+    key = (1, 1)
+    service._v2_survivors_by_round[key] = {"a", "b"}
+    service._v2_dropped_by_round[key] = {"c"}
+    service._v2_stream_hashes_by_round[key] = {"a": {"b": b"h", "c": b"h"}}
+    service._v2_unmask_streams_by_round[key] = {("a", "c"): b"stream"}
+    service._workers_by_epoch[1] = {}
+    service._v2_reveal_phase_at[key] = 1.0
+    service._maybe_drop_non_revealers_locked(key)
+    assert "b" in service._v2_dropped_by_round[key]
+    assert "a" in service._v2_survivors_by_round[key]
+    assert service._v2_reveal_phase_at[key] > 1.0

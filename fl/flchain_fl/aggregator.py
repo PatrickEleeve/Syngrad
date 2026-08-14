@@ -1464,10 +1464,35 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._v2_reveal_phase_at[key] = time.monotonic()
 
     def _clear_abandoned_results_locked(self, task_id: int) -> None:
-        """Drop abort tombstones for ``task_id`` so a later attempt can run."""
+        """Drop abort tombstones and leftover attempt-scoped state for ``task_id``.
+
+        A new on-chain attempt regenerates the shared seed, so retained
+        openings/submissions from the abandoned attempt collide with the
+        retry and ``SubmitSketchOpening`` returns ``ALREADY_EXISTS``
+        (Codex P1).
+        """
+        task_id = int(task_id)
         for result_key, record in list(self._v2_round_results.items()):
-            if result_key[0] == int(task_id) and record.get("abandoned"):
+            if result_key[0] == task_id and record.get("abandoned"):
                 self._v2_round_results.pop(result_key, None)
+        for state in (
+            self._chunks_by_round,
+            self._submissions_by_round,
+            self._sketch_openings_by_round,
+            self._unmask_commitments_by_round,
+            self._unmask_shares_by_round,
+            self._round_seed_by_round,
+            self._v2_first_chunk_at,
+            self._v2_seed_fixed_at,
+            self._v2_reveal_phase_at,
+            self._v2_survivors_by_round,
+            self._v2_dropped_by_round,
+            self._v2_stream_hashes_by_round,
+            self._v2_unmask_streams_by_round,
+            self._pending_finalize,
+        ):
+            for key in [round_key for round_key in state if round_key[0] == task_id]:
+                state.pop(key, None)
 
     def _abandon_round_locked(self, key: tuple[int, int], epoch: int, workers: dict) -> None:
         """Hard-abort a round that can never reach quorum (LOW-17).
@@ -1489,6 +1514,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         }
         for state in (
             self._chunks_by_round,
+            self._submissions_by_round,
+            self._sketch_openings_by_round,
+            self._unmask_commitments_by_round,
+            self._unmask_shares_by_round,
             self._round_seed_by_round,
             self._v2_first_chunk_at,
             self._v2_seed_fixed_at,
@@ -1729,8 +1758,15 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._abandon_round_locked(key, epoch, workers)
             self._ops_report.increment("rounds_abandoned_below_quorum")
             return
+        previous_dropped = set(dropped)
         self._v2_survivors_by_round[key] = remaining
-        self._v2_dropped_by_round[key] = dropped | (survivors - remaining)
+        self._v2_dropped_by_round[key] = previous_dropped | (survivors - remaining)
+        # New dropouts create extra unmask obligations for remaining
+        # survivors; restart the reveal window so the next tick does not
+        # immediately cascade-drop them (Codex P1).
+        self._note_reveal_phase_locked(
+            key, reset=self._v2_dropped_by_round[key] != previous_dropped
+        )
 
     def _maybe_finalize_v2_round_locked(self, key: tuple[int, int], context) -> None:
         """Collect the finalize snapshot once the seed is fixed, every
