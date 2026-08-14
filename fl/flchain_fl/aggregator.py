@@ -580,6 +580,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._sketch_openings_by_round: dict[tuple[int, int], dict[str, dict[str, Any]]] = {}
         self._public_keys_by_epoch: dict[int, dict[str, bytes]] = {}
         self._unmask_commitments_by_round: dict[tuple[int, int], dict[str, dict[str, bytes]]] = {}
+        # First accepted DH submission freezes the epoch's masking cohort so
+        # a later registrant cannot expand pairwise masks (Codex P1).
+        self._frozen_mask_cohort_by_epoch: dict[int, set[str]] = {}
         self._unmask_shares_by_round: dict[tuple[int, int], dict[str, dict[str, int]]] = {}
         # V2 closed loop: delayed shared sketch seed per round, and the running
         # global model state per task (accumulated mean delta over rounds).
@@ -1072,7 +1075,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"peer DH key shares are missing: {', '.join(missing_peer_keys)}",
                     )
-                expected_commitment_peers = set(group)
+                frozen = self._frozen_mask_cohort_by_epoch.get(int(request.epoch))
+                if frozen is None:
+                    expected_commitment_peers = set(group)
+                else:
+                    if request.worker_id not in frozen:
+                        context.abort(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            "masking cohort is frozen; worker is not in this round",
+                        )
+                    expected_commitment_peers = set(frozen) - {request.worker_id}
                 submitted_commitment_peers = set(request.unmask_commitments)
                 missing_commitments = sorted(expected_commitment_peers - submitted_commitment_peers)
                 unexpected_commitments = sorted(submitted_commitment_peers - expected_commitment_peers)
@@ -1147,6 +1159,12 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "verified": True,
             }
             if self._secure_agg_protocol == "dh":
+                live_workers = self._workers_by_epoch.get(request.epoch, {})
+                self._frozen_mask_cohort_by_epoch.setdefault(
+                    int(request.epoch),
+                    set(self._group_peers_locked(live_workers, request.worker_id))
+                    | {request.worker_id},
+                )
                 commitments = self._unmask_commitments_by_round.setdefault(key, {})
                 commitments[request.worker_id] = {
                     peer_id: bytes(commitment)
@@ -2451,6 +2469,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             # and therefore only ever masks against — its own shard group's
             # keys, so each group's pairwise masks cancel independently.
             group = set(self._group_peers_locked(workers, request.worker_id))
+            frozen = self._frozen_mask_cohort_by_epoch.get(int(request.epoch))
+            if frozen is not None:
+                group = {worker_id for worker_id in group if worker_id in frozen}
             peer_keys = {
                 worker_id: public_key
                 for worker_id, public_key in keys.items()
@@ -2703,6 +2724,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._workers_by_epoch.pop(epoch, None)
         for epoch in [epoch for epoch in self._public_keys_by_epoch if epoch <= cutoff]:
             self._public_keys_by_epoch.pop(epoch, None)
+        for epoch in [epoch for epoch in self._frozen_mask_cohort_by_epoch if epoch <= cutoff]:
+            self._frozen_mask_cohort_by_epoch.pop(epoch, None)
         for round_key in [key for key in self._unmask_shares_by_round if key[1] <= cutoff]:
             self._unmask_shares_by_round.pop(round_key, None)
         for round_key in [key for key in self._unmask_commitments_by_round if key[1] <= cutoff]:

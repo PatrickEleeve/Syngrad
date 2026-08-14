@@ -810,7 +810,7 @@ fn slash_history_migration_is_batched_across_blocks() {
             let history = Rewards::slash_history(account);
             assert_eq!(history.len(), 1);
             assert_eq!(history[0].epoch, 3);
-            assert_eq!(history[0].chain_epoch, 0);
+            assert_eq!(history[0].chain_epoch, u32::MAX);
             assert_eq!(history[0].amount, 10);
         }
         assert_eq!(<Rewards as Hooks<u64>>::on_initialize(3), Weight::zero());
@@ -852,9 +852,54 @@ fn slash_migrates_legacy_history_on_access() {
         let history = Rewards::slash_history(7);
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].epoch, 3);
-        assert_eq!(history[0].chain_epoch, 0);
+        assert_eq!(history[0].chain_epoch, u32::MAX);
         assert_eq!(history[0].amount, 10);
         assert_eq!(history[1].epoch, 4);
+    });
+}
+
+#[test]
+fn legacy_slash_records_do_not_escalate_in_the_genesis_window() {
+    // Codex P1: chain_epoch=0 is still inside the 10-epoch window at
+    // genesis. Migrated records must use a sentinel that recent_slash
+    // ignores, so the first post-upgrade offence is not max-escalated.
+    new_test_ext().execute_with(|| {
+        use codec::Encode;
+        use frame_support::storage::unhashed;
+        use frame_support::traits::StorageVersion;
+
+        StorageVersion::new(0).put::<Rewards>();
+        set_chain_epoch(0);
+        let old: BoundedVec<crate::LegacySlashRecord, ConstU32<4>> =
+            BoundedVec::try_from(vec![crate::LegacySlashRecord {
+                reason: SlashReason::AuditFailure,
+                amount: 10,
+                applied_bps: 1_000,
+                epoch: 3,
+            }])
+            .expect("one record fits");
+        unhashed::put_raw(
+            &crate::SlashHistory::<Test>::hashed_key_for(7u64),
+            &old.encode(),
+        );
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 8, 10_000));
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            8,
+            SlashReason::AuditFailure,
+            4,
+        ));
+        let baseline = Rewards::slash_history(8)[0].applied_bps;
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            4,
+        ));
+        let history = Rewards::slash_history(7);
+        assert_eq!(history[0].chain_epoch, u32::MAX);
+        assert_eq!(history[1].applied_bps, baseline);
     });
 }
 

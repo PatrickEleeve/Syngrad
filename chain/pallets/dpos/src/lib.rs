@@ -713,6 +713,7 @@ pub mod pallet {
             let mut examined = 0u32;
             let mut cursor: Option<T::AccountId> = None;
             let mut more = false;
+            let mut doomed: Vec<(T::AccountId, Delegation<T::AccountId>)> = Vec::new();
             for (delegator, delegation) in iter {
                 if examined >= max {
                     more = true;
@@ -720,9 +721,11 @@ pub mod pallet {
                 }
                 examined += 1;
                 cursor = Some(delegator.clone());
-                if &delegation.delegate_id != removed {
-                    continue;
+                if &delegation.delegate_id == removed {
+                    doomed.push((delegator, delegation));
                 }
+            }
+            for (delegator, delegation) in doomed {
                 Delegations::<T>::remove(&delegator);
                 DelegatedStake::<T>::mutate(removed, |total| {
                     *total = total.saturating_sub(delegation.amount);

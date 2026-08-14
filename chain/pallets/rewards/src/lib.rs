@@ -812,6 +812,10 @@ pub mod pallet {
     /// A worker's escalation resets after a clean period instead of climbing
     /// to the 80% cap and staying there forever.
     const SLASH_ESCALATION_WINDOW_EPOCHS: u32 = 10;
+    /// Sentinel for pre-v1 slash records whose chain epoch is unknown.
+    /// `recent_slash_offences` excludes it so a genesis-window upgrade
+    /// cannot treat the entire retained history as "recent" (Codex P1).
+    pub(crate) const LEGACY_SLASH_CHAIN_EPOCH: u32 = u32::MAX;
 
     impl<T: Config> Pallet<T> {
         fn convert_legacy_slash_history(
@@ -824,10 +828,7 @@ pub mod pallet {
                         amount: record.amount,
                         applied_bps: record.applied_bps,
                         epoch: record.epoch,
-                        // Unknown at upgrade time; 0 ages out of the
-                        // window instead of treating every historical
-                        // slash as "now".
-                        chain_epoch: 0,
+                        chain_epoch: LEGACY_SLASH_CHAIN_EPOCH,
                     })
                     .collect(),
             )
@@ -954,8 +955,9 @@ pub mod pallet {
             Self::slash_history(account)
                 .iter()
                 .filter(|record| {
-                    now_chain_epoch.saturating_sub(record.chain_epoch)
-                        <= SLASH_ESCALATION_WINDOW_EPOCHS
+                    record.chain_epoch != LEGACY_SLASH_CHAIN_EPOCH
+                        && now_chain_epoch.saturating_sub(record.chain_epoch)
+                            <= SLASH_ESCALATION_WINDOW_EPOCHS
                 })
                 .count() as u32
         }
