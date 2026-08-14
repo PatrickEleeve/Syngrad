@@ -2016,6 +2016,18 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
+    def is_epoch_settled(self, epoch: int) -> bool:
+        """True when the rewards pallet has marked ``epoch`` fully settled.
+
+        The settlement driver drains the pallet's GLOBAL ``EpochContributions``
+        map, so a multi-task epoch has more recipients than any single task's
+        commitment list — this query lets the driver keep going until the epoch
+        is actually drained (Codex P1)."""
+        try:
+            return bool(self._query_value("Rewards", "SettledEpochs", [int(epoch)]))
+        except Exception:  # noqa: BLE001 - read-only; assume not settled on error
+            return False
+
     def prune_verified_commitments(self, task_id: int, *, before_epoch: int) -> str:
         """Reclaim verified-commitment buffer slots (signed, retention-gated).
 

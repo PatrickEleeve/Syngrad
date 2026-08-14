@@ -30,10 +30,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .object_store import _SAFE_KEY_RE
+# A cid may be an IPFS CID (``Qm...``) OR a LOCAL digest (``sha256:<hex>``) —
+# the latter is the documented transparent fallback when IPFS support is
+# unavailable. It must stay path-safe (no ``/``, ``\\``, ``..``), but unlike a
+# full object-store key it MAY contain the ``:`` scheme separator (Codex P1).
+_CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._\-]*$")
 
 __all__ = [
     "MANIFEST_VERSION",
@@ -96,9 +101,10 @@ class DAEntry:
         if not isinstance(self.cid, str) or not self.cid:
             raise ValueError("DA entry cid must be a non-empty string")
         # A cid is (re)used as an object-store key by consumers; constrain it
-        # with the same safe-key rule as the stores (LOW-6): no path
-        # separators/traversal (".."), safe charset.
-        if not _SAFE_KEY_RE.fullmatch(self.cid) or ".." in self.cid:
+        # to a path-safe charset (no separators/traversal) BUT allow the ``:``
+        # scheme separator so LOCAL ``sha256:<digest>`` checkpoint IDs survive
+        # (Codex P1).
+        if not _CID_RE.fullmatch(self.cid) or ".." in self.cid:
             raise ValueError(
                 "DA entry cid must be a safe object key (no '..', no path "
                 f"separators): {self.cid!r}"

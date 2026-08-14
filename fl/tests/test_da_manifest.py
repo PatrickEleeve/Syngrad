@@ -72,6 +72,24 @@ def test_roundtrip_from_json():
     assert decoded.entry("transcript").sha256 == "bb" * 32
 
 
+def test_entry_validation_accepts_local_sha256_checkpoint_cid():
+    digest = "ab" * 32
+    entry = DAEntry(
+        kind="checkpoint",
+        cid=f"sha256:{digest}",
+        size=4,
+        sha256=digest,
+    )
+    entry.validate()
+    with pytest.raises(ValueError, match="safe object key"):
+        DAEntry(
+            kind="checkpoint",
+            cid="../escape",
+            size=4,
+            sha256=digest,
+        ).validate()
+
+
 def test_entry_validation_rejects_credential_bearing_replicas():
     entry = DAEntry(
         kind="transcript",
@@ -96,8 +114,8 @@ def test_build_round_manifest_publishes_objects_with_matching_hashes():
         epoch=9,
         transcript_bytes=transcript,
         checkpoint_bytes=checkpoint,
-        # LOW-6: a checkpoint cid is reused as an object-store key, so it must
-        # be a safe key (no ':' / path separators).
+        # Local DA fallback uses ``sha256:<digest>``; colons are allowed in
+        # the cid, path separators / traversal are not (Codex P1).
         checkpoint_cid="bafy-checkpoint-cid",
         replicas=["s3://replica-a"],
     )

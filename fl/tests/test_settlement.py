@@ -13,7 +13,7 @@ CHAIN_BEACON = b"b" * 32
 
 
 class _FakeChain:
-    def __init__(self, pending=None, commitments=None):
+    def __init__(self, pending=None, commitments=None, remaining_by_epoch=None):
         self.pending = pending or []
         self.commitments = commitments or []
         self.resolved = []
@@ -22,6 +22,8 @@ class _FakeChain:
         self.settled = []
         self.pruned = []
         self.pruned_audit_results = []
+        self._remaining_by_epoch = dict(remaining_by_epoch or {})
+        self._settled_epochs: set[int] = set()
 
     def list_pending_audits(self, task_id):
         return [e for e in self.pending if e["task_id"] == task_id]
@@ -50,6 +52,20 @@ class _FakeChain:
 
     def settle_epoch_rewards_batch(self, **kwargs):
         self.settled.append(kwargs)
+        epoch = int(kwargs["epoch"])
+        batch = int(kwargs.get("max_recipients") or 32)
+        if epoch in self._settled_epochs:
+            return
+        if epoch in self._remaining_by_epoch:
+            left = max(0, self._remaining_by_epoch[epoch] - batch)
+            self._remaining_by_epoch[epoch] = left
+            if left == 0:
+                self._settled_epochs.add(epoch)
+        else:
+            self._settled_epochs.add(epoch)
+
+    def is_epoch_settled(self, epoch):
+        return int(epoch) in self._settled_epochs
 
     def prune_verified_commitments(self, task_id, *, before_epoch):
         self.pruned.append((task_id, before_epoch))
@@ -175,3 +191,16 @@ def test_settlement_counts_only_target_epoch_and_prunes_settled():
     assert chain.pruned_audit_results == [(7, 3)]
     assert snapshot.reward_balances["alice"] == 400
     assert snapshot.reputations["alice"] == 8000
+
+
+def test_settlement_keeps_paging_until_global_epoch_is_drained():
+    # This task has one commitment, but the pallet's EpochContributions map
+    # still holds 70 workers from other tasks. Stopping at this task's count
+    # would leave those rewards unvisited (Codex P1).
+    chain = _FakeChain(
+        commitments=[{"worker": "alice", "epoch": 2, "num_samples": 128}],
+        remaining_by_epoch={2: 70},
+    )
+    SettlementDriver(chain).settle(2, task_id=7, max_recipients=32)
+    assert len(chain.settled) == 3
+    assert chain.is_epoch_settled(2)

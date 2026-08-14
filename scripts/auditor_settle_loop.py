@@ -441,9 +441,12 @@ def main() -> None:
                     recorded = driver.record_contributions(TASK_ID, past)
                     driver.settle(past, task_id=TASK_ID)
                     print(f"settled epoch {past} (contributions={recorded})", flush=True)
+                    last_settled = past
                 except Exception:
                     traceback.print_exc()
-                last_settled = past
+                    # Do not advance past a failed / still-open epoch: later
+                    # tasks' recipients would never be revisited (Codex P1).
+                    break
         except Exception:
             traceback.print_exc()
             # A node restart leaves the websocket permanently broken; rebuild

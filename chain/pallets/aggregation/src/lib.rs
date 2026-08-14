@@ -398,14 +398,24 @@ pub mod pallet {
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
         fn on_runtime_upgrade() -> Weight {
             if StorageVersion::get::<Pallet<T>>() < STORAGE_VERSION {
-                // Charge for EVERY key actually cleared: RoundAlignment has no
-                // key-count bound, so the delete work scales with historical
-                // epochs (Codex P1) and must be reported as such.
-                let count = RoundAlignment::<T>::iter().count() as u64;
-                RoundAlignment::<T>::remove_all(None);
+                // Do not use the typed iterator: stored values are still
+                // `(AccountId, i32)` pairs and cannot decode as the new
+                // triples. `clear` deletes raw prefix keys and reports the
+                // actual backend removals for weight (Codex P1).
+                let mut removed = 0u64;
+                let mut maybe_cursor: Option<Vec<u8>> = None;
+                loop {
+                    let result =
+                        RoundAlignment::<T>::clear(u32::MAX, maybe_cursor.as_deref());
+                    removed = removed.saturating_add(u64::from(result.backend));
+                    match result.maybe_cursor {
+                        Some(cursor) => maybe_cursor = Some(cursor),
+                        None => break,
+                    }
+                }
                 STORAGE_VERSION.put::<Pallet<T>>();
                 let per_key = T::DbWeight::get().reads_writes(1, 2).ref_time();
-                Weight::from_parts(per_key.saturating_mul(count).saturating_add(10_000), 0)
+                Weight::from_parts(per_key.saturating_mul(removed).saturating_add(10_000), 0)
             } else {
                 Weight::zero()
             }

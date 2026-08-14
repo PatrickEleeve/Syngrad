@@ -307,6 +307,12 @@ class SettlementDriver:
         }
         return len(workers)
 
+    #: Hard cap on settle batches so a stuck chain cannot loop forever.
+    #: 1024 * default 32 recipients covers an epoch far larger than
+    #: ``MaxActiveTasks`` (10_000) without being derived from one task's
+    #: commitment list (Codex P1).
+    _MAX_SETTLE_BATCHES = 1024
+
     def settle(
         self,
         epoch: int,
@@ -321,22 +327,35 @@ class SettlementDriver:
         ``max_recipients`` workers per call (the pallet removes each settled
         worker's contribution and marks the epoch settled once every entry is
         drained). Drive the WHOLE epoch to completion with a pagination loop
-        instead of settling a single 32-recipient slice; repeated calls are
-        idempotent once the epoch is marked settled, so the loop is bounded by
-        the observed recipient count plus one final call.
+        instead of settling a single 32-recipient slice. The pallet drains the
+        global ``EpochContributions[epoch]`` map, so the loop must continue
+        until ``SettledEpochs`` is set — not until this task's commitments
+        are exhausted (Codex P1).
         """
         batch_size = max(1, int(max_recipients))
-        expected_recipients = self._count_epoch_recipients(epoch, task_id)
-        # ceil(expected / batch) calls drain every contribution: each call
-        # removes up to ``batch`` entries from the pallet's EpochContributions
-        # and the call that drains the last entry also marks the epoch settled.
-        # Repeated calls are idempotent, so an over-budget is harmless while an
-        # under-budget would leave the epoch only partially settled.
-        iterations = max(1, (expected_recipients + batch_size - 1) // batch_size)
-        for _ in range(iterations):
-            self._chain.settle_epoch_rewards_batch(
-                epoch=epoch, max_recipients=batch_size
-            )
+        settled = getattr(self._chain, "is_epoch_settled", None)
+        if callable(settled):
+            for _ in range(self._MAX_SETTLE_BATCHES):
+                if settled(epoch):
+                    break
+                self._chain.settle_epoch_rewards_batch(
+                    epoch=epoch, max_recipients=batch_size
+                )
+            else:
+                raise RuntimeError(
+                    f"epoch {epoch} still unsettled after "
+                    f"{self._MAX_SETTLE_BATCHES} settle batches"
+                )
+        else:
+            # Test fakes without SettledEpochs: bound by this task's observed
+            # recipients. Production SubstrateRPCClient always exposes
+            # ``is_epoch_settled``.
+            expected_recipients = self._count_epoch_recipients(epoch, task_id)
+            iterations = max(1, (expected_recipients + batch_size - 1) // batch_size)
+            for _ in range(iterations):
+                self._chain.settle_epoch_rewards_batch(
+                    epoch=epoch, max_recipients=batch_size
+                )
         if task_id is not None:
             # The settled epoch's slots can be reclaimed; keep the current one.
             # Pruning is retention-gated on-chain (RetentionNotElapsed while

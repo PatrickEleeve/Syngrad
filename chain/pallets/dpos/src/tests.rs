@@ -2,11 +2,11 @@ use crate as flchain_dpos;
 
 use frame_support::{
     assert_noop, assert_ok, construct_runtime, derive_impl,
-    traits::{ConstU32, ConstU128, Currency, ReservableCurrency},
+    traits::{ConstU128, ConstU32, Currency, ReservableCurrency},
 };
 use sp_runtime::BuildStorage;
 
-use crate::{DelegateCandidate, EpochObserver, delegate_for_slot, elect_delegates};
+use crate::{delegate_for_slot, elect_delegates, DelegateCandidate, EpochObserver};
 
 type Block = frame_system::mocking::MockBlock<Test>;
 
@@ -615,4 +615,75 @@ fn tuple_epoch_observer_calls_both() {
     <(ObserverA, ObserverB) as EpochObserver>::on_new_epoch(1);
     assert!(CalledA::get());
     assert!(CalledB::get());
+}
+
+fn register_test_candidate(id: u64) {
+    set_stake(id, 100);
+    assert_ok!(Dpos::register_candidate(
+        RuntimeOrigin::root(),
+        id,
+        100,
+        5_000
+    ));
+}
+
+fn flood_delegators(candidate: u64, start: u64, count: u64) {
+    for offset in 0..count {
+        let delegator = start + offset;
+        set_stake(delegator, 10);
+        assert_ok!(Dpos::delegate(
+            RuntimeOrigin::signed(delegator),
+            candidate,
+            10
+        ));
+    }
+}
+
+#[test]
+fn unregister_rolls_back_when_cleanup_queue_is_full() {
+    new_test_ext().execute_with(|| {
+        // Fill the 4-slot cleanup queue: each candidate has more delegators
+        // than one MaxDelegationsPerCleanup (8) batch can drain.
+        for index in 0..4u64 {
+            let candidate = 100 + index;
+            register_test_candidate(candidate);
+            flood_delegators(candidate, 1_000 + index * 20, 9);
+            assert_ok!(Dpos::unregister_candidate(RuntimeOrigin::root(), candidate));
+        }
+        assert_eq!(Dpos::delegation_cleanup_pending().len(), 4);
+
+        register_test_candidate(200);
+        flood_delegators(200, 2_000, 9);
+        assert_noop!(
+            Dpos::unregister_candidate(RuntimeOrigin::root(), 200),
+            crate::Error::<Test>::CleanupQueueFull
+        );
+        // Transactional: the candidate and its delegations must still be
+        // intact (Codex P2).
+        assert!(Dpos::candidates(200).is_some());
+        assert_eq!(Dpos::candidate_count(), 1);
+        assert_eq!(Dpos::delegated_stake(200), 90);
+    });
+}
+
+#[test]
+fn slash_drains_delegations_when_cleanup_queue_is_full() {
+    new_test_ext().execute_with(|| {
+        for index in 0..4u64 {
+            let candidate = 100 + index;
+            register_test_candidate(candidate);
+            flood_delegators(candidate, 1_000 + index * 20, 9);
+            assert_ok!(Dpos::unregister_candidate(RuntimeOrigin::root(), candidate));
+        }
+
+        register_test_candidate(200);
+        flood_delegators(200, 2_000, 9);
+        Dpos::slash_offender(&200, sp_runtime::Perbill::from_percent(100));
+
+        assert!(Dpos::candidates(200).is_none());
+        assert_eq!(Dpos::delegated_stake(200), 0);
+        for offset in 0..9u64 {
+            assert_eq!(Dpos::delegation_of(2_000 + offset), None);
+        }
+    });
 }
