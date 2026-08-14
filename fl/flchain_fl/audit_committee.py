@@ -344,10 +344,24 @@ class AuditCommitteeVoter:
             )
         except Exception as exc:  # noqa: BLE001
             message = str(exc).lower()
-            if not any(
+            if "duplicateauditvote" in message:
+                # Only a duplicate proves the chain already has this commit.
+                pass
+            elif any(
                 marker in message
-                for marker in ("duplicateauditvote", "auditvoteclosed", "auditnotfound")
+                for marker in ("auditvoteclosed", "auditnotfound")
             ):
+                # Window gone or audit missing: the pallet did NOT insert a
+                # commit. Drop the pending vote so the next pass does not
+                # reveal and abort the rest of the batch (Codex P2).
+                self._pending.pop(key_hex, None)
+                self._save_state()
+                return {
+                    "event": "audit_vote_dropped",
+                    "audit_key": key_hex,
+                    "reason": "commit_window_closed",
+                }
+            else:
                 # Transient RPC/transport error before inclusion: keep the
                 # pending entry UNCOMMITTED so the next pass re-attempts the
                 # commit instead of revealing a vote the chain never saw.

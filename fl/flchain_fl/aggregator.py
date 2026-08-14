@@ -1167,6 +1167,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         key = (int(request.task_id), int(request.epoch))
         with self._lock:
             self._prepare_epoch_locked(request.epoch, context)
+            if key in self._v2_round_results:
+                return worker_pb2.GradientChunkResponse(accepted=True, chunks_received=0)
             workers = self._workers_by_epoch.get(request.epoch, {})
             worker_record = workers.get(request.worker_id)
             if worker_record is None:
@@ -1331,7 +1333,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         two-thirds survivor quorum. Workers cannot learn the seed (and hence
         which coordinates will be opened) before their masked submission is
         complete, which is what makes the sketch audit non-adaptive."""
-        if key in self._round_seed_by_round:
+        if key in self._v2_round_results or key in self._round_seed_by_round:
             return
         _, epoch = key
         workers = self._workers_by_epoch.get(epoch, {})
@@ -1446,10 +1448,19 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
     def _abandon_round_locked(self, key: tuple[int, int], epoch: int, workers: dict) -> None:
         """Hard-abort a round that can never reach quorum (LOW-17).
 
-        Clears the round's V2 state so workers stop polling a doomed round and
-        memory is reclaimed. No ``_v2_round_results`` entry is written — an
-        abandoned round has no anchor — so ``GetRoundAnchor`` keeps answering
-        ``ready=False`` and the epoch advances to the next round naturally."""
+        Writes a terminal tombstone into ``_v2_round_results`` so retries
+        cannot recreate the same (task, epoch) upload state and loop another
+        abort window (Codex P1). GetRoundAnchor stays ``ready=False`` (no
+        fake aggregate); the operator ``crank_round`` advances the on-chain
+        attempt once its deadline elapses.
+        """
+        self._v2_round_results[key] = {
+            "abandoned": True,
+            "task_id": int(key[0]),
+            "epoch": int(epoch),
+            "num_workers": 0,
+            "registered_workers": len(workers),
+        }
         for state in (
             self._chunks_by_round,
             self._round_seed_by_round,
@@ -2212,7 +2223,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
         with self._lock:
             record = self._v2_round_results.get((int(request.task_id), int(request.epoch)))
-        if record is None or "participant_set_hash" not in record:
+        if record is None or record.get("abandoned") or "participant_set_hash" not in record:
             return worker_pb2.RoundAnchorResponse(ready=False)
         return worker_pb2.RoundAnchorResponse(
             ready=True,

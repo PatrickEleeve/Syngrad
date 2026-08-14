@@ -107,22 +107,22 @@ def build_chain() -> SubstrateRPCClient:
                 "OPERATOR_SIGNER_URI (or CHAIN_SIGNER_URI) is required in "
                 "production; refusing to fall back to the well-known dev key"
             )
-        if not sudo_uri:
-            raise RuntimeError(
-                "CHAIN_SUDO_URI is required in production; refusing to fall "
-                "back to the well-known dev key"
-            )
         signer_env = (
             "OPERATOR_SIGNER_URI"
             if os.getenv("OPERATOR_SIGNER_URI")
             else "CHAIN_SIGNER_URI"
         )
         _validate_signer_uri(signer_env, signer_uri)
-        _validate_signer_uri("CHAIN_SUDO_URI", sudo_uri)
+        # Audit voting, settlement, prune, and round cranks are permissionless
+        # signed calls. Do not require the cold Root key in the auditor
+        # container (Codex P1). If an operator optionally sets CHAIN_SUDO_URI,
+        # still reject a well-known dev seed.
+        if sudo_uri:
+            _validate_signer_uri("CHAIN_SUDO_URI", sudo_uri)
     return SubstrateRPCClient(
         RPC_URL,
         signer_uri=signer_uri or "//Alice",
-        sudo_uri=sudo_uri or "//Alice",
+        sudo_uri=sudo_uri,
         auto_seal=False,
     )
 

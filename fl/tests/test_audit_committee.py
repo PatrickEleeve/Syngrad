@@ -248,3 +248,24 @@ def test_an_audit_the_chain_cannot_scope_still_reaches_the_auditor():
     voter.run_once(0)
     assert auditor.calls[0]["steps"] is None
     assert len(chain.commits) == 1
+
+
+def test_closed_audit_commit_is_not_marked_committed():
+    class _ClosedChain(_FakeChain):
+        def commit_audit_vote(self, *args, **kwargs):
+            raise RuntimeError("AuditVoteClosed: vote window elapsed")
+
+    chain = _ClosedChain(committee=[ME.hex()], deadline=100, block=80)
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+        grace_blocks=0,
+    )
+    events = voter.run_once(0)
+    assert events[0]["event"] == "audit_vote_dropped"
+    assert voter._pending == {}
+    # A later pass must not try to reveal (which would abort the batch).
+    later = voter.run_once(0)
+    assert all(e.get("event") != "audit_vote_revealed" for e in later)

@@ -87,26 +87,27 @@ def compute_contribution(worker: Worker, config: IncentiveConfig) -> float:
 def compute_shapley_weights(contributions: dict[str, float]) -> dict[str, float]:
     """Approximate Shapley value from contribution scores.
 
-    Negative contributions (Byzantine degradation) pass through unchanged, so a
-    worker that hurts the model receives a negative weight rather than being
-    clamped to zero.
+    Harmful (negative) contributions get zero reward weight. A negative total
+    would reverse signs and pay the attacker more than the pool (Codex P2).
+    Byzantine workers are penalized by slashing, not by inverted weights.
     """
-    total = sum(contributions.values())
-    if total == 0:
-        n = len(contributions)
-        return {wid: 1.0 / n for wid in contributions}
-    return {wid: c / total for wid, c in contributions.items()}
+    nonnegative = {wid: max(0.0, float(c)) for wid, c in contributions.items()}
+    total = sum(nonnegative.values())
+    if total <= 0:
+        return {wid: 0.0 for wid in contributions}
+    return {wid: c / total for wid, c in nonnegative.items()}
 
 
 def compute_score(worker: Worker, shapley_weight: float, config: IncentiveConfig) -> float:
     """R_i = α·ΔL_i + β·Rep_i + γ·Stake_i (raw score, pre pool-normalization)."""
     rep_norm = worker.reputation / config.max_reputation
     stake_norm = worker.stake / config.initial_stake
-    return (
+    raw = (
         config.alpha * shapley_weight
         + config.beta * rep_norm
         + config.gamma * stake_norm
     )
+    return max(0.0, raw)
 
 
 def detect_and_slash(worker: Worker, config: IncentiveConfig) -> tuple[bool, int]:
