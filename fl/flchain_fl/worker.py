@@ -2556,13 +2556,15 @@ def _submit_v2_data_plane(
     # survivors must reveal extra unmask streams. Keep polling until the
     # round anchor is ready (Codex P1).
     known_dropped = set(dropped_worker_ids)
-    watch_deadline = time.monotonic() + _v2_post_opening_watch_seconds(seed_timeout)
-    while time.monotonic() < watch_deadline:
+    watch_window = _v2_post_opening_watch_seconds(seed_timeout)
+    watch_deadline = time.monotonic() + watch_window
+    while True:
         if on_wait is not None:
             try:
                 on_wait()
             except Exception:  # noqa: BLE001 - retried next iteration
                 pass
+        saw_new_dropouts = False
         try:
             seed_resp = aggregator_client.get_round_sketch_seed(
                 worker_id=worker_id, task_id=task_id, epoch=epoch
@@ -2583,6 +2585,10 @@ def _submit_v2_data_plane(
                     vector_length=len(v2_update["quantized_values"]),
                 )
                 known_dropped |= extra
+                saw_new_dropouts = True
+                # Staged non-revealer drops restart the aggregator reveal
+                # window; refresh so we can unmask the new peers (Codex P1).
+                watch_deadline = _extend_watch_deadline(watch_deadline, watch_window)
         try:
             anchor = aggregator_client.get_round_anchor(
                 worker_id=worker_id, task_id=task_id, epoch=epoch
@@ -2591,7 +2597,17 @@ def _submit_v2_data_plane(
                 return
         except Exception:  # noqa: BLE001
             pass
+        if time.monotonic() >= watch_deadline and not saw_new_dropouts:
+            return
         time.sleep(0.2)
+
+
+def _extend_watch_deadline(
+    deadline: float, window: float, *, now: float | None = None
+) -> float:
+    """Push ``deadline`` to at least ``now + window`` after a new dropout."""
+    stamp = time.monotonic() if now is None else float(now)
+    return max(float(deadline), stamp + float(window))
 
 
 def _v2_post_opening_watch_seconds(seed_timeout: float) -> float:

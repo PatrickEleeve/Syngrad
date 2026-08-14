@@ -5,7 +5,7 @@ import time
 import pytest
 
 from flchain_fl.aggregator import AggregatorWorkerService, SecureAggregator
-from flchain_fl.worker import _v2_post_opening_watch_seconds
+from flchain_fl.worker import _extend_watch_deadline, _v2_post_opening_watch_seconds
 from flchain_fl.ipfs_client import LocalFileStorage
 from flchain_fl.ops_report import OpsReportWriter
 
@@ -49,6 +49,11 @@ def test_post_opening_watch_covers_host_deadline_and_abort_cap(monkeypatch):
     assert _v2_post_opening_watch_seconds(60) == 600.0
     monkeypatch.setenv("AGGREGATOR_ROUND_ABORT_SECONDS", "0")
     assert _v2_post_opening_watch_seconds(60) == 120.0
+
+
+def test_watch_deadline_refreshes_after_a_new_dropout():
+    assert _extend_watch_deadline(10.0, 5.0, now=12.0) == 17.0
+    assert _extend_watch_deadline(20.0, 5.0, now=12.0) == 20.0
 
 
 def test_drop_non_openers_resets_the_reveal_window():

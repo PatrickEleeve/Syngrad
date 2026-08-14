@@ -3634,7 +3634,10 @@ fn alignment_migration_preserves_new_format_entries() {
             crate::RoundAlignment::<Test>::get(1u64, 1u32).into_inner(),
             vec![(0, 7u64, 1_000)]
         );
-        assert!(crate::RoundAlignment::<Test>::get(2u64, 2u32).is_empty());
+        assert_eq!(
+            crate::RoundAlignment::<Test>::get(2u64, 2u32).into_inner(),
+            vec![(0, 9u64, -1)]
+        );
     });
 }
 

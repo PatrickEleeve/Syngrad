@@ -1618,21 +1618,22 @@ pub mod pallet {
 
     impl<T: Config> Pallet<T> {
         /// Visit at most [`ALIGNMENT_MIGRATE_LIMIT`] `RoundAlignment` keys
-        /// per block. Legacy `(AccountId, i32)` values cannot decode as the
-        /// new triples and are deleted; already-migrated triples are kept
-        /// so a live round that writes alignment mid-upgrade is not wiped
+        /// per block. Legacy `(AccountId, i32)` pairs are rewritten as
+        /// shard-0 triples so unpaid scores survive the upgrade; already
+        /// migrated triples are kept. Only undecodable values are deleted
         /// (Codex P1).
         pub(crate) fn migrate_round_alignment_batch() -> Weight {
             if StorageVersion::get::<Pallet<T>>() >= STORAGE_VERSION {
                 return Weight::zero();
             }
+            use codec::Decode;
             use frame_support::storage::StoragePrefixedMap;
             let prefix = RoundAlignment::<T>::final_prefix();
             let mut previous: Vec<u8> = RoundAlignmentMigrateCursor::<T>::get()
                 .map(|cursor| cursor.into_inner())
                 .unwrap_or_else(|| prefix.to_vec());
             let mut visited = 0u32;
-            let mut removed = 0u32;
+            let mut writes = 0u32;
             let mut reads = 2u64;
             let mut finished = false;
             while visited < ALIGNMENT_MIGRATE_LIMIT {
@@ -1640,19 +1641,37 @@ pub mod pallet {
                     Some(next) if next.starts_with(&prefix) => {
                         visited = visited.saturating_add(1);
                         reads = reads.saturating_add(1);
-                        let already_new = frame_support::storage::unhashed::get_raw(&next)
-                            .map(|raw| {
-                                reads = reads.saturating_add(1);
-                                BoundedVec::<
-                                    (ShardIndex, T::AccountId, i32),
+                        if let Some(raw) = frame_support::storage::unhashed::get_raw(&next) {
+                            reads = reads.saturating_add(1);
+                            let already_new = BoundedVec::<
+                                (ShardIndex, T::AccountId, i32),
+                                T::MaxAlignmentEntriesPerEpoch,
+                            >::decode(&mut &raw[..])
+                            .is_ok();
+                            if !already_new {
+                                if let Ok(legacy) = BoundedVec::<
+                                    (T::AccountId, i32),
                                     T::MaxAlignmentEntriesPerEpoch,
-                                >::decode(&mut &raw[..])
-                                .is_ok()
-                            })
-                            .unwrap_or(false);
-                        if !already_new {
-                            frame_support::storage::unhashed::kill(&next);
-                            removed = removed.saturating_add(1);
+                                >::decode(
+                                    &mut &raw[..]
+                                ) {
+                                    let migrated = BoundedVec::<
+                                        (ShardIndex, T::AccountId, i32),
+                                        T::MaxAlignmentEntriesPerEpoch,
+                                    >::truncate_from(
+                                        legacy
+                                            .into_inner()
+                                            .into_iter()
+                                            .map(|(account, score)| (0, account, score))
+                                            .collect::<Vec<_>>(),
+                                    );
+                                    frame_support::storage::unhashed::put(&next, &migrated);
+                                    writes = writes.saturating_add(1);
+                                } else {
+                                    frame_support::storage::unhashed::kill(&next);
+                                    writes = writes.saturating_add(1);
+                                }
+                            }
                         }
                         previous = next;
                     }
@@ -1669,7 +1688,7 @@ pub mod pallet {
                 RoundAlignmentMigrateCursor::<T>::put(cursor);
             }
             T::DbWeight::get()
-                .reads_writes(reads, u64::from(removed).saturating_add(2))
+                .reads_writes(reads, u64::from(writes).saturating_add(2))
                 .saturating_add(Weight::from_parts(10_000, 0))
         }
 
