@@ -5,6 +5,7 @@ import time
 import pytest
 
 from flchain_fl.aggregator import AggregatorWorkerService, SecureAggregator
+from flchain_fl.worker import _v2_post_opening_watch_seconds
 from flchain_fl.ipfs_client import LocalFileStorage
 from flchain_fl.ops_report import OpsReportWriter
 
@@ -40,6 +41,14 @@ def test_pending_finalize_is_restored_when_aggregation_raises():
     with pytest.raises(RuntimeError, match="persist failed"):
         AggregatorWorkerService._run_pending_finalize(stub, (0, 1), None)
     assert stub._pending_finalize[(0, 1)]["round_seed"] == b"s"
+
+
+def test_post_opening_watch_covers_host_deadline_and_abort_cap(monkeypatch):
+    monkeypatch.setenv("AGGREGATOR_V2_ROUND_DEADLINE_SECONDS", "120")
+    monkeypatch.setenv("AGGREGATOR_ROUND_ABORT_SECONDS", "600")
+    assert _v2_post_opening_watch_seconds(60) == 600.0
+    monkeypatch.setenv("AGGREGATOR_ROUND_ABORT_SECONDS", "0")
+    assert _v2_post_opening_watch_seconds(60) == 120.0
 
 
 def test_drop_non_openers_resets_the_reveal_window():

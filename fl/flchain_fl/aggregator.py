@@ -43,6 +43,13 @@ else:  # pragma: no cover - import guard for environments without grpcio
     worker_pb2_grpc = None
 
 
+class _LivenessContext:
+    """Stand-in gRPC context for lock-free finalize from the liveness poller."""
+
+    def abort(self, code, details):  # noqa: ARG002
+        raise RuntimeError(str(details))
+
+
 MAX_WORKER_ID_LEN = 128
 MAX_WORKERS_PER_EPOCH = int(os.getenv("AGGREGATOR_MAX_WORKERS_PER_EPOCH", "1024"))
 MAX_SUBMISSIONS_PER_ROUND = int(os.getenv("AGGREGATOR_MAX_SUBMISSIONS_PER_ROUND", "1024"))
@@ -1593,22 +1600,46 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             key, reset=self._v2_dropped_by_round[key] != previous_dropped
         )
 
-    def _tick_live_rounds_locked(self) -> None:
+    def _tick_live_rounds_locked(self) -> list[tuple[int, int]]:
         """Apply seed-fix / opening / reveal timeouts without a caller key.
 
         Survivors stop making data-plane RPCs after they open, so a missing
         opener would never be dropped if we only ticked on their requests
-        (Codex P1)."""
+        (Codex P1). Returns keys whose finalize snapshot is ready."""
         live = (
             set(self._chunks_by_round)
             | set(self._round_seed_by_round)
             | set(self._v2_seed_fixed_at)
         )
         live -= {key for key, record in self._v2_round_results.items()}
+        pending: list[tuple[int, int]] = []
         for key in list(live):
             self._maybe_fix_round_seed_locked(key)
             self._maybe_drop_non_openers_locked(key)
             self._maybe_drop_non_revealers_locked(key)
+            self._maybe_finalize_v2_round_locked(key, None)
+            if key in self._pending_finalize:
+                pending.append(key)
+        return pending
+
+    def _run_ticked_finalizes(self, pending: list[tuple[int, int]]) -> None:
+        """Run finalize snapshots collected by a liveness tick (lock-free)."""
+        context = _LivenessContext()
+        for key in pending:
+            try:
+                self._run_pending_finalize(key, context)
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    json.dumps(
+                        {
+                            "event": "aggregator_liveness_finalize_error",
+                            "task_id": int(key[0]),
+                            "epoch": int(key[1]),
+                            "error": str(exc)[:200],
+                        }
+                    ),
+                    flush=True,
+                )
 
     def start_liveness_poller(self, interval: float = 0.1) -> None:
         if self._liveness_thread is not None:
@@ -1621,7 +1652,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             while not self._liveness_stop.wait(interval):
                 try:
                     with self._lock:
-                        self._tick_live_rounds_locked()
+                        pending = self._tick_live_rounds_locked()
+                    self._run_ticked_finalizes(pending)
                 except Exception as exc:  # noqa: BLE001
                     print(
                         json.dumps(
@@ -1797,10 +1829,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             workers = self._workers_by_epoch.get(int(request.epoch), {})
             if request.worker_id not in workers:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, "worker is not registered for epoch")
-            # Drive opening/reveal timeouts for every live round, not just
-            # this caller's key — survivors stop RPCing after they open
-            # (Codex P1).
-            self._tick_live_rounds_locked()
+            pending = self._tick_live_rounds_locked()
+        self._run_ticked_finalizes(pending)
+        with self._lock:
             seed = self._round_seed_by_round.get(key)
             if seed is None:
                 result = self._v2_round_results.get(key)
@@ -2323,7 +2354,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
         _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
         with self._lock:
-            self._tick_live_rounds_locked()
+            pending = self._tick_live_rounds_locked()
+        self._run_ticked_finalizes(pending)
+        with self._lock:
             record = self._v2_round_results.get((int(request.task_id), int(request.epoch)))
         if record is None or record.get("abandoned") or "participant_set_hash" not in record:
             return worker_pb2.RoundAnchorResponse(ready=False)

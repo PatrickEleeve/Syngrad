@@ -2556,7 +2556,7 @@ def _submit_v2_data_plane(
     # survivors must reveal extra unmask streams. Keep polling until the
     # round anchor is ready (Codex P1).
     known_dropped = set(dropped_worker_ids)
-    watch_deadline = time.monotonic() + max(float(seed_timeout), 60.0)
+    watch_deadline = time.monotonic() + _v2_post_opening_watch_seconds(seed_timeout)
     while time.monotonic() < watch_deadline:
         if on_wait is not None:
             try:
@@ -2592,6 +2592,26 @@ def _submit_v2_data_plane(
         except Exception:  # noqa: BLE001
             pass
         time.sleep(0.2)
+
+
+def _v2_post_opening_watch_seconds(seed_timeout: float) -> float:
+    """How long to keep polling after we open.
+
+    Must cover the aggregator's opening/reveal deadline (host compose
+    ships 120s) and the abort cap, not just the 60s seed wait
+    (Codex P1).
+    """
+    watch = max(float(seed_timeout), 60.0)
+    for name, default in (
+        ("AGGREGATOR_V2_ROUND_DEADLINE_SECONDS", "0"),
+        ("AGGREGATOR_ROUND_ABORT_SECONDS", "600"),
+    ):
+        raw = os.getenv(name, default) or default
+        try:
+            watch = max(watch, float(raw))
+        except ValueError:
+            continue
+    return watch
 
 
 def _resolve_min_local_steps(chain_client, configured_steps: int) -> int:
