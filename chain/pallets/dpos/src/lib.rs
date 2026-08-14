@@ -190,6 +190,16 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// Slash leftovers that could not join [`DelegationCleanupPending`]
+    /// because the bounded queue was full. The offence path still does only
+    /// one `MaxDelegationsPerCleanup` batch; this map is the durable remainder
+    /// and is drained one candidate-batch per `crank_delegation_cleanup`
+    /// (Codex P1 — do not inline-drain the whole map in the slash).
+    #[pallet::storage]
+    #[pallet::getter(fn delegation_cleanup_overflow)]
+    pub type DelegationCleanupOverflow<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, Option<T::AccountId>>;
+
     #[pallet::storage]
     #[pallet::getter(fn election_round)]
     pub type ElectionRound<T: Config> = StorageValue<_, u32, ValueQuery>;
@@ -295,6 +305,10 @@ pub mod pallet {
         /// candidate with leftover delegations cannot be queued for cleanup —
         /// refuse the removal rather than orphan its delegators.
         CleanupQueueFull,
+        /// A previous unregister/slash still has leftover delegations queued
+        /// or in the slash overflow map. Re-registering would inherit that
+        /// stale `DelegatedStake`.
+        CleanupInProgress,
         /// No matured unbonding chunks to withdraw.
         NothingToWithdraw,
     }
@@ -388,6 +402,10 @@ pub mod pallet {
             let existing = Candidates::<T>::get(&who);
             let is_new = !Candidates::<T>::contains_key(&who);
             if is_new {
+                ensure!(
+                    !Self::has_pending_cleanup(&who),
+                    Error::<T>::CleanupInProgress
+                );
                 let candidate_count = CandidateCount::<T>::get();
                 ensure!(
                     candidate_count < T::MaxCandidates::get(),
@@ -503,6 +521,12 @@ pub mod pallet {
             // Process the queue head; if it still has leftovers it re-queues
             // itself, so multiple candidates awaiting cleanup are drained one
             // per call.
+            // Slash overflow first: those leftovers have no queue slot and
+            // must not wait behind voluntary unregisters (Codex P1).
+            if let Some((who, cursor)) = DelegationCleanupOverflow::<T>::iter().next() {
+                let _ = Self::continue_cleanup(&who, cursor, true);
+                return Ok(());
+            }
             let queue = DelegationCleanupPending::<T>::get();
             if let Some((first, _)) = queue.first().cloned() {
                 let _ = Self::clear_delegations_for(&first);
@@ -675,7 +699,7 @@ pub mod pallet {
         ) -> (bool, Option<T::AccountId>) {
             let max = T::MaxDelegationsPerCleanup::get();
             let iter = match &resume {
-                Some(last) => Delegations::<T>::iter_from(Self::delegation_raw_key(last)),
+                Some(last) => Delegations::<T>::iter_from_key(last),
                 None => Delegations::<T>::iter(),
             };
             let mut examined = 0u32;
@@ -700,54 +724,68 @@ pub mod pallet {
             (more, cursor)
         }
 
+        fn queued_cleanup_cursor(removed: &T::AccountId) -> Option<T::AccountId> {
+            DelegationCleanupPending::<T>::get()
+                .iter()
+                .find(|(candidate, _)| candidate == removed)
+                .and_then(|(_, cursor)| cursor.clone())
+        }
+
+        fn has_pending_cleanup(who: &T::AccountId) -> bool {
+            DelegationCleanupPending::<T>::get()
+                .iter()
+                .any(|(candidate, _)| candidate == who)
+                || DelegationCleanupOverflow::<T>::contains_key(who)
+        }
+
+        fn finish_cleanup(removed: &T::AccountId) {
+            DelegatedStake::<T>::remove(removed);
+            Self::clear_cleanup_pending(removed);
+            DelegationCleanupOverflow::<T>::remove(removed);
+        }
+
+        /// Advance one bounded batch. `overflow_ok` persists leftovers to
+        /// [`DelegationCleanupOverflow`] instead of returning `CleanupQueueFull`
+        /// (slash path: the candidate is already gone).
+        fn continue_cleanup(
+            removed: &T::AccountId,
+            resume: Option<T::AccountId>,
+            overflow_ok: bool,
+        ) -> DispatchResult {
+            let (more, cursor) = Self::clear_delegations_batch(removed, resume);
+            if !more {
+                Self::finish_cleanup(removed);
+                return Ok(());
+            }
+            if Self::upsert_cleanup_pending(removed, cursor.clone()).is_ok() {
+                DelegationCleanupOverflow::<T>::remove(removed);
+                return Ok(());
+            }
+            if overflow_ok {
+                DelegationCleanupOverflow::<T>::insert(removed, cursor);
+                return Ok(());
+            }
+            Err(Error::<T>::CleanupQueueFull.into())
+        }
+
         /// Queue-bounded cleanup for a candidate leaving candidacy. Returns
         /// `Err(CleanupQueueFull)` when leftovers can't be queued (the caller
         /// must then roll back via `#[transactional]`); the permissionless
         /// `crank_delegation_cleanup` finishes queued leftovers.
         fn clear_delegations_for(removed: &T::AccountId) -> DispatchResult {
-            let resume = DelegationCleanupPending::<T>::get()
-                .iter()
-                .find(|(candidate, _)| candidate == removed)
-                .and_then(|(_, cursor)| cursor.clone());
-            let (more, cursor) = Self::clear_delegations_batch(removed, resume);
-            if more {
-                Self::upsert_cleanup_pending(removed, cursor)
-            } else {
-                Self::clear_cleanup_pending(removed);
-                Ok(())
-            }
+            let resume = Self::queued_cleanup_cursor(removed);
+            Self::continue_cleanup(removed, resume, false)
         }
 
-        /// Drain EVERY remaining delegation to `removed` in this call. Last
-        /// resort for the slash path when the bounded cleanup queue is full:
-        /// the candidate is already gone, so leftovers must not be orphaned
-        /// (Codex P2).
-        fn drain_delegations(removed: &T::AccountId) {
-            let mut resume = None;
-            loop {
-                let (more, cursor) = Self::clear_delegations_batch(removed, resume);
-                if !more {
-                    Self::clear_cleanup_pending(removed);
-                    break;
-                }
-                resume = cursor;
-            }
-        }
-
-        /// Slash eviction: prefer the bounded cleanup queue (same as
-        /// unregister). Only drain in-place when leftovers cannot be queued,
-        /// so the common path stays weight-bounded.
-        fn clear_or_drain_delegations(removed: &T::AccountId) {
-            if Self::clear_delegations_for(removed).is_err() {
-                Self::drain_delegations(removed);
-            }
-        }
-
-        /// Raw `Blake2_128Concat` storage key for a delegator — the resume
-        /// point passed to `Delegations::iter_from`.
-        fn delegation_raw_key(account: &T::AccountId) -> Vec<u8> {
-            use frame_support::Hashable as _;
-            account.blake2_128_concat()
+        /// Slash eviction: one bounded batch, then the regular queue if there
+        /// is room, otherwise the durable overflow map. Never scans the whole
+        /// `Delegations` map in this call (Codex P1).
+        fn clear_delegations_for_slash(removed: &T::AccountId) {
+            let resume = match DelegationCleanupOverflow::<T>::get(removed) {
+                Some(cursor) => cursor,
+                None => Self::queued_cleanup_cursor(removed),
+            };
+            let _ = Self::continue_cleanup(removed, resume, true);
         }
 
         fn upsert_cleanup_pending(
@@ -895,9 +933,9 @@ pub mod pallet {
                 CandidateCount::<T>::mutate(|count| *count = count.saturating_sub(1));
                 let _ = Self::queue_unbond(offender, candidate.stake);
                 // The slash has already applied and the candidate is gone.
-                // Queue leftovers for the permissionless crank; if the queue
-                // is full, drain the rest here so they cannot orphan (Codex P2).
-                Self::clear_or_drain_delegations(offender);
+                // One bounded batch now; leftovers go to the queue or the
+                // durable overflow map for `crank_delegation_cleanup` (Codex P1).
+                Self::clear_delegations_for_slash(offender);
                 Self::deposit_event(Event::CandidateRemoved {
                     account: offender.clone(),
                 });

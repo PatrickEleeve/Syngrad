@@ -1,14 +1,15 @@
 use crate as flchain_task_registry;
 
 use frame_support::{
-    BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl,
-    traits::{ConstU16, ConstU32, ConstU128},
+    assert_noop, assert_ok, construct_runtime, derive_impl,
+    traits::{ConstU128, ConstU16, ConstU32},
+    BoundedVec,
 };
 use sp_runtime::BuildStorage;
 
 use crate::{
-    CreateTaskParams, ModelSpec, PrivacyTier, SketchConfig, TaskStatus, TrainingTask,
-    VerificationProfile, WorkerCapabilityData, assign_shards,
+    assign_shards, CreateTaskParams, ModelSpec, PrivacyTier, SketchConfig, TaskStatus,
+    TrainingTask, VerificationProfile, WorkerCapabilityData,
 };
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -560,10 +561,6 @@ fn auto_assign_pending_tasks_assigns_and_records_epoch() {
         // Task assignments should exist.
         let assignments = TaskRegistry::task_assignments(0);
         assert_eq!(assignments.len(), 2);
-
-        // Epoch assignments should be recorded.
-        let epoch_assignments = TaskRegistry::epoch_assignments(5);
-        assert_eq!(epoch_assignments.len(), 2);
     });
 }
 
@@ -622,10 +619,17 @@ fn auto_assign_skips_already_assigned_tasks() {
         // Epoch observer should only assign the pending task.
         <TaskRegistry as flchain_dpos::EpochObserver>::on_new_epoch(2);
 
-        // Only task 1 should have been auto-assigned.
-        let epoch_assignments = TaskRegistry::epoch_assignments(2);
-        assert_eq!(epoch_assignments.len(), 1);
-        assert_eq!(epoch_assignments[0].task_id, 1);
+        // Only the pending task (id 1) is newly assigned; task 0 was already Assigned.
+        assert_eq!(
+            TaskRegistry::tasks(0).expect("task exists").status,
+            TaskStatus::Assigned
+        );
+        assert_eq!(
+            TaskRegistry::tasks(1).expect("task exists").status,
+            TaskStatus::Assigned
+        );
+        assert_eq!(TaskRegistry::task_assignments(1).len(), 1);
+        assert_eq!(TaskRegistry::task_assignments(1)[0].task_id, 1);
     });
 }
 
@@ -658,7 +662,59 @@ fn auto_assign_does_nothing_with_no_workers() {
             TaskRegistry::tasks(0).expect("task exists").status,
             TaskStatus::Pending
         );
-        assert!(TaskRegistry::epoch_assignments(1).is_empty());
+        assert!(TaskRegistry::task_assignments(0).is_empty());
+    });
+}
+
+#[test]
+fn auto_assign_does_not_wedge_when_epoch_shard_count_exceeds_per_task_cap() {
+    // MaxAssignmentsPerTask is 8. Five 2-shard tasks need 10 placements —
+    // the removed epoch-wide EpochAssignments ledger would have left the
+    // last task Pending forever (Codex P2).
+    new_test_ext().execute_with(|| {
+        for worker in 1u64..=5 {
+            assert_ok!(TaskRegistry::register_worker(
+                RuntimeOrigin::signed(worker),
+                48,
+                2_000,
+                9_500,
+                2,
+            ));
+        }
+        for index in 0..5u8 {
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                CreateTaskParams {
+                    task_profile: Default::default(),
+                    epoch: 3,
+                    model_name: BoundedVec::try_from(vec![b't', index]).expect("model name"),
+                    parameter_count: 100,
+                    num_shards: 2,
+                    model_hash: [index; 32],
+                    min_train_steps: 10,
+                    crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
+                    verification_profile: VerificationProfile::V1Norm,
+                    sketch_config: None,
+                    expected_round_cost: 0,
+                    privacy_tier: PrivacyTier::SpotCheck,
+                },
+                BUDGET,
+            ));
+        }
+
+        assert_ok!(TaskRegistry::auto_assign_epoch_tasks(
+            RuntimeOrigin::root(),
+            3,
+            8,
+        ));
+        for task_id in 0..5u64 {
+            assert_eq!(
+                TaskRegistry::tasks(task_id).expect("task exists").status,
+                TaskStatus::Assigned
+            );
+            assert_eq!(TaskRegistry::task_assignments(task_id).len(), 2);
+        }
+        assert!(TaskRegistry::pending_tasks_by_epoch(3).is_empty());
     });
 }
 
@@ -1232,14 +1288,12 @@ fn task_profile_defaults_and_experimental_profile_is_stored_and_flagged() {
         ));
         let task = TaskRegistry::tasks(0).expect("task stored");
         assert_eq!(task.task_profile, TaskProfile::HorizontalAdapterFL);
-        assert!(
-            !frame_system::Pallet::<Test>::events()
-                .iter()
-                .any(|record| matches!(
-                    record.event,
-                    RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile { .. })
-                ))
-        );
+        assert!(!frame_system::Pallet::<Test>::events()
+            .iter()
+            .any(|record| matches!(
+                record.event,
+                RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile { .. })
+            )));
 
         // Experimental profile: stored and loudly flagged by event.
         let mut params = default_task_params(6);
@@ -1251,16 +1305,12 @@ fn task_profile_defaults_and_experimental_profile_is_stored_and_flagged() {
         ));
         let task = TaskRegistry::tasks(1).expect("task stored");
         assert_eq!(task.task_profile, TaskProfile::ModelParallelExperimental);
-        assert!(
-            frame_system::Pallet::<Test>::events()
-                .iter()
-                .any(|record| matches!(
-                    record.event,
-                    RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile {
-                        task_id: 1
-                    })
-                ))
-        );
+        assert!(frame_system::Pallet::<Test>::events()
+            .iter()
+            .any(|record| matches!(
+                record.event,
+                RuntimeEvent::TaskRegistry(crate::Event::ExperimentalTaskProfile { task_id: 1 })
+            )));
     });
 }
 

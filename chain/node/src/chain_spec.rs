@@ -1,10 +1,10 @@
 use sc_network::config::MultiaddrWithPeerId;
 use sc_service::{ChainType, GenericChainSpec, Properties};
 use sc_telemetry::TelemetryEndpoints;
-use sp_core::{Pair, ed25519, sr25519};
+use sp_core::{ed25519, sr25519, Pair};
 use sp_runtime::{
-    MultiSigner,
     traits::{IdentifyAccount, Verify},
+    MultiSigner,
 };
 
 pub type ChainSpec = GenericChainSpec;
@@ -122,8 +122,8 @@ fn dpos_candidate_uri(uri: &str, stake: u128, reputation: u32) -> serde_json::Va
 /// empty seed), so a chain governed by them can be upgraded, stalled or
 /// finalized by anyone.
 const DEV_SEED_NAMES: &[&str] = &[
-    "Alice", "Bob", "Charlie", "Dave", "Eve", "Ferdie", "One", "Two", "Three",
-    "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten",
+    "Alice", "Bob", "Charlie", "Dave", "Eve", "Ferdie", "One", "Two", "Three", "Four", "Five",
+    "Six", "Seven", "Eight", "Nine", "Ten",
 ];
 
 /// True when `uri` is backed by a well-known public key and must never govern
@@ -345,10 +345,28 @@ fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
         }
         validators.push(entry.to_string());
     }
+    reject_duplicate_validator_accounts(&validators)?;
     if validators.is_empty() {
         return Err("FLCHAIN_TESTNET_VALIDATOR_SEEDS has no validator entries".to_string());
     }
     Ok((sudo, validators))
+}
+
+/// Two SURIs that derive the same AccountId would insert a duplicate DPoS
+/// candidate while `CandidateCount` still counts the vector length, and the
+/// session-keys / balances lists would contain the same account twice.
+fn reject_duplicate_validator_accounts(seeds: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in seeds {
+        let account = account_id_from_uri(seed);
+        if !seen.insert(account) {
+            return Err(format!(
+                "FLCHAIN_TESTNET_VALIDATOR_SEEDS contains duplicate validator \
+                 account derived from {seed:?}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Public testnet chain spec: production security posture (strict RSA params,
@@ -374,7 +392,9 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
         balances.push(endowed_account_uri(seed, 1_000_000_000_000_000u128));
         candidates.push(dpos_candidate_uri(
             seed,
-            1_000_000u128.saturating_sub((i as u128) * 200_000u128).max(100_000),
+            1_000_000u128
+                .saturating_sub((i as u128) * 200_000u128)
+                .max(100_000),
             9_500u32.saturating_sub((i as u32) * 500).max(5_000),
         ));
     }
@@ -446,4 +466,30 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
     }
 
     Ok(builder.build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reject_duplicate_validator_accounts;
+
+    const MNEMONIC_A: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const MNEMONIC_B: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+    #[test]
+    fn rejects_duplicate_validator_account_ids() {
+        let seed = MNEMONIC_A.to_string();
+        let err = reject_duplicate_validator_accounts(&[seed.clone(), seed])
+            .expect_err("duplicate SURIs must fail closed");
+        assert!(err.contains("duplicate validator"));
+    }
+
+    #[test]
+    fn accepts_distinct_validator_accounts() {
+        assert!(reject_duplicate_validator_accounts(&[
+            MNEMONIC_A.to_string(),
+            MNEMONIC_B.to_string()
+        ])
+        .is_ok());
+    }
 }

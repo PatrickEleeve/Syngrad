@@ -15,10 +15,10 @@ use sp_runtime::RuntimeDebug;
 pub use pallet::*;
 pub use scheduler::{assign_shards, worker_score};
 pub use types::{
-    DatasetCommitmentData, MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash,
-    ModelSpec, ModelSpecData, PrivacyTier, ShardAssignment, ShardAssignmentData, SketchConfig,
-    SupersededDatasetCommitment, TaskId, TaskProfile, TaskStatus, TrainingTask, TrainingTaskData,
-    VerificationProfile, WorkerCapability, WorkerCapabilityData,
+    DatasetCommitmentData, ModelHash, ModelSpec, ModelSpecData, PrivacyTier, ShardAssignment,
+    ShardAssignmentData, SketchConfig, SupersededDatasetCommitment, TaskId, TaskProfile,
+    TaskStatus, TrainingTask, TrainingTaskData, VerificationProfile, WorkerCapability,
+    WorkerCapabilityData, MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
@@ -99,16 +99,16 @@ pub struct CreateTaskParams<Name, Primes> {
 
 #[frame_support::pallet]
 pub mod pallet {
-    use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
+    use frame_support::{pallet_prelude::*, weights::Weight, BoundedVec};
     use frame_system::pallet_prelude::*;
     use sp_std::vec::Vec;
 
     use super::BalanceOf;
     use super::{
-        AGGREGATOR_RESERVE_ID, CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData,
-        ShardAssignmentOf, SketchConfig, TASK_RESERVE_ID, TaskId, TaskStatus, TrainingTaskOf,
-        VERIFIER_RESERVE_ID, VerificationProfile, WORKER_RESERVE_ID, WorkerCapabilityOf,
-        assign_shards,
+        assign_shards, CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData,
+        ShardAssignmentOf, SketchConfig, TaskId, TaskStatus, TrainingTaskOf, VerificationProfile,
+        WorkerCapabilityOf, AGGREGATOR_RESERVE_ID, TASK_RESERVE_ID, VERIFIER_RESERVE_ID,
+        WORKER_RESERVE_ID,
     };
     use sp_runtime::traits::{SaturatedConversion, Saturating, Zero};
 
@@ -156,9 +156,9 @@ pub mod pallet {
         /// Staking currency for the worker registration bond. Must support named
         /// reserves so the rewards pallet can slash the bond specifically.
         type Currency: frame_support::traits::NamedReservableCurrency<
-                Self::AccountId,
-                ReserveIdentifier = [u8; 8],
-            >;
+            Self::AccountId,
+            ReserveIdentifier = [u8; 8],
+        >;
 
         /// Bond a worker must reserve at registration. Reserved under
         /// [`WORKER_RESERVE_ID`] and slashable on audit failure / misbehaviour,
@@ -336,18 +336,6 @@ pub mod pallet {
         ValueQuery,
     >;
 
-    /// Tracks which tasks were auto-assigned during each epoch transition.
-    /// Maps epoch number to a list of (task_id, worker_id, shard_index).
-    #[pallet::storage]
-    #[pallet::getter(fn epoch_assignments)]
-    pub type EpochAssignments<T: Config> = StorageMap<
-        _,
-        Blake2_128Concat,
-        u32,
-        BoundedVec<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>,
-        ValueQuery,
-    >;
-
     /// Aggregators that have reserved the [`AGGREGATOR_RESERVE_ID`] bond and
     /// may therefore post round records. Value is the reserved amount.
     #[pallet::storage]
@@ -404,8 +392,7 @@ pub mod pallet {
     /// rather than the `Config` constant directly.
     #[pallet::storage]
     #[pallet::getter(fn allow_unpriced)]
-    pub type AllowUnpriced<T: Config> =
-        StorageValue<_, bool, ValueQuery, DefaultAllowUnpriced<T>>;
+    pub type AllowUnpriced<T: Config> = StorageValue<_, bool, ValueQuery, DefaultAllowUnpriced<T>>;
 
     /// Verifiers that have reserved the [`VERIFIER_RESERVE_ID`] bond and may
     /// therefore be drawn onto an audit committee (P1 of
@@ -907,10 +894,7 @@ pub mod pallet {
                 Error::<T>::CrtPrimeCountMismatch
             );
             // LOW-14: a zero-step task trains nothing; refuse it.
-            ensure!(
-                params.min_train_steps > 0,
-                Error::<T>::InvalidMinTrainSteps
-            );
+            ensure!(params.min_train_steps > 0, Error::<T>::InvalidMinTrainSteps);
             // MED-7: CRT primes must be pairwise distinct and each > 1 (no
             // on-chain primality test — a composite merely weakens
             // reconstruction, it does not break the protocol).
@@ -1076,7 +1060,9 @@ pub mod pallet {
             if let Some(creator) = creator {
                 let _ = <T::Currency as frame_support::traits::NamedReservableCurrency<
                     T::AccountId,
-                >>::slash_reserved_named(&TASK_RESERVE_ID, &creator, leftover);
+                >>::slash_reserved_named(
+                    &TASK_RESERVE_ID, &creator, leftover
+                );
             }
             ActiveTaskCount::<T>::mutate(|count| *count = count.saturating_sub(1));
 
@@ -1876,22 +1862,9 @@ pub mod pallet {
                     continue;
                 }
 
-                // LOW-9: before committing the task as Assigned, ensure the
-                // epoch ledger has room for the WHOLE assignment set — a
-                // partial push would leave `TaskAssignments` and
-                // `EpochAssignments` silently inconsistent.
-                let epoch_assignments = EpochAssignments::<T>::get(epoch);
-                if epoch_assignments.len() + assignments.len()
-                    > T::MaxAssignmentsPerTask::get() as usize
-                {
-                    // Ledger full for this epoch; leave Pending so a later
-                    // batch (or a manual `assign_task`) can pick it up.
-                    continue;
-                }
-
                 let bounded =
                     match BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(
-                        assignments.clone(),
+                        assignments,
                     ) {
                         Ok(bounded) => bounded,
                         Err(_) => {
@@ -1909,12 +1882,6 @@ pub mod pallet {
                 Tasks::<T>::insert(task_id, task);
                 let num_assignments = bounded.len() as u32;
                 TaskAssignments::<T>::insert(task_id, bounded);
-                EpochAssignments::<T>::mutate(epoch, |epoch_assignments| {
-                    for assignment in assignments {
-                        // Capacity pre-checked above, so this cannot fail.
-                        let _ = epoch_assignments.try_push(assignment);
-                    }
-                });
                 Self::remove_pending_task(epoch, task_id);
                 tasks_assigned = tasks_assigned.saturating_add(1);
 

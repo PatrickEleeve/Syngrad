@@ -667,7 +667,7 @@ fn unregister_rolls_back_when_cleanup_queue_is_full() {
 }
 
 #[test]
-fn slash_drains_delegations_when_cleanup_queue_is_full() {
+fn slash_overflows_to_durable_map_when_cleanup_queue_is_full() {
     new_test_ext().execute_with(|| {
         for index in 0..4u64 {
             let candidate = 100 + index;
@@ -681,6 +681,22 @@ fn slash_drains_delegations_when_cleanup_queue_is_full() {
         Dpos::slash_offender(&200, sp_runtime::Perbill::from_percent(100));
 
         assert!(Dpos::candidates(200).is_none());
+        // One bounded batch only — leftovers live in the overflow map, not
+        // drained inline (Codex P1).
+        assert!(Dpos::delegation_cleanup_overflow(200).is_some());
+        set_stake(200, 100);
+        assert_noop!(
+            Dpos::register_candidate(RuntimeOrigin::root(), 200, 100, 5_000),
+            crate::Error::<Test>::CleanupInProgress
+        );
+
+        // Permissionless crank finishes the remainder one batch at a time.
+        let mut safety = 0u32;
+        while Dpos::delegation_cleanup_overflow(200).is_some() && safety < 16 {
+            assert_ok!(Dpos::crank_delegation_cleanup(RuntimeOrigin::signed(1)));
+            safety += 1;
+        }
+        assert!(Dpos::delegation_cleanup_overflow(200).is_none());
         assert_eq!(Dpos::delegated_stake(200), 0);
         for offset in 0..9u64 {
             assert_eq!(Dpos::delegation_of(2_000 + offset), None);
