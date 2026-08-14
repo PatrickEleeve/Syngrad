@@ -1508,6 +1508,12 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         // permissionless settle can pay it (Codex P1).
         pallet::SettledEpochs::<T>::remove(epoch);
         pallet::EpochTouchedTasks::<T>::insert(epoch, task_id, true);
+        // A late audit for a previously settled sibling task may have
+        // written task-agnostic stats; drop them when this worker starts
+        // a fresh contribution at the same training-epoch number.
+        if !pallet::EpochContributions::<T>::contains_key(epoch, worker) {
+            pallet::EpochAuditStats::<T>::remove(epoch, worker);
+        }
 
         // fl-pow guarantees uniqueness per (worker, task, epoch, shard), so
         // each call may count one unit of shard coverage; duplicates cannot
@@ -1569,14 +1575,18 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         // score, which nothing updated before (see note_worker_audit).
         flchain_task_registry::Pallet::<T>::note_worker_audit(worker, passed);
         // Spec 14: tally passes AND failures so settlement can fold an
-        // audit pass-rate multiplier into the ContributionWeight.
-        pallet::EpochAuditStats::<T>::mutate(epoch, worker, |(passes, failures)| {
-            if passed {
-                *passes = passes.saturating_add(1);
-            } else {
-                *failures = failures.saturating_add(1);
-            }
-        });
+        // audit pass-rate multiplier into the ContributionWeight. Skip
+        // when THIS task's epoch is already settled so a late verdict
+        // cannot poison a later task that reuses the epoch number.
+        if !pallet::TaskSettledEpochs::<T>::get(task_id, epoch) {
+            pallet::EpochAuditStats::<T>::mutate(epoch, worker, |(passes, failures)| {
+                if passed {
+                    *passes = passes.saturating_add(1);
+                } else {
+                    *failures = failures.saturating_add(1);
+                }
+            });
+        }
         if !passed {
             Self::note_audit_failed_task(epoch, worker, task_id);
             // Spec 23: settlement is a PERMISSIONLESS crank, so nothing

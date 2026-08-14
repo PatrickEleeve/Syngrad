@@ -748,6 +748,30 @@ fn late_already_penalized_audit_does_not_poison_a_later_task() {
 }
 
 #[test]
+fn late_audit_stats_do_not_poison_a_reopened_epoch() {
+    // Codex P2: a late verdict for settled task A must not leave
+    // EpochAuditStats that task B inherits when it reuses the same
+    // training-epoch number.
+    new_test_ext().execute_with(|| {
+        let task_a = create_funded_task(100_000);
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_a, 1, 7, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+        assert_eq!(Rewards::epoch_audit_stats(1, 7), (0, 0));
+
+        note_commitment(task_b, 1, 7, 0, 256, 90, false);
+        assert_eq!(Rewards::epoch_audit_stats(1, 7), (0, 0));
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_b, 1, &7, true);
+        assert_eq!(Rewards::epoch_audit_stats(1, 7), (1, 0));
+    });
+}
+
+#[test]
 fn slash_escalation_uses_chain_epoch_not_task_epoch() {
     new_test_ext().execute_with(|| {
         assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
