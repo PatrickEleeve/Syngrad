@@ -5,7 +5,13 @@ import time
 import grpc
 import pytest
 
-from flchain_fl.aggregator import AggregatorWorkerService, SecureAggregator
+from flchain_fl.aggregator import (
+    AggregatorWorkerService,
+    RegisteredWorker,
+    SecureAggregator,
+    _LivenessContext,
+    _is_transient_finalize_error,
+)
 from flchain_fl.worker import _extend_watch_deadline, _v2_post_opening_watch_seconds
 from flchain_fl.ipfs_client import LocalFileStorage
 from flchain_fl.ops_report import OpsReportWriter
@@ -64,6 +70,116 @@ def test_deterministic_finalize_failure_is_not_requeued():
         AggregatorWorkerService._run_pending_finalize(stub, (0, 1), None)
     assert (0, 1) not in stub._pending_finalize
     assert stub._v2_round_results[(0, 1)]["finalize_failed"] is True
+
+
+def test_liveness_abort_preserves_grpc_status_and_is_not_requeued():
+    context = _LivenessContext()
+    with pytest.raises(Exception) as exc_info:
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, "aggregate sketch mismatch")
+    assert exc_info.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert _is_transient_finalize_error(exc_info.value) is False
+
+    class _Stub:
+        def __init__(self):
+            self._finalize_lock = threading.Lock()
+            self._lock = threading.Lock()
+            self._pending_finalize = {(0, 1): {"round_seed": b"s"}}
+            self._v2_round_results = {}
+
+        def _finalize_v2_round_from_snapshot(self, key, snapshot, context):
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, "aggregate sketch mismatch")
+
+    stub = _Stub()
+    with pytest.raises(Exception, match="aggregate sketch mismatch"):
+        AggregatorWorkerService._run_pending_finalize(stub, (0, 1), _LivenessContext())
+    assert (0, 1) not in stub._pending_finalize
+    assert stub._v2_round_results[(0, 1)]["finalize_failed"] is True
+
+
+def test_unknown_finalize_error_fails_closed_except_persist_and_oserror():
+    assert _is_transient_finalize_error(RuntimeError("boom")) is False
+    assert _is_transient_finalize_error(RuntimeError("persist failed")) is True
+    assert _is_transient_finalize_error(OSError("disk full")) is True
+    assert _is_transient_finalize_error(TimeoutError("ipfs")) is True
+
+
+class _FakeCommitment:
+    def __init__(self, worker_id: str, task_id: int, epoch: int):
+        self.worker_id = worker_id
+        self.task_id = task_id
+        self.epoch = epoch
+        self.num_samples = 1
+        self.num_steps = 1
+        self.gradient_norm_quantized = 1
+        self.model_hash = b"demo"
+        self.dp_noise_commitment = b"\x01" * 32
+        self.shard_index = 0
+        self.proof_worker = worker_id.encode("ascii")
+
+    def SerializeToString(self, deterministic=True):  # noqa: ARG002
+        return b"commitment"
+
+
+def _masked_request(worker_id: str, peers: list[str], *, task_id: int = 1, epoch: int = 1):
+    return type(
+        "Req",
+        (),
+        {
+            "worker_id": worker_id,
+            "task_id": task_id,
+            "epoch": epoch,
+            "num_samples": 1,
+            "masked_norm": 1,
+            "commitment": _FakeCommitment(worker_id, task_id, epoch),
+            "unmask_commitments": {peer: b"\x02" * 32 for peer in peers},
+        },
+    )()
+
+
+def _register_dh_worker(service, worker_id: str, epoch: int, assignment_index: int) -> None:
+    service._workers_by_epoch.setdefault(epoch, {})[worker_id] = RegisteredWorker(
+        worker_id=worker_id,
+        epoch=epoch,
+        capability={},
+        assignment_index=assignment_index,
+        declared_shard=0,
+    )
+    service._public_keys_by_epoch.setdefault(epoch, {})[worker_id] = f"pk-{worker_id}".encode()
+
+
+def test_first_accepted_dh_submit_freezes_the_first_lock_cohort(monkeypatch):
+    monkeypatch.setattr(
+        "flchain_fl.aggregator._verify_proto_commitment",
+        lambda *_args, **_kwargs: (True, ""),
+    )
+    service = AggregatorWorkerService(min_steps=1, secure_agg_protocol="dh")
+    _register_dh_worker(service, "a", 1, 0)
+    _register_dh_worker(service, "b", 1, 1)
+
+    response = service.SubmitMaskedGradient(_masked_request("a", ["b"]), _FakeContext())
+    assert response.accepted is True
+    assert service._frozen_mask_cohort[(1, 0)] == {"a", "b"}
+
+    _register_dh_worker(service, "c", 1, 2)
+    with pytest.raises(_ShareKeyAbort, match="not in this round"):
+        service.SubmitMaskedGradient(_masked_request("c", ["a", "b"]), _FakeContext())
+
+
+def test_dh_submit_aborts_when_live_group_grows_during_verify(monkeypatch):
+    service = AggregatorWorkerService(min_steps=1, secure_agg_protocol="dh")
+    _register_dh_worker(service, "a", 1, 0)
+    _register_dh_worker(service, "b", 1, 1)
+
+    def _verify_and_join(*_args, **_kwargs):
+        _register_dh_worker(service, "c", 1, 2)
+        return True, ""
+
+    monkeypatch.setattr("flchain_fl.aggregator._verify_proto_commitment", _verify_and_join)
+
+    with pytest.raises(_ShareKeyAbort, match="cohort changed"):
+        service.SubmitMaskedGradient(_masked_request("a", ["b"]), _FakeContext())
+    assert (1, 0) not in service._frozen_mask_cohort
+    assert "a" not in service._submissions_by_round.get((1, 1), {})
 
 
 def test_post_opening_watch_covers_host_deadline_and_abort_cap(monkeypatch):

@@ -381,12 +381,9 @@ class AggregatorClient:
                     ),
                 )
             except grpc.RpcError as exc:
-                if (
-                    self._secure_agg_protocol == "dh"
-                    and "missing dh unmask commitments" in str(exc).lower()
-                ):
+                if self._secure_agg_protocol == "dh" and _is_dh_cohort_stale_error(exc):
                     last_error = exc
-                    continue  # a peer keyed up after our snapshot: re-fetch and retry
+                    continue  # peer set changed after our snapshot: re-fetch and retry
                 raise
         if last_error is not None:
             raise last_error
@@ -2667,6 +2664,23 @@ def _is_dh_rekey_rejection(exc: Exception) -> bool:
     previous process, so the worker cannot mask correctly with it.
     """
     return "already registered" in str(exc).lower()
+
+
+def _is_dh_cohort_stale_error(exc: BaseException) -> bool:
+    """Whether the aggregator rejected a DH submit because the peer set moved.
+
+    Missing/unexpected commitments and a mid-verify cohort change all mean
+    the worker should re-fetch ShareKey and retry, not fail the epoch.
+    """
+    message = str(exc).lower()
+    return any(
+        token in message
+        for token in (
+            "missing dh unmask commitments",
+            "unexpected dh unmask commitments",
+            "cohort changed",
+        )
+    )
 
 
 def _public_params_from_proto(proto_params) -> PublicParams:

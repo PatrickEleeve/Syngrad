@@ -10,6 +10,7 @@ from flchain_fl.worker import (
     _apply_privacy_env,
     _env_flag,
     _int_to_bytes,
+    _is_dh_cohort_stale_error,
     _is_dh_rekey_rejection,
     _load_or_create_vrf_keypair,
     _public_params_from_proto,
@@ -142,6 +143,13 @@ def test_is_dh_rekey_rejection_matches_aggregator_error():
     assert _is_dh_rekey_rejection(RuntimeError("worker DH key share already registered"))
     assert _is_dh_rekey_rejection(RuntimeError("ALREADY REGISTERED for epoch"))
     assert not _is_dh_rekey_rejection(RuntimeError("epoch is outside retained session window"))
+
+
+def test_is_dh_cohort_stale_error_matches_aggregator_retry_reasons():
+    assert _is_dh_cohort_stale_error(RuntimeError("missing DH unmask commitments for peers: b"))
+    assert _is_dh_cohort_stale_error(RuntimeError("unexpected DH unmask commitments for peers: c"))
+    assert _is_dh_cohort_stale_error(RuntimeError("masking cohort changed during verification; retry"))
+    assert not _is_dh_cohort_stale_error(RuntimeError("worker is not in this round"))
 
 
 def test_env_flag_only_accepts_explicit_truthy_values(monkeypatch):

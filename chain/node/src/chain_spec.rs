@@ -130,6 +130,29 @@ const DEV_SEED_NAMES: &[&str] = &[
     "Six", "Seven", "Eight", "Nine", "Ten",
 ];
 
+/// BIP39 fixtures published in the spec / Trezor vectors. Anyone can derive
+/// the matching private keys, so they are as Live-illegal as `//Alice`.
+const WELL_KNOWN_BIP39: &[&str] = &[
+    "test test test test test test test test test test test junk",
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    "legal winner thank year wave sausage worth useful legal winner thank yellow",
+    "letter advice cage absurd amount doctor acoustic avoid letter advice cage above",
+    "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+];
+
+/// Mnemonic (or whole URI) with whitespace collapsed, used to match published
+/// BIP39 fixtures even when a derivation path is appended.
+fn normalized_mnemonic_prefix(uri: &str) -> String {
+    let stem = if let Some(idx) = uri.find("//") {
+        &uri[..idx]
+    } else if uri.contains(' ') {
+        uri.split('/').next().unwrap_or(uri)
+    } else {
+        uri
+    };
+    stem.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// True when `uri` is backed by a well-known public key and must never govern
 /// a `ChainType::Live` chain.
 ///
@@ -137,7 +160,8 @@ const DEV_SEED_NAMES: &[&str] = &[
 /// `//<path>` SURI without a mnemonic as derived from the well-known empty
 /// dev phrase, so `//ci-sudo-…`, `//prod-signer` or `//Alice//stash` all have
 /// publicly reproducible private keys. Reject every `//`-prefixed SURI, not
-/// just the canonical names.
+/// just the canonical names. Published BIP39 test vectors are rejected for
+/// the same reason.
 fn is_dev_seed_uri(uri: &str) -> bool {
     let uri = uri.trim();
     if uri.starts_with("//") {
@@ -150,7 +174,11 @@ fn is_dev_seed_uri(uri: &str) -> bool {
     }
     // Canonical public development mnemonic, with or without a derivation
     // path (`DEV_PHRASE//Alice`). `Pair::from_string` accepts both.
-    uri == DEV_PHRASE || uri.starts_with(&format!("{DEV_PHRASE}/"))
+    if uri == DEV_PHRASE || uri.starts_with(&format!("{DEV_PHRASE}/")) {
+        return true;
+    }
+    let prefix = normalized_mnemonic_prefix(uri);
+    WELL_KNOWN_BIP39.contains(&prefix.as_str())
 }
 
 pub fn development_config() -> Result<ChainSpec, String> {
@@ -332,7 +360,7 @@ fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
     if sudo.is_empty() || is_dev_seed_uri(&sudo) {
         return Err(format!(
             "FLCHAIN_TESTNET_SUDO_SEED must be a real operator key, got {sudo:?} \
-             (well-known dev seeds are forbidden on a Live chain)"
+             (well-known dev seeds and published BIP39 fixtures are forbidden on a Live chain)"
         ));
     }
 
@@ -349,7 +377,8 @@ fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
         }
         if is_dev_seed_uri(entry) {
             return Err(format!(
-                "FLCHAIN_TESTNET_VALIDATOR_SEEDS contains well-known dev seed {entry:?}"
+                "FLCHAIN_TESTNET_VALIDATOR_SEEDS contains well-known dev seed or \
+                 published BIP39 fixture {entry:?}"
             ));
         }
         validators.push(entry.to_string());
@@ -549,10 +578,18 @@ mod tests {
         use super::is_dev_seed_uri;
         use sp_core::crypto::DEV_PHRASE;
 
+        const HEX_A: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
         assert!(is_dev_seed_uri(DEV_PHRASE));
         assert!(is_dev_seed_uri(&format!("{DEV_PHRASE}//Alice")));
         assert!(is_dev_seed_uri(&format!("{DEV_PHRASE}/1")));
         assert!(is_dev_seed_uri("//Alice"));
-        assert!(!is_dev_seed_uri(MNEMONIC_A));
+        assert!(is_dev_seed_uri(MNEMONIC_A));
+        assert!(is_dev_seed_uri(
+            "test test test test test test test test test test test junk"
+        ));
+        assert!(is_dev_seed_uri(&format!("{MNEMONIC_A}//0")));
+        assert!(is_dev_seed_uri(&format!("{MNEMONIC_A}/0")));
+        assert!(!is_dev_seed_uri(HEX_A));
     }
 }

@@ -29,7 +29,7 @@ const OPENING_VERIFY_REF_TIME: u64 = 200_000_000;
 const MAX_ASSUMED_OPENERS: u64 = 256;
 
 pub trait WeightInfo {
-    /// `participants` is the configured `MaxRoundParticipants` bound:
+    /// `participants` is the configured `MaxOpeningsClear` bound:
     /// a timeout retry clears that many `RoundOpenings` entries.
     fn crank_round(participants: u32) -> Weight;
     fn close_commits() -> Weight;

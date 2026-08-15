@@ -284,6 +284,13 @@ pub mod pallet {
         #[pallet::constant]
         type MaxRoundParticipants: Get<u32>;
 
+        /// Worst-case `RoundOpenings` prefix length cleared on a timeout
+        /// retry. Must be `>= max(MaxRoundParticipants,
+        /// fl-pow::MaxVerifiedCommitmentsPerTask)` so a crank never
+        /// under-weighs or strands leftover openings if those caps diverge.
+        #[pallet::constant]
+        type MaxOpeningsClear: Get<u32>;
+
         /// S5 (Codex P2): capacity of the per-(task, epoch) alignment ledger.
         /// It holds one entry per (shard, worker) for EVERY shard of a
         /// multi-shard task, so it must scale with the participant cap × the
@@ -1142,7 +1149,7 @@ pub mod pallet {
         /// use [`Call::crank_round_shard`] (same for every task-scoped call
         /// below and its `*_shard` twin — spec 21).
         #[pallet::call_index(0)]
-        #[pallet::weight(T::WeightInfo::crank_round(T::MaxRoundParticipants::get()))]
+        #[pallet::weight(T::WeightInfo::crank_round(T::MaxOpeningsClear::get()))]
         pub fn crank_round(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::do_crank_round(origin, task_id, 0)
         }
@@ -1450,7 +1457,7 @@ pub mod pallet {
 
         /// [`Call::crank_round`] for an explicit shard.
         #[pallet::call_index(14)]
-        #[pallet::weight(T::WeightInfo::crank_round(T::MaxRoundParticipants::get()))]
+        #[pallet::weight(T::WeightInfo::crank_round(T::MaxOpeningsClear::get()))]
         pub fn crank_round_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -3223,13 +3230,16 @@ pub mod pallet {
             })?;
             // M3: openings and the frozen participant set are bound to one
             // round attempt; a new attempt/round restarts the pipeline
-            // (workers resubmit against the new seed). LOW-4: clear with an
-            // effectively unbounded limit — the prefix is scoped to one
-            // shard and bounded by the epoch's verified-commitment count, so
-            // a capped clear could strand stale records if the runtime's
-            // `MaxRoundParticipants` and fl-pow's verified-commitment cap
-            // ever diverge.
-            let _ = RoundOpenings::<T>::clear_prefix((task_id, shard_index), u32::MAX, None);
+            // (workers resubmit against the new seed). Bound the prefix
+            // clear (and its crank weight) by `MaxOpeningsClear` so a
+            // divergence between `MaxRoundParticipants` and fl-pow's
+            // verified-commitment cap is priced instead of silently
+            // under-weighed.
+            let _ = RoundOpenings::<T>::clear_prefix(
+                (task_id, shard_index),
+                T::MaxOpeningsClear::get(),
+                None,
+            );
             RoundParticipants::<T>::remove(task_id, shard_index);
             // HIGH-2: a failed attempt's S5 alignment must not survive into
             // settlement for a later attempt's participant set. Drop THIS

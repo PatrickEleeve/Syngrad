@@ -43,11 +43,26 @@ else:  # pragma: no cover - import guard for environments without grpcio
     worker_pb2_grpc = None
 
 
+class _AbortError(Exception):
+    """gRPC-shaped abort so the liveness poller can classify the status."""
+
+    def __init__(self, code, details):
+        super().__init__(str(details))
+        self._code = code
+        self._details = details
+
+    def code(self):
+        return self._code
+
+    def details(self):
+        return str(self._details)
+
+
 class _LivenessContext:
     """Stand-in gRPC context for lock-free finalize from the liveness poller."""
 
-    def abort(self, code, details):  # noqa: ARG002
-        raise RuntimeError(str(details))
+    def abort(self, code, details):
+        raise _AbortError(code, details)
 
 
 MAX_WORKER_ID_LEN = 128
@@ -1039,6 +1054,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         ):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "DP noise commitment is missing or invalid")
         key = (request.task_id, request.epoch)
+        validated_cohort: set[str] | None = None
         with self._lock:
             self._prepare_epoch_locked(request.epoch, context)
             workers = self._workers_by_epoch.get(request.epoch, {})
@@ -1079,6 +1095,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 frozen = self._frozen_mask_cohort.get(cohort_key)
                 if frozen is None:
                     expected_commitment_peers = set(group)
+                    validated_cohort = set(group) | {request.worker_id}
                 else:
                     if request.worker_id not in frozen:
                         context.abort(
@@ -1086,6 +1103,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                             "masking cohort is frozen; worker is not in this round",
                         )
                     expected_commitment_peers = set(frozen) - {request.worker_id}
+                    validated_cohort = set(frozen)
                 submitted_commitment_peers = set(request.unmask_commitments)
                 missing_commitments = sorted(expected_commitment_peers - submitted_commitment_peers)
                 unexpected_commitments = sorted(submitted_commitment_peers - expected_commitment_peers)
@@ -1144,6 +1162,31 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         total_received=len(submissions),
                     )
                 context.abort(grpc.StatusCode.ALREADY_EXISTS, "worker already submitted for this round")
+            if self._secure_agg_protocol == "dh" and validated_cohort is not None:
+                live_workers = self._workers_by_epoch.get(request.epoch, {})
+                worker_record = live_workers.get(request.worker_id)
+                shard = (
+                    self._expected_shard_for(worker_record)
+                    if worker_record is not None
+                    else 0
+                )
+                cohort_key = (int(request.epoch), int(shard or 0))
+                existing_frozen = self._frozen_mask_cohort.get(cohort_key)
+                live_group = set(self._group_peers_locked(live_workers, request.worker_id)) | {
+                    request.worker_id
+                }
+                if existing_frozen is None:
+                    if live_group != validated_cohort:
+                        context.abort(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            "masking cohort changed during verification; retry",
+                        )
+                    self._frozen_mask_cohort[cohort_key] = set(validated_cohort)
+                elif existing_frozen != validated_cohort:
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "masking cohort changed during verification; retry",
+                    )
             submissions[request.worker_id] = {
                 "worker_id": request.worker_id,
                 "task_id": request.task_id,
@@ -1160,18 +1203,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "verified": True,
             }
             if self._secure_agg_protocol == "dh":
-                live_workers = self._workers_by_epoch.get(request.epoch, {})
-                worker_record = live_workers.get(request.worker_id)
-                shard = (
-                    self._expected_shard_for(worker_record)
-                    if worker_record is not None
-                    else 0
-                )
-                self._frozen_mask_cohort.setdefault(
-                    (int(request.epoch), int(shard or 0)),
-                    set(self._group_peers_locked(live_workers, request.worker_id))
-                    | {request.worker_id},
-                )
                 commitments = self._unmask_commitments_by_round.setdefault(key, {})
                 commitments[request.worker_id] = {
                     peer_id: bytes(commitment)
@@ -3401,7 +3432,17 @@ def _select_secure_agg_protocol(protocol: str) -> str:
 
 
 def _is_transient_finalize_error(exc: BaseException) -> bool:
-    """Whether finalize should requeue the snapshot (persist/transport)."""
+    """Whether finalize should requeue the snapshot (persist/transport).
+
+    Unknown errors fail closed: only persist/IO and a short list of
+    transport statuses are retried. Sketch mismatches raised through
+    ``_LivenessContext.abort`` keep their gRPC code so they are not
+    requeued as a 100ms spin.
+    """
+    if isinstance(exc, OSError):
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError, InterruptedError)):
+        return True
     code_fn = getattr(exc, "code", None)
     if callable(code_fn) and grpc is not None:
         try:
@@ -3415,7 +3456,17 @@ def _is_transient_finalize_error(exc: BaseException) -> bool:
             grpc.StatusCode.OUT_OF_RANGE,
         ):
             return False
-    return True
+        if status in (
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.StatusCode.DEADLINE_EXCEEDED,
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+            grpc.StatusCode.ABORTED,
+            grpc.StatusCode.CANCELLED,
+        ):
+            return True
+        if status is not None:
+            return False
+    return "persist" in str(exc).lower()
 
 
 def _minimum_survivors(total_workers: int) -> int:

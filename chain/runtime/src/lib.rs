@@ -468,6 +468,9 @@ impl pallet_aggregation::Config for Runtime {
     type MaxOpeningSaltBytes = ConstU32<64>;
     // Aligned with fl-pow's MaxVerifiedCommitmentsPerTask.
     type MaxRoundParticipants = ConstU32<64>;
+    // crank_round clears RoundOpenings up to this many entries; keep it
+    // >= max(MaxRoundParticipants, MaxVerifiedCommitmentsPerTask).
+    type MaxOpeningsClear = ConstU32<64>;
     // One alignment entry per (shard, worker) across up to 16 shards per task
     // (task-registry MaxCrtPrimes) — the per-epoch ledger must not fill up
     // after the first shard's participants (Codex P2).
