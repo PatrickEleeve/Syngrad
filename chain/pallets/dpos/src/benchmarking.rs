@@ -60,6 +60,11 @@ mod benchmarks {
 
     #[benchmark]
     fn run_election() {
+        // NOTE: `run_election` now shares the keyed-candidate filter with the
+        // session planner, so on a runtime whose `SessionKeyRegistered` is not
+        // `Everything` the setup must register session keys for the candidates
+        // before this benchmark can promote them. The mock (`Everything`) used
+        // by the test suite exercises the full path.
         // Fill the candidate set so the election runs over the worst case.
         let n = T::MaxCandidates::get();
         let stake = T::MinCandidateStake::get();

@@ -486,11 +486,43 @@ class RoundLeader:
                 self._previous_delta = delta
                 self._pending_delta = None
             return
-        # A later round only exists because the pending one finalized; a
-        # later ATTEMPT of the same round means the pending one did not.
-        if round_id > pending_round:
-            self._previous_delta = delta
+        if int(round_id) > int(pending_round):
+            # Missed the Finalized/Settled window: a permissionless crank
+            # already opened the next round. Promote only if THAT round's
+            # outcome actually finalized (Codex P2). A Closed prior round
+            # is a rejection — keep the last accepted baseline.
+            prior = self._prior_round_phase(int(pending_round))
+            if prior in ("Finalized", "Settled"):
+                self._previous_delta = delta
+            self._pending_delta = None
+            return
+        # Same round, later attempt: challenge / timeout / leader rotation.
+        # Do NOT advance the baseline — a re-proposal must re-derive its
+        # round_delta from the last ACCEPTED aggregate.
         self._pending_delta = None
+
+    def _prior_round_phase(self, round_id: int) -> str | None:
+        """Phase of an archived round outcome, if the chain client exposes it."""
+        getter = getattr(self._chain, "get_round_outcome", None)
+        if getter is None:
+            return None
+        try:
+            try:
+                outcome = getter(
+                    self._task_id, round_id, shard_index=self._shard_index
+                )
+            except TypeError:
+                # ShardScopedChain already binds shard_index.
+                outcome = getter(self._task_id, round_id)
+        except Exception:  # noqa: BLE001 — a missing/pruned outcome is not fatal
+            return None
+        if not outcome:
+            return None
+        if isinstance(outcome, dict):
+            phase = outcome.get("phase")
+        else:
+            phase = getattr(outcome, "phase", None)
+        return str(phase) if phase is not None else None
 
     def _recover_previous_delta(self, round_id: int) -> list[float]:
         """Restart recovery: read the PREVIOUS round's published checkpoint

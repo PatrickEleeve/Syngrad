@@ -40,6 +40,11 @@ pub enum TaskStatus {
     Pending,
     Assigned,
     Completed,
+    /// NOTE(MED-6): reserved for a future cancel extrinsic — there is no
+    /// write point today, so a task can never actually reach this state.
+    /// Cancellation with an escrow refund is deliberately NOT implemented:
+    /// rewards are drawn from the creator's `TASK_RESERVE_ID` reserve by
+    /// burning it, so no refund path exists by design (see `draw_task_reward`).
     Cancelled,
 }
 
@@ -140,6 +145,76 @@ pub enum PrivacyTier {
 /// probability under ~0.2% for `f >= 10%` (and the on-chain aggregate-sum
 /// equality catches any net deviation at the opened coordinates
 /// deterministically).
+/// Deterministic Miller-Rabin primality test for `u64` CRT primes.
+///
+/// `create_task` runs this instead of the former "composite merely weakens
+/// reconstruction" admission rule: a composite CRT prime produced a task that
+/// could never receive public parameters, because `set_public_params`
+/// (`privacy::PublicParams::validate_structure`) rejects non-prime CRT
+/// primes. Rejecting the task at creation is the only state where the
+/// mistake is cheap to reverse.
+pub fn is_prime_u64(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    const SMALL_PRIMES: [u64; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+    for prime in SMALL_PRIMES {
+        if n == prime {
+            return true;
+        }
+        if n.is_multiple_of(prime) {
+            return false;
+        }
+    }
+
+    let mut d = n - 1;
+    let mut s = 0u32;
+    while d.is_multiple_of(2) {
+        d /= 2;
+        s += 1;
+    }
+
+    // Deterministic bases for n < 2^64 (Jaeschke / Sinclair).
+    for base in [2u128, 325, 9_375, 28_178, 450_775, 9_780_504, 1_795_265_022] {
+        let base = base % n as u128;
+        if base == 0 {
+            continue;
+        }
+        let mut x = pow_mod_u64(base, d, n as u128);
+        if x == 1 || x == (n - 1) as u128 {
+            continue;
+        }
+        let mut composite = true;
+        for _ in 0..s.saturating_sub(1) {
+            x = (x * x) % n as u128;
+            if x == (n - 1) as u128 {
+                composite = false;
+                break;
+            }
+        }
+        if composite {
+            return false;
+        }
+    }
+    true
+}
+
+fn pow_mod_u64(mut base: u128, mut exponent: u64, modulus: u128) -> u128 {
+    if modulus == 1 {
+        return 0;
+    }
+    let mut result = 1u128;
+    base %= modulus;
+    while exponent > 0 {
+        if exponent & 1 == 1 {
+            result = (result * base) % modulus;
+        }
+        exponent >>= 1;
+        base = (base * base) % modulus;
+    }
+    result
+}
+
 pub const MIN_V2_SKETCH_DIM: u32 = 64;
 /// Cap keeping per-round opening extrinsics bounded. Must stay `<=` the
 /// aggregation pallet's `MaxOpenedCoords` runtime constant.

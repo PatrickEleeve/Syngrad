@@ -1,14 +1,18 @@
 """Tests for the off-chain DP audit re-execution (flchain_fl.dp_audit)."""
 
 
-from flchain_fl.dp import DifferentialPrivacy, reproduce_privatized_norm
+from flchain_fl.dp import DP_SEED_BYTES, DifferentialPrivacy, reproduce_privatized_norm
 from flchain_fl.dp_audit import audit_dp_attestation
 from flchain_fl.vss_prover import _dp_noise_commitment, quantize_dp_sigma
 
 
 def _attest(sigma: float, gradient_norm: float, max_grad_norm: float):
     dp = DifferentialPrivacy(max_gradient_norm=max_grad_norm, sigma=sigma)
-    privatized, seed = dp.privatize_norm(gradient_norm)
+    # HIGH-1: the DP noise seed is the M7 chain-derived seed (a fixed 32-byte
+    # stand-in here); the audit verifies the commitment is reproducible from it.
+    seed = b"\x01" * DP_SEED_BYTES
+    privatized, returned = dp.privatize_norm(gradient_norm, seed=seed)
+    assert returned == seed
     commitment = _dp_noise_commitment(seed, sigma)
     return seed, privatized, commitment
 

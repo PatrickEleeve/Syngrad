@@ -36,7 +36,7 @@ import hashlib
 import json
 import os
 import secrets
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 __all__ = ["AuditCommitteeVoter", "PendingVote", "audit_key", "vote_commitment"]
@@ -107,6 +107,11 @@ class PendingVote:
     evidence_hash: bytes | None
     nonce: bytes
     committed_at: int = 0
+    # True once the commit extrinsic is actually in (or a deterministic
+    # duplicate proved it already was). A vote persisted but not yet
+    # committed must be RE-COMMITTED on the next pass, never revealed —
+    # revealing a vote the chain never saw is itself slashable (Codex P1).
+    committed: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -119,6 +124,7 @@ class PendingVote:
             "evidence_hash": self.evidence_hash.hex() if self.evidence_hash else None,
             "nonce": self.nonce.hex(),
             "committed_at": self.committed_at,
+            "committed": self.committed,
         }
 
     @classmethod
@@ -134,6 +140,14 @@ class PendingVote:
             evidence_hash=bytes.fromhex(evidence) if evidence else None,
             nonce=bytes.fromhex(obj["nonce"]),
             committed_at=int(obj.get("committed_at", 0)),
+            # Legacy records omit `committed` and were written only after
+            # `commit_audit_vote` succeeded. Default those to True so a
+            # rolling upgrade does not re-submit (and then drop on
+            # AuditVoteClosed) a vote the chain already has (Codex P1).
+            # Newly pre-persisted records always write the key as False.
+            committed=(
+                bool(obj["committed"]) if "committed" in obj else True
+            ),
         )
 
 
@@ -212,9 +226,21 @@ class AuditCommitteeVoter:
             worker = str(entry.get("worker", ""))
             epoch = int(entry.get("epoch", 0))
             shard_index = int(entry.get("shard_index", 0))
-            key = audit_key(
-                task_id, self._worker_pubkey(worker), epoch, shard_index
-            )
+            worker_pubkey = self._worker_pubkey(worker)
+            if worker_pubkey is None:
+                # MED-6: cannot resolve the canonical pubkey — skip with a
+                # warning rather than guess an encoding that derives the
+                # wrong audit_key.
+                events.append(
+                    {
+                        "event": "audit_vote_skipped",
+                        "audit_key": None,
+                        "worker": worker,
+                        "reason": "cannot_resolve_worker_pubkey",
+                    }
+                )
+                continue
+            key = audit_key(task_id, worker_pubkey, epoch, shard_index)
             key_hex = key.hex()
 
             # Only vote on committees we were actually sampled onto.
@@ -229,10 +255,17 @@ class AuditCommitteeVoter:
             if deadline is None:
                 continue
 
-            # Reveal first: an unrevealed commitment is slashable.
+            # Reveal first: an unrevealed commitment is slashable. But only
+            # reveal a vote whose commit actually landed — a persisted-but-
+            # never-submitted vote (transient error on an earlier pass) is
+            # re-committed instead, so we never reveal a vote the chain has
+            # no commitment for (Codex P1).
             pending = self._pending.get(key_hex)
             if pending is not None:
-                events.append(self._reveal(key_hex, pending))
+                if pending.committed:
+                    events.append(self._reveal(key_hex, pending))
+                else:
+                    events.append(self._commit(key_hex, pending))
                 continue
 
             if now >= int(deadline):
@@ -253,6 +286,21 @@ class AuditCommitteeVoter:
                         "audit_key": key_hex,
                         "reason": "awaiting_worker_reveal",
                         "grace_expires_at": grace_expires,
+                    }
+                )
+                continue
+
+            if self._evaluator is None and self._auditor is None:
+                # MED-7: without an evaluator or TranscriptAuditor this
+                # verifier cannot tell real training from a fabrication.
+                # Abstain rather than rubber-stamp a PASS or slash an honest
+                # worker with an unsubstantiated FAIL.
+                events.append(
+                    {
+                        "event": "audit_vote_abstained",
+                        "audit_key": key_hex,
+                        "worker": worker,
+                        "reason": "no_auditor_configured",
                     }
                 )
                 continue
@@ -289,13 +337,45 @@ class AuditCommitteeVoter:
             vote.evidence_hash,
             vote.nonce,
         )
-        self._chain.commit_audit_vote(
-            vote.task_id, vote.worker, vote.epoch, vote.shard_index, commitment
-        )
-        # Persist BEFORE reporting success: a crash between the extrinsic and
-        # the write would leave a commitment we can never reveal, which the
-        # chain slashes.
+        # Persist BEFORE the extrinsic (MED-5): a crash between the extrinsic
+        # and the write would leave a commitment we can never reveal, which
+        # the chain slashes. A DETERMINISTIC duplicate (already committed in
+        # an earlier pass) keeps the pending entry — the vote still owes a
+        # reveal — while a non-deterministic failure is re-raised so the
+        # caller can back off.
         self._pending[key_hex] = vote
+        self._save_state()
+        try:
+            self._chain.commit_audit_vote(
+                vote.task_id, vote.worker, vote.epoch, vote.shard_index, commitment
+            )
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc).lower()
+            if "duplicateauditvote" in message:
+                # Only a duplicate proves the chain already has this commit.
+                pass
+            elif any(
+                marker in message
+                for marker in ("auditvoteclosed", "auditnotfound")
+            ):
+                # Window gone or audit missing: the pallet did NOT insert a
+                # commit. Drop the pending vote so the next pass does not
+                # reveal and abort the rest of the batch (Codex P2).
+                self._pending.pop(key_hex, None)
+                self._save_state()
+                return {
+                    "event": "audit_vote_dropped",
+                    "audit_key": key_hex,
+                    "reason": "commit_window_closed",
+                }
+            else:
+                # Transient RPC/transport error before inclusion: keep the
+                # pending entry UNCOMMITTED so the next pass re-attempts the
+                # commit instead of revealing a vote the chain never saw.
+                raise
+        # The extrinsic is in (or a deterministic duplicate says it already
+        # was) — only now is the vote safe to reveal.
+        vote.committed = True
         self._save_state()
         return {
             "event": "audit_vote_committed",
@@ -345,9 +425,10 @@ class AuditCommitteeVoter:
 
         Without one, the fallback accepts any present reveal. That fallback
         CANNOT distinguish real training from a well-formed fabrication, so a
-        chain relying on it has no compute-integrity guarantee; it exists only
-        so a verifier missing the model dependencies still participates in the
-        quorum instead of silently failing every honest worker.
+        chain relying on it has no compute-integrity guarantee. ``run_once``
+        abstains before reaching here when no evaluator/auditor is injected;
+        this last-resort therefore FAILS CLOSED rather than ever reporting a
+        rubber-stamped pass.
         """
         if self._evaluator is not None:
             return self._evaluator.evaluate(
@@ -368,7 +449,7 @@ class AuditCommitteeVoter:
                 reveal=reveal,
             )
             return (result.passed, result.score_bps, result.evidence)
-        return (reveal is not None, 10_000 if reveal is not None else 0, None)
+        return (False, 0, None)
 
     def _audited_steps(
         self, worker: str, task_id: int, epoch: int, shard_index: int
@@ -401,11 +482,22 @@ class AuditCommitteeVoter:
         # peek, NEVER consume: see the module docstring.
         return self._reveal_store.peek(worker, task_id, epoch, shard_index)
 
-    def _worker_pubkey(self, worker: str) -> bytes:
+    def _worker_pubkey(self, worker: str) -> bytes | None:
+        """The canonical on-chain worker public key.
+
+        Prefers the chain's ``account_pubkey`` resolver; falls back to hex
+        parsing of the worker identity string. Returns ``None`` when the key
+        cannot be resolved — the caller must skip that audit rather than
+        guess an encoding (a guessed key derives the wrong ``audit_key``, so
+        the verifier would not recognize itself on the committee).
+        """
         resolver = getattr(self._chain, "account_pubkey", None)
         if callable(resolver):
-            return bytes(resolver(worker))
+            try:
+                return bytes(resolver(worker))
+            except Exception:  # noqa: BLE001 - a bad resolver must not wedge
+                pass
         try:
             return bytes.fromhex(worker[2:] if worker.startswith("0x") else worker)
         except ValueError:
-            return worker.encode()
+            return None

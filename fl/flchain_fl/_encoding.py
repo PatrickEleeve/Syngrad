@@ -44,14 +44,17 @@ def mapping_get(value: Any, key: str) -> Any:
 def model_hash_bytes(value: str) -> bytes:
     """Coerce a model identifier to 32 bytes.
 
-    Hex strings (with or without ``0x``) decode directly; anything else —
-    including non-hex demo names like ``"demo-model"`` — hashes to 32 bytes.
+    Hex strings (with or without a ``0x``/``0X`` prefix) decode directly;
+    anything else — including non-hex demo names like ``"demo-model"`` —
+    hashes to 32 bytes. The ``0x`` prefix is stripped BEFORE the hex check and
+    is never part of the hash fallback, so ``"0xDEMO"`` and ``"DEMO"`` hash
+    identically (LOW-5).
     """
-    normalized = value[2:] if value.startswith("0x") else value
+    normalized = value[2:] if value.lower().startswith("0x") else value
     try:
         raw = bytes.fromhex(normalized)
     except ValueError:
-        raw = hashlib.sha256(value.encode()).digest()
+        raw = hashlib.sha256(normalized.encode()).digest()
     if len(raw) != 32:
         raw = hashlib.sha256(raw).digest()
     return raw

@@ -52,6 +52,14 @@ fn decode_signature(vrf_data: &VrfOutputData) -> Option<VrfSignature> {
 }
 
 /// Verify a worker-submitted sr25519 VRF proof against the commitment context.
+///
+/// The `block_hash` here is the SUBMISSION context hash derived from the
+/// including block's parent hash and number (see `lib.rs::submit_commitment`).
+/// It is intentionally NOT relaxed to "current or a few previous blocks":
+/// accepting a stale context would let a worker grind a small set of audit
+/// scores, so a mismatch must fail closed. The worker is expected to sign
+/// against the just-finalized parent and retry with the new context if its
+/// transaction lands in a later block (MED-4).
 pub fn verify_vrf_proof(
     vrf_data: &VrfOutputData,
     vrf_public_key: &[u8; 32],

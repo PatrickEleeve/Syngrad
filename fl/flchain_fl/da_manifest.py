@@ -30,8 +30,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
+
+# A cid may be an IPFS CID (``Qm...``) OR a LOCAL digest (``sha256:<hex>``) —
+# the latter is the documented transparent fallback when IPFS support is
+# unavailable. It must stay path-safe (no ``/``, ``\\``, ``..``), but unlike a
+# full object-store key it MAY contain the ``:`` scheme separator (Codex P1).
+_CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._\-]*$")
 
 __all__ = [
     "MANIFEST_VERSION",
@@ -93,6 +100,15 @@ class DAEntry:
             raise ValueError(f"unknown DA entry kind: {self.kind}")
         if not isinstance(self.cid, str) or not self.cid:
             raise ValueError("DA entry cid must be a non-empty string")
+        # A cid is (re)used as an object-store key by consumers; constrain it
+        # to a path-safe charset (no separators/traversal) BUT allow the ``:``
+        # scheme separator so LOCAL ``sha256:<digest>`` checkpoint IDs survive
+        # (Codex P1).
+        if not _CID_RE.fullmatch(self.cid) or ".." in self.cid:
+            raise ValueError(
+                "DA entry cid must be a safe object key (no '..', no path "
+                f"separators): {self.cid!r}"
+            )
         if int(self.size) < 0:
             raise ValueError("DA entry size must be non-negative")
         digest = str(self.sha256).lower()
@@ -167,16 +183,25 @@ class DataAvailabilityManifest:
             raise ValueError("DA manifest must be a JSON object")
         if int(obj.get("version", -1)) != MANIFEST_VERSION:
             raise ValueError(f"unsupported DA manifest version: {obj.get('version')}")
-        entries = [
-            DAEntry(
-                kind=str(raw["kind"]),
-                cid=str(raw["cid"]),
-                size=int(raw["size"]),
-                sha256=str(raw["sha256"]),
-                replicas=[str(r) for r in raw.get("replicas", [])],
+        raw_entries = obj.get("entries")
+        if not isinstance(raw_entries, list):
+            raise ValueError("DA manifest 'entries' must be a JSON array")
+        entries: list[DAEntry] = []
+        for raw in raw_entries:
+            if not isinstance(raw, dict):
+                raise ValueError("DA manifest entries must be JSON objects")
+            replicas = raw.get("replicas")
+            if replicas is not None and not isinstance(replicas, list):
+                raise ValueError("DA entry 'replicas' must be a JSON array")
+            entries.append(
+                DAEntry(
+                    kind=str(raw["kind"]),
+                    cid=str(raw["cid"]),
+                    size=int(raw["size"]),
+                    sha256=str(raw["sha256"]),
+                    replicas=[str(r) for r in replicas] if replicas else [],
+                )
             )
-            for raw in obj.get("entries", [])
-        ]
         manifest = cls(
             task_id=int(obj["task_id"]),
             round_id=int(obj["round_id"]),

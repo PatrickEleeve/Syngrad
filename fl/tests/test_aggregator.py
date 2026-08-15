@@ -1,9 +1,18 @@
 import json
+import threading
 import time
 
+import grpc
 import pytest
 
-from flchain_fl.aggregator import AggregatorWorkerService, SecureAggregator
+from flchain_fl.aggregator import (
+    AggregatorWorkerService,
+    RegisteredWorker,
+    SecureAggregator,
+    _LivenessContext,
+    _is_transient_finalize_error,
+)
+from flchain_fl.worker import _extend_watch_deadline, _v2_post_opening_watch_seconds
 from flchain_fl.ipfs_client import LocalFileStorage
 from flchain_fl.ops_report import OpsReportWriter
 
@@ -21,6 +30,193 @@ def test_aggregator_computes_weighted_average():
     assert result.num_workers == 2
     assert result.total_samples == 40
     assert result.weighted_average_quantized_norm == 175.0
+
+
+def test_pending_finalize_is_restored_when_aggregation_raises():
+    # Codex P1: popping the snapshot before finalize means a persist/abort
+    # failure would leave GetRoundAnchor unready with no retry path.
+    class _Stub:
+        def __init__(self):
+            self._finalize_lock = threading.Lock()
+            self._pending_finalize = {(0, 1): {"round_seed": b"s"}}
+            self._v2_round_results = {}
+
+        def _finalize_v2_round_from_snapshot(self, key, snapshot, context):
+            raise RuntimeError("persist failed")
+
+    stub = _Stub()
+    with pytest.raises(RuntimeError, match="persist failed"):
+        AggregatorWorkerService._run_pending_finalize(stub, (0, 1), None)
+    assert stub._pending_finalize[(0, 1)]["round_seed"] == b"s"
+
+
+def test_deterministic_finalize_failure_is_not_requeued():
+    class _Abort(Exception):
+        def code(self):
+            return grpc.StatusCode.FAILED_PRECONDITION
+
+    class _Stub:
+        def __init__(self):
+            self._finalize_lock = threading.Lock()
+            self._lock = threading.Lock()
+            self._pending_finalize = {(0, 1): {"round_seed": b"s"}}
+            self._v2_round_results = {}
+
+        def _finalize_v2_round_from_snapshot(self, key, snapshot, context):
+            raise _Abort("aggregate sketch mismatch")
+
+    stub = _Stub()
+    with pytest.raises(_Abort):
+        AggregatorWorkerService._run_pending_finalize(stub, (0, 1), None)
+    assert (0, 1) not in stub._pending_finalize
+    assert stub._v2_round_results[(0, 1)]["finalize_failed"] is True
+
+
+def test_liveness_abort_preserves_grpc_status_and_is_not_requeued():
+    context = _LivenessContext()
+    with pytest.raises(Exception) as exc_info:
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, "aggregate sketch mismatch")
+    assert exc_info.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert _is_transient_finalize_error(exc_info.value) is False
+
+    class _Stub:
+        def __init__(self):
+            self._finalize_lock = threading.Lock()
+            self._lock = threading.Lock()
+            self._pending_finalize = {(0, 1): {"round_seed": b"s"}}
+            self._v2_round_results = {}
+
+        def _finalize_v2_round_from_snapshot(self, key, snapshot, context):
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, "aggregate sketch mismatch")
+
+    stub = _Stub()
+    with pytest.raises(Exception, match="aggregate sketch mismatch"):
+        AggregatorWorkerService._run_pending_finalize(stub, (0, 1), _LivenessContext())
+    assert (0, 1) not in stub._pending_finalize
+    assert stub._v2_round_results[(0, 1)]["finalize_failed"] is True
+
+
+def test_unknown_finalize_error_fails_closed_except_persist_and_oserror():
+    assert _is_transient_finalize_error(RuntimeError("boom")) is False
+    assert _is_transient_finalize_error(RuntimeError("persist failed")) is True
+    assert _is_transient_finalize_error(OSError("disk full")) is True
+    assert _is_transient_finalize_error(TimeoutError("ipfs")) is True
+
+
+class _FakeCommitment:
+    def __init__(self, worker_id: str, task_id: int, epoch: int):
+        self.worker_id = worker_id
+        self.task_id = task_id
+        self.epoch = epoch
+        self.num_samples = 1
+        self.num_steps = 1
+        self.gradient_norm_quantized = 1
+        self.model_hash = b"demo"
+        self.dp_noise_commitment = b"\x01" * 32
+        self.shard_index = 0
+        self.proof_worker = worker_id.encode("ascii")
+
+    def SerializeToString(self, deterministic=True):  # noqa: ARG002
+        return b"commitment"
+
+
+def _masked_request(worker_id: str, peers: list[str], *, task_id: int = 1, epoch: int = 1):
+    return type(
+        "Req",
+        (),
+        {
+            "worker_id": worker_id,
+            "task_id": task_id,
+            "epoch": epoch,
+            "num_samples": 1,
+            "masked_norm": 1,
+            "commitment": _FakeCommitment(worker_id, task_id, epoch),
+            "unmask_commitments": {peer: b"\x02" * 32 for peer in peers},
+        },
+    )()
+
+
+def _register_dh_worker(service, worker_id: str, epoch: int, assignment_index: int) -> None:
+    service._workers_by_epoch.setdefault(epoch, {})[worker_id] = RegisteredWorker(
+        worker_id=worker_id,
+        epoch=epoch,
+        capability={},
+        assignment_index=assignment_index,
+        declared_shard=0,
+    )
+    service._public_keys_by_epoch.setdefault(epoch, {})[worker_id] = f"pk-{worker_id}".encode()
+
+
+def test_first_accepted_dh_submit_freezes_the_first_lock_cohort(monkeypatch):
+    monkeypatch.setattr(
+        "flchain_fl.aggregator._verify_proto_commitment",
+        lambda *_args, **_kwargs: (True, ""),
+    )
+    service = AggregatorWorkerService(min_steps=1, secure_agg_protocol="dh")
+    _register_dh_worker(service, "a", 1, 0)
+    _register_dh_worker(service, "b", 1, 1)
+
+    response = service.SubmitMaskedGradient(_masked_request("a", ["b"]), _FakeContext())
+    assert response.accepted is True
+    assert service._frozen_mask_cohort[(1, 0)] == {"a", "b"}
+
+    _register_dh_worker(service, "c", 1, 2)
+    with pytest.raises(_ShareKeyAbort, match="not in this round"):
+        service.SubmitMaskedGradient(_masked_request("c", ["a", "b"]), _FakeContext())
+
+
+def test_dh_submit_aborts_when_live_group_grows_during_verify(monkeypatch):
+    service = AggregatorWorkerService(min_steps=1, secure_agg_protocol="dh")
+    _register_dh_worker(service, "a", 1, 0)
+    _register_dh_worker(service, "b", 1, 1)
+
+    def _verify_and_join(*_args, **_kwargs):
+        _register_dh_worker(service, "c", 1, 2)
+        return True, ""
+
+    monkeypatch.setattr("flchain_fl.aggregator._verify_proto_commitment", _verify_and_join)
+
+    with pytest.raises(_ShareKeyAbort, match="cohort changed"):
+        service.SubmitMaskedGradient(_masked_request("a", ["b"]), _FakeContext())
+    assert (1, 0) not in service._frozen_mask_cohort
+    assert "a" not in service._submissions_by_round.get((1, 1), {})
+
+
+def test_post_opening_watch_covers_host_deadline_and_abort_cap(monkeypatch):
+    monkeypatch.setenv("AGGREGATOR_V2_ROUND_DEADLINE_SECONDS", "120")
+    monkeypatch.setenv("AGGREGATOR_ROUND_ABORT_SECONDS", "600")
+    assert _v2_post_opening_watch_seconds(60) == 600.0
+    monkeypatch.setenv("AGGREGATOR_ROUND_ABORT_SECONDS", "0")
+    assert _v2_post_opening_watch_seconds(60) == 120.0
+
+
+def test_watch_deadline_refreshes_after_a_new_dropout():
+    assert _extend_watch_deadline(10.0, 5.0, now=12.0) == 17.0
+    assert _extend_watch_deadline(20.0, 5.0, now=12.0) == 20.0
+
+
+def test_drop_non_openers_resets_the_reveal_window():
+    service = AggregatorWorkerService(min_steps=1, v2_round_deadline_seconds=0.0)
+    key = (1, 1)
+    service._v2_seed_fixed_at[key] = time.monotonic() - 1.0
+    service._v2_survivors_by_round[key] = {"a", "b"}
+    service._v2_dropped_by_round[key] = set()
+    service._sketch_openings_by_round[key] = {"a": {}}
+    service._v2_stream_hashes_by_round[key] = {"a": {"b": b"h"}}
+    service._workers_by_epoch[1] = {}
+    service._v2_reveal_phase_at[key] = 1.0
+    service._maybe_drop_non_openers_locked(key)
+    assert "b" in service._v2_dropped_by_round[key]
+    assert service._v2_reveal_phase_at[key] > 1.0
+
+
+def test_persist_global_model_reraises_so_the_fold_can_roll_back(tmp_path):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    service = AggregatorWorkerService(min_steps=1, state_file=str(blocker / "model.json"))
+    service._global_model = {"rounds": 1, "vector_length": 1, "delta": [0.0]}
+    with pytest.raises(Exception):
+        service._persist_global_model_locked()
 
 
 def test_aggregator_rejects_duplicate_worker_submissions():
@@ -396,6 +592,29 @@ def test_global_model_state_load_rejects_inconsistent_vector(tmp_path):
     assert service._global_model is None
 
 
+def test_get_global_model_clamps_explicit_oversize_limit(monkeypatch):
+    import flchain_fl.aggregator as agg
+    from flchain_fl.proto import worker_pb2
+
+    monkeypatch.setattr(agg, "DEFAULT_GLOBAL_MODEL_PAGE_SIZE", 4)
+    service = AggregatorWorkerService(min_steps=1)
+    service._global_model = {
+        "rounds": 2,
+        "vector_length": 10,
+        "delta": [float(i) for i in range(10)],
+    }
+    response = service.GetGlobalModel(
+        worker_pb2.GlobalModelRequest(
+            worker_id="worker-a",
+            task_id=1,
+            offset=0,
+            limit=10,
+        ),
+        _FakeContext(),
+    )
+    assert list(response.accumulated_delta) == [0.0, 1.0, 2.0, 3.0]
+
+
 def test_global_model_state_disabled_without_state_file():
     service = AggregatorWorkerService()
     service._global_model = {"rounds": 1, "vector_length": 1, "delta": [1.0]}
@@ -643,3 +862,47 @@ def test_masking_peers_scoped_to_shard_group(monkeypatch):
     monkeypatch.setenv("FLCHAIN_SHARD_RANGES", "0")
     legacy = _register(service, "w-a0", 1, shard=0)
     assert set(legacy.peer_worker_ids) == {"w-b0", "w-c1", "w-d1"}
+
+
+def test_abandoned_tombstone_clears_when_a_new_attempt_opens():
+    service = AggregatorWorkerService(min_steps=1)
+    key = (7, 3)
+    other_task = (8, 3)
+    live_epoch = (7, 4)
+    with service._lock:
+        service._abandon_round_locked(key, 3, {"worker-0": object()})
+        assert service._v2_round_results[key]["abandoned"] is True
+        # Leftover from the abandoned attempt (or an in-flight retry): a
+        # new seed would otherwise collide with these records.
+        service._sketch_openings_by_round[key] = {"worker-0": {"opening_bytes": b"old"}}
+        service._submissions_by_round[key] = {"worker-0": {"epoch": 3}}
+        service._sketch_openings_by_round[other_task] = {"other": {"opening_bytes": b"keep"}}
+        service._sketch_openings_by_round[live_epoch] = {"live": {"opening_bytes": b"keep"}}
+    # Same attempt: tombstone stays (no receipt-context change).
+    service.set_receipt_context(7, round_id=1, attempt=1)
+    with service._lock:
+        assert service._v2_round_results[key]["abandoned"] is True
+        assert key in service._sketch_openings_by_round
+    # crank_round opened a new attempt: workers may upload again.
+    service.set_receipt_context(7, round_id=1, attempt=2)
+    with service._lock:
+        assert key not in service._v2_round_results
+        assert key not in service._sketch_openings_by_round
+        assert key not in service._submissions_by_round
+        assert other_task in service._sketch_openings_by_round
+        assert live_epoch in service._sketch_openings_by_round
+
+
+def test_drop_non_revealers_resets_the_reveal_window():
+    service = AggregatorWorkerService(min_steps=1, v2_round_deadline_seconds=0.0)
+    key = (1, 1)
+    service._v2_survivors_by_round[key] = {"a", "b"}
+    service._v2_dropped_by_round[key] = {"c"}
+    service._v2_stream_hashes_by_round[key] = {"a": {"b": b"h", "c": b"h"}}
+    service._v2_unmask_streams_by_round[key] = {("a", "c"): b"stream"}
+    service._workers_by_epoch[1] = {}
+    service._v2_reveal_phase_at[key] = 1.0
+    service._maybe_drop_non_revealers_locked(key)
+    assert "b" in service._v2_dropped_by_round[key]
+    assert "a" in service._v2_survivors_by_round[key]
+    assert service._v2_reveal_phase_at[key] > 1.0

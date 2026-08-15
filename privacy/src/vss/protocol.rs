@@ -2,6 +2,7 @@ use num_bigint::BigUint;
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::{
     IntegerCommitment, ModProof, ProofContext, PublicParams, RangeProof, ShardShare,
@@ -9,11 +10,44 @@ use crate::{
     generate_range_proof_with_context,
 };
 
+/// Errors produced by VSS bundle generation.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum VssError {
+    /// The public parameters failed structural validation.
+    #[error("public parameters failed structural validation: {0}")]
+    InvalidParams(crate::ParamError),
+    /// The secret must lie in `Z_{lift_prime}` for the lifted construction.
+    #[error("secret must be less than lift_prime ({0} >= {1})")]
+    SecretOutOfRange(BigUint, u64),
+}
+
+/// A complete VSS bundle: integer commitment, NIZK proofs, and CRT shares.
+///
+/// # SECURITY WARNING — this type carries SECRET witness material (HIGH)
+///
+/// `secret`, `lifted_secret`, `lift_factor`, and `randomness` are the private
+/// witness behind the commitment and proofs. The struct is
+/// `Serialize`/`Deserialize` and `Clone`, so it is tempting to ship or persist
+/// as-is — DO NOT. Never transmit a bundle to a verifier, aggregator, or
+/// blockchain node; never log it, store it on disk, or put it in a public
+/// store. Publishing these fields breaks the zero-knowledge property and lets
+/// anyone recover the committed gradient.
+///
+/// Publish ONLY the public verification material: `commitment`, `range_proof`,
+/// `public_mod_proof`, `mod_proofs`, and `shares`. The witness fields exist so
+/// the prover can keep a single self-contained object locally;
+/// [`verify_bundle`](crate::verify_bundle) treats `secret` only as the claimed
+/// value bound into the Fiat-Shamir challenges and never requires the witness
+/// to be revealed.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VssBundle {
+    /// SECRET — original un-lifted secret `s` (never publish).
     pub secret: BigUint,
+    /// SECRET — lifted secret `S = s + u * p_0` (never publish).
     pub lifted_secret: BigUint,
+    /// SECRET — lift factor `u` (never publish).
     pub lift_factor: BigUint,
+    /// SECRET — commitment blinding `r` (never publish).
     pub randomness: BigUint,
     pub commitment: IntegerCommitment,
     pub range_proof: RangeProof,
@@ -26,23 +60,41 @@ pub struct VssBundle {
 ///
 /// The `_seed` parameter is accepted for API compatibility but **ignored**.
 /// All cryptographic randomness is drawn from the OS CSPRNG (`OsRng`).
-pub fn prove_secret(params: &PublicParams, secret: impl Into<BigUint>, _seed: u64) -> VssBundle {
+///
+/// Returns an error (rather than panicking) when the secret is outside
+/// `Z_{lift_prime}` or the public parameters are structurally invalid.
+pub fn prove_secret(
+    params: &PublicParams,
+    secret: impl Into<BigUint>,
+    _seed: u64,
+) -> Result<VssBundle, VssError> {
     prove_secret_with_context(params, secret, _seed, &ProofContext::empty())
 }
 
 /// Generate a VSS bundle whose Fiat-Shamir challenges are bound to a public
 /// task/worker/epoch context.
+///
+/// Returns an error (rather than panicking) when the secret is outside
+/// `Z_{lift_prime}` or the public parameters are structurally invalid.
 pub fn prove_secret_with_context(
     params: &PublicParams,
     secret: impl Into<BigUint>,
     _seed: u64,
     context: &ProofContext,
-) -> VssBundle {
+) -> Result<VssBundle, VssError> {
     let secret = secret.into();
-    assert!(
-        secret < BigUint::from(params.lift_prime),
-        "secret must lie in Z_p0 for the lifted VSS construction",
-    );
+    // Fail CLOSED on malformed parameters: an inconsistent parameter set (e.g.
+    // an L that can overflow P_min) would otherwise make the rejection sampling
+    // below spin forever or commit to a value the range proof cannot cover.
+    params
+        .validate_structure()
+        .map_err(VssError::InvalidParams)?;
+    if secret >= BigUint::from(params.lift_prime) {
+        return Err(VssError::SecretOutOfRange(
+            secret.clone(),
+            params.lift_prime,
+        ));
+    }
     let mut rng = StdRng::from_os_rng();
     let lift_prime = BigUint::from(params.lift_prime);
     let lifted_secret;
@@ -117,7 +169,7 @@ pub fn prove_secret_with_context(
         })
         .collect();
 
-    VssBundle {
+    Ok(VssBundle {
         secret,
         lifted_secret,
         lift_factor,
@@ -127,7 +179,7 @@ pub fn prove_secret_with_context(
         public_mod_proof,
         mod_proofs,
         shares,
-    }
+    })
 }
 
 fn sample_commitment_randomness(params: &PublicParams, rng: &mut StdRng) -> BigUint {

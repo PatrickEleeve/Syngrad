@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -73,11 +74,19 @@ class RoundCheckpoint:
             raise ValueError("checkpoint shard/window fields must be non-negative")
         for name in ("accumulated_delta", "round_delta"):
             vector = getattr(self, name)
-            if vector is not None and len(vector) != int(self.vector_length):
-                raise ValueError(
-                    f"checkpoint {name} length {len(vector)} != "
-                    f"vector_length {self.vector_length}"
-                )
+            if vector is not None:
+                if len(vector) != int(self.vector_length):
+                    raise ValueError(
+                        f"checkpoint {name} length {len(vector)} != "
+                        f"vector_length {self.vector_length}"
+                    )
+                # NaN/Infinity would serialize as non-standard JSON and break
+                # the cross-end canonical-hash contract (MED-2).
+                for index, value in enumerate(vector):
+                    if not math.isfinite(float(value)):
+                        raise ValueError(
+                            f"checkpoint {name}[{index}] is not a finite number"
+                        )
         if (self.accumulated_delta is None) != (self.round_delta is None):
             raise ValueError(
                 "checkpoint delta vectors must be present together or not at all"
@@ -129,7 +138,11 @@ class RoundCheckpoint:
         """Canonical byte encoding — what the DA manifest entry's sha256
         commits to (same convention as ``DataAvailabilityManifest``)."""
         return json.dumps(
-            self.to_obj(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            self.to_obj(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
         ).encode("utf-8")
 
     @classmethod

@@ -125,7 +125,20 @@ class FedAvgChain(_BASE_STRATEGY):
         proceed.  Raises ``RuntimeError`` when the threshold is not met.
     chain_client:
         Optional chain client used for on-chain commitment lookups.  When
-        *None* the ``verified`` flag on each ``FitResult`` is used directly.
+        *None* the ``verified`` flag on each ``FitResult`` is used (offline
+        / simulation). When a client is configured, worker-supplied
+        ``verified`` is ignored and missing authoritative lookups fail closed.
+    task_id:
+        On-chain task used to key verified-commitment lookups.
+    epoch:
+        Training epoch used to key lookups. When omitted, the chain
+        client's ``get_task_epoch`` is used. Worker metadata is ignored.
+    shard_index:
+        Shard used to key verified-commitment lookups (default 0).
+    worker_accounts:
+        Optional mapping from Flower transport CIDs to on-chain worker
+        accounts. Required when the chain client resolves SS58/hex
+        identities and Flower CIDs differ from those accounts.
     """
 
     def __init__(
@@ -136,6 +149,10 @@ class FedAvgChain(_BASE_STRATEGY):
         shapley_seed: int | bytes | str | None = None,
         min_fit_clients: int = 1,
         chain_client: Any = None,
+        task_id: int | None = None,
+        epoch: int | None = None,
+        shard_index: int = 0,
+        worker_accounts: dict[str, str] | None = None,
     ) -> None:
         if _FLWR_AVAILABLE:
             super().__init__()
@@ -144,6 +161,14 @@ class FedAvgChain(_BASE_STRATEGY):
         self.shapley_seed = shapley_seed
         self.min_fit_clients = min_fit_clients
         self.chain_client = chain_client
+        self.task_id = None if task_id is None else int(task_id)
+        self.epoch = None if epoch is None else int(epoch)
+        self.shard_index = int(shard_index)
+        self.worker_accounts = (
+            None
+            if worker_accounts is None
+            else {str(cid): str(account) for cid, account in worker_accounts.items()}
+        )
 
         # Checkpoints: round → CID
         self._checkpoint_cids: dict[int, str] = {}
@@ -162,8 +187,8 @@ class FedAvgChain(_BASE_STRATEGY):
 
         Steps:
         1. Normalise inputs to ``FitResult`` objects.
-        2. Filter: only accept results with ``verified=True`` (or confirmed
-           on-chain via ``chain_client`` when available).
+        2. Filter: only accept results whose on-chain commitment is
+           verified (or ``verified=True`` when no chain client is configured).
         3. Guard: abort if fewer than ``min_fit_clients`` remain.
         4. Compute Shapley weights.
         5. Produce weighted-average model update.
@@ -355,7 +380,7 @@ class FedAvgChain(_BASE_STRATEGY):
             Aggregated model update in the same format as ``FitResult.model_update``.
         """
         if not results:
-            return {}
+            raise ValueError("weighted_average requires at least one result")
 
         weight_sum = sum(weights)
         if weight_sum == 0.0:
@@ -371,12 +396,19 @@ class FedAvgChain(_BASE_STRATEGY):
 
         aggregated: dict[str, Any] = {}
         for key in all_keys:
+            # HIGH-3: a key absent from some workers must not be diluted by the
+            # FULL global weight sum — renormalise over the workers that DID
+            # report it, so a missing parameter keeps its true weighted mean
+            # instead of being silently shrunk.
             values_and_weights = [
                 (r.model_update[key], w)
                 for r, w in zip(results, weights)
                 if key in r.model_update
             ]
             if not values_and_weights:
+                continue
+            present_weight_sum = sum(w for _, w in values_and_weights)
+            if present_weight_sum == 0.0:
                 continue
 
             first_val, _ = values_and_weights[0]
@@ -385,8 +417,14 @@ class FedAvgChain(_BASE_STRATEGY):
                 # Try torch.Tensor aggregation
                 import torch  # type: ignore[import-not-found]
                 if isinstance(first_val, torch.Tensor):
+                    for val, _w in values_and_weights[1:]:
+                        if val.shape != first_val.shape:
+                            raise ValueError(
+                                f"shape mismatch for parameter {key!r}: expected "
+                                f"{tuple(first_val.shape)}, got {tuple(val.shape)}"
+                            )
                     agg = sum(v * w for v, w in values_and_weights)  # type: ignore[assignment]
-                    aggregated[key] = agg / weight_sum
+                    aggregated[key] = agg / present_weight_sum
                     continue
             except ImportError:
                 pass
@@ -394,22 +432,41 @@ class FedAvgChain(_BASE_STRATEGY):
             # Numeric scalar
             if isinstance(first_val, (int, float)):
                 agg_scalar = sum(v * w for v, w in values_and_weights)
-                aggregated[key] = agg_scalar / weight_sum
+                aggregated[key] = agg_scalar / present_weight_sum
                 continue
 
             # List of numerics (e.g. flattened tensor)
             if isinstance(first_val, list) and first_val and isinstance(first_val[0], (int, float)):
                 length = len(first_val)
+                for val, _w in values_and_weights[1:]:
+                    if not isinstance(val, list) or not val or not isinstance(val[0], (int, float)):
+                        raise ValueError(
+                            f"shape mismatch for parameter {key!r}: expected a list "
+                            f"of numerics, got {type(val).__name__}"
+                        )
+                    if len(val) != length:
+                        raise ValueError(
+                            f"shape mismatch for parameter {key!r}: expected length "
+                            f"{length}, got {len(val)}"
+                        )
                 agg_list = [0.0] * length
                 for val, w in values_and_weights:
-                    if len(val) == length:
-                        for i, v in enumerate(val):
-                            agg_list[i] += v * w
-                aggregated[key] = [x / weight_sum for x in agg_list]
+                    for i, v in enumerate(val):
+                        agg_list[i] += v * w
+                aggregated[key] = [x / present_weight_sum for x in agg_list]
                 continue
 
             # Fallback: use value from first result
             aggregated[key] = first_val
+
+        # LOW-14: an all-empty aggregate is almost always a caller bug (every
+        # worker reported an empty model_update). Reject it loudly instead of
+        # returning an empty dict that callers would upload as a checkpoint.
+        if not aggregated:
+            raise ValueError(
+                "weighted_average produced an empty aggregate: every result's "
+                "model_update was empty"
+            )
 
         return aggregated
 
@@ -492,21 +549,17 @@ class FedAvgChain(_BASE_STRATEGY):
     ) -> list[FitResult]:
         """Return only results whose on-chain commitment has been verified.
 
-        When a ``chain_client`` is configured, the on-chain state is the
-        authoritative source.  Otherwise the ``verified`` flag on the result
-        object is used.
+        A configured ``chain_client`` is the only authoritative source. The
+        worker-supplied ``verified`` flag is used only when no chain client
+        is attached; missing task/epoch context or a missing lookup fails
+        closed (Codex P1).
         """
         verified: list[FitResult] = []
         for r in results:
-            if self.chain_client is not None:
-                is_ok = bool(
-                    getattr(self.chain_client, "is_commitment_verified", lambda *_: False)(
-                        r.worker_id, server_round
-                    )
-                )
-            else:
+            if self.chain_client is None:
                 is_ok = r.verified
-
+            else:
+                is_ok = self._chain_commitment_verified(r)
             if is_ok:
                 verified.append(r)
             else:
@@ -516,6 +569,77 @@ class FedAvgChain(_BASE_STRATEGY):
                     r.worker_id,
                 )
         return verified
+
+    def _resolve_task_id(self, result: FitResult) -> int | None:
+        del result
+        if self.task_id is not None:
+            return int(self.task_id)
+        return None
+
+    def _resolve_epoch(self, result: FitResult, task_id: int) -> int | None:
+        del result
+        if self.epoch is not None:
+            return int(self.epoch)
+        reader = getattr(self.chain_client, "get_task_epoch", None)
+        if not callable(reader):
+            return None
+        try:
+            return int(reader(int(task_id)))
+        except Exception:  # noqa: BLE001 - missing epoch is fail-closed
+            return None
+
+    def _resolve_shard(self, result: FitResult) -> int:
+        del result
+        # Worker-supplied shard_index is not authoritative (Codex P1).
+        return int(self.shard_index)
+
+    def _resolve_worker_account(self, result: FitResult) -> str | None:
+        cid = str(result.worker_id)
+        if self.worker_accounts is not None:
+            mapped = self.worker_accounts.get(cid)
+            return str(mapped) if mapped else None
+        return cid
+
+    def _chain_commitment_verified(self, result: FitResult) -> bool:
+        task_id = self._resolve_task_id(result)
+        if task_id is None:
+            return False
+        epoch = self._resolve_epoch(result, task_id)
+        if epoch is None:
+            return False
+        shard_index = self._resolve_shard(result)
+        account = self._resolve_worker_account(result)
+        if not account:
+            return False
+        checker = getattr(self.chain_client, "is_commitment_verified", None)
+        if callable(checker):
+            try:
+                return bool(
+                    checker(
+                        account,
+                        int(task_id),
+                        int(epoch),
+                        int(shard_index),
+                    )
+                )
+            except TypeError:
+                return False
+            except Exception:  # noqa: BLE001 - lookup failure is fail-closed
+                return False
+        lister = getattr(self.chain_client, "list_commitments", None)
+        if not callable(lister):
+            return False
+        try:
+            from .chain_client import _commitment_is_verified
+
+            return _commitment_is_verified(
+                lister(int(task_id)) or [],
+                worker_id=account,
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+            )
+        except Exception:  # noqa: BLE001 - lookup failure is fail-closed
+            return False
 
 
 # ---------------------------------------------------------------------------

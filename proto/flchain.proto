@@ -102,8 +102,8 @@ message SketchOpening {
 // --- VRF Output with Proof ---
 
 message VrfOutputData {
-  bytes output = 1;                          // 32 bytes: SHA-256(proof), used for audit score
-  bytes proof = 2;                           // 64 bytes: sr25519 signature over VRF input
+  bytes output = 1;                          // 32 bytes: sr25519 VRF output (make_bytes)
+  bytes proof = 2;                           // 64-byte sr25519 VRF proof
 }
 
 // --- Gradient Commitment (submitted by workers) ---
@@ -149,17 +149,46 @@ message GradientCommitment {
 
   // FL protocol version this commitment was produced under (0 = legacy).
   uint32 protocol_version = 20;
+
+  // M7/spec-12..16 fields. The worker/aggregator gRPC envelope is the pre-M7
+  // V1 compatibility view; production chain submissions carry these through
+  // the direct SCALE encoder in flchain_fl.chain_client. Declaring them here
+  // keeps the protobuf schema aligned with on-chain `GradientCommitmentData`.
+  uint64 dp_sigma_quantized = 21;
+  DpPolicyData dp_policy = 22;
+  VectorCommitmentMetaData vector_meta = 23;
+  TranscriptMetaData transcript_meta = 24;
+}
+
+message DpPolicyData {
+  uint32 sample_rate_milli = 1;
+  uint64 clip_norm_quantized = 2;
+  uint32 accountant_id = 3;
+}
+
+message VectorCommitmentMetaData {
+  uint64 vector_len = 1;
+  uint32 chunk_count = 2;
+  uint32 quantization_version = 3;
+  bytes payload_root = 4;                    // optional on-chain (empty = absent)
+}
+
+message TranscriptMetaData {
+  bytes training_commitment = 1;
+  bytes transcript_root = 2;
+  uint32 num_leaves = 3;
+  uint32 scale_log2 = 4;
 }
 
 // --- VSS Public Parameters ---
 
 message PublicParams {
-  bytes rsa_modulus = 1;                     // N = P' * Q'
+  bytes rsa_modulus = 1;                     // N = P * Q (safe primes P = 2P' + 1, Q = 2Q' + 1)
   bytes generator_g = 2;                     // g ∈ QR_N
   bytes generator_h = 3;                     // h ∈ QR_N, log_g(h) unknown
-  repeated uint64 crt_primes = 4;           // {p_0, p_1, ..., p_n}
+  repeated uint64 crt_primes = 4;           // shard primes p_1..p_n (lift_prime is separate)
   uint32 threshold = 5;                     // T: reconstruction threshold
-  bytes p_min = 6;                          // Reconstruction uniqueness bound, big-endian (product of T primes overflows uint64)
+  bytes p_min = 6;                          // Reconstruction uniqueness bound, big-endian
   uint64 randomness_bound_l = 7;            // L: randomness bound
   uint64 lift_prime = 8;                    // p_0: secret-space modulus
 }

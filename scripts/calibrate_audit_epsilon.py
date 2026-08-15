@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import statistics
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "fl"))
@@ -94,7 +93,15 @@ def emit(
         captured: list[dict] = []
 
         class _Sink:
-            def record(self, index, *, state_before, optimizer_before, state_after):
+            def record(
+                self,
+                index,
+                *,
+                captured=captured,
+                state_before,
+                optimizer_before,
+                state_after,
+            ):
                 captured.append(
                     {
                         "index": index,

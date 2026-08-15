@@ -33,7 +33,7 @@ def _make_rust_bundle():
     bundle = prover.commit_and_prove(
         gradient_norm=0.05,
         shard_index=0,
-        dp_noise_seed=b"chain-client-test",
+        dp_noise_seed=hashlib.sha256(b"chain-client-test").digest(),
         dp_sigma=0.8,
     )
     return params, bundle
@@ -216,7 +216,12 @@ class _FlakySubstrate:
         self.submitted_extrinsics.append(extrinsic)
         if self.submit_failures > 0:
             self.submit_failures -= 1
-            raise RuntimeError("temporary submit failure")
+            # A transport-class failure (stale/half-open socket): the ONLY
+            # class _retry_rpc retries on the submit path (MED-* socket
+            # hardening). A generic RuntimeError is now surfaced immediately
+            # so the retry tests must simulate the wedged socket, not a
+            # generic error.
+            raise _WedgedSocketError("temporary submit failure")
         return _FakeReceipt(_extrinsic_hash_of(self.RAW_EXTRINSIC))
 
     def rpc_request(self, method, params):
@@ -257,6 +262,7 @@ def _make_test_client(substrate):
     client._max_backoff_seconds = 0.0
     client._sleep = lambda _seconds: None
     client._nonce_lock = threading.Lock()
+    client._connection_lock = threading.Lock()
     client._cached_nonces = {}
     client._substrate = substrate
     client._signer = _FakeKeypair("5Alice")

@@ -12,11 +12,11 @@ flchain-task-registry = { path = "../task-registry", default-features = false }
 frame-support.workspace = true
 frame-system.workspace = true
 scale-info.workspace = true
+sp-io.workspace = true
 sp-runtime.workspace = true
 sp-std.workspace = true
 
 [dev-dependencies]
-sp-io.workspace = true
 pallet-balances = { workspace = true, features = ["std"] }
 proptest = "1"
 
@@ -30,6 +30,7 @@ std = [
     "frame-support/std",
     "frame-system/std",
     "scale-info/std",
+    "sp-io/std",
     "sp-runtime/std",
     "sp-std/std",
 ]

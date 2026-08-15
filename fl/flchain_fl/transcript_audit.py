@@ -73,6 +73,7 @@ FINDING_COMMITMENT_MISMATCH = "training_commitment_mismatch"
 FINDING_NO_DATASET_COMMITMENT = "no_dataset_commitment"
 FINDING_LEAF_MISMATCH = "transcript_leaf_mismatch"
 FINDING_LEAF_PATH_INVALID = "transcript_path_invalid"
+FINDING_MODEL_ROOT_MISMATCH = "model_root_mismatch"
 FINDING_RECORD_PATH_INVALID = "record_path_invalid"
 FINDING_BATCH_MISMATCH = "batch_indices_mismatch"
 FINDING_STEP_MISMATCH = "reexecution_mismatch"
@@ -200,7 +201,6 @@ class TranscriptAuditor:
             transcript_root = bytes.fromhex(payload["transcript_root"])
             salt = bytes.fromhex(payload["dataset_salt"])
             hyper_params = dict(payload["hyper_params"])
-            n_records = int(payload["n_records"])
             revealed = {int(entry["index"]): entry for entry in payload["steps"]}
             disclosed = sum(len(entry.get("batch") or []) for entry in payload["steps"])
         except (KeyError, TypeError, ValueError) as exc:
@@ -226,15 +226,21 @@ class TranscriptAuditor:
         if committed is None:
             findings.append(AuditFinding(FINDING_NO_DATASET_COMMITMENT))
             return TranscriptAuditResult(False, 0, findings)
-        data_root, _committed_records = committed
+        data_root, committed_records = committed
 
         on_chain = self._chain_transcript_meta(task_id, worker, epoch, shard_index)
-        expected_commitment = training_commitment(
-            data_root=data_root,
-            model_root=model_root,
-            hyper=hyper_hash(**hyper_params),
-            seed=seed,
-        )
+        try:
+            expected_commitment = training_commitment(
+                data_root=data_root,
+                model_root=model_root,
+                hyper=hyper_hash(**hyper_params),
+                seed=seed,
+            )
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            # A malformed hyper-parameter preimage (missing knob, unhashable
+            # value) must fail the audit cleanly, never crash the committee.
+            findings.append(AuditFinding(FINDING_MALFORMED, detail=str(exc)[:120]))
+            return TranscriptAuditResult(False, 0, findings)
         if on_chain is not None:
             if bytes(on_chain.get("training_commitment", b"")) != expected_commitment:
                 # Either the worker trained on a dataset other than the one it
@@ -268,17 +274,30 @@ class TranscriptAuditor:
 
             # --- check 1: the revealed states rebuild the COMMITTED leaf --
             try:
+                state_before_hash = state_hash(
+                    entry["state_before"], scale_log2=scale_log2
+                )
                 leaf = transcript_leaf(
                     step,
-                    state_hash(entry["state_before"], scale_log2=scale_log2),
+                    state_before_hash,
                     state_hash(entry["optimizer_before"], scale_log2=scale_log2),
                     state_hash(entry["state_after"], scale_log2=scale_log2),
                     int(entry["grad_norm_quantized"]),
                 )
                 path = [bytes.fromhex(node) for node in entry["leaf_path"]]
-            except (KeyError, TypeError, ValueError) as exc:
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                # OverflowError: a negative/oversized grad_norm_quantized
+                # cannot be encoded into the 16-byte leaf field; treat it as
+                # malformed rather than crashing the whole committee.
                 findings.append(
                     AuditFinding(FINDING_MALFORMED, step=step, detail=str(exc)[:120])
+                )
+                continue
+            if step == 0 and state_before_hash != model_root:
+                # LOW-13: step 0 must depart from the committed model_root. A
+                # transcript that starts from anything else was fabricated.
+                findings.append(
+                    AuditFinding(FINDING_MODEL_ROOT_MISMATCH, step=step)
                 )
                 continue
             if not verify_merkle_path(leaf, step, path, transcript_root):
@@ -294,7 +313,7 @@ class TranscriptAuditor:
                     record_leaf = dataset_leaf(opened["record"], salt=salt)
                     record_path = [bytes.fromhex(node) for node in opened["path"]]
                     record_index = int(opened["index"])
-                except (KeyError, TypeError, ValueError):
+                except (KeyError, TypeError, ValueError, OverflowError):
                     record_ok = False
                     break
                 if not verify_merkle_path(record_leaf, record_index, record_path, data_root):
@@ -305,7 +324,10 @@ class TranscriptAuditor:
                 continue
 
             # --- check 3: the batch is PRF(seed, i), not one it chose -----
-            expected_indices = derive_batch_indices(seed, step, batch_size, n_records)
+            # MED-9: the PRF's dataset size is the CHAIN's committed n_records,
+            # never the reveal's self-reported one — otherwise a worker that
+            # inflated its committed dataset could force a cheaper batch.
+            expected_indices = derive_batch_indices(seed, step, batch_size, committed_records)
             if [int(opened["index"]) for opened in batch] != expected_indices:
                 findings.append(AuditFinding(FINDING_BATCH_MISMATCH, step=step))
                 continue

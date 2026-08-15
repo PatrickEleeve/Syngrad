@@ -113,8 +113,19 @@ jobs:
       # this before: the spec silently shipped without the A2 unbonding
       # delay while its doc comment claimed parity with
       # chain/specs/production-genesis-patch.json.
+      #
+      # HIGH-1: the builder now REFUSES well-known dev seeds, published
+      # BIP39 fixtures, and every `//`-prefixed SURI. CI supplies
+      # throwaway 32-byte hex SURIs just to exercise the builder; a real
+      # deployment passes real secrets.
       - name: Check built-in testnet spec is production-safe
         run: |
+          SUDO="0x$(openssl rand -hex 32)"
+          V0="0x$(openssl rand -hex 32)"
+          V1="0x$(openssl rand -hex 32)"
+          V2="0x$(openssl rand -hex 32)"
+          FLCHAIN_TESTNET_SUDO_SEED="$SUDO" \
+          FLCHAIN_TESTNET_VALIDATOR_SEEDS="$V0,$V1,$V2" \
           ./target/release/flchain-node build-spec --chain testnet --raw > /tmp/testnet-raw.json
           python3 scripts/check_prod_spec.py /tmp/testnet-raw.json
 

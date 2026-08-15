@@ -99,9 +99,15 @@ class AggregatorAnchor:
 def build_leaders() -> dict[int, RoundLeader]:
     from flchain_fl.object_store import build_object_store
 
+    signer_uri = os.getenv("CHAIN_SIGNER_URI")
+    if not signer_uri:
+        raise SystemExit(
+            "CHAIN_SIGNER_URI is required (the bonded aggregator's key); "
+            "set it before starting the leader loop"
+        )
     chain = SubstrateRPCClient(
         RPC_URL,
-        signer_uri=os.environ["CHAIN_SIGNER_URI"],
+        signer_uri=signer_uri,
         auto_seal=False,
     )
     anchor = AggregatorAnchor(AGGREGATOR_URL)
@@ -125,8 +131,25 @@ def build_leaders() -> dict[int, RoundLeader]:
     }
 
 
+def _build_leaders_with_retry() -> dict[int, RoundLeader]:
+    while True:
+        try:
+            return build_leaders()
+        except OSError as exc:
+            # Startup dependency (node / aggregator not ready yet) — keep
+            # retrying instead of dying on first boot. Config errors
+            # (SystemExit for a missing CHAIN_SIGNER_URI, RuntimeError for a
+            # rejected dev key) are not caught here and fail fast.
+            print(
+                f"leader startup dependency unavailable: {exc}; "
+                f"retrying in {INTERVAL}s",
+                flush=True,
+            )
+            time.sleep(INTERVAL)
+
+
 def main() -> None:
-    leaders = build_leaders()
+    leaders = _build_leaders_with_retry()
     print(
         f"leader loop: rpc={RPC_URL} aggregator={AGGREGATOR_URL} "
         f"tasks={TASK_IDS} interval={INTERVAL}s model={CHECKPOINT_MODEL}",

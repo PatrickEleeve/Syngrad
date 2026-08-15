@@ -1,6 +1,6 @@
 # FLChain worker image with Rust VSS bindings.
 
-FROM rust:1.93-bookworm AS rust-toolchain
+FROM rust:1.96.1-bookworm AS rust-toolchain
 
 FROM python:3.13-slim-bookworm AS privacy-builder
 

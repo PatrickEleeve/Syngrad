@@ -187,6 +187,7 @@ pub mod pallet {
     use codec::Encode;
     use flchain_task_registry::{TaskId, TaskStatus, VerificationProfile};
     use frame_support::pallet_prelude::*;
+    use frame_support::traits::ConstU32;
     use frame_system::pallet_prelude::*;
 
     use crate::weights::WeightInfo;
@@ -283,6 +284,22 @@ pub mod pallet {
         #[pallet::constant]
         type MaxRoundParticipants: Get<u32>;
 
+        /// Worst-case `RoundOpenings` prefix length cleared on a timeout
+        /// retry. Must be `>= max(MaxRoundParticipants,
+        /// fl-pow::MaxVerifiedCommitmentsPerTask)` so a crank never
+        /// under-weighs or strands leftover openings if those caps diverge.
+        #[pallet::constant]
+        type MaxOpeningsClear: Get<u32>;
+
+        /// S5 (Codex P2): capacity of the per-(task, epoch) alignment ledger.
+        /// It holds one entry per (shard, worker) for EVERY shard of a
+        /// multi-shard task, so it must scale with the participant cap × the
+        /// max number of shards per task — not with `MaxRoundParticipants`
+        /// alone (a single-shard cap would silently drop later shards' scores
+        /// once the vector fills).
+        #[pallet::constant]
+        type MaxAlignmentEntriesPerEpoch: Get<u32>;
+
         /// S6a: deviation multiple for the robust outlier statistic, ×100
         /// (`350` = 3.5·MAD). Integer because the runtime has no floats.
         #[pallet::constant]
@@ -375,7 +392,34 @@ pub mod pallet {
     }
 
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
+
+    /// S5 alignment-ledger SCALE layout changed this release (MED-3): entries
+    /// went from `(AccountId, i32)` pairs to `(ShardIndex, AccountId, i32)`
+    /// triples. A chain upgrading with existing entries would mis-decode the
+    /// old bytes as the new triple, so version 1 clears the ledger — alignment
+    /// is per-epoch ephemeral score data, safe to drop (Codex P1).
+    pub(crate) const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+
+    /// Keys cleared per block while dropping the pre-triple alignment
+    /// ledger. Tests use a tighter bound so the cursor path is exercised
+    /// (Codex P1).
+    #[cfg(not(test))]
+    const ALIGNMENT_MIGRATE_LIMIT: u32 = 64;
+    #[cfg(test)]
+    const ALIGNMENT_MIGRATE_LIMIT: u32 = 2;
+
+    #[pallet::hooks]
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_runtime_upgrade() -> Weight {
+            Self::migrate_round_alignment_batch()
+        }
+
+        fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
+            Self::migrate_round_alignment_batch()
+        }
+    }
 
     /// Live (or most recent terminal) round state per `(task, shard)`
     /// (per-shard rounds, spec 21; shard 0 = legacy task-scoped round).
@@ -442,9 +486,13 @@ pub mod pallet {
     /// single-shard tasks that is every `Finalized` round with a one-entry
     /// list, exactly the pre-spec-21 behaviour. Consumed by the rewards
     /// pallet's `RoundFinalizedProvider` settlement gate and the
-    /// cross-shard `epoch_round_loss_delta` aggregation (spec 22); each
-    /// entry is removed when its producing round is pruned (the key goes
-    /// with the last entry).
+    /// cross-shard `epoch_round_loss_delta` aggregation (spec 22). Each
+    /// shard entry is dropped when its producing round is pruned; the KEY
+    /// is retained (possibly as an empty list) so
+    /// [`Pallet::is_epoch_round_finalized`] stays true after the last
+    /// producing round is reclaimed. Removing the key would make a later
+    /// reward crank treat the epoch as never-finalized and slash honest
+    /// V2 workers for `MissingSketchOpening` (Codex P1).
     #[pallet::storage]
     #[pallet::getter(fn finalized_epoch_rounds)]
     pub type FinalizedEpochRounds<T: Config> = StorageDoubleMap<
@@ -546,12 +594,17 @@ pub mod pallet {
 
     /// S5: per-worker leave-one-out alignment (bps, ±10_000) for the round
     /// attempt, keyed `(task, epoch)` so settlement can read it after the
-    /// round's per-shard state has been cleared.
+    /// round's per-shard state has been cleared. `prune_round` does not
+    /// remove this map; rewards settlement consumes it.
     ///
     /// This is what gives the α = 0.6 reward term individual information.
     /// Before it, every worker in a task/epoch carried the identical
     /// committee-median round loss delta, so a free-rider submitting a
     /// well-formed near-zero update earned the same as real work.
+    ///
+    /// Entries carry the shard index: one entry per (worker, shard), so a
+    /// worker on several shards of a multi-shard task keeps a distinct score
+    /// per shard instead of later shards overwriting earlier ones (MED-3).
     #[pallet::storage]
     #[pallet::getter(fn round_alignment)]
     pub type RoundAlignment<T: Config> = StorageDoubleMap<
@@ -560,9 +613,15 @@ pub mod pallet {
         TaskId,
         Blake2_128Concat,
         u32, // epoch
-        BoundedVec<(T::AccountId, i32), T::MaxRoundParticipants>,
+        BoundedVec<(ShardIndex, T::AccountId, i32), T::MaxAlignmentEntriesPerEpoch>,
         ValueQuery,
     >;
+
+    /// Cursor of the in-flight v0→v1 `RoundAlignment` prefix clear.
+    /// Absent once [`STORAGE_VERSION`] is current.
+    #[pallet::storage]
+    pub(crate) type RoundAlignmentMigrateCursor<T: Config> =
+        StorageValue<_, BoundedVec<u8, ConstU32<512>>, OptionQuery>;
 
     /// Participant set frozen at `close_openings` (workers whose openings
     /// verified; dropped workers excluded) for the shard's current round
@@ -695,12 +754,13 @@ pub mod pallet {
         /// Whether the chain accepts the Phase-2 `finalize_unattested`
         /// bridge.
         ///
-        /// A production spec MUST set this **false explicitly**: the
-        /// checked-in runtime wires `Config::AllowUnattestedFinalize =
-        /// ConstBool<true>` so local stacks work out of the box, so
-        /// OMITTING the field leaves the permissive dev bridge ENABLED.
-        /// `scripts/check_prod_spec.py` fails on an absent flag for exactly
-        /// this reason.
+        /// The runtime now wires `Config::AllowUnattestedFinalize =
+        /// ConstBool<false>` (MED-4), so OMITTING the field yields the strict
+        /// production posture; dev/local chain specs explicitly set this
+        /// `true`. Production patches should still set it **false explicitly**
+        /// so the posture is self-documenting and survives any future default
+        /// flip — `scripts/check_prod_spec.py` fails on an absent flag for
+        /// exactly this reason.
         pub allow_unattested_finalize: bool,
         /// Whether the round cadence starts paused (M8 emergency pause).
         /// Defaults `false`; almost always left unset.
@@ -928,6 +988,9 @@ pub mod pallet {
         /// Rounds exist only for `V2Sketch` tasks; V1 tasks keep the legacy
         /// fl-pow epoch path.
         NotSketchTask,
+        /// The requested shard index does not exist in the task's model
+        /// partition (`shard_index < task.model.num_shards`).
+        UnknownShard,
         /// No bonded aggregators are registered; a leader cannot be elected.
         NoAggregators,
         /// No round state exists for this task.
@@ -946,6 +1009,11 @@ pub mod pallet {
         IntervalNotElapsed,
         /// The checkpoint content id exceeds `MaxCheckpointCidLen`.
         CheckpointCidTooLong,
+        /// The checkpoint content id is empty. The actual checkpoint
+        /// CONTENT is not verifiable on-chain (see `propose_aggregate`) —
+        /// this is a declared trust boundary the committee audits off-chain —
+        /// but an empty id is never a valid pointer and is rejected outright.
+        CheckpointCidEmpty,
         /// `finalize_unattested` is disabled on this chain
         /// (production posture; Phase 4 attestation is the real path).
         UnattestedFinalizeDisabled,
@@ -980,6 +1048,13 @@ pub mod pallet {
         /// The number of submitted openings does not equal
         /// `min(sketch_dim, vector_len)`.
         OpeningCountMismatch,
+        /// The commitment's `vector_len` is below the task's `sketch_dim`.
+        /// A first submitter must not be able to pin the attempt's
+        /// coordinate space to a degenerate vector length (HIGH-1); the
+        /// opened-coordinate count is `min(sketch_dim, vector_len)`, so a
+        /// `vector_len < sketch_dim` would shrink the sketch audit below the
+        /// task-admission floor (`MIN_V2_SKETCH_DIM`).
+        VectorLenTooSmall,
         /// An opening for this worker and round attempt already verified.
         DuplicateOpening,
         /// A coordinate's Merkle path does not verify against the worker's
@@ -1077,14 +1152,14 @@ pub mod pallet {
         /// use [`Call::crank_round_shard`] (same for every task-scoped call
         /// below and its `*_shard` twin — spec 21).
         #[pallet::call_index(0)]
-        #[pallet::weight(T::WeightInfo::crank_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::crank_round(T::MaxOpeningsClear::get()))]
         pub fn crank_round(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::do_crank_round(origin, task_id, 0)
         }
 
         /// Leader-only: close the commitment window (`Open` → `CommitClosed`).
         #[pallet::call_index(1)]
-        #[pallet::weight(T::WeightInfo::close_commits())]
+        #[pallet::weight(<T as Config>::WeightInfo::close_commits())]
         pub fn close_commits(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::do_close_commits(origin, task_id, 0)
         }
@@ -1100,7 +1175,7 @@ pub mod pallet {
         /// finality depth, not an on-chain finality proof (see the
         /// `SeedFinalityLagBlocks` docs and docs/CONSENSUS.md).
         #[pallet::call_index(2)]
-        #[pallet::weight(T::WeightInfo::finalize_seed())]
+        #[pallet::weight(<T as Config>::WeightInfo::finalize_seed())]
         pub fn finalize_seed(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::do_finalize_seed(origin, task_id, 0)
         }
@@ -1128,7 +1203,7 @@ pub mod pallet {
         /// This supersedes task-registry's `record_round`. `AggregateProposed`
         /// stays reserved for Phase 4's proposal/attestation split.
         #[pallet::call_index(3)]
-        #[pallet::weight(T::WeightInfo::propose_aggregate())]
+        #[pallet::weight(<T as Config>::WeightInfo::propose_aggregate())]
         #[allow(clippy::too_many_arguments)]
         pub fn propose_aggregate(
             origin: OriginFor<T>,
@@ -1158,7 +1233,7 @@ pub mod pallet {
         /// false` (viable since spec 13: the verifier sidecar +
         /// `attest_round` are the real finalization path).
         #[pallet::call_index(4)]
-        #[pallet::weight(T::WeightInfo::finalize_unattested())]
+        #[pallet::weight(<T as Config>::WeightInfo::finalize_unattested())]
         pub fn finalize_unattested(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::do_finalize_unattested(origin, task_id, 0)
         }
@@ -1168,7 +1243,7 @@ pub mod pallet {
         /// retention clock for pruning starts from round distance, not from
         /// settlement time).
         #[pallet::call_index(5)]
-        #[pallet::weight(T::WeightInfo::settle_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::settle_round())]
         pub fn settle_round(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1184,7 +1259,7 @@ pub mod pallet {
         /// current round. The canonical checkpoint pointer holds its own CID
         /// copy and is unaffected.
         #[pallet::call_index(6)]
-        #[pallet::weight(T::WeightInfo::prune_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::prune_round())]
         pub fn prune_round(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1196,7 +1271,7 @@ pub mod pallet {
         /// Set the task's round cadence (`target_round_interval_blocks`).
         /// Task creator or Root only.
         #[pallet::call_index(7)]
-        #[pallet::weight(T::WeightInfo::set_round_interval())]
+        #[pallet::weight(<T as Config>::WeightInfo::set_round_interval())]
         pub fn set_round_interval(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1230,7 +1305,9 @@ pub mod pallet {
         /// `seed* = sha256("flchain-v2.1-opening-seed" ‖ round_seed ‖
         /// RoundContext::hash(shard_id = 0))`, then the shared V2
         /// rejection-sampling derivation selects `min(sketch_dim,
-        /// vector_len)` distinct signed indices. Entry `k` of `openings`
+        /// vector_len)` distinct signed indices (HIGH-1 requires
+        /// `vector_len >= sketch_dim`, so this is exactly `sketch_dim`).
+        /// Entry `k` of `openings`
         /// must open derived coordinate `k`: its Merkle path is verified
         /// against the worker's committed `update_root` (the leaf embeds
         /// the derived index, so an opening of any other coordinate fails),
@@ -1238,7 +1315,7 @@ pub mod pallet {
         /// `max_l2_norm_quantized`. Only fully-verified opening sets are
         /// stored (as the worker's sketch contribution `sign_k * value_k`).
         #[pallet::call_index(8)]
-        #[pallet::weight(T::WeightInfo::submit_openings(openings.len() as u32))]
+        #[pallet::weight(<T as Config>::WeightInfo::submit_openings(openings.len() as u32))]
         pub fn submit_openings(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1257,7 +1334,7 @@ pub mod pallet {
         /// commitment to be V2.1 (legacy V2.0 rounds skip this phase and
         /// propose directly from `SeedFinalized`).
         #[pallet::call_index(9)]
-        #[pallet::weight(T::WeightInfo::close_openings())]
+        #[pallet::weight(<T as Config>::WeightInfo::close_openings())]
         pub fn close_openings(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1286,7 +1363,7 @@ pub mod pallet {
         /// * A deadline passing without quorum is handled by `crank_round`
         ///   (archived as `Challenged`, withholding slash).
         #[pallet::call_index(10)]
-        #[pallet::weight(T::WeightInfo::attest_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::attest_round())]
         pub fn attest_round(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1311,7 +1388,7 @@ pub mod pallet {
         ///   [`crate::RECEIPT_DOMAIN`]) for a worker absent from the frozen
         ///   `RoundParticipants` set. 20% slash.
         #[pallet::call_index(11)]
-        #[pallet::weight(T::WeightInfo::submit_round_challenge())]
+        #[pallet::weight(<T as Config>::WeightInfo::submit_round_challenge())]
         pub fn submit_round_challenge(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1342,7 +1419,7 @@ pub mod pallet {
         ///   wiring), which clips it to `±MaxLossDeltaMilli` and folds it
         ///   into the ContributionWeight performance term.
         #[pallet::call_index(12)]
-        #[pallet::weight(T::WeightInfo::report_round_loss())]
+        #[pallet::weight(<T as Config>::WeightInfo::report_round_loss())]
         pub fn report_round_loss(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1367,7 +1444,7 @@ pub mod pallet {
         /// control — pause, roll the runtime back (or resolve an incident), then
         /// unpause. Idempotent (setting the current value re-emits the event).
         #[pallet::call_index(13)]
-        #[pallet::weight(T::WeightInfo::set_paused())]
+        #[pallet::weight(<T as Config>::WeightInfo::set_paused())]
         pub fn set_paused(origin: OriginFor<T>, paused: bool) -> DispatchResult {
             ensure_root(origin)?;
             Paused::<T>::put(paused);
@@ -1383,7 +1460,7 @@ pub mod pallet {
 
         /// [`Call::crank_round`] for an explicit shard.
         #[pallet::call_index(14)]
-        #[pallet::weight(T::WeightInfo::crank_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::crank_round(T::MaxOpeningsClear::get()))]
         pub fn crank_round_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1394,7 +1471,7 @@ pub mod pallet {
 
         /// [`Call::close_commits`] for an explicit shard.
         #[pallet::call_index(15)]
-        #[pallet::weight(T::WeightInfo::close_commits())]
+        #[pallet::weight(<T as Config>::WeightInfo::close_commits())]
         pub fn close_commits_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1405,7 +1482,7 @@ pub mod pallet {
 
         /// [`Call::finalize_seed`] for an explicit shard.
         #[pallet::call_index(16)]
-        #[pallet::weight(T::WeightInfo::finalize_seed())]
+        #[pallet::weight(<T as Config>::WeightInfo::finalize_seed())]
         pub fn finalize_seed_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1416,7 +1493,7 @@ pub mod pallet {
 
         /// [`Call::propose_aggregate`] for an explicit shard.
         #[pallet::call_index(17)]
-        #[pallet::weight(T::WeightInfo::propose_aggregate())]
+        #[pallet::weight(<T as Config>::WeightInfo::propose_aggregate())]
         #[allow(clippy::too_many_arguments)]
         pub fn propose_aggregate_shard(
             origin: OriginFor<T>,
@@ -1442,7 +1519,7 @@ pub mod pallet {
 
         /// [`Call::finalize_unattested`] for an explicit shard.
         #[pallet::call_index(18)]
-        #[pallet::weight(T::WeightInfo::finalize_unattested())]
+        #[pallet::weight(<T as Config>::WeightInfo::finalize_unattested())]
         pub fn finalize_unattested_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1453,7 +1530,7 @@ pub mod pallet {
 
         /// [`Call::settle_round`] for an explicit shard.
         #[pallet::call_index(19)]
-        #[pallet::weight(T::WeightInfo::settle_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::settle_round())]
         pub fn settle_round_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1465,7 +1542,7 @@ pub mod pallet {
 
         /// [`Call::prune_round`] for an explicit shard.
         #[pallet::call_index(20)]
-        #[pallet::weight(T::WeightInfo::prune_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::prune_round())]
         pub fn prune_round_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1479,7 +1556,7 @@ pub mod pallet {
         /// hold a verified V2.1 commitment for THIS shard (a commitment for
         /// another shard is `NotRoundParticipant`).
         #[pallet::call_index(21)]
-        #[pallet::weight(T::WeightInfo::submit_openings(openings.len() as u32))]
+        #[pallet::weight(<T as Config>::WeightInfo::submit_openings(openings.len() as u32))]
         pub fn submit_openings_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1492,7 +1569,7 @@ pub mod pallet {
         /// [`Call::close_openings`] for an explicit shard. Only THIS shard's
         /// verified commitments must open or be dropped.
         #[pallet::call_index(22)]
-        #[pallet::weight(T::WeightInfo::close_openings())]
+        #[pallet::weight(<T as Config>::WeightInfo::close_openings())]
         pub fn close_openings_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1504,7 +1581,7 @@ pub mod pallet {
 
         /// [`Call::attest_round`] for an explicit shard.
         #[pallet::call_index(23)]
-        #[pallet::weight(T::WeightInfo::attest_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::attest_round())]
         pub fn attest_round_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1517,7 +1594,7 @@ pub mod pallet {
 
         /// [`Call::submit_round_challenge`] for an explicit shard.
         #[pallet::call_index(24)]
-        #[pallet::weight(T::WeightInfo::submit_round_challenge())]
+        #[pallet::weight(<T as Config>::WeightInfo::submit_round_challenge())]
         pub fn submit_round_challenge_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1529,7 +1606,7 @@ pub mod pallet {
 
         /// [`Call::report_round_loss`] for an explicit shard.
         #[pallet::call_index(25)]
-        #[pallet::weight(T::WeightInfo::report_round_loss())]
+        #[pallet::weight(<T as Config>::WeightInfo::report_round_loss())]
         pub fn report_round_loss_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1550,6 +1627,81 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
+        /// Visit at most [`ALIGNMENT_MIGRATE_LIMIT`] `RoundAlignment` keys
+        /// per block. Legacy `(AccountId, i32)` pairs are rewritten as
+        /// shard-0 triples so unpaid scores survive the upgrade; already
+        /// migrated triples are kept. Only undecodable values are deleted
+        /// (Codex P1).
+        pub(crate) fn migrate_round_alignment_batch() -> Weight {
+            if StorageVersion::get::<Pallet<T>>() >= STORAGE_VERSION {
+                return Weight::zero();
+            }
+            use codec::Decode;
+            use frame_support::storage::StoragePrefixedMap;
+            let prefix = RoundAlignment::<T>::final_prefix();
+            let mut previous: Vec<u8> = RoundAlignmentMigrateCursor::<T>::get()
+                .map(|cursor| cursor.into_inner())
+                .unwrap_or_else(|| prefix.to_vec());
+            let mut visited = 0u32;
+            let mut writes = 0u32;
+            let mut reads = 2u64;
+            let mut finished = false;
+            while visited < ALIGNMENT_MIGRATE_LIMIT {
+                match sp_io::storage::next_key(&previous) {
+                    Some(next) if next.starts_with(&prefix) => {
+                        visited = visited.saturating_add(1);
+                        reads = reads.saturating_add(1);
+                        if let Some(raw) = frame_support::storage::unhashed::get_raw(&next) {
+                            reads = reads.saturating_add(1);
+                            let already_new = BoundedVec::<
+                                (ShardIndex, T::AccountId, i32),
+                                T::MaxAlignmentEntriesPerEpoch,
+                            >::decode(&mut &raw[..])
+                            .is_ok();
+                            if !already_new {
+                                if let Ok(legacy) = BoundedVec::<
+                                    (T::AccountId, i32),
+                                    T::MaxAlignmentEntriesPerEpoch,
+                                >::decode(
+                                    &mut &raw[..]
+                                ) {
+                                    let migrated = BoundedVec::<
+                                        (ShardIndex, T::AccountId, i32),
+                                        T::MaxAlignmentEntriesPerEpoch,
+                                    >::truncate_from(
+                                        legacy
+                                            .into_inner()
+                                            .into_iter()
+                                            .map(|(account, score)| (0, account, score))
+                                            .collect::<Vec<_>>(),
+                                    );
+                                    frame_support::storage::unhashed::put(&next, &migrated);
+                                    writes = writes.saturating_add(1);
+                                } else {
+                                    frame_support::storage::unhashed::kill(&next);
+                                    writes = writes.saturating_add(1);
+                                }
+                            }
+                        }
+                        previous = next;
+                    }
+                    _ => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            if finished {
+                RoundAlignmentMigrateCursor::<T>::kill();
+                STORAGE_VERSION.put::<Pallet<T>>();
+            } else if let Ok(cursor) = BoundedVec::<u8, ConstU32<512>>::try_from(previous) {
+                RoundAlignmentMigrateCursor::<T>::put(cursor);
+            }
+            T::DbWeight::get()
+                .reads_writes(reads, u64::from(writes).saturating_add(2))
+                .saturating_add(Weight::from_parts(10_000, 0))
+        }
+
         /// Body of `crank_round` / `crank_round_shard`.
         fn do_crank_round(
             origin: OriginFor<T>,
@@ -1658,6 +1810,19 @@ pub mod pallet {
                 shard_index,
                 RoundPhase::CommitClosed,
             )?;
+            // LOW-2 (documented, bounded weakening): the seed derives from
+            // `block_hash(now - SeedFinalityLagBlocks)` evaluated at the
+            // moment THIS extrinsic runs, and the leader chooses that moment
+            // anywhere inside the CommitClosed window. The leader therefore
+            // can grind over the lagged block hashes in that window (a
+            // handful of choices, all finality-lagged, so not swappable by a
+            // reorg) to pick the seed most favourable to its own position,
+            // then commit openings against it. Binding the seed to a height
+            // fixed at `close_commits` would merely move the same grind
+            // window earlier (the leader also chooses when to close
+            // commits), so — short of a beacon not controlled by the leader —
+            // the weakening is inherent and bounded; it is accepted and
+            // documented here rather than papered over.
             let seed = Self::derive_round_seed(task_id, shard_index, state.round_id, state.attempt);
             state.seed = Some(seed);
             Self::advance_phase(&mut state, RoundPhase::SeedFinalized);
@@ -1697,10 +1862,13 @@ pub mod pallet {
                 RoundPhase::SeedFinalized => {
                     // Legacy V2.0 skip: only while on-chain openings are
                     // impossible for at least one of THIS shard's
-                    // participants.
+                    // participants. A shard with NO verified commitment at
+                    // all (MED-1) must not finalize an empty round and write
+                    // an arbitrary checkpoint pointer — the round has no
+                    // training contribution to anchor.
                     let infos = Self::shard_commitments(task_id, task.epoch, shard_index);
                     ensure!(
-                        infos.is_empty() || infos.iter().any(|info| info.vector_len.is_none()),
+                        infos.iter().any(|info| info.vector_len.is_none()),
                         Error::<T>::OpeningsRequired
                     );
                     false
@@ -1761,6 +1929,13 @@ pub mod pallet {
                 }
             }
 
+            // LOW-3: the checkpoint pointer is opaque to the chain — the
+            // actual checkpoint content lives off-chain (IPFS/etc.) and is
+            // only auditable by the attestation committee against the
+            // proposal hash. This is an explicit trust boundary; the
+            // on-chain validation here is limited to a length floor and the
+            // `MaxCheckpointCidLen` cap below.
+            ensure!(!checkpoint_cid.is_empty(), Error::<T>::CheckpointCidEmpty);
             let cid: CidOf<T> = checkpoint_cid
                 .try_into()
                 .map_err(|_| Error::<T>::CheckpointCidTooLong)?;
@@ -1874,19 +2049,22 @@ pub mod pallet {
             AttemptHistory::<T>::remove((task_id, shard_index, round_id));
             RoundLossReports::<T>::remove((task_id, shard_index, round_id));
             RoundLossValidationSet::<T>::remove((task_id, shard_index, round_id));
+            // S5 scoring is consumed by reward settlement, not by this
+            // prune. `RoundPhase::Settled` only means the aggregation
+            // outcome was marked settled; `settle_epoch_rewards_batch` may
+            // not have run yet. Dropping alignment here would make the
+            // rewards pallet treat the worker as neutral 10_000 (Codex P1).
             // Drop THIS shard round's entry from the epoch index (other
-            // shards' rounds share the epoch's list); the key goes with the
-            // last entry.
+            // shards' rounds share the epoch's list). Keep the key even
+            // when the list becomes empty: a missing key means "this
+            // epoch never finalized", which would make a later reward
+            // crank slash MissingSketchOpening (Codex P1).
             if let Some(epoch) = outcome.task_epoch
                 && let Some(mut entries) = FinalizedEpochRounds::<T>::get(task_id, epoch)
                 && entries.contains(&(shard_index, round_id))
             {
                 entries.retain(|entry| *entry != (shard_index, round_id));
-                if entries.is_empty() {
-                    FinalizedEpochRounds::<T>::remove(task_id, epoch);
-                } else {
-                    FinalizedEpochRounds::<T>::insert(task_id, epoch, entries);
-                }
+                FinalizedEpochRounds::<T>::insert(task_id, epoch, entries);
             }
             Self::deposit_event(Event::RoundPruned {
                 task_id,
@@ -1924,6 +2102,19 @@ pub mod pallet {
                 .ok_or(Error::<T>::NotRoundParticipant)?;
             let vector_len = info.vector_len.ok_or(Error::<T>::LegacyCommitment)?;
             ensure!(vector_len > 0, Error::<T>::LegacyCommitment);
+            // HIGH-1: the FIRST stored opening of an attempt fixes the
+            // attempt's vector_len (later workers must match or be
+            // rejected). A malicious first submitter could otherwise pin the
+            // coordinate space to a degenerate vector_len (e.g. 1), shrinking
+            // the sketch audit to a handful of coordinates. Requiring the
+            // full task `sketch_dim` — itself >= `MIN_V2_SKETCH_DIM` at task
+            // creation — keeps the opened-coordinate count at `sketch_dim`
+            // for every worker, so the first submission cannot shrink the
+            // coordinate space.
+            ensure!(
+                vector_len >= sketch_config.sketch_dim,
+                Error::<T>::VectorLenTooSmall
+            );
 
             // One verified opening set per (worker, round, attempt).
             if let Some(existing) = RoundOpenings::<T>::get((task_id, shard_index, &who)) {
@@ -2099,10 +2290,70 @@ pub mod pallet {
             epoch: u32,
             worker: &T::AccountId,
         ) -> Option<i32> {
-            RoundAlignment::<T>::get(task_id, epoch)
-                .iter()
-                .find(|(account, _)| account == worker)
-                .map(|(_, score)| *score)
+            // MED-3: a worker can hold one score per shard; settle the
+            // average across the shards it contributed to. Single-shard
+            // tasks (the common case) have exactly one entry and are
+            // unchanged.
+            Self::ensure_round_alignment_migrated(task_id, epoch);
+            let entries = RoundAlignment::<T>::get(task_id, epoch);
+            let mut sum: i64 = 0;
+            let mut count: i64 = 0;
+            for (_, account, score) in entries.iter() {
+                if account == worker {
+                    sum = sum.saturating_add(*score as i64);
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                Some((sum / count) as i32)
+            } else {
+                None
+            }
+        }
+
+        /// Drop the S5 scoring record after rewards settlement has read it.
+        /// `prune_round` leaves this map in place so a permissionless prune
+        /// cannot neutralize unpaid alignment (Codex P1).
+        pub fn consume_round_alignment(task_id: TaskId, epoch: u32) {
+            RoundAlignment::<T>::remove(task_id, epoch);
+        }
+
+        /// Rewrite a still-legacy `(AccountId, i32)` value as shard-0
+        /// triples before any typed `get`/`mutate`. A live writer that
+        /// decoded the old bytes as the new layout would see `ValueQuery`'s
+        /// empty default and overwrite unpaid sibling scores (Codex P1).
+        pub(crate) fn ensure_round_alignment_migrated(task_id: TaskId, epoch: u32) {
+            use codec::Decode;
+            let key = RoundAlignment::<T>::hashed_key_for(task_id, epoch);
+            let Some(raw) = frame_support::storage::unhashed::get_raw(&key) else {
+                return;
+            };
+            if BoundedVec::<
+                (ShardIndex, T::AccountId, i32),
+                T::MaxAlignmentEntriesPerEpoch,
+            >::decode(&mut &raw[..])
+            .is_ok()
+            {
+                return;
+            }
+            let Ok(legacy) =
+                BoundedVec::<(T::AccountId, i32), T::MaxAlignmentEntriesPerEpoch>::decode(
+                    &mut &raw[..],
+                )
+            else {
+                return;
+            };
+            let migrated = BoundedVec::<
+                (ShardIndex, T::AccountId, i32),
+                T::MaxAlignmentEntriesPerEpoch,
+            >::truncate_from(
+                legacy
+                    .into_inner()
+                    .into_iter()
+                    .map(|(account, score)| (0, account, score))
+                    .collect::<Vec<_>>(),
+            );
+            frame_support::storage::unhashed::put(&key, &migrated);
         }
 
         /// S6a: run the robust statistic over the frozen cohort's opened
@@ -2145,7 +2396,7 @@ pub mod pallet {
             // round still yields a meaningful leave-one-out signal, and
             // withholding it would silently restore the flat per-round score
             // this exists to replace.
-            Self::record_alignment(task_id, &borrowed, participants);
+            Self::record_alignment(task_id, shard_index, &borrowed, participants);
 
             let applicable = crate::robust::is_applicable(&borrowed, params);
             let flagged = if applicable {
@@ -2189,11 +2440,16 @@ pub mod pallet {
         ///
         /// Keyed by epoch rather than by round attempt because settlement
         /// runs after the per-shard round state is cleared, and a signal
-        /// settlement cannot read is a signal that does not exist. Merging
-        /// (rather than overwriting) is what lets a multi-shard task
-        /// contribute one entry per worker per shard; a re-scored shard
-        /// replaces its own entry instead of appending a duplicate.
-        fn record_alignment(task_id: TaskId, sketches: &[&[i128]], participants: &[T::AccountId]) {
+        /// settlement cannot read is a signal that does not exist. Entries
+        /// are keyed `(shard_index, worker)` (MED-3) so a multi-shard task
+        /// contributes one entry per worker per shard, and a re-scored shard
+        /// replaces ITS OWN entries instead of clobbering a sibling shard's.
+        fn record_alignment(
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            sketches: &[&[i128]],
+            participants: &[T::AccountId],
+        ) {
             let scores = crate::alignment::alignment_bps(sketches, T::AlignmentCapX100::get());
             if scores.len() != participants.len() {
                 // Ragged cohort: no scoring is better than a wrong one, since
@@ -2205,18 +2461,20 @@ pub mod pallet {
             else {
                 return;
             };
+            Self::ensure_round_alignment_migrated(task_id, epoch);
             RoundAlignment::<T>::mutate(task_id, epoch, |entries| {
+                // HIGH-2: drop this shard's stale entries from a previously
+                // failed attempt before writing the fresh scores, so a score
+                // for a worker absent from the CURRENT attempt never survives
+                // into settlement. (open_round also clears them as a first
+                // line of defence, see HIGH-2 note there.)
+                entries.retain(|(shard, _, _)| *shard != shard_index);
                 for (worker, score) in participants.iter().zip(scores.iter()) {
-                    match entries.iter_mut().find(|(account, _)| account == worker) {
-                        Some(existing) => existing.1 = *score,
-                        None => {
-                            // Full is not an error worth aborting a round
-                            // for: the bound equals the participant cap, so
-                            // it can only bind on a multi-shard task, and a
-                            // missing entry degrades that worker to neutral.
-                            let _ = entries.try_push((worker.clone(), *score));
-                        }
-                    }
+                    // The bound (`MaxAlignmentEntriesPerEpoch`) scales with
+                    // the participant cap × max shards, so it only binds under
+                    // an adversarially crowded multi-shard task; a dropped
+                    // entry degrades that worker's S5 signal to neutral.
+                    let _ = entries.try_push((shard_index, worker.clone(), *score));
                 }
             });
         }
@@ -2270,9 +2528,11 @@ pub mod pallet {
             });
 
             // Threshold: ceil(2c/3) of the current committee (same rule as
-            // fl-pow audit votes).
+            // fl-pow audit votes). LOW-1: `saturating_mul` keeps `2 * c`
+            // from overflowing on a degenerate committee size (a huge
+            // saturated threshold then simply can never be reached).
             let members = T::AttestationCommittee::member_count().max(1);
-            let threshold = (2 * members).div_ceil(3).max(1);
+            let threshold = members.saturating_mul(2).div_ceil(3).max(1);
             let approvals = votes.iter().filter(|(_, vote)| *vote).count() as u32;
             let rejections = votes.len() as u32 - approvals;
 
@@ -2957,6 +3217,13 @@ pub mod pallet {
                 task.verification_profile == VerificationProfile::V2Sketch,
                 Error::<T>::NotSketchTask
             );
+            // A signed crank may pass any u16 shard id. Without this check a
+            // bogus shard is registered in EpochActiveShards and can never
+            // finalize, permanently wedging the all-shards epoch barrier.
+            ensure!(
+                (shard_index as u32) < task.model.num_shards as u32,
+                Error::<T>::UnknownShard
+            );
             let leader = Self::round_leader(task_id, shard_index, round_id, attempt)
                 .ok_or(Error::<T>::NoAggregators)?;
             // Epoch barrier registration (spec 21; keyed by (task, epoch)
@@ -2973,14 +3240,26 @@ pub mod pallet {
             })?;
             // M3: openings and the frozen participant set are bound to one
             // round attempt; a new attempt/round restarts the pipeline
-            // (workers resubmit against the new seed). Bounded by the
-            // participant cap, plus slack for stale records.
+            // (workers resubmit against the new seed). Bound the prefix
+            // clear (and its crank weight) by `MaxOpeningsClear` so a
+            // divergence between `MaxRoundParticipants` and fl-pow's
+            // verified-commitment cap is priced instead of silently
+            // under-weighed.
             let _ = RoundOpenings::<T>::clear_prefix(
                 (task_id, shard_index),
-                T::MaxRoundParticipants::get().saturating_mul(2),
+                T::MaxOpeningsClear::get(),
                 None,
             );
             RoundParticipants::<T>::remove(task_id, shard_index);
+            // HIGH-2: a failed attempt's S5 alignment must not survive into
+            // settlement for a later attempt's participant set. Drop THIS
+            // shard's (task, epoch) entries; the new attempt re-records them
+            // at `close_openings`, so rewards settle only the cohort that
+            // actually finalizes.
+            Self::ensure_round_alignment_migrated(task_id, task.epoch);
+            RoundAlignment::<T>::mutate(task_id, task.epoch, |entries| {
+                entries.retain(|(shard, _, _)| *shard != shard_index);
+            });
             // S6a: the exclusion set describes one cohort of one attempt.
             // Leaving it behind would let a reader attribute the previous
             // attempt's outliers to the new one — and, once S6b enforces it,

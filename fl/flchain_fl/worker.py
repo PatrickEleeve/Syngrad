@@ -41,6 +41,7 @@ from .secure_agg import (
     reduce_centered,
 )
 from .sketch import (
+    DEFAULT_VECTOR_INT_BYTES,
     chunk_vector,
     coordinate_merkle_proof,
     coordinate_merkle_root,
@@ -68,6 +69,12 @@ else:  # pragma: no cover - import guard for environments without grpcio
     flchain_pb2 = None
     worker_pb2 = None
     worker_pb2_grpc = None
+
+
+# MED-12: ``get_global_model`` historically served the WHOLE vector for
+# ``limit=0``, which exceeds the gRPC message limit for large models. Clients
+# clamp ``limit=0`` to this bounded page size and page explicitly.
+DEFAULT_GLOBAL_MODEL_PAGE_SIZE = int(os.getenv("AGGREGATOR_GLOBAL_MODEL_PAGE_SIZE", "65536"))
 
 
 @dataclass(slots=True)
@@ -290,77 +297,97 @@ class AggregatorClient:
         # Fail loudly if this value could overflow the secure-aggregation
         # transport group and silently corrupt the aggregate (rather than wrap).
         assert_weighted_norm_fits(weighted_norm)
-        unmask_commitments: dict[str, bytes] = {}
-        if self._secure_agg_protocol == "dh":
-            peer_keys = self.share_key(worker_id, epoch)
-            private_key, public_key = self._ensure_dh_keypair(epoch)
-            round_id = _secure_agg_round_id(task_id, epoch)
-            masked_norm = weighted_norm
-            openings: dict[str, bytes] = {}
-            for peer_id, peer_public_key in peer_keys.items():
-                contribution = DHMaskingProtocol.mask_contribution(
-                    worker_id,
-                    private_key,
-                    peer_id,
-                    peer_public_key,
-                    round_id,
+        # MED-11: ``share_key`` snapshots the aggregator's peer-key set for the
+        # epoch, and the snapshot can go stale mid-round — a peer that registers
+        # its DH key after our snapshot is still in the aggregator's expected
+        # commitment group, so the first submission is rejected with
+        # INVALID_ARGUMENT ("missing DH unmask commitments"). Re-fetch the
+        # peer keys (refreshing the snapshot) and retry, bounded.
+        last_error: Exception | None = None
+        for _attempt in range(3):
+            unmask_commitments: dict[str, bytes] = {}
+            if self._secure_agg_protocol == "dh":
+                # Refresh keys until the first accepted submission. After
+                # that the aggregator has frozen the cohort, so ShareKey
+                # only returns that set (Codex P1).
+                peer_keys = self.share_key(worker_id, epoch)
+                private_key, public_key = self._ensure_dh_keypair(epoch)
+                round_id = _secure_agg_round_id(task_id, epoch)
+                masked_norm = weighted_norm
+                openings: dict[str, bytes] = {}
+                for peer_id, peer_public_key in peer_keys.items():
+                    contribution = DHMaskingProtocol.mask_contribution(
+                        worker_id,
+                        private_key,
+                        peer_id,
+                        peer_public_key,
+                        round_id,
+                    )
+                    masked_norm += contribution
+                    nonce = secrets.token_bytes(32)
+                    opening = DHMaskingProtocol.encode_unmask_share(contribution, nonce)
+                    openings[peer_id] = opening
+                    unmask_commitments[peer_id] = DHMaskingProtocol.unmask_share_commitment(
+                        task_id=task_id,
+                        epoch=epoch,
+                        revealer_id=worker_id,
+                        dropped_peer_id=peer_id,
+                        revealer_public_key=public_key,
+                        dropped_peer_public_key=peer_public_key,
+                        contribution=contribution,
+                        nonce=nonce,
+                    )
+                # Center the masked value into the signed output group so masks
+                # cancel modulo 2^k when the aggregator sums all submissions.
+                masked_norm = reduce_centered(masked_norm)
+                self._unmask_openings_by_round[(task_id, epoch)] = openings
+            else:
+                # Center into the same signed output group as the DH path so the
+                # value always fits the sint64 transport and the aggregator's
+                # modular reduction recovers the true sum consistently.
+                masked_norm = reduce_centered(
+                    PairwiseMaskingProtocol.mask_value(
+                        worker_id,
+                        peer_worker_ids,
+                        epoch,
+                        weighted_norm,
+                    )
                 )
-                masked_norm += contribution
-                nonce = secrets.token_bytes(32)
-                opening = DHMaskingProtocol.encode_unmask_share(contribution, nonce)
-                openings[peer_id] = opening
-                unmask_commitments[peer_id] = DHMaskingProtocol.unmask_share_commitment(
-                    task_id=task_id,
-                    epoch=epoch,
-                    revealer_id=worker_id,
-                    dropped_peer_id=peer_id,
-                    revealer_public_key=public_key,
-                    dropped_peer_public_key=peer_public_key,
-                    contribution=contribution,
-                    nonce=nonce,
-                )
-            # Center the masked value into the signed output group so masks
-            # cancel modulo 2^k when the aggregator sums all submissions.
-            masked_norm = reduce_centered(masked_norm)
-            self._unmask_openings_by_round[(task_id, epoch)] = openings
-        else:
-            # Center into the same signed output group as the DH path so the
-            # value always fits the sint64 transport and the aggregator's
-            # modular reduction recovers the true sum consistently.
-            masked_norm = reduce_centered(
-                PairwiseMaskingProtocol.mask_value(
-                    worker_id,
-                    peer_worker_ids,
-                    epoch,
-                    weighted_norm,
-                )
-            )
-        request = worker_pb2.MaskedGradientRequest(
-            worker_id=worker_id,
-            task_id=task_id,
-            epoch=epoch,
-            masked_norm=masked_norm,
-            num_samples=num_samples,
-            commitment=_bundle_to_proto_commitment(
+            request = worker_pb2.MaskedGradientRequest(
                 worker_id=worker_id,
                 task_id=task_id,
                 epoch=epoch,
-                shard_index=shard_index,
-                bundle=bundle,
+                masked_norm=masked_norm,
                 num_samples=num_samples,
-                num_steps=num_steps,
-                model_hash=model_hash,
-                v2_update=v2_update,
-            ),
-            unmask_commitments=unmask_commitments,
-        )
-        return self._call_with_retry(
-            "submit_masked_gradient",
-            lambda: self._stub.SubmitMaskedGradient(
-                request,
-                **self._rpc_call_kwargs(),
-            ),
-        )
+                commitment=_bundle_to_proto_commitment(
+                    worker_id=worker_id,
+                    task_id=task_id,
+                    epoch=epoch,
+                    shard_index=shard_index,
+                    bundle=bundle,
+                    num_samples=num_samples,
+                    num_steps=num_steps,
+                    model_hash=model_hash,
+                    v2_update=v2_update,
+                ),
+                unmask_commitments=unmask_commitments,
+            )
+            try:
+                return self._call_with_retry(
+                    "submit_masked_gradient",
+                    lambda request=request: self._stub.SubmitMaskedGradient(
+                        request,
+                        **self._rpc_call_kwargs(),
+                    ),
+                )
+            except grpc.RpcError as exc:
+                if self._secure_agg_protocol == "dh" and _is_dh_cohort_stale_error(exc):
+                    last_error = exc
+                    continue  # peer set changed after our snapshot: re-fetch and retry
+                raise
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("submit_masked_gradient failed after key re-fetch retries")
 
     def submit_gradient_chunk(
         self,
@@ -436,6 +463,7 @@ class AggregatorClient:
                     epoch=int(epoch),
                     round_id=int(getattr(response, "receipt_round_id", 0)),
                     attempt=int(getattr(response, "receipt_attempt", 0)),
+                    shard_index=int(getattr(response, "receipt_shard_index", 0)),
                     scope=int(scope),
                     index=int(index),
                     payload_hash=bytes(payload_hash).hex(),
@@ -473,6 +501,7 @@ class AggregatorClient:
                         epoch=int(epoch),
                         round_id=int(getattr(entry, "receipt_round_id", 0)),
                         attempt=int(getattr(entry, "receipt_attempt", 0)),
+                        shard_index=int(getattr(entry, "receipt_shard_index", 0)),
                         scope=0,
                         index=int(getattr(entry, "chunk_index", 0)),
                         payload_hash=bytes(
@@ -750,7 +779,11 @@ class AggregatorClient:
         for dropped_id in dropped_worker_ids:
             peer_public_key = peer_keys.get(dropped_id)
             if peer_public_key is None:
-                raise KeyError(f"no DH public key for dropped peer: {dropped_id}")
+                # The aggregator only hands us keys for our own masking group
+                # (ShareKey restricts to same-shard peers when partitioned), so
+                # a dropped peer without a key was never masked against and has
+                # no precommitted stream hash for us to reveal. Skip it.
+                continue
             stream_bytes = self._signed_unmask_stream_bytes(
                 worker_id=worker_id,
                 private_bytes=private_bytes,
@@ -894,14 +927,18 @@ class AggregatorClient:
     def get_global_model(self, *, worker_id: str, task_id: int, offset: int = 0, limit: int = 0):
         """Fetch the accumulated global mean-delta vector (one page).
 
-        ``limit=0`` returns the whole vector — only safe for small models;
-        use :meth:`fetch_global_model` for anything that could exceed the
-        gRPC message limit."""
+        MED-12: ``limit=0`` is clamped to a bounded page size instead of
+        returning the whole vector, so a single call can never exceed the gRPC
+        message limit. Use :meth:`fetch_global_model` to page the full vector."""
+        requested = (
+            DEFAULT_GLOBAL_MODEL_PAGE_SIZE if limit is None or int(limit) <= 0 else int(limit)
+        )
+        page_limit = min(requested, DEFAULT_GLOBAL_MODEL_PAGE_SIZE)
         request = worker_pb2.GlobalModelRequest(
             worker_id=worker_id,
             task_id=task_id,
             offset=offset,
-            limit=limit,
+            limit=page_limit,
         )
         return self._call_with_retry(
             "get_global_model",
@@ -914,36 +951,45 @@ class AggregatorClient:
         worker_id: str,
         task_id: int,
         page_size: int = 65_536,
+        max_restarts: int = 5,
     ) -> tuple[int, list[float]]:
         """Page through the full global mean-delta vector.
 
         Returns ``(rounds_aggregated, delta)``. Each page is bounded by
         ``page_size`` coordinates (~8 bytes each on the wire), so arbitrarily
-        large vectors stay inside the gRPC message limit."""
+        large vectors stay inside the gRPC message limit.
+
+        LOW-13: a round finalized mid-fetch restarts the whole fetch, which
+        used to recurse unboundedly; restarts are now bounded by
+        ``max_restarts`` and then fail loudly instead of recursing forever."""
         if page_size <= 0:
             raise ValueError("page_size must be positive")
-        first = self.get_global_model(
-            worker_id=worker_id, task_id=task_id, offset=0, limit=page_size
-        )
-        rounds = int(first.rounds_aggregated)
-        total = int(first.vector_length)
-        delta: list[float] = list(first.accumulated_delta)
-        while len(delta) < total:
-            page = self.get_global_model(
-                worker_id=worker_id,
-                task_id=task_id,
-                offset=len(delta),
-                limit=page_size,
+        for _restart in range(max_restarts + 1):
+            first = self.get_global_model(
+                worker_id=worker_id, task_id=task_id, offset=0, limit=page_size
             )
-            if int(page.rounds_aggregated) != rounds or int(page.vector_length) != total:
-                # A round finalized mid-fetch; restart for a consistent view.
-                return self.fetch_global_model(
-                    worker_id=worker_id, task_id=task_id, page_size=page_size
+            rounds = int(first.rounds_aggregated)
+            total = int(first.vector_length)
+            delta: list[float] = list(first.accumulated_delta)
+            while len(delta) < total:
+                page = self.get_global_model(
+                    worker_id=worker_id,
+                    task_id=task_id,
+                    offset=len(delta),
+                    limit=page_size,
                 )
-            if not page.accumulated_delta:
-                raise RuntimeError("global model page fetch made no progress")
-            delta.extend(page.accumulated_delta)
-        return rounds, delta
+                if int(page.rounds_aggregated) != rounds or int(page.vector_length) != total:
+                    # A round finalized mid-fetch; restart for a consistent view.
+                    break
+                if not page.accumulated_delta:
+                    raise RuntimeError("global model page fetch made no progress")
+                delta.extend(page.accumulated_delta)
+            else:
+                return rounds, delta
+        raise RuntimeError(
+            "global model kept changing across fetch restarts; giving up "
+            f"after {max_restarts} restarts"
+        )
 
     def get_round_anchor(self, *, worker_id: str, task_id: int, epoch: int):
         """Fetch the finalized round's on-chain anchor material (Phase A)."""
@@ -1455,6 +1501,15 @@ class FLWorker:
         v2_update: dict[str, Any] | None = None,
         transcript_meta: dict[str, Any] | None = None,
     ) -> WorkerResult:
+        # MED-10: an empty data loader yields num_samples == 0. Fail loudly
+        # and STOP this round instead of committing a zero gradient (which the
+        # chain rejects) or letting the daemon retry forever, and never spend
+        # DP budget on a round that trained nothing.
+        if int(num_samples) <= 0:
+            raise RuntimeError(
+                "training produced no samples (empty data loader); aborting round "
+                "without spending DP budget"
+            )
         effective_num_steps = (
             int(num_steps) if num_steps is not None else int(self.config.worker.local_steps)
         )
@@ -1535,8 +1590,10 @@ class FLWorker:
         }
         # The VRF is signed over the predicted inclusion block's context; if the
         # extrinsic slips to a later block the chain rejects it with
-        # VrfProofInvalid (spec-16 fl-pow error 0x1e). Re-sign against the new head and
-        # retry rather than failing the round on an inclusion race.
+        # VrfProofInvalid. Re-sign against the new head and retry rather than
+        # failing the round on an inclusion race. Hex discriminants are
+        # fallbacks when metadata decode is unavailable; keep both the
+        # current (0x23) and historical (0x1e) encodings.
         last_error: Exception | None = None
         submission_index = None
         for _ in range(3):
@@ -1555,7 +1612,14 @@ class FLWorker:
                 break
             except ConnectionError as exc:
                 message = str(exc).lower()
-                if "vrfproofinvalid" not in message and "0x1e000000" not in message:
+                if not any(
+                    marker in message
+                    for marker in (
+                        "vrfproofinvalid",
+                        "0x23000000",
+                        "0x1e000000",
+                    )
+                ):
                     raise
                 last_error = exc
         if last_error is not None:
@@ -1768,6 +1832,18 @@ class FLWorker:
             after, _ = flatten_state(trainer.model.state_dict())
         delta = [a - b for a, b in zip(after, before, strict=True)]
         delta, compression_meta = self._compress_delta(delta)
+        # LOW-16: the aggregator dequantizes with ITS v2_quantization_bits, so
+        # our bits must stay within the signed width of the 16-byte coordinate
+        # encoding both ends exchange; a bits value beyond that could not
+        # round-trip and would silently scale the global model wrong.
+        max_bits = 8 * DEFAULT_VECTOR_INT_BYTES - 1
+        if int(self.config.verification.v2_quantization_bits) > max_bits:
+            raise ValueError(
+                "v2_quantization_bits "
+                f"{self.config.verification.v2_quantization_bits} exceeds the "
+                f"{max_bits} bits representable in {DEFAULT_VECTOR_INT_BYTES}-byte "
+                "quantized coordinates"
+            )
         quantized = quantize_vector(
             delta,
             scale=1 << self.config.verification.v2_quantization_bits,
@@ -2453,13 +2529,26 @@ def _submit_v2_data_plane(
         quantized_values=v2_update["quantized_values"],
         commitment_ref=v2_update["update_root"],
     )
-    seed = aggregator_client.wait_for_round_sketch_seed(
+    seed, dropped_worker_ids = aggregator_client.wait_for_round_sketch(
         worker_id=worker_id,
         task_id=task_id,
         epoch=epoch,
         timeout=seed_timeout,
         on_wait=on_wait,
     )
+    # HIGH-4: survivors must reveal their signed mask streams vs every
+    # same-group dropped peer or the round can never finalize (the aggregator's
+    # finalize gate waits on these reveals). ``reveal_vector_unmask`` skips
+    # dropped peers outside this worker's masking group (no peer key -> never
+    # masked against them -> nothing was precommitted).
+    if dropped_worker_ids:
+        aggregator_client.reveal_vector_unmask(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            dropped_worker_ids=dropped_worker_ids,
+            vector_length=len(v2_update["quantized_values"]),
+        )
     opening = build_sketch_opening(
         worker_id=worker_id,
         task_id=task_id,
@@ -2474,6 +2563,83 @@ def _submit_v2_data_plane(
     aggregator_client.submit_sketch_opening(
         worker_id=worker_id, task_id=task_id, epoch=epoch, opening=opening
     )
+    # A peer may upload chunks then vanish before opening. After the
+    # opening deadline the aggregator adds them to `dropped`, and
+    # survivors must reveal extra unmask streams. Keep polling until the
+    # round anchor is ready (Codex P1).
+    known_dropped = set(dropped_worker_ids)
+    watch_window = _v2_post_opening_watch_seconds(seed_timeout)
+    watch_deadline = time.monotonic() + watch_window
+    while True:
+        if on_wait is not None:
+            try:
+                on_wait()
+            except Exception:  # noqa: BLE001 - retried next iteration
+                pass
+        saw_new_dropouts = False
+        try:
+            seed_resp = aggregator_client.get_round_sketch_seed(
+                worker_id=worker_id, task_id=task_id, epoch=epoch
+            )
+        except Exception:  # noqa: BLE001
+            seed_resp = None
+        if seed_resp is not None and getattr(seed_resp, "ready", False):
+            current_dropped = {
+                str(worker) for worker in seed_resp.dropped_worker_ids
+            }
+            extra = current_dropped - known_dropped
+            if extra:
+                aggregator_client.reveal_vector_unmask(
+                    worker_id=worker_id,
+                    task_id=task_id,
+                    epoch=epoch,
+                    dropped_worker_ids=sorted(extra),
+                    vector_length=len(v2_update["quantized_values"]),
+                )
+                known_dropped |= extra
+                saw_new_dropouts = True
+                # Staged non-revealer drops restart the aggregator reveal
+                # window; refresh so we can unmask the new peers (Codex P1).
+                watch_deadline = _extend_watch_deadline(watch_deadline, watch_window)
+        try:
+            anchor = aggregator_client.get_round_anchor(
+                worker_id=worker_id, task_id=task_id, epoch=epoch
+            )
+            if getattr(anchor, "ready", False):
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        if time.monotonic() >= watch_deadline and not saw_new_dropouts:
+            return
+        time.sleep(0.2)
+
+
+def _extend_watch_deadline(
+    deadline: float, window: float, *, now: float | None = None
+) -> float:
+    """Push ``deadline`` to at least ``now + window`` after a new dropout."""
+    stamp = time.monotonic() if now is None else float(now)
+    return max(float(deadline), stamp + float(window))
+
+
+def _v2_post_opening_watch_seconds(seed_timeout: float) -> float:
+    """How long to keep polling after we open.
+
+    Must cover the aggregator's opening/reveal deadline (host compose
+    ships 120s) and the abort cap, not just the 60s seed wait
+    (Codex P1).
+    """
+    watch = max(float(seed_timeout), 60.0)
+    for name, default in (
+        ("AGGREGATOR_V2_ROUND_DEADLINE_SECONDS", "0"),
+        ("AGGREGATOR_ROUND_ABORT_SECONDS", "600"),
+    ):
+        raw = os.getenv(name, default) or default
+        try:
+            watch = max(watch, float(raw))
+        except ValueError:
+            continue
+    return watch
 
 
 def _resolve_min_local_steps(chain_client, configured_steps: int) -> int:
@@ -2500,6 +2666,23 @@ def _is_dh_rekey_rejection(exc: Exception) -> bool:
     previous process, so the worker cannot mask correctly with it.
     """
     return "already registered" in str(exc).lower()
+
+
+def _is_dh_cohort_stale_error(exc: BaseException) -> bool:
+    """Whether the aggregator rejected a DH submit because the peer set moved.
+
+    Missing/unexpected commitments and a mid-verify cohort change all mean
+    the worker should re-fetch ShareKey and retry, not fail the epoch.
+    """
+    message = str(exc).lower()
+    return any(
+        token in message
+        for token in (
+            "missing dh unmask commitments",
+            "unexpected dh unmask commitments",
+            "cohort changed",
+        )
+    )
 
 
 def _public_params_from_proto(proto_params) -> PublicParams:

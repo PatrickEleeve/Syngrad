@@ -789,13 +789,20 @@ def _split_host_port(target: str) -> tuple[str, int]:
 
         parsed = urlparse(target)
         host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 8080
-        return host, port
+        try:
+            return host, parsed.port or 8080
+        except ValueError:
+            return host, 8080
 
     host, sep, port = target.rpartition(":")
     if not sep:
         return target, 8080
-    return host or "127.0.0.1", int(port)
+    try:
+        return host or "127.0.0.1", int(port)
+    except ValueError:
+        # Non-numeric port (e.g. an IPv6-ish or malformed target) — fall back
+        # to the default rather than crashing the monitor.
+        return host or "127.0.0.1", 8080
 
 
 def _prometheus_line(
@@ -840,7 +847,15 @@ def _load_json_report(path: str | None) -> dict[str, Any] | None:
 
 
 def _escape_prometheus_label(label: Any) -> str:
-    return str(label).replace("\\", "\\\\").replace('"', '\\"')
+    # Escape backslash, quotes and control characters so an untrusted label
+    # value cannot inject new lines (Prometheus text format) or quote-splitting.
+    return (
+        str(label)
+        .replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace('"', '\\"')
+    )
 
 
 def main() -> int:
@@ -907,7 +922,9 @@ def main() -> int:
     if args.watch:
         try:
             while True:
-                os.system("clear" if os.name != "nt" else "cls")
+                # Print a separator instead of shelling out to `clear`/`cls`
+                # (keeps the loop portable and avoids spawning processes).
+                print("\n" + "=" * 60)
                 status = query_chain_status(args.rpc, args.aggregator)
                 print(json.dumps(asdict(status), indent=2) if args.json else format_status(status))
                 time.sleep(args.interval)

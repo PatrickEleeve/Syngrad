@@ -113,15 +113,38 @@ def build_audit_voter(chain):
 
 
 def build_chain() -> SubstrateRPCClient:
+    signer_uri = os.getenv("CHAIN_SIGNER_URI")
+    if not signer_uri:
+        raise SystemExit(
+            "CHAIN_SIGNER_URI is required (this validator's delegate key); "
+            "set it before starting the verifier loop"
+        )
     return SubstrateRPCClient(
         RPC_URL,
-        signer_uri=os.environ["CHAIN_SIGNER_URI"],
+        signer_uri=signer_uri,
         auto_seal=False,
     )
 
 
+def _build_chain_with_retry() -> SubstrateRPCClient:
+    while True:
+        try:
+            return build_chain()
+        except OSError as exc:
+            # Startup dependency (node not up yet) — keep retrying instead of
+            # dying on first boot. Config errors (SystemExit for a missing
+            # CHAIN_SIGNER_URI, RuntimeError for a rejected dev key) are not
+            # caught here and fail fast.
+            print(
+                f"verifier startup dependency unavailable: {exc}; "
+                f"retrying in {INTERVAL}s",
+                flush=True,
+            )
+            time.sleep(INTERVAL)
+
+
 def main() -> None:
-    chain = build_chain()
+    chain = _build_chain_with_retry()
     verifiers = {
         (task_id, shard): RoundVerifier(chain, task_id, shard_index=shard)
         for task_id in TASK_IDS

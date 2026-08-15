@@ -55,6 +55,8 @@ impl crate::Config for Test {
     type SessionKeyRegistered = frame_support::traits::Everything;
     type UnbondingDelayBlocks = ConstU32<20>;
     type MaxUnbondingChunks = ConstU32<4>;
+    type MaxDelegationsPerCleanup = ConstU32<8>;
+    type MaxPendingCleanupCandidates = ConstU32<4>;
     type EpochObservers = MockEpochObserver;
     type StakeCurrency = Balances;
     type WeightInfo = ();
@@ -613,4 +615,91 @@ fn tuple_epoch_observer_calls_both() {
     <(ObserverA, ObserverB) as EpochObserver>::on_new_epoch(1);
     assert!(CalledA::get());
     assert!(CalledB::get());
+}
+
+fn register_test_candidate(id: u64) {
+    set_stake(id, 100);
+    assert_ok!(Dpos::register_candidate(
+        RuntimeOrigin::root(),
+        id,
+        100,
+        5_000
+    ));
+}
+
+fn flood_delegators(candidate: u64, start: u64, count: u64) {
+    for offset in 0..count {
+        let delegator = start + offset;
+        set_stake(delegator, 10);
+        assert_ok!(Dpos::delegate(
+            RuntimeOrigin::signed(delegator),
+            candidate,
+            10
+        ));
+    }
+}
+
+#[test]
+fn unregister_rolls_back_when_cleanup_queue_is_full() {
+    new_test_ext().execute_with(|| {
+        // Fill the 4-slot cleanup queue: each candidate has more delegators
+        // than one MaxDelegationsPerCleanup (8) batch can drain.
+        for index in 0..4u64 {
+            let candidate = 100 + index;
+            register_test_candidate(candidate);
+            flood_delegators(candidate, 1_000 + index * 20, 9);
+            assert_ok!(Dpos::unregister_candidate(RuntimeOrigin::root(), candidate));
+        }
+        assert_eq!(Dpos::delegation_cleanup_pending().len(), 4);
+
+        register_test_candidate(200);
+        flood_delegators(200, 2_000, 9);
+        assert_noop!(
+            Dpos::unregister_candidate(RuntimeOrigin::root(), 200),
+            crate::Error::<Test>::CleanupQueueFull
+        );
+        // Transactional: the candidate and its delegations must still be
+        // intact (Codex P2).
+        assert!(Dpos::candidates(200).is_some());
+        assert_eq!(Dpos::candidate_count(), 1);
+        assert_eq!(Dpos::delegated_stake(200), 90);
+    });
+}
+
+#[test]
+fn slash_overflows_to_durable_map_when_cleanup_queue_is_full() {
+    new_test_ext().execute_with(|| {
+        for index in 0..4u64 {
+            let candidate = 100 + index;
+            register_test_candidate(candidate);
+            flood_delegators(candidate, 1_000 + index * 20, 9);
+            assert_ok!(Dpos::unregister_candidate(RuntimeOrigin::root(), candidate));
+        }
+
+        register_test_candidate(200);
+        flood_delegators(200, 2_000, 9);
+        Dpos::slash_offender(&200, sp_runtime::Perbill::from_percent(100));
+
+        assert!(Dpos::candidates(200).is_none());
+        // One bounded batch only — leftovers live in the overflow map, not
+        // drained inline (Codex P1).
+        assert!(Dpos::delegation_cleanup_overflow(200).is_some());
+        set_stake(200, 100);
+        assert_noop!(
+            Dpos::register_candidate(RuntimeOrigin::root(), 200, 100, 5_000),
+            crate::Error::<Test>::CleanupInProgress
+        );
+
+        // Permissionless crank finishes the remainder one batch at a time.
+        let mut safety = 0u32;
+        while Dpos::delegation_cleanup_overflow(200).is_some() && safety < 16 {
+            assert_ok!(Dpos::crank_delegation_cleanup(RuntimeOrigin::signed(1)));
+            safety += 1;
+        }
+        assert!(Dpos::delegation_cleanup_overflow(200).is_none());
+        assert_eq!(Dpos::delegated_stake(200), 0);
+        for offset in 0..9u64 {
+            assert_eq!(Dpos::delegation_of(2_000 + offset), None);
+        }
+    });
 }

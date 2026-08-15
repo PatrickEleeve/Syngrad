@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import pytest
 
 from flchain_fl.audit_committee import (
     AuditCommitteeVoter,
+    PendingVote,
     audit_key,
     vote_commitment,
 )
@@ -64,7 +64,15 @@ def test_voter_never_commits_before_the_grace_window_expires():
     # IS — and would slash an honest worker.
     chain = _FakeChain(committee=[ME.hex()], deadline=100, block=1)
     voter = AuditCommitteeVoter(
-        chain, account_pubkey=ME, reveal_store=_Store(present=False), grace_blocks=20
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=False),
+        grace_blocks=20,
+        # MED-7: a voter without an evaluator/auditor ABSTAINS on a missing
+        # reveal even after grace, rather than rubber-stamping a FAIL it
+        # cannot substantiate. Inject an auditor so the grace-window expiry
+        # still produces a decision (the auditor scores the missing reveal).
+        auditor=_Auditor(passed=False),
     )
 
     events = voter.run_once(0)
@@ -87,7 +95,13 @@ def test_voter_peeks_and_never_consumes_the_reveal():
     store = _Store(present=True)
     chain = _FakeChain(committee=[ME.hex()], deadline=100, block=1)
     voter = AuditCommitteeVoter(
-        chain, account_pubkey=ME, reveal_store=store, grace_blocks=20
+        chain,
+        account_pubkey=ME,
+        reveal_store=store,
+        grace_blocks=20,
+        # MED-7: an auditor is required to substantiate the verdict; without
+        # one the voter abstains and never reaches the commit path.
+        auditor=_Auditor(passed=True),
     )
 
     assert not hasattr(store, "consume"), "the voter must not need consume at all"
@@ -105,6 +119,9 @@ def test_commit_then_reveal_round_trips_the_on_chain_hash(tmp_path):
         reveal_store=_Store(present=True),
         grace_blocks=0,
         state_path=state,
+        # MED-7: an auditor substantiates the committed verdict; without one
+        # the voter abstains and no commitment is produced.
+        auditor=_Auditor(passed=True),
     )
     voter.run_once(0)
     (_task, _worker, _epoch, _shard, commitment) = chain.commits[0]
@@ -112,7 +129,11 @@ def test_commit_then_reveal_round_trips_the_on_chain_hash(tmp_path):
     # A fresh voter (restart) must still owe — and be able to produce — the
     # reveal, because an unrevealed commitment is slashed on-chain.
     resumed = AuditCommitteeVoter(
-        chain, account_pubkey=ME, reveal_store=_Store(present=True), state_path=state
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        state_path=state,
+        auditor=_Auditor(passed=True),
     )
     resumed.run_once(0)
     assert len(chain.reveals) == 1
@@ -227,3 +248,47 @@ def test_an_audit_the_chain_cannot_scope_still_reaches_the_auditor():
     voter.run_once(0)
     assert auditor.calls[0]["steps"] is None
     assert len(chain.commits) == 1
+
+
+def test_legacy_pending_vote_defaults_to_committed():
+    # Records persisted by the previous version have no `committed` field
+    # and were written only after commit_audit_vote succeeded. Defaulting
+    # those to False would re-submit the commit and, in the reveal phase,
+    # drop the vote on AuditVoteClosed (Codex P1).
+    payload = {
+        "task_id": 1,
+        "worker": "w1",
+        "epoch": 1,
+        "shard_index": 0,
+        "passed": True,
+        "audit_score_bps": 10_000,
+        "evidence_hash": None,
+        "nonce": "aa" * 32,
+        "committed_at": 42,
+    }
+    assert PendingVote.from_json(payload).committed is True
+    payload["committed"] = False
+    assert PendingVote.from_json(payload).committed is False
+    payload["committed"] = True
+    assert PendingVote.from_json(payload).committed is True
+
+
+def test_closed_audit_commit_is_not_marked_committed():
+    class _ClosedChain(_FakeChain):
+        def commit_audit_vote(self, *args, **kwargs):
+            raise RuntimeError("AuditVoteClosed: vote window elapsed")
+
+    chain = _ClosedChain(committee=[ME.hex()], deadline=100, block=80)
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+        grace_blocks=0,
+    )
+    events = voter.run_once(0)
+    assert events[0]["event"] == "audit_vote_dropped"
+    assert voter._pending == {}
+    # A later pass must not try to reveal (which would abort the batch).
+    later = voter.run_once(0)
+    assert all(e.get("event") != "audit_vote_revealed" for e in later)

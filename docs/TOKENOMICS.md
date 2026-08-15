@@ -77,12 +77,12 @@ reference workloads:
 | `mnist-cnn`, k=50 | 10 | 1 200 |
 | 7B adapter, k=500 | 1 000 | 120 000 |
 
-**The checked-in `MinWorkerBond = 1_000` therefore secures round costs up to
-8 bond units.** That is fine for the demo and smoke profiles and is *not*
-enough for the 7B reference workload — a production chain running it must
-raise the bond to ~120 000, or the task is refused at creation. That refusal
-is the intended behaviour, not a limitation to work around: the alternative
-is a chain that accepts work it cannot secure.
+**The checked-in `MinWorkerBond = 15_000` therefore secures round costs up to
+125 bond units.** That covers the demo, smoke and `mnist-cnn` profiles and is
+*not* enough for the 7B reference workload — a production chain running it
+must raise the bond to ~120 000, or the task is refused at creation. That
+refusal is the intended behaviour, not a limitation to work around: the
+alternative is a chain that accepts work it cannot secure.
 
 **What "bond units" are is a deployment decision.** The inequality is
 homogeneous — it constrains the *ratio* of bond to round cost, not the

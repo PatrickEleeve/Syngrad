@@ -71,13 +71,13 @@ impl RdpAccountant {
     /// `noise_multiplier` is sigma (noise_std / clipping_norm).
     /// `sampling_rate` is Poisson subsampling rate q = batch_size / dataset_size.
     pub fn record_step(&mut self, noise_multiplier: f64, sampling_rate: f64) {
-        // A non-finite sampling rate must fail CLOSED. Mapping it to q = 0
-        // made `subsampled_gaussian_rdp` return 0, so the step contributed
-        // ZERO epsilon and vanished from the privacy accounting entirely —
-        // the opposite of what a corrupt input should do (the sigma path
-        // already fails closed). q = 1 charges the full unsubsampled
+        // A non-finite or NEGATIVE sampling rate must fail CLOSED. Mapping it
+        // to q = 0 made `subsampled_gaussian_rdp` return 0, so the step
+        // contributed ZERO epsilon and vanished from the privacy accounting
+        // entirely — the opposite of what a corrupt input should do (the sigma
+        // path already fails closed). q = 1 charges the full unsubsampled
         // Gaussian cost for the step.
-        let q = if sampling_rate.is_finite() {
+        let q = if sampling_rate.is_finite() && sampling_rate >= 0.0 {
             sampling_rate.clamp(0.0, 1.0)
         } else {
             1.0
@@ -253,6 +253,18 @@ mod tests {
         acc.record_step(f64::NAN, f64::NAN);
         assert!(acc.epsilon_spent(f64::NAN).is_infinite());
         assert!(!acc.epsilon_spent(1e-5).is_nan());
+    }
+
+    #[test]
+    fn test_negative_sampling_rate_fails_closed() {
+        let mut negative = RdpAccountant::new();
+        negative.record_step(1.0, -0.5);
+        let mut full = RdpAccountant::new();
+        full.record_step(1.0, 1.0);
+        // A negative sampling rate must fail closed (charged at the full
+        // unsubsampled q = 1 Gaussian cost, like NaN), not clamp to 0 and
+        // vanish from the privacy accounting.
+        assert_eq!(negative.rdp_epsilons, full.rdp_epsilons);
     }
 
     #[test]

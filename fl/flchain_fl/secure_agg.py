@@ -86,6 +86,12 @@ class SimpleMaskingProtocol:
     when the ``cryptography`` package is not available.  Masks are
     derived deterministically from (worker_id, peer_id, round_id) via
     SHA-256, so they cancel on summation across all participants.
+
+    **This provides NO privacy guarantee (LOW-11).** Every mask is a public
+    function of ``(worker_id, peer_id, round_id)``, so any observer can
+    recompute all masks and strip them from the aggregate. It is DISABLED by
+    default and only runs when ``FLCHAIN_ALLOW_SIMPLE_AGG=1`` is set
+    explicitly — never enable it for real privacy-sensitive workloads.
     """
 
     @staticmethod
@@ -204,6 +210,63 @@ class DHMaskingProtocol:
         )
 
     @staticmethod
+    def public_key_bytes(private_key: object) -> bytes:
+        """Return the raw 32-byte X25519 public key for ``private_key``."""
+        if isinstance(private_key, (bytes, bytearray, memoryview)):
+            if _rust_privacy is None or not hasattr(
+                _rust_privacy, "x25519_public_key_from_private"
+            ):
+                raise ImportError(
+                    "Rust secure-aggregation backend is required to derive an "
+                    "X25519 public key from a raw private key"
+                )
+            return bytes(
+                _rust_privacy.x25519_public_key_from_private(bytes(private_key))
+            )
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            PublicFormat,
+        )
+
+        return private_key.public_key().public_bytes(
+            Encoding.Raw, PublicFormat.Raw
+        )
+
+    @staticmethod
+    def _pair_context_transcript(
+        own_worker_id: str,
+        own_public_key: bytes,
+        peer_worker_id: str,
+        peer_public_key: bytes,
+    ) -> bytes:
+        """Length-prefixed pair transcript, byte-identical to
+        `privacy/src/secure_agg/masking.rs::pair_context_transcript`."""
+        parts = []
+        if own_worker_id < peer_worker_id:
+            parts.extend(
+                (
+                    own_worker_id.encode(),
+                    own_public_key,
+                    peer_worker_id.encode(),
+                    peer_public_key,
+                )
+            )
+        else:
+            parts.extend(
+                (
+                    peer_worker_id.encode(),
+                    peer_public_key,
+                    own_worker_id.encode(),
+                    own_public_key,
+                )
+            )
+        out = bytearray()
+        for part in parts:
+            out.extend(len(part).to_bytes(8, "big"))
+            out.extend(part)
+        return bytes(out)
+
+    @staticmethod
     def mask_vector(
         values: list[int],
         worker_id: str,
@@ -290,12 +353,17 @@ class DHMaskingProtocol:
         round_id: int,
         *,
         mask_bytes: int = DH_MASK_BYTES,
+        own_worker_id: str | None = None,
+        own_public_key: bytes | None = None,
+        peer_worker_id: str | None = None,
     ) -> int:
         """Derive a deterministic integer mask from a DH shared secret.
 
-        The raw ECDH shared secret is expanded via HKDF-SHA256 with
-        ``info = b"flchain-mask:" + round_id_bytes`` so that different
-        rounds yield independent masks.
+        The raw ECDH shared secret is expanded via HKDF-SHA256 with the
+        SAME ``flchain-mask-v2`` info layout as the Rust implementation
+        (`privacy/src/secure_agg/masking.rs::expand_mask`), so different
+        rounds and mask widths yield independent, cross-language-identical
+        masks.
 
         Parameters
         ----------
@@ -331,14 +399,98 @@ class DHMaskingProtocol:
         _, X25519PublicKey = cls._get_x25519()
         HKDF, SHA256 = cls._get_hkdf()
 
+        # LOW-12: reject malformed / all-zero / low-order peer public keys.
+        # A low-order point makes the ECDH shared secret all-zero, so the
+        # attacker could force a mask to a known value and break the pairwise
+        # cancellation guarantee. RFC 7748 requires dropping an all-zero
+        # shared secret.
+        context_args = (own_worker_id, own_public_key, peer_worker_id)
+        context_requested = any(value is not None for value in context_args)
+        if context_requested and not all(value is not None for value in context_args):
+            raise ValueError(
+                "context-bound masks require own_worker_id, own_public_key "
+                "and peer_worker_id together"
+            )
+        if context_requested:
+            if not own_worker_id or not peer_worker_id or own_worker_id == peer_worker_id:
+                raise ValueError("mask context worker ids must be distinct and non-empty")
+            if len(own_public_key or b"") != 32 or len(peer_public_key_bytes) != 32:
+                raise ValueError("X25519 public keys must be exactly 32 bytes")
+            if cls.public_key_bytes(private_key) != bytes(own_public_key):
+                raise ValueError("private key does not match own_public_key")
+
+        peer_public_key_bytes = bytes(peer_public_key_bytes)
+        if len(peer_public_key_bytes) != 32:
+            raise ValueError("X25519 public keys must be exactly 32 bytes")
+        if not any(peer_public_key_bytes):
+            raise ValueError("all-zero X25519 public key rejected")
+
+        if isinstance(private_key, (bytes, bytearray, memoryview)):
+            if _rust_privacy is None or not hasattr(
+                _rust_privacy, "derive_x25519_mask"
+            ):
+                raise ImportError(
+                    "Rust secure aggregation backend is unavailable; install flchain_privacy"
+                )
+            if context_requested:
+                if not hasattr(_rust_privacy, "derive_x25519_mask_for_pair"):
+                    raise ImportError(
+                        "Rust secure aggregation backend is too old for "
+                        "context-bound masks"
+                    )
+                return int(
+                    _rust_privacy.derive_x25519_mask_for_pair(
+                        bytes(private_key),
+                        own_worker_id,
+                        bytes(own_public_key),
+                        peer_worker_id,
+                        peer_public_key_bytes,
+                        round_id,
+                        mask_bytes,
+                    )
+                )
+            return int(
+                _rust_privacy.derive_x25519_mask(
+                    bytes(private_key),
+                    peer_public_key_bytes,
+                    round_id,
+                    mask_bytes,
+                )
+            )
+
         peer_pk = X25519PublicKey.from_public_bytes(peer_public_key_bytes)
         shared_secret: bytes = private_key.exchange(peer_pk)
+        if not any(shared_secret):
+            raise ValueError("peer X25519 public key is a low-order point")
 
-        info = b"flchain-mask:" + struct.pack(">Q", round_id)
+        # Byte-exact twin of privacy/src/secure_agg/masking.rs::expand_mask:
+        # info = "flchain-mask-v2" || round(u64 BE) || mask_bytes(u64 BE)
+        #        || context_len(u64 BE) || context
+        # with the shared HKDF salt "flchain-secure-agg-mask-v1".
+        if context_requested:
+            context = cls._pair_context_transcript(
+                own_worker_id,
+                bytes(own_public_key),
+                peer_worker_id,
+                peer_public_key_bytes,
+            )
+            info = (
+                b"flchain-mask-v2"
+                + struct.pack(">Q", round_id)
+                + struct.pack(">Q", mask_bytes)
+                + context
+            )
+        else:
+            info = (
+                b"flchain-mask-v2"
+                + struct.pack(">Q", round_id)
+                + struct.pack(">Q", mask_bytes)
+                + struct.pack(">Q", 0)
+            )
         derived = HKDF(
             algorithm=SHA256(),
             length=mask_bytes,
-            salt=None,
+            salt=b"flchain-secure-agg-mask-v1",
             info=info,
         ).derive(shared_secret)
 
@@ -353,7 +505,15 @@ class DHMaskingProtocol:
         peer_public_key_bytes: bytes,
         round_id: int,
     ) -> int:
-        mask = cls.derive_shared_mask(private_key, peer_public_key_bytes, round_id)
+        own_public_key = cls.public_key_bytes(private_key)
+        mask = cls.derive_shared_mask(
+            private_key,
+            peer_public_key_bytes,
+            round_id,
+            own_worker_id=worker_id,
+            own_public_key=own_public_key,
+            peer_worker_id=peer_id,
+        )
         # Combine modulo 2^k and center-lift: +mask if own id sorts first, else
         # -mask. The two peers' centered contributions sum to 0 (mod 2^k).
         signed = mask if worker_id < peer_id else -mask
@@ -597,15 +757,35 @@ class ThresholdUnmaskCoordinator:
         identity_public_key: bytes,
         threshold: int,
     ) -> None:
-        """Register a dropped worker whose masks must be cancelled."""
+        """Register a dropped worker whose masks must be cancelled.
+
+        Registration is IMMUTABLE (MED-10): re-registering the same worker
+        with the same public keys and threshold is an idempotent no-op, but a
+        different key or threshold is rejected rather than silently
+        overwriting the dealer the shares were verified against. The threshold
+        is fixed by the protocol at registration time.
+        """
         if threshold < 1:
             raise ValueError("threshold must be at least 1")
-        self._dealers[worker_id] = DealerRegistration(
+        registration = DealerRegistration(
             worker_id=worker_id,
             x25519_public_key=bytes(x25519_public_key),
             identity_public_key=bytes(identity_public_key),
             threshold=int(threshold),
         )
+        existing = self._dealers.get(worker_id)
+        if existing is not None:
+            if (
+                existing.x25519_public_key != registration.x25519_public_key
+                or existing.identity_public_key != registration.identity_public_key
+                or existing.threshold != registration.threshold
+            ):
+                raise ValueError(
+                    f"dropped worker {worker_id} is already registered with "
+                    "different public keys or threshold; registration is immutable"
+                )
+            return
+        self._dealers[worker_id] = registration
         self._shares.setdefault(worker_id, {})
 
     def submit_share(self, dropped_worker_id: str, signed_share: dict) -> bool:

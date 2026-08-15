@@ -73,3 +73,12 @@ def test_coordinate_merkle_opening_verifies_selected_value_only():
 def test_invalid_sketch_config_rejected():
     with pytest.raises(ValueError):
         SketchConfig(sketch_dim=0)
+
+
+def test_coordinate_derivation_uses_the_chain_iteration_bound():
+    # Codex P1: seed=2 / 64-of-64 used to stop at 4*vector_len+64 (321
+    # draws) with only 62 indices. The chain bound is 64*target+64.
+    seed = (2).to_bytes(32, "big")
+    coords = derive_signed_coordinates(seed, vector_len=64, count=64)
+    assert len(coords) == 64
+    assert len({coord.index for coord in coords}) == 64

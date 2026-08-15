@@ -15,6 +15,10 @@ pub enum ReconstructionError {
     InvalidShare,
     #[error("share primes must be pairwise coprime")]
     NonInvertibleModulus,
+    #[error("share prime {0} is not a configured CRT prime")]
+    UnknownSharePrime(u64),
+    #[error("share primes must be distinct, got duplicate {0}")]
+    DuplicateSharePrime(u64),
 }
 
 pub fn reconstruct_master_secret(shares: &[ShardShare]) -> Result<BigUint, ReconstructionError> {
@@ -60,6 +64,19 @@ pub fn reconstruct_secret(
             provided: shares.len(),
             required: params.threshold,
         });
+    }
+    // Every share must reference a configured CRT prime, and the prime set must
+    // be distinct. A foreign or duplicated prime could otherwise bias or break
+    // CRT recovery (and would never be produced by an honest prover).
+    let mut seen_primes = Vec::with_capacity(shares.len());
+    for share in shares {
+        if !params.crt_primes.contains(&share.prime) {
+            return Err(ReconstructionError::UnknownSharePrime(share.prime));
+        }
+        if seen_primes.contains(&share.prime) {
+            return Err(ReconstructionError::DuplicateSharePrime(share.prime));
+        }
+        seen_primes.push(share.prime);
     }
     Ok(reconstruct_master_secret(shares)? % BigUint::from(params.lift_prime))
 }

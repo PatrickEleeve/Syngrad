@@ -41,7 +41,7 @@ pub use secure_agg::{
 };
 #[cfg(feature = "std")]
 pub use vss::{
-    ReconstructionError, ShardShare, VssBundle, derive_shares, prove_secret,
+    ReconstructionError, ShardShare, VssBundle, VssError, derive_shares, prove_secret,
     prove_secret_with_context, reconstruct_master_secret, reconstruct_secret, verify_bundle,
     verify_bundle_with_context,
 };

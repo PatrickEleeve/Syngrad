@@ -43,9 +43,12 @@ impl pallet_task_registry::Config for Test {
     type MaxModelNameLen = ConstU32<32>;
     type MaxCrtPrimes = ConstU32<8>;
     type MaxAssignmentsPerTask = ConstU32<8>;
+    type MaxActiveTasks = ConstU32<8>;
+    type EpochProvider = ConstU32<0>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
+    type WeightInfo = ();
     type MinWorkerBond = ConstU128<1_000>;
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
@@ -72,6 +75,8 @@ impl crate::Config for Test {
     type MaxOpeningProofDepth = ConstU32<40>;
     type MaxOpeningSaltBytes = ConstU32<64>;
     type MaxRoundParticipants = ConstU32<8>;
+    type MaxOpeningsClear = ConstU32<8>;
+    type MaxAlignmentEntriesPerEpoch = ConstU32<64>;
     type OutlierTauX100 = ConstU32<350>;
     type OutlierCoordBudgetBps = ConstU16<2_000>;
     type OutlierMadFloorBps = ConstU16<100>;
@@ -171,6 +176,33 @@ fn clear_mock_commitments() {
     SKETCH_VERIFIED.with(|cell| cell.borrow_mut().clear());
 }
 
+/// Ensure a synthetic legacy V2.0 commitment (no vector metadata) exists for
+/// `shard` of the task's current epoch, so the legacy skip path
+/// (`propose_aggregate` from `SeedFinalized`) has a non-empty participant set
+/// (MED-1: a shard with zero verified commitments must not finalize an empty
+/// round). No-op when the test already registered a commitment for that
+/// (task, epoch, shard) — the V2.1 tests are untouched.
+fn ensure_legacy_commitment(task_id: u64, shard: u16) {
+    let epoch = TaskRegistry::tasks(task_id).unwrap().epoch;
+    let registered = V2_COMMITMENTS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|(t, e, info)| *t == task_id && *e == epoch && info.shard_index == shard)
+    });
+    if !registered {
+        register_v2_commitment(
+            task_id,
+            epoch,
+            crate::V2CommitmentInfo {
+                worker: 1,
+                shard_index: shard,
+                update_root: [1u8; 32],
+                vector_len: None,
+            },
+        );
+    }
+}
+
 fn sketch_verified_log() -> Vec<(u32, u64)> {
     SKETCH_VERIFIED.with(|cell| cell.borrow().clone())
 }
@@ -187,8 +219,8 @@ fn v2_sketch_config() -> SketchConfig {
     SketchConfig {
         quantization_bits: 24,
         max_l2_norm_quantized: 10 * (1u128 << 24),
-        sketch_dim: 128,
-        opened_coords_per_round: 128,
+        sketch_dim: FIXTURE_SKETCH_DIM as u32,
+        opened_coords_per_round: FIXTURE_SKETCH_DIM as u32,
         params_id: [7u8; 32],
         min_worker_stake: 1_000,
     }
@@ -243,6 +275,12 @@ fn new_test_ext() -> sp_io::TestExternalities {
 /// Create + assign a V2 task (id 0) with one registered worker and two
 /// bonded aggregators.
 fn setup_v2_task() -> u64 {
+    setup_v2_task_with_shards(1)
+}
+
+fn setup_v2_task_with_shards(num_shards: u16) -> u64 {
+    const SHARD_PRIMES: [u64; 8] = [59, 61, 67, 71, 73, 79, 83, 89];
+    assert!((1..=8).contains(&num_shards));
     assert_ok!(TaskRegistry::register_worker(
         RuntimeOrigin::signed(1),
         48,
@@ -250,9 +288,15 @@ fn setup_v2_task() -> u64 {
         9_500,
         2,
     ));
+    let mut params = task_params(VerificationProfile::V2Sketch);
+    if num_shards != 1 {
+        params.num_shards = num_shards;
+        params.crt_primes =
+            BoundedVec::try_from(SHARD_PRIMES[..num_shards as usize].to_vec()).expect("crt primes");
+    }
     assert_ok!(TaskRegistry::create_task(
         RuntimeOrigin::signed(CREATOR),
-        task_params(VerificationProfile::V2Sketch),
+        params,
         BUDGET,
     ));
     let task_id = TaskRegistry::next_task_id() - 1;
@@ -282,6 +326,7 @@ fn other_aggregator(leader: u64) -> u64 {
 
 /// Drive the current attempt from Open all the way to Finalized.
 fn run_round_to_finalized(task_id: u64) {
+    ensure_legacy_commitment(task_id, 0);
     let leader = current_leader(task_id);
     assert_ok!(Aggregation::close_commits(
         RuntimeOrigin::signed(leader),
@@ -309,6 +354,20 @@ fn run_round_to_finalized(task_id: u64) {
 // ---------------------------------------------------------------------------
 // Round opening / cadence
 // ---------------------------------------------------------------------------
+
+#[test]
+fn crank_rejects_unknown_shard() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        // setup_v2_task creates a one-shard task, so shard 1 does not exist.
+        assert_noop!(
+            Aggregation::crank_round_shard(RuntimeOrigin::signed(ANYONE), task, 1),
+            crate::Error::<Test>::UnknownShard
+        );
+        assert!(Aggregation::rounds(task, 1).is_none());
+        assert!(Aggregation::epoch_active_shards(task, 1).is_empty());
+    });
+}
 
 #[test]
 fn crank_opens_round_one_for_assigned_v2_task() {
@@ -489,6 +548,7 @@ fn full_happy_path_finalizes_checkpoint_and_advances_epoch() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
         let epoch_before = TaskRegistry::tasks(task).expect("task").epoch;
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -594,6 +654,7 @@ fn illegal_and_duplicate_transitions_are_rejected() {
             RuntimeOrigin::signed(ANYONE),
             task
         ));
+        ensure_legacy_commitment(task, 0);
         let leader = current_leader(task);
 
         // Skipping forward is rejected.
@@ -691,6 +752,7 @@ fn oversized_checkpoint_cid_is_rejected() {
             RuntimeOrigin::signed(leader),
             task
         ));
+        ensure_legacy_commitment(task, 0);
         assert_noop!(
             Aggregation::propose_aggregate(
                 RuntimeOrigin::signed(leader),
@@ -766,6 +828,7 @@ fn finalize_unattested_is_gated_by_chain_flag() {
             RuntimeOrigin::signed(leader),
             task
         ));
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::propose_aggregate(
             RuntimeOrigin::signed(leader),
             task,
@@ -927,7 +990,7 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
 #[test]
 fn round_context_binds_round_attempt_shard_and_task() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         assert!(Aggregation::round_context(task, 0).is_none());
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
@@ -1164,8 +1227,15 @@ fn settled_closed_rounds_prune_only_after_retention() {
         ));
         assert!(Aggregation::round_outcomes((task, 0, 1)).is_none());
         assert!(Aggregation::attempt_history((task, 0, 1)).is_empty());
-        // The pruned round's epoch->round settlement index entry goes too.
-        assert!(!Aggregation::is_epoch_round_finalized(task, 1));
+        // The index KEY survives prune so a later reward crank still sees
+        // the epoch as finalized (Codex P1). The shard entry itself is gone.
+        assert!(Aggregation::is_epoch_round_finalized(task, 1));
+        assert_eq!(
+            Aggregation::finalized_epoch_rounds(task, 1)
+                .expect("epoch index survives prune")
+                .into_inner(),
+            vec![]
+        );
         // Checkpoint pointer untouched by pruning (holds its own CID copy).
         assert!(Aggregation::canonical_checkpoint(task, 0).is_some());
 
@@ -1177,6 +1247,64 @@ fn settled_closed_rounds_prune_only_after_retention() {
         ));
         assert_ok!(Aggregation::prune_round(RuntimeOrigin::root(), task, 3));
         assert!(Aggregation::round_outcomes((task, 0, 3)).is_none());
+    });
+}
+
+#[test]
+fn prune_preserves_round_alignment_until_rewards_consume_it() {
+    // Codex P1: aggregation `Settled` is not reward settlement. A
+    // permissionless prune past retention must leave the S5 scores so
+    // `settle_epoch_rewards_batch` does not treat missing alignment as
+    // neutral 10_000.
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).expect("task").epoch;
+
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        run_round_to_finalized(task);
+        assert_ok!(Aggregation::settle_round(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        System::set_block_number(System::block_number() + 5);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        run_round_to_finalized(task);
+        System::set_block_number(System::block_number() + 5);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+
+        // Plant after later cranks: `open_round` clears THIS epoch's shard
+        // entries, so an earlier insert would not survive the setup.
+        let entry: BoundedVec<(u16, u64, i32), ConstU32<64>> =
+            BoundedVec::try_from(vec![(0, 7u64, 200)]).expect("one entry");
+        crate::RoundAlignment::<Test>::insert(task, epoch, entry);
+
+        assert_ok!(Aggregation::prune_round(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        assert_eq!(
+            Aggregation::round_alignment(task, epoch).into_inner(),
+            vec![(0, 7u64, 200)]
+        );
+        assert_eq!(
+            Aggregation::worker_alignment_bps(task, epoch, &7),
+            Some(200)
+        );
+
+        Aggregation::consume_round_alignment(task, epoch);
+        assert!(Aggregation::round_alignment(task, epoch).is_empty());
+        assert_eq!(Aggregation::worker_alignment_bps(task, epoch, &7), None);
     });
 }
 
@@ -1349,13 +1477,32 @@ fn merkle_proof_for(values: &[i128], salts: &[Vec<u8>], index: usize) -> Vec<[u8
     proof
 }
 
+/// The fixture sketch dimension (matches `v2_sketch_config().sketch_dim`).
+/// The pallet rejects `vector_len < sketch_dim` (HIGH-1), so every committed
+/// test vector must be at least this long.
+const FIXTURE_SKETCH_DIM: usize = 128;
+
 struct WorkerVector {
     values: Vec<i128>,
     salts: Vec<Vec<u8>>,
     root: [u8; 32],
 }
 
+/// Pad a short value list to `FIXTURE_SKETCH_DIM` by cycling it, so every
+/// committed vector is at least as long as the task's `sketch_dim` (the
+/// pallet rejects `vector_len < sketch_dim` since HIGH-1). The derived
+/// coordinates cover all indices, so the per-coordinate pattern of the short
+/// list is preserved exactly — tests keep their original semantics.
+fn sketch_len_values(values: &[i128]) -> Vec<i128> {
+    let mut out = Vec::with_capacity(FIXTURE_SKETCH_DIM);
+    for i in 0..FIXTURE_SKETCH_DIM {
+        out.push(values[i % values.len()]);
+    }
+    out
+}
+
 fn worker_vector(values: Vec<i128>, salt_seed: u8) -> WorkerVector {
+    let values = sketch_len_values(&values);
     let salts: Vec<Vec<u8>> = (0..values.len())
         .map(|index| vec![salt_seed, index as u8, 0xA5, 0x5A])
         .collect();
@@ -1382,8 +1529,10 @@ fn round_coords(task_id: u64, vector_len: u64) -> Vec<binding::SignedCoordinate>
     let seed = state.seed.expect("seed finalized");
     let ctx = Aggregation::round_context(task_id, 0).expect("ctx");
     let opening_seed = binding::derive_opening_seed(&seed, &ctx.hash());
-    // sketch_dim = 128 in the fixture config; count = min(128, vector_len).
-    binding::derive_signed_coordinates(&opening_seed, vector_len, 128).expect("coords")
+    // count = min(FIXTURE_SKETCH_DIM, vector_len); every committed test
+    // vector is padded to FIXTURE_SKETCH_DIM, so this is FIXTURE_SKETCH_DIM.
+    binding::derive_signed_coordinates(&opening_seed, vector_len, FIXTURE_SKETCH_DIM as u32)
+        .expect("coords")
 }
 
 fn openings_for(task_id: u64, wv: &WorkerVector) -> Vec<CoordinateOpeningOf<Test>> {
@@ -2030,6 +2179,7 @@ fn v21_sketch_mismatch_challenges_attempt_and_recovers() {
 /// Drive the current attempt from `Open` to `Attesting` (legacy V2.0 skip:
 /// no verified commitments registered) and return (leader, proposal_hash).
 fn run_round_to_attesting(task_id: u64) -> (u64, [u8; 32]) {
+    ensure_legacy_commitment(task_id, 0);
     let leader = current_leader(task_id);
     assert_ok!(Aggregation::close_commits(
         RuntimeOrigin::signed(leader),
@@ -2910,6 +3060,7 @@ fn shard_leader(task_id: u64, shard: u16) -> u64 {
 /// Drive shard `shard`'s current attempt from Open to Attesting via the
 /// legacy V2.0 skip (no commitments registered for the shard).
 fn run_shard_round_to_attesting(task_id: u64, shard: u16) {
+    ensure_legacy_commitment(task_id, shard);
     let leader = shard_leader(task_id, shard);
     assert_ok!(Aggregation::close_commits_shard(
         RuntimeOrigin::signed(leader),
@@ -2974,7 +3125,7 @@ fn fast_shard_cannot_run_a_round_ahead_of_the_epoch_barrier() {
     // completed the next epoch's barrier ALONE, advancing task.epoch past
     // an epoch the sibling never contributed to.
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
@@ -3044,7 +3195,7 @@ fn fast_shard_cannot_run_a_round_ahead_of_the_epoch_barrier() {
 #[test]
 fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
@@ -3122,7 +3273,7 @@ fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
 #[test]
 fn shard_rounds_have_independent_state_and_seeds() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -3178,7 +3329,7 @@ fn shard_rounds_have_independent_state_and_seeds() {
 #[test]
 fn shard_rounds_scope_participants_to_their_shard() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         let epoch = TaskRegistry::tasks(task).expect("task").epoch;
         // One V2.1 commitment, on shard 1 only.
         register_v2_commitment(
@@ -3256,24 +3407,29 @@ fn shard_rounds_scope_participants_to_their_shard() {
             ),
             crate::Error::<Test>::OpeningsRequired,
         );
-        // … while shard 0 (no shard-0 commitments) may still use it.
-        assert_ok!(Aggregation::propose_aggregate_shard(
-            RuntimeOrigin::signed(leader0),
-            task,
-            0,
-            [1u8; 32],
-            [2u8; 32],
-            [3u8; 32],
-            b"bafy".to_vec(),
-            [4u8; 32],
-        ));
+        // … while shard 0, which has NO shard-0 commitments at all, cannot
+        // use the legacy skip either (MED-1: an empty round must not
+        // finalize and write an arbitrary checkpoint).
+        assert_noop!(
+            Aggregation::propose_aggregate_shard(
+                RuntimeOrigin::signed(leader0),
+                task,
+                0,
+                [1u8; 32],
+                [2u8; 32],
+                [3u8; 32],
+                b"bafy".to_vec(),
+                [4u8; 32],
+            ),
+            crate::Error::<Test>::OpeningsRequired,
+        );
     });
 }
 
 #[test]
 fn epoch_loss_delta_sums_across_shard_rounds() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
@@ -3346,7 +3502,7 @@ fn epoch_loss_delta_sums_across_shard_rounds() {
 #[test]
 fn prune_removes_only_its_shard_entry_from_epoch_index() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
@@ -3413,7 +3569,8 @@ fn prune_removes_only_its_shard_entry_from_epoch_index() {
         );
         assert!(Aggregation::is_epoch_round_finalized(task, epoch0));
 
-        // Pruning the last entry removes the key.
+        // Pruning the last shard entry keeps the key (empty list) so the
+        // rewards settlement gate stays true (Codex P1).
         System::set_block_number(System::block_number() + 100);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
@@ -3426,7 +3583,119 @@ fn prune_removes_only_its_shard_entry_from_epoch_index() {
             1,
             1
         ));
-        assert!(!Aggregation::is_epoch_round_finalized(task, epoch0));
+        assert!(Aggregation::is_epoch_round_finalized(task, epoch0));
+        assert_eq!(
+            Aggregation::finalized_epoch_rounds(task, epoch0)
+                .expect("key retained")
+                .into_inner(),
+            vec![]
+        );
+    });
+}
+
+#[test]
+fn alignment_ledger_migration_is_batched_across_blocks() {
+    // Codex P1: clearing RoundAlignment must not walk the whole prefix in
+    // a single upgrade block. Tests use a 2-key batch so five entries
+    // take three hooks to finish.
+    new_test_ext().execute_with(|| {
+        use frame_support::traits::{Hooks, StorageVersion};
+        use frame_support::weights::Weight;
+
+        for epoch in 1u32..=5 {
+            let entry: BoundedVec<(u16, u64, i32), ConstU32<64>> =
+                BoundedVec::try_from(vec![(0, 1u64, 100)]).expect("one entry");
+            crate::RoundAlignment::<Test>::insert(epoch as u64, epoch, entry);
+        }
+        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 5);
+
+        StorageVersion::new(0).put::<Aggregation>();
+        let _ = <Aggregation as Hooks<u64>>::on_runtime_upgrade();
+        assert_eq!(StorageVersion::get::<Aggregation>(), StorageVersion::new(0));
+        assert!(crate::RoundAlignmentMigrateCursor::<Test>::get().is_some());
+        // New-format triples are skipped, not deleted (Codex P1).
+        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 5);
+
+        let _ = <Aggregation as Hooks<u64>>::on_initialize(1);
+        assert_eq!(StorageVersion::get::<Aggregation>(), StorageVersion::new(0));
+        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 5);
+
+        let _ = <Aggregation as Hooks<u64>>::on_initialize(2);
+        assert_eq!(StorageVersion::get::<Aggregation>(), StorageVersion::new(1));
+        assert_eq!(crate::RoundAlignment::<Test>::iter().count(), 5);
+        assert_eq!(
+            <Aggregation as Hooks<u64>>::on_initialize(3),
+            Weight::zero()
+        );
+    });
+}
+
+#[test]
+fn alignment_migration_preserves_new_format_entries() {
+    // Codex P1: a live round may write the new triple layout while the
+    // walker is still running. Those keys must survive.
+    new_test_ext().execute_with(|| {
+        use codec::Encode;
+        use frame_support::storage::unhashed;
+        use frame_support::traits::{Hooks, StorageVersion};
+
+        let new_entry: BoundedVec<(u16, u64, i32), ConstU32<64>> =
+            BoundedVec::try_from(vec![(0, 7u64, 1_000)]).expect("one entry");
+        crate::RoundAlignment::<Test>::insert(1u64, 1u32, new_entry.clone());
+
+        // A compact-length-prefixed pair list cannot decode as triples.
+        #[derive(Encode, Debug)]
+        struct LegacyPair(u64, i32);
+        let old: BoundedVec<LegacyPair, ConstU32<64>> =
+            BoundedVec::try_from(vec![LegacyPair(9, -1)]).expect("one pair");
+        unhashed::put_raw(
+            &crate::RoundAlignment::<Test>::hashed_key_for(2u64, 2u32),
+            &old.encode(),
+        );
+
+        StorageVersion::new(0).put::<Aggregation>();
+        let _ = <Aggregation as Hooks<u64>>::on_runtime_upgrade();
+        // Two keys, test limit 2: one visit finishes the prefix.
+        let _ = <Aggregation as Hooks<u64>>::on_initialize(1);
+        assert_eq!(StorageVersion::get::<Aggregation>(), StorageVersion::new(1));
+        assert_eq!(
+            crate::RoundAlignment::<Test>::get(1u64, 1u32).into_inner(),
+            vec![(0, 7u64, 1_000)]
+        );
+        assert_eq!(
+            crate::RoundAlignment::<Test>::get(2u64, 2u32).into_inner(),
+            vec![(0, 9u64, -1)]
+        );
+    });
+}
+
+#[test]
+fn live_alignment_mutate_preserves_unmigrated_legacy_scores() {
+    // Codex P1: a sibling shard may write alignment while the cursor
+    // migration has not yet visited this key. Decode the legacy pairs
+    // first so ValueQuery does not replace them with an empty vector.
+    new_test_ext().execute_with(|| {
+        use codec::Encode;
+        use frame_support::storage::unhashed;
+
+        #[derive(Encode, Debug)]
+        struct LegacyPair(u64, i32);
+        let old: BoundedVec<LegacyPair, ConstU32<64>> =
+            BoundedVec::try_from(vec![LegacyPair(9, -1)]).expect("one pair");
+        unhashed::put_raw(
+            &crate::RoundAlignment::<Test>::hashed_key_for(1u64, 1u32),
+            &old.encode(),
+        );
+
+        Aggregation::ensure_round_alignment_migrated(1, 1);
+        crate::RoundAlignment::<Test>::mutate(1u64, 1u32, |entries| {
+            entries.retain(|(shard, _, _)| *shard != 1);
+            let _ = entries.try_push((1, 8u64, 500));
+        });
+        assert_eq!(
+            crate::RoundAlignment::<Test>::get(1u64, 1u32).into_inner(),
+            vec![(0, 9u64, -1), (1, 8u64, 500)]
+        );
     });
 }
 

@@ -187,7 +187,14 @@ install_rust() {
     fi
   fi
   say "installing Rust via rustup (toolchain version comes from rust-toolchain.toml)"
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path
+  # Global rather than function-local so the EXIT trap can still see it
+  # after install_rust returns.
+  RUSTUP_INIT="$(mktemp "${TMPDIR:-/tmp}/rustup-init.XXXXXX")"
+  trap 'rm -f "$RUSTUP_INIT"' EXIT
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$RUSTUP_INIT"
+  sh "$RUSTUP_INIT" -y --no-modify-path
+  rm -f "$RUSTUP_INIT"
+  trap - EXIT
   # shellcheck disable=SC1091
   source "$HOME/.cargo/env"
   ok "rust installed: $(cargo --version)"

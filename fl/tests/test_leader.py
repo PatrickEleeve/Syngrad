@@ -240,6 +240,54 @@ def test_leader_skips_rounds_led_by_another_aggregator(tmp_path):
     assert leader.run_once()["event"] == "leader_commits_closed"
 
 
+def test_promote_pending_delta_on_round_advance_when_prior_finalized(tmp_path):
+    # Codex P2: if the daemon misses the Finalized window and a crank opens
+    # the next round, the accepted pending delta must still become the
+    # baseline. An attempt rotation or a Closed prior round must not.
+    client, _anchor, _store, leader = _setup(tmp_path)
+    accepted = [0.5, -0.25]
+    leader._pending_delta = ((1, 1), list(accepted))
+    leader._previous_delta = None
+    client.round_outcomes[(0, 0, 1)] = {"phase": "Finalized"}
+    leader._promote_pending_delta({"round_id": 2, "attempt": 1, "phase": "Open"})
+    assert leader._previous_delta == accepted
+    assert leader._pending_delta is None
+
+    leader._pending_delta = ((2, 1), [9.0, 9.0])
+    leader._previous_delta = list(accepted)
+    leader._promote_pending_delta({"round_id": 2, "attempt": 2, "phase": "Open"})
+    assert leader._previous_delta == accepted
+    assert leader._pending_delta is None
+
+    leader._pending_delta = ((2, 1), [9.0, 9.0])
+    client.round_outcomes[(0, 0, 2)] = {"phase": "Closed"}
+    leader._promote_pending_delta({"round_id": 3, "attempt": 1, "phase": "Open"})
+    assert leader._previous_delta == accepted
+    assert leader._pending_delta is None
+
+
+def test_promote_pending_delta_reads_this_shards_outcome(tmp_path):
+    # Codex P1: a shard-N leader must not adopt a shard-0 Finalized
+    # outcome with the same round id.
+    client, anchor, store, _ = _setup(tmp_path)
+    leader = RoundLeader(
+        client,
+        0,
+        anchor=anchor,
+        store=store,
+        commit_grace_seconds=0.0,
+        shard_index=1,
+    )
+    accepted = [0.5, -0.25]
+    leader._pending_delta = ((1, 1), list(accepted))
+    leader._previous_delta = None
+    client.round_outcomes[(0, 0, 1)] = {"phase": "Finalized"}
+    client.round_outcomes[(0, 1, 1)] = {"phase": "Closed"}
+    leader._promote_pending_delta({"round_id": 2, "attempt": 1, "phase": "Open"})
+    assert leader._previous_delta is None
+    assert leader._pending_delta is None
+
+
 def test_restarted_leader_recovers_previous_delta_from_its_store(tmp_path):
     client, anchor, store, leader = _setup(tmp_path)
 

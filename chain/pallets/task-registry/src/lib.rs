@@ -6,6 +6,8 @@ mod scheduler;
 mod tests;
 
 mod types;
+pub mod weights;
+pub use weights::WeightInfo;
 
 use codec::{Decode, DecodeWithMemTracking, Encode};
 use frame_support::BoundedVec;
@@ -18,7 +20,7 @@ pub use types::{
     DatasetCommitmentData, MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash,
     ModelSpec, ModelSpecData, PrivacyTier, ShardAssignment, ShardAssignmentData, SketchConfig,
     SupersededDatasetCommitment, TaskId, TaskProfile, TaskStatus, TrainingTask, TrainingTaskData,
-    VerificationProfile, WorkerCapability, WorkerCapabilityData,
+    VerificationProfile, WorkerCapability, WorkerCapabilityData, is_prime_u64,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
@@ -99,6 +101,9 @@ pub struct CreateTaskParams<Name, Primes> {
 
 #[frame_support::pallet]
 pub mod pallet {
+    use crate::weights::WeightInfo as _;
+    use frame_support::storage::StoragePrefixedMap;
+    use frame_support::traits::ConstU32;
     use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
     use frame_system::pallet_prelude::*;
     use sp_std::vec::Vec;
@@ -125,6 +130,20 @@ pub mod pallet {
         #[pallet::constant]
         type MaxAssignmentsPerTask: Get<u32>;
 
+        /// Hard cap on concurrently active (non-completed) tasks. Bounds the
+        /// per-task index storage (`Tasks`, `TaskAssignments`,
+        /// `TaskCreators`, `TaskRewardEscrow`) so a funded chain cannot
+        /// accumulate unbounded task records (HIGH-2).
+        #[pallet::constant]
+        type MaxActiveTasks: Get<u32>;
+
+        /// Supplies the CURRENT chain epoch (Codex P2): the storage migration
+        /// seeds `CurrentEpoch` from this so a live upgrade during epoch N>1
+        /// doesn't leave the signed auto-assign gate stuck at epoch 0 until
+        /// the next session transition. Wired to the dpos pallet's
+        /// `current_epoch()` in the runtime.
+        type EpochProvider: frame_support::traits::Get<u32>;
+
         /// Initial scheduler reliability assigned to newly registered workers.
         ///
         /// Workers may report hardware capacity, but reliability must come from
@@ -138,6 +157,10 @@ pub mod pallet {
         /// enable it for backwards-compatible VSS-only flows.
         #[pallet::constant]
         type AllowV1Tasks: Get<bool>;
+
+        /// Extrinsic weight calculator. Conservative hand-tuned bounds today;
+        /// benchmark-generated weights replace this implementation later.
+        type WeightInfo: crate::weights::WeightInfo;
 
         /// Staking currency for the worker registration bond. Must support named
         /// reserves so the rewards pallet can slash the bond specifically.
@@ -229,15 +252,66 @@ pub mod pallet {
     }
 
     #[pallet::pallet]
+    #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
+
+    /// HIGH-2 (Codex P2): `ActiveTaskCount` is a new `ValueQuery` counter. On
+    /// upgrade it must be seeded from existing non-completed tasks or the
+    /// creation gate would permit `MaxActiveTasks` extra tasks on a live chain.
+    pub(crate) const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+
+    /// Tasks visited per block while seeding `ActiveTaskCount`. Tests use a
+    /// tighter bound so the cursor path is exercised (Codex P1).
+    #[cfg(not(test))]
+    const ACTIVE_TASK_MIGRATE_LIMIT: u32 = 64;
+    #[cfg(test)]
+    const ACTIVE_TASK_MIGRATE_LIMIT: u32 = 2;
+
+    #[pallet::hooks]
+    impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn on_runtime_upgrade() -> Weight {
+            Self::migrate_active_task_count_batch()
+        }
+
+        fn on_initialize(_n: BlockNumberFor<T>) -> Weight {
+            Self::migrate_active_task_count_batch()
+        }
+    }
 
     #[pallet::storage]
     #[pallet::getter(fn next_task_id)]
     pub type NextTaskId<T: Config> = StorageValue<_, TaskId, ValueQuery>;
 
+    /// Number of tasks currently in a non-terminal state (Pending/Assigned).
+    /// Incremented at creation, decremented on completion and capped by
+    /// [`Config::MaxActiveTasks`] so the per-task index storage cannot grow
+    /// without bound (HIGH-2).
+    #[pallet::storage]
+    #[pallet::getter(fn active_task_count)]
+    pub type ActiveTaskCount<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+    /// Latest epoch observed by [`flchain_dpos::EpochObserver::on_new_epoch`].
+    /// Gates permissionless `auto_assign_epoch_tasks` to the current/past
+    /// window so an arbitrary signed account cannot schedule a future epoch
+    /// (LOW-11).
+    #[pallet::storage]
+    #[pallet::getter(fn current_epoch)]
+    pub type CurrentEpoch<T: Config> = StorageValue<_, u32, ValueQuery>;
+
     #[pallet::storage]
     #[pallet::getter(fn tasks)]
     pub type Tasks<T: Config> = StorageMap<_, Blake2_128Concat, TaskId, TrainingTaskOf<T>>;
+
+    /// Raw storage key of the last `Tasks` entry visited by the v0→v1
+    /// `ActiveTaskCount` rewrite. Absent once [`STORAGE_VERSION`] is current.
+    #[pallet::storage]
+    pub(crate) type ActiveTaskMigrateCursor<T: Config> =
+        StorageValue<_, BoundedVec<u8, ConstU32<512>>, OptionQuery>;
+
+    /// Running non-completed tally for the in-flight `ActiveTaskCount`
+    /// rewrite. Written to [`ActiveTaskCount`] only when the walk finishes.
+    #[pallet::storage]
+    pub(crate) type ActiveTaskMigrateCount<T: Config> = StorageValue<_, u32, ValueQuery>;
 
     #[pallet::storage]
     #[pallet::getter(fn worker_capabilities)]
@@ -267,18 +341,6 @@ pub mod pallet {
         _,
         Blake2_128Concat,
         TaskId,
-        BoundedVec<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>,
-        ValueQuery,
-    >;
-
-    /// Tracks which tasks were auto-assigned during each epoch transition.
-    /// Maps epoch number to a list of (task_id, worker_id, shard_index).
-    #[pallet::storage]
-    #[pallet::getter(fn epoch_assignments)]
-    pub type EpochAssignments<T: Config> = StorageMap<
-        _,
-        Blake2_128Concat,
-        u32,
         BoundedVec<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>,
         ValueQuery,
     >;
@@ -326,6 +388,21 @@ pub mod pallet {
     pub type UnbondingDelay<T: Config> =
         StorageValue<_, BlockNumberFor<T>, ValueQuery, DefaultUnbondingDelay<T>>;
 
+    #[pallet::type_value]
+    pub fn DefaultAllowUnpriced<T: Config>() -> bool {
+        T::AllowUnpricedTasks::get()
+    }
+
+    /// S8: whether tasks may declare no round cost (`expected_round_cost =
+    /// 0`). Genesis-configurable (dev/local chains set `true`) so one runtime
+    /// serves both a permissive devnet and a strict production chain — the
+    /// same pattern as aggregation's `AllowUnattested` and fl-pow's
+    /// `AllowDemoParams`. `ensure_economically_deterred` reads THIS value
+    /// rather than the `Config` constant directly.
+    #[pallet::storage]
+    #[pallet::getter(fn allow_unpriced)]
+    pub type AllowUnpriced<T: Config> = StorageValue<_, bool, ValueQuery, DefaultAllowUnpriced<T>>;
+
     /// Verifiers that have reserved the [`VERIFIER_RESERVE_ID`] bond and may
     /// therefore be drawn onto an audit committee (P1 of
     /// docs/FLPOW_SECURITY.md). Value is the reserved amount.
@@ -349,7 +426,7 @@ pub mod pallet {
     /// aggregator paths, `unbond_verifier` ALWAYS parks here — even when the
     /// configured delay is zero — because `VerifierBonds` is what
     /// `slash_verifier_bond` needs to still be present at draw time. With the
-    /// runtime default of `UnbondingDelay = 0` a "release immediately" branch
+    /// default zero `UnbondingDelay` a "release immediately" branch
     /// would make skipping a reveal completely free.
     #[pallet::storage]
     #[pallet::getter(fn pending_verifier_unbond)]
@@ -395,6 +472,11 @@ pub mod pallet {
         /// exceeding the audit horizon (validated by
         /// `scripts/check_prod_spec.py`).
         pub unbonding_delay_blocks: BlockNumberFor<T>,
+        /// S8: whether unpriced tasks are permitted. Defaults to the
+        /// `Config::AllowUnpricedTasks` constant; dev/local specs set `true`,
+        /// production specs MUST leave it false (enforced by
+        /// `scripts/check_prod_spec.py`).
+        pub allow_unpriced_tasks: bool,
         #[serde(skip)]
         pub _config: core::marker::PhantomData<T>,
     }
@@ -403,6 +485,7 @@ pub mod pallet {
         fn default() -> Self {
             Self {
                 unbonding_delay_blocks: T::DefaultUnbondingDelayBlocks::get(),
+                allow_unpriced_tasks: T::AllowUnpricedTasks::get(),
                 _config: Default::default(),
             }
         }
@@ -412,6 +495,7 @@ pub mod pallet {
     impl<T: Config> BuildGenesisConfig for GenesisConfig<T> {
         fn build(&self) {
             UnbondingDelay::<T>::put(self.unbonding_delay_blocks);
+            AllowUnpriced::<T>::put(self.allow_unpriced_tasks);
         }
     }
 
@@ -443,6 +527,11 @@ pub mod pallet {
     /// Remaining reward escrow per task, backed 1:1 by the creator's
     /// [`TASK_RESERVE_ID`] named reserve. Drawn down by the rewards pallet as
     /// verified commitments accrue.
+    ///
+    /// NOTE(MED-6): escrow is deliberately NOT refunded — rewards are drawn
+    /// by burning the reserve (see `draw_task_reward`), so a creator funds the
+    /// rewards its task emits and nothing is returned on completion. Leftover
+    /// escrow is forfeited when `complete_task` drops this record (HIGH-2).
     #[pallet::storage]
     #[pallet::getter(fn task_reward_escrow)]
     pub type TaskRewardEscrow<T: Config> =
@@ -480,6 +569,12 @@ pub mod pallet {
         TaskAssigned {
             task_id: TaskId,
             num_assignments: u32,
+        },
+        /// LOW-10: auto-assignment could not record a task's assignment set
+        /// (BoundedVec conversion overflow). The task was dropped from the
+        /// epoch index so it is not retried forever.
+        TaskAssignmentFailed {
+            task_id: TaskId,
         },
         TaskCompleted {
             task_id: TaskId,
@@ -582,11 +677,24 @@ pub mod pallet {
         InvalidReliability,
         InvalidShardCapacity,
         InvalidShardCount,
+        /// LOW-14: a task must require at least one training step.
+        InvalidMinTrainSteps,
+        /// MED-7: `crt_primes` must be pairwise distinct and each `> 1`.
+        InvalidCrtPrimes,
         TaskNotFound,
         NoWorkersRegistered,
+        /// Codex P2: registered workers exist but not every model shard could
+        /// be placed (every remaining worker is at its concurrency cap), so
+        /// assigning would leave shards that can never be trained.
+        NotEnoughWorkers,
         TooManyAssignments,
         TooManyActiveWorkers,
         TooManyPendingTasks,
+        /// HIGH-2: the concurrent task cap (`MaxActiveTasks`) was reached.
+        TooManyActiveTasks,
+        /// The v0→v1 `ActiveTaskCount` rewrite is still walking `Tasks`.
+        /// Create/complete would race the final tally write (Codex P1).
+        StorageMigrationInProgress,
         CrtPrimeCountMismatch,
         TaskAlreadyCompleted,
         V1TaskNotAllowed,
@@ -599,8 +707,14 @@ pub mod pallet {
         WorkerNotRegistered,
         /// Epoch advancement requires the task to be in the Assigned state.
         TaskNotAssignable,
+        /// LOW-11: a signed account may only auto-assign the current epoch,
+        /// the upcoming one (`current + 1`), or an already-expired one — never
+        /// arbitrarily far into the future.
+        EpochNotCurrent,
         /// The task epoch counter would overflow.
         EpochOverflow,
+        /// LOW-12: the task id counter would overflow (u64 exhausted).
+        TaskIdOverflow,
         /// The account is already bonded as an aggregator.
         AggregatorAlreadyBonded,
         /// The task creator could not reserve the required reward escrow.
@@ -632,6 +746,9 @@ pub mod pallet {
         /// shard cannot answer any audit, so committing one is a
         /// configuration error, not a valid state.
         InvalidDatasetCommitment,
+        /// The task's model description is degenerate (zero parameters, zero
+        /// shards, or an all-zero model hash).
+        InvalidModelSpec,
         /// S2: the caller is not assigned to this task, so it has no shard to
         /// commit. Registration alone is not enough — this codebase has no
         /// "join task" step; the scheduler attaches workers.
@@ -656,17 +773,31 @@ pub mod pallet {
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
+        /// Register the caller as a training worker, reserving the
+        /// [`WORKER_RESERVE_ID`] bond.
+        ///
+        /// LOW-13: the self-reported `_reliability_bps` argument does NOT
+        /// affect scoring — the chain stamps every worker with the configured
+        /// [`Config::InitialWorkerReliabilityBps`] so reputation comes from
+        /// audits (`note_worker_audit`), not from an untrusted signup claim.
         #[pallet::call_index(0)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(T::WeightInfo::register_worker())]
+        // Bond reservation and ActiveWorkers registration are multi-step
+        // fallible writes: without a transaction, a full ActiveWorkers
+        // buffer would leave the reserved bond stranded with no capability
+        // record and no unbond path.
+        #[frame_support::transactional]
         pub fn register_worker(
             origin: OriginFor<T>,
             gpu_memory_gb: u16,
             bandwidth_mbps: u32,
-            reliability_bps: u16,
+            _reliability_bps: u16,
             max_concurrent_shards: u16,
         ) -> DispatchResult {
             let who = ensure_signed(origin)?;
-            ensure!(reliability_bps <= 10_000, Error::<T>::InvalidReliability);
+            // Bounds-check the (ignored) self-report so callers get a clear
+            // error rather than a silently dropped out-of-range value.
+            ensure!(_reliability_bps <= 10_000, Error::<T>::InvalidReliability);
             ensure!(max_concurrent_shards > 0, Error::<T>::InvalidShardCapacity);
 
             // Reserve the registration bond (idempotent: only on first
@@ -721,7 +852,11 @@ pub mod pallet {
         }
 
         #[pallet::call_index(1)]
-        #[pallet::weight(Weight::from_parts(5_000, 0))]
+        #[pallet::weight(T::WeightInfo::set_worker_active())]
+        // ActiveWorkers is updated before WorkerCapabilities; an unregistered
+        // caller must not be able to leave a ghost entry behind on the
+        // second write's error.
+        #[frame_support::transactional]
         pub fn set_worker_active(origin: OriginFor<T>, active: bool) -> DispatchResult {
             let who = ensure_signed(origin)?;
             if active {
@@ -762,16 +897,25 @@ pub mod pallet {
         /// that escrow by the rewards pallet, so the protocol never mints
         /// rewards that nobody paid for.
         #[pallet::call_index(2)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::create_task())]
+        // The pending-task index is written before the reward-budget reserve;
+        // on reserve failure the pending entry must roll back with the call.
+        #[frame_support::transactional]
         pub fn create_task(
             origin: OriginFor<T>,
             params: CreateTaskParams<ModelNameOf<T>, CrtPrimesOf<T>>,
             reward_budget: BalanceOf<T>,
         ) -> DispatchResult {
             let creator = ensure_signed(origin)?;
+            Self::ensure_storage_migrated()?;
             ensure!(
                 reward_budget >= T::MinTaskRewardBudget::get(),
                 Error::<T>::InsufficientRewardBudget
+            );
+            ensure!(params.parameter_count > 0, Error::<T>::InvalidModelSpec);
+            ensure!(
+                params.model_hash.iter().any(|byte| *byte != 0),
+                Error::<T>::InvalidModelSpec
             );
             ensure!(params.num_shards > 0, Error::<T>::InvalidShardCount);
             ensure!(
@@ -781,6 +925,21 @@ pub mod pallet {
             ensure!(
                 params.num_shards as usize == params.crt_primes.len(),
                 Error::<T>::CrtPrimeCountMismatch
+            );
+            // LOW-14: a zero-step task trains nothing; refuse it.
+            ensure!(params.min_train_steps > 0, Error::<T>::InvalidMinTrainSteps);
+            // MED-7: CRT primes must be pairwise distinct and prime. A composite
+            // CRT prime would later be rejected by set_public_params, stranding
+            // the task, so reject it while creation can still be aborted
+            // without escrowing a reward budget.
+            ensure!(
+                params.crt_primes.iter().all(|p| super::is_prime_u64(*p))
+                    && params.crt_primes.iter().enumerate().all(|(i, p)| params
+                        .crt_primes
+                        .iter()
+                        .skip(i + 1)
+                        .all(|q| p != q)),
+                Error::<T>::InvalidCrtPrimes
             );
             Self::validate_verification_profile(
                 params.verification_profile,
@@ -795,8 +954,15 @@ pub mod pallet {
                 params.privacy_tier == crate::PrivacyTier::SpotCheck,
                 Error::<T>::PrivacyTierUnsupported
             );
+            // HIGH-2: cap the number of concurrently active tasks so the
+            // per-task index storage cannot grow without bound.
+            ensure!(
+                ActiveTaskCount::<T>::get() < T::MaxActiveTasks::get(),
+                Error::<T>::TooManyActiveTasks
+            );
 
             let task_id = NextTaskId::<T>::get();
+            let next_id = task_id.checked_add(1).ok_or(Error::<T>::TaskIdOverflow)?;
             PendingTasksByEpoch::<T>::try_mutate(params.epoch, |pending| -> DispatchResult {
                 pending
                     .try_push(task_id)
@@ -811,7 +977,7 @@ pub mod pallet {
             .map_err(|_| Error::<T>::InsufficientRewardBudget)?;
             TaskCreators::<T>::insert(task_id, &creator);
             TaskRewardEscrow::<T>::insert(task_id, reward_budget);
-            NextTaskId::<T>::put(task_id.saturating_add(1));
+            NextTaskId::<T>::put(next_id);
 
             let task = super::TrainingTaskData {
                 id: task_id,
@@ -834,6 +1000,7 @@ pub mod pallet {
             };
 
             Tasks::<T>::insert(task_id, task);
+            ActiveTaskCount::<T>::mutate(|count| *count = count.saturating_add(1));
             if params.task_profile == super::TaskProfile::ModelParallelExperimental {
                 // Flagged loudly: this profile carries a SEPARATE privacy
                 // claim (activations cross node boundaries) — see
@@ -850,20 +1017,30 @@ pub mod pallet {
         }
 
         #[pallet::call_index(3)]
-        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        #[pallet::weight(T::WeightInfo::assign_task())]
         pub fn assign_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::ensure_root_or_task_creator(origin, task_id)?;
 
             let mut task = Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            // HIGH-1: only a Pending task may be assigned. An Assigned or
+            // Completed task must not be re-assigned (which would overwrite
+            // its live `TaskAssignments` with a fresh schedule).
             ensure!(
-                task.status != TaskStatus::Completed,
-                Error::<T>::TaskAlreadyCompleted
+                task.status == TaskStatus::Pending,
+                Error::<T>::TaskNotAssignable
             );
 
             let workers = Self::active_worker_capabilities();
             ensure!(!workers.is_empty(), Error::<T>::NoWorkersRegistered);
 
             let assignments = assign_shards(&task, &workers);
+            // Codex P2: never commit a PARTIAL schedule. If the shards that
+            // could not be placed are still marked Assigned, the task runs
+            // with shards no worker can ever commit or aggregate.
+            ensure!(
+                assignments.len() as u32 == task.model.num_shards as u32,
+                Error::<T>::NotEnoughWorkers
+            );
             let assignments =
                 BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(assignments)
                     .map_err(|_| Error::<T>::TooManyAssignments)?;
@@ -882,26 +1059,58 @@ pub mod pallet {
         }
 
         #[pallet::call_index(4)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(T::WeightInfo::complete_task())]
         pub fn complete_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
+            Self::ensure_storage_migrated()?;
             Self::ensure_root_or_task_creator(origin, task_id)?;
 
             Tasks::<T>::try_mutate(task_id, |task| -> DispatchResult {
                 let task = task.as_mut().ok_or(Error::<T>::TaskNotFound)?;
+                // MED-3: only an Assigned task is completeable. A Pending task
+                // was never scheduled and a Completed one is already done.
+                ensure!(
+                    task.status != TaskStatus::Completed,
+                    Error::<T>::TaskAlreadyCompleted
+                );
+                ensure!(
+                    task.status == TaskStatus::Assigned,
+                    Error::<T>::TaskNotAssignable
+                );
                 Self::remove_pending_task(task.epoch, task_id);
                 task.status = TaskStatus::Completed;
                 Ok(())
             })?;
+
+            // HIGH-2: release the per-task index storage so completed tasks
+            // cannot accumulate unbounded records. Leftover reward escrow is
+            // forfeited by design (this pallet has no refund path — see
+            // `draw_task_reward` / MED-6). It must be BURNED here: deleting
+            // the ledger without unreserving/slashing would leave the
+            // creator's reserved balance stranded forever with no way to
+            // release it (Codex P1).
+            TaskAssignments::<T>::remove(task_id);
+            let creator = TaskCreators::<T>::take(task_id);
+            let leftover = TaskRewardEscrow::<T>::take(task_id);
+            if let Some(creator) = creator {
+                let _ = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                    T::AccountId,
+                >>::slash_reserved_named(
+                    &TASK_RESERVE_ID, &creator, leftover
+                );
+            }
+            ActiveTaskCount::<T>::mutate(|count| *count = count.saturating_sub(1));
 
             Self::deposit_event(Event::TaskCompleted { task_id });
             Ok(())
         }
 
         #[pallet::call_index(5)]
-        #[pallet::weight(
-            Weight::from_parts(30_000, 0)
-                .saturating_mul(u64::from((*max_tasks).min(T::MaxAssignmentsPerTask::get()).max(1)))
-        )]
+        #[pallet::weight({
+            T::WeightInfo::auto_assign_epoch_tasks(
+                *max_tasks,
+                T::MaxAssignmentsPerTask::get(),
+            )
+        })]
         /// Permissionless bounded assignment crank: anybody may push pending
         /// tasks of `epoch` through the deterministic scheduler.
         pub fn auto_assign_epoch_tasks(
@@ -909,9 +1118,21 @@ pub mod pallet {
             epoch: u32,
             max_tasks: u32,
         ) -> DispatchResult {
-            if ensure_root(origin.clone()).is_err() {
-                ensure_signed(origin)?;
+            if ensure_root(origin.clone()).is_ok() {
+                Self::auto_assign_pending_tasks_bounded(epoch, max_tasks);
+                return Ok(());
             }
+            ensure_signed(origin)?;
+            // LOW-11 (Codex P1): a signed account may only crank the current
+            // epoch, the upcoming one, or an already-expired one. The
+            // `current + 1` window keeps the default deploy flow working (a
+            // task created for the next epoch before it starts, e.g.
+            // deploy_task.py at chain epoch 0 for epoch 1) while still
+            // blocking arbitrarily-far-ahead scheduling.
+            ensure!(
+                epoch <= Self::current_epoch().saturating_add(1),
+                Error::<T>::EpochNotCurrent
+            );
             Self::auto_assign_pending_tasks_bounded(epoch, max_tasks);
             Ok(())
         }
@@ -925,7 +1146,7 @@ pub mod pallet {
         /// probabilistic audit resolves" escape (A2 of
         /// docs/PRODUCTION_READINESS.md).
         #[pallet::call_index(6)]
-        #[pallet::weight(Weight::from_parts(40_000, 0))]
+        #[pallet::weight(T::WeightInfo::deregister_worker())]
         pub fn deregister_worker(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(
@@ -963,7 +1184,7 @@ pub mod pallet {
         /// Release a matured worker unbond: unreserves whatever the audit /
         /// slashing paths left of the `WORKER_RESERVE_ID` reserve.
         #[pallet::call_index(11)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::claim_unbonded_worker())]
         pub fn claim_unbonded_worker(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             let release_at =
@@ -992,7 +1213,7 @@ pub mod pallet {
         /// pallet — until `claim_unbonded_aggregator` after the delay.
         /// With a zero delay (dev chains) the bond releases immediately.
         #[pallet::call_index(12)]
-        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        #[pallet::weight(T::WeightInfo::unbond_aggregator())]
         pub fn unbond_aggregator(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(
@@ -1040,7 +1261,7 @@ pub mod pallet {
         /// Release a matured aggregator unbond: removes the bond record and
         /// unreserves whatever slashing left of the reserve.
         #[pallet::call_index(13)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::claim_unbonded_aggregator())]
         pub fn claim_unbonded_aggregator(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             let release_at =
@@ -1072,7 +1293,8 @@ pub mod pallet {
         /// the block-producing set is the entire point. Being a validator
         /// neither grants nor blocks verifier status.
         #[pallet::call_index(14)]
-        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        #[pallet::weight(T::WeightInfo::bond_verifier())]
+        #[frame_support::transactional]
         pub fn bond_verifier(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             // A verifier waiting out its unbond may re-bond, cancelling it.
@@ -1113,12 +1335,12 @@ pub mod pallet {
         /// until `claim_unbonded_verifier`.
         ///
         /// Unlike the worker/aggregator paths this ALWAYS parks the bond,
-        /// even when `UnbondingDelay` is zero — which it is on the runtime
-        /// default and in every mock. A zero-delay "release now" branch would
+        /// even when `UnbondingDelay` is zero — the dev/test runtime value
+        /// and the value in every mock. A zero-delay "release now" branch would
         /// remove `VerifierBonds` immediately, after which the missed-reveal
         /// slash finds nothing to slash and skipping a reveal is free.
         #[pallet::call_index(15)]
-        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        #[pallet::weight(T::WeightInfo::unbond_verifier())]
         pub fn unbond_verifier(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(
@@ -1146,7 +1368,7 @@ pub mod pallet {
 
         /// Release a matured verifier unbond.
         #[pallet::call_index(16)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::claim_unbonded_verifier())]
         pub fn claim_unbonded_verifier(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             let release_at =
@@ -1191,7 +1413,7 @@ pub mod pallet {
         /// covers the round being audited. Re-committing retains the replaced
         /// entry (depth 1) so an audit of the previous epoch still resolves.
         #[pallet::call_index(17)]
-        #[pallet::weight(Weight::from_parts(25_000, 0))]
+        #[pallet::weight(T::WeightInfo::commit_task_dataset())]
         pub fn commit_task_dataset(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1256,7 +1478,10 @@ pub mod pallet {
         /// endpoint discovery; may also be set later via
         /// `set_aggregator_endpoint`.
         #[pallet::call_index(7)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::bond_aggregator())]
+        // Bond reservation precedes the bounded AggregatorList push; a full
+        // list must roll the reserve back rather than stranding it.
+        #[frame_support::transactional]
         pub fn bond_aggregator(origin: OriginFor<T>, endpoint: Option<Vec<u8>>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             // A bonded aggregator may not double-bond — EXCEPT one waiting
@@ -1321,7 +1546,7 @@ pub mod pallet {
         /// Advertise (or update) the caller's aggregator endpoint (M4
         /// endpoint discovery). Requires an existing aggregator bond.
         #[pallet::call_index(10)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(T::WeightInfo::set_aggregator_endpoint())]
         pub fn set_aggregator_endpoint(origin: OriginFor<T>, endpoint: Vec<u8>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(
@@ -1340,6 +1565,83 @@ pub mod pallet {
     }
 
     impl<T: Config> Pallet<T> {
+        fn ensure_storage_migrated() -> DispatchResult {
+            // Cursor present ⇔ a multi-block walk is in flight. A missing
+            // cursor is either "never started" (fresh chain) or "finished"
+            // (version already current); both may create/complete.
+            ensure!(
+                ActiveTaskMigrateCursor::<T>::get().is_none(),
+                Error::<T>::StorageMigrationInProgress
+            );
+            Ok(())
+        }
+
+        /// Walk at most [`ACTIVE_TASK_MIGRATE_LIMIT`] `Tasks` keys per block
+        /// and count non-completed ones. The upgrade block only starts the
+        /// walk; `on_initialize` continues it so a large completed-task
+        /// history cannot blow the block weight (Codex P1).
+        pub(crate) fn migrate_active_task_count_batch() -> Weight {
+            if StorageVersion::get::<Pallet<T>>() >= STORAGE_VERSION {
+                return Weight::zero();
+            }
+
+            let prefix = Tasks::<T>::final_prefix();
+            let starting = ActiveTaskMigrateCursor::<T>::get().is_none();
+            let mut previous: Vec<u8> = ActiveTaskMigrateCursor::<T>::get()
+                .map(|cursor| cursor.into_inner())
+                .unwrap_or_else(|| prefix.to_vec());
+            let mut tally = ActiveTaskMigrateCount::<T>::get();
+            let mut visited = 0u32;
+            let mut reads = 2u64;
+            let mut writes = 0u64;
+            let mut finished = false;
+
+            if starting {
+                // Cheap: seed CurrentEpoch on the first batch so a mid-epoch
+                // upgrade is not stuck at 0 until the scan finishes.
+                CurrentEpoch::<T>::put(T::EpochProvider::get());
+                writes = writes.saturating_add(1);
+            }
+
+            while visited < ACTIVE_TASK_MIGRATE_LIMIT {
+                match sp_io::storage::next_key(&previous) {
+                    Some(next) if next.starts_with(&prefix) => {
+                        visited = visited.saturating_add(1);
+                        reads = reads.saturating_add(1);
+                        if let Some(raw) = frame_support::storage::unhashed::get_raw(&next) {
+                            reads = reads.saturating_add(1);
+                            if let Ok(task) = TrainingTaskOf::<T>::decode(&mut &raw[..])
+                                && task.status != TaskStatus::Completed
+                            {
+                                tally = tally.saturating_add(1);
+                            }
+                        }
+                        previous = next;
+                    }
+                    _ => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+
+            if finished {
+                ActiveTaskCount::<T>::put(tally);
+                ActiveTaskMigrateCursor::<T>::kill();
+                ActiveTaskMigrateCount::<T>::kill();
+                STORAGE_VERSION.put::<Pallet<T>>();
+                writes = writes.saturating_add(4);
+            } else if let Ok(cursor) = BoundedVec::<u8, ConstU32<512>>::try_from(previous) {
+                ActiveTaskMigrateCursor::<T>::put(cursor);
+                ActiveTaskMigrateCount::<T>::put(tally);
+                writes = writes.saturating_add(2);
+            }
+
+            T::DbWeight::get()
+                .reads_writes(reads, writes)
+                .saturating_add(Weight::from_parts(10_000, 0))
+        }
+
         pub fn assignments_for(
             task_id: TaskId,
         ) -> BoundedVec<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask> {
@@ -1367,8 +1669,10 @@ pub mod pallet {
         /// meaningless while still looking enforced.
         fn ensure_economically_deterred(expected_round_cost: u128) -> DispatchResult {
             if expected_round_cost == 0 {
-                // Unpriced task: permitted only where genesis says so.
-                ensure!(T::AllowUnpricedTasks::get(), Error::<T>::RoundCostRequired);
+                // Unpriced task: permitted only where genesis says so (the
+                // storage value defaults to `Config::AllowUnpricedTasks` and
+                // is overridable per chain via the genesis field).
+                ensure!(Self::allow_unpriced(), Error::<T>::RoundCostRequired);
                 return Ok(());
             }
             let bond: u128 = T::MinWorkerBond::get().saturated_into();
@@ -1602,17 +1906,14 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Auto-assign a bounded number of pending tasks for one epoch.
-        ///
-        /// The epoch observer calls this with a very small limit so block
-        /// initialization never scans all tasks or all workers. Root callers can
-        /// advance large epochs over multiple explicit batches.
         /// Advance an assigned task to its next epoch (next training round).
         ///
         /// Gating (e.g. "the current epoch produced verified commitments") is
         /// the caller's responsibility — the fl-pow pallet exposes the
         /// permissionless `advance_task_epoch` extrinsic that checks its
-        /// verified-commitment records before calling this.
+        /// verified-commitment records before calling this, and the
+        /// aggregation pallet calls this only after the all-shards epoch
+        /// barrier completes.
         pub fn advance_task_epoch_unchecked(task_id: TaskId) -> Result<u32, DispatchError> {
             let epoch = Tasks::<T>::try_mutate(task_id, |task| -> Result<u32, DispatchError> {
                 let task = task.as_mut().ok_or(Error::<T>::TaskNotFound)?;
@@ -1629,6 +1930,17 @@ pub mod pallet {
 
         pub fn auto_assign_pending_tasks(epoch: u32) {
             Self::auto_assign_pending_tasks_bounded(epoch, EPOCH_OBSERVER_TASK_LIMIT);
+            // MED-8: the observer processes at most `EPOCH_OBSERVER_TASK_LIMIT`
+            // tasks per epoch transition to keep block-init work bounded. When
+            // the current epoch's index is already drained, fall back to the
+            // previous epoch's still-pending backlog so a lagging epoch cannot
+            // stall forever.
+            if epoch > 0 && PendingTasksByEpoch::<T>::get(epoch).is_empty() {
+                Self::auto_assign_pending_tasks_bounded(
+                    epoch.saturating_sub(1),
+                    EPOCH_OBSERVER_TASK_LIMIT,
+                );
+            }
         }
 
         pub fn auto_assign_pending_tasks_bounded(epoch: u32, max_tasks: u32) -> u32 {
@@ -1656,30 +1968,41 @@ pub mod pallet {
                 }
 
                 let assignments = assign_shards(&task, &workers);
-                if let Ok(bounded) =
-                    BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(
-                        assignments.clone(),
-                    )
-                {
-                    task.status = TaskStatus::Assigned;
-                    Tasks::<T>::insert(task_id, task);
-                    let num_assignments = bounded.len() as u32;
-                    TaskAssignments::<T>::insert(task_id, bounded);
-                    EpochAssignments::<T>::mutate(epoch, |epoch_assignments| {
-                        for assignment in assignments {
-                            if epoch_assignments.try_push(assignment).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    Self::remove_pending_task(epoch, task_id);
-                    tasks_assigned = tasks_assigned.saturating_add(1);
-
-                    Self::deposit_event(Event::TaskAssigned {
-                        task_id,
-                        num_assignments,
-                    });
+                if assignments.len() < task.model.num_shards as usize {
+                    // Codex P2: not every model shard could be placed (every
+                    // remaining worker is at its concurrency cap). Leave the
+                    // task Pending so it can be retried once capacity frees up
+                    // rather than running with shards that can never commit.
+                    continue;
                 }
+
+                let bounded =
+                    match BoundedVec::<ShardAssignmentOf<T>, T::MaxAssignmentsPerTask>::try_from(
+                        assignments,
+                    ) {
+                        Ok(bounded) => bounded,
+                        Err(_) => {
+                            // Cannot happen while `num_shards <=
+                            // MaxAssignmentsPerTask`, but if it does, drop the
+                            // task from the index so it is not retried forever
+                            // (LOW-10).
+                            Self::remove_pending_task(epoch, task_id);
+                            Self::deposit_event(Event::TaskAssignmentFailed { task_id });
+                            continue;
+                        }
+                    };
+
+                task.status = TaskStatus::Assigned;
+                Tasks::<T>::insert(task_id, task);
+                let num_assignments = bounded.len() as u32;
+                TaskAssignments::<T>::insert(task_id, bounded);
+                Self::remove_pending_task(epoch, task_id);
+                tasks_assigned = tasks_assigned.saturating_add(1);
+
+                Self::deposit_event(Event::TaskAssigned {
+                    task_id,
+                    num_assignments,
+                });
             }
 
             Self::deposit_event(Event::EpochTasksAutoAssigned {
@@ -1696,6 +2019,9 @@ pub mod pallet {
 /// On new epoch, auto-assign any pending tasks to available workers.
 impl<T: pallet::Config> flchain_dpos::EpochObserver for pallet::Pallet<T> {
     fn on_new_epoch(epoch: u32) {
+        // Record the latest observed epoch so permissionless auto-assignment
+        // can be gated to the current/past window (LOW-11).
+        pallet::CurrentEpoch::<T>::put(epoch);
         pallet::Pallet::<T>::auto_assign_pending_tasks(epoch);
     }
 }

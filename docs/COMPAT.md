@@ -3,7 +3,7 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **24** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **30** (`chain/runtime/src/lib.rs`; 10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -166,6 +166,12 @@ changes an interface listed here must update this file in the same commit.**
   commitment preimage carries an `evidence_hash: Option<[u8;32]>` from day
   one so P2b's re-execution evidence is commit-revealed too. Additive —
   spec-23 clients interoperate for everything except audit voting
+  25–29 = Codex review-remediation releases after the Layer-4 train (storage
+  migration hardening, economic-safety admission, per-shard epoch fixes);
+  **30** = task-registry transactionality + WeightInfo wiring, aggregation
+  shard-index admission (`UnknownShard`), fl-pow challenge-committee bound
+  (`MaxChallengeCommittee`), and the production-safe runtime default
+  `DefaultUnbondingDelayBlocks` (dev/local specs opt back to 0).
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
   protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).

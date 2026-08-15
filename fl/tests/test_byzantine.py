@@ -20,7 +20,7 @@ def _make_honest_bundle(gradient_norm=2.0, shard_index=0) -> tuple[CommitmentBun
     bundle = prover.commit_and_prove(
         gradient_norm=gradient_norm,
         shard_index=shard_index,
-        dp_noise_seed=b"honest-seed",
+        dp_noise_seed=b"\x01" * 32,
         dp_sigma=0.8,
     )
     return bundle, params
@@ -100,7 +100,7 @@ class TestStatisticalAnomaly:
             bundle = prover.commit_and_prove(
                 gradient_norm=norm_val,
                 shard_index=0,
-                dp_noise_seed=b"normal",
+                dp_noise_seed=b"\x02" * 32,
                 dp_sigma=0.8,
             )
             norms.append(bundle.quantized_norm)
@@ -109,7 +109,7 @@ class TestStatisticalAnomaly:
         anomalous_bundle = prover.commit_and_prove(
             gradient_norm=9.5,
             shard_index=0,
-            dp_noise_seed=b"anomaly",
+            dp_noise_seed=b"\x03" * 32,
             dp_sigma=0.8,
         )
         anomalous_norm = anomalous_bundle.quantized_norm

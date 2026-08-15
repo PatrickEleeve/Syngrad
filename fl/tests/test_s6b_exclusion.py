@@ -16,7 +16,6 @@ reveal obligations have already been advertised and it is too late.
 
 from __future__ import annotations
 
-import os
 
 import pytest
 

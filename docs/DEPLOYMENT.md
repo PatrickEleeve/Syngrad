@@ -273,6 +273,13 @@ an explicit on-chain DP budget) and reads bootnodes + telemetry from the
 environment:
 
 ```bash
+# REQUIRED (HIGH-1): the builder refuses well-known dev seeds, published
+# BIP39 fixtures, and every `//`-prefixed SURI, and fails closed without
+# operator-supplied keys. Use `0x$(openssl rand -hex 32)` or a fresh
+# unused mnemonic — never `test test … junk` / `abandon … about`.
+export FLCHAIN_TESTNET_SUDO_SEED="<sudo mnemonic or 0x-hex SURI>"
+export FLCHAIN_TESTNET_VALIDATOR_SEEDS="<validator-0 seed>,<validator-1 seed>,<validator-2 seed>"
+
 # Optional: bake bootnodes + telemetry into the spec (also settable per-node
 # on the CLI). Comma-separated multiaddrs; telemetry verbosity 0..=9.
 export FLCHAIN_BOOTNODES="/dns/boot-0.testnet.flchain.io/tcp/30333/p2p/12D3Koo...,/dns/boot-1.testnet.flchain.io/tcp/30333/p2p/12D3Koo..."
@@ -283,12 +290,19 @@ flchain-node build-spec --chain testnet --raw > testnet-raw.json
 ```
 
 `--chain testnet` (alias `public_testnet`) resolves to
-`chain_spec::public_testnet_config()`. The genesis validator/sudo set in that
-builder uses well-known dev seeds as a **runnable bootstrap template** — for a
-real deployment, `build-spec` it, then replace the `sudo.key` and `session.keys`
-with rotated production keys (step 2) before distributing the raw spec. Freeze
-**one** raw spec and ship it to every node (same reasoning as the devnet
-"one raw chain spec for mixed architectures" section above).
+`chain_spec::public_testnet_config()`. Unlike the dev/local specs, the builder
+**rejects** the well-known dev seeds (`//Alice`, `//Bob`, ...), the Substrate
+dev phrase, and published BIP39 test vectors (`test test … junk`,
+`abandon … about`, and the other Trezor/spec fixtures). Those private keys
+are public, so a `ChainType::Live` genesis governed by them could be
+upgraded or stalled by anyone. Generate operator keys with
+`openssl rand -hex 32` (prefix `0x`) or a fresh unused mnemonic — never a
+phrase from a BIP39 test file. The deployer supplies the sudo and validator
+keys via the environment variables above; the resulting raw spec carries the
+rotated production keys directly. Freeze **one** raw spec and ship it to every
+node (same reasoning as the devnet "one raw chain spec for mixed architectures"
+section above). Each validator node inserts its own key with
+`flchain-node key insert --key-type aura|gran --suri <its seed>`.
 
 > **Bootnodes and telemetry wiring.** `FLCHAIN_BOOTNODES` is fully honored — the
 > network layer dials the spec's boot nodes at startup (and `--bootnodes` on the

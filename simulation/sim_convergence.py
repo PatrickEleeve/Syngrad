@@ -80,10 +80,15 @@ def clip_gradient(grad: float, max_norm: float) -> float:
     return grad
 
 
-def add_dp_noise(grad: float, sigma: float, max_norm: float) -> tuple[float, float]:
-    """Add calibrated Gaussian noise for DP."""
+def add_local_dp_noise(grad: float, sigma: float, max_norm: float) -> tuple[float, float]:
+    """Add one worker's local DP-SGD noise: N(0, (sigma * C)^2).
+
+    FedAvg of independent worker noises has aggregate std
+    ``sigma * C * sqrt(num_noisy) / num_accepted``, not ``sigma * C / N``
+    (Codex P2).
+    """
     noise = random.gauss(0, sigma * max_norm)
-    return grad + noise, abs(noise)
+    return grad + noise, noise
 
 
 def simulate_round(
@@ -93,13 +98,16 @@ def simulate_round(
 ) -> RoundResult:
     """Simulate one federated learning round."""
     gradients = []
+    local_noises: list[float] = []
     filtered = 0
 
-    # Honest workers
+    # Honest workers apply local DP noise before FedAvg.
     for _ in range(config.num_honest):
         grad = honest_gradient(param, config.optimal_param, config.noise_std)
         grad = clip_gradient(grad, config.max_grad_norm)
+        grad, noise = add_local_dp_noise(grad, config.dp_sigma, config.max_grad_norm)
         gradients.append(grad)
+        local_noises.append(noise)
 
     # Byzantine workers (some detected by VSS, others slip through)
     for _ in range(config.num_byzantine):
@@ -112,14 +120,16 @@ def simulate_round(
         else:
             gradients.append(grad)
 
-    # Aggregate (FedAvg)
+    # Aggregate (FedAvg). Honest local noises average to std
+    # sigma*C*sqrt(num_honest)/num_accepted.
     if gradients:
         avg_grad = statistics.mean(gradients)
+        dp_noise = abs(sum(local_noises) / len(gradients)) if local_noises else 0.0
     else:
+        # No accepted gradients (e.g. --honest 0 and every Byzantine filtered):
+        # nothing to aggregate, and no batch to calibrate noise against.
         avg_grad = 0.0
-
-    # Add DP noise to aggregate
-    avg_grad, dp_noise = add_dp_noise(avg_grad, config.dp_sigma, config.max_grad_norm)
+        dp_noise = 0.0
 
     # SGD update
     new_param = param - config.learning_rate * avg_grad
@@ -174,11 +184,11 @@ def print_summary(results: list[RoundResult], config: ConvergenceConfig) -> None
     target_50 = initial_loss * 0.5
     rounds_to_50 = next((r.round_num for r in results if r.loss < target_50), None)
     print("  Convergence Speed:")
-    print(f"    Rounds to 50% reduction: {rounds_to_50 if rounds_to_50 else 'N/A'}")
+    print(f"    Rounds to 50% reduction: {rounds_to_50 if rounds_to_50 is not None else 'N/A'}")
 
     target_90 = initial_loss * 0.1
     rounds_to_90 = next((r.round_num for r in results if r.loss < target_90), None)
-    print(f"    Rounds to 90% reduction: {rounds_to_90 if rounds_to_90 else 'N/A'}")
+    print(f"    Rounds to 90% reduction: {rounds_to_90 if rounds_to_90 is not None else 'N/A'}")
     print()
 
     # Byzantine impact
@@ -213,6 +223,9 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--csv", default=None, help="Write per-round records to this CSV path")
     args = parser.parse_args()
+
+    if args.rounds < 1:
+        parser.error("--rounds must be >= 1")
 
     random.seed(args.seed)
 

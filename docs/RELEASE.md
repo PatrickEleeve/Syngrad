@@ -59,7 +59,8 @@ path. Production is already V2-only:
 ### Per-milestone `spec_version` rollback
 
 `spec_version` increases by exactly one per milestone (see the map in
-`docs/COMPAT.md`): 10 = M1 … 16 = M7, **17 = M8**. Runtime upgrades are forkless
+`docs/COMPAT.md`): 10 = M1 … 16 = M7, **17 = M8**, **30 = review-remediation
+train**. Runtime upgrades are forkless
 (WASM), and each step is designed to be independently reversible:
 
 - **Backward rollback** (17 → 16) is safe because M8 is *purely additive* — a new

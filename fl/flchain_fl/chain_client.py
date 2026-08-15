@@ -6,13 +6,40 @@ import os
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, Callable, ClassVar
 
 from ._encoding import int_to_bytes as _int_to_bytes
 from ._encoding import mapping_get as _mapping_get
 from .vss_prover import CommitmentBundle, PublicParams
 
 PUBLIC_DEV_KEY_URIS = frozenset({"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"})
+
+
+def _commitment_is_verified(
+    commitments: list[Any],
+    *,
+    worker_id: str,
+    epoch: int,
+    shard_index: int = 0,
+    identities: set[str] | None = None,
+) -> bool:
+    """Whether ``list_commitments`` contains a matching verified record."""
+    aliases = {str(worker_id or "")}
+    if identities:
+        aliases.update(str(item) for item in identities if item)
+    aliases.discard("")
+    if not aliases:
+        return False
+    for raw in commitments or []:
+        record = dict(raw) if not isinstance(raw, dict) else raw
+        if int(record.get("epoch", -1)) != int(epoch):
+            continue
+        if int(record.get("shard_index", 0)) != int(shard_index):
+            continue
+        account = str(record.get("worker") or record.get("worker_id") or "")
+        if account in aliases:
+            return True
+    return False
 
 
 def _validate_signer_uri(label: str, value: str) -> None:
@@ -72,11 +99,13 @@ class InMemoryChainClient:
         self.rounds: dict[tuple[int, int], dict[str, Any]] = {}
         self.round_outcomes: dict[tuple[int, int, int], dict[str, Any]] = {}
         self.canonical_checkpoints: dict[tuple[int, int], dict[str, Any]] = {}
-        # Epoch barrier: shards that OPENED a round this task epoch, and
-        # shards whose round has FINALIZED; the task epoch advances only
-        # when every active shard finalized (all-shards barrier).
-        self.epoch_active_shards: dict[int, set[int]] = {}
-        self.epoch_shard_progress: dict[int, set[int]] = {}
+        # Epoch barrier, keyed by (task_id, training_epoch) like the
+        # spec-23 pallet: shards that OPENED a round this task epoch, and
+        # shards whose round has FINALIZED. The task epoch advances only when
+        # every active shard finalized, and the finalizing shard set carries
+        # forward into the next epoch.
+        self.epoch_active_shards: dict[tuple[int, int], set[int]] = {}
+        self.epoch_shard_progress: dict[tuple[int, int], set[int]] = {}
         # M4 mirror: aggregator endpoint registry and attestation votes.
         self.aggregator_endpoints: dict[str, str] = {}
         #: Size of the mirrored attestation committee (quorum = ceil(2c/3)).
@@ -250,6 +279,21 @@ class InMemoryChainClient:
             return []
         return list(self.tasks[task_id].submissions)
 
+    def is_commitment_verified(
+        self,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int = 0,
+    ) -> bool:
+        """Authoritative (task, epoch, shard, worker) lookup for FedAvgChain."""
+        return _commitment_is_verified(
+            self.list_commitments(int(task_id)),
+            worker_id=worker_id,
+            epoch=epoch,
+            shard_index=shard_index,
+        )
+
     def list_pending_audits(self, task_id: int) -> list[dict[str, Any]]:
         """Pending probabilistic-audit requests for a task.
 
@@ -328,16 +372,25 @@ class InMemoryChainClient:
             raise PermissionError("no bonded aggregators")
         key = (int(task_id), int(shard_index))
         state = self.rounds.get(key)
+        task = self._require_task(task_id)
         if state is None:
             round_id = 1
         elif state["phase"] in _LIVE_ROUND_PHASES:
             raise ValueError("deadline not reached: round is still live")
         else:
+            # Spec 23: a shard that already finalized the current epoch must
+            # wait for its siblings before opening the next round.
+            if self._epoch_barrier_pending(int(task_id), int(shard_index)):
+                raise ValueError(
+                    "epoch barrier pending: sibling shards must finalize first"
+                )
             round_id = int(state["round_id"]) + 1
         self.attestation_votes.pop(key, None)
         # Register this shard as ACTIVE for the current task epoch — the
         # epoch barrier waits for every active shard to finalize.
-        self.epoch_active_shards.setdefault(int(task_id), set()).add(int(shard_index))
+        self.epoch_active_shards.setdefault((int(task_id), task.epoch), set()).add(
+            int(shard_index)
+        )
         self.rounds[key] = {
             "round_id": round_id,
             "attempt": 1,
@@ -502,18 +555,36 @@ class InMemoryChainClient:
                 self.round_loss_validation.get(key, b"\x00" * 32),
             )
         self.round_outcomes[key] = outcome
-        # Epoch barrier (per-shard rounds phase 3): the task epoch advances
-        # only once EVERY shard that opened a round this epoch has
-        # finalized. Single-shard flows (only shard 0 active) advance
-        # immediately — the pre-phase-3 behaviour.
-        active = self.epoch_active_shards.get(int(task_id), {int(shard_index)})
-        progress = self.epoch_shard_progress.setdefault(int(task_id), set())
+        # Epoch barrier (spec 23, keyed by (task, epoch)): the task epoch
+        # advances only once EVERY shard that opened a round this epoch has
+        # finalized, and the completed shard set carries forward as the NEXT
+        # epoch's expectation. Single-shard flows (only shard 0 active)
+        # advance immediately — the pre-spec-23 behaviour.
+        barrier_key = (int(task_id), task_epoch)
+        active = self.epoch_active_shards.get(barrier_key, {int(shard_index)})
+        progress = self.epoch_shard_progress.setdefault(barrier_key, set())
         progress.add(int(shard_index))
         if active <= progress:
             task.epoch += 1
-            self.epoch_active_shards.pop(int(task_id), None)
-            self.epoch_shard_progress.pop(int(task_id), None)
+            self.epoch_active_shards.pop(barrier_key, None)
+            self.epoch_shard_progress.pop(barrier_key, None)
+            self.epoch_active_shards[(int(task_id), task.epoch)] = set(progress)
         return "finalized"
+
+    def _epoch_barrier_pending(self, task_id: int, shard_index: int) -> bool:
+        """Whether ``shard_index`` is held back by the all-shards barrier.
+
+        Mirrors ``flchain_aggregation::Pallet::epoch_barrier_pending`` for
+        the in-memory client: true when this shard already finalized the
+        current training epoch while at least one active sibling has not.
+        """
+        task = self._require_task(task_id)
+        key = (int(task_id), task.epoch)
+        progress = self.epoch_shard_progress.get(key, set())
+        if int(shard_index) not in progress:
+            return False
+        active = self.epoch_active_shards.get(key, set())
+        return any(shard not in progress for shard in active)
 
     # === M4 mirror: attestation, participants, endpoint discovery =========
 
@@ -667,6 +738,13 @@ class InMemoryChainClient:
         state = self.rounds.get((int(task_id), int(shard_index)))
         return dict(state) if state is not None else None
 
+    def get_round_outcome(
+        self, task_id: int, round_id: int, *, shard_index: int = 0
+    ) -> dict[str, Any] | None:
+        """Archived outcome for a finished `(task, shard, round)`."""
+        outcome = self.round_outcomes.get((int(task_id), int(shard_index), int(round_id)))
+        return dict(outcome) if outcome is not None else None
+
     def get_dp_noise_beacon(self, task_id: int) -> tuple[int, bytes]:
         """Synthetic non-zero chain beacon for in-memory worker tests."""
         state = self.rounds.get((int(task_id), 0)) or {}
@@ -812,9 +890,31 @@ class SubstrateRPCClient:
     ) -> None:
         if signer_uri is None:
             raise RuntimeError("CHAIN_SIGNER_URI must be passed explicitly for SubstrateRPCClient")
-        effective_sudo_uri = sudo_uri or signer_uri
+        if sudo_uri is not None:
+            effective_sudo_uri = sudo_uri
+        elif os.getenv("CHAIN_ALLOW_DEV_KEYS", "0") == "1":
+            # Dev-mode fallback ONLY: the dev phrase is public, so a devnet may
+            # reuse the signer key as Root. Never in production — the worker key
+            # would silently become the Sudo/Root authority for
+            # set_public_params / update_worker_record.
+            effective_sudo_uri = signer_uri
+            print(
+                "WARNING: CHAIN_SUDO_URI not configured; dev mode "
+                "(CHAIN_ALLOW_DEV_KEYS=1) falls back to the worker signer key — "
+                "that key is now the Sudo/Root authority.",
+                flush=True,
+            )
+        else:
+            # No explicit sudo key and not dev mode: STILL allow the client to
+            # start. Most clients (leader, verifier, monitor, worker) never
+            # issue Root calls, so demanding CHAIN_SUDO_URI at construction
+            # would block them in production (Codex P1). The requirement is
+            # enforced lazily when a Root-wrapped call is actually attempted —
+            # see `_require_sudo`.
+            effective_sudo_uri = None
         _validate_signer_uri("CHAIN_SIGNER_URI", signer_uri)
-        _validate_signer_uri("CHAIN_SUDO_URI", effective_sudo_uri)
+        if effective_sudo_uri is not None:
+            _validate_signer_uri("CHAIN_SUDO_URI", effective_sudo_uri)
 
         try:
             from substrateinterface import Keypair, SubstrateInterface  # type: ignore[import-untyped]
@@ -839,6 +939,9 @@ class SubstrateRPCClient:
 
         self._nonce_lock = threading.Lock()
         self._cached_nonces: dict[str, int] = {}
+        # Serializes connection swaps so concurrent ``_retry_rpc`` callers do
+        # not close each other's freshly rebuilt socket (LOW-1).
+        self._connection_lock = threading.Lock()
 
         # Keep the interface class + ws options so a wedged connection can be
         # rebuilt in-process by ``_reconnect`` (see ``_retry_rpc``) without
@@ -849,7 +952,11 @@ class SubstrateRPCClient:
         try:
             self._substrate = self._connect_substrate()
             self._signer = Keypair.create_from_uri(signer_uri)
-            self._sudo_signer = Keypair.create_from_uri(effective_sudo_uri)
+            self._sudo_signer = (
+                Keypair.create_from_uri(effective_sudo_uri)
+                if effective_sudo_uri is not None
+                else None
+            )
         except Exception as exc:
             raise ConnectionError(
                 f"Failed to connect to Substrate node at {rpc_url}: {exc}"
@@ -969,6 +1076,11 @@ class SubstrateRPCClient:
             )
 
         crt_primes = tuple(crt_primes or (59, 61, 67, 71))
+        parameter_count = (
+            self._task_parameter_count if parameter_count is None else int(parameter_count)
+        )
+        if parameter_count <= 0:
+            raise ValueError("parameter_count must be positive")
         profile = _verification_profile_value(verification_profile)
         sketch_config = None
         if profile == "V2Sketch":
@@ -989,7 +1101,7 @@ class SubstrateRPCClient:
                 "params": {
                     "epoch": epoch,
                     "model_name": _bounded_vec(list((model_name or model_hash).encode())),
-                    "parameter_count": parameter_count or self._task_parameter_count,
+                    "parameter_count": parameter_count,
                     "num_shards": len(crt_primes),
                     "model_hash": _normalize_hash32(model_hash),
                     "min_train_steps": min_train_steps,
@@ -1081,7 +1193,7 @@ class SubstrateRPCClient:
                 "transcript_hash": list(transcript_bytes),
             },
         )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+        return self._submit_call(call, keypair=self._require_sudo(), sudo=True)
 
     def get_public_params(self, task_id: int) -> PublicParams | None:
         """Reconstruct the on-chain VSS public parameters for ``task_id``.
@@ -1144,7 +1256,7 @@ class SubstrateRPCClient:
                 "std_norm_quantized": std_norm_quantized,
             },
         )
-        return self._submit_call(call, keypair=self._sudo_signer, sudo=True)
+        return self._submit_call(call, keypair=self._require_sudo(), sudo=True)
 
     def bootstrap_demo_state(
         self,
@@ -1239,6 +1351,29 @@ class SubstrateRPCClient:
     def list_commitments(self, task_id: int) -> list[dict[str, Any]]:
         result = self._query_value("FlPow", "VerifiedCommitments", [task_id])
         return list(result or [])
+
+    def is_commitment_verified(
+        self,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int = 0,
+    ) -> bool:
+        """Authoritative (task, epoch, shard, worker) lookup for FedAvgChain."""
+        identities = {str(worker_id or "")}
+        resolver = getattr(self, "_resolve_account_id", None)
+        if callable(resolver) and worker_id:
+            try:
+                identities.add(str(resolver(worker_id)))
+            except Exception:  # noqa: BLE001 - unknown identity just fails closed
+                pass
+        return _commitment_is_verified(
+            self.list_commitments(int(task_id)),
+            worker_id=worker_id,
+            epoch=epoch,
+            shard_index=shard_index,
+            identities=identities,
+        )
 
     def get_task_epoch(self, task_id: int) -> int:
         """Return the task's current on-chain training epoch."""
@@ -1714,7 +1849,10 @@ class SubstrateRPCClient:
 
         try:
             call = self._compose_round_call("submit_openings", shard_index, _params(True))
-        except Exception:  # noqa: BLE001 - older metadata: plain encoding
+        except (ValueError, TypeError, NotImplementedError):
+            # Older metadata: plain encoding. Only encoding-class failures fall
+            # back — a dead connection or a bug in `_params` must surface, not
+            # be masked by the alternative encoding.
             call = self._compose_round_call("submit_openings", shard_index, _params(False))
         return self._submit_call(call, keypair=self._signer)
 
@@ -1750,6 +1888,21 @@ class SubstrateRPCClient:
         if state is None:
             return None
         record = dict(state)
+        record["phase"] = _round_phase_value(record.get("phase"))
+        return record
+
+    def get_round_outcome(
+        self, task_id: int, round_id: int, *, shard_index: int = 0
+    ) -> dict[str, Any] | None:
+        """Archived ``Aggregation.RoundOutcomes`` for a finished round."""
+        outcome = self._query_value(
+            "Aggregation",
+            "RoundOutcomes",
+            [int(task_id), int(shard_index), int(round_id)],
+        )
+        if outcome is None:
+            return None
+        record = dict(outcome)
         record["phase"] = _round_phase_value(record.get("phase"))
         return record
 
@@ -1983,6 +2136,18 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
+    def is_epoch_settled(self, epoch: int) -> bool:
+        """True when the rewards pallet has marked ``epoch`` fully settled.
+
+        The settlement driver drains the pallet's GLOBAL ``EpochContributions``
+        map, so a multi-task epoch has more recipients than any single task's
+        commitment list — this query lets the driver keep going until the epoch
+        is actually drained (Codex P1)."""
+        try:
+            return bool(self._query_value("Rewards", "SettledEpochs", [int(epoch)]))
+        except Exception:  # noqa: BLE001 - read-only; assume not settled on error
+            return False
+
     def prune_verified_commitments(self, task_id: int, *, before_epoch: int) -> str:
         """Reclaim verified-commitment buffer slots (signed, retention-gated).
 
@@ -2120,7 +2285,15 @@ class SubstrateRPCClient:
         )
         try:
             import flchain_privacy as rust_privacy
-
+        except ImportError as exc:
+            # Missing bindings are a deployment error, not a verification
+            # failure: silently returning False would slash every honest worker
+            # whose reveal cannot be checked.
+            raise ImportError(
+                "flchain_privacy bindings are required to verify DP VRF outputs "
+                "(verify_dp_vrf); install the compiled extension"
+            ) from exc
+        try:
             output = rust_privacy.verify_sr25519_vrf(
                 public_key,
                 int(task_id),
@@ -2130,8 +2303,18 @@ class SubstrateRPCClient:
                 bytes(pre_output),
                 bytes(proof),
             )
-        except (ImportError, AttributeError, TypeError, ValueError, RuntimeError):
+        except ValueError:
+            # Genuinely malformed proof/input from the worker.
             return False
+        except (AttributeError, TypeError, RuntimeError) as exc:
+            # Stale/incompatible flchain_privacy or an internal verifier
+            # crash is a deployment fault. Returning False would make the
+            # auditor vote fail and slash an honest worker (Codex P1).
+            raise RuntimeError(
+                "DP VRF verifier is unavailable or incompatible; "
+                "defer the audit instead of treating this as a bad proof: "
+                f"{exc}"
+            ) from exc
         return output is not None and bytes(output) == bytes(expected_output)
 
     def get_peer_count(self) -> int:
@@ -2275,6 +2458,25 @@ class SubstrateRPCClient:
             ),
         }
 
+    def _require_sudo(self) -> Any:
+        """Return the Root/sudo signing keypair, raising if none was configured.
+
+        Root-wrapped calls (``set_public_params``, ``update_worker_record``,
+        …) must never silently fall back to the worker signer key in
+        production — that would make the worker key the chain's Root
+        authority. The requirement is enforced HERE, lazily, so clients that
+        never make Root calls (leader, verifier, monitor, worker) can start
+        without a ``CHAIN_SUDO_URI`` (Codex P1).
+        """
+        if self._sudo_signer is None:
+            raise RuntimeError(
+                "This call requires the Sudo/Root key, but CHAIN_SUDO_URI was "
+                "not configured (and CHAIN_ALLOW_DEV_KEYS is off). Set "
+                "CHAIN_SUDO_URI to an operator key, or CHAIN_ALLOW_DEV_KEYS=1 "
+                "for local tests only."
+            )
+        return self._sudo_signer
+
     def _submit_call(self, call: Any, *, keypair: Any, sudo: bool = False) -> str:
         """Submit a call, retrying WITH A FRESH NONCE on failures where the
         extrinsic never executed (inclusion timeout, temporary ban, stale
@@ -2294,11 +2496,26 @@ class SubstrateRPCClient:
                 # Ambiguous: ask the node's transaction pool. Our extrinsic
                 # still pending means it is alive and WILL execute —
                 # resubmitting would run the call twice (a duplicate
-                # commitment, a second task, a second bond). Gone from the
-                # pool means it was dropped or replaced, and only a rebuilt
-                # extrinsic can land. When the pool cannot be read, assume
-                # the dangerous case and stop.
+                # commitment, a second task, a second bond).
                 if self._extrinsic_still_pending(exc.extrinsic_hash) is not False:
+                    raise
+                # Gone from the pool is NOT proof it never executed: it may
+                # have been included between the final inclusion poll and the
+                # timeout, then left the pool. Confirm it is absent from recent
+                # blocks before rebuilding. An unreadable scan (or a found
+                # extrinsic) is the dangerous case — refuse to resubmit.
+                try:
+                    head = self._retry_rpc(
+                        "get_chain_head", lambda: self._substrate.get_chain_head()
+                    )
+                    executed = self._scan_back_for_extrinsic(
+                        head=head,
+                        stop_at="",
+                        extrinsic_hash=exc.extrinsic_hash,
+                    )
+                except Exception:  # noqa: BLE001 - unknown chain state is not "safe to resubmit"
+                    executed = True
+                if executed:
                     raise
             except ConnectionError as exc:
                 last_exc = exc
@@ -2310,8 +2527,10 @@ class SubstrateRPCClient:
     def _extrinsic_still_pending(self, extrinsic_hash: str) -> bool | None:
         """Is ``extrinsic_hash`` still in the node's transaction pool?
 
-        ``True`` = alive (never resubmit), ``False`` = gone (safe to rebuild),
-        ``None`` = could not tell (treated as alive by callers)."""
+        ``True`` = alive (never resubmit), ``False`` = gone from the pool,
+        ``None`` = could not tell (treated as alive by callers). ``False``
+        alone is NOT enough to rebuild safely — the extrinsic may already have
+        been included (see ``_submit_call``'s block scan)."""
         try:
             pending = self._retry_rpc(
                 "author_pendingExtrinsics",
@@ -2350,7 +2569,7 @@ class SubstrateRPCClient:
                     call_function="sudo",
                     call_params={"call": call.value},
                 )
-                signing_keypair = self._sudo_signer
+                signing_keypair = self._require_sudo()
 
             with self._nonce_lock:
                 addr = signing_keypair.ss58_address
@@ -2373,6 +2592,11 @@ class SubstrateRPCClient:
                     extrinsic,
                     wait_for_inclusion=False,
                 ),
+                # Deterministic pool rejections (temporarily banned / priority
+                # too low / outdated) are NOT transport failures: let them
+                # propagate immediately so ``_submit_call`` can rebuild the
+                # extrinsic with a fresh nonce instead of burning RPC retries.
+                should_retry=_is_stale_connection_error,
             )
             if self._auto_seal:
                 self.seal_block()
@@ -2632,18 +2856,28 @@ class SubstrateRPCClient:
         Retrying on the SAME half-open socket would just time out (or re-raise)
         again; a fresh ``SubstrateInterface`` re-runs the handshake so the next
         ``_retry_rpc`` attempt has a live connection.
-        """
-        old = getattr(self, "_substrate", None)
-        if old is not None:
-            close = getattr(old, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:  # noqa: BLE001 - a dead socket may fail to close
-                    pass
-        self._substrate = self._connect_substrate()
 
-    def _retry_rpc(self, operation: str, invoke):
+        Serialized by ``_connection_lock`` so concurrent ``_retry_rpc`` callers
+        cannot close each other's freshly rebuilt socket (LOW-1).
+        """
+        with self._connection_lock:
+            old = getattr(self, "_substrate", None)
+            if old is not None:
+                close = getattr(old, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001 - a dead socket may fail to close
+                        pass
+            self._substrate = self._connect_substrate()
+
+    def _retry_rpc(
+        self,
+        operation: str,
+        invoke,
+        *,
+        should_retry: Callable[[BaseException], bool] | None = None,
+    ):
         attempt = 0
         delay = self._initial_backoff_seconds
         while True:
@@ -2653,6 +2887,12 @@ class SubstrateRPCClient:
                 if attempt >= self._max_retries:
                     raise
                 attempt += 1
+                # ``should_retry`` lets a caller exclude deterministic semantic
+                # failures from the retry loop (e.g. a pool rejection on the
+                # submit_extrinsic write path) — only transport-class errors
+                # are worth re-attempting there.
+                if should_retry is not None and not should_retry(exc):
+                    raise
                 # A stale/half-open websocket never heals on its own: rebuild the
                 # connection before retrying so the next attempt runs against a
                 # fresh socket instead of re-blocking on (or re-raising from) the
@@ -2928,9 +3168,13 @@ def _find_extrinsic_index(block_rpc: Any, extrinsic_hash: str) -> int | None:
 
 
 def _normalize_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:
+    # String hex handling is kept identical to ``_hash32_bytes``: a ``0x``
+    # prefix OR a bare 64-hex string decodes directly; anything else hashes.
     if isinstance(value, str):
         if value.startswith("0x"):
             raw = bytes.fromhex(value[2:])
+        elif all(c in "0123456789abcdef" for c in value.lower()) and len(value) == 64:
+            raw = bytes.fromhex(value)
         else:
             raw = hashlib.sha256(value.encode()).digest()
     else:
@@ -2943,10 +3187,10 @@ def _normalize_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:
 def _encode_vrf_output(value: Any) -> dict[str, Any]:
     """Encode a VRF pre-output+proof dict for on-chain submission.
 
-    Accepts either:
-      - A dict with 'pre_output' (hex str, 32 bytes) and 'proof' (hex str, 64 bytes)
-      - A legacy dict with 'output' and 'proof' (mapped best-effort for in-memory mode)
-      - A legacy raw 32-byte hex string (backwards compat for in-memory mode)
+    Strict: ``pre_output`` must be exactly 32 bytes and ``proof`` exactly
+    64 bytes (hex strings) — the on-chain ``VrfOutput`` layout. Mismatched
+    lengths raise rather than silently padding/truncating, so a corrupted
+    VRF proof can never slip through as a valid-looking zero-padded one.
     """
     if isinstance(value, dict) and "proof" in value:
         pre_output_hex = value.get("pre_output") or value.get("output")
@@ -2955,19 +3199,20 @@ def _encode_vrf_output(value: Any) -> dict[str, Any]:
         pre_output_bytes = bytes.fromhex(pre_output_hex)
         proof_bytes = bytes.fromhex(value["proof"])
         if len(pre_output_bytes) != 32:
-            pre_output_bytes = hashlib.sha256(pre_output_bytes).digest()
-        if len(proof_bytes) < 64:
-            proof_bytes = proof_bytes + b"\x00" * (64 - len(proof_bytes))
+            raise ValueError(
+                f"vrf_output pre_output must be exactly 32 bytes, got {len(pre_output_bytes)}"
+            )
+        if len(proof_bytes) != 64:
+            raise ValueError(
+                f"vrf_output proof must be exactly 64 bytes, got {len(proof_bytes)}"
+            )
         return {
             "pre_output": list(pre_output_bytes),
-            "proof": list(proof_bytes[:64]),
+            "proof": list(proof_bytes),
         }
-    # Legacy fallback: treat as raw VRF output, no proof
-    raw = _hex_or_hash32(value)
-    return {
-        "pre_output": raw,
-        "proof": [0] * 64,
-    }
+    raise ValueError(
+        "vrf_output must be a dict with a 32-byte 'pre_output' and a 64-byte 'proof'"
+    )
 
 
 def _hex_or_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:
@@ -3121,7 +3366,7 @@ class ShardScopedChain:
     """
 
     #: method name -> keyword the shard is passed as.
-    _SHARD_KWARG = {
+    _SHARD_KWARG: ClassVar[dict[str, str]] = {
         "crank_round": "shard_index",
         "close_commits": "shard_index",
         "finalize_seed": "shard_index",
@@ -3134,6 +3379,7 @@ class ShardScopedChain:
         "submit_round_challenge": "shard_index",
         "report_round_loss": "shard_index",
         "get_round": "shard_index",
+        "get_round_outcome": "shard_index",
         "get_round_participants": "shard_index",
         "get_round_openings": "shard_index",
         "get_canonical_checkpoint": "shard_index",

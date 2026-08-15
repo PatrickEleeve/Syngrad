@@ -44,11 +44,16 @@ from sim_csv import write_rows
 
 # Protocol constants (mirror the real code so the model tracks the implementation).
 try:
-    from flchain_fl.secure_agg import DH_MASK_BYTES, UNMASK_SHARE_NONCE_BYTES
+    from flchain_fl.secure_agg import (
+        DH_MASK_BYTES,
+        UNMASK_SHARE_NONCE_BYTES,
+        UNMASK_SHARE_PAYLOAD_BYTES,
+    )
     from flchain_fl.sketch import DEFAULT_VECTOR_INT_BYTES
 except Exception:  # pragma: no cover - fall back to literals if import path differs
     DH_MASK_BYTES = 8
     UNMASK_SHARE_NONCE_BYTES = 32
+    UNMASK_SHARE_PAYLOAD_BYTES = 1 + 8 + UNMASK_SHARE_NONCE_BYTES  # version + drop-index + nonce
     DEFAULT_VECTOR_INT_BYTES = 16
 
 X25519_PUBKEY_BYTES = 32
@@ -84,8 +89,10 @@ def model_variant(n: int, d: int, int_bytes: int, variant: str) -> dict:
         share_up = _shamir_share_round_bytes(n, num_secrets=1, signed=True)
 
     # Unmask/reveal round (assume a modest dropout fraction handled off the
-    # critical path): a survivor reveals nonce-tagged shares for dropped peers.
-    reveal = UNMASK_SHARE_NONCE_BYTES + SHARE_SECRET_BYTES
+    # critical path): a survivor reveals the authenticated unmask-share payload
+    # for each dropped peer — version(1) + drop-index(8) + nonce(32), matching
+    # fl/flchain_fl/secure_agg.py UNMASK_SHARE_PAYLOAD_BYTES (41, not 64).
+    reveal = UNMASK_SHARE_PAYLOAD_BYTES
 
     # Consistency-check round (malicious-secure only): sign the participant set.
     consistency = ED25519_SIG_BYTES if variant == "malicious" else 0
@@ -202,7 +209,21 @@ def main() -> int:
     )
     parser.add_argument("--throughput-dim", type=int, default=100_000)
     parser.add_argument("--csv", default=None, help="Write comm rows to this CSV path")
+    parser.add_argument(
+        "--measured-csv",
+        default=None,
+        help="Write the measured masking-throughput row to this separate CSV path "
+             "(kept apart so --csv stays purely analytic for the whitepaper tables)",
+    )
     args = parser.parse_args()
+
+    if args.dim < 1:
+        parser.error("--dim must be >= 1")
+    if args.int_bytes < 1:
+        parser.error("--int-bytes must be >= 1")
+    for n in args.workers:
+        if n < 2:
+            parser.error(f"--workers value {n} must be >= 2 (a worker needs at least one peer to share keys with)")
 
     rows = build_rows(args.workers, args.dim, args.int_bytes)
     throughput = measure_masking_throughput(args.throughput_dim)
@@ -211,6 +232,12 @@ def main() -> int:
     if args.csv:
         write_rows(args.csv, rows)
         print(f"  CSV written to {args.csv}")
+    if args.measured_csv:
+        # Measured row is tagged source="measured" and written separately so the
+        # analytic comm CSV above stays consumable by
+        # scripts/make_whitepaper_tables.py (which reads every column of every row).
+        write_rows(args.measured_csv, [throughput])
+        print(f"  Measured throughput CSV written to {args.measured_csv}")
     return 0
 
 

@@ -44,22 +44,32 @@ def derive_signed_coordinates(seed: bytes, vector_len: int, count: int) -> list[
         raise ValueError("count must be positive")
 
     target = min(count, vector_len)
+    # Must match `aggregation/src/binding.rs`: `64 * target + 64`.
+    # `4 * vector_len + 64` (the pott.derive_batch_indices rule) stops
+    # too early when vector_len ≈ sketch_dim (e.g. both 64): the worker
+    # then submits fewer openings than the chain derived and the round
+    # fails with OpeningCountMismatch (Codex P1).
+    max_iterations = 64 * target + 64
     selected: list[SignedCoordinate] = []
     seen: set[int] = set()
     counter = 0
 
-    while len(selected) < target:
+    while len(selected) < target and counter < max_iterations:
         digest = hashlib.sha256(
             b"flchain-v2-sketch-coordinate" + seed + counter.to_bytes(8, "big")
         ).digest()
         counter += 1
         index = int.from_bytes(digest[:8], "big") % vector_len
-        if index in seen:
-            continue
-        seen.add(index)
-        sign = 1 if digest[8] & 1 == 0 else -1
-        selected.append(SignedCoordinate(index=index, sign=sign))
+        if index not in seen:
+            seen.add(index)
+            sign = 1 if digest[8] & 1 == 0 else -1
+            selected.append(SignedCoordinate(index=index, sign=sign))
 
+    if len(selected) != target:
+        raise ValueError(
+            f"could not derive {target} distinct coordinates "
+            f"within {max_iterations} draws"
+        )
     return selected
 
 

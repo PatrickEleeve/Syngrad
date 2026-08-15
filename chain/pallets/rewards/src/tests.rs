@@ -50,9 +50,12 @@ impl pallet_task_registry::Config for Test {
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
+    type MaxActiveTasks = ConstU32<64>;
+    type EpochProvider = ConstU32<0>;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
+    type WeightInfo = ();
     type MinWorkerBond = ConstU128<1_000>;
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
@@ -85,6 +88,7 @@ impl pallet_fl_pow::AuditCommitteeProvider<u64> for TestCommittee {
 
 impl pallet_fl_pow::Config for Test {
     type MaxAuditCommittee = ConstU32<7>;
+    type MaxChallengeCommittee = ConstU32<14>;
     type MinAuditCommitteeSize = ConstU32<3>;
     type AuditVoteDeadlineBlocks = ConstU32<20>;
     type AuditedStepsPerRound = ConstU32<3>;
@@ -105,6 +109,9 @@ impl pallet_fl_pow::Config for Test {
     type AuditProbability = AuditProbability;
     type MaxNormDeviationMultiplier = MaxNormDeviationMultiplier;
     type MinDpSigmaQuantized = ConstU64<0>;
+    type MaxDpSigmaQuantized = ConstU64<5_000_000>;
+    type MaxSamplesPerRound = ConstU32<1_000_000>;
+    type MaxVectorLen = ConstU32<2_000_000_000>;
     type AllowInsecureDemoParams = ConstBool<true>;
     type WeightInfo = ();
     type AuditEntropyDelayBlocks = ConstU32<1>;
@@ -121,6 +128,19 @@ std::thread_local! {
     /// answers in the real runtime).
     static FINALIZED_ROUNDS: std::cell::RefCell<std::collections::BTreeSet<(u64, u32)>> =
         const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    static CHAIN_EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Mock DPoS/session epoch used as the slash-escalation clock.
+pub struct TestChainEpoch;
+impl frame_support::traits::Get<u32> for TestChainEpoch {
+    fn get() -> u32 {
+        CHAIN_EPOCH.with(|cell| cell.get())
+    }
+}
+
+fn set_chain_epoch(epoch: u32) {
+    CHAIN_EPOCH.with(|cell| cell.set(epoch));
 }
 
 /// Mock of the aggregation pallet's round-finalized settlement gate.
@@ -171,11 +191,13 @@ impl crate::Config for Test {
     // No alignment source in the mock: every worker settles NEUTRAL, which
     // is byte-identical to the pre-S5 weighting.
     type Alignment = ();
+    type ChainEpoch = TestChainEpoch;
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
     FINALIZED_ROUNDS.with(|set| set.borrow_mut().clear());
     ROUND_LOSS.with(|map| map.borrow_mut().clear());
+    CHAIN_EPOCH.with(|cell| cell.set(0));
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .expect("mock storage");
@@ -545,6 +567,496 @@ fn late_audit_failure_slashes_after_the_epoch_already_settled() {
 }
 
 #[test]
+fn late_audit_failure_does_not_stack_slashes_within_an_epoch() {
+    // MED-3 regression: the late-audit path must be idempotent per
+    // (task, epoch, worker). After the contribution is gone, each additional
+    // audit failure for the same task-epoch must not slash again.
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::slash_count(7), 0);
+
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+
+        assert_eq!(Rewards::slash_count(7), 1);
+    });
+}
+
+#[test]
+fn audit_failure_before_and_after_settlement_does_not_double_slash() {
+    // MED-3 regression: a failure that resolves BEFORE settlement is slashed
+    // by the flag gate; a second verdict that lands AFTER settlement (when the
+    // contribution is already gone) must not slash again.
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+
+        // Fails BEFORE settlement: the flag is set, settlement does the slash.
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(Rewards::reward_balances(7), 9_000);
+
+        // A second verdict lands AFTER settlement: must not slash again.
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(Rewards::reward_balances(7), 9_000);
+    });
+}
+
+#[test]
+fn late_audit_failure_on_a_second_task_is_not_suppressed() {
+    // Codex P2: the idempotency marker is per (task, epoch, worker). A
+    // penalty for task A at training epoch 1 must not swallow a later
+    // failure on task B that also happens to be at epoch 1.
+    new_test_ext().execute_with(|| {
+        let task_a = create_funded_task(100_000);
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_a, 1, 7, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 1);
+
+        // Contribution for epoch 1 is already gone. A late failure on a
+        // different task at the same training-epoch number must still slash.
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_b, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 2);
+    });
+}
+
+#[test]
+fn overflowed_failed_task_ids_do_not_double_slash_after_settlement() {
+    // Codex P2: EpochAuditFailedTasks is a BoundedVec of 16. A 17th
+    // pre-settlement failure is dropped by try_push; without an overflow
+    // marker, a late verdict for that omitted task would miss
+    // EpochAuditFailureSlashed and slash again.
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        let mut tasks = Vec::new();
+        for _ in 0..17 {
+            tasks.push(create_funded_task(10_000));
+        }
+        for task in &tasks {
+            note_commitment(*task, 1, 7, 0, 256, 90, false);
+            <Rewards as FlPowObserver<u64>>::on_audit_resolved(*task, 1, &7, false);
+        }
+        assert_eq!(Rewards::epoch_audit_failed_tasks(1, 7).len(), 16);
+        assert!(Rewards::epoch_audit_failed_tasks_overflow(1, 7));
+        assert_eq!(Rewards::slash_count(7), 0);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(Rewards::epoch_audit_failure_overflow_slashed(1, 7));
+
+        // Late verdict for the omitted 17th task must not slash again.
+        let omitted = tasks[16];
+        assert!(!tasks[..16].contains(&omitted));
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(omitted, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(Rewards::epoch_audit_failure_slashed((omitted, 1, 7u64)));
+
+        // A later task at the same training-epoch number is NOT covered by
+        // the overflow-settlement marker (Codex P2).
+        let extra = create_funded_task(10_000);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(extra, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 2);
+    });
+}
+
+#[test]
+fn late_audit_of_a_settled_task_does_not_flag_a_live_sibling() {
+    // Codex P2: after A settles, a later contribution for task B at the
+    // same training-epoch number must not make a late failed audit of A
+    // look like a live contribution. That would set the task-agnostic
+    // EpochAuditFailures flag and exclude B at settlement.
+    new_test_ext().execute_with(|| {
+        let task_a = create_funded_task(100_000);
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_a, 1, 7, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        let paid_after_a = Rewards::reward_balances(7);
+        assert!(paid_after_a > 0);
+
+        note_commitment(task_b, 1, 7, 0, 256, 90, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(!Rewards::epoch_audit_failures(1, 7));
+        let after_a_penalty = Rewards::reward_balances(7);
+        assert!(after_a_penalty < paid_after_a);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(Rewards::reward_balances(7) > after_a_penalty);
+    });
+}
+
+#[test]
+fn late_already_penalized_audit_does_not_poison_a_later_task() {
+    // Codex P2: a duplicate late verdict must not leave EpochAuditFailures
+    // set. A later contribution at the same training-epoch number would
+    // otherwise be slashed at settlement despite never failing an audit.
+    new_test_ext().execute_with(|| {
+        let task_a = create_funded_task(100_000);
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_a, 1, 7, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(!Rewards::epoch_audit_failures(1, 7));
+
+        note_commitment(task_b, 1, 7, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert!(Rewards::reward_balances(7) > 0);
+    });
+}
+
+#[test]
+fn late_audit_stats_do_not_poison_a_reopened_epoch() {
+    // Codex P2: a late verdict for settled task A must not leave
+    // EpochAuditStats that task B inherits when it reuses the same
+    // training-epoch number.
+    new_test_ext().execute_with(|| {
+        let task_a = create_funded_task(100_000);
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_a, 1, 7, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
+        assert_eq!(Rewards::epoch_audit_stats(1, 7), (0, 0));
+
+        note_commitment(task_b, 1, 7, 0, 256, 90, false);
+        assert_eq!(Rewards::epoch_audit_stats(1, 7), (0, 0));
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_b, 1, &7, true);
+        assert_eq!(Rewards::epoch_audit_stats(1, 7), (1, 0));
+    });
+}
+
+#[test]
+fn slash_escalation_uses_chain_epoch_not_task_epoch() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        set_chain_epoch(5);
+        // Task-local epochs 100 then 1 would invert a training-epoch window.
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            100,
+        ));
+        let first_bps = Rewards::slash_history(7)[0].applied_bps;
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            1,
+        ));
+        let second = &Rewards::slash_history(7)[1];
+        assert_eq!(second.chain_epoch, 5);
+        assert!(second.applied_bps > first_bps);
+    });
+}
+
+#[test]
+fn slash_history_migration_is_batched_across_blocks() {
+    // Codex P1: the v0→v1 SlashHistory rewrite must not walk the whole map
+    // in a single upgrade block. Tests use a 2-key batch so five accounts
+    // take three hooks to finish.
+    new_test_ext().execute_with(|| {
+        use codec::Encode;
+        use frame_support::storage::unhashed;
+        use frame_support::traits::{Hooks, StorageVersion};
+        use frame_support::weights::Weight;
+
+        StorageVersion::new(0).put::<Rewards>();
+        for account in 1u64..=5 {
+            let old: BoundedVec<crate::LegacySlashRecord, ConstU32<4>> =
+                BoundedVec::try_from(vec![crate::LegacySlashRecord {
+                    reason: SlashReason::AuditFailure,
+                    amount: 10,
+                    applied_bps: 1_000,
+                    epoch: 3,
+                }])
+                .expect("one record fits");
+            let key = crate::SlashHistory::<Test>::hashed_key_for(account);
+            unhashed::put_raw(&key, &old.encode());
+        }
+
+        let _ = <Rewards as Hooks<u64>>::on_runtime_upgrade();
+        assert_eq!(StorageVersion::get::<Rewards>(), StorageVersion::new(0));
+
+        let _ = <Rewards as Hooks<u64>>::on_initialize(1);
+        assert_eq!(StorageVersion::get::<Rewards>(), StorageVersion::new(0));
+
+        let _ = <Rewards as Hooks<u64>>::on_initialize(2);
+        assert_eq!(StorageVersion::get::<Rewards>(), StorageVersion::new(1));
+
+        for account in 1u64..=5 {
+            let history = Rewards::slash_history(account);
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].epoch, 3);
+            assert_eq!(history[0].chain_epoch, u32::MAX);
+            assert_eq!(history[0].amount, 10);
+        }
+        assert_eq!(<Rewards as Hooks<u64>>::on_initialize(3), Weight::zero());
+    });
+}
+
+#[test]
+fn slash_migrates_legacy_history_on_access() {
+    // Codex P1: a slash against an account the batch walker has not yet
+    // reached must rewrite that account's 4-field history, not decode-fail
+    // into an empty default and drop prior escalation records.
+    new_test_ext().execute_with(|| {
+        use codec::Encode;
+        use frame_support::storage::unhashed;
+        use frame_support::traits::StorageVersion;
+
+        StorageVersion::new(0).put::<Rewards>();
+        let old: BoundedVec<crate::LegacySlashRecord, ConstU32<4>> =
+            BoundedVec::try_from(vec![crate::LegacySlashRecord {
+                reason: SlashReason::AuditFailure,
+                amount: 10,
+                applied_bps: 1_000,
+                epoch: 3,
+            }])
+            .expect("one record fits");
+        unhashed::put_raw(
+            &crate::SlashHistory::<Test>::hashed_key_for(7u64),
+            &old.encode(),
+        );
+
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            4,
+        ));
+
+        let history = Rewards::slash_history(7);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].epoch, 3);
+        assert_eq!(history[0].chain_epoch, u32::MAX);
+        assert_eq!(history[0].amount, 10);
+        assert_eq!(history[1].epoch, 4);
+    });
+}
+
+#[test]
+fn legacy_slash_records_do_not_escalate_in_the_genesis_window() {
+    // Codex P1: chain_epoch=0 is still inside the 10-epoch window at
+    // genesis. Migrated records must use a sentinel that recent_slash
+    // ignores, so the first post-upgrade offence is not max-escalated.
+    new_test_ext().execute_with(|| {
+        use codec::Encode;
+        use frame_support::storage::unhashed;
+        use frame_support::traits::StorageVersion;
+
+        StorageVersion::new(0).put::<Rewards>();
+        set_chain_epoch(0);
+        let old: BoundedVec<crate::LegacySlashRecord, ConstU32<4>> =
+            BoundedVec::try_from(vec![crate::LegacySlashRecord {
+                reason: SlashReason::AuditFailure,
+                amount: 10,
+                applied_bps: 1_000,
+                epoch: 3,
+            }])
+            .expect("one record fits");
+        unhashed::put_raw(
+            &crate::SlashHistory::<Test>::hashed_key_for(7u64),
+            &old.encode(),
+        );
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 8, 10_000));
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            8,
+            SlashReason::AuditFailure,
+            4,
+        ));
+        let baseline = Rewards::slash_history(8)[0].applied_bps;
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            4,
+        ));
+        let history = Rewards::slash_history(7);
+        assert_eq!(history[0].chain_epoch, u32::MAX);
+        assert_eq!(history[1].applied_bps, baseline);
+    });
+}
+
+#[test]
+fn slash_escalation_resets_after_chain_epoch_window() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        set_chain_epoch(1);
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            1,
+        ));
+        let first_bps = Rewards::slash_history(7)[0].applied_bps;
+        set_chain_epoch(1 + 11);
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            2,
+        ));
+        assert_eq!(Rewards::slash_history(7)[1].applied_bps, first_bps);
+    });
+}
+
+#[test]
+fn reputation_is_batch_size_independent() {
+    // HIGH-1 regression: reputation must not depend on how the permissionless
+    // settlement caller batches the epoch — the same worker must reach the
+    // same reputation whether settled in a full batch or one at a time.
+    let rep_together = new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 10, 0, 256, 90, false);
+        note_commitment(task, 1, 20, 1, 128, 60, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        Rewards::reputation_scores(10)
+    });
+
+    let rep_alone = new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 10, 0, 256, 90, false);
+        note_commitment(task, 1, 20, 1, 128, 60, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            1,
+        ));
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            1,
+        ));
+        Rewards::reputation_scores(10)
+    });
+
+    assert_eq!(
+        rep_alone, rep_together,
+        "reputation must not depend on settlement batch size"
+    );
+}
+
+#[test]
+fn commitment_for_settled_epoch_does_not_draw_escrow_or_record() {
+    // LOW-6 regression: a verified commitment that lands after its epoch
+    // finished settling can never be paid (the pool is gone). It must not
+    // record a contribution nor draw task escrow, which would burn funding
+    // with no possible recipient.
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 10, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert!(Rewards::settled_epoch(1));
+        let escrow_after = TaskRegistry::task_reward_escrow(task);
+
+        // A late-verifying commitment for the now-settled epoch.
+        note_commitment(task, 1, 20, 1, 256, 90, false);
+
+        assert!(Rewards::epoch_contributions(1, 20).is_none());
+        assert_eq!(Rewards::epoch_reward_pool(1), 0);
+        assert_eq!(TaskRegistry::task_reward_escrow(task), escrow_after);
+    });
+}
+
+#[test]
+fn overflow_of_sketch_tasks_marks_contribution_unsettleable() {
+    // LOW-5 + Codex P2 regression: when a worker's distinct V2 sketch tasks
+    // exceed MaxSketchTasksPerEpochWorker (16), the overflow must be recorded
+    // and the whole contribution EXCLUDED from payout (an untracked sketch
+    // task's round-finalized gate cannot be verified) — but the honest worker
+    // is NOT slashed for overflowing.
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        // 17 distinct V2 tasks in one epoch: 16 tracked + 1 overflowed.
+        // Small per-task budget so 17 tasks fit within CREATOR's genesis
+        // balance.
+        let mut tasks = Vec::new();
+        for _ in 0..17 {
+            tasks.push(create_funded_task(10_000));
+        }
+        for task in &tasks {
+            note_commitment(*task, 1, 7, 0, 256, 90, true);
+        }
+
+        assert_eq!(Rewards::epoch_sketch_tasks(1, 7).len(), 16);
+        assert!(Rewards::epoch_sketch_tasks_overflow(1, 7));
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+
+        // No slash: the overflow is a capacity boundary, not a withheld
+        // sketch (Codex P2).
+        assert_eq!(Rewards::slash_count(7), 0);
+        // And no payout: the unverifiable contribution is excluded, so the
+        // funded balance is untouched.
+        assert_eq!(Rewards::reward_balances(7), 10_000);
+    });
+}
+
+#[test]
 fn settlement_watermark_is_per_epoch_not_global() {
     // Spec 23 regression: task training epochs are independent counters, so
     // the old global monotonic LastSettledEpoch treated every epoch below
@@ -581,6 +1093,42 @@ fn settlement_watermark_is_per_epoch_not_global() {
             8,
         ));
         assert_eq!(Rewards::reward_balances(20), paid);
+    });
+}
+
+#[test]
+fn second_task_at_same_training_epoch_still_records_after_first_settles() {
+    // Codex P1: settling task A's epoch 1 must not make task B's epoch 1
+    // commitments hit the settled-epoch early return.
+    new_test_ext().execute_with(|| {
+        let task_a = create_funded_task(100_000);
+        note_commitment(task_a, 1, 10, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert!(Rewards::settled_epoch(1));
+        assert!(Rewards::task_epoch_settled(task_a, 1));
+
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_b, 1, 20, 0, 256, 90, false);
+        assert!(Rewards::epoch_contributions(1, 20).is_some());
+        assert!(!Rewards::settled_epoch(1));
+        assert!(!Rewards::task_epoch_settled(task_b, 1));
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert!(Rewards::reward_balances(20) > 0);
+        assert!(Rewards::task_epoch_settled(task_b, 1));
+        // The already-settled task still cannot record a late commitment.
+        let escrow = TaskRegistry::task_reward_escrow(task_a);
+        note_commitment(task_a, 1, 11, 0, 256, 90, false);
+        assert!(Rewards::epoch_contributions(1, 11).is_none());
+        assert_eq!(TaskRegistry::task_reward_escrow(task_a), escrow);
     });
 }
 
@@ -1082,6 +1630,7 @@ fn settle_epoch_rewards_updates_reputation() {
         assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 10, 0));
 
         let initial_rep = Rewards::reputation_scores(10);
+        assert_eq!(initial_rep, DEFAULT_REPUTATION);
 
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 10, 0, 128, 60, false);
@@ -1092,9 +1641,18 @@ fn settle_epoch_rewards_updates_reputation() {
             8,
         ));
 
-        // Reputation should have been updated (increased or at least maintained).
+        // HIGH-1/HIGH-2: reputation now follows the worker's OWN quality
+        // factor (batch-size independent) and is no longer floored at
+        // DEFAULT_REPUTATION. This worker is unregistered in the task
+        // registry, so it settles with the default reliability (5_000 in the
+        // mock) and no audits; its quality factor is
+        //   (1 + 0)/(1 + 0 + 0) * (5_000 + 5_000/2) * 10_000 / best
+        //     = 75_000_000 / (1 * 10_000 * 16_000)
+        //     = 4_687 bps,
+        // and the blended update is (7_000*7 + 4_687*3)/10 = 6_306.
         let updated_rep = Rewards::reputation_scores(10);
-        assert!(updated_rep >= initial_rep);
+        assert_eq!(updated_rep, 6_306);
+        assert!(updated_rep < DEFAULT_REPUTATION);
     });
 }
 
@@ -1191,6 +1749,55 @@ fn settle_epoch_rewards_batch_processes_only_requested_limit() {
             8,
         ));
         assert_eq!(Rewards::last_settled_epoch(), 1);
+    });
+}
+
+#[test]
+fn touched_task_cleanup_is_batched_across_settle_calls() {
+    // Codex P1: draining the last contribution used to walk every
+    // EpochTouchedTasks key and clear_prefix(u32::MAX). Bound that walk
+    // to the settle batch size so a later call finishes the remainder.
+    new_test_ext().execute_with(|| {
+        let tasks: Vec<u64> = (0..3).map(|_| create_funded_task(100_000)).collect();
+        for (index, task) in tasks.iter().enumerate() {
+            note_commitment(*task, 1, 10 + index as u64, 0, 128, 50, false);
+        }
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            2,
+        ));
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            2,
+        ));
+        assert_eq!(Rewards::last_settled_epoch(), 0);
+        let remaining = crate::EpochTouchedTasks::<Test>::iter_prefix(1).count();
+        assert_eq!(remaining, 1);
+        assert_eq!(
+            tasks
+                .iter()
+                .filter(|task| Rewards::task_epoch_settled(**task, 1))
+                .count(),
+            2
+        );
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            2,
+        ));
+        assert_eq!(Rewards::last_settled_epoch(), 1);
+        assert!(
+            crate::EpochTouchedTasks::<Test>::iter_prefix(1)
+                .next()
+                .is_none()
+        );
+        for task in tasks {
+            assert!(Rewards::task_epoch_settled(task, 1));
+        }
     });
 }
 

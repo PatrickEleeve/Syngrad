@@ -1,5 +1,4 @@
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
 use crate::DelegateCandidate;
 
@@ -14,7 +13,6 @@ pub fn elect_delegates<AccountId: Clone + Ord>(
             .cmp(&left.stake)
             .then_with(|| right.reputation.cmp(&left.reputation))
             .then_with(|| left.delegate_id.cmp(&right.delegate_id))
-            .then(Ordering::Equal)
     });
     ranked.into_iter().take(count).collect()
 }

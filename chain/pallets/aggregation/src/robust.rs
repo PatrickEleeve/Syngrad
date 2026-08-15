@@ -161,7 +161,7 @@ fn coord_budget(dim: usize, budget_bps: u16) -> u32 {
 /// every reimplementation would have to match exactly.
 ///
 /// Sorts `values` in place; the caller owns the scratch buffer.
-fn median_of(values: &mut Vec<i128>) -> i128 {
+fn median_of(values: &mut [i128]) -> i128 {
     if values.is_empty() {
         return 0;
     }

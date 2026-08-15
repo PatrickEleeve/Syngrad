@@ -1,7 +1,7 @@
 use sc_network::config::MultiaddrWithPeerId;
 use sc_service::{ChainType, GenericChainSpec, Properties};
 use sc_telemetry::TelemetryEndpoints;
-use sp_core::{Pair, ed25519, sr25519};
+use sp_core::{Pair, crypto::DEV_PHRASE, ed25519, sr25519};
 use sp_runtime::{
     MultiSigner,
     traits::{IdentifyAccount, Verify},
@@ -18,7 +18,9 @@ fn wasm_binary() -> Result<&'static [u8], String> {
 fn chain_properties() -> Properties {
     let mut properties = Properties::new();
     properties.insert("tokenDecimals".into(), 12.into());
-    properties.insert("tokenSymbol".into(), "FLC".into());
+    // LOW-6: the on-chain Compute Token is $CMP per the token table in
+    // CLAUDE.md / docs/TOKENOMICS.md — keep the symbol aligned with the docs.
+    properties.insert("tokenSymbol".into(), "CMP".into());
     properties
 }
 
@@ -68,6 +70,117 @@ fn session_keys(seed: &str) -> serde_json::Value {
     ])
 }
 
+/// Build an `AccountId` from an operator-supplied seed URI or mnemonic.
+/// `Pair::from_string` accepts both a mnemonic phrase and a `//dev`-style
+/// SURI. Used ONLY for the public testnet, where the deployer supplies real
+/// secrets via `FLCHAIN_TESTNET_SUDO_SEED` / `FLCHAIN_TESTNET_VALIDATOR_SEEDS`;
+/// dev/local specs keep using `account_id_from_seed` (well-known `//Alice`
+/// etc.).
+fn account_id_from_uri(uri: &str) -> Result<flchain_runtime::AccountId, String> {
+    let pair = sr25519::Pair::from_string(uri, None)
+        .map_err(|err| format!("invalid testnet seed URI {uri:?}: {err}"))?;
+    Ok(AccountPublic::from(MultiSigner::from(pair.public())).into_account())
+}
+
+/// Session-keys genesis triple for one operator validator SURI, mirroring
+/// `session_keys` but deriving from the raw SURI (not a `//`-prefixed dev
+/// name). The same SURI seeds both the Aura (sr25519) and GRANDPA (ed25519)
+/// keys, matching how the dev template derives them; production deployments
+/// typically rotate these to two distinct secrets per validator node.
+fn session_keys_from_uri(uri: &str) -> Result<serde_json::Value, String> {
+    let account = account_id_from_uri(uri)?;
+    let aura = sr25519::Pair::from_string(uri, None)
+        .map_err(|err| format!("invalid testnet Aura seed URI {uri:?}: {err}"))?
+        .public();
+    let grandpa = ed25519::Pair::from_string(uri, None)
+        .map_err(|err| format!("invalid testnet GRANDPA seed URI {uri:?}: {err}"))?
+        .public();
+    Ok(serde_json::json!([
+        account,
+        account_id_from_uri(uri)?,
+        {
+            "aura": aura,
+            "grandpa": grandpa,
+        }
+    ]))
+}
+
+fn endowed_account_uri(uri: &str, balance: u128) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!([account_id_from_uri(uri)?, balance]))
+}
+
+fn dpos_candidate_uri(
+    uri: &str,
+    stake: u128,
+    reputation: u32,
+) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "delegate_id": account_id_from_uri(uri)?,
+        "stake": stake,
+        "reputation": reputation,
+    }))
+}
+
+/// Well-known development seed NAMES that MUST NOT seed a `ChainType::Live`
+/// chain: their private keys are public (every `//name` SURI derives from the
+/// empty seed), so a chain governed by them can be upgraded, stalled or
+/// finalized by anyone.
+const DEV_SEED_NAMES: &[&str] = &[
+    "Alice", "Bob", "Charlie", "Dave", "Eve", "Ferdie", "One", "Two", "Three", "Four", "Five",
+    "Six", "Seven", "Eight", "Nine", "Ten",
+];
+
+/// BIP39 fixtures published in the spec / Trezor vectors. Anyone can derive
+/// the matching private keys, so they are as Live-illegal as `//Alice`.
+const WELL_KNOWN_BIP39: &[&str] = &[
+    "test test test test test test test test test test test junk",
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    "legal winner thank year wave sausage worth useful legal winner thank yellow",
+    "letter advice cage absurd amount doctor acoustic avoid letter advice cage above",
+    "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+];
+
+/// Mnemonic (or whole URI) with whitespace collapsed, used to match published
+/// BIP39 fixtures even when a derivation path is appended.
+fn normalized_mnemonic_prefix(uri: &str) -> String {
+    let stem = if let Some(idx) = uri.find("//") {
+        &uri[..idx]
+    } else if uri.contains(' ') {
+        uri.split('/').next().unwrap_or(uri)
+    } else {
+        uri
+    };
+    stem.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// True when `uri` is backed by a well-known public key and must never govern
+/// a `ChainType::Live` chain.
+///
+/// The rule is broader than the named dev accounts: Substrate treats ANY
+/// `//<path>` SURI without a mnemonic as derived from the well-known empty
+/// dev phrase, so `//ci-sudo-…`, `//prod-signer` or `//Alice//stash` all have
+/// publicly reproducible private keys. Reject every `//`-prefixed SURI, not
+/// just the canonical names. Published BIP39 test vectors are rejected for
+/// the same reason.
+fn is_dev_seed_uri(uri: &str) -> bool {
+    let uri = uri.trim();
+    if uri.starts_with("//") {
+        return true;
+    }
+    // Belt-and-suspenders: a bare well-known dev name is not a valid mnemonic
+    // and can only be a misconfiguration.
+    if DEV_SEED_NAMES.contains(&uri) {
+        return true;
+    }
+    // Canonical public development mnemonic, with or without a derivation
+    // path (`DEV_PHRASE//Alice`). `Pair::from_string` accepts both.
+    if uri == DEV_PHRASE || uri.starts_with(&format!("{DEV_PHRASE}/")) {
+        return true;
+    }
+    let prefix = normalized_mnemonic_prefix(uri);
+    WELL_KNOWN_BIP39.contains(&prefix.as_str())
+}
+
 pub fn development_config() -> Result<ChainSpec, String> {
     Ok(ChainSpec::builder(wasm_binary()?, Default::default())
         .with_name("FLChain Development")
@@ -96,15 +209,26 @@ pub fn development_config() -> Result<ChainSpec, String> {
                     session_keys("Alice"),
                 ],
             },
+            // MED-4: the runtime now defaults these security flags to the
+            // STRICT production values, so dev/local specs must explicitly
+            // opt back into the permissive dev posture.
+            "aggregation": {
+                "allowUnattestedFinalize": true,
+            },
+            "taskRegistry": {
+                "allowUnpricedTasks": true,
+                // Dev chains opt out of the production-safe runtime default.
+                "unbondingDelayBlocks": 0,
+            },
             // Dev chain accepts the fast insecure demo RSA group so the local
             // smoke path works without minutes-long safe-prime generation.
             // Production chain specs omit this (defaults to strict / false).
             "flPow": {
                 "allowInsecureDemoParams": true,
                 // M7: dev/local chains disable the conservative on-chain DP
-                // budget ceiling. Production uses the checked-in explicit
-                // 100000 milli-epsilon policy, which admits one default
-                // sigma=0.8 / 50-step round under the conservative bound.
+                // budget ceiling. The public testnet uses an explicit
+                // 300000 milli-epsilon policy, which admits ~3 default
+                // sigma=0.8 / 50-step rounds under the conservative bound.
                 "dpBudgetLimitMilli": 0,
             },
         }))
@@ -148,14 +272,25 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
                     session_keys("Charlie"),
                 ],
             },
+            // MED-4: the runtime now defaults these security flags to the
+            // STRICT production values, so dev/local specs must explicitly
+            // opt back into the permissive dev posture.
+            "aggregation": {
+                "allowUnattestedFinalize": true,
+            },
+            "taskRegistry": {
+                "allowUnpricedTasks": true,
+                // Dev chains opt out of the production-safe runtime default.
+                "unbondingDelayBlocks": 0,
+            },
             // Local testnet accepts the fast insecure demo RSA group. Production
             // chain specs omit this (defaults to strict / false).
             "flPow": {
                 "allowInsecureDemoParams": true,
                 // M7: dev/local chains disable the conservative on-chain DP
-                // budget ceiling. Production uses the checked-in explicit
-                // 100000 milli-epsilon policy, which admits one default
-                // sigma=0.8 / 50-step round under the conservative bound.
+                // budget ceiling. The public testnet uses an explicit
+                // 300000 milli-epsilon policy, which admits ~3 default
+                // sigma=0.8 / 50-step rounds under the conservative bound.
                 "dpBudgetLimitMilli": 0,
             },
         }))
@@ -207,17 +342,133 @@ fn public_testnet_telemetry() -> Result<Option<TelemetryEndpoints>, String> {
     Ok(Some(endpoints))
 }
 
+/// Operator-supplied public-testnet keys, via `FLCHAIN_TESTNET_SUDO_SEED` (one
+/// SURI/mnemonic) and `FLCHAIN_TESTNET_VALIDATOR_SEEDS` (comma-separated
+/// SURI/mnemonics).
+///
+/// A `ChainType::Live` spec must NEVER be built from the well-known dev seeds
+/// (`//Alice`, `//Bob`, ...) — those private keys are public, so a chain
+/// governed by them can be upgraded or stalled by anyone. Returns `Err` when
+/// the operator leaves them unset or passes a dev seed, so the testnet spec
+/// fails closed instead of shipping a runnable-but-capturable genesis.
+fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
+    let sudo = std::env::var("FLCHAIN_TESTNET_SUDO_SEED")
+        .map_err(|_| {
+            "FLCHAIN_TESTNET_SUDO_SEED is unset: a ChainType::Live public testnet \
+             requires an operator-supplied sudo key (well-known dev seeds are \
+             forbidden)"
+                .to_string()
+        })?
+        .trim()
+        .to_string();
+    if sudo.is_empty() || is_dev_seed_uri(&sudo) {
+        return Err(format!(
+            "FLCHAIN_TESTNET_SUDO_SEED must be a real operator key, got {sudo:?} \
+             (well-known dev seeds and published BIP39 fixtures are forbidden on a Live chain)"
+        ));
+    }
+
+    let raw = std::env::var("FLCHAIN_TESTNET_VALIDATOR_SEEDS").map_err(|_| {
+        "FLCHAIN_TESTNET_VALIDATOR_SEEDS is unset: a ChainType::Live public testnet \
+         requires operator-supplied validator keys (well-known dev seeds are forbidden)"
+            .to_string()
+    })?;
+    let mut validators = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if is_dev_seed_uri(entry) {
+            return Err(format!(
+                "FLCHAIN_TESTNET_VALIDATOR_SEEDS contains well-known dev seed or \
+                 published BIP39 fixture {entry:?}"
+            ));
+        }
+        validators.push(entry.to_string());
+    }
+    reject_duplicate_validator_accounts(&validators)?;
+    if validators.is_empty() {
+        return Err("FLCHAIN_TESTNET_VALIDATOR_SEEDS has no validator entries".to_string());
+    }
+    Ok((sudo, validators))
+}
+
+/// Two SURIs that derive the same AccountId would insert a duplicate DPoS
+/// candidate while `CandidateCount` still counts the vector length, and the
+/// session-keys / balances lists would contain the same account twice.
+#[cfg(test)]
+fn unique_endowment_account_count(
+    sudo_seed: &str,
+    validator_seeds: &[String],
+) -> Result<usize, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(account_id_from_uri(sudo_seed)?);
+    for seed in validator_seeds {
+        seen.insert(account_id_from_uri(seed)?);
+    }
+    Ok(seen.len())
+}
+
+fn reject_duplicate_validator_accounts(seeds: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in seeds {
+        let account = account_id_from_uri(seed)?;
+        if !seen.insert(account) {
+            return Err(format!(
+                "FLCHAIN_TESTNET_VALIDATOR_SEEDS contains duplicate validator \
+                 account derived from {seed:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Public testnet chain spec: production security posture (strict RSA params,
 /// no unattested finalize, explicit on-chain DP budget) plus operator-supplied
-/// bootnodes + telemetry via `FLCHAIN_BOOTNODES` / `FLCHAIN_TELEMETRY_URL`.
+/// sudo/validator keys and bootnodes + telemetry from the environment.
 ///
-/// The genesis validator/sudo set below uses well-known dev seeds as a runnable
-/// bootstrap TEMPLATE. For a real public deployment, `build-spec` this into a
-/// raw spec and replace the sudo key + session keys with rotated production
-/// keys (see docs/DEPLOYMENT.md → "Public testnet node operators"). The
-/// production security flags here match `chain/specs/production-genesis-patch.json`
-/// and are enforced by `scripts/check_prod_spec.py`.
+/// HIGH-1: unlike the dev/local specs, this builder REFUSES the well-known dev
+/// seeds. The deployer must supply the sudo and validator keys via
+/// `FLCHAIN_TESTNET_SUDO_SEED` / `FLCHAIN_TESTNET_VALIDATOR_SEEDS` (real
+/// SURIs/mnemonics), so a `ChainType::Live` genesis can never be built from
+/// public private keys. The production security flags here match
+/// `chain/specs/production-genesis-patch.json` and are enforced by
+/// `scripts/check_prod_spec.py`.
 pub fn public_testnet_config() -> Result<ChainSpec, String> {
+    let (sudo_seed, validator_seeds) = public_testnet_authorities()?;
+
+    // Endow the sudo account and every validator; the DPoS candidate set is
+    // the validator set itself (stake/reputation descend like the old dev
+    // template, without hardcoding a fixed validator count).
+    // Sudo may also be a validator (the old Alice-as-both template); endow
+    // each derived account only once or pallet_balances rejects genesis
+    // (Codex P2).
+    const ENDOWMENT: u128 = 1_000_000_000_000_000u128;
+    let mut endowed_accounts = std::collections::BTreeSet::new();
+    let mut balances = Vec::new();
+    for seed in std::iter::once(&sudo_seed).chain(validator_seeds.iter()) {
+        let account = account_id_from_uri(seed)?;
+        if endowed_accounts.insert(account) {
+            balances.push(endowed_account_uri(seed, ENDOWMENT)?);
+        }
+    }
+    let mut candidates = Vec::new();
+    for (i, seed) in validator_seeds.iter().enumerate() {
+        candidates.push(dpos_candidate_uri(
+            seed,
+            1_000_000u128
+                .saturating_sub((i as u128) * 200_000u128)
+                .max(100_000),
+            9_500u32.saturating_sub((i as u32) * 500).max(5_000),
+        )?);
+    }
+    let session_keys = validator_seeds
+        .iter()
+        .map(|seed| session_keys_from_uri(seed))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sudo_account = account_id_from_uri(&sudo_seed)?;
+
     let mut builder = ChainSpec::builder(wasm_binary()?, Default::default())
         .with_name("FLChain Public Testnet")
         .with_id("flchain-testnet")
@@ -226,35 +477,26 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
         .with_properties(chain_properties())
         .with_genesis_config_patch(serde_json::json!({
             "sudo": {
-                "key": account_id_from_seed("Alice"),
+                "key": sudo_account,
             },
             "balances": {
-                "balances": [
-                    endowed_account("Alice", 1_000_000_000_000_000u128),
-                    endowed_account("Bob", 1_000_000_000_000_000u128),
-                    endowed_account("Charlie", 1_000_000_000_000_000u128),
-                ],
+                "balances": balances,
             },
             "dpos": {
-                "candidates": [
-                    dpos_candidate("Alice", 1_000_000, 9_500),
-                    dpos_candidate("Bob", 800_000, 9_000),
-                    dpos_candidate("Charlie", 600_000, 8_500),
-                ],
+                "candidates": candidates,
             },
             "session": {
-                "keys": [
-                    session_keys("Alice"),
-                    session_keys("Bob"),
-                    session_keys("Charlie"),
-                ],
+                "keys": session_keys,
             },
             // Production security posture (must match production-genesis-patch.json):
             // strict RSA params (no fast insecure demo group), an explicit
             // nonzero on-chain DP budget ceiling.
             "flPow": {
                 "allowInsecureDemoParams": false,
-                "dpBudgetLimitMilli": 100_000,
+                // MED-2: raised from the 100000 runtime default (one default
+                // sigma=0.8 / 50-step round) to ~3 default rounds, still
+                // enforcing exhaustion thereafter.
+                "dpBudgetLimitMilli": 300_000,
                 // P2a (docs/FLPOW_SECURITY.md S1): commitments MUST carry the
                 // Proof of Training Transcript binding. Without it a
                 // commitment is unauditable — the chain cannot distinguish
@@ -290,4 +532,69 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
     }
 
     Ok(builder.build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reject_duplicate_validator_accounts;
+
+    const MNEMONIC_A: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const MNEMONIC_B: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+    #[test]
+    fn rejects_duplicate_validator_account_ids() {
+        let seed = MNEMONIC_A.to_string();
+        let err = reject_duplicate_validator_accounts(&[seed.clone(), seed])
+            .expect_err("duplicate SURIs must fail closed");
+        assert!(err.contains("duplicate validator"));
+    }
+
+    #[test]
+    fn accepts_distinct_validator_accounts() {
+        assert!(
+            reject_duplicate_validator_accounts(&[MNEMONIC_A.to_string(), MNEMONIC_B.to_string()])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn sudo_overlapping_a_validator_is_endowed_once() {
+        use super::unique_endowment_account_count;
+        let sudo = MNEMONIC_A.to_string();
+        let validators = vec![MNEMONIC_A.to_string(), MNEMONIC_B.to_string()];
+        assert_eq!(
+            unique_endowment_account_count(&sudo, &validators).expect("valid SURIs"),
+            2
+        );
+    }
+
+    #[test]
+    fn malformed_testnet_seed_uri_returns_error() {
+        let err = super::account_id_from_uri("%%%not-a-seed%%%").expect_err("typo must not panic");
+        assert!(
+            err.contains("invalid testnet seed URI"),
+            "unexpected diagnostic: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_canonical_development_mnemonic() {
+        use super::is_dev_seed_uri;
+        use sp_core::crypto::DEV_PHRASE;
+
+        const HEX_A: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+        assert!(is_dev_seed_uri(DEV_PHRASE));
+        assert!(is_dev_seed_uri(&format!("{DEV_PHRASE}//Alice")));
+        assert!(is_dev_seed_uri(&format!("{DEV_PHRASE}/1")));
+        assert!(is_dev_seed_uri("//Alice"));
+        assert!(is_dev_seed_uri(MNEMONIC_A));
+        assert!(is_dev_seed_uri(
+            "test test test test test test test test test test test junk"
+        ));
+        assert!(is_dev_seed_uri(&format!("{MNEMONIC_A}//0")));
+        assert!(is_dev_seed_uri(&format!("{MNEMONIC_A}/0")));
+        assert!(!is_dev_seed_uri(HEX_A));
+    }
 }

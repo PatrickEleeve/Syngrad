@@ -40,14 +40,20 @@ HYPER = hyper_hash(
 )
 
 
-def _recorder(**kwargs):
+def _recorder(state_before=(0.0,), **kwargs):
+    # LOW-13: step 0's state_before must hash to the committed model_root, so
+    # a recorder constructed with a placeholder root can no longer start the
+    # chain anywhere else. Derive the anchor from the initial state.
+    model_root = kwargs.pop("model_root", None)
+    if model_root is None:
+        model_root = state_hash(list(state_before))
     return TranscriptRecorder(
         task_id=0,
         epoch=1,
         shard_index=0,
         seed=b"\x01" * 32,
         data_root=b"\x02" * 32,
-        model_root=b"\x03" * 32,
+        model_root=model_root,
         hyper=HYPER,
         **kwargs,
     )
@@ -118,7 +124,7 @@ def test_state_hash_uses_the_fixed_point_grid():
 
 
 def test_recorder_builds_a_chain_and_rejects_a_break():
-    recorder = _recorder()
+    recorder = _recorder(state_before=[0.0, 0.0])
     recorder.record_step(
         index=0,
         state_before=[0.0, 0.0],
