@@ -40,7 +40,6 @@ from .pott import (
     hyper_hash,
     merkle_path,
     state_hash,
-    transcript_leaf,
 )
 
 __all__ = ["PottSession", "PottConfig", "pott_enabled"]

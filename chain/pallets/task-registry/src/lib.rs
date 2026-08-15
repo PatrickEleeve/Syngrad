@@ -6,6 +6,8 @@ mod scheduler;
 mod tests;
 
 mod types;
+pub mod weights;
+pub use weights::WeightInfo;
 
 use codec::{Decode, DecodeWithMemTracking, Encode};
 use frame_support::BoundedVec;
@@ -18,7 +20,7 @@ pub use types::{
     DatasetCommitmentData, MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash,
     ModelSpec, ModelSpecData, PrivacyTier, ShardAssignment, ShardAssignmentData, SketchConfig,
     SupersededDatasetCommitment, TaskId, TaskProfile, TaskStatus, TrainingTask, TrainingTaskData,
-    VerificationProfile, WorkerCapability, WorkerCapabilityData,
+    VerificationProfile, WorkerCapability, WorkerCapabilityData, is_prime_u64,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
@@ -99,6 +101,7 @@ pub struct CreateTaskParams<Name, Primes> {
 
 #[frame_support::pallet]
 pub mod pallet {
+    use crate::weights::WeightInfo as _;
     use frame_support::storage::StoragePrefixedMap;
     use frame_support::traits::ConstU32;
     use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
@@ -154,6 +157,10 @@ pub mod pallet {
         /// enable it for backwards-compatible VSS-only flows.
         #[pallet::constant]
         type AllowV1Tasks: Get<bool>;
+
+        /// Extrinsic weight calculator. Conservative hand-tuned bounds today;
+        /// benchmark-generated weights replace this implementation later.
+        type WeightInfo: crate::weights::WeightInfo;
 
         /// Staking currency for the worker registration bond. Must support named
         /// reserves so the rewards pallet can slash the bond specifically.
@@ -419,7 +426,7 @@ pub mod pallet {
     /// aggregator paths, `unbond_verifier` ALWAYS parks here — even when the
     /// configured delay is zero — because `VerifierBonds` is what
     /// `slash_verifier_bond` needs to still be present at draw time. With the
-    /// runtime default of `UnbondingDelay = 0` a "release immediately" branch
+    /// default zero `UnbondingDelay` a "release immediately" branch
     /// would make skipping a reveal completely free.
     #[pallet::storage]
     #[pallet::getter(fn pending_verifier_unbond)]
@@ -739,6 +746,9 @@ pub mod pallet {
         /// shard cannot answer any audit, so committing one is a
         /// configuration error, not a valid state.
         InvalidDatasetCommitment,
+        /// The task's model description is degenerate (zero parameters, zero
+        /// shards, or an all-zero model hash).
+        InvalidModelSpec,
         /// S2: the caller is not assigned to this task, so it has no shard to
         /// commit. Registration alone is not enough — this codebase has no
         /// "join task" step; the scheduler attaches workers.
@@ -771,7 +781,12 @@ pub mod pallet {
         /// [`Config::InitialWorkerReliabilityBps`] so reputation comes from
         /// audits (`note_worker_audit`), not from an untrusted signup claim.
         #[pallet::call_index(0)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(T::WeightInfo::register_worker())]
+        // Bond reservation and ActiveWorkers registration are multi-step
+        // fallible writes: without a transaction, a full ActiveWorkers
+        // buffer would leave the reserved bond stranded with no capability
+        // record and no unbond path.
+        #[frame_support::transactional]
         pub fn register_worker(
             origin: OriginFor<T>,
             gpu_memory_gb: u16,
@@ -837,7 +852,11 @@ pub mod pallet {
         }
 
         #[pallet::call_index(1)]
-        #[pallet::weight(Weight::from_parts(5_000, 0))]
+        #[pallet::weight(T::WeightInfo::set_worker_active())]
+        // ActiveWorkers is updated before WorkerCapabilities; an unregistered
+        // caller must not be able to leave a ghost entry behind on the
+        // second write's error.
+        #[frame_support::transactional]
         pub fn set_worker_active(origin: OriginFor<T>, active: bool) -> DispatchResult {
             let who = ensure_signed(origin)?;
             if active {
@@ -878,7 +897,10 @@ pub mod pallet {
         /// that escrow by the rewards pallet, so the protocol never mints
         /// rewards that nobody paid for.
         #[pallet::call_index(2)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::create_task())]
+        // The pending-task index is written before the reward-budget reserve;
+        // on reserve failure the pending entry must roll back with the call.
+        #[frame_support::transactional]
         pub fn create_task(
             origin: OriginFor<T>,
             params: CreateTaskParams<ModelNameOf<T>, CrtPrimesOf<T>>,
@@ -889,6 +911,11 @@ pub mod pallet {
             ensure!(
                 reward_budget >= T::MinTaskRewardBudget::get(),
                 Error::<T>::InsufficientRewardBudget
+            );
+            ensure!(params.parameter_count > 0, Error::<T>::InvalidModelSpec);
+            ensure!(
+                params.model_hash.iter().any(|byte| *byte != 0),
+                Error::<T>::InvalidModelSpec
             );
             ensure!(params.num_shards > 0, Error::<T>::InvalidShardCount);
             ensure!(
@@ -901,11 +928,12 @@ pub mod pallet {
             );
             // LOW-14: a zero-step task trains nothing; refuse it.
             ensure!(params.min_train_steps > 0, Error::<T>::InvalidMinTrainSteps);
-            // MED-7: CRT primes must be pairwise distinct and each > 1 (no
-            // on-chain primality test — a composite merely weakens
-            // reconstruction, it does not break the protocol).
+            // MED-7: CRT primes must be pairwise distinct and prime. A composite
+            // CRT prime would later be rejected by set_public_params, stranding
+            // the task, so reject it while creation can still be aborted
+            // without escrowing a reward budget.
             ensure!(
-                params.crt_primes.iter().all(|p| *p > 1)
+                params.crt_primes.iter().all(|p| super::is_prime_u64(*p))
                     && params.crt_primes.iter().enumerate().all(|(i, p)| params
                         .crt_primes
                         .iter()
@@ -989,7 +1017,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(3)]
-        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        #[pallet::weight(T::WeightInfo::assign_task())]
         pub fn assign_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::ensure_root_or_task_creator(origin, task_id)?;
 
@@ -1031,10 +1059,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(4)]
-        #[pallet::weight(
-            Weight::from_parts(25_000_000, 0)
-                .saturating_add(T::DbWeight::get().reads_writes(8, 8))
-        )]
+        #[pallet::weight(T::WeightInfo::complete_task())]
         pub fn complete_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::ensure_storage_migrated()?;
             Self::ensure_root_or_task_creator(origin, task_id)?;
@@ -1081,22 +1106,10 @@ pub mod pallet {
 
         #[pallet::call_index(5)]
         #[pallet::weight({
-            // Codex P1: `assign_shards` can probe every worker for every
-            // shard, and this crank does that for up to `max_tasks` tasks.
-            // Charge the nested probes plus the worst-case worker/task
-            // reads and assignment writes — not a flat 30k * tasks.
-            let tasks = u64::from((*max_tasks).min(T::MaxAssignmentsPerTask::get()).max(1));
-            let bound = u64::from(T::MaxAssignmentsPerTask::get());
-            let probes = tasks.saturating_mul(bound).saturating_mul(bound);
-            T::DbWeight::get()
-                .reads_writes(
-                    bound.saturating_add(tasks.saturating_mul(2)).saturating_add(2),
-                    tasks.saturating_mul(3).saturating_add(1),
-                )
-                .saturating_add(Weight::from_parts(
-                    probes.saturating_mul(5_000).saturating_add(20_000_000),
-                    0,
-                ))
+            T::WeightInfo::auto_assign_epoch_tasks(
+                *max_tasks,
+                T::MaxAssignmentsPerTask::get(),
+            )
         })]
         /// Permissionless bounded assignment crank: anybody may push pending
         /// tasks of `epoch` through the deterministic scheduler.
@@ -1133,7 +1146,7 @@ pub mod pallet {
         /// probabilistic audit resolves" escape (A2 of
         /// docs/PRODUCTION_READINESS.md).
         #[pallet::call_index(6)]
-        #[pallet::weight(Weight::from_parts(40_000, 0))]
+        #[pallet::weight(T::WeightInfo::deregister_worker())]
         pub fn deregister_worker(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(
@@ -1171,7 +1184,7 @@ pub mod pallet {
         /// Release a matured worker unbond: unreserves whatever the audit /
         /// slashing paths left of the `WORKER_RESERVE_ID` reserve.
         #[pallet::call_index(11)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::claim_unbonded_worker())]
         pub fn claim_unbonded_worker(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             let release_at =
@@ -1200,7 +1213,7 @@ pub mod pallet {
         /// pallet — until `claim_unbonded_aggregator` after the delay.
         /// With a zero delay (dev chains) the bond releases immediately.
         #[pallet::call_index(12)]
-        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        #[pallet::weight(T::WeightInfo::unbond_aggregator())]
         pub fn unbond_aggregator(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(
@@ -1248,7 +1261,7 @@ pub mod pallet {
         /// Release a matured aggregator unbond: removes the bond record and
         /// unreserves whatever slashing left of the reserve.
         #[pallet::call_index(13)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::claim_unbonded_aggregator())]
         pub fn claim_unbonded_aggregator(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             let release_at =
@@ -1280,7 +1293,8 @@ pub mod pallet {
         /// the block-producing set is the entire point. Being a validator
         /// neither grants nor blocks verifier status.
         #[pallet::call_index(14)]
-        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        #[pallet::weight(T::WeightInfo::bond_verifier())]
+        #[frame_support::transactional]
         pub fn bond_verifier(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             // A verifier waiting out its unbond may re-bond, cancelling it.
@@ -1321,12 +1335,12 @@ pub mod pallet {
         /// until `claim_unbonded_verifier`.
         ///
         /// Unlike the worker/aggregator paths this ALWAYS parks the bond,
-        /// even when `UnbondingDelay` is zero — which it is on the runtime
-        /// default and in every mock. A zero-delay "release now" branch would
+        /// even when `UnbondingDelay` is zero — the dev/test runtime value
+        /// and the value in every mock. A zero-delay "release now" branch would
         /// remove `VerifierBonds` immediately, after which the missed-reveal
         /// slash finds nothing to slash and skipping a reveal is free.
         #[pallet::call_index(15)]
-        #[pallet::weight(Weight::from_parts(30_000, 0))]
+        #[pallet::weight(T::WeightInfo::unbond_verifier())]
         pub fn unbond_verifier(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(
@@ -1354,7 +1368,7 @@ pub mod pallet {
 
         /// Release a matured verifier unbond.
         #[pallet::call_index(16)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::claim_unbonded_verifier())]
         pub fn claim_unbonded_verifier(origin: OriginFor<T>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             let release_at =
@@ -1399,7 +1413,7 @@ pub mod pallet {
         /// covers the round being audited. Re-committing retains the replaced
         /// entry (depth 1) so an audit of the previous epoch still resolves.
         #[pallet::call_index(17)]
-        #[pallet::weight(Weight::from_parts(25_000, 0))]
+        #[pallet::weight(T::WeightInfo::commit_task_dataset())]
         pub fn commit_task_dataset(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1464,7 +1478,10 @@ pub mod pallet {
         /// endpoint discovery; may also be set later via
         /// `set_aggregator_endpoint`.
         #[pallet::call_index(7)]
-        #[pallet::weight(Weight::from_parts(20_000, 0))]
+        #[pallet::weight(T::WeightInfo::bond_aggregator())]
+        // Bond reservation precedes the bounded AggregatorList push; a full
+        // list must roll the reserve back rather than stranding it.
+        #[frame_support::transactional]
         pub fn bond_aggregator(origin: OriginFor<T>, endpoint: Option<Vec<u8>>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             // A bonded aggregator may not double-bond — EXCEPT one waiting
@@ -1529,7 +1546,7 @@ pub mod pallet {
         /// Advertise (or update) the caller's aggregator endpoint (M4
         /// endpoint discovery). Requires an existing aggregator bond.
         #[pallet::call_index(10)]
-        #[pallet::weight(Weight::from_parts(10_000, 0))]
+        #[pallet::weight(T::WeightInfo::set_aggregator_endpoint())]
         pub fn set_aggregator_endpoint(origin: OriginFor<T>, endpoint: Vec<u8>) -> DispatchResult {
             let who = ensure_signed(origin)?;
             ensure!(
@@ -1593,10 +1610,10 @@ pub mod pallet {
                         reads = reads.saturating_add(1);
                         if let Some(raw) = frame_support::storage::unhashed::get_raw(&next) {
                             reads = reads.saturating_add(1);
-                            if let Ok(task) = TrainingTaskOf::<T>::decode(&mut &raw[..]) {
-                                if task.status != TaskStatus::Completed {
-                                    tally = tally.saturating_add(1);
-                                }
+                            if let Ok(task) = TrainingTaskOf::<T>::decode(&mut &raw[..])
+                                && task.status != TaskStatus::Completed
+                            {
+                                tally = tally.saturating_add(1);
                             }
                         }
                         previous = next;
@@ -1889,17 +1906,14 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Auto-assign a bounded number of pending tasks for one epoch.
-        ///
-        /// The epoch observer calls this with a very small limit so block
-        /// initialization never scans all tasks or all workers. Root callers can
-        /// advance large epochs over multiple explicit batches.
         /// Advance an assigned task to its next epoch (next training round).
         ///
         /// Gating (e.g. "the current epoch produced verified commitments") is
         /// the caller's responsibility — the fl-pow pallet exposes the
         /// permissionless `advance_task_epoch` extrinsic that checks its
-        /// verified-commitment records before calling this.
+        /// verified-commitment records before calling this, and the
+        /// aggregation pallet calls this only after the all-shards epoch
+        /// barrier completes.
         pub fn advance_task_epoch_unchecked(task_id: TaskId) -> Result<u32, DispatchError> {
             let epoch = Tasks::<T>::try_mutate(task_id, |task| -> Result<u32, DispatchError> {
                 let task = task.as_mut().ok_or(Error::<T>::TaskNotFound)?;

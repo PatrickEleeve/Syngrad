@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 
 from flchain_fl.audit_committee import (
     AuditCommitteeVoter,

@@ -405,7 +405,13 @@ class RDPAccountant:
             raise ValueError("steps must be non-negative")
         if steps == 0:
             return
-        sampling_rate = max(0.0, min(sampling_rate, 1.0))
+        # Fail closed for non-finite and negative sampling rates exactly
+        # like the Rust accountant: a NaN here previously clamped to 0.0 and
+        # silently charged zero privacy loss for the step.
+        if not math.isfinite(sampling_rate) or sampling_rate < 0.0:
+            sampling_rate = 1.0
+        else:
+            sampling_rate = min(sampling_rate, 1.0)
         for i, alpha in enumerate(self.alphas):
             if sampling_rate >= 1.0:
                 step_eps = self._gaussian_rdp(alpha, sigma)

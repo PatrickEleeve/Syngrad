@@ -22,7 +22,6 @@ committee — configure the operator with the committee keys it controls.
 
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable

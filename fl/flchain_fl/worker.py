@@ -375,7 +375,7 @@ class AggregatorClient:
             try:
                 return self._call_with_retry(
                     "submit_masked_gradient",
-                    lambda: self._stub.SubmitMaskedGradient(
+                    lambda request=request: self._stub.SubmitMaskedGradient(
                         request,
                         **self._rpc_call_kwargs(),
                     ),
@@ -463,6 +463,7 @@ class AggregatorClient:
                     epoch=int(epoch),
                     round_id=int(getattr(response, "receipt_round_id", 0)),
                     attempt=int(getattr(response, "receipt_attempt", 0)),
+                    shard_index=int(getattr(response, "receipt_shard_index", 0)),
                     scope=int(scope),
                     index=int(index),
                     payload_hash=bytes(payload_hash).hex(),
@@ -500,6 +501,7 @@ class AggregatorClient:
                         epoch=int(epoch),
                         round_id=int(getattr(entry, "receipt_round_id", 0)),
                         attempt=int(getattr(entry, "receipt_attempt", 0)),
+                        shard_index=int(getattr(entry, "receipt_shard_index", 0)),
                         scope=0,
                         index=int(getattr(entry, "chunk_index", 0)),
                         payload_hash=bytes(

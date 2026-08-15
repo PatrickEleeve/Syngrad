@@ -988,6 +988,9 @@ pub mod pallet {
         /// Rounds exist only for `V2Sketch` tasks; V1 tasks keep the legacy
         /// fl-pow epoch path.
         NotSketchTask,
+        /// The requested shard index does not exist in the task's model
+        /// partition (`shard_index < task.model.num_shards`).
+        UnknownShard,
         /// No bonded aggregators are registered; a leader cannot be elected.
         NoAggregators,
         /// No round state exists for this task.
@@ -1149,14 +1152,14 @@ pub mod pallet {
         /// use [`Call::crank_round_shard`] (same for every task-scoped call
         /// below and its `*_shard` twin — spec 21).
         #[pallet::call_index(0)]
-        #[pallet::weight(T::WeightInfo::crank_round(T::MaxOpeningsClear::get()))]
+        #[pallet::weight(<T as Config>::WeightInfo::crank_round(T::MaxOpeningsClear::get()))]
         pub fn crank_round(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::do_crank_round(origin, task_id, 0)
         }
 
         /// Leader-only: close the commitment window (`Open` → `CommitClosed`).
         #[pallet::call_index(1)]
-        #[pallet::weight(T::WeightInfo::close_commits())]
+        #[pallet::weight(<T as Config>::WeightInfo::close_commits())]
         pub fn close_commits(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::do_close_commits(origin, task_id, 0)
         }
@@ -1172,7 +1175,7 @@ pub mod pallet {
         /// finality depth, not an on-chain finality proof (see the
         /// `SeedFinalityLagBlocks` docs and docs/CONSENSUS.md).
         #[pallet::call_index(2)]
-        #[pallet::weight(T::WeightInfo::finalize_seed())]
+        #[pallet::weight(<T as Config>::WeightInfo::finalize_seed())]
         pub fn finalize_seed(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::do_finalize_seed(origin, task_id, 0)
         }
@@ -1200,7 +1203,7 @@ pub mod pallet {
         /// This supersedes task-registry's `record_round`. `AggregateProposed`
         /// stays reserved for Phase 4's proposal/attestation split.
         #[pallet::call_index(3)]
-        #[pallet::weight(T::WeightInfo::propose_aggregate())]
+        #[pallet::weight(<T as Config>::WeightInfo::propose_aggregate())]
         #[allow(clippy::too_many_arguments)]
         pub fn propose_aggregate(
             origin: OriginFor<T>,
@@ -1230,7 +1233,7 @@ pub mod pallet {
         /// false` (viable since spec 13: the verifier sidecar +
         /// `attest_round` are the real finalization path).
         #[pallet::call_index(4)]
-        #[pallet::weight(T::WeightInfo::finalize_unattested())]
+        #[pallet::weight(<T as Config>::WeightInfo::finalize_unattested())]
         pub fn finalize_unattested(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::do_finalize_unattested(origin, task_id, 0)
         }
@@ -1240,7 +1243,7 @@ pub mod pallet {
         /// retention clock for pruning starts from round distance, not from
         /// settlement time).
         #[pallet::call_index(5)]
-        #[pallet::weight(T::WeightInfo::settle_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::settle_round())]
         pub fn settle_round(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1256,7 +1259,7 @@ pub mod pallet {
         /// current round. The canonical checkpoint pointer holds its own CID
         /// copy and is unaffected.
         #[pallet::call_index(6)]
-        #[pallet::weight(T::WeightInfo::prune_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::prune_round())]
         pub fn prune_round(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1268,7 +1271,7 @@ pub mod pallet {
         /// Set the task's round cadence (`target_round_interval_blocks`).
         /// Task creator or Root only.
         #[pallet::call_index(7)]
-        #[pallet::weight(T::WeightInfo::set_round_interval())]
+        #[pallet::weight(<T as Config>::WeightInfo::set_round_interval())]
         pub fn set_round_interval(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1312,7 +1315,7 @@ pub mod pallet {
         /// `max_l2_norm_quantized`. Only fully-verified opening sets are
         /// stored (as the worker's sketch contribution `sign_k * value_k`).
         #[pallet::call_index(8)]
-        #[pallet::weight(T::WeightInfo::submit_openings(openings.len() as u32))]
+        #[pallet::weight(<T as Config>::WeightInfo::submit_openings(openings.len() as u32))]
         pub fn submit_openings(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1331,7 +1334,7 @@ pub mod pallet {
         /// commitment to be V2.1 (legacy V2.0 rounds skip this phase and
         /// propose directly from `SeedFinalized`).
         #[pallet::call_index(9)]
-        #[pallet::weight(T::WeightInfo::close_openings())]
+        #[pallet::weight(<T as Config>::WeightInfo::close_openings())]
         pub fn close_openings(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1360,7 +1363,7 @@ pub mod pallet {
         /// * A deadline passing without quorum is handled by `crank_round`
         ///   (archived as `Challenged`, withholding slash).
         #[pallet::call_index(10)]
-        #[pallet::weight(T::WeightInfo::attest_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::attest_round())]
         pub fn attest_round(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1385,7 +1388,7 @@ pub mod pallet {
         ///   [`crate::RECEIPT_DOMAIN`]) for a worker absent from the frozen
         ///   `RoundParticipants` set. 20% slash.
         #[pallet::call_index(11)]
-        #[pallet::weight(T::WeightInfo::submit_round_challenge())]
+        #[pallet::weight(<T as Config>::WeightInfo::submit_round_challenge())]
         pub fn submit_round_challenge(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1416,7 +1419,7 @@ pub mod pallet {
         ///   wiring), which clips it to `±MaxLossDeltaMilli` and folds it
         ///   into the ContributionWeight performance term.
         #[pallet::call_index(12)]
-        #[pallet::weight(T::WeightInfo::report_round_loss())]
+        #[pallet::weight(<T as Config>::WeightInfo::report_round_loss())]
         pub fn report_round_loss(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1441,7 +1444,7 @@ pub mod pallet {
         /// control — pause, roll the runtime back (or resolve an incident), then
         /// unpause. Idempotent (setting the current value re-emits the event).
         #[pallet::call_index(13)]
-        #[pallet::weight(T::WeightInfo::set_paused())]
+        #[pallet::weight(<T as Config>::WeightInfo::set_paused())]
         pub fn set_paused(origin: OriginFor<T>, paused: bool) -> DispatchResult {
             ensure_root(origin)?;
             Paused::<T>::put(paused);
@@ -1457,7 +1460,7 @@ pub mod pallet {
 
         /// [`Call::crank_round`] for an explicit shard.
         #[pallet::call_index(14)]
-        #[pallet::weight(T::WeightInfo::crank_round(T::MaxOpeningsClear::get()))]
+        #[pallet::weight(<T as Config>::WeightInfo::crank_round(T::MaxOpeningsClear::get()))]
         pub fn crank_round_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1468,7 +1471,7 @@ pub mod pallet {
 
         /// [`Call::close_commits`] for an explicit shard.
         #[pallet::call_index(15)]
-        #[pallet::weight(T::WeightInfo::close_commits())]
+        #[pallet::weight(<T as Config>::WeightInfo::close_commits())]
         pub fn close_commits_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1479,7 +1482,7 @@ pub mod pallet {
 
         /// [`Call::finalize_seed`] for an explicit shard.
         #[pallet::call_index(16)]
-        #[pallet::weight(T::WeightInfo::finalize_seed())]
+        #[pallet::weight(<T as Config>::WeightInfo::finalize_seed())]
         pub fn finalize_seed_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1490,7 +1493,7 @@ pub mod pallet {
 
         /// [`Call::propose_aggregate`] for an explicit shard.
         #[pallet::call_index(17)]
-        #[pallet::weight(T::WeightInfo::propose_aggregate())]
+        #[pallet::weight(<T as Config>::WeightInfo::propose_aggregate())]
         #[allow(clippy::too_many_arguments)]
         pub fn propose_aggregate_shard(
             origin: OriginFor<T>,
@@ -1516,7 +1519,7 @@ pub mod pallet {
 
         /// [`Call::finalize_unattested`] for an explicit shard.
         #[pallet::call_index(18)]
-        #[pallet::weight(T::WeightInfo::finalize_unattested())]
+        #[pallet::weight(<T as Config>::WeightInfo::finalize_unattested())]
         pub fn finalize_unattested_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1527,7 +1530,7 @@ pub mod pallet {
 
         /// [`Call::settle_round`] for an explicit shard.
         #[pallet::call_index(19)]
-        #[pallet::weight(T::WeightInfo::settle_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::settle_round())]
         pub fn settle_round_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1539,7 +1542,7 @@ pub mod pallet {
 
         /// [`Call::prune_round`] for an explicit shard.
         #[pallet::call_index(20)]
-        #[pallet::weight(T::WeightInfo::prune_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::prune_round())]
         pub fn prune_round_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1553,7 +1556,7 @@ pub mod pallet {
         /// hold a verified V2.1 commitment for THIS shard (a commitment for
         /// another shard is `NotRoundParticipant`).
         #[pallet::call_index(21)]
-        #[pallet::weight(T::WeightInfo::submit_openings(openings.len() as u32))]
+        #[pallet::weight(<T as Config>::WeightInfo::submit_openings(openings.len() as u32))]
         pub fn submit_openings_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1566,7 +1569,7 @@ pub mod pallet {
         /// [`Call::close_openings`] for an explicit shard. Only THIS shard's
         /// verified commitments must open or be dropped.
         #[pallet::call_index(22)]
-        #[pallet::weight(T::WeightInfo::close_openings())]
+        #[pallet::weight(<T as Config>::WeightInfo::close_openings())]
         pub fn close_openings_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1578,7 +1581,7 @@ pub mod pallet {
 
         /// [`Call::attest_round`] for an explicit shard.
         #[pallet::call_index(23)]
-        #[pallet::weight(T::WeightInfo::attest_round())]
+        #[pallet::weight(<T as Config>::WeightInfo::attest_round())]
         pub fn attest_round_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1591,7 +1594,7 @@ pub mod pallet {
 
         /// [`Call::submit_round_challenge`] for an explicit shard.
         #[pallet::call_index(24)]
-        #[pallet::weight(T::WeightInfo::submit_round_challenge())]
+        #[pallet::weight(<T as Config>::WeightInfo::submit_round_challenge())]
         pub fn submit_round_challenge_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -1603,7 +1606,7 @@ pub mod pallet {
 
         /// [`Call::report_round_loss`] for an explicit shard.
         #[pallet::call_index(25)]
-        #[pallet::weight(T::WeightInfo::report_round_loss())]
+        #[pallet::weight(<T as Config>::WeightInfo::report_round_loss())]
         pub fn report_round_loss_shard(
             origin: OriginFor<T>,
             task_id: TaskId,
@@ -3213,6 +3216,13 @@ pub mod pallet {
             ensure!(
                 task.verification_profile == VerificationProfile::V2Sketch,
                 Error::<T>::NotSketchTask
+            );
+            // A signed crank may pass any u16 shard id. Without this check a
+            // bogus shard is registered in EpochActiveShards and can never
+            // finalize, permanently wedging the all-shards epoch barrier.
+            ensure!(
+                (shard_index as u32) < task.model.num_shards as u32,
+                Error::<T>::UnknownShard
             );
             let leader = Self::round_leader(task_id, shard_index, round_id, attempt)
                 .ok_or(Error::<T>::NoAggregators)?;

@@ -86,9 +86,14 @@ pub fn prove_secret_with_context(
     // Fail CLOSED on malformed parameters: an inconsistent parameter set (e.g.
     // an L that can overflow P_min) would otherwise make the rejection sampling
     // below spin forever or commit to a value the range proof cannot cover.
-    params.validate_structure().map_err(VssError::InvalidParams)?;
+    params
+        .validate_structure()
+        .map_err(VssError::InvalidParams)?;
     if secret >= BigUint::from(params.lift_prime) {
-        return Err(VssError::SecretOutOfRange(secret.clone(), params.lift_prime));
+        return Err(VssError::SecretOutOfRange(
+            secret.clone(),
+            params.lift_prime,
+        ));
     }
     let mut rng = StdRng::from_os_rng();
     let lift_prime = BigUint::from(params.lift_prime);

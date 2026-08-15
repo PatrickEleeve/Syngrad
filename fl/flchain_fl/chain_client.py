@@ -2,12 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
-import json
 import os
 import socket
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, ClassVar
 
 from ._encoding import int_to_bytes as _int_to_bytes
 from ._encoding import mapping_get as _mapping_get
@@ -100,11 +99,13 @@ class InMemoryChainClient:
         self.rounds: dict[tuple[int, int], dict[str, Any]] = {}
         self.round_outcomes: dict[tuple[int, int, int], dict[str, Any]] = {}
         self.canonical_checkpoints: dict[tuple[int, int], dict[str, Any]] = {}
-        # Epoch barrier: shards that OPENED a round this task epoch, and
-        # shards whose round has FINALIZED; the task epoch advances only
-        # when every active shard finalized (all-shards barrier).
-        self.epoch_active_shards: dict[int, set[int]] = {}
-        self.epoch_shard_progress: dict[int, set[int]] = {}
+        # Epoch barrier, keyed by (task_id, training_epoch) like the
+        # spec-23 pallet: shards that OPENED a round this task epoch, and
+        # shards whose round has FINALIZED. The task epoch advances only when
+        # every active shard finalized, and the finalizing shard set carries
+        # forward into the next epoch.
+        self.epoch_active_shards: dict[tuple[int, int], set[int]] = {}
+        self.epoch_shard_progress: dict[tuple[int, int], set[int]] = {}
         # M4 mirror: aggregator endpoint registry and attestation votes.
         self.aggregator_endpoints: dict[str, str] = {}
         #: Size of the mirrored attestation committee (quorum = ceil(2c/3)).
@@ -371,16 +372,25 @@ class InMemoryChainClient:
             raise PermissionError("no bonded aggregators")
         key = (int(task_id), int(shard_index))
         state = self.rounds.get(key)
+        task = self._require_task(task_id)
         if state is None:
             round_id = 1
         elif state["phase"] in _LIVE_ROUND_PHASES:
             raise ValueError("deadline not reached: round is still live")
         else:
+            # Spec 23: a shard that already finalized the current epoch must
+            # wait for its siblings before opening the next round.
+            if self._epoch_barrier_pending(int(task_id), int(shard_index)):
+                raise ValueError(
+                    "epoch barrier pending: sibling shards must finalize first"
+                )
             round_id = int(state["round_id"]) + 1
         self.attestation_votes.pop(key, None)
         # Register this shard as ACTIVE for the current task epoch — the
         # epoch barrier waits for every active shard to finalize.
-        self.epoch_active_shards.setdefault(int(task_id), set()).add(int(shard_index))
+        self.epoch_active_shards.setdefault((int(task_id), task.epoch), set()).add(
+            int(shard_index)
+        )
         self.rounds[key] = {
             "round_id": round_id,
             "attempt": 1,
@@ -545,18 +555,36 @@ class InMemoryChainClient:
                 self.round_loss_validation.get(key, b"\x00" * 32),
             )
         self.round_outcomes[key] = outcome
-        # Epoch barrier (per-shard rounds phase 3): the task epoch advances
-        # only once EVERY shard that opened a round this epoch has
-        # finalized. Single-shard flows (only shard 0 active) advance
-        # immediately — the pre-phase-3 behaviour.
-        active = self.epoch_active_shards.get(int(task_id), {int(shard_index)})
-        progress = self.epoch_shard_progress.setdefault(int(task_id), set())
+        # Epoch barrier (spec 23, keyed by (task, epoch)): the task epoch
+        # advances only once EVERY shard that opened a round this epoch has
+        # finalized, and the completed shard set carries forward as the NEXT
+        # epoch's expectation. Single-shard flows (only shard 0 active)
+        # advance immediately — the pre-spec-23 behaviour.
+        barrier_key = (int(task_id), task_epoch)
+        active = self.epoch_active_shards.get(barrier_key, {int(shard_index)})
+        progress = self.epoch_shard_progress.setdefault(barrier_key, set())
         progress.add(int(shard_index))
         if active <= progress:
             task.epoch += 1
-            self.epoch_active_shards.pop(int(task_id), None)
-            self.epoch_shard_progress.pop(int(task_id), None)
+            self.epoch_active_shards.pop(barrier_key, None)
+            self.epoch_shard_progress.pop(barrier_key, None)
+            self.epoch_active_shards[(int(task_id), task.epoch)] = set(progress)
         return "finalized"
+
+    def _epoch_barrier_pending(self, task_id: int, shard_index: int) -> bool:
+        """Whether ``shard_index`` is held back by the all-shards barrier.
+
+        Mirrors ``flchain_aggregation::Pallet::epoch_barrier_pending`` for
+        the in-memory client: true when this shard already finalized the
+        current training epoch while at least one active sibling has not.
+        """
+        task = self._require_task(task_id)
+        key = (int(task_id), task.epoch)
+        progress = self.epoch_shard_progress.get(key, set())
+        if int(shard_index) not in progress:
+            return False
+        active = self.epoch_active_shards.get(key, set())
+        return any(shard not in progress for shard in active)
 
     # === M4 mirror: attestation, participants, endpoint discovery =========
 
@@ -1048,6 +1076,11 @@ class SubstrateRPCClient:
             )
 
         crt_primes = tuple(crt_primes or (59, 61, 67, 71))
+        parameter_count = (
+            self._task_parameter_count if parameter_count is None else int(parameter_count)
+        )
+        if parameter_count <= 0:
+            raise ValueError("parameter_count must be positive")
         profile = _verification_profile_value(verification_profile)
         sketch_config = None
         if profile == "V2Sketch":
@@ -1068,7 +1101,7 @@ class SubstrateRPCClient:
                 "params": {
                     "epoch": epoch,
                     "model_name": _bounded_vec(list((model_name or model_hash).encode())),
-                    "parameter_count": parameter_count or self._task_parameter_count,
+                    "parameter_count": parameter_count,
                     "num_shards": len(crt_primes),
                     "model_hash": _normalize_hash32(model_hash),
                     "min_train_steps": min_train_steps,
@@ -3333,7 +3366,7 @@ class ShardScopedChain:
     """
 
     #: method name -> keyword the shard is passed as.
-    _SHARD_KWARG = {
+    _SHARD_KWARG: ClassVar[dict[str, str]] = {
         "crank_round": "shard_index",
         "close_commits": "shard_index",
         "finalize_seed": "shard_index",

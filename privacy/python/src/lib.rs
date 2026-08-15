@@ -23,9 +23,10 @@ use privacy_crate::{
     derive_pairwise_mask, derive_pairwise_mask_stream, derive_pairwise_mask_with_context,
     generate_dh_keypair, generate_identity_keypair, generate_mod_proof, generate_range_proof,
     identity_public_key, mask_vector_mod, minimum_threshold, prove_secret,
-    prove_secret_with_context, reconstruct_dropped_key, reconstruct_master_secret,
-    reconstruct_secret, recover_aggregate, sign_key_shares, split_secret, verify_bundle,
-    verify_bundle_with_context, verify_key_share, verify_mod_proof, verify_range_proof,
+    prove_secret_with_context, public_key_from_private, reconstruct_dropped_key,
+    reconstruct_master_secret, reconstruct_secret, recover_aggregate, sign_key_shares,
+    split_secret, verify_bundle, verify_bundle_with_context, verify_key_share, verify_mod_proof,
+    verify_range_proof,
 };
 
 // ---------------------------------------------------------------------------
@@ -968,6 +969,15 @@ fn py_generate_x25519_keypair<'py>(py: Python<'py>) -> (Py<PyBytes>, Py<PyBytes>
     )
 }
 
+#[pyfunction(name = "x25519_public_key_from_private")]
+fn py_x25519_public_key_from_private<'py>(
+    py: Python<'py>,
+    private_key: &Bound<'_, PyBytes>,
+) -> PyResult<Py<PyBytes>> {
+    let private_key = extract_32_bytes(private_key, "private_key")?;
+    Ok(PyBytes::new(py, &public_key_from_private(&private_key)).unbind())
+}
+
 #[pyfunction(name = "derive_x25519_mask")]
 #[pyo3(signature = (private_key, peer_public_key, round_id, mask_bytes = 6))]
 fn py_derive_x25519_mask(
@@ -1308,6 +1318,7 @@ fn flchain_privacy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_sign_sr25519_vrf, m)?)?;
     m.add_function(wrap_pyfunction!(py_verify_sr25519_vrf, m)?)?;
     m.add_function(wrap_pyfunction!(py_generate_x25519_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(py_x25519_public_key_from_private, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_x25519_mask, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_x25519_mask_for_pair, m)?)?;
     m.add_function(wrap_pyfunction!(py_mask_vector, m)?)?;

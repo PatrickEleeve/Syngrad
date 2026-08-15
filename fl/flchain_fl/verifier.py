@@ -390,11 +390,11 @@ class RoundVerifier:
             or int(transcript.get("shard_index", 0)) != self._shard_index
         ):
             return "mismatch"
-        for field, proposal_key in (
+        for transcript_field, proposal_key in (
             ("participant_root", "participant_root"),
             ("aggregate_sketch_hash", "aggregate_sketch_hash"),
         ):
-            declared = transcript.get(field)
+            declared = transcript.get(transcript_field)
             if declared is None:
                 continue
             try:

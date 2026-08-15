@@ -190,11 +190,12 @@ class Receipt:
     epoch: int
     round_id: int
     attempt: int
-    scope: int
-    index: int
-    payload_hash: str
-    signature: str
-    signer: str
+    shard_index: int = 0
+    scope: int = 0
+    index: int = 0
+    payload_hash: str = ""
+    signature: str = ""
+    signer: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> str:

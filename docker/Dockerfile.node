@@ -1,6 +1,6 @@
 # FLChain Substrate node image for the deployable dev stack.
 
-FROM rust:1.93-bookworm AS builder
+FROM rust:1.96.1-bookworm AS builder
 
 ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
 ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security

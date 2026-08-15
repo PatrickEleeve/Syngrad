@@ -380,6 +380,12 @@ pub mod pallet {
         #[pallet::constant]
         type MaxAuditCommittee: Get<u32>;
 
+        /// S3.3: upper bound for a challenge committee. The challenge
+        /// committee must be strictly larger than the original committee, so
+        /// this value must exceed `MaxAuditCommittee`.
+        #[pallet::constant]
+        type MaxChallengeCommittee: Get<u32>;
+
         /// P1: the verifier pool must hold at least this many bonded
         /// verifiers before a committee can be sampled from it. Below this
         /// the DELEGATE FALLBACK applies — but only until the pool has ever
@@ -566,7 +572,7 @@ pub mod pallet {
     #[pallet::storage]
     #[pallet::getter(fn audit_committee_members)]
     pub type AuditCommittees<T: Config> =
-        StorageMap<_, Blake2_128Concat, [u8; 32], BoundedVec<T::AccountId, T::MaxAuditCommittee>>;
+        StorageMap<_, Blake2_128Concat, [u8; 32], BoundedVec<T::AccountId, T::MaxAuditVotes>>;
 
     /// S4: lean per-cohort norm index, `(task, epoch, shard) -> [(worker,
     /// norm)]`.
@@ -608,7 +614,7 @@ pub mod pallet {
         [u8; 32],
         (
             bool, // settled verdict
-            BoundedVec<(T::AccountId, bool), T::MaxAuditCommittee>,
+            BoundedVec<(T::AccountId, bool), T::MaxAuditVotes>,
             BlockNumberFor<T>, // challenge deadline
         ),
     >;
@@ -665,7 +671,7 @@ pub mod pallet {
         _,
         Blake2_128Concat,
         [u8; 32],
-        BoundedVec<(T::AccountId, bool, u16), T::MaxAuditCommittee>,
+        BoundedVec<(T::AccountId, bool, u16), T::MaxAuditVotes>,
         ValueQuery,
     >;
 
@@ -1119,14 +1125,14 @@ pub mod pallet {
             let resolve_at = frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
             let count = PendingAuditSelections::<T>::decode_len(resolve_at).unwrap_or(0) as u32;
             Self::resolve_audit_selections(resolve_at);
-            T::WeightInfo::on_initialize(count)
+            <T as Config>::WeightInfo::on_initialize(count)
         }
     }
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
         #[pallet::call_index(0)]
-        #[pallet::weight(T::WeightInfo::set_public_params())]
+        #[pallet::weight(<T as Config>::WeightInfo::set_public_params())]
         pub fn set_public_params(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
@@ -1149,7 +1155,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(1)]
-        #[pallet::weight(T::WeightInfo::update_worker_record())]
+        #[pallet::weight(<T as Config>::WeightInfo::update_worker_record())]
         pub fn update_worker_record(
             origin: OriginFor<T>,
             worker: T::AccountId,
@@ -1182,7 +1188,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(2)]
-        #[pallet::weight(T::WeightInfo::submit_commitment())]
+        #[pallet::weight(<T as Config>::WeightInfo::submit_commitment())]
         // HIGH-1: this dispatchable mutates CohortState and then performs three
         // fallible bounded-vec pushes (PendingAudits, PendingAuditSelections,
         // VerifiedCommitments). Without a transaction, an Err from a later push
@@ -1461,7 +1467,7 @@ pub mod pallet {
         /// `update_worker_record`). The VRF public key is stored in the
         /// record and used to verify VRF proofs in `submit_commitment`.
         #[pallet::call_index(3)]
-        #[pallet::weight(T::WeightInfo::register_vrf_key())]
+        #[pallet::weight(<T as Config>::WeightInfo::register_vrf_key())]
         pub fn register_vrf_key(origin: OriginFor<T>, vrf_public_key: [u8; 32]) -> DispatchResult {
             let who = ensure_signed(origin)?;
             let newly_registered = WorkerRecords::<T>::try_mutate(
@@ -1515,7 +1521,7 @@ pub mod pallet {
         /// resolves, the result is recorded, and the rewards pallet is
         /// notified. Root cannot forge an audit outcome.
         #[pallet::call_index(4)]
-        #[pallet::weight(T::WeightInfo::resolve_audit())]
+        #[pallet::weight(<T as Config>::WeightInfo::resolve_audit())]
         // HIGH-1: clears the live vote map BEFORE the fallible `finalize_audit`
         // runs. If finalize_audit errors (e.g. the pending audit was already
         // resolved, or the audit-result buffer is full) the cleared votes would
@@ -1639,7 +1645,7 @@ pub mod pallet {
         /// window has elapsed (`before_epoch + PruneRetentionEpochs <=
         /// task.epoch`); Root may prune earlier in emergencies.
         #[pallet::call_index(5)]
-        #[pallet::weight(T::WeightInfo::prune_verified_commitments(
+        #[pallet::weight(<T as Config>::WeightInfo::prune_verified_commitments(
             T::MaxVerifiedCommitmentsPerTask::get()
         ))]
         pub fn prune_verified_commitments(
@@ -1670,7 +1676,7 @@ pub mod pallet {
         /// its unmask/audit) is expected to precede this call; a premature
         /// advance can at worst skip a round, never forge one.
         #[pallet::call_index(6)]
-        #[pallet::weight(T::WeightInfo::prune_verified_commitments(
+        #[pallet::weight(<T as Config>::WeightInfo::prune_verified_commitments(
             T::MaxVerifiedCommitmentsPerTask::get()
         ))]
         pub fn advance_task_epoch(
@@ -1716,7 +1722,7 @@ pub mod pallet {
         /// a later voter copy an earlier one, so the ceil(2c/3) threshold
         /// assumed an independence it did not have.
         #[pallet::call_index(8)]
-        #[pallet::weight(T::WeightInfo::resolve_audit())]
+        #[pallet::weight(<T as Config>::WeightInfo::resolve_audit())]
         pub fn commit_audit_vote(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
@@ -1753,7 +1759,7 @@ pub mod pallet {
 
         /// P1: reveal a previously committed audit verdict.
         #[pallet::call_index(9)]
-        #[pallet::weight(T::WeightInfo::resolve_audit())]
+        #[pallet::weight(<T as Config>::WeightInfo::resolve_audit())]
         pub fn reveal_audit_vote(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
@@ -1817,7 +1823,7 @@ pub mod pallet {
         /// A challenge asserts the OPPOSITE of the settled verdict, so it
         /// takes no verdict argument — there is nothing else it could mean.
         #[pallet::call_index(11)]
-        #[pallet::weight(T::WeightInfo::resolve_audit())]
+        #[pallet::weight(<T as Config>::WeightInfo::resolve_audit())]
         pub fn challenge_audit_verdict(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
@@ -1873,7 +1879,7 @@ pub mod pallet {
         /// evidence about who was right, and slashing on it would punish
         /// verifier unavailability.
         #[pallet::call_index(12)]
-        #[pallet::weight(T::WeightInfo::resolve_audit())]
+        #[pallet::weight(<T as Config>::WeightInfo::resolve_audit())]
         pub fn close_audit_challenge(
             origin: OriginFor<T>,
             task_id: flchain_task_registry::TaskId,
@@ -1940,8 +1946,7 @@ pub mod pallet {
                 }
             }
 
-            let _ =
-                AuditVoteCommits::<T>::clear_prefix(challenge, T::MaxAuditCommittee::get(), None);
+            let _ = AuditVoteCommits::<T>::clear_prefix(challenge, T::MaxAuditVotes::get(), None);
             AuditVoteReveals::<T>::remove(challenge);
             AuditVoteDeadlines::<T>::remove(challenge);
             AuditCommittees::<T>::remove(challenge);
@@ -1960,7 +1965,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(10)]
-        #[pallet::weight(T::WeightInfo::resolve_audit())]
+        #[pallet::weight(<T as Config>::WeightInfo::resolve_audit())]
         // HIGH-1: slashes non-revealers and clears the live vote/committee
         // maps BEFORE the fallible `finalize_audit`. Transactional rollback
         // ensures a finalize_audit error (pending audit already resolved, or a
@@ -2034,7 +2039,7 @@ pub mod pallet {
                     );
                 }
             }
-            let _ = AuditVoteCommits::<T>::clear_prefix(key, T::MaxAuditCommittee::get(), None);
+            let _ = AuditVoteCommits::<T>::clear_prefix(key, T::MaxAuditVotes::get(), None);
             AuditVoteReveals::<T>::remove(key);
             AuditVoteDeadlines::<T>::remove(key);
             AuditCommittees::<T>::remove(key);
@@ -2062,6 +2067,18 @@ pub mod pallet {
                 }
                 None => {
                     InconclusiveAudits::<T>::mutate(|count| *count = count.saturating_add(1));
+                    // An inconclusive audit is terminal, not retryable: the
+                    // deadline and committee are already gone and no path
+                    // re-draws them. Leaving the request in `PendingAudits`
+                    // would permanently consume one of the task's bounded
+                    // audit slots until later audits start being dropped.
+                    PendingAudits::<T>::mutate(task_id, |entries| {
+                        entries.retain(|entry| {
+                            entry.worker != worker
+                                || entry.epoch != epoch
+                                || entry.shard_index != shard_index
+                        });
+                    });
                     Self::deposit_event(Event::AuditInconclusive {
                         task_id,
                         worker,
@@ -2075,7 +2092,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(7)]
-        #[pallet::weight(T::WeightInfo::prune_audit_results(
+        #[pallet::weight(<T as Config>::WeightInfo::prune_audit_results(
             T::MaxVerifiedCommitmentsPerTask::get()
         ))]
         pub fn prune_audit_results(
@@ -2459,7 +2476,8 @@ pub mod pallet {
         ///
         /// Deliberately not a reuse of `draw_audit_committee`: that one is
         /// keyed by the audit and capped at `MaxAuditCommittee`, while this
-        /// must be LARGER (`ChallengeCommitteeMultiplier`) and must exclude
+        /// one is capped at `MaxChallengeCommittee` and must be LARGER
+        /// (`ChallengeCommitteeMultiplier`) and must exclude
         /// the original committee — a second opinion from the same people is
         /// not a second opinion.
         ///
@@ -2491,9 +2509,16 @@ pub mod pallet {
                 .filter(|account| account != worker && !original.contains(account))
                 .collect();
 
-            let target = (T::MinAuditCommitteeSize::get().max(1))
+            // The second opinion must be STRICTLY larger than the first.
+            // Base the target on the recorded original committee size, not
+            // just the configured minimum, and cap it by the dedicated
+            // challenge-committee bound (which must exceed
+            // `MaxAuditCommittee`).
+            let original_size = original.len().max(1) as u32;
+            let target = original_size
                 .saturating_mul(T::ChallengeCommitteeMultiplier::get().max(1))
-                .min(T::MaxAuditCommittee::get().max(1)) as usize;
+                .min(T::MaxChallengeCommittee::get().max(1))
+                .max(original_size.saturating_add(1)) as usize;
             if candidates.len() < target {
                 Self::deposit_event(Event::AuditCommitteeUnavailable {
                     task_id,
@@ -2506,7 +2531,7 @@ pub mod pallet {
             }
 
             let entropy = Self::audit_entropy();
-            let mut members: BoundedVec<T::AccountId, T::MaxAuditCommittee> = Default::default();
+            let mut members: BoundedVec<T::AccountId, T::MaxAuditVotes> = Default::default();
             let mut cursor = 0u32;
             while members.len() < target && !candidates.is_empty() {
                 let draw = (
@@ -2556,7 +2581,7 @@ pub mod pallet {
                 DelegateFallbackClosed::<T>::put(true);
             }
 
-            let mut members: BoundedVec<T::AccountId, T::MaxAuditCommittee> = Default::default();
+            let mut members: BoundedVec<T::AccountId, T::MaxAuditVotes> = Default::default();
             if pool.len() as u32 >= minimum {
                 // Deterministic sample without replacement, seeded by the
                 // delayed beacon so no single author picks the committee.

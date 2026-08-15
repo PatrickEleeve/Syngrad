@@ -27,6 +27,9 @@ pub fn mask_bytes_for_modulus(mask_modulus_bits: u32) -> usize {
 /// signed value: residues in `[2^{k-1}, 2^k)` map to negatives. For `k == 64`
 /// this is exactly the two's-complement reinterpretation of the accumulator.
 pub fn center_lift(acc: u64, mask_modulus_bits: u32) -> i64 {
+    // The mask carrier is a u64; output groups wider than 2^64 are not
+    // representable. Clamp instead of silently returning a non-modular value.
+    let mask_modulus_bits = mask_modulus_bits.min(64);
     if mask_modulus_bits >= 64 {
         return acc as i64;
     }
@@ -250,6 +253,9 @@ pub fn mask_scalar_mod(
     round: u64,
     mask_modulus_bits: u32,
 ) -> Result<i64, SecureAggError> {
+    if mask_modulus_bits == 0 || mask_modulus_bits > 64 {
+        return Err(SecureAggError::InvalidMaskBytes);
+    }
     let mask_bytes = mask_bytes_for_modulus(mask_modulus_bits);
     // Work in the wrapping group Z_{2^64}; reduce/center to k bits at the end.
     let mut acc = value as u64;
@@ -354,6 +360,9 @@ pub fn derive_pairwise_mask_stream(
     count: usize,
     mask_modulus_bits: u32,
 ) -> Result<Vec<u64>, SecureAggError> {
+    if mask_modulus_bits == 0 || mask_modulus_bits > 64 {
+        return Err(SecureAggError::InvalidMaskBytes);
+    }
     let mask_bytes = mask_bytes_for_modulus(mask_modulus_bits);
     let seed = derive_pairwise_mask_stream_seed(
         private_key,
@@ -384,6 +393,9 @@ pub fn mask_vector_mod(
     start_index: u64,
     mask_modulus_bits: u32,
 ) -> Result<Vec<i64>, SecureAggError> {
+    if mask_modulus_bits == 0 || mask_modulus_bits > 64 {
+        return Err(SecureAggError::InvalidMaskBytes);
+    }
     let mask_bytes = mask_bytes_for_modulus(mask_modulus_bits);
     let mut acc: Vec<u64> = values.iter().map(|&v| v as u64).collect();
 

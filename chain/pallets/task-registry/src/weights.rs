@@ -1,0 +1,203 @@
+//! Conservative weight definitions for the task-registry pallet.
+//!
+//! These replace the previous hardcoded inline `Weight::from_parts` budgets
+//! (LOW-7). They remain hand-tuned conservative bounds until a real
+//! `frame-benchmarking` pass runs on target hardware; see
+//! `docs/BENCHMARKING.md`. The trait boundary is the same pattern used by
+//! the dpos / fl-pow / aggregation pallets, so generated weights can replace
+//! this implementation without touching call sites.
+
+use core::marker::PhantomData;
+use frame_support::traits::Get;
+use frame_support::weights::Weight;
+
+const BASE_REF_TIME: u64 = 50_000_000;
+const SCHEDULER_PROBE_REF_TIME: u64 = 5_000;
+const AUTO_ASSIGN_FLOOR_REF_TIME: u64 = 20_000_000;
+
+pub trait WeightInfo {
+    fn register_worker() -> Weight;
+    fn set_worker_active() -> Weight;
+    fn create_task() -> Weight;
+    fn assign_task() -> Weight;
+    fn complete_task() -> Weight;
+    fn auto_assign_epoch_tasks(max_tasks: u32, max_assignments: u32) -> Weight;
+    fn deregister_worker() -> Weight;
+    fn claim_unbonded_worker() -> Weight;
+    fn unbond_aggregator() -> Weight;
+    fn claim_unbonded_aggregator() -> Weight;
+    fn bond_verifier() -> Weight;
+    fn unbond_verifier() -> Weight;
+    fn claim_unbonded_verifier() -> Weight;
+    fn commit_task_dataset() -> Weight;
+    fn bond_aggregator() -> Weight;
+    fn set_aggregator_endpoint() -> Weight;
+}
+
+pub struct SubstrateWeight<T>(PhantomData<T>);
+
+impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
+    fn register_worker() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(3, 3)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn set_worker_active() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(2, 2)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn create_task() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(4, 6)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn assign_task() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(3, 2)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn complete_task() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(4, 5)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME.saturating_mul(2), 0))
+    }
+
+    fn auto_assign_epoch_tasks(max_tasks: u32, max_assignments: u32) -> Weight {
+        let tasks = u64::from(max_tasks.min(max_assignments).max(1));
+        let bound = u64::from(max_assignments);
+        let probes = tasks.saturating_mul(bound).saturating_mul(bound);
+        T::DbWeight::get()
+            .reads_writes(
+                bound
+                    .saturating_add(tasks.saturating_mul(2))
+                    .saturating_add(2),
+                tasks.saturating_mul(3).saturating_add(1),
+            )
+            .saturating_add(Weight::from_parts(
+                probes
+                    .saturating_mul(SCHEDULER_PROBE_REF_TIME)
+                    .saturating_add(AUTO_ASSIGN_FLOOR_REF_TIME),
+                0,
+            ))
+    }
+
+    fn deregister_worker() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(2, 3)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn claim_unbonded_worker() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(2, 2)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn unbond_aggregator() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(2, 3)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn claim_unbonded_aggregator() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(2, 2)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn bond_verifier() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(2, 2)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn unbond_verifier() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(1, 1)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn claim_unbonded_verifier() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(2, 2)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn commit_task_dataset() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(3, 1)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn bond_aggregator() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(2, 2)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+
+    fn set_aggregator_endpoint() -> Weight {
+        T::DbWeight::get()
+            .reads_writes(1, 1)
+            .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
+    }
+}
+
+impl WeightInfo for () {
+    fn register_worker() -> Weight {
+        Weight::from_parts(10_000_000, 0)
+    }
+    fn set_worker_active() -> Weight {
+        Weight::from_parts(5_000_000, 0)
+    }
+    fn create_task() -> Weight {
+        Weight::from_parts(20_000_000, 0)
+    }
+    fn assign_task() -> Weight {
+        Weight::from_parts(30_000_000, 0)
+    }
+    fn complete_task() -> Weight {
+        Weight::from_parts(50_000_000, 0)
+    }
+    fn auto_assign_epoch_tasks(max_tasks: u32, max_assignments: u32) -> Weight {
+        let tasks = u64::from(max_tasks.min(max_assignments).max(1));
+        Weight::from_parts(
+            tasks.saturating_mul(20_000_000).saturating_add(10_000_000),
+            0,
+        )
+    }
+    fn deregister_worker() -> Weight {
+        Weight::from_parts(40_000_000, 0)
+    }
+    fn claim_unbonded_worker() -> Weight {
+        Weight::from_parts(20_000_000, 0)
+    }
+    fn unbond_aggregator() -> Weight {
+        Weight::from_parts(30_000_000, 0)
+    }
+    fn claim_unbonded_aggregator() -> Weight {
+        Weight::from_parts(20_000_000, 0)
+    }
+    fn bond_verifier() -> Weight {
+        Weight::from_parts(30_000_000, 0)
+    }
+    fn unbond_verifier() -> Weight {
+        Weight::from_parts(30_000_000, 0)
+    }
+    fn claim_unbonded_verifier() -> Weight {
+        Weight::from_parts(20_000_000, 0)
+    }
+    fn commit_task_dataset() -> Weight {
+        Weight::from_parts(25_000_000, 0)
+    }
+    fn bond_aggregator() -> Weight {
+        Weight::from_parts(20_000_000, 0)
+    }
+    fn set_aggregator_endpoint() -> Weight {
+        Weight::from_parts(10_000_000, 0)
+    }
+}

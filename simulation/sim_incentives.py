@@ -289,11 +289,6 @@ def aggregate_stats(runs: list[dict[str, dict]]) -> dict[str, dict[str, tuple[fl
 
 def print_summary(agg: dict[str, dict], config: IncentiveConfig, num_seeds: int) -> None:
     """Print game-theoretic analysis summary (mean ± 95% CI over seeds)."""
-    labels = {
-        "honest": "Honest",
-        "free_rider": "Free-rider",
-        "byzantine": "Byzantine",
-    }
     metrics = [
         ("count", "Count"),
         ("avg_balance", "Avg Balance (CMP)"),

@@ -110,6 +110,9 @@ pub fn dropped_worker_residual_mod(
     survivor_public_keys: &HashMap<String, [u8; 32]>,
     mask_modulus_bits: u32,
 ) -> Result<u64, SecureAggError> {
+    if mask_modulus_bits == 0 || mask_modulus_bits > 64 {
+        return Err(SecureAggError::InvalidMaskBytes);
+    }
     if survivor_public_keys.is_empty() {
         return Err(SecureAggError::NoSharesForDropped(dealer.worker_id.clone()));
     }
@@ -178,6 +181,9 @@ pub fn recover_aggregate_mod(
     dropped: &[DroppedWorker],
     mask_modulus_bits: u32,
 ) -> Result<i64, SecureAggError> {
+    if mask_modulus_bits == 0 || mask_modulus_bits > 64 {
+        return Err(SecureAggError::InvalidMaskBytes);
+    }
     let mut total: u64 = survivor_masked_values
         .values()
         .fold(0u64, |acc, v| acc.wrapping_add(*v as u64));
@@ -332,9 +338,12 @@ mod tests {
         let h3 = make_participant("h3", 4);
 
         let dealer = dealer_of(&dropped);
-        let shares =
-            split_secret(&dropped.dh_private, 2, &[h1.holder_id, h2.holder_id, h3.holder_id])
-                .unwrap();
+        let shares = split_secret(
+            &dropped.dh_private,
+            2,
+            &[h1.holder_id, h2.holder_id, h3.holder_id],
+        )
+        .unwrap();
         let mut forged =
             sign_key_shares(&dropped.identity_signing, round, &dealer, &shares).unwrap();
         // Tamper with ONE share's signature; it must be skipped, not abort the

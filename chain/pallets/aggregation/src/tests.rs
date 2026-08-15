@@ -48,6 +48,7 @@ impl pallet_task_registry::Config for Test {
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
+    type WeightInfo = ();
     type MinWorkerBond = ConstU128<1_000>;
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
@@ -274,6 +275,12 @@ fn new_test_ext() -> sp_io::TestExternalities {
 /// Create + assign a V2 task (id 0) with one registered worker and two
 /// bonded aggregators.
 fn setup_v2_task() -> u64 {
+    setup_v2_task_with_shards(1)
+}
+
+fn setup_v2_task_with_shards(num_shards: u16) -> u64 {
+    const SHARD_PRIMES: [u64; 8] = [59, 61, 67, 71, 73, 79, 83, 89];
+    assert!((1..=8).contains(&num_shards));
     assert_ok!(TaskRegistry::register_worker(
         RuntimeOrigin::signed(1),
         48,
@@ -281,9 +288,15 @@ fn setup_v2_task() -> u64 {
         9_500,
         2,
     ));
+    let mut params = task_params(VerificationProfile::V2Sketch);
+    if num_shards != 1 {
+        params.num_shards = num_shards;
+        params.crt_primes =
+            BoundedVec::try_from(SHARD_PRIMES[..num_shards as usize].to_vec()).expect("crt primes");
+    }
     assert_ok!(TaskRegistry::create_task(
         RuntimeOrigin::signed(CREATOR),
-        task_params(VerificationProfile::V2Sketch),
+        params,
         BUDGET,
     ));
     let task_id = TaskRegistry::next_task_id() - 1;
@@ -341,6 +354,20 @@ fn run_round_to_finalized(task_id: u64) {
 // ---------------------------------------------------------------------------
 // Round opening / cadence
 // ---------------------------------------------------------------------------
+
+#[test]
+fn crank_rejects_unknown_shard() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        // setup_v2_task creates a one-shard task, so shard 1 does not exist.
+        assert_noop!(
+            Aggregation::crank_round_shard(RuntimeOrigin::signed(ANYONE), task, 1),
+            crate::Error::<Test>::UnknownShard
+        );
+        assert!(Aggregation::rounds(task, 1).is_none());
+        assert!(Aggregation::epoch_active_shards(task, 1).is_empty());
+    });
+}
 
 #[test]
 fn crank_opens_round_one_for_assigned_v2_task() {
@@ -963,7 +990,7 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
 #[test]
 fn round_context_binds_round_attempt_shard_and_task() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         assert!(Aggregation::round_context(task, 0).is_none());
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
@@ -3098,7 +3125,7 @@ fn fast_shard_cannot_run_a_round_ahead_of_the_epoch_barrier() {
     // completed the next epoch's barrier ALONE, advancing task.epoch past
     // an epoch the sibling never contributed to.
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
@@ -3168,7 +3195,7 @@ fn fast_shard_cannot_run_a_round_ahead_of_the_epoch_barrier() {
 #[test]
 fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
@@ -3246,7 +3273,7 @@ fn parallel_shard_rounds_advance_epoch_only_at_the_barrier() {
 #[test]
 fn shard_rounds_have_independent_state_and_seeds() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
             task,
@@ -3302,7 +3329,7 @@ fn shard_rounds_have_independent_state_and_seeds() {
 #[test]
 fn shard_rounds_scope_participants_to_their_shard() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         let epoch = TaskRegistry::tasks(task).expect("task").epoch;
         // One V2.1 commitment, on shard 1 only.
         register_v2_commitment(
@@ -3402,7 +3429,7 @@ fn shard_rounds_scope_participants_to_their_shard() {
 #[test]
 fn epoch_loss_delta_sums_across_shard_rounds() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),
@@ -3475,7 +3502,7 @@ fn epoch_loss_delta_sums_across_shard_rounds() {
 #[test]
 fn prune_removes_only_its_shard_entry_from_epoch_index() {
     new_test_ext().execute_with(|| {
-        let task = setup_v2_task();
+        let task = setup_v2_task_with_shards(2);
         let epoch0 = TaskRegistry::tasks(task).expect("task").epoch;
         assert_ok!(Aggregation::crank_round_shard(
             RuntimeOrigin::signed(ANYONE),

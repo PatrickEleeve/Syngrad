@@ -518,6 +518,12 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         state_file: str | None = None,
     ) -> None:
         self.public_params = public_params or PublicParams.demo((59, 61, 67, 71))
+        # Fail at construction for every call path, not only the CLI path
+        # that loaded a params JSON file: the proof verifier below mirrors the
+        # on-chain verifier and assumes structurally valid public parameters.
+        self.public_params.validate(
+            allow_insecure_demo=self.public_params.is_demo()
+        )
         #: Path the accumulated V2 global model is persisted to after every
         #: fold (AGGREGATOR_STATE_FILE). Without it a restarted aggregator
         #: silently resets rounds_aggregated to 0 and loses the tracked
@@ -852,6 +858,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             "receipt_signer": signer_pub,
             "receipt_round_id": round_id,
             "receipt_attempt": attempt,
+            "receipt_shard_index": int(shard_index),
         }
 
     def chunk_receipts_for(
@@ -2449,10 +2456,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._v2_unmask_streams_by_round.pop(key, None)
 
     def v2_round_result(self, task_id: int, epoch: int) -> dict[str, Any] | None:
-        """Test/inspection hook: the finalized V2 round record, if any."""
+        """Test/inspection hook: the SUCCESSFUL V2 round record, if any.
+
+        Abandoned / finalize-failed tombstones are internal liveness state,
+        not finalized rounds, so callers observe ``None`` for them.
+        """
         with self._lock:
             record = self._v2_round_results.get((int(task_id), int(epoch)))
-            return dict(record) if record is not None else None
+            if record is None or record.get("abandoned") or record.get("finalize_failed"):
+                return None
+            return dict(record)
 
     def GetRoundAnchor(self, request, context):  # noqa: N802
         self._authorize(context)
@@ -3329,10 +3342,10 @@ def _validate_int_range(
 ) -> int:
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
         if context is not None:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{name} must be an integer")
-        raise ValueError(f"{name} must be an integer")
+        raise ValueError(f"{name} must be an integer") from exc
     if parsed < minimum or parsed > maximum:
         message = f"{name} out of range [{minimum}, {maximum}]"
         if context is not None:
@@ -3555,6 +3568,11 @@ def _hash_biguint_parts(
     return int.from_bytes(hasher.digest(), "big")
 
 
+
+def _is_valid_group_element(value: int, modulus: int) -> bool:
+    """Mirror privacy/src/commitment/rsa_group.rs::is_valid_group_element."""
+    return 0 < value < modulus and math.gcd(value, modulus) == 1
+
 def _verify_proto_commitment(commitment, params: PublicParams) -> tuple[bool, str]:
     if not commitment.proof_worker:
         return False, "proof_worker is required for context-bound VSS verification"
@@ -3654,12 +3672,16 @@ def _verify_boudot_range_proof(
     if len(proof.lower) != 4 or len(proof.upper) != 4:
         return False
     claimed_value = int(proof.claimed_value)
+    modulus = params.rsa_modulus
+    if claimed_value >= params.p_min:
+        return False
+    if not _is_valid_group_element(commitment_value, modulus):
+        return False
     if not all(_verify_square_proof(params, aux, proof_context, claimed_value) for aux in proof.lower):
         return False
     if not all(_verify_square_proof(params, aux, proof_context, claimed_value) for aux in proof.upper):
         return False
 
-    modulus = params.rsa_modulus
     lower_product = 1
     for aux in proof.lower:
         if bool(aux.invert_blinding):
@@ -3698,6 +3720,9 @@ def _verify_square_proof(
     z_w = _bytes_to_int(square_proof.z_w)
     z_r = _bytes_to_int(square_proof.z_r)
     modulus = params.rsa_modulus
+    for value in (commitment_value, root_commitment, t_root, t_consistency):
+        if not _is_valid_group_element(value, modulus):
+            return False
     h_base = (
         pow(params.generator_h, -1, modulus)
         if bool(auxiliary_commitment.invert_blinding)
@@ -3740,14 +3765,32 @@ def _verify_boudot_mod_proof(
     shard_prime = int(proof.shard_prime)
     shard_residue = int(proof.shard_residue)
     claimed_value = int(proof.claimed_value)
+    modulus = params.rsa_modulus
+
+    # Mirror the structural checks the on-chain Rust verifier performs before
+    # evaluating the proof equations. Without these, the aggregator can accept
+    # a commitment that FlPow rejects, and a malicious worker can sink an
+    # honest leader later.
+    if shard_prime != int(params.lift_prime) and shard_prime not in tuple(
+        int(prime) for prime in params.crt_primes
+    ):
+        return False
+    if shard_residue >= shard_prime:
+        return False
+    if claimed_value >= int(params.lift_prime):
+        return False
+    if not _is_valid_group_element(commitment_value, modulus):
+        return False
+    commitment_t = _bytes_to_int(proof.commitment_t)
+    if not _is_valid_group_element(commitment_t, modulus):
+        return False
 
     try:
-        inverse = pow(pow(params.generator_g, shard_residue, params.rsa_modulus), -1, params.rsa_modulus)
+        inverse = pow(pow(params.generator_g, shard_residue, modulus), -1, modulus)
     except ValueError:
         return False
 
-    adjusted_commitment = (commitment_value * inverse) % params.rsa_modulus
-    commitment_t = _bytes_to_int(proof.commitment_t)
+    adjusted_commitment = (commitment_value * inverse) % modulus
     response_zk = _bytes_to_int(proof.response_zk)
     response_zr = _bytes_to_int(proof.response_zr)
     g_tilde = pow(params.generator_g, shard_prime, params.rsa_modulus)

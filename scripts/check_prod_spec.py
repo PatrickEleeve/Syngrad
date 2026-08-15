@@ -23,9 +23,10 @@ Supports both spec styles:
 
 * **Patch / human-readable** specs (``genesis.runtimeGenesis.patch`` or a
   bare patch object): reads ``flPow.allowInsecureDemoParams`` and
-  ``aggregation.allowUnattestedFinalize``. An absent fl-pow flag is fine
-  (runtime default: strict/false); an absent aggregation flag FAILS because
-  the checked-in runtime default is the permissive dev bridge (true).
+  ``aggregation.allowUnattestedFinalize``. Both runtime defaults are now
+  strict/false (MED-4), but production patches must still set the
+  aggregation flag explicitly so the posture is self-documenting and
+  survives any future default flip.
 * **Raw** specs (``genesis.raw.top``): decodes the storage values at
   ``twox128(pallet) ++ twox128(item)`` (SCALE bool). Both keys are always
   written by genesis build, so absence FAILS.
@@ -273,12 +274,13 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
     aggregation = patch.get("aggregation") or {}
     if bool(fl_pow.get("allowInsecureDemoParams", False)):
         violations.append("flPow.allowInsecureDemoParams is true (must be false/absent)")
-    # The checked-in runtime default for the aggregation bridge is the
-    # PERMISSIVE dev value, so production patches must set it explicitly.
+    # The runtime default is strict/false since MED-4, but production
+    # patches must still set this explicitly so the posture is
+    # self-documenting and survives any future default flip.
     if "allowUnattestedFinalize" not in aggregation:
         violations.append(
-            "aggregation.allowUnattestedFinalize is absent (runtime default is the "
-            "permissive dev bridge; production specs must set it to false)"
+            "aggregation.allowUnattestedFinalize is absent (production specs "
+            "must set it to false explicitly)"
         )
     elif bool(aggregation.get("allowUnattestedFinalize")):
         violations.append("aggregation.allowUnattestedFinalize is true (must be false)")

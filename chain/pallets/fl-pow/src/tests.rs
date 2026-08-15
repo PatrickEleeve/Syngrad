@@ -70,6 +70,7 @@ impl flchain_task_registry::Config for Test {
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
+    type WeightInfo = ();
     type MinWorkerBond = frame_support::traits::ConstU128<1_000>;
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
@@ -101,6 +102,7 @@ parameter_types! {
 
 impl crate::Config for Test {
     type MaxAuditCommittee = ConstU32<7>;
+    type MaxChallengeCommittee = ConstU32<14>;
     type MinAuditCommitteeSize = ConstU32<3>;
     type AuditVoteDeadlineBlocks = ConstU32<20>;
     type AuditedStepsPerRound = ConstU32<3>;

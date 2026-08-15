@@ -113,11 +113,12 @@ message UploadAck {
 }
 
 // One signed chunk receipt on the streaming plane. Mirrors the receipt
-// fields of the unary GradientChunkResponse; the digest is
-//   blake2_256("FLCHAIN-AGG-RECEIPT-V1" || worker_pubkey(32) ||
-//              task_id(u64 LE) || round_id(u32 LE) || attempt(u32 LE) ||
-//              scope(1B = 0 for chunks) || chunk_index(u32 LE) ||
-//              payload_hash(32))
+// fields of the unary GradientChunkResponse; the digest is the spec-21 V2
+// layout
+//   blake2_256("FLCHAIN-AGG-RECEIPT-V2" || worker_pubkey(32) ||
+//              task_id(u64 LE) || shard_index(u16 LE) || round_id(u32 LE) ||
+//              attempt(u32 LE) || scope(1B = 0 for chunks) ||
+//              chunk_index(u32 LE) || payload_hash(32))
 message ChunkReceipt {
   uint32 chunk_index = 1;
   bytes payload_hash = 2;           // sha256 of the stored masked chunk
@@ -125,6 +126,7 @@ message ChunkReceipt {
   bytes receipt_signer = 4;         // aggregator sr25519 public key (32B)
   uint32 receipt_round_id = 5;      // on-chain aggregation round id signed
   uint32 receipt_attempt = 6;       // round attempt signed
+  uint32 receipt_shard_index = 7;   // model shard whose round was signed
 }
 
 message UploadQuery {
@@ -252,11 +254,11 @@ message GradientChunkResponse {
   uint32 chunks_received = 2;
   // M4 signed receipt (optional; empty when the aggregator has no signing
   // key configured). sr25519 signature by the aggregator's bonded key over
-  // the domain-separated receipt digest
-  //   blake2_256("FLCHAIN-AGG-RECEIPT-V1" || worker_pubkey(32) ||
-  //              task_id(u64 LE) || round_id(u32 LE) || attempt(u32 LE) ||
-  //              scope(1B = 0 for chunks) || chunk_index(u32 LE) ||
-  //              payload_hash(32))
+  // the domain-separated spec-21 V2 receipt digest
+  //   blake2_256("FLCHAIN-AGG-RECEIPT-V2" || worker_pubkey(32) ||
+  //              task_id(u64 LE) || shard_index(u16 LE) || round_id(u32 LE) ||
+  //              attempt(u32 LE) || scope(1B = 0 for chunks) ||
+  //              chunk_index(u32 LE) || payload_hash(32))
   // (see flchain_fl.receipts / chain/pallets/aggregation). A receipt for a
   // worker omitted from the frozen on-chain participant set is
   // selective-omission challenge evidence.
@@ -264,6 +266,7 @@ message GradientChunkResponse {
   bytes receipt_signer = 4;         // aggregator sr25519 public key (32B)
   uint32 receipt_round_id = 5;      // on-chain aggregation round id signed
   uint32 receipt_attempt = 6;       // round attempt signed
+  uint32 receipt_shard_index = 7;   // model shard whose round was signed
 }
 
 message SketchOpeningRequest {
@@ -277,11 +280,12 @@ message SketchOpeningResponse {
   bool accepted = 1;
   // M4 signed receipt over the opening submission (scope byte = 1,
   // index = 0, payload_hash = sha256 of the serialized opening). Same
-  // digest layout and semantics as GradientChunkResponse.
+  // spec-21 V2 digest layout and semantics as GradientChunkResponse.
   bytes receipt_signature = 2;
   bytes receipt_signer = 3;
   uint32 receipt_round_id = 4;
   uint32 receipt_attempt = 5;
+  uint32 receipt_shard_index = 6;
 }
 
 // --- Secure Aggregation: Unmask (Phase 3) ---

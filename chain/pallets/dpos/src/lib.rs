@@ -1,4 +1,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
+// The storage/cleanup queue uses a nested bounded-vec type that is clearer
+// inline than behind an alias in this pallet.
+#![allow(clippy::type_complexity)]
 
 extern crate alloc;
 
@@ -710,16 +713,14 @@ pub mod pallet {
                 Some(last) => Delegations::<T>::iter_from_key(last),
                 None => Delegations::<T>::iter(),
             };
-            let mut examined = 0u32;
             let mut cursor: Option<T::AccountId> = None;
             let mut more = false;
             let mut doomed: Vec<(T::AccountId, Delegation<T::AccountId>)> = Vec::new();
-            for (delegator, delegation) in iter {
-                if examined >= max {
+            for (examined, (delegator, delegation)) in iter.enumerate() {
+                if examined as u32 >= max {
                     more = true;
                     break;
                 }
-                examined += 1;
                 cursor = Some(delegator.clone());
                 if &delegation.delegate_id == removed {
                     doomed.push((delegator, delegation));

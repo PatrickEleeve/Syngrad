@@ -48,7 +48,7 @@ def check_no_remote_script_pipe(path: Path, text: str) -> list[str]:
     if path.name == "security_audit.py":
         return findings
     for line_no, line in enumerate(text.splitlines(), start=1):
-        if re.search(r"\b(curl|wget)\b\s+(https?://|\S*https?://).*?\|\s*(sh|bash)\b", line):
+        if re.search(r"\b(curl|wget)\b.*?https?://\S+.*?\|\s*(sh|bash)\b", line):
             findings.append(f"{rel(path)}:{line_no}: remote script piped to shell")
     return findings
 

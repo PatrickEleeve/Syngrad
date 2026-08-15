@@ -5,6 +5,8 @@ default CI job, so these skip there and run wherever the privacy extras are
 present.
 """
 
+import math
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -42,7 +44,7 @@ def test_attach_dp_to_model_makes_training_private():
 
     eps = engine.get_epsilon(delta=1e-5)
     assert eps > 0.0
-    assert eps == eps  # finite (not NaN)
+    assert math.isfinite(eps)  # finite (not NaN)
 
 
 def test_attach_dp_to_model_fixed_sigma_path():

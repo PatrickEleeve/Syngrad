@@ -49,6 +49,7 @@ impl crate::Config for Test {
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = frame_support::traits::ConstBool<true>;
     type Currency = Balances;
+    type WeightInfo = ();
     type MinWorkerBond = ConstU128<1_000>;
     type EconomicSafetyMarginX100 = ConstU32<300>;
     type AuditProbabilityBps = ConstU16<2_500>;
@@ -267,6 +268,12 @@ fn worker_registration_fails_when_active_index_is_full() {
         );
         assert!(TaskRegistry::worker_capabilities(9).is_none());
         assert_eq!(TaskRegistry::active_workers().len(), 8);
+        // The failed registration must not strand the bond it reserved.
+        let reserved =
+            <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+                u64,
+            >>::reserved_balance_named(&crate::WORKER_RESERVE_ID, &9);
+        assert_eq!(reserved, 0);
     });
 }
 
@@ -516,6 +523,42 @@ fn create_task_rejects_invalid_crt_primes() {
 }
 
 #[test]
+fn create_task_rejects_composite_crt_primes() {
+    new_test_ext().execute_with(|| {
+        let mut params = default_task_params(1);
+        params.num_shards = 2;
+        // 77 = 7 * 11: the old admission rule accepted this, but
+        // set_public_params would later reject it and strand the task.
+        params.crt_primes = BoundedVec::try_from(vec![59u64, 77u64]).expect("crt primes");
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params, BUDGET,),
+            crate::Error::<Test>::InvalidCrtPrimes
+        );
+    });
+}
+
+#[test]
+fn create_task_rejects_degenerate_model_specs() {
+    new_test_ext().execute_with(|| {
+        let mut params = default_task_params(1);
+        params.num_shards = 2;
+        params.parameter_count = 0;
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params.clone(), BUDGET,),
+            crate::Error::<Test>::InvalidModelSpec
+        );
+
+        let mut params = default_task_params(1);
+        params.num_shards = 2;
+        params.model_hash = [0u8; 32];
+        assert_noop!(
+            TaskRegistry::create_task(RuntimeOrigin::signed(CREATOR), params, BUDGET,),
+            crate::Error::<Test>::InvalidModelSpec
+        );
+    });
+}
+
+#[test]
 fn create_task_rejects_zero_min_train_steps() {
     // LOW-14: a zero-step task trains nothing.
     new_test_ext().execute_with(|| {
@@ -709,7 +752,7 @@ fn auto_assign_does_not_wedge_when_epoch_shard_count_exceeds_per_task_cap() {
                     model_name: BoundedVec::try_from(vec![b't', index]).expect("model name"),
                     parameter_count: 100,
                     num_shards: 2,
-                    model_hash: [index; 32],
+                    model_hash: [index + 1; 32],
                     min_train_steps: 10,
                     crt_primes: BoundedVec::try_from(vec![59, 61]).expect("crt primes"),
                     verification_profile: VerificationProfile::V1Norm,

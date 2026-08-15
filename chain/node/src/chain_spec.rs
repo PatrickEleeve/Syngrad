@@ -217,6 +217,8 @@ pub fn development_config() -> Result<ChainSpec, String> {
             },
             "taskRegistry": {
                 "allowUnpricedTasks": true,
+                // Dev chains opt out of the production-safe runtime default.
+                "unbondingDelayBlocks": 0,
             },
             // Dev chain accepts the fast insecure demo RSA group so the local
             // smoke path works without minutes-long safe-prime generation.
@@ -278,6 +280,8 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
             },
             "taskRegistry": {
                 "allowUnpricedTasks": true,
+                // Dev chains opt out of the production-safe runtime default.
+                "unbondingDelayBlocks": 0,
             },
             // Local testnet accepts the fast insecure demo RSA group. Production
             // chain specs omit this (defaults to strict / false).
@@ -393,6 +397,7 @@ fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
 /// Two SURIs that derive the same AccountId would insert a duplicate DPoS
 /// candidate while `CandidateCount` still counts the vector length, and the
 /// session-keys / balances lists would contain the same account twice.
+#[cfg(test)]
 fn unique_endowment_account_count(
     sudo_seed: &str,
     validator_seeds: &[String],

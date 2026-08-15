@@ -60,7 +60,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // value, and the runtime defaults for `AllowUnpricedTasks` /
     // `AllowUnattestedFinalize` flip to strict (MED-4); `MinWorkerBond` rises
     // to keep the S8 deterrent above the reward cap (MED-3).
-    spec_version: 29,
+    // 30: task-registry transactionality + WeightInfo wiring; aggregation
+    // shard-index admission; fl-pow challenge-committee bound; production
+    // default unbonding delay.
+    spec_version: 30,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -331,6 +334,7 @@ impl pallet_task_registry::Config for Runtime {
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<false>;
     type Currency = Balances;
+    type WeightInfo = pallet_task_registry::weights::SubstrateWeight<Runtime>;
     // Worker registration bond (reserved under WORKER_RESERVE_ID, slashable).
     // MED-3: raised 1_000 -> 15_000 so the S8 expected penalty
     // P_audit * f_slash * bond = 0.25 * 0.10 * 15_000 = 375 exceeds 3x the
@@ -354,7 +358,10 @@ impl pallet_task_registry::Config for Runtime {
     type AllowUnpricedTasks = ConstBool<false>;
     // Aggregator bond backing on-chain round records (AGGREGATOR_RESERVE_ID).
     type MinAggregatorBond = ConstU128<5_000>;
-    type DefaultUnbondingDelayBlocks = ConstU64<0>;
+    // Production-safe default (matches public_testnet_config /
+    // production-genesis-patch.json). Dev/local specs and the test
+    // externalities explicitly opt back into instant unbonding.
+    type DefaultUnbondingDelayBlocks = ConstU64<201_600>;
     type MaxCheckpointCidLen = ConstU32<96>;
     // Task creators must escrow at least this reward budget (TASK_RESERVE_ID);
     // worker rewards are drawn from it, so tasks fund the rewards they emit.
@@ -563,6 +570,10 @@ impl pallet_fl_pow::Config for Runtime {
     // bootstrap fallback, and only until the pool first reaches
     // MinAuditCommitteeSize — after that the latch closes it permanently.
     type MaxAuditCommittee = ConstU32<7>;
+    // S3.3: a challenge committee must be larger than the original one.
+    // 2x the largest original committee (7), so a captured 7-member verdict
+    // needs 14 independent verifiers to overturn it.
+    type MaxChallengeCommittee = ConstU32<14>;
     type MinAuditCommitteeSize = ConstU32<7>;
     type AuditVoteDeadlineBlocks = ConstU32<200>;
     /// P2b: `m` = 3 of `k` steps re-executed per audit — 0.6% of a k=500
@@ -830,6 +841,7 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
     // finalize), so re-opt into the dev posture explicitly, mirroring what
     // `chain_spec::development_config` / `local_testnet_config` do.
     genesis.task_registry.allow_unpriced_tasks = true;
+    genesis.task_registry.unbonding_delay_blocks = 0;
     genesis.aggregation.allow_unattested_finalize = true;
     let mut ext: sp_io::TestExternalities =
         genesis.build_storage().expect("runtime storage").into();

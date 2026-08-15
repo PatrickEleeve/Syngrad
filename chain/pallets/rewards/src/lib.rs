@@ -889,20 +889,20 @@ pub mod pallet {
                                     &mut &raw[..],
                                 )
                                 .is_ok();
-                            if !already_new {
-                                if let Ok(old) = BoundedVec::<
+                            if !already_new
+                                && let Ok(old) = BoundedVec::<
                                     super::LegacySlashRecord,
                                     T::MaxSlashHistory,
                                 >::decode(
                                     &mut &raw[..]
-                                ) {
-                                    let new_val = Self::convert_legacy_slash_history(old);
-                                    new_val.using_encoded(|bytes| {
-                                        frame_support::storage::unhashed::put_raw(&next, bytes);
-                                    });
-                                    writes = writes.saturating_add(1);
-                                    rewritten = rewritten.saturating_add(1);
-                                }
+                                )
+                            {
+                                let new_val = Self::convert_legacy_slash_history(old);
+                                new_val.using_encoded(|bytes| {
+                                    frame_support::storage::unhashed::put_raw(&next, bytes);
+                                });
+                                writes = writes.saturating_add(1);
+                                rewritten = rewritten.saturating_add(1);
                             }
                         }
                         previous = next;
@@ -968,18 +968,16 @@ pub mod pallet {
             task_id: flchain_task_registry::TaskId,
         ) {
             EpochAuditFailedTasks::<T>::mutate(epoch, worker, |tasks| {
-                if !tasks.contains(&task_id) {
-                    if tasks.try_push(task_id).is_err() {
-                        EpochAuditFailedTasksOverflow::<T>::insert(epoch, worker, true);
-                        // Only IDs omitted BEFORE settlement are covered by
-                        // the overflow slash. A post-settlement new task
-                        // must still be penalised (Codex P2).
-                        if !EpochAuditFailureOverflowSlashed::<T>::get(epoch, worker) {
-                            EpochAuditOverflowedTasks::<T>::insert(
-                                (epoch, worker.clone(), task_id),
-                                true,
-                            );
-                        }
+                if !tasks.contains(&task_id) && tasks.try_push(task_id).is_err() {
+                    EpochAuditFailedTasksOverflow::<T>::insert(epoch, worker, true);
+                    // Only IDs omitted BEFORE settlement are covered by
+                    // the overflow slash. A post-settlement new task
+                    // must still be penalised (Codex P2).
+                    if !EpochAuditFailureOverflowSlashed::<T>::get(epoch, worker) {
+                        EpochAuditOverflowedTasks::<T>::insert(
+                            (epoch, worker.clone(), task_id),
+                            true,
+                        );
                     }
                 }
             });
@@ -1240,10 +1238,9 @@ pub mod pallet {
                 if EpochContributions::<T>::iter_prefix(prev_epoch)
                     .next()
                     .is_none()
+                    && Self::mark_epoch_settled(prev_epoch, limit as u32)
                 {
-                    if Self::mark_epoch_settled(prev_epoch, limit as u32) {
-                        EpochRewardPool::<T>::remove(prev_epoch);
-                    }
+                    EpochRewardPool::<T>::remove(prev_epoch);
                 }
                 Self::deposit_event(Event::EpochRewardsSettled {
                     epoch: prev_epoch,
@@ -1370,12 +1367,11 @@ pub mod pallet {
             if EpochContributions::<T>::iter_prefix(prev_epoch)
                 .next()
                 .is_none()
+                && Self::mark_epoch_settled(prev_epoch, limit as u32)
             {
-                if Self::mark_epoch_settled(prev_epoch, limit as u32) {
-                    // Drop any pool residue (e.g. funding drawn for workers that
-                    // were later slashed) — the escrow behind it is already burned.
-                    EpochRewardPool::<T>::remove(prev_epoch);
-                }
+                // Drop any pool residue (e.g. funding drawn for workers that
+                // were later slashed) — the escrow behind it is already burned.
+                EpochRewardPool::<T>::remove(prev_epoch);
             }
             Self::deposit_event(Event::EpochRewardsSettled {
                 epoch: prev_epoch,

@@ -10,14 +10,16 @@ use crate::{ShardAssignmentData, TrainingTaskData, WorkerCapabilityData};
 /// term. Values above the caps are clamped rather than rejected so a
 /// perfectly honest fast worker still gets its full ranking.
 const MAX_SCORED_BANDWIDTH_MBPS: u32 = 100_000; // 100 Gbps, beyond any NIC
-const MAX_SCORED_GPU_MEMORY_GB: u16 = 128;      // beyond any current GPU
-const MAX_SCORED_CONCURRENT_SHARDS: u16 = 128;  // beyond any real worker
+const MAX_SCORED_GPU_MEMORY_GB: u16 = 128; // beyond any current GPU
+const MAX_SCORED_CONCURRENT_SHARDS: u16 = 128; // beyond any real worker
 
 pub fn worker_score<AccountId>(worker: &WorkerCapabilityData<AccountId>) -> u128 {
     let reliability = worker.reliability_bps.min(10_000) as u128;
     let bandwidth = worker.bandwidth_mbps.min(MAX_SCORED_BANDWIDTH_MBPS) as u128;
     let gpu = worker.gpu_memory_gb.min(MAX_SCORED_GPU_MEMORY_GB) as u128;
-    let shards = worker.max_concurrent_shards.min(MAX_SCORED_CONCURRENT_SHARDS) as u128;
+    let shards = worker
+        .max_concurrent_shards
+        .min(MAX_SCORED_CONCURRENT_SHARDS) as u128;
 
     reliability.saturating_mul(1_000)
         + bandwidth.saturating_mul(50)

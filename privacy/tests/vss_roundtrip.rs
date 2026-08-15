@@ -1,8 +1,7 @@
 use flchain_privacy::{
-    ProofContext, PublicParams, ReconstructionError, VssError, commit_integer,
-    generate_mod_proof, generate_range_proof, prove_secret, prove_secret_with_context,
-    reconstruct_secret, verify_bundle, verify_bundle_with_context, verify_mod_proof,
-    verify_range_proof,
+    ProofContext, PublicParams, ReconstructionError, VssError, commit_integer, generate_mod_proof,
+    generate_range_proof, prove_secret, prove_secret_with_context, reconstruct_secret,
+    verify_bundle, verify_bundle_with_context, verify_mod_proof, verify_range_proof,
 };
 use num_bigint::BigUint;
 

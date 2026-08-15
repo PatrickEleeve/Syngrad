@@ -36,7 +36,7 @@ import hashlib
 import json
 import os
 import secrets
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 __all__ = ["AuditCommitteeVoter", "PendingVote", "audit_key", "vote_commitment"]
