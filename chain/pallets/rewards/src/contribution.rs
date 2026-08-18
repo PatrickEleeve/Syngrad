@@ -45,6 +45,28 @@ use sp_std::{vec, vec::Vec};
 /// `Config::MaxLossDeltaMilli` instead.
 pub const DEFAULT_MAX_LOSS_DELTA_MILLI: u32 = 1_000;
 
+/// Raw contribution components for one `(task, epoch, worker)`. Kept
+/// separately from [`ContributionScore`] so settlement can subtract a failed
+/// task without losing the aggregate for the worker's clean tasks.
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    TypeInfo,
+    MaxEncodedLen,
+    RuntimeDebug,
+)]
+pub struct TaskContributionScore {
+    pub total_samples: u32,
+    pub total_steps: u32,
+    pub commitment_count: u32,
+    pub shard_coverage: u32,
+    pub quality_score: u32,
+}
+
 #[derive(
     Clone,
     Eq,

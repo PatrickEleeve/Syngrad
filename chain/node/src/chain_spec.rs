@@ -209,15 +209,12 @@ pub fn development_config() -> Result<ChainSpec, String> {
                     session_keys("Alice"),
                 ],
             },
-            // MED-4: the runtime now defaults these security flags to the
-            // STRICT production values, so dev/local specs must explicitly
-            // opt back into the permissive dev posture.
+            // Dev/local genesis opts back into the permissive dev posture.
             "aggregation": {
                 "allowUnattestedFinalize": true,
             },
             "taskRegistry": {
                 "allowUnpricedTasks": true,
-                // Dev chains opt out of the production-safe runtime default.
                 "unbondingDelayBlocks": 0,
             },
             // Dev chain accepts the fast insecure demo RSA group so the local
@@ -272,15 +269,12 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
                     session_keys("Charlie"),
                 ],
             },
-            // MED-4: the runtime now defaults these security flags to the
-            // STRICT production values, so dev/local specs must explicitly
-            // opt back into the permissive dev posture.
+            // Dev/local genesis opts back into the permissive dev posture.
             "aggregation": {
                 "allowUnattestedFinalize": true,
             },
             "taskRegistry": {
                 "allowUnpricedTasks": true,
-                // Dev chains opt out of the production-safe runtime default.
                 "unbondingDelayBlocks": 0,
             },
             // Local testnet accepts the fast insecure demo RSA group. Production
@@ -428,22 +422,15 @@ fn reject_duplicate_validator_accounts(seeds: &[String]) -> Result<(), String> {
 /// no unattested finalize, explicit on-chain DP budget) plus operator-supplied
 /// sudo/validator keys and bootnodes + telemetry from the environment.
 ///
-/// HIGH-1: unlike the dev/local specs, this builder REFUSES the well-known dev
-/// seeds. The deployer must supply the sudo and validator keys via
-/// `FLCHAIN_TESTNET_SUDO_SEED` / `FLCHAIN_TESTNET_VALIDATOR_SEEDS` (real
-/// SURIs/mnemonics), so a `ChainType::Live` genesis can never be built from
-/// public private keys. The production security flags here match
-/// `chain/specs/production-genesis-patch.json` and are enforced by
-/// `scripts/check_prod_spec.py`.
+/// Public testnet builder: live genesis requires deployer-supplied keys, never
+/// the well-known dev seeds.
 pub fn public_testnet_config() -> Result<ChainSpec, String> {
     let (sudo_seed, validator_seeds) = public_testnet_authorities()?;
 
     // Endow the sudo account and every validator; the DPoS candidate set is
     // the validator set itself (stake/reputation descend like the old dev
     // template, without hardcoding a fixed validator count).
-    // Sudo may also be a validator (the old Alice-as-both template); endow
-    // each derived account only once or pallet_balances rejects genesis
-    // (Codex P2).
+    // Endow each derived account only once.
     const ENDOWMENT: u128 = 1_000_000_000_000_000u128;
     let mut endowed_accounts = std::collections::BTreeSet::new();
     let mut balances = Vec::new();
@@ -493,9 +480,7 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
             // nonzero on-chain DP budget ceiling.
             "flPow": {
                 "allowInsecureDemoParams": false,
-                // MED-2: raised from the 100000 runtime default (one default
-                // sigma=0.8 / 50-step round) to ~3 default rounds, still
-                // enforcing exhaustion thereafter.
+                // ~3 default DP rounds before exhaustion.
                 "dpBudgetLimitMilli": 300_000,
                 // P2a (docs/FLPOW_SECURITY.md S1): commitments MUST carry the
                 // Proof of Training Transcript binding. Without it a

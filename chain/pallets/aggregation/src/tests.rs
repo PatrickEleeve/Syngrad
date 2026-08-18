@@ -45,6 +45,7 @@ impl pallet_task_registry::Config for Test {
     type MaxAssignmentsPerTask = ConstU32<8>;
     type MaxActiveTasks = ConstU32<8>;
     type EpochProvider = ConstU32<0>;
+    type TaskEpochObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
@@ -143,7 +144,7 @@ std::thread_local! {
     static V2_COMMITMENTS: std::cell::RefCell<
         Vec<(u64, u32, crate::V2CommitmentInfo<u64>)>,
     > = const { std::cell::RefCell::new(Vec::new()) };
-    static SKETCH_VERIFIED: std::cell::RefCell<Vec<(u32, u64)>> =
+    static SKETCH_VERIFIED: std::cell::RefCell<Vec<(u64, u32, u64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -162,8 +163,8 @@ impl crate::V2CommitmentProvider<u64> for MockCommitments {
 
 pub struct MockSketchStatus;
 impl crate::SketchStatusNotifier<u64> for MockSketchStatus {
-    fn note_sketch_verified(epoch: u32, worker: &u64) {
-        SKETCH_VERIFIED.with(|cell| cell.borrow_mut().push((epoch, *worker)));
+    fn note_sketch_verified(task_id: u64, epoch: u32, worker: &u64) {
+        SKETCH_VERIFIED.with(|cell| cell.borrow_mut().push((task_id, epoch, *worker)));
     }
 }
 
@@ -203,7 +204,7 @@ fn ensure_legacy_commitment(task_id: u64, shard: u16) {
     }
 }
 
-fn sketch_verified_log() -> Vec<(u32, u64)> {
+fn sketch_verified_log() -> Vec<(u64, u32, u64)> {
     SKETCH_VERIFIED.with(|cell| cell.borrow().clone())
 }
 
@@ -1797,12 +1798,17 @@ fn v21_openings_flow_verifies_and_reports_status() {
             Aggregation::rounds(task, 0).unwrap().phase,
             RoundPhase::Attesting
         );
-        // On-chain sketch verification reported Verified for both workers.
-        assert_eq!(sketch_verified_log(), vec![(epoch, 1), (epoch, 2)]);
+        // Proposing is not final: the rewards latch must not be written yet.
+        assert!(sketch_verified_log().is_empty());
         assert_ok!(Aggregation::finalize_unattested(
             RuntimeOrigin::signed(ANYONE),
             task
         ));
+        // Verified is reported only for the attempt that actually finalized.
+        assert_eq!(
+            sketch_verified_log(),
+            vec![(task, epoch, 1), (task, epoch, 2)]
+        );
     });
 }
 
@@ -2015,7 +2021,7 @@ fn v21_close_openings_enforces_participant_coverage() {
             b"bafy-checkpoint".to_vec(),
             [4u8; 32],
         ));
-        assert_eq!(sketch_verified_log(), vec![(epoch, 1)]);
+        assert!(sketch_verified_log().is_empty());
     });
 }
 
@@ -2168,7 +2174,7 @@ fn v21_sketch_mismatch_challenges_attempt_and_recovers() {
             Aggregation::rounds(task, 0).unwrap().phase,
             RoundPhase::Attesting
         );
-        assert_eq!(sketch_verified_log(), vec![(epoch, 1)]);
+        assert!(sketch_verified_log().is_empty());
     });
 }
 

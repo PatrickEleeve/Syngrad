@@ -52,6 +52,7 @@ impl pallet_task_registry::Config for Test {
     type MaxAssignmentsPerTask = ConstU32<64>;
     type MaxActiveTasks = ConstU32<64>;
     type EpochProvider = ConstU32<0>;
+    type TaskEpochObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
@@ -479,7 +480,7 @@ fn observer_counts_audit_passes_and_failures() {
 
         assert_eq!(Rewards::epoch_audit_stats(1, 7), (2, 1));
         // The hard exclusion gate still fires on any failure.
-        assert!(Rewards::epoch_audit_failures(1, 7));
+        assert!(Rewards::epoch_audit_failures((task, 1, 7)));
     });
 }
 
@@ -705,7 +706,7 @@ fn late_audit_of_a_settled_task_does_not_flag_a_live_sibling() {
         note_commitment(task_b, 1, 7, 0, 256, 90, false);
         <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
         assert_eq!(Rewards::slash_count(7), 1);
-        assert!(!Rewards::epoch_audit_failures(1, 7));
+        assert!(!Rewards::epoch_audit_failures((task_b, 1, 7)));
         let after_a_penalty = Rewards::reward_balances(7);
         assert!(after_a_penalty < paid_after_a);
 
@@ -736,7 +737,8 @@ fn late_already_penalized_audit_does_not_poison_a_later_task() {
         <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
         <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_a, 1, &7, false);
         assert_eq!(Rewards::slash_count(7), 1);
-        assert!(!Rewards::epoch_audit_failures(1, 7));
+        assert!(!Rewards::epoch_audit_failures((task_a, 1, 7)));
+        assert!(!Rewards::epoch_audit_failures((task_b, 1, 7)));
 
         note_commitment(task_b, 1, 7, 0, 256, 90, false);
         assert_ok!(Rewards::settle_epoch_rewards_batch(
@@ -1146,11 +1148,12 @@ fn legacy_sketch_report_cannot_clobber_chain_verified_status() {
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 10, 0, 256, 90, true);
         mark_round_finalized(task, 1);
-        Rewards::note_epoch_sketch_verified(1, &10);
+        Rewards::note_epoch_sketch_verified(task, 1, &10);
 
         assert_noop!(
             Rewards::record_epoch_sketch_status(
                 RuntimeOrigin::signed(AGGREGATOR),
+                task,
                 1,
                 10,
                 SketchVerificationStatus::SketchMismatch,
@@ -1158,13 +1161,14 @@ fn legacy_sketch_report_cannot_clobber_chain_verified_status() {
             crate::Error::<Test>::SketchStatusChainVerified,
         );
         assert_eq!(
-            Rewards::epoch_sketch_status(1, 10),
+            Rewards::epoch_sketch_status((task, 1, 10)),
             Some(SketchVerificationStatus::Verified)
         );
 
         // Legacy V2.0 workers (no chain verification) stay reportable.
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(AGGREGATOR),
+            task,
             1,
             20,
             SketchVerificationStatus::SketchMismatch,
@@ -1183,8 +1187,8 @@ fn settlement_reads_round_loss_from_provider() {
         note_commitment(task_b, 1, 20, 0, 256, 90, true);
         mark_round_finalized(task_a, 1);
         mark_round_finalized(task_b, 1);
-        Rewards::note_epoch_sketch_verified(1, &10);
-        Rewards::note_epoch_sketch_verified(1, &20);
+        Rewards::note_epoch_sketch_verified(task_a, 1, &10);
+        Rewards::note_epoch_sketch_verified(task_b, 1, &20);
         // Task A's round improved validation loss; task B unreported.
         set_round_loss(task_a, 1, 800);
 
@@ -1202,6 +1206,73 @@ fn settlement_reads_round_loss_from_provider() {
             Rewards::reward_balances(10),
             Rewards::reward_balances(20)
         );
+    });
+}
+
+#[test]
+fn sketch_status_is_per_task_and_clean_task_still_settles() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        let task_a = create_funded_task(100_000);
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_a, 1, 7, 0, 256, 90, true);
+        note_commitment(task_b, 1, 7, 0, 256, 90, true);
+        mark_round_finalized(task_a, 1);
+        mark_round_finalized(task_b, 1);
+
+        // Only task A opened and verified on chain. Task B must fail on its
+        // own key and cannot inherit A's Verified latch.
+        Rewards::note_epoch_sketch_verified(task_a, 1, &7);
+        assert_eq!(
+            Rewards::epoch_sketch_status((task_a, 1, 7)),
+            Some(SketchVerificationStatus::Verified),
+        );
+        assert!(Rewards::epoch_sketch_status((task_b, 1, 7)).is_none());
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(
+            Rewards::slash_history(7)[0].reason,
+            SlashReason::MissingSketchOpening,
+        );
+        // The slash applies to the account, but task A's clean contribution
+        // is still paid on top of the post-slash balance.
+        assert!(Rewards::reward_balances(7) > 9_000);
+    });
+}
+
+#[test]
+fn audit_failure_is_per_task_and_clean_sibling_task_still_settles() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        let task_a = create_funded_task(100_000);
+        let task_b = create_funded_task(100_000);
+        note_commitment(task_a, 1, 7, 0, 256, 90, false);
+        note_commitment(task_b, 1, 7, 0, 256, 90, false);
+
+        <Rewards as FlPowObserver<u64>>::on_audit_resolved(task_b, 1, &7, false);
+        assert!(!Rewards::epoch_audit_failures((task_a, 1, 7)));
+        assert!(Rewards::epoch_audit_failures((task_b, 1, 7)));
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+
+        assert_eq!(Rewards::slash_count(7), 1);
+        assert_eq!(
+            Rewards::slash_history(7)[0].reason,
+            SlashReason::AuditFailure,
+        );
+        // Task A was not failed by task B's verdict and still receives its
+        // clean share after the account-level audit slash.
+        assert!(Rewards::reward_balances(7) > 9_000);
     });
 }
 
@@ -1495,6 +1566,7 @@ fn settle_epoch_rewards_v2_verified_sketch_contributor() {
         assert_noop!(
             Rewards::record_epoch_sketch_status(
                 RuntimeOrigin::signed(11),
+                task,
                 1,
                 7,
                 SketchVerificationStatus::Verified,
@@ -1503,6 +1575,7 @@ fn settle_epoch_rewards_v2_verified_sketch_contributor() {
         );
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(9),
+            task,
             1,
             7,
             SketchVerificationStatus::Verified,
@@ -1517,7 +1590,7 @@ fn settle_epoch_rewards_v2_verified_sketch_contributor() {
         assert!(Rewards::reward_balances(7) > 0);
         assert_eq!(Rewards::slash_count(7), 0);
         assert!(Rewards::epoch_sketch_tasks(1, 7).is_empty());
-        assert!(Rewards::epoch_sketch_status(1, 7).is_none());
+        assert!(Rewards::epoch_sketch_status((task, 1, 7)).is_none());
     });
 }
 
@@ -1539,6 +1612,7 @@ fn settle_epoch_slashes_v2_contribution_when_round_not_finalized() {
         ));
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(9),
+            task,
             1,
             7,
             SketchVerificationStatus::Verified,
@@ -1604,6 +1678,7 @@ fn settle_epoch_slashes_v2_sketch_mismatch() {
         ));
         assert_ok!(Rewards::record_epoch_sketch_status(
             RuntimeOrigin::signed(9),
+            task,
             1,
             7,
             SketchVerificationStatus::SketchMismatch,
@@ -1811,11 +1886,11 @@ fn note_epoch_sketch_verified_settles_v21_contributor_without_aggregator_report(
         note_commitment(task, 1, 7, 0, 256, 90, true);
         mark_round_finalized(task, 1);
 
-        Rewards::note_epoch_sketch_verified(1, &7);
+        Rewards::note_epoch_sketch_verified(task, 1, &7);
         // Idempotent: a second report is a no-op.
-        Rewards::note_epoch_sketch_verified(1, &7);
+        Rewards::note_epoch_sketch_verified(task, 1, &7);
         assert_eq!(
-            Rewards::epoch_sketch_status(1, 7),
+            Rewards::epoch_sketch_status((task, 1, 7)),
             Some(SketchVerificationStatus::Verified),
         );
 

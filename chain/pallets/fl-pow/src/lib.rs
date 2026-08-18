@@ -716,10 +716,12 @@ pub mod pallet {
     >;
 
     #[pallet::storage]
-    pub type EpochSubmissionRange<T: Config> = StorageMap<
+    pub type EpochSubmissionRange<T: Config> = StorageDoubleMap<
         _,
         Blake2_128Concat,
-        u32,        // epoch
+        flchain_task_registry::TaskId,
+        Blake2_128Concat,
+        u32,        // task training epoch
         (u64, u64), // (min_block, max_block)
         OptionQuery,
     >;
@@ -902,7 +904,7 @@ pub mod pallet {
             shard_index: u16,
             revealed: u32,
         },
-        /// Spec 23: a VRF-selected audit could NOT be scheduled because the
+        /// Invariant: a VRF-selected audit could NOT be scheduled because the
         /// task's pending-audit buffer is full. The audit will not run —
         /// operators must drain the buffer (resolve pending audits) or the
         /// task's effective audit rate silently drops toward zero.
@@ -1073,7 +1075,7 @@ pub mod pallet {
         /// derives step indices modulo k, so an absurd k dilutes the audited
         /// fraction to nothing.
         ExcessiveSteps,
-        /// Spec 23: the submitter holds a (persistent) task assignment but is
+        /// Invariant: the submitter holds a (persistent) task assignment but is
         /// no longer a REGISTERED worker — `deregister_worker` dropped its
         /// capabilities and the unbonding path releases its bond, so it has
         /// no stake left to slash. Re-register to keep submitting.
@@ -1168,7 +1170,7 @@ pub mod pallet {
             // plausible gradient norm. The exact no-baseline sentinel is the
             // one exception: bootstrap / first-round workers use it so the
             // verifier falls back to the absolute bound and forces an audit
-            // (Codex P2). Reject every other value in the sentinel range.
+            // Reject every other value in the sentinel range.
             ensure!(
                 std_norm_quantized < MAX_WORKER_STD_QUANTIZED
                     || std_norm_quantized == NO_BASELINE_STD_SENTINEL,
@@ -1189,13 +1191,7 @@ pub mod pallet {
 
         #[pallet::call_index(2)]
         #[pallet::weight(<T as Config>::WeightInfo::submit_commitment())]
-        // HIGH-1: this dispatchable mutates CohortState and then performs three
-        // fallible bounded-vec pushes (PendingAudits, PendingAuditSelections,
-        // VerifiedCommitments). Without a transaction, an Err from a later push
-        // would leave the earlier writes behind — phantom audits / a recorded
-        // norm for a submission that did not actually verify, which could
-        // enable an unfair slash. `#[frame_support::transactional]` rolls all
-        // of it back.
+        // Transactional: all submission side-effects commit or roll back together.
         #[frame_support::transactional]
         pub fn submit_commitment(
             origin: OriginFor<T>,
@@ -1253,17 +1249,8 @@ pub mod pallet {
             let submission_block =
                 frame_system::Pallet::<T>::block_number().saturated_into::<u64>();
 
-            // MED-4 / VRF freshness: the audit VRF proof is bound to THIS
-            // block's parent hash + block number, which the worker cannot know
-            // when it signs the proof. The worker must therefore sign against
-            // the most recent hash it has seen (the just-finalized parent) and
-            // have its transaction included in the very next block; if the tx
-            // lands in a later block the parent hash differs, the proof fails
-            // verification, and the worker must RETRY with the new context.
-            // This cannot be safely relaxed to "current or previous adjacent
-            // block": accepting a stale context would let a worker choose
-            // between a small set of audit scores (grinding the ≤AuditProbability
-            // selection), so the freshness requirement is load-bearing.
+            // Invariant: the VRF proof binds the submission to the parent block
+            // hash, so stale proofs fail verification and must be retried.
             let parent_hash = frame_system::Pallet::<T>::parent_hash();
             let hash_bytes = parent_hash.as_ref();
             let submission_context_hash =
@@ -1296,13 +1283,8 @@ pub mod pallet {
                     commitment.dp_sigma_quantized,
                     commitment.num_steps,
                 );
-                // MED-5: `u64::MAX` is the infinite-spend sentinel returned for
-                // a ZERO sigma. Even an unbounded ceiling (`u64::MAX`) would
-                // otherwise accept the noiseless submission, because
-                // `spent.saturating_add(u64::MAX) == u64::MAX` passes the
-                // `<= limit` test exactly at the boundary. Reject the sentinel
-                // outright: any sigma that makes the DP estimate infinite is a
-                // budget violation, whatever the configured limit.
+                // Invariant: reject the u64::MAX sentinel so an infinite DP
+                // spend can never pass the budget comparison.
                 ensure!(
                     round_epsilon_milli != u64::MAX,
                     Error::<T>::DpBudgetExhausted
@@ -1351,31 +1333,18 @@ pub mod pallet {
                 },
             );
 
-            // A worker without a calibrated baseline is forced into the audit
-            // set immediately rather than passed through on trust.
+            // Force/cohort audits use the same best-effort scheduling path as
+            // the VRF audit: a full PendingAudits buffer drops the audit with
+            // an event, it does not reject an otherwise valid commitment.
             if outcome.should_audit || cohort_flag {
-                PendingAudits::<T>::try_mutate(commitment.task_id, |entries| {
-                    entries
-                        .try_push(AuditRequestOf::<T> {
-                            worker: who.clone(),
-                            task_id: commitment.task_id,
-                            epoch: commitment.epoch,
-                            shard_index: commitment.shard_index,
-                            audit_score_parts: 0,
-                            requested_at: submission_block,
-                        })
-                        .map_err(|_| Error::<T>::TooManyPendingAudits)
-                })?;
-                // The forced entry is a real scheduled audit — emit the same
-                // event the VRF path does, or event-driven tooling never
-                // learns the audit exists (it sat in PendingAudits with
-                // CommitmentVerified reporting should_audit: false).
-                Self::deposit_event(Event::AuditScheduled {
-                    task_id: commitment.task_id,
-                    worker: who.clone(),
-                    epoch: commitment.epoch,
-                    shard_index: commitment.shard_index,
-                });
+                Self::schedule_audit(
+                    commitment.task_id,
+                    &who,
+                    commitment.epoch,
+                    commitment.shard_index,
+                    0,
+                    submission_block,
+                );
             }
 
             let delay = T::AuditEntropyDelayBlocks::get().max(1) as u64;
@@ -1428,7 +1397,7 @@ pub mod pallet {
                 });
             }
 
-            EpochSubmissionRange::<T>::mutate(commitment.epoch, |range| {
+            EpochSubmissionRange::<T>::mutate(commitment.task_id, commitment.epoch, |range| {
                 let (min_b, max_b) = range.unwrap_or((submission_block, submission_block));
                 *range = Some((min_b.min(submission_block), max_b.max(submission_block)));
             });
@@ -1452,10 +1421,9 @@ pub mod pallet {
             Self::deposit_event(Event::CommitmentVerified {
                 task_id: commitment.task_id,
                 worker: who,
-                // Report what actually happened: a forced (no-baseline) audit
-                // was hardcoded to `false` here, so the event contradicted
-                // the PendingAudits entry it had just written.
-                should_audit: outcome.should_audit,
+                // Invariant: the event reports every scheduled audit (forced,
+                // cohort-flagged, or VRF), not just `outcome.should_audit`.
+                should_audit: outcome.should_audit || cohort_flag,
                 audit_score_parts: 0,
             });
             Ok(())
@@ -1522,11 +1490,7 @@ pub mod pallet {
         /// notified. Root cannot forge an audit outcome.
         #[pallet::call_index(4)]
         #[pallet::weight(<T as Config>::WeightInfo::resolve_audit())]
-        // HIGH-1: clears the live vote map BEFORE the fallible `finalize_audit`
-        // runs. If finalize_audit errors (e.g. the pending audit was already
-        // resolved, or the audit-result buffer is full) the cleared votes would
-        // be lost with no verdict recorded. Transactional rollback keeps the
-        // audit resumable.
+        // Invariant: live vote state and finalize_audit roll back atomically.
         #[frame_support::transactional]
         pub fn vote_audit(
             origin: OriginFor<T>,
@@ -1966,11 +1930,7 @@ pub mod pallet {
 
         #[pallet::call_index(10)]
         #[pallet::weight(<T as Config>::WeightInfo::resolve_audit())]
-        // HIGH-1: slashes non-revealers and clears the live vote/committee
-        // maps BEFORE the fallible `finalize_audit`. Transactional rollback
-        // ensures a finalize_audit error (pending audit already resolved, or a
-        // full audit-results buffer) does not strand the cleared state or the
-        // already-applied slashes.
+        // Invariant: slashes and vote-state cleanup roll back atomically.
         #[frame_support::transactional]
         pub fn close_audit_vote(
             origin: OriginFor<T>,
@@ -2247,25 +2207,16 @@ pub mod pallet {
                 .collect()
         }
 
-        fn epoch_round_time_ms(epoch: u32) -> Option<u64> {
-            let (min_block, max_block) = EpochSubmissionRange::<T>::get(epoch)?;
+        fn epoch_round_time_ms(task_id: flchain_task_registry::TaskId, epoch: u32) -> Option<u64> {
+            let (min_block, max_block) = EpochSubmissionRange::<T>::get(task_id, epoch)?;
             let span_blocks = max_block.saturating_sub(min_block).saturating_add(1);
             let observed = span_blocks.saturating_mul(T::BlockTimeMs::get());
             let target = T::TargetRoundTimeMs::get();
             if target == 0 {
                 return Some(observed);
             }
-            // HIGH-2: `EpochSubmissionRange` spans the FIRST to LAST submission
-            // of an epoch, so a single worker (or a sybil cluster) that submits
-            // at the epoch's very first and very last blocks can stretch the
-            // measured span far beyond the real training time — and since a
-            // round almost always spans more than the 30s target, the unclamped
-            // value would sit at the floor of the difficulty range in practice.
-            // Clamp the observed span to within the same order of magnitude as
-            // the target so difficulty reacts to genuine round-time signal, not
-            // to how wide a submission window an adversary can create. The
-            // ±25% per-epoch clamp in `adjust_difficulty` still governs the
-            // single-step move; this bounds how far an extreme span can push k.
+            // Invariant: clamp the first-to-last submission span to the target
+            // order of magnitude so difficulty tracks round time, not window width.
             let min_actual = (target / 2).max(1);
             let max_actual = target.saturating_mul(2).max(1);
             Some(observed.clamp(min_actual, max_actual))
@@ -2324,16 +2275,8 @@ pub mod pallet {
                         selection.submitted_at,
                     );
                 }
-                // P1: every PENDING audit for this submission gets its
-                // committee drawn in the SAME pass — including a FORCED
-                // (no-baseline) audit that the VRF did not also select, which
-                // was queued back at submission time and would otherwise
-                // never acquire one.
-                //
-                // Drawing here rather than lazily at the first vote means the
-                // delayed beacon picks the committee, never a voter, and it
-                // closes the window in which a forced audit could resolve
-                // before its committee existed.
+                // Every pending audit for this submission gets a pinned beacon
+                // and a committee in the same resolution pass.
                 let pending = PendingAudits::<T>::get(selection.task_id)
                     .iter()
                     .any(|entry| {
@@ -2342,18 +2285,17 @@ pub mod pallet {
                             && entry.shard_index == selection.shard_index
                     });
                 if pending {
-                    // P2b: pin the delayed beacon BEFORE the committee is
-                    // drawn, so the step indices exist for every audit that
-                    // acquires one. `AuditEntropy` keeps moving, so a
-                    // verifier recomputing this later would derive different
-                    // steps than the worker revealed against.
                     let key = super::audit_key(
                         selection.task_id,
                         &selection.worker,
                         selection.epoch,
                         selection.shard_index,
                     );
-                    AuditBeacons::<T>::insert(key, (audit_output, selection.num_leaves));
+                    // A cohort sweep may already have pinned its own entropy;
+                    // once a beacon is pinned it is immutable for this audit.
+                    if !AuditBeacons::<T>::contains_key(key) {
+                        AuditBeacons::<T>::insert(key, (audit_output, selection.num_leaves));
+                    }
                     Self::draw_audit_committee(
                         selection.task_id,
                         &selection.worker,
@@ -2364,35 +2306,22 @@ pub mod pallet {
             }
         }
 
-        /// S4: sweep every `(task, shard)` cohort of a finished epoch, then
-        /// drain the epoch's index.
-        ///
-        /// Draining is not just hygiene: `CohortState` is keyed by epoch, so
-        /// without it the map grows without bound for the life of the chain.
-        pub fn sweep_all_cohorts(epoch: u32) {
-            let keys: Vec<(flchain_task_registry::TaskId, u16)> = CohortState::<T>::iter_keys()
-                .filter(|(_, key_epoch, _)| *key_epoch == epoch)
-                .map(|(task_id, _, shard_index)| (task_id, shard_index))
+        /// S4: sweep every shard cohort of one task's finished training epoch,
+        /// then drain that `(task, epoch)` cohort index.
+        pub fn sweep_task_cohorts(task_id: flchain_task_registry::TaskId, epoch: u32) {
+            let keys: Vec<u16> = CohortState::<T>::iter_prefix((task_id,))
+                .filter(|((key_epoch, _), _)| *key_epoch == epoch)
+                .map(|((_, shard_index), _)| shard_index)
                 .collect();
-            for (task_id, shard_index) in keys {
+            for shard_index in keys {
                 Self::sweep_cohort_anomalies(task_id, epoch, shard_index);
                 CohortState::<T>::remove((task_id, epoch, shard_index));
             }
         }
 
-        /// S4: re-score a COMPLETE cohort and flag anyone the submit-time
-        /// check could not have caught.
-        ///
-        /// This exists because the submit-time check is inherently
-        /// order-dependent: the first `MinCohortSize` submitters of a shard
-        /// see too few peers to be scored, so an adversary that submits
-        /// early escapes it entirely. Running once over the finished cohort
-        /// closes that, and is the only reason the submit-time check is
-        /// sound to deploy at all.
-        ///
-        /// Still flag-only. Audits are scheduled best-effort — a full buffer
-        /// drops the request with an event rather than aborting, since this
-        /// runs in a hook where there is no caller to return an error to.
+        /// S4: re-score one complete cohort and flag anyone the submit-time
+        /// check could not have caught. Scheduled cohort audits are pinned and
+        /// given a committee immediately, like every other pending audit.
         pub fn sweep_cohort_anomalies(
             task_id: flchain_task_registry::TaskId,
             epoch: u32,
@@ -2415,6 +2344,7 @@ pub mod pallet {
                     continue;
                 }
                 if Self::schedule_audit(task_id, worker, epoch, shard_index, 0, block) {
+                    Self::pin_cohort_audit(task_id, worker, epoch, shard_index);
                     flagged = flagged.saturating_add(1);
                 }
             }
@@ -2428,6 +2358,32 @@ pub mod pallet {
                 });
             }
             flagged
+        }
+
+        /// Pin audit entropy and draw the committee for a cohort-scheduled
+        /// audit. The sweep has no VRF selection to reuse, so the current
+        /// audit entropy is the pinning beacon.
+        fn pin_cohort_audit(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) {
+            let key = super::audit_key(task_id, worker, epoch, shard_index);
+            if !AuditBeacons::<T>::contains_key(key) {
+                let num_leaves = VerifiedCommitments::<T>::get(task_id)
+                    .iter()
+                    .find(|commitment| {
+                        &commitment.worker == worker
+                            && commitment.epoch == epoch
+                            && commitment.shard_index == shard_index
+                    })
+                    .and_then(|commitment| commitment.transcript_meta)
+                    .map(|meta| meta.num_leaves)
+                    .unwrap_or(0);
+                AuditBeacons::<T>::insert(key, (Self::audit_entropy(), num_leaves));
+            }
+            Self::draw_audit_committee(task_id, worker, epoch, shard_index);
         }
 
         /// P2b: the transcript step indices this audit probes, or `None` if
@@ -2724,14 +2680,15 @@ pub mod pallet {
             pushed
         }
 
-        pub(crate) fn adjust_epoch_difficulty(epoch: u32) {
-            let Some(observed_round_time_ms) = Self::epoch_round_time_ms(epoch) else {
+        pub(crate) fn adjust_task_epoch_difficulty(
+            task_id: flchain_task_registry::TaskId,
+            epoch: u32,
+        ) {
+            let Some(observed_round_time_ms) = Self::epoch_round_time_ms(task_id, epoch) else {
                 return;
             };
-            // The per-epoch submission range has now been consumed; clear it so
-            // EpochSubmissionRange does not grow without bound over the chain's
-            // lifetime.
-            EpochSubmissionRange::<T>::remove(epoch);
+            // The finished task epoch's submission range has been consumed.
+            EpochSubmissionRange::<T>::remove(task_id, epoch);
 
             let previous_k = CurrentDifficultyK::<T>::get().max(T::MinTrainSteps::get());
             let new_k = super::adjust_difficulty(
@@ -2757,17 +2714,22 @@ pub mod pallet {
     }
 }
 
-impl<T: pallet::Config> flchain_dpos::EpochObserver for pallet::Pallet<T> {
-    fn on_new_epoch(epoch: u32) {
-        let prev_epoch = epoch.saturating_sub(1);
-        if prev_epoch == 0 {
+/// Difficulty and S4 cohort sweeps run when a TASK training epoch advances,
+/// keyed by `(task, finished_epoch, shard)` — never on the DPoS session
+/// index, which is unrelated to `commitment.epoch`.
+impl<T: pallet::Config> flchain_task_registry::TaskEpochObserver for pallet::Pallet<T> {
+    fn on_task_epoch_advanced(task_id: flchain_task_registry::TaskId, finished_epoch: u32) {
+        if finished_epoch == 0 {
             return;
         }
-        pallet::Pallet::<T>::adjust_epoch_difficulty(prev_epoch);
-        // S4: the epoch that just ended has a COMPLETE cohort, so sweep it
-        // for the outliers the submit-time check structurally could not
-        // catch — the first few submitters of each shard, who saw too small
-        // a cohort to be scored.
-        pallet::Pallet::<T>::sweep_all_cohorts(prev_epoch);
+        pallet::Pallet::<T>::adjust_task_epoch_difficulty(task_id, finished_epoch);
+        pallet::Pallet::<T>::sweep_task_cohorts(task_id, finished_epoch);
+    }
+}
+
+impl<T: pallet::Config> flchain_dpos::EpochObserver for pallet::Pallet<T> {
+    fn on_new_epoch(_epoch: u32) {
+        // DPoS epochs are session indices; fl-pow maintenance is task-epoch
+        // driven via `TaskEpochObserver`.
     }
 }

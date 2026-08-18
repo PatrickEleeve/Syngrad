@@ -24,7 +24,6 @@ use crate::{
     VectorCommitmentMetaData, VerificationContext, VerificationError, VrfOutputData, WorkerRecord,
     adjust_difficulty, construct_vrf_input, derive_vrf_output, encode_vrf_proof, verify_commitment,
 };
-use flchain_dpos::EpochObserver;
 use sp_core::{
     Pair,
     crypto::{VrfPublic, VrfSecret},
@@ -67,6 +66,7 @@ impl flchain_task_registry::Config for Test {
     type MaxAssignmentsPerTask = ConstU32<64>;
     type MaxActiveTasks = ConstU32<64>;
     type EpochProvider = ConstU32<0>;
+    type TaskEpochObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
@@ -1286,11 +1286,12 @@ fn epoch_transition_updates_current_difficulty() {
             RuntimeOrigin::signed(1),
             commitment,
         ));
-        assert_eq!(EpochSubmissionRange::<Test>::get(1), Some((1, 4)));
+        assert_eq!(EpochSubmissionRange::<Test>::get(0, 1), Some((1, 4)));
 
-        <FlPow as EpochObserver>::on_new_epoch(2);
+        assert_ok!(TaskRegistry::advance_task_epoch_unchecked(0));
+        <FlPow as flchain_task_registry::TaskEpochObserver>::on_task_epoch_advanced(0, 1);
         // With blocks 1..4, span = 4, round time = 4 * 3000 = 12000, which the
-        // HIGH-2 anti-manipulation clamp lifts to the target/2 floor (15000).
+        // anti-manipulation clamp lifts to the target/2 floor (15000).
         // new_k = 50 * 30000 / 15000 = 100, clamped to 62 via +25%.
         assert_eq!(FlPow::current_difficulty_k(), 62);
     });
@@ -2729,6 +2730,10 @@ fn the_deferred_sweep_catches_the_early_submitter_the_live_check_cannot() {
             record.event,
             RuntimeEvent::FlPow(crate::Event::CohortAnomaliesFlagged { flagged: 1, .. })
         )));
+        // Sweep-scheduled audits are immediately pinnable and votable.
+        let key = crate::audit_key(TASK, &1u64, 1, 0);
+        assert!(FlPow::audit_beacon(key).is_some());
+        assert!(FlPow::audit_vote_deadline(key).is_some());
     });
 }
 
@@ -2762,10 +2767,10 @@ fn sweeping_an_epoch_drains_its_cohort_index() {
             entries.try_push((1u64, 1_000u128)).unwrap();
         });
 
-        FlPow::sweep_all_cohorts(1);
+        FlPow::sweep_task_cohorts(0, 1);
         assert!(
             FlPow::cohort_norms((0u64, 1u32, 0u16)).is_empty(),
-            "the swept epoch must be drained",
+            "the swept task epoch must be drained",
         );
         assert_eq!(
             FlPow::cohort_norms((0u64, 2u32, 0u16)).len(),

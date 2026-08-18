@@ -336,7 +336,7 @@ reimplementations must match byte-for-byte.
 | 0 | `fund_account(who, amount)` | Root (testnet faucet tooling) |
 | 3 | `slash_account(who, reason, epoch)` | Root (governance emergency) |
 | 7 | `settle_epoch_rewards_batch(epoch, max_recipients)` | any signed / Root |
-| 9 | `record_epoch_sketch_status(epoch, worker, status)` | bonded aggregator. **DEPRECATED since spec 12 for V2.1 rounds**: the chain verifies openings + aggregate sketch directly and writes `Verified` itself (`Rewards::note_epoch_sketch_verified` via the `SketchStatusNotifier` runtime adapter). Kept ONLY for legacy V2.0 tasks (commitments without `vector_meta`); removed together with V2.0 support |
+| 9 | `record_epoch_sketch_status(task_id, epoch, worker, status)` | bonded aggregator. **DEPRECATED since spec 12 for V2.1 rounds**: the chain verifies openings + aggregate sketch directly and writes `Verified` itself (`Rewards::note_epoch_sketch_verified` via the `SketchStatusNotifier` runtime adapter). Kept ONLY for legacy V2.0 tasks (commitments without `vector_meta`); removed together with V2.0 support |
 | — | indices 1, 2, 4, 5, 6, 8 removed in spec 9 (Root reward/contribution injection paths) |
 
 Round-finalized settlement gate (spec 11 follow-up, no extrinsic change):
@@ -387,7 +387,7 @@ election with `pallet_session::SessionManager`.
 - `flchain_rewards::RoundFinalizedProvider` — defined in flchain-rewards, wired in the runtime (`AggregationRoundFinalized`) to `flchain_aggregation::Pallet::is_epoch_round_finalized`; neither pallet crate depends on the other.
 - `flchain_rewards::RoundLossProvider` — **new in spec 14**; defined in flchain-rewards, wired in the runtime (`AggregationRoundLoss`) to `flchain_aggregation::Pallet::epoch_round_loss_delta(task, epoch)` (committee-median `report_round_loss` value of the epoch's finalized round). Same dependency-free pattern as `RoundFinalizedProvider`.
 - `flchain_aggregation::V2CommitmentProvider` — **new in spec 12**; wired in the runtime (`FlPowV2Commitments`) to `flchain_fl_pow::Pallet::v2_commitment_bindings(task, epoch)` (worker, shard, update_root, V2.1 vector_len). No crate dependency in either direction.
-- `flchain_aggregation::SketchStatusNotifier` — **new in spec 12**; wired in the runtime (`RewardsSketchStatus`) to `flchain_rewards::Pallet::note_epoch_sketch_verified(epoch, worker)`.
+- `flchain_aggregation::SketchStatusNotifier` — **new in spec 12**; wired in the runtime (`RewardsSketchStatus`) to `flchain_rewards::Pallet::note_epoch_sketch_verified(task_id, epoch, worker)`.
 - `flchain_aggregation::AttestationCommitteeProvider` — **new in spec 13**; wired in the runtime (`DposAttestationCommittee`) to the active DPoS delegate set (validators double as round verifiers — same committee as fl-pow audits).
 - `flchain_aggregation::LeaderSignatureVerifier` — **new in spec 13**; wired in the runtime (`Sr25519LeaderSignature`) to `sp_io::crypto::sr25519_verify` against the `AccountId32` bytes (mocks inject deterministic verifiers).
 - Task-registry admission constants (spec 12): `MIN_V2_SKETCH_DIM = 64`, `MAX_V2_SKETCH_DIM = 256` (≤ aggregation `MaxOpenedCoords`), `MAX_V2_OPENED_COORDS = 4096`, and `opened_coords_per_round >= sketch_dim` (see docs/V2_DESIGN.md "Sketch parameter admission"). Existing weaker configs are rejected at `create_task` (`InvalidSketchConfig`) — the Python client default `opened_coords_per_round` moved 32 → 128.

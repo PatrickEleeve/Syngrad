@@ -2067,7 +2067,125 @@ class SubstrateRPCClient:
         raw = getattr(value, "value", value)
         return int(raw) if raw is not None else default
 
-    def resolve_audit(
+    def _committee_keypairs(self, committee_uris: list[str] | None):
+        if committee_uris:
+            from substrateinterface import Keypair  # type: ignore[import-untyped]
+
+            return [Keypair.create_from_uri(uri) for uri in committee_uris]
+        return [self._signer]
+
+    @staticmethod
+    def _keypair_public_bytes(keypair: Any) -> bytes:
+        public = getattr(keypair, "public_key", None)
+        if public is None:
+            raise ValueError("signing keypair does not expose public_key")
+        return bytes(public)
+
+    @staticmethod
+    def _audit_vote_nonce(keypair: Any, key: bytes) -> bytes:
+        # Deterministic per (secret key, audit): a retry after a transient RPC
+        # failure recomputes the same commitment and can still reveal it.
+        private = getattr(keypair, "private_key", None)
+        secret = bytes(private) if private else SubstrateRPCClient._keypair_public_bytes(keypair)
+        return hashlib.blake2b(
+            b"FLCHAIN-AUDIT-VOTE-NONCE-V1" + secret + bytes(key), digest_size=32
+        ).digest()
+
+    def _account_pubkey_bytes(self, account: Any) -> bytes:
+        if isinstance(account, (bytes, bytearray, memoryview)):
+            return bytes(account)
+        return self.account_pubkey(str(account))
+
+    def audit_committee(self, key: bytes) -> list[str]:
+        """Accounts sampled onto this audit's P1 committee (empty = bootstrap)."""
+        raw = self._query_value("FlPow", "AuditCommittees", ["0x" + key.hex()])
+        members: list[str] = []
+        for entry in raw or []:
+            if isinstance(entry, (bytes, bytearray, memoryview)):
+                members.append("0x" + bytes(entry).hex())
+            else:
+                members.append(str(entry))
+        return members
+
+    def audit_vote_deadline(self, key: bytes) -> int | None:
+        """The chain deadline for this audit's commit/reveal window."""
+        raw = self._query_value("FlPow", "AuditVoteDeadlines", ["0x" + key.hex()])
+        return int(raw) if raw is not None else None
+
+    def commit_audit_vote(
+        self,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        commitment: bytes,
+        *,
+        keypair: Any | None = None,
+    ) -> str:
+        """Commit to a verdict for one sampled audit committee seat."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="commit_audit_vote",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+                "commitment": list(_hash32_bytes(commitment)),
+            },
+        )
+        return self._submit_call(call, keypair=keypair or self._signer)
+
+    def reveal_audit_vote(
+        self,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        passed: bool,
+        audit_score_bps: int,
+        evidence_hash: bytes | str | None,
+        nonce: bytes,
+        *,
+        keypair: Any | None = None,
+    ) -> str:
+        """Reveal a previously committed audit verdict."""
+        evidence: list[int] | None = None
+        if evidence_hash is not None:
+            evidence = list(_hash32_bytes(evidence_hash))
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="reveal_audit_vote",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+                "passed": bool(passed),
+                "audit_score_bps": int(audit_score_bps),
+                "evidence_hash": evidence,
+                "nonce": list(_hash32_bytes(nonce)),
+            },
+        )
+        return self._submit_call(call, keypair=keypair or self._signer)
+
+    def close_audit_vote(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> str:
+        """Permissionless tally once this audit's commit/reveal window closed."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="close_audit_vote",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def _resolve_audit_legacy(
         self,
         *,
         task_id: int,
@@ -2076,23 +2194,10 @@ class SubstrateRPCClient:
         shard_index: int,
         passed: bool,
         audit_score_bps: int,
-        committee_uris: list[str] | None = None,
+        committee_uris: list[str] | None,
     ) -> str:
-        """Cast committee vote(s) on a pending audit (signed ``vote_audit``).
-
-        Audit verdicts are a threshold decision of the DPoS delegate
-        committee (ceil(2c/3) agreeing votes) — Root can no longer resolve
-        audits. Pass ``committee_uris`` to vote with several committee keys
-        (the devnet operator holds the dev delegate keys); defaults to this
-        client's signer. Keys that already voted are skipped silently so the
-        operator loop can retry safely.
-        """
-        if committee_uris:
-            from substrateinterface import Keypair  # type: ignore[import-untyped]
-
-            keypairs = [Keypair.create_from_uri(uri) for uri in committee_uris]
-        else:
-            keypairs = [self._signer]
+        """Bootstrap fallback for audits with no P1 committee/deadline yet."""
+        keypairs = self._committee_keypairs(committee_uris)
         result = ""
         last_error: Exception | None = None
         for keypair in keypairs:
@@ -2110,7 +2215,7 @@ class SubstrateRPCClient:
             )
             try:
                 result = self._submit_call(call, keypair=keypair)
-            except Exception as exc:  # noqa: BLE001 - duplicate votes / resolved audits
+            except Exception as exc:
                 message = str(exc)
                 if "DuplicateAuditVote" in message or "AuditNotFound" in message:
                     last_error = exc
@@ -2118,6 +2223,120 @@ class SubstrateRPCClient:
                 raise
         if not result and last_error is not None and len(keypairs) == 1:
             raise last_error
+        return result
+
+    def resolve_audit(
+        self,
+        *,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        passed: bool,
+        audit_score_bps: int,
+        committee_uris: list[str] | None = None,
+        evidence_hash: bytes | str | None = None,
+    ) -> str:
+        """Cast committee vote(s) on a pending audit.
+
+        The default path is P1 commit/reveal: for each controlled committee
+        key this commits, then immediately reveals the same verdict, and
+        closes/tallies the audit when the chain window has elapsed.
+        ``vote_audit`` remains only as the bootstrap fallback for audits that
+        have no drawn committee/deadline yet.
+        """
+        key = self._audit_key(task_id, worker, epoch, shard_index)
+        deadline = self.audit_vote_deadline(key)
+        committee = self.audit_committee(key)
+        if deadline is None:
+            return self._resolve_audit_legacy(
+                task_id=task_id,
+                worker=worker,
+                epoch=epoch,
+                shard_index=shard_index,
+                passed=passed,
+                audit_score_bps=audit_score_bps,
+                committee_uris=committee_uris,
+            )
+
+        from .audit_committee import vote_commitment
+
+        evidence = _hash32_bytes(evidence_hash) if evidence_hash is not None else None
+        keypairs = self._committee_keypairs(committee_uris)
+        result = ""
+        last_error: Exception | None = None
+        submitted = 0
+        for keypair in keypairs:
+            voter_pubkey = self._keypair_public_bytes(keypair)
+            if committee and voter_pubkey not in {
+                self._account_pubkey_bytes(member) for member in committee
+            }:
+                continue
+            nonce = self._audit_vote_nonce(keypair, key)
+            commitment = vote_commitment(
+                voter_pubkey,
+                key,
+                passed,
+                int(audit_score_bps),
+                evidence,
+                nonce,
+            )
+            try:
+                result = self.commit_audit_vote(
+                    task_id,
+                    worker,
+                    epoch,
+                    shard_index,
+                    commitment,
+                    keypair=keypair,
+                )
+                submitted += 1
+            except Exception as exc:
+                message = str(exc)
+                if "DuplicateAuditVote" in message:
+                    # A previous pass already committed this deterministic
+                    # vote; reveal it again with the same nonce.
+                    submitted += 1
+                elif "AuditVoteClosed" in message or "AuditNotFound" in message:
+                    last_error = exc
+                    continue
+                else:
+                    raise
+            try:
+                result = self.reveal_audit_vote(
+                    task_id,
+                    worker,
+                    epoch,
+                    shard_index,
+                    passed,
+                    audit_score_bps,
+                    evidence_hash,
+                    nonce,
+                    keypair=keypair,
+                )
+                submitted += 1
+            except Exception as exc:
+                message = str(exc)
+                if not any(
+                    marker in message
+                    for marker in ("DuplicateAuditVote", "AuditVoteClosed", "AuditNotFound")
+                ):
+                    raise
+
+        if not result and last_error is not None and submitted == 0:
+            raise last_error
+
+        # Close is permissionless and idempotent. Before the deadline this
+        # raises AuditVoteOpen, which just means another pass will tally.
+        try:
+            if self.get_block_number() >= deadline:
+                result = self.close_audit_vote(task_id, worker, epoch, shard_index)
+        except Exception as exc:
+            message = str(exc)
+            if not any(
+                marker in message for marker in ("AuditVoteOpen", "AuditNotFound")
+            ):
+                raise
         return result
 
     # ``record_epoch_contribution`` / ``record_epoch_audit_failure`` were
