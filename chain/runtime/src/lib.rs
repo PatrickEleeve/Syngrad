@@ -58,7 +58,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     authoring_version: 1,
     // 31: task-scoped sketch/audit-failure keys; task-epoch-driven difficulty
     // and cohort sweeps; finalize-only rewards sketch latch.
-    spec_version: 31,
+    // 32: FL-001 protocol manifest + FL-002 tri-state audit policy surface +
+    // FL-007 dataset-backed num_samples gate; FL protocol version bumped to 2.
+    spec_version: 32,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -70,7 +72,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// new signature / proof domain separator. Bump on any wire- or
 /// domain-incompatible FL-layer change; receivers must reject versions they
 /// do not support instead of guessing semantics from field shapes.
-pub const FL_PROTOCOL_VERSION: u32 = 1;
+///
+/// v2 (FL-001/FL-002/FL-007): tri-state audit verdict semantics and the
+/// chain-side audit-policy read path. Older v1 nodes must not interpret a
+/// v2 sidecar's INCONCLUSIVE abstention as a FAIL vote.
+pub const FL_PROTOCOL_VERSION: u32 = 2;
 
 #[cfg(feature = "std")]
 pub fn native_version() -> sp_version::NativeVersion {

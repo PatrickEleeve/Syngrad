@@ -39,12 +39,14 @@ import secrets
 from dataclasses import dataclass
 from typing import Any
 
+from .transcript_audit import AuditVerdict, evidence_hash
+
 __all__ = ["AuditCommitteeVoter", "PendingVote", "audit_key", "vote_commitment"]
 
 #: Mirrors `flchain_fl_pow::audit_key` (blake2b-256 over a SCALE-ish tuple).
 AUDIT_KEY_DOMAIN = b"FLCHAIN-AUDIT-KEY-V1"
 #: Mirrors `flchain_fl_pow::audit_vote_commitment`.
-VOTE_COMMIT_DOMAIN = b"FLCHAIN-AUDIT-VOTE-COMMIT-V1"
+VOTE_COMMIT_DOMAIN = b"FLCHAIN-AUDIT-VOTE-COMMIT-V2"
 
 
 def _u32(value: int) -> bytes:
@@ -59,39 +61,71 @@ def _u16(value: int) -> bytes:
     return int(value).to_bytes(2, "little", signed=False)
 
 
+def _scale_bytes(value: bytes) -> bytes:
+    """SCALE encode a byte slice (compact length + raw bytes)."""
+    raw = bytes(value)
+    length = len(raw)
+    if length < 1 << 6:
+        prefix = bytes([length << 2])
+    elif length < 1 << 14:
+        prefix = ((length << 2) | 1).to_bytes(2, "little")
+    elif length < 1 << 30:
+        prefix = ((length << 2) | 2).to_bytes(4, "little")
+    else:
+        raise ValueError("SCALE byte sequence is too large")
+    return prefix + raw
+
+
 def audit_key(
     task_id: int, worker_pubkey: bytes, epoch: int, shard_index: int
 ) -> bytes:
     """The chain's identifier for one audit (see `fl-pow::audit_key`)."""
+    worker = bytes(worker_pubkey)
+    if len(worker) != 32:
+        raise ValueError("worker_pubkey must be exactly 32 bytes")
+    # Exact SCALE encoding of Rust's
+    # `(domain.as_slice(), task_id, AccountId32, epoch, shard_index)`.
     payload = (
-        AUDIT_KEY_DOMAIN
-        + bytes(worker_pubkey)
+        _scale_bytes(AUDIT_KEY_DOMAIN)
         + _u64(task_id)
+        + worker
         + _u32(epoch)
         + _u16(shard_index)
     )
-    return hashlib.blake2b(payload, digest_size=32).digest()
+    # Rust currently calls `.encode().using_encoded(blake2_256)`: the tuple
+    # becomes a SCALE `Vec<u8>` and is SCALE-encoded once more for hashing.
+    # Preserve that public byte contract exactly (the golden vector below
+    # prevents either language from silently "simplifying" one layer).
+    return hashlib.blake2b(_scale_bytes(payload), digest_size=32).digest()
 
 
 def vote_commitment(
     voter_pubkey: bytes,
     key: bytes,
+    policy_id: int,
     passed: bool,
     audit_score_bps: int,
     evidence_hash: bytes | None,
     nonce: bytes,
 ) -> bytes:
     """The value committed on-chain before the verdict is revealed."""
+    voter = bytes(voter_pubkey)
+    audit = bytes(key)
+    nonce_bytes = bytes(nonce)
+    if len(voter) != 32 or len(audit) != 32 or len(nonce_bytes) != 32:
+        raise ValueError("voter, audit key and nonce must each be 32 bytes")
+    # Exact SCALE encoding of the Rust tuple in `audit_vote_commitment`.
     payload = (
-        VOTE_COMMIT_DOMAIN
-        + bytes(voter_pubkey)
-        + bytes(key)
+        _scale_bytes(VOTE_COMMIT_DOMAIN)
+        + voter
+        + audit
+        + _u32(policy_id)
         + (b"\x01" if passed else b"\x00")
         + _u16(audit_score_bps)
         + (b"\x01" + bytes(evidence_hash) if evidence_hash else b"\x00")
-        + bytes(nonce)
+        + nonce_bytes
     )
-    return hashlib.blake2b(payload, digest_size=32).digest()
+    return hashlib.blake2b(_scale_bytes(payload), digest_size=32).digest()
 
 
 @dataclass(slots=True)
@@ -102,6 +136,7 @@ class PendingVote:
     worker: str
     epoch: int
     shard_index: int
+    policy_id: int
     passed: bool
     audit_score_bps: int
     evidence_hash: bytes | None
@@ -119,6 +154,7 @@ class PendingVote:
             "worker": self.worker,
             "epoch": self.epoch,
             "shard_index": self.shard_index,
+            "policy_id": self.policy_id,
             "passed": self.passed,
             "audit_score_bps": self.audit_score_bps,
             "evidence_hash": self.evidence_hash.hex() if self.evidence_hash else None,
@@ -128,13 +164,14 @@ class PendingVote:
         }
 
     @classmethod
-    def from_json(cls, obj: dict[str, Any]) -> "PendingVote":
+    def from_json(cls, obj: dict[str, Any]) -> PendingVote:
         evidence = obj.get("evidence_hash")
         return cls(
             task_id=int(obj["task_id"]),
             worker=str(obj["worker"]),
             epoch=int(obj["epoch"]),
             shard_index=int(obj["shard_index"]),
+            policy_id=int(obj.get("policy_id", -1)),
             passed=bool(obj["passed"]),
             audit_score_bps=int(obj["audit_score_bps"]),
             evidence_hash=bytes.fromhex(evidence) if evidence else None,
@@ -145,9 +182,7 @@ class PendingVote:
             # rolling upgrade does not re-submit (and then drop on
             # AuditVoteClosed) a vote the chain already has (Codex P1).
             # Newly pre-persisted records always write the key as False.
-            committed=(
-                bool(obj["committed"]) if "committed" in obj else True
-            ),
+            committed=(bool(obj["committed"]) if "committed" in obj else True),
         )
 
 
@@ -198,7 +233,11 @@ class AuditCommitteeVoter:
             return
         for key_hex, entry in (raw.get("pending") or {}).items():
             try:
-                self._pending[key_hex] = PendingVote.from_json(entry)
+                vote = PendingVote.from_json(entry)
+                # FL protocol v2/testnet reset: a v1 persisted vote did not
+                # bind policy_id and cannot be safely re-committed/revealed.
+                if vote.policy_id >= 0:
+                    self._pending[key_hex] = vote
             except Exception:  # noqa: BLE001
                 continue
 
@@ -305,9 +344,22 @@ class AuditCommitteeVoter:
                 )
                 continue
 
-            passed, score_bps, evidence = self._evaluate(
+            passed, score_bps, evidence, verdict, policy_id = self._evaluate(
                 worker, task_id, epoch, shard_index, reveal
             )
+            if verdict is AuditVerdict.INCONCLUSIVE:
+                # FL-002: inability to determine is an abstention, never a
+                # worker FAIL and never a rubber-stamped PASS.
+                events.append(
+                    {
+                        "event": "audit_vote_abstained",
+                        "audit_key": key_hex,
+                        "worker": worker,
+                        "reason": "audit_inconclusive",
+                        "evidence": evidence.hex() if evidence else None,
+                    }
+                )
+                continue
             events.append(
                 self._commit(
                     key_hex,
@@ -316,6 +368,7 @@ class AuditCommitteeVoter:
                         worker=worker,
                         epoch=epoch,
                         shard_index=shard_index,
+                        policy_id=policy_id,
                         passed=passed,
                         audit_score_bps=score_bps,
                         evidence_hash=evidence,
@@ -332,6 +385,7 @@ class AuditCommitteeVoter:
         commitment = vote_commitment(
             self._pubkey,
             bytes.fromhex(key_hex),
+            vote.policy_id,
             vote.passed,
             vote.audit_score_bps,
             vote.evidence_hash,
@@ -355,8 +409,7 @@ class AuditCommitteeVoter:
                 # Only a duplicate proves the chain already has this commit.
                 pass
             elif any(
-                marker in message
-                for marker in ("auditvoteclosed", "auditnotfound")
+                marker in message for marker in ("auditvoteclosed", "auditnotfound")
             ):
                 # Window gone or audit missing: the pallet did NOT insert a
                 # commit. Drop the pending vote so the next pass does not
@@ -415,7 +468,7 @@ class AuditCommitteeVoter:
         epoch: int,
         shard_index: int,
         reveal: Any,
-    ) -> tuple[bool, int, bytes | None]:
+    ) -> tuple[bool, int, bytes | None, AuditVerdict, int]:
         """Decide the verdict.
 
         With a `TranscriptAuditor` injected (P2b), this re-executes a
@@ -423,21 +476,25 @@ class AuditCommitteeVoter:
         at which a verdict stops being "a reveal showed up" and starts being
         evidence.
 
-        Without one, the fallback accepts any present reveal. That fallback
-        CANNOT distinguish real training from a well-formed fabrication, so a
-        chain relying on it has no compute-integrity guarantee. ``run_once``
-        abstains before reaching here when no evaluator/auditor is injected;
-        this last-resort therefore FAILS CLOSED rather than ever reporting a
-        rubber-stamped pass.
+        Without a tri-state auditor and an immutable chain policy snapshot,
+        no protocol-valid verdict can be formed. ``run_once`` abstains rather
+        than reporting either a rubber-stamped PASS or an infrastructure FAIL.
         """
         if self._evaluator is not None:
-            return self._evaluator.evaluate(
+            evaluated = self._evaluator.evaluate(
                 worker=worker,
                 task_id=task_id,
                 epoch=epoch,
                 shard_index=shard_index,
                 reveal=reveal,
             )
+            if len(evaluated) == 5:
+                passed, score_bps, evidence, verdict, policy_id = evaluated
+                return (passed, score_bps, evidence, verdict, int(policy_id))
+            # Legacy evaluators do not prove re-execution or bind a chain
+            # policy, so even a truthy result is not a protocol-valid PASS.
+            evidence = evaluated[2] if len(evaluated) >= 3 else None
+            return (False, 0, evidence, AuditVerdict.INCONCLUSIVE, -1)
         if self._auditor is not None:
             steps = self._audited_steps(worker, task_id, epoch, shard_index)
             result = self._auditor.audit(
@@ -448,8 +505,53 @@ class AuditCommitteeVoter:
                 steps=steps,
                 reveal=reveal,
             )
-            return (result.passed, result.score_bps, result.evidence)
-        return (False, 0, None)
+            verdict = getattr(result, "verdict", None)
+            if verdict is None:
+                verdict = (
+                    AuditVerdict.INCONCLUSIVE if result.passed else AuditVerdict.FAIL
+                )
+
+            policy_id = getattr(result, "policy_id", None)
+            if policy_id is None:
+                policy = self._audit_policy(worker, task_id, epoch, shard_index)
+                policy_id = policy.get("policy_id") if policy else None
+            if policy_id is None:
+                return (False, 0, None, AuditVerdict.INCONCLUSIVE, -1)
+
+            expected = len(steps or [])
+            pass_is_substantiated = (
+                verdict is AuditVerdict.PASS
+                and expected > 0
+                and int(getattr(result, "expected_steps", expected)) == expected
+                and int(getattr(result, "steps_checked", -1)) == expected
+                and int(getattr(result, "steps_reexecuted", -1)) == expected
+            )
+            if verdict is AuditVerdict.PASS and not pass_is_substantiated:
+                verdict = AuditVerdict.INCONCLUSIVE
+
+            findings = getattr(result, "findings", None)
+            evidence = (
+                evidence_hash(findings, int(policy_id))
+                if findings is not None
+                else result.evidence
+            )
+            passed = verdict is AuditVerdict.PASS
+            score = (
+                int(result.score_bps) if passed or verdict is AuditVerdict.FAIL else 0
+            )
+            return (passed, score, evidence, verdict, int(policy_id))
+        return (False, 0, None, AuditVerdict.INCONCLUSIVE, -1)
+
+    def _audit_policy(
+        self, worker: str, task_id: int, epoch: int, shard_index: int
+    ) -> dict[str, Any] | None:
+        reader = getattr(self._chain, "audit_execution_policy", None)
+        if not callable(reader):
+            return None
+        try:
+            return reader(task_id, worker, epoch, shard_index)
+        except Exception:  # noqa: BLE001 - policy RPC failure means abstain
+            return None
 
     def _audited_steps(
         self, worker: str, task_id: int, epoch: int, shard_index: int
@@ -457,9 +559,9 @@ class AuditCommitteeVoter:
         """Which transcript steps the CHAIN selected for this audit.
 
         `None` means the chain could not scope the audit — no pinned beacon,
-        or no PoTT binding on the commitment. The auditor treats that as a
-        failure, which is the correct reading: an unauditable round is not a
-        clean one.
+        or no PoTT binding on the commitment. The tri-state auditor treats
+        that as INCONCLUSIVE, so the voter abstains instead of slashing an
+        honest worker for a chain-side gap.
 
         Deliberately read from the chain rather than derived locally: the
         worker built its reveal against these same indices, and a verifier

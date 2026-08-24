@@ -223,13 +223,17 @@ producing a forged NIZK proof, which is computationally infeasible under Strong 
 Implemented in `chain/pallets/fl-pow/src/vrf.rs` + `verification.rs`.
 
 - VRF output from each commitment is compared against a block-hash-derived threshold
-- 5% of submissions are selected for committee audit (off-chain evidence)
+- 25% of submissions are selected for committee audit under the current
+  production manifest (off-chain evidence)
 - Selected submissions are written to the pallet's pending-audit queue
 - The worker publishes only that selected round's DP seed/beacon/VRF proof;
   auditors read the authoritative commitment and policy from chain
 - The audit committee (active DPoS delegates) resolves the queue on-chain by
   threshold vote (`vote_audit(...)`, ceil(2c/3) agreeing members)
-- Missing/invalid evidence fails and triggers the on-chain slashing workflow
+- A PoTT `PASS` requires re-execution of every chain-selected step under the
+  snapshotted execution policy. Missing, unavailable, or incompatible evidence
+  is `INCONCLUSIVE` and causes verifier abstention; only determined invalid
+  evidence is `FAIL` and enters the slashing workflow.
 
 **Honest limit**: the production operator path verifies the DP policy/seed
 attestation, not an independent replay of private-data SGD. The repository has
@@ -240,7 +244,8 @@ currently supplies that private training witness.
 **Training-correctness claim (final wording, M7).** FLChain does NOT prove
 training correctness cryptographically (there is no ZK proof of SGD). The
 guarantee is *probabilistic audit + economic security*: every commitment is
-audit-eligible with 5% VRF-selected probability; a detected fabrication burns
+audit-eligible with the probability recorded in the protocol capability
+manifest (currently 25%); a detected fabrication burns
 reserved stake (15% `AuditFailure` tier) and destroys the offender's future
 reward stream, so sustained cheating has negative expected value whenever
 `audit_probability × slash ≥ per-round cheating gain`. Parties that need

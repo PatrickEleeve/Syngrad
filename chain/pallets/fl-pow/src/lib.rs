@@ -31,9 +31,9 @@ pub use difficulty::adjust_difficulty;
 pub use dp_budget::{DP_SIGMA_QUANT_SCALE, LN_INV_DELTA_MILLI, round_epsilon_milli};
 pub use pallet::*;
 pub use types::{
-    AuditRequest, AuditRequestData, AuditResult, AuditResultData, AuditSelection,
-    AuditSelectionData, AuxiliaryCommitmentPayloadData, DP_ACCOUNTANT_ID_RDP, DpPolicyData,
-    GradientCommitment, GradientCommitmentData, IntegerCommitmentPayload,
+    AuditExecutionPolicyData, AuditRequest, AuditRequestData, AuditResult, AuditResultData,
+    AuditSelection, AuditSelectionData, AuxiliaryCommitmentPayloadData, DP_ACCOUNTANT_ID_RDP,
+    DpPolicyData, GradientCommitment, GradientCommitmentData, IntegerCommitmentPayload,
     IntegerCommitmentPayloadData, MAX_WORKER_STD_QUANTIZED, ModProofPayload, ModProofPayloadData,
     NO_BASELINE_STD_SENTINEL, PublicParamsPayload, PublicParamsPayloadData, RangeProofPayload,
     RangeProofPayloadData, SquareProofPayloadData, TrainingTranscriptMetaData,
@@ -238,15 +238,17 @@ pub fn audit_key<AccountId: Encode>(
 pub fn audit_vote_commitment<AccountId: Encode>(
     voter: &AccountId,
     audit_key: &[u8; 32],
+    policy_id: u32,
     passed: bool,
     audit_score_bps: u16,
     evidence_hash: &Option<[u8; 32]>,
     nonce: &[u8; 32],
 ) -> [u8; 32] {
     (
-        b"FLCHAIN-AUDIT-VOTE-COMMIT-V1".as_slice(),
+        b"FLCHAIN-AUDIT-VOTE-COMMIT-V2".as_slice(),
         voter,
         audit_key,
+        policy_id,
         passed,
         audit_score_bps,
         evidence_hash,
@@ -268,10 +270,11 @@ pub mod pallet {
     use sp_std::vec::Vec;
 
     use super::{
-        AuditCommitteeProvider, AuditRequestOf, AuditResultOf, AuditSelectionOf, FlPowObserver,
-        GradientCommitmentOf, MAX_WORKER_STD_QUANTIZED, NO_BASELINE_STD_SENTINEL, PublicParamsOf,
-        VerificationContext, VerificationError, WorkerRecord, audit_submission_context_hash,
-        derive_delayed_audit_output, evaluate, validate_public_params_payload, verify_commitment,
+        AuditCommitteeProvider, AuditExecutionPolicyData, AuditRequestOf, AuditResultOf,
+        AuditSelectionOf, FlPowObserver, GradientCommitmentOf, MAX_WORKER_STD_QUANTIZED,
+        NO_BASELINE_STD_SENTINEL, PublicParamsOf, VerificationContext, VerificationError,
+        WorkerRecord, audit_submission_context_hash, derive_delayed_audit_output, evaluate,
+        validate_public_params_payload, verify_commitment,
     };
     use crate::weights::WeightInfo;
 
@@ -814,6 +817,38 @@ pub mod pallet {
     #[pallet::getter(fn require_transcript)]
     pub type RequireTranscript<T: Config> = StorageValue<_, bool, ValueQuery>;
 
+    /// FL-002: next audit-policy id. Policy 0 is the genesis default.
+    #[pallet::storage]
+    #[pallet::getter(fn audit_policy_count)]
+    pub type AuditPolicyCount<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+    /// FL-002: registered PoTT audit-execution policies.
+    #[pallet::storage]
+    #[pallet::getter(fn audit_policy)]
+    pub type AuditPolicies<T: Config> =
+        StorageMap<_, Blake2_128Concat, u32, AuditExecutionPolicyData, OptionQuery>;
+
+    /// FL-002: genesis default policy id. ``None`` = this chain has no
+    /// calibrated default; a production chain must reject that posture.
+    #[pallet::storage]
+    #[pallet::getter(fn default_audit_policy)]
+    pub type DefaultAuditPolicy<T: Config> = StorageValue<_, u32, OptionQuery>;
+
+    /// FL-002: task -> policy id. May only be assigned while the task is
+    /// `Pending`; once assigned, the policy is immutable for the task.
+    #[pallet::storage]
+    #[pallet::getter(fn task_audit_policy)]
+    pub type TaskAuditPolicies<T: Config> =
+        StorageMap<_, Blake2_128Concat, flchain_task_registry::TaskId, u32, OptionQuery>;
+
+    /// FL-002: the policy id snapshotted when one audit was scheduled, keyed
+    /// by the same `audit_key` as the committee votes. Verifiers read ε from
+    /// here + [`AuditPolicies`], never from a local environment variable.
+    #[pallet::storage]
+    #[pallet::getter(fn audit_policy_snapshot)]
+    pub type AuditPolicySnapshots<T: Config> =
+        StorageMap<_, Blake2_128Concat, [u8; 32], u32, OptionQuery>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -959,6 +994,24 @@ pub mod pallet {
             round_epsilon_milli: u64,
             total_spent_milli: u64,
         },
+        /// FL-002: a PoTT audit-execution policy was registered on-chain.
+        AuditPolicyStored {
+            policy_id: u32,
+        },
+        /// FL-002: a task was pinned to one audit-execution policy. The
+        /// assignment is immutable once the task leaves `Pending`.
+        TaskAuditPolicyAssigned {
+            task_id: flchain_task_registry::TaskId,
+            policy_id: u32,
+        },
+        /// FL-002: an audit snapshotted the policy that governs its votes.
+        AuditPolicySnapshotted {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            policy_id: u32,
+        },
     }
 
     #[pallet::error]
@@ -1080,6 +1133,25 @@ pub mod pallet {
         /// capabilities and the unbonding path releases its bond, so it has
         /// no stake left to slash. Re-register to keep submitting.
         WorkerNotRegistered,
+        /// FL-007: a production chain with `RequireTranscript` cannot verify
+        /// a contribution unless the worker's dataset commitment covers the
+        /// submitted epoch. Missing dataset commitment = unauditable.
+        DatasetCommitmentMissing,
+        /// FL-007: `num_samples` is self-reported and bounded above by the
+        /// chain's committed `n_records` for this task/epoch. A worker cannot
+        /// claim more samples than the dataset it pre-committed.
+        NumSamplesExceedsDatasetCommitment,
+        /// FL-002: the referenced audit-execution policy does not exist.
+        AuditPolicyNotFound,
+        /// FL-002: audit-execution policy fields are degenerate.
+        InvalidAuditPolicy,
+        /// FL-002: a task's audit policy is immutable after assignment.
+        TaskAuditPolicyLocked,
+        /// FL-002: the policy id counter cannot allocate another id.
+        TooManyAuditPolicies,
+        /// FL-002: only the task creator (or Root) may assign the task's
+        /// audit policy, and only while the task is still Pending.
+        NotTaskOwner,
     }
 
     #[pallet::genesis_config]
@@ -1097,6 +1169,9 @@ pub mod pallet {
         /// production genesis sets it `true` — without it the chain has no
         /// compute-integrity guarantee at all.
         pub require_transcript: bool,
+        /// FL-002: calibrated default PoTT audit-execution policy. Production
+        /// specs must provide one; dev/local specs may leave it `None`.
+        pub default_audit_policy: Option<AuditExecutionPolicyData>,
         #[serde(skip)]
         pub _config: core::marker::PhantomData<T>,
     }
@@ -1107,6 +1182,7 @@ pub mod pallet {
                 allow_insecure_demo_params: T::AllowInsecureDemoParams::get(),
                 dp_budget_limit_milli: T::MaxDpBudgetMilli::get(),
                 require_transcript: false,
+                default_audit_policy: None,
                 _config: Default::default(),
             }
         }
@@ -1118,6 +1194,15 @@ pub mod pallet {
             AllowDemoParams::<T>::put(self.allow_insecure_demo_params);
             DpBudgetLimit::<T>::put(self.dp_budget_limit_milli);
             RequireTranscript::<T>::put(self.require_transcript);
+            if let Some(policy) = self.default_audit_policy.as_ref() {
+                assert!(
+                    Pallet::<T>::audit_policy_is_valid(policy),
+                    "invalid default PoTT audit policy in genesis"
+                );
+                AuditPolicyCount::<T>::put(1);
+                AuditPolicies::<T>::insert(0, *policy);
+                DefaultAuditPolicy::<T>::put(0);
+            }
         }
     }
 
@@ -1244,6 +1329,34 @@ pub mod pallet {
             let dp_budget_limit = DpBudgetLimit::<T>::get();
             if dp_budget_limit > 0 {
                 ensure!(commitment.dp_policy.is_some(), Error::<T>::DpPolicyInvalid);
+            }
+
+            // FL-007: `num_samples` is self-reported. Bound it by the only
+            // independent chain fact available at submission time: the worker's
+            // committed dataset size (`n_records`) for the submitted epoch.
+            // A production chain with `RequireTranscript` additionally refuses
+            // contributions with no dataset commitment at all — they would be
+            // unauditable and "unknown" must not become "paid".
+            let dataset_records = flchain_task_registry::Pallet::<T>::dataset_commitment_at(
+                commitment.task_id,
+                &who,
+                commitment.epoch,
+            );
+            if RequireTranscript::<T>::get() {
+                ensure!(
+                    Self::policy_id_for_task(commitment.task_id).is_some(),
+                    Error::<T>::AuditPolicyNotFound
+                );
+                ensure!(
+                    dataset_records.is_some(),
+                    Error::<T>::DatasetCommitmentMissing
+                );
+            }
+            if let Some((_data_root, n_records)) = dataset_records {
+                ensure!(
+                    commitment.num_samples <= n_records,
+                    Error::<T>::NumSamplesExceedsDatasetCommitment
+                );
             }
             let worker_record = WorkerRecords::<T>::get(&who);
             let submission_block =
@@ -1681,10 +1794,12 @@ pub mod pallet {
         /// retention window has elapsed; Root may prune earlier in emergencies.
         /// P1: commit to an audit verdict without revealing it.
         ///
-        /// `commitment` = `audit_vote_commitment(voter, audit_key, passed,
-        /// score_bps, evidence_hash, nonce)`. Plaintext sequential voting let
-        /// a later voter copy an earlier one, so the ceil(2c/3) threshold
-        /// assumed an independence it did not have.
+        /// `commitment` = `audit_vote_commitment(voter, audit_key, policy_id,
+        /// passed, score_bps, evidence_hash, nonce)`. `policy_id` comes from
+        /// the immutable audit snapshot, so a reveal evaluated under a
+        /// different epsilon/runtime policy cannot satisfy the commitment.
+        /// Plaintext sequential voting let a later voter copy an earlier one,
+        /// so the ceil(2c/3) threshold assumed an independence it did not have.
         #[pallet::call_index(8)]
         #[pallet::weight(<T as Config>::WeightInfo::resolve_audit())]
         pub fn commit_audit_vote(
@@ -1697,6 +1812,10 @@ pub mod pallet {
         ) -> DispatchResult {
             let voter = ensure_signed(origin)?;
             let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            ensure!(
+                AuditPolicySnapshots::<T>::contains_key(key),
+                Error::<T>::AuditPolicyNotFound
+            );
             ensure!(
                 Self::is_audit_voter(&key, &voter),
                 Error::<T>::NotCommitteeMember
@@ -1737,11 +1856,14 @@ pub mod pallet {
         ) -> DispatchResult {
             let voter = ensure_signed(origin)?;
             let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            let policy_id =
+                AuditPolicySnapshots::<T>::get(key).ok_or(Error::<T>::AuditPolicyNotFound)?;
             let committed =
                 AuditVoteCommits::<T>::get(key, &voter).ok_or(Error::<T>::AuditVoteNotCommitted)?;
             let expected = super::audit_vote_commitment(
                 &voter,
                 &key,
+                policy_id,
                 passed,
                 audit_score_bps,
                 &evidence_hash,
@@ -2073,9 +2195,132 @@ pub mod pallet {
             });
             Ok(())
         }
+
+        /// FL-002: register a calibrated PoTT audit-execution policy. Root.
+        ///
+        /// The returned id is not available from the extrinsic itself; it is
+        /// ``AuditPolicyCount - 1`` after the event is observed.
+        #[pallet::call_index(13)]
+        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
+        pub fn set_audit_execution_policy(
+            origin: OriginFor<T>,
+            policy: AuditExecutionPolicyData,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            Self::validate_audit_policy(&policy)?;
+            let policy_id = AuditPolicyCount::<T>::get();
+            let next_policy_id = policy_id
+                .checked_add(1)
+                .ok_or(Error::<T>::TooManyAuditPolicies)?;
+            AuditPolicies::<T>::insert(policy_id, policy);
+            AuditPolicyCount::<T>::put(next_policy_id);
+            Self::deposit_event(Event::AuditPolicyStored { policy_id });
+            Ok(())
+        }
+
+        /// FL-002: pin a Pending task to one audit-execution policy. Root or
+        /// task creator. Once the task is Assigned this extrinsic fails with
+        /// `TaskAuditPolicyLocked`, so the policy that will govern an audit
+        /// cannot be swapped after work starts.
+        #[pallet::call_index(14)]
+        #[pallet::weight(Weight::from_parts(50_000_000, 0))]
+        pub fn assign_task_audit_policy(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            policy_id: u32,
+        ) -> DispatchResult {
+            ensure!(
+                AuditPolicies::<T>::contains_key(policy_id),
+                Error::<T>::AuditPolicyNotFound
+            );
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(
+                task.status == TaskStatus::Pending,
+                Error::<T>::TaskAuditPolicyLocked
+            );
+            Self::ensure_root_or_task_creator(origin, task_id)?;
+            TaskAuditPolicies::<T>::insert(task_id, policy_id);
+            Self::deposit_event(Event::TaskAuditPolicyAssigned { task_id, policy_id });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
+        fn ensure_root_or_task_creator(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+        ) -> DispatchResult {
+            if ensure_root(origin.clone()).is_ok() {
+                return Ok(());
+            }
+            let who = ensure_signed(origin)?;
+            let creator = flchain_task_registry::Pallet::<T>::task_creators(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(who == creator, Error::<T>::NotTaskOwner);
+            Ok(())
+        }
+
+        fn audit_policy_is_valid(policy: &AuditExecutionPolicyData) -> bool {
+            policy.epsilon_quantized > 0
+                && policy.epsilon_scale <= 18
+                && policy.min_reexecuted_steps > 0
+                && u32::from(policy.min_reexecuted_steps) <= T::AuditedStepsPerRound::get()
+                && policy
+                    .model_runtime_fingerprint
+                    .iter()
+                    .any(|byte| *byte != 0)
+                && policy
+                    .calibration_manifest_hash
+                    .iter()
+                    .any(|byte| *byte != 0)
+        }
+
+        fn validate_audit_policy(policy: &AuditExecutionPolicyData) -> DispatchResult {
+            ensure!(
+                Self::audit_policy_is_valid(policy),
+                Error::<T>::InvalidAuditPolicy
+            );
+            Ok(())
+        }
+
+        /// The policy id in force for `task_id`, falling back to the genesis
+        /// default. ``None`` means the chain has no policy — a posture the
+        /// production-spec check must reject.
+        fn policy_id_for_task(task_id: flchain_task_registry::TaskId) -> Option<u32> {
+            TaskAuditPolicies::<T>::get(task_id).or_else(DefaultAuditPolicy::<T>::get)
+        }
+
+        /// Freeze the task policy for one audit exactly once. Returning
+        /// `false` leaves the audit pending/inconclusive; it never invents a
+        /// verifier-local fallback policy.
+        fn snapshot_audit_policy(
+            task_id: flchain_task_registry::TaskId,
+            worker: &T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+        ) -> bool {
+            let key = super::audit_key(task_id, worker, epoch, shard_index);
+            if AuditPolicySnapshots::<T>::contains_key(key) {
+                return true;
+            }
+            let Some(policy_id) = Self::policy_id_for_task(task_id) else {
+                return false;
+            };
+            if !AuditPolicies::<T>::contains_key(policy_id) {
+                return false;
+            }
+            AuditPolicySnapshots::<T>::insert(key, policy_id);
+            Self::deposit_event(Event::AuditPolicySnapshotted {
+                task_id,
+                worker: worker.clone(),
+                epoch,
+                shard_index,
+                policy_id,
+            });
+            true
+        }
+
         /// Origin gate for pruning: Root always may; any signed account may
         /// once the retention window has elapsed for `before_epoch`.
         fn ensure_root_or_retention_elapsed(
@@ -2528,6 +2773,17 @@ pub mod pallet {
             if AuditCommittees::<T>::contains_key(key) {
                 return true;
             }
+            if !Self::snapshot_audit_policy(task_id, worker, epoch, shard_index) {
+                AuditsWithoutCommittee::<T>::mutate(|count| *count = count.saturating_add(1));
+                Self::deposit_event(Event::AuditCommitteeUnavailable {
+                    task_id,
+                    worker: worker.clone(),
+                    epoch,
+                    shard_index,
+                    pool_size: flchain_task_registry::VerifierList::<T>::get().len() as u32,
+                });
+                return false;
+            }
             let pool = flchain_task_registry::VerifierList::<T>::get();
             let target = T::MaxAuditCommittee::get().max(1) as usize;
             let minimum = T::MinAuditCommitteeSize::get().max(1);
@@ -2661,6 +2917,12 @@ pub mod pallet {
                     })
                     .is_ok()
             });
+            if pushed {
+                // Snapshot only after the bounded queue accepted the audit.
+                // A full queue must not leave an orphan policy snapshot that
+                // makes an unscheduled audit look live to sidecars.
+                let _ = Self::snapshot_audit_policy(task_id, worker, epoch, shard_index);
+            }
             let event = if pushed {
                 Event::AuditScheduled {
                     task_id,

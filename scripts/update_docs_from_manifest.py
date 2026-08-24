@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Refresh protocol-fact tables in docs from ``protocol/current-capabilities.json``.
+
+FL-001 keeps README.md, docs/ARCHITECTURE.md and docs/CONSENSUS.md from
+becoming stale: each document owns one marked block, and this script replaces
+exactly that block with a generated "Current implementation" table. CI runs
+``--check`` so hand-editing a protocol fact into the documents without
+updating the manifest (or vice versa) fails loudly.
+
+Markers are HTML comments, so the generated tables never perturb rendered
+output:
+
+    <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
+    ...
+    <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST_PATH = ROOT / "protocol" / "current-capabilities.json"
+TARGETS = [
+    ROOT / "README.md",
+    ROOT / "docs" / "ARCHITECTURE.md",
+    ROOT / "docs" / "CONSENSUS.md",
+]
+START = "<!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->"
+END = "<!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->"
+BLOCK_RE = re.compile(re.escape(START) + r".*?" + re.escape(END), re.DOTALL)
+
+
+def table(manifest: dict) -> str:
+    flags = (
+        "| PoTT required in production | "
+        f"`{bool(manifest['pott_required_in_production'])}` |\n"
+        "| Default audit policy configured in production | "
+        f"`{bool(manifest['default_audit_policy_configured_in_production'])}` |\n"
+        "| Unattested finalize allowed in production | "
+        f"`{bool(manifest['unattested_finalize_allowed_in_production'])}` |\n"
+        "| Per-shard aggregation rounds | "
+        f"`{bool(manifest['per_shard_rounds'])}` |\n"
+        "| Production insecure demo RSA params | "
+        f"`{bool(manifest['insecure_demo_params_allowed_in_production'])}` |\n"
+        "| Production unpriced tasks | "
+        f"`{bool(manifest['unpriced_tasks_allowed_in_production'])}` |\n"
+    )
+    return (
+        "| Capability | Value |\n"
+        "|---|---:|\n"
+        "| Runtime `spec_version` | `{runtime_spec_version}` |\n"
+        "| FL protocol version | `{fl_protocol_version}` |\n"
+        "| Consensus | `{consensus}` |\n"
+        "| Validator source | `{validator_source}` |\n"
+        "| Audit probability (bps) | `{audit_probability_bps}` |\n"
+        "| Commitment profiles | `{commitment_profiles}` |\n"
+        "| Runtime pallets | `{runtime_pallets}` |\n"
+        "| Protobuf package | `{protobuf_package}` |\n"
+        "| Python min supported runtime spec | "
+        "`{python_min_supported_runtime_spec}` |\n"
+        "{flags}"
+    ).format(
+        consensus=", ".join(manifest["consensus"]),
+        commitment_profiles=", ".join(manifest["commitment_profiles"]),
+        runtime_pallets=", ".join(manifest["runtime_pallets"]),
+        flags=flags,
+        **{
+            key: value
+            for key, value in manifest.items()
+            if key not in {"consensus", "commitment_profiles", "runtime_pallets"}
+        },
+    )
+
+
+def apply(document: str) -> str:
+    block = f"{START}\n{table(json.loads(MANIFEST_PATH.read_text(encoding='utf-8')))}\n{END}"
+    if BLOCK_RE.search(document):
+        return BLOCK_RE.sub(lambda _: block.replace("\\", "\\\\"), document)
+    marker = START
+    if marker not in document:
+        raise ValueError("document has no insertion marker")
+    return document.replace(marker, block)
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or sys.argv[1] not in {"--check", "--update"}:
+        print(__doc__, file=sys.stderr)
+        return 2
+    mode = sys.argv[1]
+    changed: list[Path] = []
+    for path in TARGETS:
+        original = path.read_text(encoding="utf-8")
+        try:
+            updated = apply(original)
+        except ValueError as exc:
+            print(
+                f"update_docs_from_manifest: VIOLATION: {path}: {exc}", file=sys.stderr
+            )
+            return 1
+        if updated != original:
+            changed.append(path)
+            if mode == "--update":
+                path.write_text(updated, encoding="utf-8")
+    if mode == "--update":
+        for path in changed:
+            print(f"{path}: updated current-implementation block")
+        if not changed:
+            print("docs current-implementation blocks: up to date")
+        return 0
+    if changed:
+        for path in changed:
+            print(
+                f"update_docs_from_manifest: VIOLATION: {path} is stale; "
+                "run scripts/update_docs_from_manifest.py --update",
+                file=sys.stderr,
+            )
+        return 1
+    print("docs current-implementation blocks: up to date")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -426,6 +426,11 @@ fn reject_duplicate_validator_accounts(seeds: &[String]) -> Result<(), String> {
 /// the well-known dev seeds.
 pub fn public_testnet_config() -> Result<ChainSpec, String> {
     let (sudo_seed, validator_seeds) = public_testnet_authorities()?;
+    // FL-002 testnet calibration seed. A production deployer must replace
+    // both fingerprints with values emitted by
+    // scripts/calibrate_audit_epsilon.py for the deployed model runtime.
+    let model_runtime_fingerprint: [u8; 32] = [1u8; 32];
+    let calibration_manifest_hash: [u8; 32] = [2u8; 32];
 
     // Endow the sudo account and every validator; the DPoS candidate set is
     // the validator set itself (stake/reputation descend like the old dev
@@ -489,6 +494,17 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
                 // production chain that leaves this false has no
                 // compute-integrity guarantee at all.
                 "requireTranscript": true,
+                // FL-002: a calibrated default audit-execution policy. The
+                // values here are the testnet calibration seed; a real
+                // deployment must replace the fingerprints with its own
+                // calibration manifest (scripts/calibrate_audit_epsilon.py).
+                "defaultAuditPolicy": {
+                    "epsilonQuantized": 8_000_000,
+                    "epsilonScale": 6,
+                    "minReexecutedSteps": 3,
+                    "modelRuntimeFingerprint": model_runtime_fingerprint,
+                    "calibrationManifestHash": calibration_manifest_hash,
+                },
             },
             // Phase-2 unattested-finalize bridge disabled on production chains.
             "aggregation": {

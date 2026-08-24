@@ -18,10 +18,12 @@ GRANDPA over the DPoS set) is out of scope and unaffected.
 
 ## 0. The honest bottom line
 
-**The chain can now distinguish real training from a well-formed
-fabrication** — an audit re-executes a beacon-selected slice of the worker's
-committed trajectory and compares the recomputed state under a tolerance.
-That was the mainnet blocker, and it is closed.
+**A policy-compatible verifier committee can distinguish sampled real training
+from a well-formed fabrication**: an audit re-executes a beacon-selected slice
+of the worker's committed trajectory and compares the recomputed state under
+the chain-snapshotted tolerance. Missing capability is `INCONCLUSIVE`, never a
+worker verdict. This closes the implementation gap; heterogeneous-fleet
+calibration remains a production gate and is not claimed by unit tests.
 
 What that does and does not buy, precisely:
 
@@ -106,12 +108,16 @@ the task profile, because it changes what the network promises data owners.
 
 ---
 
-## 3. Gap register
+## 3. Historical gap register (superseded baseline)
+
+This table records the pre-remediation findings that motivated S1–S8. It is
+historical, not a statement of the current implementation; current status is
+in §2, the shipped subsections below, and §6 residual risks.
 
 | # | Gap | Severity | Class |
 |---|---|---|---|
 | G1 | No proof of computational effort; `num_steps` self-reported | **Critical** | Protocol |
-| G2 | Audit re-execution not implemented — verdict is a bare vote | **Critical** | Missing implementation |
+| G2 | Audit re-execution was not implemented; verdict was a bare vote | **Closed by P2b/FL-002** | Historical implementation gap |
 | G3 | Audit committee == validator set; no independent verification | **Critical** | Protocol |
 | G4 | Statistical anomaly baseline is the worker's own history | High | Protocol |
 | G5 | Reward's dominant (α=0.6) term is a per-round constant | High | Economics |
@@ -281,8 +287,8 @@ from P2b's re-execution.
 **Rollout gate.** `FlPow::RequireTranscript` (genesis-configured, default
 `false`) decides whether a commitment without the binding is accepted. A chain
 running with it `false` has **no compute-integrity guarantee at all** — and
-the audit path must score such a round as a failure, not a pass. Production
-genesis sets it `true`.
+a commitment without the binding is INCONCLUSIVE to an honest tri-state
+auditor, never PASS. Production genesis sets it `true`.
 
 #### P2b as shipped (spec 26)
 
@@ -301,9 +307,10 @@ Measured in-process on one machine (x86-64, CPU torch):
 | `demo` | 100 | 0.0 | 0.0% |
 | `mnist-cnn` (SGD+momentum) | 24 | 0.0 | 0.0% |
 
-`default_epsilon` = `8 · 2^-scale_log2` = 1.22e-4 at the default scale, which
-is ≥ the harness's recommendation on both families, and a test asserts that
-ordering so a future default cannot silently drop below what was measured.
+`default_epsilon` = `8 · 2^-scale_log2` = 1.22e-4 at the default scale remains
+a development/calibration floor. Production voters use the immutable epsilon
+from `AuditPolicySnapshots` + `AuditPolicies`; they do not substitute this
+local value when a snapshot is missing.
 
 **What that number does and does not establish, stated plainly.** Zero
 in-process deviation proves the flatten/restore path is *exact* — the thing
@@ -354,11 +361,16 @@ would cut it to `|θ|·k/C` at the cost of requiring bit-exact replay on the
 worker's own machine; not built, and the budget refusal is what keeps the
 gap visible rather than silent.
 
-**Verdict.** `TranscriptAuditor` runs checks 0–4 and `AuditCommitteeVoter`
-votes its result, committing `evidence_hash(findings)` — a digest, never the
-payload, which contains training records. A verifier with no re-executor
-still runs checks 0–3 but scores 5000 bps rather than a full pass, so
-"checked" and "could not check" stay distinguishable.
+**Verdict.** `TranscriptAuditor` runs checks 0–4 and returns a three-state
+`AuditVerdict`: `PASS` only when every selected step was re-executed within
+the chain audit policy ε; `FAIL` for explicit reveal/proof/batch/state
+inconsistency; `INCONCLUSIVE` for verifier-capability gaps (no reexecutor,
+unsupported model/optimizer, incompatible runtime fingerprint, missing chain
+binding, DA/local execution failure). `AuditCommitteeVoter` abstains on
+`INCONCLUSIVE` — infrastructure failure is never converted into a worker
+FAIL vote. ε is read from `FlPow.AuditPolicySnapshots` +
+`FlPow.AuditPolicies`, never from a verifier environment variable in
+production.
 
 **Transport, stated plainly.** The reveal travels through the shared
 filesystem mailbox (`AuditRevealStore`), whose size cap moved from 16 KiB to

@@ -52,7 +52,8 @@ only because P2b made auditing cheap.
 
 This is the strongest argument for the transcript construction beyond
 soundness: cheap verification is what makes the economics close at a bond
-workers will actually post. At 5% audit rate the required bond is 5× larger
+workers will actually post. **Historical comparison (pre-P2b)**: at the old
+5% audit rate the required bond was 5× larger
 for identical deterrence, which prices out exactly the small honest
 participants the network wants.
 

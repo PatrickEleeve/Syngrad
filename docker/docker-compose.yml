@@ -565,8 +565,8 @@ services:
       # --- P2b transcript audit (docs/FLPOW_SECURITY.md S1). With this on,
       # this account plays its part in the commit-reveal audit vote and
       # RE-EXECUTES a beacon-selected slice of the audited worker's claimed
-      # trajectory. With it off the verdict is "a reveal showed up", which
-      # cannot distinguish real training from a well-formed fabrication.
+      # trajectory. With it off this voter abstains; there is no
+      # reveal-presence fallback verdict.
       # Requires VERIFIER_EVAL_MODEL (the auditor rebuilds that model family
       # to re-execute one step) and the reveal mailbox the workers publish to.
       VERIFIER_POTT: ${VERIFIER_POTT:-0}

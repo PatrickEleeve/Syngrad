@@ -19,6 +19,7 @@ class _FakeChain:
         self.block = block
         self.commits: list[tuple] = []
         self.reveals: list[tuple] = []
+        self.policy_reads: list[tuple] = []
 
     def get_block_number(self):
         return self.block
@@ -32,13 +33,28 @@ class _FakeChain:
     def audit_vote_deadline(self, key):
         return self.deadline
 
+    def audit_steps_for(self, task_id, worker, epoch, shard_index):
+        return [1, 2, 3]
+
     def account_pubkey(self, worker):
         return worker.encode().ljust(32, b"\x00")
+
+    def audit_execution_policy(self, task_id, worker, epoch, shard_index):
+        self.policy_reads.append((task_id, worker, epoch, shard_index))
+        return {
+            "policy_id": 0,
+            "epsilon": 1.0,
+            "min_reexecuted_steps": 1,
+            "model_runtime_fingerprint": b"\x01" * 32,
+            "calibration_manifest_hash": b"\x02" * 32,
+        }
 
     def commit_audit_vote(self, task_id, worker, epoch, shard, commitment):
         self.commits.append((task_id, worker, epoch, shard, commitment))
 
-    def reveal_audit_vote(self, task_id, worker, epoch, shard, passed, score, ev, nonce):
+    def reveal_audit_vote(
+        self, task_id, worker, epoch, shard, passed, score, ev, nonce
+    ):
         self.reveals.append((task_id, worker, epoch, shard, passed, score, ev, nonce))
 
 
@@ -140,7 +156,7 @@ def test_commit_then_reveal_round_trips_the_on_chain_hash(tmp_path):
     (_t, _w, _e, _s, passed, score, evidence, nonce) = chain.reveals[0]
 
     key = audit_key(0, chain.account_pubkey("w1"), 1, 0)
-    assert vote_commitment(ME, key, passed, score, evidence, nonce) == commitment
+    assert vote_commitment(ME, key, 0, passed, score, evidence, nonce) == commitment
 
 
 def test_voter_ignores_audits_it_was_not_sampled_onto():
@@ -154,7 +170,9 @@ def test_voter_ignores_audits_it_was_not_sampled_onto():
 
 def test_audit_key_matches_the_documented_domain():
     key = audit_key(7, b"\x01" * 32, 3, 2)
-    assert len(key) == 32
+    assert (
+        key.hex() == "7c294f7980999b1b20dcba0974c21418a9a81040ed3b7c211d148c1e143dfe2f"
+    )
     # Distinct on every component.
     assert key != audit_key(8, b"\x01" * 32, 3, 2)
     assert key != audit_key(7, b"\x02" * 32, 3, 2)
@@ -164,13 +182,31 @@ def test_audit_key_matches_the_documented_domain():
 
 def test_vote_commitment_binds_every_field():
     key = audit_key(1, b"\x03" * 32, 1, 0)
-    base = vote_commitment(ME, key, True, 9_000, None, b"\x07" * 32)
-    assert base != vote_commitment(ME, key, False, 9_000, None, b"\x07" * 32)
-    assert base != vote_commitment(ME, key, True, 8_000, None, b"\x07" * 32)
-    assert base != vote_commitment(ME, key, True, 9_000, b"\x09" * 32, b"\x07" * 32)
-    assert base != vote_commitment(ME, key, True, 9_000, None, b"\x08" * 32)
+    base = vote_commitment(ME, key, 0, True, 9_000, None, b"\x07" * 32)
+    assert base != vote_commitment(ME, key, 1, True, 9_000, None, b"\x07" * 32)
+    assert base != vote_commitment(ME, key, 0, False, 9_000, None, b"\x07" * 32)
+    assert base != vote_commitment(ME, key, 0, True, 8_000, None, b"\x07" * 32)
+    assert base != vote_commitment(ME, key, 0, True, 9_000, b"\x09" * 32, b"\x07" * 32)
+    assert base != vote_commitment(ME, key, 0, True, 9_000, None, b"\x08" * 32)
     # A different voter cannot replay another's commitment.
-    assert base != vote_commitment(b"other".ljust(32, b"\x00"), key, True, 9_000, None, b"\x07" * 32)
+    assert base != vote_commitment(
+        b"other".ljust(32, b"\x00"), key, 0, True, 9_000, None, b"\x07" * 32
+    )
+
+    golden_key = audit_key(7, b"\x01" * 32, 3, 2)
+    golden = vote_commitment(
+        b"\x02" * 32,
+        golden_key,
+        9,
+        True,
+        9_000,
+        b"\x03" * 32,
+        b"\x04" * 32,
+    )
+    assert (
+        golden.hex()
+        == "93bfb4f1438461f0b43046afd089218d76d3fe0c1a5700049d5fe687c30c0c8f"
+    )
 
 
 # --- P2b: the voter's verdict comes from re-execution --------------------
@@ -187,12 +223,29 @@ class _Auditor:
     def audit(self, **kwargs):
         self.calls.append(kwargs)
 
-        class _Result:
-            passed = self.passed
-            score_bps = self.score
-            evidence = None if self.passed else b"\x05" * 32
+        from flchain_fl.transcript_audit import AuditVerdict
+        from types import SimpleNamespace
 
-        return _Result()
+        steps = kwargs.get("steps")
+        missing_reveal = kwargs.get("reveal") is None
+        if missing_reveal:
+            verdict = AuditVerdict.FAIL
+        elif steps is None:
+            verdict = AuditVerdict.INCONCLUSIVE
+        else:
+            verdict = AuditVerdict.PASS if self.passed else AuditVerdict.FAIL
+        expected = len(steps or [])
+
+        return SimpleNamespace(
+            passed=verdict is AuditVerdict.PASS,
+            score_bps=(self.score if verdict is not AuditVerdict.INCONCLUSIVE else 0),
+            evidence=None if verdict is AuditVerdict.PASS else b"\x05" * 32,
+            policy_id=0,
+            expected_steps=expected,
+            steps_checked=expected,
+            steps_reexecuted=expected,
+            verdict=verdict,
+        )
 
 
 class _StepChain(_FakeChain):
@@ -228,14 +281,17 @@ def test_voter_votes_the_auditors_verdict_and_commits_its_evidence():
     assert passed is False and score == 10_000
     assert evidence == b"\x05" * 32
     key = audit_key(0, chain.account_pubkey("w1"), 1, 0)
-    assert vote_commitment(ME, key, passed, score, evidence, nonce) == chain.commits[0][4]
+    assert (
+        vote_commitment(ME, key, 0, passed, score, evidence, nonce)
+        == chain.commits[0][4]
+    )
 
 
 def test_an_audit_the_chain_cannot_scope_still_reaches_the_auditor():
     # `audit_steps_for` returning None means no pinned beacon / no PoTT
-    # binding. That must reach the auditor as `steps=None` — which it scores
-    # as a FAILURE — rather than being silently skipped, which would read as
-    # a pass.
+    # binding. That must reach the auditor as `steps=None` — which the
+    # tri-state auditor scores INCONCLUSIVE so the voter abstains — rather
+    # than being silently skipped, which would read as a pass.
     chain = _StepChain(None, committee=[ME.hex()], deadline=100, block=1)
     auditor = _Auditor(passed=False)
     voter = AuditCommitteeVoter(
@@ -247,7 +303,40 @@ def test_an_audit_the_chain_cannot_scope_still_reaches_the_auditor():
     )
     voter.run_once(0)
     assert auditor.calls[0]["steps"] is None
-    assert len(chain.commits) == 1
+    assert chain.commits == []
+
+
+def test_inconclusive_audit_abstains_instead_of_committing_fail():
+    # FL-002: infrastructure failure is not worker FAIL. The tri-state
+    # auditor returns INCONCLUSIVE and the voter must abstain without writing
+    # a commit/reveal pair.
+    from flchain_fl.transcript_audit import AuditVerdict
+
+    class _InconclusiveAuditor(_Auditor):
+        def audit(self, **kwargs):
+            super().audit(**kwargs)
+
+            class _Result:
+                passed = False
+                score_bps = 0
+                evidence = b"\x03" * 32
+                verdict = AuditVerdict.INCONCLUSIVE
+
+            return _Result()
+
+    chain = _StepChain([1, 2, 3], committee=[ME.hex()], deadline=100, block=1)
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_InconclusiveAuditor(passed=False, score=0),
+        grace_blocks=0,
+    )
+    events = voter.run_once(0)
+    assert events[0]["event"] == "audit_vote_abstained"
+    assert events[0]["reason"] == "audit_inconclusive"
+    assert chain.commits == []
+    assert chain.reveals == []
 
 
 def test_legacy_pending_vote_defaults_to_committed():

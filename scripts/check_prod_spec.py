@@ -18,6 +18,8 @@ Checks the genesis policies that MUST hold on any production FLChain network:
 6. ``TaskRegistry.AllowUnpriced == false`` — every task must declare an
    ``expected_round_cost``, so the S8 economic safety condition
    ``P_audit · f_slash · bond > λ · C_round`` is actually checkable.
+7. ``FlPow.DefaultAuditPolicy == Some(id)`` and an ``AuditPolicies`` entry
+   exists — PoTT epsilon/runtime policy is chain-owned and snapshottable.
 
 Supports both spec styles:
 
@@ -140,6 +142,8 @@ DP_BUDGET_KEY = ("FlPow", "DpBudgetLimit")
 UNBONDING_DELAY_KEY = ("TaskRegistry", "UnbondingDelay")
 REQUIRE_TRANSCRIPT_KEY = ("FlPow", "RequireTranscript")
 ALLOW_UNPRICED_KEY = ("TaskRegistry", "AllowUnpriced")
+DEFAULT_AUDIT_POLICY_KEY = ("FlPow", "DefaultAuditPolicy")
+AUDIT_POLICIES_KEY = ("FlPow", "AuditPolicies")
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +185,7 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
 
     raw_top = _find_raw_top(spec)
     if raw_top is not None:
+
         def raw_bool(pallet: str, item: str) -> bool | None:
             value = raw_top.get("0x" + storage_key(pallet, item))
             if value is None:
@@ -193,7 +198,9 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
                 "raw spec is missing FlPow.AllowDemoParams (genesis build always writes it)"
             )
         elif demo:
-            violations.append("FlPow.AllowDemoParams is true (insecure demo RSA group allowed)")
+            violations.append(
+                "FlPow.AllowDemoParams is true (insecure demo RSA group allowed)"
+            )
 
         unattested = raw_bool(*ALLOW_UNATTESTED_KEY)
         if unattested is None:
@@ -218,7 +225,9 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
             if len(budget_bytes) != 8:
                 violations.append("FlPow.DpBudgetLimit is not a SCALE u64")
             elif int.from_bytes(budget_bytes, "little") == 0:
-                violations.append("FlPow.DpBudgetLimit is 0 (on-chain DP budget disabled)")
+                violations.append(
+                    "FlPow.DpBudgetLimit is 0 (on-chain DP budget disabled)"
+                )
 
         delay = raw_top.get("0x" + storage_key(*UNBONDING_DELAY_KEY))
         if delay is None:
@@ -252,6 +261,35 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
                 "transcript are unauditable)"
             )
 
+        # FL-002: a production chain must have a calibrated default PoTT
+        # audit-execution policy. The storage value is SCALE Option<u32>.
+        policy_raw = raw_top.get("0x" + storage_key(*DEFAULT_AUDIT_POLICY_KEY))
+        if policy_raw is None:
+            violations.append(
+                "raw spec is missing FlPow.DefaultAuditPolicy (a calibrated default "
+                "audit-execution policy is required for PoTT PASS votes)"
+            )
+        else:
+            try:
+                policy_bytes = bytes.fromhex(policy_raw.removeprefix("0x"))
+            except ValueError:
+                policy_bytes = b""
+            policy_present = False
+            if len(policy_bytes) == 5 and policy_bytes[0] == 1:
+                # Policy id 0 is the normal genesis default and is valid.
+                policy_present = True
+            if not policy_present:
+                violations.append(
+                    "FlPow.DefaultAuditPolicy is None/malformed (no on-chain "
+                    "audit-execution policy for PoTT verifiers)"
+                )
+        policy_prefix = "0x" + storage_key(*AUDIT_POLICIES_KEY)
+        if not any(key.startswith(policy_prefix) for key in raw_top):
+            violations.append(
+                "raw spec has no FlPow.AuditPolicies entries (default policy "
+                "id would be dangling)"
+            )
+
         # S8: an unpriced task is one whose bond cannot be SHOWN to deter
         # cheating, so the economic safety condition is unverifiable for it.
         allow_unpriced = raw_bool(*ALLOW_UNPRICED_KEY)
@@ -273,7 +311,9 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
     fl_pow = patch.get("flPow") or {}
     aggregation = patch.get("aggregation") or {}
     if bool(fl_pow.get("allowInsecureDemoParams", False)):
-        violations.append("flPow.allowInsecureDemoParams is true (must be false/absent)")
+        violations.append(
+            "flPow.allowInsecureDemoParams is true (must be false/absent)"
+        )
     # The runtime default is strict/false since MED-4, but production
     # patches must still set this explicitly so the posture is
     # self-documenting and survives any future default flip.
@@ -309,6 +349,32 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
             "flPow.requireTranscript is absent or false (commitments without a "
             "training transcript are unauditable; production must require it)"
         )
+    # FL-002: ε and the reexecutor fingerprint must come from the chain.
+    # A missing/degenerate default policy would let every verifier fall back
+    # to its own local environment value and split the committee.
+    audit_policy = fl_pow.get("defaultAuditPolicy") or {}
+
+    def valid_hash32(value: Any) -> bool:
+        return (
+            isinstance(value, list)
+            and len(value) == 32
+            and all(isinstance(byte, int) and 0 <= byte <= 255 for byte in value)
+            and any(value)
+        )
+
+    if (
+        int(audit_policy.get("epsilonQuantized", 0) or 0) <= 0
+        or int(audit_policy.get("epsilonScale", 0) or 0) > 18
+        or int(audit_policy.get("minReexecutedSteps", 0) or 0) <= 0
+        or not valid_hash32(audit_policy.get("modelRuntimeFingerprint"))
+        or not valid_hash32(audit_policy.get("calibrationManifestHash"))
+    ):
+        violations.append(
+            "flPow.defaultAuditPolicy is absent or degenerate (epsilon must be "
+            "positive/quantized, min_reexecuted_steps > 0, and runtime/"
+            "calibration fingerprints non-zero)"
+        )
+
     # S8 (docs/FLPOW_SECURITY.md): an unpriced task is one whose bond cannot
     # be shown to deter cheating. The runtime default is now STRICT (false,
     # MED-4); production patches should still set the field explicitly so the
@@ -341,7 +407,10 @@ def main() -> int:
             print(f"VIOLATION: {violation}", file=sys.stderr)
         print(f"{args.spec}: NOT production-safe ({len(violations)} violation(s))")
         return 1
-    print(f"{args.spec}: production flags OK")
+    print(
+        f"{args.spec}: production security structure OK "
+        "(calibration provenance is not verified by this check)"
+    )
     return 0
 
 

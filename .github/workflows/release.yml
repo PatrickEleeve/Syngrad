@@ -64,6 +64,12 @@ jobs:
       - run: pip install -e ".[dev]"
       - name: Validate checked-in production genesis policy
         run: python ../scripts/check_prod_spec.py ../chain/specs/production-genesis-patch.json
+
+      - name: Validate protocol manifest (FL-001)
+        run: python3 ../scripts/check_protocol_manifest.py --check
+
+      - name: Validate docs current-implementation blocks (FL-001)
+        run: python3 ../scripts/update_docs_from_manifest.py --check
       - run: |
           python -m pytest tests/ -v \
             --ignore=tests/test_e2e.py \

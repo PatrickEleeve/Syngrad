@@ -172,7 +172,7 @@ These theorems follow from Theorems 2--4 in~\cite{chen2025rings}.
 
 \subsection{Layer 4: Probabilistic Audit}
 
-The final privacy-adjacent layer ensures computation integrity. VRF-based random selection targets 5\% of submissions for off-chain re-execution, with the submit-time VRF proof verified on-chain and the actual selection randomness delayed until after submission. The audit uses a deterministic seed and 64 sampled data points. Cosine similarity between re-executed and submitted gradient statistics must exceed $\tau = 0.95$. Failed audits are recorded on-chain and trigger the rewards pallet's escalating \texttt{AuditFailure} penalty, currently 10\% base slashing plus 2.5 percentage points per repeat offence, capped at 80\%.
+The final privacy-adjacent layer provides probabilistic computation-integrity checks. The current runtime selects 25\% of submissions, pins delayed audit entropy, and asks a bonded verifier committee to commit--reveal votes after re-executing every selected PoTT step under the audit's chain-snapshotted epsilon policy. Unsupported execution, missing data availability, or a runtime-fingerprint mismatch is \texttt{INCONCLUSIVE} and causes abstention rather than worker failure. Explicit failed audits are recorded on-chain and trigger the rewards pallet's escalating \texttt{AuditFailure} penalty, currently 10\% base slashing plus 2.5 percentage points per repeat offence, capped at 80\%.
 
 \subsection{Trust Model Summary}
 

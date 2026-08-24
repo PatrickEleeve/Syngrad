@@ -3,7 +3,24 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **30** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **32** (`chain/runtime/src/lib.rs`; 32 = FL-001
+  protocol manifest, FL-002 tri-state PoTT audit policy storage
+  (`AuditPolicies` / `TaskAuditPolicies` / `AuditPolicySnapshots`,
+  `DefaultAuditPolicy`, call indices 13 and 14, appended events/errors),
+  FL-007 chain-backed `num_samples <= n_records` gate, and
+  `FL_PROTOCOL_VERSION = 2`. No existing call index or storage layout was
+  reused or changed; production genesis must now supply
+  `flPow.defaultAuditPolicy` (checked by `scripts/check_prod_spec.py`).
+  Python verifiers must understand `AuditVerdict.INCONCLUSIVE`; a v1
+  sidecar that maps it to FAIL is protocol-incompatible. The audit vote
+  commitment domain is now `FLCHAIN-AUDIT-VOTE-COMMIT-V2` and includes the
+  snapshotted `policy_id`; PoTT failure evidence uses
+  `FLCHAIN-POTT-EVIDENCE-V2` and also binds that id. The protocol-2
+  `RoundContext` cross-language golden vector replaces the protocol-1 vector.
+  Testnet reset, no migration: open v1 audit commitments, sidecar pending-vote
+  files, policy-less audits, and protocol-1 round preimages do not cross the
+  reset. See `docs/adr/0032-chain-owned-pott-audit-policy.md`.
+  10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -173,8 +190,11 @@ changes an interface listed here must update this file in the same commit.**
   (`MaxChallengeCommittee`), and the production-safe runtime default
   `DefaultUnbondingDelayBlocks` (dev/local specs opt back to 0).
 - Runtime `transaction_version`: **1**
-- FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
-  protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
+- FL application protocol: `FL_PROTOCOL_VERSION = 2` (`chain/runtime/src/lib.rs`);
+  v2 adds tri-state audit verdicts (`PASS` / `FAIL` / `INCONCLUSIVE`) and the
+  chain audit-policy read path. protobuf envelopes still carry
+  `protocol_version` (0 = legacy pre-versioning); receivers must reject
+  versions they do not implement.
 - Proto package: `flchain.v1` (`proto/*.proto`; Python stubs checked in at
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).

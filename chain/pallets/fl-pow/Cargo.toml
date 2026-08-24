@@ -13,6 +13,7 @@ frame-support.workspace = true
 frame-system.workspace = true
 num-bigint.workspace = true
 scale-info.workspace = true
+serde.workspace = true
 sha2.workspace = true
 sp-core.workspace = true
 sp-io.workspace = true
@@ -36,6 +37,7 @@ std = [
     "frame-system/std",
     "num-bigint/std",
     "scale-info/std",
+    "serde/std",
     "sha2/std",
     "sp-core/std",
     "sp-io/std",
