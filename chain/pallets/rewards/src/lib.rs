@@ -1128,7 +1128,7 @@ pub mod pallet {
                 }
             });
             EpochTaskContributions::<T>::mutate((task_id, epoch, &worker), |maybe_score| {
-                let mut score = maybe_score.take().unwrap_or_else(|| TaskContributionScore {
+                let mut score = maybe_score.take().unwrap_or(TaskContributionScore {
                     total_samples: 0,
                     total_steps: 0,
                     commitment_count: 0,
@@ -1153,7 +1153,7 @@ pub mod pallet {
                 *maybe_score = Some(score);
             });
             EpochContributions::<T>::mutate(epoch, &worker, |maybe_score| {
-                let mut score = maybe_score.take().unwrap_or_else(|| ContributionScore {
+                let mut score = maybe_score.take().unwrap_or(ContributionScore {
                     account: worker.clone(),
                     total_samples: 0,
                     total_steps: 0,
