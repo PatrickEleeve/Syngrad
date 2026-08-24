@@ -3,10 +3,9 @@
 The `flchain-node` Substrate node binary is implemented. It wires:
 
 - **CLI** (`src/cli.rs`): standard `sc_cli::RunCmd` plus the `key` subcommand.
-- **Service** (`src/service.rs`): Aura block authoring over the DPoS-elected
-  authority set, with longest-chain fork choice. There is **no finality gadget**
-  (no GRANDPA/BABE) today — blocks are probabilistically final. A deterministic
-  BFT finality gadget is future work.
+- **Service** (`src/service.rs`): Aura block authoring and GRANDPA finality
+  over the DPoS-elected authority set; session keys (Aura + GRANDPA) rotate
+  atomically with the DPoS election.
 - **RPC** (`src/rpc.rs`): the standard system/state/author RPC surface.
 - **Chain spec** (`src/chain_spec.rs`): `dev` (single Alice authority) and
   `local` (Alice + Bob + Charlie authorities) presets, seeding DPoS candidates

@@ -15,9 +15,10 @@ production-spec posture is ``aggregation.allow_unattested_finalize=false``.
 P2b transcript audit (optional but load-bearing): set ``VERIFIER_POTT=1``
 and ``VERIFIER_EVAL_MODEL`` and each pass ALSO plays this account's part in
 the commit-reveal audit vote, re-executing a beacon-selected slice of the
-audited worker's claimed trajectory (docs/FLPOW_SECURITY.md S1). Without it
-the verdict is "a reveal showed up", which cannot distinguish real training
-from a well-formed fabrication.
+audited worker's claimed trajectory (docs/FLPOW_SECURITY.md S1). When PoTT is
+disabled or its chain policy is
+unavailable/incompatible, the verifier abstains; it never converts that
+infrastructure gap into a worker PASS or FAIL.
 
 Spec 14 loss reporting (optional): set ``VERIFIER_EVAL_MODEL``
 (``demo``/``mnist-cnn``; requires torch and the independent DA store
@@ -55,9 +56,7 @@ TASK_IDS = [
 INTERVAL = float(os.getenv("VERIFIER_INTERVAL_SECONDS", "15"))
 # Per-shard rounds phase 3: one verifier instance per (task, shard).
 SHARDS = [
-    int(raw)
-    for raw in os.getenv("VERIFIER_SHARDS", "0").split(",")
-    if raw.strip()
+    int(raw) for raw in os.getenv("VERIFIER_SHARDS", "0").split(",") if raw.strip()
 ]
 POTT = os.getenv("VERIFIER_POTT", "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -66,10 +65,8 @@ def build_audit_voter(chain):
     """This account's commit-reveal audit voter, or `None` if PoTT is off.
 
     Built with a real `TranscriptAuditor` when the model family is
-    configured. A verifier WITHOUT one falls back to "a reveal showed up",
-    which is exactly the verdict P2b exists to replace — so this refuses to
-    build a voter it cannot back with re-execution, rather than quietly
-    voting on nothing.
+    configured. A verifier without one cannot substantiate either worker
+    verdict, so this refuses to build instead of relying on reveal presence.
     """
     if not POTT:
         return None
@@ -97,10 +94,62 @@ def build_audit_voter(chain):
         return trainer.model, trainer.optimizer, trainer.loss_fn
 
     epsilon_raw = os.getenv("VERIFIER_POTT_EPSILON", "").strip()
+    dev_epsilon_override = os.getenv(
+        "FLCHAIN_DEV_ALLOW_LOCAL_EPSILON", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}
+
+    def epsilon_provider(*, worker, task_id, epoch, shard_index):
+        """Prefer the chain audit-execution policy; never infer ε from env in
+        production.
+
+        FL-002: `VERIFIER_POTT_EPSILON` is a dev-only calibration override.
+        Without the explicit dev flag it is ignored. A missing snapshot or
+        runtime fingerprint raises ``AuditPolicyIncompatible`` and therefore
+        becomes an INCONCLUSIVE abstention.
+        """
+        from flchain_fl.transcript_audit import (
+            AuditPolicyIncompatible,
+            AuditPolicyUnavailable,
+        )
+
+        chain_policy = getattr(chain, "audit_execution_policy", None)
+        if not callable(chain_policy):
+            raise AuditPolicyUnavailable("chain client has no audit-policy reader")
+        try:
+            policy = chain_policy(task_id, worker, epoch, shard_index)
+        except Exception as exc:  # noqa: BLE001 - converted to abstention
+            raise AuditPolicyUnavailable(str(exc)[:120]) from exc
+        if not policy:
+            raise AuditPolicyUnavailable("no chain audit-policy snapshot")
+
+        expected_fingerprint = os.getenv(
+            "VERIFIER_MODEL_RUNTIME_FINGERPRINT", ""
+        ).strip()
+        try:
+            expected = bytes.fromhex(expected_fingerprint)
+        except ValueError as exc:
+            raise AuditPolicyIncompatible(
+                "VERIFIER_MODEL_RUNTIME_FINGERPRINT must be 32-byte hex"
+            ) from exc
+        actual = bytes(policy.get("model_runtime_fingerprint") or b"")
+        if not dev_epsilon_override and len(expected) != 32:
+            raise AuditPolicyIncompatible(
+                "VERIFIER_MODEL_RUNTIME_FINGERPRINT is required in production"
+            )
+        if expected and actual != expected:
+            raise AuditPolicyIncompatible(
+                "verifier model runtime fingerprint does not match the chain policy"
+            )
+
+        resolved = dict(policy)
+        if epsilon_raw and dev_epsilon_override:
+            resolved["epsilon"] = float(epsilon_raw)
+        return resolved
+
     auditor = TranscriptAuditor(
         chain,
         reexecutor=TorchStepReexecutor(factory),
-        epsilon=float(epsilon_raw) if epsilon_raw else None,
+        epsilon=epsilon_provider,
     )
     return AuditCommitteeVoter(
         chain,

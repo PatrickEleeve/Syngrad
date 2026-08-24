@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Operator loop: verify selected DP reveals and settle epochs continuously.
 
-FL-PoW schedules probabilistic audits on ~5% of submissions; if nobody
+FL-PoW schedules probabilistic audits on the manifest-defined fraction of
+submissions (25% in the current production profile); if nobody
 resolves them the pending queue hits its on-chain bound and every further
 submission fails with TooManyPendingAudits (observed in practice: the FL
 layer froze at epoch 57 while the chain kept finalizing happily). Rewards

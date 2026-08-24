@@ -111,9 +111,9 @@ pub mod pallet {
     use super::BalanceOf;
     use super::{
         AGGREGATOR_RESERVE_ID, CreateTaskParams, CrtPrimesOf, ModelNameOf, ModelSpecData,
-        ShardAssignmentOf, SketchConfig, TASK_RESERVE_ID, TaskId, TaskStatus, TrainingTaskOf,
-        VERIFIER_RESERVE_ID, VerificationProfile, WORKER_RESERVE_ID, WorkerCapabilityOf,
-        assign_shards,
+        ShardAssignmentOf, SketchConfig, TASK_RESERVE_ID, TaskEpochObserver, TaskId, TaskStatus,
+        TrainingTaskOf, VERIFIER_RESERVE_ID, VerificationProfile, WORKER_RESERVE_ID,
+        WorkerCapabilityOf, assign_shards,
     };
     use sp_runtime::traits::{SaturatedConversion, Saturating, Zero};
 
@@ -137,12 +137,12 @@ pub mod pallet {
         #[pallet::constant]
         type MaxActiveTasks: Get<u32>;
 
-        /// Supplies the CURRENT chain epoch (Codex P2): the storage migration
-        /// seeds `CurrentEpoch` from this so a live upgrade during epoch N>1
-        /// doesn't leave the signed auto-assign gate stuck at epoch 0 until
-        /// the next session transition. Wired to the dpos pallet's
-        /// `current_epoch()` in the runtime.
+        /// Supplies the current DPoS/session epoch so the storage migration
+        /// can seed `CurrentEpoch` on a mid-epoch upgrade.
         type EpochProvider: frame_support::traits::Get<u32>;
+
+        /// Observes a task training-epoch advance (finished_epoch -> new epoch).
+        type TaskEpochObserver: TaskEpochObserver;
 
         /// Initial scheduler reliability assigned to newly registered workers.
         ///
@@ -1915,6 +1915,9 @@ pub mod pallet {
         /// aggregation pallet calls this only after the all-shards epoch
         /// barrier completes.
         pub fn advance_task_epoch_unchecked(task_id: TaskId) -> Result<u32, DispatchError> {
+            let finished_epoch = Tasks::<T>::get(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?
+                .epoch;
             let epoch = Tasks::<T>::try_mutate(task_id, |task| -> Result<u32, DispatchError> {
                 let task = task.as_mut().ok_or(Error::<T>::TaskNotFound)?;
                 ensure!(
@@ -1925,6 +1928,7 @@ pub mod pallet {
                 Ok(task.epoch)
             })?;
             Self::deposit_event(Event::TaskEpochAdvanced { task_id, epoch });
+            T::TaskEpochObserver::on_task_epoch_advanced(task_id, finished_epoch);
             Ok(epoch)
         }
 
@@ -2014,6 +2018,14 @@ pub mod pallet {
         }
     }
 }
+
+/// Observes a task training epoch advancing; the DPoS observer receives a
+/// session index and must not be mistaken for `task.epoch`.
+pub trait TaskEpochObserver {
+    fn on_task_epoch_advanced(_task_id: TaskId, _finished_epoch: u32) {}
+}
+
+impl TaskEpochObserver for () {}
 
 /// Implement `EpochObserver` for the task-registry pallet.
 /// On new epoch, auto-assign any pending tasks to available workers.

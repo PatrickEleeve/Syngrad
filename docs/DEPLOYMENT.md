@@ -317,15 +317,23 @@ spec's genesis patch too:
 
 ```bash
 python scripts/check_prod_spec.py testnet-raw.json
-# exit 0 = production-safe. It enforces:
+# exit 0 = structurally valid production security posture. It enforces:
 #   flPow.allowInsecureDemoParams  == false (or absent → strict default)
 #   aggregation.allowUnattestedFinalize == false (MUST be present + false)
 #   flPow.dpBudgetLimitMilli       present and > 0
+#   flPow.defaultAuditPolicy       present with non-degenerate fields
 ```
 
 A raw spec stores these as SCALE values at the `FlPow/AllowDemoParams`,
 `Aggregation/AllowUnattested`, and `FlPow/DpBudgetLimit` storage keys; the
 checker validates both the patch and raw layouts.
+
+The checker validates structure, not provenance: it cannot prove that PoTT
+epsilon or the two fingerprints came from representative fleet calibration.
+The checked-in patch contains a public-testnet seed policy. Replace it with
+the measured deployment policy described by the fleet-calibration launch
+blocker in `docs/PRODUCTION_READINESS.md` before treating the generated spec
+as production-ready.
 
 ## 2. Validator onboarding
 

@@ -30,10 +30,12 @@ per-step update magnitude AND above one quantization unit `2^-scale_log2`
 (below that the state hash cannot see a perturbation at all, so a tighter ε
 would only produce false positives).
 
-**A missing or unparseable reveal is a FAILURE, never a pass.** So is an
-audit the chain cannot scope (no pinned beacon, no PoTT binding). The whole
-point of P2b is that "we could not check" and "we checked and it was fine"
-stop being the same outcome.
+**A missing or unparseable reveal is a FAILURE, never a pass.** A verifier
+that cannot perform the deterministic checks (no reexecutor, unsupported
+model/optimizer, missing chain binding, local execution failure) returns
+`INCONCLUSIVE` and the committee voter abstains. The whole point of P2b is
+that "we could not check", "we checked and it was fine", and "the worker
+cheated" remain three distinct outcomes.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Sequence
 
 from .pott import (
@@ -58,6 +61,9 @@ from .pott import (
 __all__ = [
     "MAX_AUDIT_RECORDS_PER_ROUND",
     "AuditFinding",
+    "AuditPolicyIncompatible",
+    "AuditPolicyUnavailable",
+    "AuditVerdict",
     "TranscriptAuditor",
     "TranscriptAuditResult",
     "default_epsilon",
@@ -82,8 +88,6 @@ FINDING_NOT_REEXECUTABLE = "not_reexecutable"
 FINDING_REVEAL_TOO_LARGE = "reveal_exceeds_privacy_budget"
 
 
-
-
 def default_epsilon(scale_log2: int = DEFAULT_SCALE_LOG2) -> float:
     """Tolerance floor for check 4.
 
@@ -96,7 +100,9 @@ def default_epsilon(scale_log2: int = DEFAULT_SCALE_LOG2) -> float:
     return 8.0 * (2.0 ** -int(scale_log2))
 
 
-def evidence_hash(findings: Sequence["AuditFinding"]) -> bytes | None:
+def evidence_hash(
+    findings: Sequence["AuditFinding"], policy_id: int | None = None
+) -> bytes | None:
     """Digest of what failed, committed with the vote.
 
     `None` when nothing failed. The chain stores only this hash: the reveal
@@ -110,7 +116,12 @@ def evidence_hash(findings: Sequence["AuditFinding"]) -> bytes | None:
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
-    return hashlib.sha256(b"flchain-pott-evidence-v1" + payload).digest()
+    bound_policy = (
+        int(policy_id).to_bytes(4, "little", signed=False)
+        if policy_id is not None
+        else b"\xff" * 4
+    )
+    return hashlib.sha256(b"FLCHAIN-POTT-EVIDENCE-V2" + bound_policy + payload).digest()
 
 
 @dataclass(slots=True)
@@ -120,21 +131,86 @@ class AuditFinding:
     detail: str = ""
 
 
+class AuditPolicyIncompatible(RuntimeError):
+    """The chain audit policy does not match this verifier's runtime.
+
+    Raised by an ε policy provider when the chain-side model/runtime
+    fingerprint is incompatible. The auditor converts this into an
+    INCONCLUSIVE verdict so the voter abstains instead of using a local ε.
+    """
+
+
+class AuditPolicyUnavailable(AuditPolicyIncompatible):
+    """The chain policy snapshot cannot be read for this audit."""
+
+
+class AuditVerdict(str, Enum):
+    """Three-valued audit outcome (FL-002).
+
+    ``PASS`` and ``FAIL`` are assertions about the worker. ``INCONCLUSIVE``
+    is an assertion about the verifier's ability to determine either of the
+    former: no reexecutor, unsupported model/optimizer/dtype, incompatible
+    runtime fingerprint, or a DA/local-execution failure. Voters must abstain
+    on ``INCONCLUSIVE`` rather than casting either worker verdict.
+    """
+
+    PASS = "pass"
+    FAIL = "fail"
+    INCONCLUSIVE = "inconclusive"
+
+
 @dataclass(slots=True)
 class TranscriptAuditResult:
+    #: Backwards-compatible boolean projection of ``verdict``. New code MUST
+    #: branch on ``verdict``; this field exists for older call sites and is
+    #: never true for an INCONCLUSIVE result.
     passed: bool
-    #: 0..10_000. Full marks only when every audited step re-executed within
-    #: tolerance; a partial pass is not a thing — one bad step is a bad round.
+    #: 0..10_000. Full marks only for PASS (every selected step re-executed
+    #: within tolerance). FAIL and INCONCLUSIVE both score zero.
     score_bps: int
     findings: list[AuditFinding] = field(default_factory=list)
     steps_checked: int = 0
     steps_reexecuted: int = 0
     #: Largest observed `‖θ_recomputed − θ_claimed‖_∞`, for ε calibration.
     max_deviation: float = 0.0
+    #: The authoritative three-state verdict. Defaults to a projection of the
+    #: legacy ``passed`` argument only when the full PASS invariant below is
+    #: satisfied.
+    verdict: AuditVerdict = AuditVerdict.FAIL
+    #: Number of beacon-selected steps this result was required to inspect.
+    expected_steps: int = 0
+    #: Immutable chain policy snapshot used for epsilon/runtime checks.
+    policy_id: int | None = None
+    #: Chain policy floor for the number of re-executed selected steps.
+    min_reexecuted_steps: int = 1
+
+    def __post_init__(self) -> None:
+        requested_pass = self.verdict is AuditVerdict.PASS or self.passed
+        pass_invariant = (
+            not self.findings
+            and self.expected_steps > 0
+            and self.steps_checked == self.expected_steps
+            and self.steps_reexecuted == self.expected_steps
+            and self.steps_reexecuted >= self.min_reexecuted_steps
+        )
+        if requested_pass and pass_invariant:
+            self.verdict = AuditVerdict.PASS
+            self.passed = True
+            self.score_bps = 10_000
+        elif requested_pass:
+            # A legacy caller setting only ``passed=True`` must never recreate
+            # the original structural-only PASS bug.
+            self.verdict = AuditVerdict.INCONCLUSIVE
+            self.passed = False
+            self.score_bps = 0
+        else:
+            self.passed = False
+            if self.verdict is not AuditVerdict.FAIL:
+                self.score_bps = 0
 
     @property
     def evidence(self) -> bytes | None:
-        return evidence_hash(self.findings)
+        return evidence_hash(self.findings, self.policy_id)
 
 
 class TranscriptAuditor:
@@ -143,9 +219,9 @@ class TranscriptAuditor:
     `chain` must expose `get_dataset_commitment` (or `dataset_commitment_at`)
     and `get_commitment_transcript_meta`; `reexecutor` is an optional
     single-step re-execution backend (see `TorchStepReexecutor`). Without a
-    re-executor, checks 0–3 still run and a round that passes them is scored
-    as *structurally* sound but NOT re-executed — reported explicitly rather
-    than counted as a full pass.
+    re-executor checks 0–3 still run, but a structurally sound round is
+    returned as `AuditVerdict.INCONCLUSIVE` — PASS requires every selected
+    step to be re-executed within tolerance.
     """
 
     def __init__(
@@ -172,27 +248,49 @@ class TranscriptAuditor:
         findings: list[AuditFinding] = []
 
         if reveal is None:
-            return TranscriptAuditResult(
-                False, 0, [AuditFinding(FINDING_NO_REVEAL)]
-            )
+            return TranscriptAuditResult(False, 0, [AuditFinding(FINDING_NO_REVEAL)])
         if steps is None:
             # The chain could not scope this audit — no pinned beacon, or the
-            # commitment carried no PoTT binding. Unauditable is a failure.
+            # commitment carried no PoTT binding. That is a verifier/chain
+            # capability failure, not evidence against the worker: abstain.
             return TranscriptAuditResult(
                 False,
                 0,
-                [AuditFinding(FINDING_NOT_REEXECUTABLE, detail="no audited steps on chain")],
+                [
+                    AuditFinding(
+                        FINDING_NOT_REEXECUTABLE, detail="no audited steps on chain"
+                    )
+                ],
+                0,
+                0,
+                0.0,
+                AuditVerdict.INCONCLUSIVE,
+            )
+        expected_steps = [int(step) for step in steps]
+        if not expected_steps:
+            return TranscriptAuditResult(
+                False,
+                0,
+                [
+                    AuditFinding(
+                        FINDING_NOT_REEXECUTABLE, detail="empty audited step set"
+                    )
+                ],
+                0,
+                0,
+                0.0,
+                AuditVerdict.INCONCLUSIVE,
             )
 
-        payload = reveal if isinstance(reveal, dict) else getattr(reveal, "__dict__", None)
+        payload = (
+            reveal if isinstance(reveal, dict) else getattr(reveal, "__dict__", None)
+        )
         if isinstance(payload, dict) and "transcript" in payload:
             # The worker publishes ONE reveal envelope carrying both the DP
             # material (M7) and the transcript opening (P2b); unwrap ours.
             payload = payload.get("transcript")
         if not isinstance(payload, dict) or "steps" not in payload:
-            return TranscriptAuditResult(
-                False, 0, [AuditFinding(FINDING_MALFORMED)]
-            )
+            return TranscriptAuditResult(False, 0, [AuditFinding(FINDING_MALFORMED)])
 
         try:
             scale_log2 = int(payload.get("scale_log2", DEFAULT_SCALE_LOG2))
@@ -224,11 +322,31 @@ class TranscriptAuditor:
         # --- check 0: the dataset commitment comes from the CHAIN --------
         committed = self._chain_data_root(task_id, worker, epoch)
         if committed is None:
-            findings.append(AuditFinding(FINDING_NO_DATASET_COMMITMENT))
-            return TranscriptAuditResult(False, 0, findings)
+            findings.append(
+                AuditFinding(
+                    FINDING_NO_DATASET_COMMITMENT,
+                    detail="verifier cannot resolve a chain dataset commitment",
+                )
+            )
+            return TranscriptAuditResult(
+                False, 0, findings, 0, 0, 0.0, AuditVerdict.INCONCLUSIVE
+            )
         data_root, committed_records = committed
 
         on_chain = self._chain_transcript_meta(task_id, worker, epoch, shard_index)
+        if on_chain is None:
+            # Without the on-chain transcript binding the verifier cannot pin
+            # the reveal to the committed trajectory. This is a verifier/chain
+            # capability failure, not proof that the worker cheated.
+            findings.append(
+                AuditFinding(
+                    FINDING_NOT_REEXECUTABLE,
+                    detail="no on-chain transcript metadata available",
+                )
+            )
+            return TranscriptAuditResult(
+                False, 0, findings, 0, 0, 0.0, AuditVerdict.INCONCLUSIVE
+            )
         try:
             expected_commitment = training_commitment(
                 data_root=data_root,
@@ -241,29 +359,66 @@ class TranscriptAuditor:
             # value) must fail the audit cleanly, never crash the committee.
             findings.append(AuditFinding(FINDING_MALFORMED, detail=str(exc)[:120]))
             return TranscriptAuditResult(False, 0, findings)
-        if on_chain is not None:
-            if bytes(on_chain.get("training_commitment", b"")) != expected_commitment:
-                # Either the worker trained on a dataset other than the one it
-                # pre-committed, or it lied about a hyperparameter in the
-                # reveal. Both land here, and both are fatal.
-                findings.append(AuditFinding(FINDING_COMMITMENT_MISMATCH))
-                return TranscriptAuditResult(False, 0, findings)
-            if bytes(on_chain.get("transcript_root", b"")) != transcript_root:
-                findings.append(
-                    AuditFinding(
-                        FINDING_COMMITMENT_MISMATCH, detail="transcript_root"
-                    )
-                )
-                return TranscriptAuditResult(False, 0, findings)
+        if bytes(on_chain.get("training_commitment", b"")) != expected_commitment:
+            # Either the worker trained on a dataset other than the one it
+            # pre-committed, or it lied about a hyperparameter in the
+            # reveal. Both land here, and both are fatal.
+            findings.append(AuditFinding(FINDING_COMMITMENT_MISMATCH))
+            return TranscriptAuditResult(False, 0, findings)
+        if bytes(on_chain.get("transcript_root", b"")) != transcript_root:
+            findings.append(
+                AuditFinding(FINDING_COMMITMENT_MISMATCH, detail="transcript_root")
+            )
+            return TranscriptAuditResult(False, 0, findings)
 
         batch_size = int(hyper_params.get("batch_size", 0))
         checked = 0
         reexecuted = 0
         max_deviation = 0.0
-        epsilon = self._epsilon if self._epsilon is not None else default_epsilon(scale_log2)
+        try:
+            epsilon, policy_id, min_reexecuted_steps = self._resolve_policy(
+                worker=worker,
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=shard_index,
+                fallback=default_epsilon(scale_log2),
+            )
+        except AuditPolicyIncompatible as exc:
+            findings.append(
+                AuditFinding(
+                    FINDING_NOT_REEXECUTABLE,
+                    detail=f"chain audit policy incompatible: {exc}",
+                )
+            )
+            return TranscriptAuditResult(
+                passed=False,
+                score_bps=0,
+                findings=findings,
+                verdict=AuditVerdict.INCONCLUSIVE,
+                expected_steps=len(expected_steps),
+            )
 
-        for step in steps:
-            step = int(step)
+        if len(expected_steps) < min_reexecuted_steps:
+            findings.append(
+                AuditFinding(
+                    FINDING_NOT_REEXECUTABLE,
+                    detail=(
+                        f"chain selected {len(expected_steps)} steps but policy "
+                        f"requires at least {min_reexecuted_steps}"
+                    ),
+                )
+            )
+            return TranscriptAuditResult(
+                passed=False,
+                score_bps=0,
+                findings=findings,
+                verdict=AuditVerdict.INCONCLUSIVE,
+                expected_steps=len(expected_steps),
+                policy_id=policy_id,
+                min_reexecuted_steps=min_reexecuted_steps,
+            )
+
+        for step in expected_steps:
             entry = revealed.get(step)
             if entry is None:
                 # A worker that reveals only the steps it can defend is
@@ -296,9 +451,7 @@ class TranscriptAuditor:
             if step == 0 and state_before_hash != model_root:
                 # LOW-13: step 0 must depart from the committed model_root. A
                 # transcript that starts from anything else was fabricated.
-                findings.append(
-                    AuditFinding(FINDING_MODEL_ROOT_MISMATCH, step=step)
-                )
+                findings.append(AuditFinding(FINDING_MODEL_ROOT_MISMATCH, step=step))
                 continue
             if not verify_merkle_path(leaf, step, path, transcript_root):
                 # The states do not belong to the committed trajectory at all.
@@ -316,7 +469,9 @@ class TranscriptAuditor:
                 except (KeyError, TypeError, ValueError, OverflowError):
                     record_ok = False
                     break
-                if not verify_merkle_path(record_leaf, record_index, record_path, data_root):
+                if not verify_merkle_path(
+                    record_leaf, record_index, record_path, data_root
+                ):
                     record_ok = False
                     break
             if not record_ok:
@@ -327,7 +482,9 @@ class TranscriptAuditor:
             # MED-9: the PRF's dataset size is the CHAIN's committed n_records,
             # never the reveal's self-reported one — otherwise a worker that
             # inflated its committed dataset could force a cheaper batch.
-            expected_indices = derive_batch_indices(seed, step, batch_size, committed_records)
+            expected_indices = derive_batch_indices(
+                seed, step, batch_size, committed_records
+            )
             if [int(opened["index"]) for opened in batch] != expected_indices:
                 findings.append(AuditFinding(FINDING_BATCH_MISMATCH, step=step))
                 continue
@@ -364,21 +521,112 @@ class TranscriptAuditor:
                     )
                 )
 
-        passed = not findings and checked == len(list(steps)) and checked > 0
-        # A round that cleared the structural checks but was never
-        # re-executed is NOT a full pass: report it at a reduced score so the
-        # difference between "checked" and "could not check" stays visible.
-        score = 10_000 if passed and reexecuted == checked else (5_000 if passed else 0)
+        expected_checked = len(expected_steps)
+        hard_findings = [
+            finding for finding in findings if finding.kind != FINDING_NOT_REEXECUTABLE
+        ]
+        if hard_findings:
+            verdict = AuditVerdict.FAIL
+        elif (
+            findings
+            or self._reexecutor is None
+            or checked != expected_checked
+            or reexecuted != expected_checked
+        ):
+            # Structural checks alone can never justify PASS. A missing
+            # reexecutor, an exception while rebuilding the model/optimizer,
+            # or an unavailable chain binding is a verifier-capability gap:
+            # abstain rather than slash the worker.
+            if not findings and self._reexecutor is None:
+                findings.append(
+                    AuditFinding(
+                        FINDING_NOT_REEXECUTABLE,
+                        detail="no reexecutor configured; PASS requires re-execution",
+                    )
+                )
+            verdict = AuditVerdict.INCONCLUSIVE
+        else:
+            verdict = AuditVerdict.PASS
+
         return TranscriptAuditResult(
-            passed=passed,
-            score_bps=score,
+            passed=verdict is AuditVerdict.PASS,
+            score_bps=10_000 if verdict is AuditVerdict.PASS else 0,
             findings=findings,
             steps_checked=checked,
             steps_reexecuted=reexecuted,
             max_deviation=max_deviation,
+            verdict=verdict,
+            expected_steps=expected_checked,
+            policy_id=policy_id,
+            min_reexecuted_steps=min_reexecuted_steps,
         )
 
     # -- chain reads -----------------------------------------------------
+
+    def _resolve_policy(
+        self,
+        *,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        fallback: float,
+    ) -> tuple[float, int | None, int]:
+        """Resolve ε and policy identity without trusting a local default.
+
+        A fixed float remains supported for deterministic tests and legacy
+        development callers. A callable is a chain-policy provider and must
+        return a policy mapping with ``policy_id``, ``epsilon`` and
+        ``min_reexecuted_steps``. Missing policy/RPC state is INCONCLUSIVE;
+        production never falls back to a verifier-local epsilon.
+        """
+        epsilon = self._epsilon
+        if callable(epsilon):
+            try:
+                policy = epsilon(
+                    worker=worker,
+                    task_id=task_id,
+                    epoch=epoch,
+                    shard_index=shard_index,
+                )
+            except AuditPolicyIncompatible:
+                raise
+            except Exception as exc:  # noqa: BLE001 - converted to abstention
+                raise AuditPolicyUnavailable(str(exc)[:120]) from exc
+            if policy is None:
+                raise AuditPolicyUnavailable("no chain audit-policy snapshot")
+            if not isinstance(policy, dict):
+                # Compatibility for development-only providers used by older
+                # tests. Such a result has no chain policy identity and must
+                # not be used by the production voter.
+                epsilon = policy
+                policy_id = None
+                min_steps = 1
+            else:
+                try:
+                    epsilon = policy["epsilon"]
+                    policy_id = int(policy["policy_id"])
+                    min_steps = int(policy["min_reexecuted_steps"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise AuditPolicyUnavailable(
+                        "malformed chain audit-policy snapshot"
+                    ) from exc
+                if policy_id < 0 or min_steps <= 0:
+                    raise AuditPolicyUnavailable(
+                        "invalid policy id or min_reexecuted_steps"
+                    )
+        else:
+            policy_id = None
+            min_steps = 1
+        if epsilon is None:
+            return fallback, policy_id, min_steps
+        try:
+            resolved = float(epsilon)
+        except (TypeError, ValueError):
+            raise AuditPolicyUnavailable("audit epsilon is not numeric")
+        if resolved <= 0.0:
+            raise AuditPolicyUnavailable("audit epsilon must be positive")
+        return resolved, policy_id, min_steps
 
     def _chain_data_root(
         self, task_id: int, worker: str, epoch: int

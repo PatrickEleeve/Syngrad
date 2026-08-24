@@ -16,8 +16,8 @@ drove:
 
 Contributions are derived on-chain from verified commitments (fl-pow ->
 rewards observer); the drivers no longer mirror them with Root extrinsics.
-Audit verdicts require a ceil(2c/3) threshold of the DPoS delegate
-committee — configure the operator with the committee keys it controls.
+Audit verdicts use the sampled audit committee commit/reveal path; configure
+the operator with the committee keys it controls.
 """
 
 from __future__ import annotations
@@ -91,8 +91,7 @@ class AuditorDaemon:
     ) -> None:
         self._chain = chain_client
         self._min_dp_sigma_quantized = int(min_dp_sigma_quantized)
-        # Committee keys this operator votes with (audit verdicts need a
-        # ceil(2c/3) threshold of the DPoS delegate set).
+        # Committee keys this operator votes with (P1 commit/reveal).
         self._committee_uris = list(committee_uris or [])
 
     def resolve_pending(

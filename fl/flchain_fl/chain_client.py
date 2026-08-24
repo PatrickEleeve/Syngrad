@@ -12,7 +12,9 @@ from ._encoding import int_to_bytes as _int_to_bytes
 from ._encoding import mapping_get as _mapping_get
 from .vss_prover import CommitmentBundle, PublicParams
 
-PUBLIC_DEV_KEY_URIS = frozenset({"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"})
+PUBLIC_DEV_KEY_URIS = frozenset(
+    {"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"}
+)
 
 
 def _commitment_is_verified(
@@ -122,6 +124,14 @@ class InMemoryChainClient:
         # supersede-with-depth-1 semantics as
         # `TaskRegistry.WorkerDatasetCommitments`.
         self.dataset_commitments: dict[tuple[int, str], dict[str, Any]] = {}
+        # FL-002 mirror: audit execution policy epsilon keyed by audit scope.
+        # Production reads this from FlPow.AuditPolicySnapshots; the in-memory
+        # twin exposes the same method so verifier tests can prove two
+        # sidecars with different local environment variables converge on one
+        # chain value.
+        self.audit_policy_epsilons: dict[tuple[int, str, int, int], float] = {}
+        self.audit_policy_fingerprints: dict[tuple[int, str, int, int], bytes] = {}
+        self.audit_policy_ids: dict[tuple[int, str, int, int], int] = {}
 
     def create_task(
         self,
@@ -133,9 +143,13 @@ class InMemoryChainClient:
         params_id: bytes | str | None = None,
         **_: Any,
     ) -> None:
-        self.tasks.setdefault(task_id, TaskRecord(task_id=task_id, model_hash=model_hash))
+        self.tasks.setdefault(
+            task_id, TaskRecord(task_id=task_id, model_hash=model_hash)
+        )
         if params_id is not None or public_params is not None:
-            self.task_params_ids[int(task_id)] = _params_id_bytes(params_id, public_params)
+            self.task_params_ids[int(task_id)] = _params_id_bytes(
+                params_id, public_params
+            )
         # Spec 15 mirror: record the data-plane profile per task.
         self.task_profiles = getattr(self, "task_profiles", {})
         self.task_profiles[int(task_id)] = _task_profile_value(task_profile)
@@ -229,6 +243,36 @@ class InMemoryChainClient:
             return previous["data_root"], previous["n_records"]
         return None
 
+    def audit_execution_policy(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> dict[str, Any] | None:
+        """FL-002: the full chain audit-execution policy for this scope."""
+        scope = (int(task_id), str(worker), int(epoch), int(shard_index))
+        epsilon = self.audit_policy_epsilons.get(scope)
+        if epsilon is None:
+            return None
+        return {
+            "policy_id": self.audit_policy_ids.get(scope, 0),
+            "epsilon": epsilon,
+            "min_reexecuted_steps": 3,
+            "model_runtime_fingerprint": self.audit_policy_fingerprints.get(
+                scope, b"\x01" * 32
+            ),
+            "calibration_manifest_hash": b"\x02" * 32,
+        }
+
+    def audit_execution_policy_epsilon(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> float | None:
+        """FL-002: the on-chain audit-execution policy ε for this audit scope.
+
+        Returns ``None`` when no policy snapshot exists; the verifier then
+        abstains or uses the protocol quantization floor, never a local env
+        default.
+        """
+        policy = self.audit_execution_policy(task_id, worker, epoch, shard_index)
+        return policy["epsilon"] if policy else None
+
     def proof_worker_bytes(self, worker_id: str | None = None) -> bytes:
         return (worker_id or "").encode()
 
@@ -242,17 +286,29 @@ class InMemoryChainClient:
         bundle = payload.get("bundle")
         if isinstance(bundle, CommitmentBundle):
             if bundle.proof_context is None:
-                raise TypeError("in-memory chain submissions require a context-bound VSS proof")
+                raise TypeError(
+                    "in-memory chain submissions require a context-bound VSS proof"
+                )
             if bundle.proof_context.task_id != task_id:
-                raise ValueError("proof context task_id does not match submission task_id")
+                raise ValueError(
+                    "proof context task_id does not match submission task_id"
+                )
             if bundle.proof_context.epoch != int(payload["epoch"]):
                 raise ValueError("proof context epoch does not match submission epoch")
             if bundle.proof_context.shard_index != int(payload["shard_index"]):
-                raise ValueError("proof context shard_index does not match submission shard_index")
-            if bundle.proof_context.worker != self.proof_worker_bytes(payload.get("worker_id")):
+                raise ValueError(
+                    "proof context shard_index does not match submission shard_index"
+                )
+            if bundle.proof_context.worker != self.proof_worker_bytes(
+                payload.get("worker_id")
+            ):
                 raise ValueError("proof context worker does not match worker_id")
-            if bundle.proof_context.model_hash != bytes(_normalize_hash32(payload["model_hash"])):
-                raise ValueError("proof context model_hash does not match submission model_hash")
+            if bundle.proof_context.model_hash != bytes(
+                _normalize_hash32(payload["model_hash"])
+            ):
+                raise ValueError(
+                    "proof context model_hash does not match submission model_hash"
+                )
         # Mirror the pallet's SubmittedCommitments uniqueness key
         # (who, task, epoch, shard): fl-pow rejects a second commitment with
         # DuplicateCommitment (0x22), and in-memory runs must surface the
@@ -330,7 +386,11 @@ class InMemoryChainClient:
     def set_aggregator_endpoint(self, endpoint: str | bytes) -> str:
         if not self.aggregator_bonded:
             raise PermissionError("aggregator is not bonded")
-        decoded = endpoint.decode() if isinstance(endpoint, (bytes, bytearray)) else str(endpoint)
+        decoded = (
+            endpoint.decode()
+            if isinstance(endpoint, (bytes, bytearray))
+            else str(endpoint)
+        )
         if len(decoded.encode()) > 128:
             raise ValueError("endpoint exceeds the 128-byte bound")
         self.aggregator_endpoints[self.IN_MEMORY_LEADER] = decoded
@@ -346,7 +406,9 @@ class InMemoryChainClient:
             raise KeyError(f"task {task_id} is not registered")
         return self.tasks[task_id]
 
-    def _round_in_phase(self, task_id: int, expected: str, *, shard_index: int = 0) -> dict[str, Any]:
+    def _round_in_phase(
+        self, task_id: int, expected: str, *, shard_index: int = 0
+    ) -> dict[str, Any]:
         """Leader-transition gate: bonded aggregator + exact current phase."""
         if not self.aggregator_bonded:
             raise PermissionError("aggregator is not bonded")
@@ -445,7 +507,9 @@ class InMemoryChainClient:
         dropped = list(dropped or [])
         for worker_id in dropped:
             if worker_id in openings:
-                raise ValueError(f"cannot drop worker {worker_id} with a verified opening")
+                raise ValueError(
+                    f"cannot drop worker {worker_id} with a verified opening"
+                )
         state["participants"] = sorted(openings)
         state["phase"] = "OpeningsVerified"
         return "openings_verified"
@@ -499,7 +563,11 @@ class InMemoryChainClient:
                 f"phase mismatch for task {task_id}: expected SeedFinalized or "
                 f"OpeningsVerified, round is {state['phase']}"
             )
-        cid = checkpoint_cid.encode() if isinstance(checkpoint_cid, str) else bytes(checkpoint_cid)
+        cid = (
+            checkpoint_cid.encode()
+            if isinstance(checkpoint_cid, str)
+            else bytes(checkpoint_cid)
+        )
         state["proposal"] = {
             "participant_root": bytes(participant_root),
             "transcript_root": bytes(transcript_root),
@@ -588,7 +656,9 @@ class InMemoryChainClient:
 
     # === M4 mirror: attestation, participants, endpoint discovery =========
 
-    def get_round_participants(self, task_id: int, *, shard_index: int = 0) -> list[str]:
+    def get_round_participants(
+        self, task_id: int, *, shard_index: int = 0
+    ) -> list[str]:
         state = self.rounds.get((int(task_id), int(shard_index))) or {}
         return list(state.get("participants") or [])
 
@@ -723,11 +793,15 @@ class InMemoryChainClient:
 
     def settle_round(self, task_id: int, round_id: int, *, shard_index: int = 0) -> str:
         self._require_task(task_id)
-        outcome = self.round_outcomes.get((int(task_id), int(shard_index), int(round_id)))
+        outcome = self.round_outcomes.get(
+            (int(task_id), int(shard_index), int(round_id))
+        )
         if outcome is None:
             raise KeyError(f"no round outcome for task {task_id} round {round_id}")
         if outcome["phase"] != "Finalized":
-            raise ValueError(f"round {round_id} is not Finalized (got {outcome['phase']})")
+            raise ValueError(
+                f"round {round_id} is not Finalized (got {outcome['phase']})"
+            )
         outcome["phase"] = "Settled"
         state = self.rounds.get((int(task_id), int(shard_index)))
         if state is not None and int(state["round_id"]) == int(round_id):
@@ -742,7 +816,9 @@ class InMemoryChainClient:
         self, task_id: int, round_id: int, *, shard_index: int = 0
     ) -> dict[str, Any] | None:
         """Archived outcome for a finished `(task, shard, round)`."""
-        outcome = self.round_outcomes.get((int(task_id), int(shard_index), int(round_id)))
+        outcome = self.round_outcomes.get(
+            (int(task_id), int(shard_index), int(round_id))
+        )
         return dict(outcome) if outcome is not None else None
 
     def get_dp_noise_beacon(self, task_id: int) -> tuple[int, bytes]:
@@ -889,7 +965,9 @@ class SubstrateRPCClient:
         max_backoff_seconds: float = 2.0,
     ) -> None:
         if signer_uri is None:
-            raise RuntimeError("CHAIN_SIGNER_URI must be passed explicitly for SubstrateRPCClient")
+            raise RuntimeError(
+                "CHAIN_SIGNER_URI must be passed explicitly for SubstrateRPCClient"
+            )
         if sudo_uri is not None:
             effective_sudo_uri = sudo_uri
         elif os.getenv("CHAIN_ALLOW_DEV_KEYS", "0") == "1":
@@ -979,7 +1057,9 @@ class SubstrateRPCClient:
     MIN_SUPPORTED_SPEC_VERSION = 21
 
     def _check_runtime_capability(self) -> None:
-        min_spec = int(os.getenv("CHAIN_MIN_SPEC_VERSION", str(self.MIN_SUPPORTED_SPEC_VERSION)))
+        min_spec = int(
+            os.getenv("CHAIN_MIN_SPEC_VERSION", str(self.MIN_SUPPORTED_SPEC_VERSION))
+        )
         if min_spec <= 0:
             return
         try:
@@ -1026,7 +1106,9 @@ class SubstrateRPCClient:
             time.sleep(interval)
         raise TimeoutError(f"Timed out waiting for Substrate RPC at {self._rpc_url}")
 
-    def seal_block(self, *, create_empty: bool = False, finalize: bool = True) -> dict[str, Any]:
+    def seal_block(
+        self, *, create_empty: bool = False, finalize: bool = True
+    ) -> dict[str, Any]:
         try:
             response = self._retry_rpc(
                 "engine_createBlock",
@@ -1077,7 +1159,9 @@ class SubstrateRPCClient:
 
         crt_primes = tuple(crt_primes or (59, 61, 67, 71))
         parameter_count = (
-            self._task_parameter_count if parameter_count is None else int(parameter_count)
+            self._task_parameter_count
+            if parameter_count is None
+            else int(parameter_count)
         )
         if parameter_count <= 0:
             raise ValueError("parameter_count must be positive")
@@ -1085,7 +1169,9 @@ class SubstrateRPCClient:
         sketch_config = None
         if profile == "V2Sketch":
             params_id_bytes = _params_id_bytes(params_id, public_params)
-            max_l2_norm_quantized = int(float(max_l2_norm) * (1 << int(quantization_bits)))
+            max_l2_norm_quantized = int(
+                float(max_l2_norm) * (1 << int(quantization_bits))
+            )
             sketch_config = {
                 "quantization_bits": int(quantization_bits),
                 "max_l2_norm_quantized": max_l2_norm_quantized,
@@ -1100,7 +1186,9 @@ class SubstrateRPCClient:
             call_params={
                 "params": {
                     "epoch": epoch,
-                    "model_name": _bounded_vec(list((model_name or model_hash).encode())),
+                    "model_name": _bounded_vec(
+                        list((model_name or model_hash).encode())
+                    ),
                     "parameter_count": parameter_count,
                     "num_shards": len(crt_primes),
                     "model_hash": _normalize_hash32(model_hash),
@@ -1174,7 +1262,9 @@ class SubstrateRPCClient:
             else int(getattr(params, "randomness_bound_l", 1))
         )
         transcript_bytes = (
-            _hash32_bytes(transcript_hash) if transcript_hash is not None else b"\x00" * 32
+            _hash32_bytes(transcript_hash)
+            if transcript_hash is not None
+            else b"\x00" * 32
         )
         call = self._substrate.compose_call(
             call_module="FlPow",
@@ -1307,7 +1397,9 @@ class SubstrateRPCClient:
         max_concurrent_shards: int = 1,
     ) -> str:
         del worker_id
-        existing = self._query_value("TaskRegistry", "WorkerCapabilities", [self.account_id])
+        existing = self._query_value(
+            "TaskRegistry", "WorkerCapabilities", [self.account_id]
+        )
         if existing is not None:
             return "exists"
 
@@ -1401,7 +1493,9 @@ class SubstrateRPCClient:
                 own_hex = ss58_decode(own_pubkey).lower()
         else:
             own_hex = bytes(own_pubkey).hex()
-        assignments = self._query_value("TaskRegistry", "TaskAssignments", [task_id]) or []
+        assignments = (
+            self._query_value("TaskRegistry", "TaskAssignments", [task_id]) or []
+        )
         shards: list[int] = []
         for entry in assignments:
             record = dict(entry)
@@ -1437,14 +1531,14 @@ class SubstrateRPCClient:
         Spec 13 (M4): optionally advertises this aggregator's gRPC
         ``endpoint`` (e.g. ``host:port``, max 128 bytes) for on-chain leader
         endpoint discovery."""
-        endpoint_bytes = (
-            endpoint.encode() if isinstance(endpoint, str) else endpoint
-        )
+        endpoint_bytes = endpoint.encode() if isinstance(endpoint, str) else endpoint
         call = self._substrate.compose_call(
             call_module="TaskRegistry",
             call_function="bond_aggregator",
             call_params={
-                "endpoint": list(endpoint_bytes) if endpoint_bytes is not None else None,
+                "endpoint": list(endpoint_bytes)
+                if endpoint_bytes is not None
+                else None,
             },
         )
         return self._submit_call(call, keypair=self._signer)
@@ -1507,7 +1601,9 @@ class SubstrateRPCClient:
     def set_aggregator_endpoint(self, endpoint: str | bytes) -> str:
         """Advertise (or update) the signer's aggregator endpoint on-chain
         (spec 13 / M4 endpoint discovery). Requires an existing bond."""
-        endpoint_bytes = endpoint.encode() if isinstance(endpoint, str) else bytes(endpoint)
+        endpoint_bytes = (
+            endpoint.encode() if isinstance(endpoint, str) else bytes(endpoint)
+        )
         call = self._substrate.compose_call(
             call_module="TaskRegistry",
             call_function="set_aggregator_endpoint",
@@ -1529,7 +1625,9 @@ class SubstrateRPCClient:
                 return bytes.fromhex(raw).decode("utf-8", "replace")
             except ValueError:
                 return stored
-        return bytes(bytearray(int(b) & 0xFF for b in stored)).decode("utf-8", "replace")
+        return bytes(bytearray(int(b) & 0xFF for b in stored)).decode(
+            "utf-8", "replace"
+        )
 
     # === Aggregation pallet: on-chain round state machine (spec 11) ===
     # Replaces the removed TaskRegistry `record_round` / `rotate_aggregator` /
@@ -1563,18 +1661,24 @@ class SubstrateRPCClient:
 
         Fails deterministically (`DeadlineNotReached` / `IntervalNotElapsed`)
         when there is nothing to do — callers should treat those as no-ops."""
-        call = self._compose_round_call("crank_round", shard_index, {"task_id": task_id})
+        call = self._compose_round_call(
+            "crank_round", shard_index, {"task_id": task_id}
+        )
         return self._submit_call(call, keypair=self._signer)
 
     def close_commits(self, task_id: int, *, shard_index: int = 0) -> str:
         """Round-leader transition `Open -> CommitClosed` (signed leader)."""
-        call = self._compose_round_call("close_commits", shard_index, {"task_id": task_id})
+        call = self._compose_round_call(
+            "close_commits", shard_index, {"task_id": task_id}
+        )
         return self._submit_call(call, keypair=self._signer)
 
     def finalize_seed(self, task_id: int, *, shard_index: int = 0) -> str:
         """Round-leader transition `CommitClosed -> SeedFinalized` (the round
         randomness is derived on-chain; read it back via ``get_round``)."""
-        call = self._compose_round_call("finalize_seed", shard_index, {"task_id": task_id})
+        call = self._compose_round_call(
+            "finalize_seed", shard_index, {"task_id": task_id}
+        )
         return self._submit_call(call, keypair=self._signer)
 
     def propose_aggregate(
@@ -1599,7 +1703,11 @@ class SubstrateRPCClient:
         the attempt as ``Challenged`` and rotates the leader. Legacy V2.0
         rounds (commitments without vector metadata) still propose straight
         from ``SeedFinalized``."""
-        cid = checkpoint_cid.encode() if isinstance(checkpoint_cid, str) else bytes(checkpoint_cid)
+        cid = (
+            checkpoint_cid.encode()
+            if isinstance(checkpoint_cid, str)
+            else bytes(checkpoint_cid)
+        )
         call = self._compose_round_call(
             "propose_aggregate",
             shard_index,
@@ -1620,7 +1728,9 @@ class SubstrateRPCClient:
         Finalization updates the canonical checkpoint pointer and advances
         the epoch barrier (task epoch advances when EVERY active shard has
         finalized — immediately for single-shard tasks)."""
-        call = self._compose_round_call("finalize_unattested", shard_index, {"task_id": task_id})
+        call = self._compose_round_call(
+            "finalize_unattested", shard_index, {"task_id": task_id}
+        )
         return self._submit_call(call, keypair=self._signer)
 
     def settle_round(self, task_id: int, round_id: int, *, shard_index: int = 0) -> str:
@@ -1690,7 +1800,9 @@ class SubstrateRPCClient:
         else:
             raise ValueError(f"unknown challenge evidence: {sorted(evidence)}")
         call = self._compose_round_call(
-            "submit_round_challenge", shard_index, {"task_id": task_id, "evidence": params}
+            "submit_round_challenge",
+            shard_index,
+            {"task_id": task_id, "evidence": params},
         )
         return self._submit_call(call, keypair=self._signer)
 
@@ -1723,7 +1835,9 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
-    def get_round_participants(self, task_id: int, *, shard_index: int = 0) -> list[str]:
+    def get_round_participants(
+        self, task_id: int, *, shard_index: int = 0
+    ) -> list[str]:
         """The frozen participant set of the shard's current round attempt
         (`Aggregation.RoundParticipants`, written by `close_openings`).
         Empty before `OpeningsVerified` (and for legacy V2.0 rounds)."""
@@ -1745,7 +1859,9 @@ class SubstrateRPCClient:
         )
         return [str(account) for account in (stored or [])]
 
-    def get_round_openings(self, task_id: int, *, shard_index: int = 0) -> dict[str, dict[str, Any]]:
+    def get_round_openings(
+        self, task_id: int, *, shard_index: int = 0
+    ) -> dict[str, dict[str, Any]]:
         """All verified V2.1 opening records of the shard's current round
         attempt: worker account -> {round_id, attempt, shard_index,
         vector_len, sketch: [int, ...]} (`Aggregation.RoundOpenings`)."""
@@ -1848,12 +1964,16 @@ class SubstrateRPCClient:
             }
 
         try:
-            call = self._compose_round_call("submit_openings", shard_index, _params(True))
+            call = self._compose_round_call(
+                "submit_openings", shard_index, _params(True)
+            )
         except (ValueError, TypeError, NotImplementedError):
             # Older metadata: plain encoding. Only encoding-class failures fall
             # back — a dead connection or a bug in `_params` must surface, not
             # be masked by the alternative encoding.
-            call = self._compose_round_call("submit_openings", shard_index, _params(False))
+            call = self._compose_round_call(
+                "submit_openings", shard_index, _params(False)
+            )
         return self._submit_call(call, keypair=self._signer)
 
     def close_openings(
@@ -1865,7 +1985,9 @@ class SubstrateRPCClient:
         or appear in ``dropped`` (SS58 addresses); a worker with a verified
         opening cannot be dropped."""
         call = self._compose_round_call(
-            "close_openings", shard_index, {"task_id": task_id, "dropped": list(dropped or [])}
+            "close_openings",
+            shard_index,
+            {"task_id": task_id, "dropped": list(dropped or [])},
         )
         return self._submit_call(call, keypair=self._signer)
 
@@ -1993,15 +2115,92 @@ class SubstrateRPCClient:
         stored = self._query_value("FlPow", "AuditBeacons", ["0x" + key.hex()])
         if not stored:
             return None
-        beacon, num_leaves = (stored[0], stored[1]) if not isinstance(stored, dict) else (
-            stored["col0"],
-            stored["col1"],
+        beacon, num_leaves = (
+            (stored[0], stored[1])
+            if not isinstance(stored, dict)
+            else (
+                stored["col0"],
+                stored["col1"],
+            )
         )
         num_leaves = int(num_leaves)
         if num_leaves <= 0:
             return None
         count = int(self._constant("FlPow", "AuditedStepsPerRound", default=3))
         return derive_audit_steps(bytes(_hash32_bytes(beacon)), num_leaves, count)
+
+    def audit_execution_policy(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> dict[str, Any] | None:
+        """FL-002: full chain audit-execution policy for one audit scope.
+
+        Reads ``FlPow.AuditPolicySnapshots`` then ``FlPow.AuditPolicies``.
+        Returns ``None`` while the chain has no policy snapshot."""
+        key = self._audit_key(task_id, worker, epoch, shard_index)
+        policy_id = self._query_value(
+            "FlPow", "AuditPolicySnapshots", ["0x" + key.hex()]
+        )
+        if policy_id is None:
+            return None
+        policy = self._query_value("FlPow", "AuditPolicies", [policy_id])
+        if not policy:
+            return None
+        record = (
+            dict(policy)
+            if isinstance(policy, dict)
+            else {
+                "epsilon_quantized": getattr(policy, "epsilon_quantized", None),
+                "epsilon_scale": getattr(policy, "epsilon_scale", None),
+                "min_reexecuted_steps": getattr(policy, "min_reexecuted_steps", None),
+                "model_runtime_fingerprint": getattr(
+                    policy, "model_runtime_fingerprint", None
+                ),
+                "calibration_manifest_hash": getattr(
+                    policy, "calibration_manifest_hash", None
+                ),
+            }
+        )
+
+        def field(snake: str, camel: str):
+            return record.get(snake, record.get(camel))
+
+        epsilon_quantized = field("epsilon_quantized", "epsilonQuantized")
+        epsilon_scale = field("epsilon_scale", "epsilonScale")
+        model_fingerprint = field(
+            "model_runtime_fingerprint", "modelRuntimeFingerprint"
+        )
+        calibration_hash = field("calibration_manifest_hash", "calibrationManifestHash")
+        if (
+            epsilon_quantized is None
+            or epsilon_scale is None
+            or model_fingerprint is None
+            or calibration_hash is None
+        ):
+            return None
+        scale = int(epsilon_scale)
+        epsilon = int(epsilon_quantized) / float(10**scale) if scale >= 0 else None
+        if epsilon is None:
+            return None
+        return {
+            "policy_id": int(policy_id),
+            "epsilon": epsilon,
+            "min_reexecuted_steps": int(
+                field("min_reexecuted_steps", "minReexecutedSteps") or 0
+            ),
+            "model_runtime_fingerprint": _strict_hash32_bytes(
+                model_fingerprint, field="model_runtime_fingerprint"
+            ),
+            "calibration_manifest_hash": _strict_hash32_bytes(
+                calibration_hash, field="calibration_manifest_hash"
+            ),
+        }
+
+    def audit_execution_policy_epsilon(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> float | None:
+        """FL-002: chain audit-execution policy ε for one audit scope."""
+        policy = self.audit_execution_policy(task_id, worker, epoch, shard_index)
+        return policy["epsilon"] if policy else None
 
     def get_commitment_transcript_meta(
         self, task_id: int, worker: str, epoch: int, shard_index: int
@@ -2013,7 +2212,9 @@ class SubstrateRPCClient:
         into a real binding on which dataset was trained.
         """
         target = self._resolve_account_id(worker) if worker else self.account_id
-        entries = self._query_value("FlPow", "VerifiedCommitments", [int(task_id)]) or []
+        entries = (
+            self._query_value("FlPow", "VerifiedCommitments", [int(task_id)]) or []
+        )
         for entry in entries:
             record = entry if isinstance(entry, dict) else dict(entry)
             if (
@@ -2026,7 +2227,9 @@ class SubstrateRPCClient:
             if not meta:
                 return None
             return {
-                "training_commitment": bytes(_hash32_bytes(meta["training_commitment"])),
+                "training_commitment": bytes(
+                    _hash32_bytes(meta["training_commitment"])
+                ),
                 "transcript_root": bytes(_hash32_bytes(meta["transcript_root"])),
                 "num_leaves": int(meta["num_leaves"]),
                 "scale_log2": int(meta["scale_log2"]),
@@ -2067,7 +2270,129 @@ class SubstrateRPCClient:
         raw = getattr(value, "value", value)
         return int(raw) if raw is not None else default
 
-    def resolve_audit(
+    def _committee_keypairs(self, committee_uris: list[str] | None):
+        if committee_uris:
+            from substrateinterface import Keypair  # type: ignore[import-untyped]
+
+            return [Keypair.create_from_uri(uri) for uri in committee_uris]
+        return [self._signer]
+
+    @staticmethod
+    def _keypair_public_bytes(keypair: Any) -> bytes:
+        public = getattr(keypair, "public_key", None)
+        if public is None:
+            raise ValueError("signing keypair does not expose public_key")
+        return bytes(public)
+
+    @staticmethod
+    def _audit_vote_nonce(keypair: Any, key: bytes) -> bytes:
+        # Deterministic per (secret key, audit): a retry after a transient RPC
+        # failure recomputes the same commitment and can still reveal it.
+        private = getattr(keypair, "private_key", None)
+        secret = (
+            bytes(private)
+            if private
+            else SubstrateRPCClient._keypair_public_bytes(keypair)
+        )
+        return hashlib.blake2b(
+            b"FLCHAIN-AUDIT-VOTE-NONCE-V1" + secret + bytes(key), digest_size=32
+        ).digest()
+
+    def _account_pubkey_bytes(self, account: Any) -> bytes:
+        if isinstance(account, (bytes, bytearray, memoryview)):
+            return bytes(account)
+        return self.account_pubkey(str(account))
+
+    def audit_committee(self, key: bytes) -> list[str]:
+        """Accounts sampled onto this audit's P1 committee (empty = bootstrap)."""
+        raw = self._query_value("FlPow", "AuditCommittees", ["0x" + key.hex()])
+        members: list[str] = []
+        for entry in raw or []:
+            if isinstance(entry, (bytes, bytearray, memoryview)):
+                members.append("0x" + bytes(entry).hex())
+            else:
+                members.append(str(entry))
+        return members
+
+    def audit_vote_deadline(self, key: bytes) -> int | None:
+        """The chain deadline for this audit's commit/reveal window."""
+        raw = self._query_value("FlPow", "AuditVoteDeadlines", ["0x" + key.hex()])
+        return int(raw) if raw is not None else None
+
+    def commit_audit_vote(
+        self,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        commitment: bytes,
+        *,
+        keypair: Any | None = None,
+    ) -> str:
+        """Commit to a verdict for one sampled audit committee seat."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="commit_audit_vote",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+                "commitment": list(_hash32_bytes(commitment)),
+            },
+        )
+        return self._submit_call(call, keypair=keypair or self._signer)
+
+    def reveal_audit_vote(
+        self,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        passed: bool,
+        audit_score_bps: int,
+        evidence_hash: bytes | str | None,
+        nonce: bytes,
+        *,
+        keypair: Any | None = None,
+    ) -> str:
+        """Reveal a previously committed audit verdict."""
+        evidence: list[int] | None = None
+        if evidence_hash is not None:
+            evidence = list(_hash32_bytes(evidence_hash))
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="reveal_audit_vote",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+                "passed": bool(passed),
+                "audit_score_bps": int(audit_score_bps),
+                "evidence_hash": evidence,
+                "nonce": list(_hash32_bytes(nonce)),
+            },
+        )
+        return self._submit_call(call, keypair=keypair or self._signer)
+
+    def close_audit_vote(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> str:
+        """Permissionless tally once this audit's commit/reveal window closed."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="close_audit_vote",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def _resolve_audit_legacy(
         self,
         *,
         task_id: int,
@@ -2076,23 +2401,10 @@ class SubstrateRPCClient:
         shard_index: int,
         passed: bool,
         audit_score_bps: int,
-        committee_uris: list[str] | None = None,
+        committee_uris: list[str] | None,
     ) -> str:
-        """Cast committee vote(s) on a pending audit (signed ``vote_audit``).
-
-        Audit verdicts are a threshold decision of the DPoS delegate
-        committee (ceil(2c/3) agreeing votes) — Root can no longer resolve
-        audits. Pass ``committee_uris`` to vote with several committee keys
-        (the devnet operator holds the dev delegate keys); defaults to this
-        client's signer. Keys that already voted are skipped silently so the
-        operator loop can retry safely.
-        """
-        if committee_uris:
-            from substrateinterface import Keypair  # type: ignore[import-untyped]
-
-            keypairs = [Keypair.create_from_uri(uri) for uri in committee_uris]
-        else:
-            keypairs = [self._signer]
+        """Bootstrap fallback for audits with no P1 committee/deadline yet."""
+        keypairs = self._committee_keypairs(committee_uris)
         result = ""
         last_error: Exception | None = None
         for keypair in keypairs:
@@ -2110,7 +2422,7 @@ class SubstrateRPCClient:
             )
             try:
                 result = self._submit_call(call, keypair=keypair)
-            except Exception as exc:  # noqa: BLE001 - duplicate votes / resolved audits
+            except Exception as exc:
                 message = str(exc)
                 if "DuplicateAuditVote" in message or "AuditNotFound" in message:
                     last_error = exc
@@ -2120,12 +2432,140 @@ class SubstrateRPCClient:
             raise last_error
         return result
 
+    def resolve_audit(
+        self,
+        *,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        passed: bool,
+        audit_score_bps: int,
+        committee_uris: list[str] | None = None,
+        evidence_hash: bytes | str | None = None,
+    ) -> str:
+        """Cast committee vote(s) on a pending audit.
+
+        The default path is P1 commit/reveal: for each controlled committee
+        key this commits, then immediately reveals the same verdict, and
+        closes/tallies the audit when the chain window has elapsed.
+        ``vote_audit`` remains only as the bootstrap fallback for audits that
+        have no drawn committee/deadline yet.
+        """
+        key = self._audit_key(task_id, worker, epoch, shard_index)
+        deadline = self.audit_vote_deadline(key)
+        committee = self.audit_committee(key)
+        if deadline is None:
+            return self._resolve_audit_legacy(
+                task_id=task_id,
+                worker=worker,
+                epoch=epoch,
+                shard_index=shard_index,
+                passed=passed,
+                audit_score_bps=audit_score_bps,
+                committee_uris=committee_uris,
+            )
+
+        from .audit_committee import vote_commitment
+
+        evidence = _hash32_bytes(evidence_hash) if evidence_hash is not None else None
+        policy = self.audit_execution_policy(task_id, worker, epoch, shard_index)
+        if not policy:
+            raise RuntimeError(
+                "AuditPolicyNotFound: v2 commit-reveal requires an immutable "
+                "on-chain audit policy snapshot"
+            )
+        policy_id = int(policy["policy_id"])
+        keypairs = self._committee_keypairs(committee_uris)
+        result = ""
+        last_error: Exception | None = None
+        submitted = 0
+        for keypair in keypairs:
+            voter_pubkey = self._keypair_public_bytes(keypair)
+            if committee and voter_pubkey not in {
+                self._account_pubkey_bytes(member) for member in committee
+            }:
+                continue
+            nonce = self._audit_vote_nonce(keypair, key)
+            commitment = vote_commitment(
+                voter_pubkey,
+                key,
+                policy_id,
+                passed,
+                int(audit_score_bps),
+                evidence,
+                nonce,
+            )
+            try:
+                result = self.commit_audit_vote(
+                    task_id,
+                    worker,
+                    epoch,
+                    shard_index,
+                    commitment,
+                    keypair=keypair,
+                )
+                submitted += 1
+            except Exception as exc:
+                message = str(exc)
+                if "DuplicateAuditVote" in message:
+                    # A previous pass already committed this deterministic
+                    # vote; reveal it again with the same nonce.
+                    submitted += 1
+                elif "AuditVoteClosed" in message or "AuditNotFound" in message:
+                    last_error = exc
+                    continue
+                else:
+                    raise
+            try:
+                result = self.reveal_audit_vote(
+                    task_id,
+                    worker,
+                    epoch,
+                    shard_index,
+                    passed,
+                    audit_score_bps,
+                    evidence_hash,
+                    nonce,
+                    keypair=keypair,
+                )
+                submitted += 1
+            except Exception as exc:
+                message = str(exc)
+                if not any(
+                    marker in message
+                    for marker in (
+                        "DuplicateAuditVote",
+                        "AuditVoteClosed",
+                        "AuditNotFound",
+                    )
+                ):
+                    raise
+
+        if not result and last_error is not None and submitted == 0:
+            raise last_error
+
+        # Close is permissionless and idempotent. Before the deadline this
+        # raises AuditVoteOpen, which just means another pass will tally.
+        try:
+            if self.get_block_number() >= deadline:
+                result = self.close_audit_vote(task_id, worker, epoch, shard_index)
+        except Exception as exc:
+            message = str(exc)
+            if not any(
+                marker in message for marker in ("AuditVoteOpen", "AuditNotFound")
+            ):
+                raise
+        return result
+
     # ``record_epoch_contribution`` / ``record_epoch_audit_failure`` were
     # removed: contributions and audit failures are derived on-chain from
     # fl-pow's verified facts (FlPowObserver wiring); no Root injection path
     # exists any more.
 
-    def settle_epoch_rewards_batch(self, *, epoch: int, max_recipients: int = 32) -> str:
+    def settle_epoch_rewards_batch(
+        self, *, epoch: int, max_recipients: int = 32
+    ) -> str:
         """Settle an epoch: rewards, reputation, and slashes.
 
         Permissionless crank — any signed account may drive settlement."""
@@ -2211,7 +2651,9 @@ class SubstrateRPCClient:
         recent finalized block. ``task_id`` is mixed into the VRF/seed domains.
         """
         del task_id
-        beacon_block = self._query_value("FlPow", "VrfKeyBeaconBlock", [self.account_id])
+        beacon_block = self._query_value(
+            "FlPow", "VrfKeyBeaconBlock", [self.account_id]
+        )
         if beacon_block is None:
             raise ConnectionError("worker VRF key beacon block is missing")
         beacon_block = int(beacon_block)
@@ -2257,7 +2699,9 @@ class SubstrateRPCClient:
             lambda: self._substrate.get_block_hash(block_number),
         )
         try:
-            expected_hash = _strict_hash32_bytes(expected, field="canonical beacon hash")
+            expected_hash = _strict_hash32_bytes(
+                expected, field="canonical beacon hash"
+            )
         except ValueError:
             return False
         return expected_hash == bytes(block_hash)
@@ -2400,10 +2844,14 @@ class SubstrateRPCClient:
             "election_round": int(self._query_value("Dpos", "ElectionRound") or 0),
         }
 
-    def _commitment_payload(self, task_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    def _commitment_payload(
+        self, task_id: int, payload: dict[str, Any]
+    ) -> dict[str, Any]:
         bundle = payload.get("bundle")
         if not isinstance(bundle, CommitmentBundle):
-            raise TypeError("Substrate submission requires payload['bundle'] to be a CommitmentBundle")
+            raise TypeError(
+                "Substrate submission requires payload['bundle'] to be a CommitmentBundle"
+            )
         if bundle.vss_bundle is None:
             raise TypeError(
                 "Substrate submission requires the Rust VSS backend because the on-chain pallet "
@@ -2416,11 +2864,19 @@ class SubstrateRPCClient:
         if bundle.proof_context.epoch != int(payload["epoch"]):
             raise ValueError("proof context epoch does not match submission epoch")
         if bundle.proof_context.shard_index != int(payload["shard_index"]):
-            raise ValueError("proof context shard_index does not match submission shard_index")
-        if bundle.proof_context.worker != self.proof_worker_bytes(payload.get("worker_id")):
+            raise ValueError(
+                "proof context shard_index does not match submission shard_index"
+            )
+        if bundle.proof_context.worker != self.proof_worker_bytes(
+            payload.get("worker_id")
+        ):
             raise ValueError("proof context worker does not match signer account")
-        if bundle.proof_context.model_hash != bytes(_normalize_hash32(payload["model_hash"])):
-            raise ValueError("proof context model_hash does not match submission model_hash")
+        if bundle.proof_context.model_hash != bytes(
+            _normalize_hash32(payload["model_hash"])
+        ):
+            raise ValueError(
+                "proof context model_hash does not match submission model_hash"
+            )
 
         return {
             "worker": self.account_id,
@@ -2430,14 +2886,20 @@ class SubstrateRPCClient:
             "gradient_commitment": {
                 "value": _blob(bundle.commitment),
             },
-            "range_proof": _runtime_range_proof(bundle.range_proof, bundle.quantized_norm),
-            "public_mod_proof": _runtime_mod_proof(bundle.public_mod_proof, bundle.quantized_norm),
+            "range_proof": _runtime_range_proof(
+                bundle.range_proof, bundle.quantized_norm
+            ),
+            "public_mod_proof": _runtime_mod_proof(
+                bundle.public_mod_proof, bundle.quantized_norm
+            ),
             "mod_proof": _runtime_mod_proof(bundle.mod_proof, bundle.quantized_norm),
             "gradient_norm_quantized": int(bundle.quantized_norm),
             "num_samples": int(payload["num_samples"]),
             "num_steps": int(payload["num_steps"]),
             "dp_sigma_quantized": int(
-                payload.get("dp_sigma_quantized", getattr(bundle, "dp_sigma_quantized", 0))
+                payload.get(
+                    "dp_sigma_quantized", getattr(bundle, "dp_sigma_quantized", 0)
+                )
             ),
             "dp_noise_commitment": _hex_or_hash32(payload["dp_noise_commitment"]),
             "vrf_output": _encode_vrf_output(payload["vrf_output"]),
@@ -2601,7 +3063,9 @@ class SubstrateRPCClient:
             if self._auto_seal:
                 self.seal_block()
                 self._assert_block_success(
-                    self._retry_rpc("get_chain_head", lambda: self._substrate.get_chain_head()),
+                    self._retry_rpc(
+                        "get_chain_head", lambda: self._substrate.get_chain_head()
+                    ),
                     str(receipt.extrinsic_hash),
                 )
             else:
@@ -2669,14 +3133,20 @@ class SubstrateRPCClient:
             )
 
         for event in block_events:
-            if event.get("module_id") == "System" and event.get("event_id") == "ExtrinsicFailed":
+            if (
+                event.get("module_id") == "System"
+                and event.get("event_id") == "ExtrinsicFailed"
+            ):
                 dispatch_error = event.get("attributes", {}).get("dispatch_error")
                 raise ConnectionError(
                     f"Extrinsic {extrinsic_hash} failed in block {block_hash}: "
                     f"{_describe_dispatch_error(self._substrate, dispatch_error)}"
                 )
 
-            if event.get("module_id") == "Sudo" and event.get("event_id") in {"Sudid", "SudoAsDone"}:
+            if event.get("module_id") == "Sudo" and event.get("event_id") in {
+                "Sudid",
+                "SudoAsDone",
+            }:
                 sudo_result = event.get("attributes", {}).get("sudo_result")
                 if isinstance(sudo_result, dict) and "Err" in sudo_result:
                     raise ConnectionError(
@@ -2717,7 +3187,9 @@ class SubstrateRPCClient:
                     pass  # transient RPC trouble — keep scanning
             time.sleep(interval)
 
-        raise TimeoutError(f"Timed out waiting for extrinsic {extrinsic_hash} inclusion")
+        raise TimeoutError(
+            f"Timed out waiting for extrinsic {extrinsic_hash} inclusion"
+        )
 
     def _scan_back_for_extrinsic(
         self,
@@ -3101,7 +3573,9 @@ def _describe_dispatch_error(substrate: Any, dispatch_error: Any) -> str:
     best-effort: any metadata/shape surprise falls back to the raw repr."""
     detail = ""
     try:
-        module = dispatch_error.get("Module") if isinstance(dispatch_error, dict) else None
+        module = (
+            dispatch_error.get("Module") if isinstance(dispatch_error, dict) else None
+        )
         if module is not None:
             if isinstance(module, (list, tuple)):
                 module_index, raw_error = module[0], module[1]
@@ -3216,7 +3690,11 @@ def _encode_vrf_output(value: Any) -> dict[str, Any]:
 
 
 def _hex_or_hash32(value: str | bytes | bytearray | memoryview) -> list[int]:
-    if isinstance(value, str) and all(c in "0123456789abcdef" for c in value.lower()) and len(value) == 64:
+    if (
+        isinstance(value, str)
+        and all(c in "0123456789abcdef" for c in value.lower())
+        and len(value) == 64
+    ):
         return list(bytes.fromhex(value))
     return _normalize_hash32(value)
 
@@ -3330,7 +3808,9 @@ def _runtime_range_proof(range_proof: Any, quantized_norm: int) -> dict[str, Any
         for entry in _mapping_get(range_proof, "upper")
     ]
     if len(lower) != 4 or len(upper) != 4:
-        raise ValueError("on-chain range proof requires exactly 4 lower and 4 upper commitments")
+        raise ValueError(
+            "on-chain range proof requires exactly 4 lower and 4 upper commitments"
+        )
 
     return {
         "claimed_value": claimed_value,

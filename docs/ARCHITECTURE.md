@@ -4,6 +4,27 @@ FLChain is a decentralized compute network that replaces Proof-of-Work hash comp
 with useful Federated Learning training tasks.  This document describes the system
 architecture, component interactions, and design decisions.
 
+<!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
+| Capability | Value |
+|---|---:|
+| Runtime `spec_version` | `32` |
+| FL protocol version | `2` |
+| Consensus | `aura, grandpa` |
+| Validator source | `dpos-session` |
+| Audit probability (bps) | `2500` |
+| Commitment profiles | `v1-dev, v2-legacy, v2.1` |
+| Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
+| Protobuf package | `flchain.v1` |
+| Python min supported runtime spec | `21` |
+| PoTT required in production | `True` |
+| Default audit policy configured in production | `True` |
+| Unattested finalize allowed in production | `False` |
+| Per-shard aggregation rounds | `True` |
+| Production insecure demo RSA params | `False` |
+| Production unpriced tasks | `False` |
+
+<!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
+
 ---
 
 ## System Layers
@@ -17,7 +38,7 @@ architecture, component interactions, and design decisions.
 │  Task scheduler · Secure aggregator · Validator pool    │
 ├─────────────────────────────────────────────────────────┤
 │  Layer 2: Blockchain                                    │
-│  FL-PoW consensus · Smart contracts · State ledger      │
+│  Aura/GRANDPA consensus · FL verification · State ledger│
 ├─────────────────────────────────────────────────────────┤
 │  Layer 1: Compute Nodes                                 │
 │  GPU workers · CPU workers · Edge devices · Storage     │
@@ -50,20 +71,22 @@ chain/
 │   └── src/lib.rs          # construct_runtime! — all pallets composed here
 │
 └── pallets/
-    ├── fl-pow/             # FL-PoW consensus: commitment storage + NIZK verification
+    ├── fl-pow/             # FL contribution verification, PoTT audits, committee voting
     ├── task-registry/      # Training task lifecycle: create → assign → complete
     ├── rewards/            # Token economics: ContributionWeight rewards + slashing + reputation
-    └── dpos/               # DPoS: delegate election + round-robin slot rotation
+    ├── aggregation/        # Per-shard commit → opening → proposal → attestation rounds
+    └── dpos/               # DPoS election + Session validator/key rotation
 ```
 
 #### Pallets Summary
 
 | Pallet | Responsibility | Key extrinsics |
 |---|---|---|
-| `fl-pow` | Accept and verify gradient commitments (VSS NIZKs) | `submit_commitment`, `set_public_params`, `update_worker_record` |
-| `task-registry` | Task lifecycle, shard assignment, aggregator registry & leader election | `create_task` (signed + reward escrow), `assign_task`, `register_worker`, `complete_task`, `bond_aggregator`, `record_round`, `rotate_aggregator` |
+| `fl-pow` | Verify commitments, schedule PoTT audits, manage bonded committee votes and chain-owned audit policies | `submit_commitment`, `set_public_params`, `set_audit_execution_policy`, `assign_task_audit_policy` |
+| `task-registry` | Task lifecycle, assignments, dataset commitments, and worker/aggregator/verifier bonds | `create_task`, `assign_task`, `register_worker`, `commit_task_dataset`, `bond_aggregator`, `bond_verifier` |
+| `aggregation` | Per-shard round state machine, openings, proposals, attestations, challenges, and epoch barrier | `crank_round`, `submit_openings`, `propose_aggregate`, `attest_round` |
 | `rewards` | Escrow-funded rewards, slashing, reputation | `settle_epoch_rewards_batch` (permissionless crank), `record_epoch_sketch_status` (bonded aggregator), `fund_account` / `slash_account` (Root testnet tooling) |
-| `dpos` | Elect block-producing delegates | `register_candidate`, `run_election`, `rotate_slot` |
+| `dpos` | Elect the Session validator set used by Aura and GRANDPA | `register_candidate`, `delegate`, `run_election` |
 
 ### Privacy Library (`privacy/`)
 
@@ -146,7 +169,7 @@ FL-PoW pallet                          (on-chain NIZK verification)
     │  Phase 1: structural checks (model hash, num_steps)
     │  Phase 2: verify π_range via Boudot sub-proofs
     │  Phase 3: verify π_mod via Σ-protocol equation
-    │  Phase 4: VRF audit selection (5%)
+    │  Phase 4: VRF audit selection (25% in the current production manifest)
     │  Phase 5: statistical anomaly check (norm deviation)
     │  → store in VerifiedCommitments[task_id]
     ▼
@@ -174,11 +197,15 @@ Two tracks run asynchronously and synchronise at **epoch** boundaries.
 ### DPoS Track (block production)
 
 - **Delegate election**: top-21 by stake weight, run each epoch via `Dpos::run_election`
-- **Block authoring**: Aura slot-based (3 s/slot, round-robin among delegates)
-- **Fork choice**: longest chain (`sc-consensus::LongestChain`); the node ships **no finality gadget**, so blocks have **probabilistic finality** only. Deterministic BFT finality (e.g. GRANDPA) is future work — see the note below.
+- **Block authoring**: Aura slot-based (3 s/slot, round-robin among DPoS-elected delegates)
+- **Finality**: GRANDPA. Session keys rotate atomically with the DPoS election, so Aura authoring keys and GRANDPA voter keys follow the elected validator set.
 - **Purpose**: fast transaction ordering (task dispatch, reward settlement, governance)
 
-> **Finality status (as implemented).** The node authors blocks with Aura over the DPoS-elected authority set and selects the canonical chain by longest-chain rule. There is no GRANDPA/BABE integration in the codebase today (`chain/node/src/service.rs` wires only `sc_consensus_aura`). Any "instant finality" / "BFT finality" wording in earlier drafts described a target design, not the shipped node. Integrating a finality gadget is tracked as future work.
+> **Finality status (as implemented).** `chain/node/src/service.rs` wires
+> `sc_consensus_aura` and `sc_consensus_grandpa`. Pre-finalization best-chain
+> blocks can still reorg; wait for the GRANDPA-finalized head before treating
+> a block as settled. Earlier drafts that describe "no finality gadget" or
+> "GRANDPA future work" are superseded.
 
 ### FL-PoW Track (compute verification)
 
@@ -267,7 +294,7 @@ up to 4 validators.
 | Component | Technology | Rationale |
 |---|---|---|
 | Blockchain | Substrate (Polkadot SDK) | Pallet modularity; WASM forkless upgrades; future parachain path |
-| Consensus | DPoS (Aura slots) + FL-PoW | Fast tx ordering decoupled from training cycle; longest-chain fork choice, probabilistic finality (no finality gadget yet) |
+| Consensus | Aura + GRANDPA, DPoS-elected authorities | Fast tx ordering, BFT finality; session rotation keeps consensus keys aligned with the DPoS election |
 | VSS / NIZKs | Integer commitments over QR_N + Σ-protocols | No trusted setup per circuit; ~25x faster than EZKL/Groth16 |
 | FL framework | Custom gRPC strategy | ContributionWeight (Shapley-style) weighting; chain-aware filtering; avoids Flower's round-trip latency |
 | Training | PyTorch + DeepSpeed (optional) | Industry standard; GPU + CPU fallback |

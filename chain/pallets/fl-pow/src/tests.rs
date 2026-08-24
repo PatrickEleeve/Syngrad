@@ -24,7 +24,6 @@ use crate::{
     VectorCommitmentMetaData, VerificationContext, VerificationError, VrfOutputData, WorkerRecord,
     adjust_difficulty, construct_vrf_input, derive_vrf_output, encode_vrf_proof, verify_commitment,
 };
-use flchain_dpos::EpochObserver;
 use sp_core::{
     Pair,
     crypto::{VrfPublic, VrfSecret},
@@ -67,6 +66,7 @@ impl flchain_task_registry::Config for Test {
     type MaxAssignmentsPerTask = ConstU32<64>;
     type MaxActiveTasks = ConstU32<64>;
     type EpochProvider = ConstU32<0>;
+    type TaskEpochObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
@@ -151,6 +151,18 @@ fn new_test_ext() -> sp_io::TestExternalities {
     }
     .assimilate_storage(&mut storage)
     .expect("balances genesis");
+    crate::GenesisConfig::<Test> {
+        default_audit_policy: Some(crate::AuditExecutionPolicyData {
+            epsilon_quantized: 8_000_000,
+            epsilon_scale: 6,
+            min_reexecuted_steps: 3,
+            model_runtime_fingerprint: [1u8; 32],
+            calibration_manifest_hash: [2u8; 32],
+        }),
+        ..Default::default()
+    }
+    .assimilate_storage(&mut storage)
+    .expect("fl-pow genesis");
     storage.into()
 }
 
@@ -483,6 +495,11 @@ fn full_audit_buffer_does_not_reject_an_honest_commitment() {
 
         // The buffer is full: a further schedule fails softly and is visible.
         assert!(!FlPow::schedule_audit(0, &7777u64, 1, 0, 0, 1));
+        let dropped_key = crate::audit_key(0, &7777u64, 1, 0);
+        assert!(
+            FlPow::audit_policy_snapshot(dropped_key).is_none(),
+            "a dropped audit must not leave an orphan policy snapshot"
+        );
         assert!(System::events().iter().any(|record| matches!(
             record.event,
             RuntimeEvent::FlPow(crate::Event::AuditDropped { worker: 7777, .. })
@@ -1286,11 +1303,12 @@ fn epoch_transition_updates_current_difficulty() {
             RuntimeOrigin::signed(1),
             commitment,
         ));
-        assert_eq!(EpochSubmissionRange::<Test>::get(1), Some((1, 4)));
+        assert_eq!(EpochSubmissionRange::<Test>::get(0, 1), Some((1, 4)));
 
-        <FlPow as EpochObserver>::on_new_epoch(2);
+        assert_ok!(TaskRegistry::advance_task_epoch_unchecked(0));
+        <FlPow as flchain_task_registry::TaskEpochObserver>::on_task_epoch_advanced(0, 1);
         // With blocks 1..4, span = 4, round time = 4 * 3000 = 12000, which the
-        // HIGH-2 anti-manipulation clamp lifts to the target/2 floor (15000).
+        // anti-manipulation clamp lifts to the target/2 floor (15000).
         // new_k = 50 * 30000 / 15000 = 100, clamped to 62 via +25%.
         assert_eq!(FlPow::current_difficulty_k(), 62);
     });
@@ -2113,6 +2131,45 @@ fn worker1_shard0_commitment(
 }
 
 #[test]
+fn production_samples_are_bounded_by_the_epoch_dataset_commitment() {
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&params, &vrf_pair);
+        crate::RequireTranscript::<Test>::put(true);
+
+        let mut commitment = worker1_shard0_commitment(&params, &vrf_pair);
+        commitment.transcript_meta = Some(valid_transcript_meta(commitment.num_steps));
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment.clone()),
+            crate::Error::<Test>::DatasetCommitmentMissing,
+        );
+
+        flchain_task_registry::WorkerDatasetCommitments::<Test>::insert(
+            0,
+            1u64,
+            flchain_task_registry::DatasetCommitmentData {
+                data_root: [9u8; 32],
+                n_records: 50,
+                effective_from_epoch: 1,
+                committed_at: 1,
+                previous: None,
+            },
+        );
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment.clone()),
+            crate::Error::<Test>::NumSamplesExceedsDatasetCommitment,
+        );
+
+        commitment.num_samples = 50;
+        assert_ok!(FlPow::submit_commitment(
+            RuntimeOrigin::signed(1),
+            commitment
+        ));
+    });
+}
+
+#[test]
 fn enabled_dp_budget_requires_policy_bound_attestation() {
     new_test_ext().execute_with(|| {
         let params = PublicParams::demo(4, 3);
@@ -2411,7 +2468,7 @@ fn commit_reveal_replaces_copyable_plaintext_votes() {
         // Commit, then reveal.
         let nonce = [4u8; 32];
         let commitment =
-            crate::audit_vote_commitment(&verifiers[0], &key, true, 9_000, &None, &nonce);
+            crate::audit_vote_commitment(&verifiers[0], &key, 0, true, 9_000, &None, &nonce);
         assert_ok!(FlPow::commit_audit_vote(
             RuntimeOrigin::signed(verifiers[0]),
             0,
@@ -2435,6 +2492,25 @@ fn commit_reveal_replaces_copyable_plaintext_votes() {
             ),
             crate::Error::<Test>::AuditVoteMismatch
         );
+        // The v2 commitment also binds the snapshotted audit policy. A
+        // reveal cannot be replayed after substituting another epsilon/
+        // runtime policy id, even when every plaintext vote field matches.
+        crate::AuditPolicySnapshots::<Test>::insert(key, 1);
+        assert_noop!(
+            FlPow::reveal_audit_vote(
+                RuntimeOrigin::signed(verifiers[0]),
+                0,
+                7,
+                1,
+                0,
+                true,
+                9_000,
+                None,
+                nonce
+            ),
+            crate::Error::<Test>::AuditVoteMismatch
+        );
+        crate::AuditPolicySnapshots::<Test>::insert(key, 0);
         assert_ok!(FlPow::reveal_audit_vote(
             RuntimeOrigin::signed(verifiers[0]),
             0,
@@ -2467,6 +2543,31 @@ fn commit_reveal_replaces_copyable_plaintext_votes() {
 }
 
 #[test]
+fn audit_policy_vote_domains_match_python_golden_vector() {
+    let worker = sp_runtime::AccountId32::new([1u8; 32]);
+    let voter = sp_runtime::AccountId32::new([2u8; 32]);
+    let key = crate::audit_key(7, &worker, 3, 2);
+    assert_eq!(
+        key,
+        [
+            0x7c, 0x29, 0x4f, 0x79, 0x80, 0x99, 0x9b, 0x1b, 0x20, 0xdc, 0xba, 0x09, 0x74, 0xc2,
+            0x14, 0x18, 0xa9, 0xa8, 0x10, 0x40, 0xed, 0x3b, 0x7c, 0x21, 0x1d, 0x14, 0x8c, 0x1e,
+            0x14, 0x3d, 0xfe, 0x2f,
+        ]
+    );
+    let commitment =
+        crate::audit_vote_commitment(&voter, &key, 9, true, 9_000, &Some([3u8; 32]), &[4u8; 32]);
+    assert_eq!(
+        commitment,
+        [
+            0x93, 0xbf, 0xb4, 0xf1, 0x43, 0x84, 0x61, 0xf0, 0xb4, 0x30, 0x46, 0xaf, 0xd0, 0x89,
+            0x21, 0x8d, 0x76, 0xd3, 0xfe, 0x0c, 0x1a, 0x57, 0x00, 0x04, 0x9d, 0x5f, 0xe6, 0x87,
+            0xc3, 0x0c, 0x0c, 0x8f,
+        ]
+    );
+}
+
+#[test]
 fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
     // "No quorum" must never read as a pass, and a member that commits but
     // never reveals is indistinguishable from withholding.
@@ -2479,7 +2580,7 @@ fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
         // One member commits and never reveals; nobody else votes.
         let nonce = [5u8; 32];
         let commitment =
-            crate::audit_vote_commitment(&verifiers[0], &key, true, 9_000, &None, &nonce);
+            crate::audit_vote_commitment(&verifiers[0], &key, 0, true, 9_000, &None, &nonce);
         assert_ok!(FlPow::commit_audit_vote(
             RuntimeOrigin::signed(verifiers[0]),
             0,
@@ -2729,6 +2830,10 @@ fn the_deferred_sweep_catches_the_early_submitter_the_live_check_cannot() {
             record.event,
             RuntimeEvent::FlPow(crate::Event::CohortAnomaliesFlagged { flagged: 1, .. })
         )));
+        // Sweep-scheduled audits are immediately pinnable and votable.
+        let key = crate::audit_key(TASK, &1u64, 1, 0);
+        assert!(FlPow::audit_beacon(key).is_some());
+        assert!(FlPow::audit_vote_deadline(key).is_some());
     });
 }
 
@@ -2762,10 +2867,10 @@ fn sweeping_an_epoch_drains_its_cohort_index() {
             entries.try_push((1u64, 1_000u128)).unwrap();
         });
 
-        FlPow::sweep_all_cohorts(1);
+        FlPow::sweep_task_cohorts(0, 1);
         assert!(
             FlPow::cohort_norms((0u64, 1u32, 0u16)).is_empty(),
-            "the swept epoch must be drained",
+            "the swept task epoch must be drained",
         );
         assert_eq!(
             FlPow::cohort_norms((0u64, 2u32, 0u16)).len(),
@@ -3022,6 +3127,91 @@ fn a_verdict_cannot_be_challenged_after_its_window_closes() {
         assert_noop!(
             FlPow::challenge_audit_verdict(RuntimeOrigin::signed(verifiers[0]), 0, WORKER, 1, 0),
             crate::Error::<Test>::ChallengeWindowClosed
+        );
+    });
+}
+
+#[test]
+fn audit_execution_policy_is_registered_assigned_and_locked() {
+    new_test_ext().execute_with(|| {
+        let policy = crate::AuditExecutionPolicyData {
+            epsilon_quantized: 8_000_000,
+            epsilon_scale: 6,
+            min_reexecuted_steps: 3,
+            model_runtime_fingerprint: [1u8; 32],
+            calibration_manifest_hash: [2u8; 32],
+        };
+        assert_ok!(FlPow::set_audit_execution_policy(
+            RuntimeOrigin::root(),
+            policy
+        ));
+        assert_eq!(FlPow::audit_policy_count(), 2);
+        assert_eq!(FlPow::audit_policy(1), Some(policy));
+
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(1),
+            CreateTaskParams {
+                task_profile: Default::default(),
+                epoch: 1,
+                model_name: BoundedVec::try_from(b"gpt-7b".to_vec()).expect("model name"),
+                parameter_count: 7_000_000_000,
+                num_shards: 4,
+                model_hash: [3u8; 32],
+                min_train_steps: 50,
+                crt_primes: BoundedVec::try_from(vec![59u64, 61, 67, 71]).expect("crt primes"),
+                verification_profile: VerificationProfile::V1Norm,
+                sketch_config: None,
+                expected_round_cost: 0,
+                privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
+            },
+            10_000,
+        ));
+        // Non-creators cannot assign a policy while the task is Pending.
+        assert_noop!(
+            FlPow::assign_task_audit_policy(RuntimeOrigin::signed(2), 0, 1),
+            crate::Error::<Test>::NotTaskOwner
+        );
+        assert_ok!(FlPow::assign_task_audit_policy(
+            RuntimeOrigin::signed(1),
+            0,
+            1
+        ));
+        assert_eq!(FlPow::task_audit_policy(0), Some(1));
+        // The policy cannot be swapped after the task starts running.
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            80,
+            5_000,
+            9_900,
+            4,
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_noop!(
+            FlPow::assign_task_audit_policy(RuntimeOrigin::signed(1), 0, 1),
+            crate::Error::<Test>::TaskAuditPolicyLocked
+        );
+    });
+}
+
+#[test]
+fn degenerate_audit_execution_policy_is_rejected() {
+    new_test_ext().execute_with(|| {
+        assert_noop!(
+            FlPow::set_audit_execution_policy(RuntimeOrigin::root(), Default::default()),
+            crate::Error::<Test>::InvalidAuditPolicy
+        );
+        assert_noop!(
+            FlPow::set_audit_execution_policy(
+                RuntimeOrigin::root(),
+                crate::AuditExecutionPolicyData {
+                    epsilon_quantized: 1,
+                    epsilon_scale: 0,
+                    min_reexecuted_steps: 4,
+                    model_runtime_fingerprint: [1u8; 32],
+                    calibration_manifest_hash: [2u8; 32],
+                }
+            ),
+            crate::Error::<Test>::InvalidAuditPolicy
         );
     });
 }

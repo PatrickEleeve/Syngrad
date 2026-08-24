@@ -292,6 +292,36 @@ pub struct TrainingTranscriptMetaData {
     pub scale_log2: u8,
 }
 
+/// Chain-owned PoTT audit-execution policy (FL-002).
+///
+/// ε is stored as ``epsilon_quantized / 10^epsilon_scale`` so two verifier
+/// sidecars with different local environment variables converge on exactly
+/// the same on-chain value. The runtime fingerprint and calibration manifest
+/// hash bind the policy to a reexecutor implementation and calibration data;
+/// a verifier whose fingerprint differs must abstain, not vote PASS/FAIL.
+#[derive(
+    Clone,
+    Copy,
+    Default,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct AuditExecutionPolicyData {
+    pub epsilon_quantized: u64,
+    pub epsilon_scale: u32,
+    pub min_reexecuted_steps: u16,
+    pub model_runtime_fingerprint: [u8; 32],
+    pub calibration_manifest_hash: [u8; 32],
+}
+
 #[derive(
     Clone,
     Eq,

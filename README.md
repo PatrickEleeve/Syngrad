@@ -4,6 +4,27 @@ Decentralized compute network that replaces wasteful PoW hash computation with u
 
 **Cryptographic foundation**: Verifiable Secret Sharing over rings with Integer Commitments in RSA groups (QR_N), adapted from *"A Proof System for Rings"* (Chen, Guo, Liu — NYU Shanghai, 2025).
 
+<!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
+| Capability | Value |
+|---|---:|
+| Runtime `spec_version` | `32` |
+| FL protocol version | `2` |
+| Consensus | `aura, grandpa` |
+| Validator source | `dpos-session` |
+| Audit probability (bps) | `2500` |
+| Commitment profiles | `v1-dev, v2-legacy, v2.1` |
+| Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
+| Protobuf package | `flchain.v1` |
+| Python min supported runtime spec | `21` |
+| PoTT required in production | `True` |
+| Default audit policy configured in production | `True` |
+| Unattested finalize allowed in production | `False` |
+| Per-shard aggregation rounds | `True` |
+| Production insecure demo RSA params | `False` |
+| Production unpriced tasks | `False` |
+
+<!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
+
 ## Project Status
 
 Python FL services are runnable end-to-end: the worker executes a real local
@@ -82,7 +103,7 @@ Two audit rounds plus follow-ups (see `CHANGELOG.md`) hardened the stack:
 Phase 1  Foundation          [##########] complete
 Phase 2  Privacy / VSS       [##########] complete
 Phase 3  Incentives & Scale  [##########] ~95% (rewards/slashing on real staked bond, VRF audit w/ hardened entropy, adaptive difficulty, model sharding, low-mem multi-node; large-scale multi-machine validation pending)
-Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a project-status remediation pass: ZK-hiding blinding fix, Mironov RDP bound in Rust, real stake slashing, fl-pow weights, verified block authoring + local multi-validator networking; V2 vector-aggregation closed loop foundations in place, gRPC round-driver + GRANDPA finality pending)
+Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a project-status remediation pass: ZK-hiding blinding fix, Mironov RDP bound in Rust, real stake slashing, fl-pow weights, verified block authoring + local multi-validator networking; V2 vector-aggregation closed loop foundations in place, Aura + GRANDPA finality wired with DPoS-rotated session keys)
 ```
 
 > The single-host 3-validator chain builds and runs; every Rust and Python test
@@ -99,10 +120,10 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
   multi-validator Docker topology forms a network (corrected bootnode peer id +
   pinned per-node keys). Verified against running nodes: a single `--alice` node
   authors a block every ~3s, and on `local` both Alice and Bob author their
-  round-robin slots while additional validators sync. There is still **no
-  GRANDPA/BFT finality gadget** wired into the node service — blocks reach
-  probabilistic finality via `LongestChain` only. See the [Unreleased]
-  CHANGELOG entries.
+  round-robin slots while additional validators sync. Aura and GRANDPA are both
+  wired into the node service (`sc_consensus_aura` + `sc_consensus_grandpa`);
+  consensus keys rotate with the DPoS session. The remaining operational gap is
+  multi-machine finality soak validation, not the missing finality gadget.
 - **V2 vector aggregation closed loop is now wired end-to-end at demo scale.**
   Workers train from the shared global model, commit the update on-chain
   (V2Sketch), upload pairwise-masked vector chunks, and open delayed-shared-seed

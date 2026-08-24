@@ -13,7 +13,7 @@
 ]
     \node[layer, fill=blue!8] (l4) at (0, 5.0) {\textbf{Layer 4: Application} \\ Task submission $\cdot$ Model marketplace $\cdot$ REST/gRPC API};
     \node[layer, fill=green!8] (l3) at (0, 3.4) {\textbf{Layer 3: Coordination} \\ Task scheduler $\cdot$ Secure aggregator $\cdot$ Validator pool};
-    \node[layer, fill=orange!8] (l2) at (0, 1.8) {\textbf{Layer 2: Blockchain} \\ FL-PoW consensus $\cdot$ Smart contracts $\cdot$ State ledger};
+    \node[layer, fill=orange!8] (l2) at (0, 1.8) {\textbf{Layer 2: Blockchain} \\ Aura/GRANDPA consensus $\cdot$ FL verification $\cdot$ State ledger};
     \node[layer, fill=red!8] (l1) at (0, 0.2) {\textbf{Layer 1: Compute Nodes} \\ GPU workers $\cdot$ CPU workers $\cdot$ Edge devices $\cdot$ Storage};
     \node[layer, fill=purple!8] (l0) at (0, -1.4) {\textbf{Layer 0: Private Data Silos} \\ Hospitals $\cdot$ Banks $\cdot$ IoT $\cdot$ Enterprises (data in-situ)};
 \end{tikzpicture}
@@ -51,7 +51,7 @@ The blockchain layer provides the trust anchor for the entire system. It is impl
     \item[\texttt{dpos}] Manages delegate election via stake-weighted voting, round-robin block authoring among the top 21 delegates, and epoch transitions.
 \end{description}
 
-The chain authors blocks with Aura slots over the DPoS-elected delegate set and selects the canonical chain by the longest-chain rule; the current implementation ships \emph{no finality gadget}, so blocks have probabilistic finality only. Integrating a deterministic BFT finality gadget (e.g.\ GRANDPA) is future work. The WASM runtime enables forkless upgrades, which is critical for a research chain where consensus parameters and verification logic evolve rapidly.
+The chain authors blocks with Aura slots over the DPoS-elected delegate set and finalizes them with GRANDPA; session keys rotate atomically with the DPoS election. Before finalization best-chain blocks are not yet BFT-final. The WASM runtime enables forkless upgrades, which is critical for a research chain where consensus parameters and verification logic evolve rapidly.
 
 \subsection{Layer 3: Coordination}
 

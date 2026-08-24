@@ -39,7 +39,7 @@ rewards, never liveness.
 │  Task scheduler · Secure aggregator · Validator pool    │
 ├─────────────────────────────────────────────────────────┤
 │  Layer 2: Blockchain                                    │
-│  FL-PoW consensus · Smart contracts · State ledger      │
+│  Aura/GRANDPA consensus · FL verification · State ledger│
 ├─────────────────────────────────────────────────────────┤
 │  Layer 1: Compute Nodes                                 │
 │  GPU workers · CPU workers · Edge devices · Storage     │
@@ -74,7 +74,7 @@ flchain/
 │   │   └── Cargo.toml
 │   │
 │   └── pallets/                       # Custom Substrate pallets
-│       ├── fl-pow/                    # FL-PoW consensus pallet
+│       ├── fl-pow/                    # FL contribution verification pallet
 │       │   ├── src/
 │       │   │   ├── lib.rs             # Pallet entry: storage, events, errors, calls
 │       │   │   ├── types.rs           # GradientCommitment (VSS-based), IntegerCommitment, RangeProof, ModProof
@@ -218,9 +218,10 @@ flchain/
 
 ### Dual-Track Design
 
-Two consensus tracks run asynchronously, synchronized at **epoch** boundaries:
+Block consensus and FL contribution verification run asynchronously and meet
+through on-chain state transitions:
 
-| Property | DPoS Track | FL-PoW Track |
+| Property | Block Consensus | FL Verification |
 |---|---|---|
 | Purpose | Block production, tx ordering | Compute contribution proof |
 | Cycle time | ~3 seconds (block) | ~30 seconds (training round) |
@@ -238,7 +239,7 @@ Epoch N (10 minutes)
 ├── [FL-PoW] Workers perform k local SGD steps on private data
 ├── [FL-PoW] Workers submit gradient commitments (VSS integer commit + NIZK proofs)
 ├── [FL-PoW] On-chain verification: R_range (norm bound) + R_mod (shard consistency)
-├── [FL-PoW] Probabilistic audit: 5% of submissions re-executed
+├── [FL-PoW] Probabilistic audit: 25% selected; every chosen PoTT step re-executed
 ├── [FL-PoW] Verified commitments recorded in DPoS blocks
 ├── [Aggregation] Secure aggregation of verified gradients
 ├── [Aggregation] Global model checkpoint updated
@@ -437,7 +438,10 @@ pub fn verify_commitment<T: Config>(
         Error::<T>::ModProofInvalid
     );
 
-    // Phase 4: VRF-based probabilistic audit (expensive, sampled at 5%)
+    // Phase 4: VRF-based probabilistic audit.
+    // SUPERSEDED (FL-001, historical snippet): the live runtime samples at
+    // 25% (runtime AuditProbability) with PoTT transcript re-execution; do
+    // not copy this pre-S8 5% pseudocode into new code.
     let block_hash = <frame_system::Pallet<T>>::block_hash(
         <frame_system::Pallet<T>>::block_number()
     );
@@ -1371,7 +1375,7 @@ cd fl && pytest tests/test_vss_prover.py tests/test_dh_secure_agg.py \
 
 ## Key Design Decisions & Rationale
 
-1. **Substrate over Cosmos SDK**: Pallet system allows modular FL-PoW consensus without rewriting the full consensus layer. WASM runtime enables forkless upgrades critical for a research chain. Future Polkadot parachain option.
+1. **Substrate over Cosmos SDK**: Pallets allow modular FL verification without rewriting the Aura/GRANDPA consensus layer. WASM runtime enables forkless upgrades critical for a research chain. Future Polkadot parachain option.
 
 2. **Flower over PySyft/FedML**: Cleanest Strategy abstraction for custom aggregation. gRPC transport is swappable. Active community (Google, academic labs).
 

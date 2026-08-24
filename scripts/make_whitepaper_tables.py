@@ -73,7 +73,7 @@ def gen_consensus() -> None:
     last10 = rt[-10:]
     body = f"""\\begin{{table}}[htbp]
 \\centering
-\\caption{{FL-PoW consensus dynamics (discrete-event \\emph{{simulation}}, \\texttt{{sim\\_consensus.py}}; {len(rows)} epochs). Not a hardware testnet measurement.}}
+\\caption{{FL contribution-cycle dynamics (discrete-event \\emph{{simulation}}, \\texttt{{sim\\_consensus.py}}; {len(rows)} epochs). Not a hardware testnet measurement.}}
 \\label{{tab:consensus-perf}}
 \\begin{{tabular}}{{@{{}}lr@{{}}}}
 \\toprule

@@ -56,14 +56,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     spec_name: Cow::Borrowed("flchain"),
     impl_name: Cow::Borrowed("flchain-dev"),
     authoring_version: 1,
-    // 29: task-registry gains a genesis-configurable `AllowUnpriced` storage
-    // value, and the runtime defaults for `AllowUnpricedTasks` /
-    // `AllowUnattestedFinalize` flip to strict (MED-4); `MinWorkerBond` rises
-    // to keep the S8 deterrent above the reward cap (MED-3).
-    // 30: task-registry transactionality + WeightInfo wiring; aggregation
-    // shard-index admission; fl-pow challenge-committee bound; production
-    // default unbonding delay.
-    spec_version: 30,
+    // 31: task-scoped sketch/audit-failure keys; task-epoch-driven difficulty
+    // and cohort sweeps; finalize-only rewards sketch latch.
+    // 32: FL-001 protocol manifest + FL-002 tri-state audit policy surface +
+    // FL-007 dataset-backed num_samples gate; FL protocol version bumped to 2.
+    spec_version: 32,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -75,7 +72,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// new signature / proof domain separator. Bump on any wire- or
 /// domain-incompatible FL-layer change; receivers must reject versions they
 /// do not support instead of guessing semantics from field shapes.
-pub const FL_PROTOCOL_VERSION: u32 = 1;
+///
+/// v2 (FL-001/FL-002/FL-007): tri-state audit verdict semantics and the
+/// chain-side audit-policy read path. Older v1 nodes must not interpret a
+/// v2 sidecar's INCONCLUSIVE abstention as a FAIL vote.
+pub const FL_PROTOCOL_VERSION: u32 = 2;
 
 #[cfg(feature = "std")]
 pub fn native_version() -> sp_version::NativeVersion {
@@ -329,8 +330,9 @@ impl pallet_task_registry::Config for Runtime {
     type MaxAssignmentsPerTask = ConstU32<64>;
     // Hard cap on concurrently active tasks; bounds per-task index storage.
     type MaxActiveTasks = ConstU32<10_000>;
-    // Seeds task-registry CurrentEpoch from dpos on storage migration (Codex P2).
+    // Seeds task-registry CurrentEpoch from dpos on storage migration.
     type EpochProvider = DposEpochProvider;
+    type TaskEpochObserver = FlPow;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<false>;
     type Currency = Balances;
@@ -407,12 +409,11 @@ impl pallet_aggregation::V2CommitmentProvider<AccountId> for FlPowV2Commitments 
 }
 
 /// M3 adapter: on-chain-verified V2.1 sketch outcomes feed the rewards
-/// pallet's `EpochSketchStatus` directly (replacing the bonded-aggregator
-/// `record_epoch_sketch_status` write-path for V2.1 rounds).
+/// pallet keyed by `(task, epoch, worker)`.
 pub struct RewardsSketchStatus;
 impl pallet_aggregation::SketchStatusNotifier<AccountId> for RewardsSketchStatus {
-    fn note_sketch_verified(epoch: u32, worker: &AccountId) {
-        Rewards::note_epoch_sketch_verified(epoch, worker);
+    fn note_sketch_verified(task_id: pallet_task_registry::TaskId, epoch: u32, worker: &AccountId) {
+        Rewards::note_epoch_sketch_verified(task_id, epoch, worker);
     }
 }
 

@@ -3,7 +3,24 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-- Runtime `spec_version`: **30** (`chain/runtime/src/lib.rs`; 10 = M1
+- Runtime `spec_version`: **32** (`chain/runtime/src/lib.rs`; 32 = FL-001
+  protocol manifest, FL-002 tri-state PoTT audit policy storage
+  (`AuditPolicies` / `TaskAuditPolicies` / `AuditPolicySnapshots`,
+  `DefaultAuditPolicy`, call indices 13 and 14, appended events/errors),
+  FL-007 chain-backed `num_samples <= n_records` gate, and
+  `FL_PROTOCOL_VERSION = 2`. No existing call index or storage layout was
+  reused or changed; production genesis must now supply
+  `flPow.defaultAuditPolicy` (checked by `scripts/check_prod_spec.py`).
+  Python verifiers must understand `AuditVerdict.INCONCLUSIVE`; a v1
+  sidecar that maps it to FAIL is protocol-incompatible. The audit vote
+  commitment domain is now `FLCHAIN-AUDIT-VOTE-COMMIT-V2` and includes the
+  snapshotted `policy_id`; PoTT failure evidence uses
+  `FLCHAIN-POTT-EVIDENCE-V2` and also binds that id. The protocol-2
+  `RoundContext` cross-language golden vector replaces the protocol-1 vector.
+  Testnet reset, no migration: open v1 audit commitments, sidecar pending-vote
+  files, policy-less audits, and protocol-1 round preimages do not cross the
+  reset. See `docs/adr/0032-chain-owned-pott-audit-policy.md`.
+  10 = M1
   consensus stack, 11 = M2 aggregation-round state machine, 12 = M3 V2.1
   on-chain vector-commitment binding, 13 = M4 attestation quorum +
   challenges/slashing + aggregator endpoint discovery, 14 = M5
@@ -173,8 +190,11 @@ changes an interface listed here must update this file in the same commit.**
   (`MaxChallengeCommittee`), and the production-safe runtime default
   `DefaultUnbondingDelayBlocks` (dev/local specs opt back to 0).
 - Runtime `transaction_version`: **1**
-- FL application protocol: `FL_PROTOCOL_VERSION = 1` (`chain/runtime/src/lib.rs`);
-  protobuf envelopes carry `protocol_version` (0 = legacy pre-versioning).
+- FL application protocol: `FL_PROTOCOL_VERSION = 2` (`chain/runtime/src/lib.rs`);
+  v2 adds tri-state audit verdicts (`PASS` / `FAIL` / `INCONCLUSIVE`) and the
+  chain audit-policy read path. protobuf envelopes still carry
+  `protocol_version` (0 = legacy pre-versioning); receivers must reject
+  versions they do not implement.
 - Proto package: `flchain.v1` (`proto/*.proto`; Python stubs checked in at
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).
@@ -336,7 +356,7 @@ reimplementations must match byte-for-byte.
 | 0 | `fund_account(who, amount)` | Root (testnet faucet tooling) |
 | 3 | `slash_account(who, reason, epoch)` | Root (governance emergency) |
 | 7 | `settle_epoch_rewards_batch(epoch, max_recipients)` | any signed / Root |
-| 9 | `record_epoch_sketch_status(epoch, worker, status)` | bonded aggregator. **DEPRECATED since spec 12 for V2.1 rounds**: the chain verifies openings + aggregate sketch directly and writes `Verified` itself (`Rewards::note_epoch_sketch_verified` via the `SketchStatusNotifier` runtime adapter). Kept ONLY for legacy V2.0 tasks (commitments without `vector_meta`); removed together with V2.0 support |
+| 9 | `record_epoch_sketch_status(task_id, epoch, worker, status)` | bonded aggregator. **DEPRECATED since spec 12 for V2.1 rounds**: the chain verifies openings + aggregate sketch directly and writes `Verified` itself (`Rewards::note_epoch_sketch_verified` via the `SketchStatusNotifier` runtime adapter). Kept ONLY for legacy V2.0 tasks (commitments without `vector_meta`); removed together with V2.0 support |
 | — | indices 1, 2, 4, 5, 6, 8 removed in spec 9 (Root reward/contribution injection paths) |
 
 Round-finalized settlement gate (spec 11 follow-up, no extrinsic change):
@@ -387,7 +407,7 @@ election with `pallet_session::SessionManager`.
 - `flchain_rewards::RoundFinalizedProvider` — defined in flchain-rewards, wired in the runtime (`AggregationRoundFinalized`) to `flchain_aggregation::Pallet::is_epoch_round_finalized`; neither pallet crate depends on the other.
 - `flchain_rewards::RoundLossProvider` — **new in spec 14**; defined in flchain-rewards, wired in the runtime (`AggregationRoundLoss`) to `flchain_aggregation::Pallet::epoch_round_loss_delta(task, epoch)` (committee-median `report_round_loss` value of the epoch's finalized round). Same dependency-free pattern as `RoundFinalizedProvider`.
 - `flchain_aggregation::V2CommitmentProvider` — **new in spec 12**; wired in the runtime (`FlPowV2Commitments`) to `flchain_fl_pow::Pallet::v2_commitment_bindings(task, epoch)` (worker, shard, update_root, V2.1 vector_len). No crate dependency in either direction.
-- `flchain_aggregation::SketchStatusNotifier` — **new in spec 12**; wired in the runtime (`RewardsSketchStatus`) to `flchain_rewards::Pallet::note_epoch_sketch_verified(epoch, worker)`.
+- `flchain_aggregation::SketchStatusNotifier` — **new in spec 12**; wired in the runtime (`RewardsSketchStatus`) to `flchain_rewards::Pallet::note_epoch_sketch_verified(task_id, epoch, worker)`.
 - `flchain_aggregation::AttestationCommitteeProvider` — **new in spec 13**; wired in the runtime (`DposAttestationCommittee`) to the active DPoS delegate set (validators double as round verifiers — same committee as fl-pow audits).
 - `flchain_aggregation::LeaderSignatureVerifier` — **new in spec 13**; wired in the runtime (`Sr25519LeaderSignature`) to `sp_io::crypto::sr25519_verify` against the `AccountId32` bytes (mocks inject deterministic verifiers).
 - Task-registry admission constants (spec 12): `MIN_V2_SKETCH_DIM = 64`, `MAX_V2_SKETCH_DIM = 256` (≤ aggregation `MaxOpenedCoords`), `MAX_V2_OPENED_COORDS = 4096`, and `opened_coords_per_round >= sketch_dim` (see docs/V2_DESIGN.md "Sketch parameter admission"). Existing weaker configs are rejected at `create_task` (`InvalidSketchConfig`) — the Python client default `opened_coords_per_round` moved 32 → 128.

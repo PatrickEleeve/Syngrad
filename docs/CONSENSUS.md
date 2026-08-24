@@ -1,19 +1,41 @@
 # Consensus Protocol Specification
 
-FLChain uses a hybrid consensus: **DPoS** for fast block production and **FL-PoW** for
-verified compute contribution.  This document formally specifies both tracks and their
-interaction.
+FLChain uses **Aura block authoring and GRANDPA finality** over a
+DPoS-elected Session validator set. FL-PoW is the separate verified-compute
+contribution protocol; it does not participate in block production or chain
+fork choice. This document specifies both tracks and their interaction.
+
+<!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
+| Capability | Value |
+|---|---:|
+| Runtime `spec_version` | `32` |
+| FL protocol version | `2` |
+| Consensus | `aura, grandpa` |
+| Validator source | `dpos-session` |
+| Audit probability (bps) | `2500` |
+| Commitment profiles | `v1-dev, v2-legacy, v2.1` |
+| Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
+| Protobuf package | `flchain.v1` |
+| Python min supported runtime spec | `21` |
+| PoTT required in production | `True` |
+| Default audit policy configured in production | `True` |
+| Unattested finalize allowed in production | `False` |
+| Per-shard aggregation rounds | `True` |
+| Production insecure demo RSA params | `False` |
+| Production unpriced tasks | `False` |
+
+<!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
 
 ---
 
 ## Overview
 
-| Property | DPoS Track | FL-PoW Track |
+| Property | Block Consensus | FL Verification |
 |---|---|---|
 | Purpose | Block production, tx ordering | Compute contribution proof |
 | Cycle time | ~3 seconds (Aura slot) | ~30 seconds (training round) |
 | Participants | 21 elected delegates | All registered workers |
-| Finality | GRANDPA (static devnet voter set, `set_id` 0) | Per-epoch aggregation |
+| Finality | GRANDPA, DPoS-rotated session voter keys | Per-epoch aggregation |
 | Output | Authored block | Verified gradient commitment |
 | Pallet | `dpos` | `fl-pow` |
 
@@ -21,11 +43,14 @@ interaction.
 
 ## Epoch Lifecycle
 
-An **epoch** is 200 DPoS blocks (~10 minutes at 3 s/block).  Both tracks share the epoch
-boundary for synchronisation.
+The DPoS/Session election epoch and each task's training epoch are distinct
+counters. Session rotation controls Aura/GRANDPA keys; a task epoch advances
+only through its own aggregation state machine and all-shards barrier. They
+may have similar operator-facing cadence, but neither counter is substituted
+for the other.
 
 ```
-Epoch N
+Session epoch N / task training epoch E
 │
 ├─ [DPoS] Delegate election
 │     Dpos::run_election() selects top-21 candidates by stake weight.
@@ -57,11 +82,10 @@ Epoch N
 │     Accepted commitments stored in VerifiedCommitments[task_id].
 │
 ├─ [FL-PoW] Probabilistic audit
-│     5% of commitments selected via VRF. The DP policy/seed reveal is
-│     verified against its pre-commitment; the verdict itself is a
-│     committee vote (ceil(2c/3) of the DPoS delegates). Off-chain
-│     RE-EXECUTION IS NOT IMPLEMENTED — see docs/FLPOW_SECURITY.md.
-│     Adverse verdicts trigger slashing.
+│     25% of commitments selected via VRF. The DP policy/seed reveal is
+│     verified against its pre-commitment; sampled verifiers re-execute
+│     PoTT-selected transcript steps and vote commit–reveal
+│     (ceil(2c/3) of the sampled committee).
 │
 ├─ [Aggregation] Secure aggregation
 │     Aggregator collects masked gradients and reconstructs Σ g_i.
@@ -77,7 +101,7 @@ Epoch N
       clipped committee-median loss delta — spec 14).
       R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
       Slashing applied for any verified violations.
-      Epoch N+1 begins.
+      The task advances to E+1 only after every active shard finalizes.
 ```
 
 ---
@@ -185,7 +209,7 @@ Verification equation:
 
 Error: `ModProofInvalid`
 
-### Phase 4 — VRF Audit Selection (sampled, 5%)
+### Phase 4 — VRF Audit Selection (sampled, 25% with PoTT re-execution)
 
 ```
 submission_context = H(parent_hash, submission_block)
@@ -361,8 +385,11 @@ norm proof is valid, context-bound, and consistent with the task assignment.
    different value without breaking RSA.
 2. `π_range` proves `S` is in `[0, P_min)`: the worker cannot inflate the committed norm.
 3. `π_mod` proves norm residue consistency for the configured shard/lift prime.
-4. The 5% probabilistic audit catches non-training with probability `1 - 0.95^k` over
-   `k` audited opportunities; for `k = 20`, this is ~64%.
+4. The 25% probabilistic audit plus PoTT re-execution catches non-training:
+   a worker that skipped a fraction `j/k` of steps evades all `m` probes with
+   probability `((k−j)/k)^m`, and across `n` audited opportunities the chance
+   that no audit ever runs is `0.75^n`. For `n = 20` that background evasion
+   probability is already below 1%.
 5. The statistical anomaly check catches sudden norm shifts not consistent with genuine
    training history.
 
@@ -380,17 +407,14 @@ delegates are online.
 online delegate produces the block in its own slot, so liveness degrades gracefully
 with offline delegates.
 
-**Finality (as implemented)**: since M1 (spec 10) the runtime runs standard
-`pallet_grandpa`, so finalized blocks carry BFT safety under the ⌈2/3⌉-honest
-threshold — a GRANDPA-finalized block will not be reverted by a reorg. The
-residual caveat is that the voter set is **static** (`set_id` 0, a fixed
-devnet key set) rather than rotated with the DPoS delegate election, so
-finality is only as robust as that fixed set; rotating the GRANDPA voter set
-with the elected delegates is the remaining hardening step. GRANDPA
-equivocation reports are wired end-to-end (Historical key-ownership proofs →
-Offences → DPoS bond slash). Before finalization, best-chain blocks are still
-only probabilistically final under longest-chain fork choice, so wait for the
-finalized head before treating a block as settled.
+**Finality (as implemented)**: the runtime runs standard `pallet_grandpa`,
+so finalized blocks carry BFT safety under the ⌈2/3⌉-honest threshold — a
+GRANDPA-finalized block will not be reverted by a reorg. Aura and GRANDPA
+keys rotate atomically with the DPoS-elected validator set through
+pallet-session, and GRANDPA equivocation reports are wired end-to-end
+(Historical key-ownership proofs → Offences → DPoS bond slash). Before
+finalization, best-chain blocks are not yet BFT-final; wait for the finalized
+head before treating a block as settled.
 
 ### Privacy
 

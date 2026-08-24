@@ -46,6 +46,7 @@ impl crate::Config for Test {
     type MaxActiveTasks = ConstU32<8>;
     // Test mocks seed CurrentEpoch via on_new_epoch, so a constant provider is fine.
     type EpochProvider = ConstU32<0>;
+    type TaskEpochObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = frame_support::traits::ConstBool<true>;
     type Currency = Balances;

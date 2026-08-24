@@ -21,7 +21,9 @@ from flchain_fl.transcript_audit import (
     FINDING_NO_DATASET_COMMITMENT,
     FINDING_NO_REVEAL,
     FINDING_STEP_MISMATCH,
+    AuditVerdict,
     TranscriptAuditor,
+    TranscriptAuditResult,
     default_epsilon,
     evidence_hash,
 )
@@ -119,7 +121,9 @@ def honest_round(tmp_path):
     # The dataset commitment takes effect at the task's NEXT epoch, and the
     # audited round must be covered by it.
     chain.tasks[TASK].epoch = EPOCH
-    chain.commit_task_dataset(TASK, session.compute_data_root(trainer.data_loader)[0], 8)
+    chain.commit_task_dataset(
+        TASK, session.compute_data_root(trainer.data_loader)[0], 8
+    )
     chain.tasks[TASK].epoch = EPOCH - 1
     chain.dataset_commitments[(TASK, "")]["effective_from_epoch"] = 0
 
@@ -225,7 +229,9 @@ def test_a_fabricated_step_is_caught(honest_round):
 
     result = _audit(fixture, reveal=reveal)
     assert not result.passed
-    assert any(f.kind == FINDING_STEP_MISMATCH for f in result.findings), result.findings
+    assert any(f.kind == FINDING_STEP_MISMATCH for f in result.findings), (
+        result.findings
+    )
     assert result.score_bps == 0
     assert result.evidence is not None
 
@@ -309,10 +315,10 @@ def test_withholding_an_audited_step_fails(honest_round):
     assert result.steps_checked < len(honest_round["steps"])
 
 
-def test_structural_only_audit_is_not_a_full_pass(honest_round):
-    # Without a re-executor checks 0-3 still run, but the round was never
-    # re-executed — scored below a full pass so "checked" and "could not
-    # check" stay distinguishable.
+def test_structural_only_audit_can_never_pass(honest_round):
+    # FL-002: without a re-executor checks 0-3 still run, but a structurally
+    # sound round is INCONCLUSIVE — PASS requires every selected step to be
+    # re-executed within tolerance.
     auditor = TranscriptAuditor(honest_round["chain"], reexecutor=None)
     result = auditor.audit(
         worker="",
@@ -322,20 +328,146 @@ def test_structural_only_audit_is_not_a_full_pass(honest_round):
         steps=honest_round["steps"],
         reveal=honest_round["reveal"],
     )
-    assert result.passed
-    assert result.score_bps == 5_000
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert not result.passed
+    assert result.score_bps == 0
+    assert result.steps_checked == len(honest_round["steps"])
     assert result.steps_reexecuted == 0
+
+
+def test_reexecutor_exception_is_inconclusive_not_worker_fail(honest_round):
+    # FL-002: an unsupported model/optimizer/dtype or a local execution error
+    # says nothing about the worker. It must abstain, not slash.
+    class _Explodes:
+        def step(self, **kwargs):  # noqa: D102
+            raise RuntimeError("unsupported optimizer implementation")
+
+    auditor = TranscriptAuditor(honest_round["chain"], reexecutor=_Explodes())
+    result = auditor.audit(
+        worker="",
+        task_id=TASK,
+        epoch=EPOCH,
+        shard_index=0,
+        steps=honest_round["steps"],
+        reveal=honest_round["reveal"],
+    )
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert not result.passed
+    assert result.score_bps == 0
+    assert result.steps_reexecuted == 0
+
+
+def test_epsilon_comes_from_chain_policy_provider(honest_round):
+    # Two verifier sidecars with different local environment values must still
+    # converge on the chain policy. The audit module never reads os.environ;
+    # it only calls the injected provider.
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    scope = (TASK, "", EPOCH, 0)
+    honest_round["chain"].audit_policy_epsilons[scope] = 1.25
+    honest_round["chain"].audit_policy_ids[scope] = 7
+    auditor = TranscriptAuditor(
+        honest_round["chain"],
+        reexecutor=TorchStepReexecutor(_factory(honest_round["torch"])),
+        epsilon=lambda **scope: honest_round["chain"].audit_execution_policy(**scope),
+    )
+    # A recomputed step is much closer than 1.25, so this is a PASS and proves
+    # the provider value (rather than the default floor) was consumed.
+    result = auditor.audit(
+        worker="",
+        task_id=TASK,
+        epoch=EPOCH,
+        shard_index=0,
+        steps=honest_round["steps"],
+        reveal=honest_round["reveal"],
+    )
+    assert result.passed
+    assert result.verdict is AuditVerdict.PASS
+    assert result.policy_id == 7
+
+
+def test_policy_lookup_is_scoped_to_the_audited_worker():
+    from flchain_fl.chain_client import InMemoryChainClient
+
+    chain = InMemoryChainClient()
+    chain.audit_policy_epsilons[(TASK, "worker-a", EPOCH, 0)] = 0.25
+    chain.audit_policy_epsilons[(TASK, "worker-b", EPOCH, 0)] = 0.75
+    assert chain.audit_execution_policy(TASK, "worker-a", EPOCH, 0)["epsilon"] == 0.25
+    assert chain.audit_execution_policy(TASK, "worker-b", EPOCH, 0)["epsilon"] == 0.75
+
+
+def test_legacy_boolean_cannot_construct_a_pass_without_reexecution():
+    result = TranscriptAuditResult(
+        passed=True,
+        score_bps=5_000,
+        steps_checked=3,
+        steps_reexecuted=0,
+        expected_steps=3,
+    )
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert not result.passed
+    assert result.score_bps == 0
+
+
+def test_incompatible_chain_policy_abstains(honest_round):
+    # A verifier whose runtime fingerprint does not match the chain policy
+    # must not vote PASS/FAIL with a locally chosen ε.
+    from flchain_fl.transcript_audit import AuditPolicyIncompatible
+
+    def incompatible(**scope):
+        raise AuditPolicyIncompatible("fingerprint mismatch")
+
+    auditor = TranscriptAuditor(
+        honest_round["chain"],
+        reexecutor=None,
+        epsilon=incompatible,
+    )
+    result = auditor.audit(
+        worker="",
+        task_id=TASK,
+        epoch=EPOCH,
+        shard_index=0,
+        steps=honest_round["steps"],
+        reveal=honest_round["reveal"],
+    )
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert not result.passed
+
+
+def test_chain_policy_rpc_failure_abstains(honest_round):
+    """An RPC timeout says nothing about worker behavior."""
+    from flchain_fl.transcript_audit import AuditPolicyUnavailable
+
+    def unavailable(**scope):
+        raise AuditPolicyUnavailable("audit policy RPC timeout")
+
+    result = TranscriptAuditor(
+        honest_round["chain"],
+        reexecutor=None,
+        epsilon=unavailable,
+    ).audit(
+        worker="",
+        task_id=TASK,
+        epoch=EPOCH,
+        shard_index=0,
+        steps=honest_round["steps"],
+        reveal=honest_round["reveal"],
+    )
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert not result.passed
+    assert result.score_bps == 0
 
 
 # --- evidence ------------------------------------------------------------
 
 
-def test_evidence_hash_is_stable_and_absent_on_success():
+def test_evidence_hash_is_stable_and_binds_policy():
     from flchain_fl.transcript_audit import AuditFinding
 
     assert evidence_hash([]) is None
     findings = [AuditFinding(FINDING_STEP_MISMATCH, step=2, detail="linf")]
     assert evidence_hash(findings) == evidence_hash(list(findings))
+    assert evidence_hash(findings, 1) != evidence_hash(findings, 2)
     assert evidence_hash(findings) != evidence_hash(
         [AuditFinding(FINDING_STEP_MISMATCH, step=3, detail="linf")]
     )
@@ -408,7 +540,9 @@ def test_optimizer_state_round_trips_exactly(make_optimizer):
         opt.zero_grad()
         target(torch.ones(4, 3)).sum().backward()
         opt.step()
-    assert LocalTrainer.flatten_parameters(twin) == LocalTrainer.flatten_parameters(model)
+    assert LocalTrainer.flatten_parameters(twin) == LocalTrainer.flatten_parameters(
+        model
+    )
 
 
 def test_priming_an_empty_optimizer_state_is_the_step_zero_case():
@@ -474,9 +608,7 @@ def test_calibration_measures_a_zero_false_positive_rate_in_process():
         scale_log2=DEFAULT_SCALE_LOG2,
     )
     assert len(deviations) == 15
-    report = module.summarise(
-        deviations, scale_log2=DEFAULT_SCALE_LOG2, margin=8.0
-    )
+    report = module.summarise(deviations, scale_log2=DEFAULT_SCALE_LOG2, margin=8.0)
     assert report["non_finite"] == 0, "a length mismatch means the wrong model"
     assert report["fp_rate_at_current_default"] == 0.0
     # The shipped default must not be BELOW what the measurement recommends,
@@ -513,7 +645,9 @@ def test_an_over_budget_reveal_fails_the_audit():
             "steps": [
                 {
                     "index": 0,
-                    "batch": [{"index": i, "record": b"x", "path": []} for i in range(over)],
+                    "batch": [
+                        {"index": i, "record": b"x", "path": []} for i in range(over)
+                    ],
                 }
             ],
         }
@@ -549,7 +683,9 @@ def test_the_budget_is_checked_before_anything_consumes_the_batch():
             "steps": [
                 {
                     "index": 0,
-                    "batch": [{"index": i, "record": b"x", "path": []} for i in range(over)],
+                    "batch": [
+                        {"index": i, "record": b"x", "path": []} for i in range(over)
+                    ],
                 }
             ],
         }

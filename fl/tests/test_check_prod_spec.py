@@ -59,9 +59,23 @@ def _patch_spec(
     }
 
 
+def _valid_audit_policy() -> dict:
+    return {
+        "epsilonQuantized": 8_000_000,
+        "epsilonScale": 6,
+        "minReexecutedSteps": 3,
+        "modelRuntimeFingerprint": [1] * 32,
+        "calibrationManifestHash": [2] * 32,
+    }
+
+
 def test_patch_spec_production_ok():
     spec = _patch_spec(
-        {"dpBudgetLimitMilli": 100_000, "requireTranscript": True},
+        {
+            "dpBudgetLimitMilli": 100_000,
+            "requireTranscript": True,
+            "defaultAuditPolicy": _valid_audit_policy(),
+        },
         {"allowUnattestedFinalize": False},
     )
     violations, warnings = check_spec(spec)
@@ -76,7 +90,7 @@ def test_patch_spec_dev_flags_flagged():
         task_registry={},  # absent delay = instant unbonding = violation
     )
     violations, warnings = check_spec(spec)
-    assert len(violations) == 6
+    assert len(violations) == 7
     assert any("allowInsecureDemoParams" in v for v in violations)
     assert any("allowUnattestedFinalize" in v for v in violations)
     assert any("dpBudgetLimitMilli" in v for v in violations)
@@ -86,7 +100,24 @@ def test_patch_spec_dev_flags_flagged():
     assert any("requireTranscript" in v for v in violations)
     # S8: an unpriced task is one whose bond cannot be shown to deter it.
     assert any("allowUnpricedTasks" in v for v in violations)
+    # FL-002: production verifiers need an on-chain ε policy.
+    assert any("defaultAuditPolicy" in v for v in violations)
     assert warnings == []
+
+
+def test_patch_spec_rejects_malformed_policy_fingerprints():
+    policy = _valid_audit_policy()
+    policy["modelRuntimeFingerprint"] = [1] * 31
+    spec = _patch_spec(
+        {
+            "dpBudgetLimitMilli": 100_000,
+            "requireTranscript": True,
+            "defaultAuditPolicy": policy,
+        },
+        {"allowUnattestedFinalize": False},
+    )
+    violations, _ = check_spec(spec)
+    assert any("defaultAuditPolicy" in violation for violation in violations)
 
 
 def test_patch_spec_missing_aggregation_flag_fails():
@@ -108,6 +139,7 @@ def _raw_spec(
     delay: str | None = "0x8013030000000000",  # SCALE u64 LE: 201_600
     require_transcript: str | None = "0x01",
     allow_unpriced: str | None = "0x00",
+    audit_policy: str | None = "0x0100000000",  # SCALE Option<u32>: Some(0)
 ) -> dict:
     top: dict[str, str] = {"0xdeadbeef": "0x00"}
     if demo is not None:
@@ -122,6 +154,11 @@ def _raw_spec(
         top["0x" + storage_key("FlPow", "RequireTranscript")] = require_transcript
     if allow_unpriced is not None:
         top["0x" + storage_key("TaskRegistry", "AllowUnpriced")] = allow_unpriced
+    if audit_policy is not None:
+        top["0x" + storage_key("FlPow", "DefaultAuditPolicy")] = audit_policy
+        # A raw map key begins with the pallet/item Twox128 prefix; the
+        # Blake2_128Concat-encoded u32 key follows it.
+        top["0x" + storage_key("FlPow", "AuditPolicies") + "00"] = "0x01"
     return {"genesis": {"raw": {"top": top}}}
 
 
@@ -143,23 +180,32 @@ def test_raw_spec_dev_flags_flagged():
             delay="0x0000000000000000",
             require_transcript="0x00",
             allow_unpriced="0x01",
+            audit_policy="0x00",  # SCALE Option<u32>: None
         )
     )
-    assert len(violations) == 6
+    assert len(violations) == 7
     assert any("AllowDemoParams" in v for v in violations)
     assert any("AllowUnattested" in v for v in violations)
     assert any("DpBudgetLimit" in v for v in violations)
     assert any("UnbondingDelay" in v for v in violations)
     assert any("RequireTranscript" in v for v in violations)
     assert any("AllowUnpriced" in v for v in violations)
+    assert any("DefaultAuditPolicy" in v for v in violations)
     assert warnings == []
 
 
 def test_raw_spec_missing_keys_fail():
     violations, _ = check_spec(
-        _raw_spec(None, None, delay=None, require_transcript=None, allow_unpriced=None)
+        _raw_spec(
+            None,
+            None,
+            delay=None,
+            require_transcript=None,
+            allow_unpriced=None,
+            audit_policy=None,
+        )
     )
-    assert len(violations) == 6
+    assert len(violations) == 8
 
 
 def test_unrecognized_spec_raises():
@@ -177,7 +223,11 @@ def test_cli_fixture_roundtrip(tmp_path):
     good.write_text(
         json.dumps(
             _patch_spec(
-                {"dpBudgetLimitMilli": 100_000, "requireTranscript": True},
+                {
+                    "dpBudgetLimitMilli": 100_000,
+                    "requireTranscript": True,
+                    "defaultAuditPolicy": _valid_audit_policy(),
+                },
                 {"allowUnattestedFinalize": False},
             )
         )

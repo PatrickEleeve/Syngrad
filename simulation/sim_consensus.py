@@ -207,7 +207,7 @@ def print_summary(results: list[EpochResult], config: ConsensusConfig) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="FL-PoW consensus simulation")
+    parser = argparse.ArgumentParser(description="FL contribution-cycle simulation")
     parser.add_argument("--workers", type=int, default=20)
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--target-time", type=float, default=30.0)
