@@ -30,6 +30,11 @@ PROTO_PATH = ROOT / "proto" / "flchain.proto"
 PY_CLIENT_PATH = ROOT / "fl" / "flchain_fl" / "chain_client.py"
 
 DOMAIN_PATTERN = re.compile(rb"FLCHAIN-[A-Z0-9-]+")
+# Repository/document markers may share the FLCHAIN prefix but are not
+# cryptographic domain separators. Keeping this denylist beside the scanner
+# prevents newly tracked tooling from silently becoming part of the public
+# protocol inventory (the bootstrap bug caught by PR #73's Linux CI).
+NON_PROTOCOL_TOKENS = frozenset({"FLCHAIN-CURRENT-IMPLEMENTATION"})
 
 
 def _fail(message: str) -> int:
@@ -202,7 +207,9 @@ def extract_domain_separators() -> list[str]:
         except OSError:
             continue
         for match in DOMAIN_PATTERN.findall(data):
-            domains.add(match.decode("ascii"))
+            token = match.decode("ascii")
+            if token not in NON_PROTOCOL_TOKENS:
+                domains.add(token)
     return sorted(domains)
 
 
