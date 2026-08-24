@@ -35,6 +35,9 @@ def test_manifest_declares_the_live_runtime_versions():
     assert manifest["consensus"] == ["aura", "grandpa"]
     assert manifest["pott_required_in_production"] is True
     assert manifest["unattested_finalize_allowed_in_production"] is False
+    assert "FLCHAIN-CURRENT-IMPLEMENTATION" not in manifest[
+        "receipt_domain_separators"
+    ]
 
 
 def test_generated_doc_blocks_are_current():
