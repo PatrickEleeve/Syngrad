@@ -221,3 +221,28 @@ def test_settlement_keeps_paging_until_global_epoch_is_drained():
     SettlementDriver(chain).settle(2, task_id=7, max_recipients=32)
     assert len(chain.settled) == 3
     assert chain.is_epoch_settled(2)
+
+
+def test_settlement_yields_after_per_tick_batch_budget_without_pruning():
+    chain = _FakeChain(
+        commitments=[{"worker": "alice", "epoch": 2, "num_samples": 128}],
+        remaining_by_epoch={2: 70},
+    )
+    driver = SettlementDriver(chain)
+
+    first = driver.settle(
+        2,
+        task_id=7,
+        max_recipients=32,
+        max_batches=1,
+    )
+    assert first.complete is False
+    assert first.batches_submitted == 1
+    assert chain.pruned == []
+    assert chain.pruned_audit_results == []
+
+    second = driver.settle(2, task_id=7, max_recipients=32, max_batches=1)
+    assert second.complete is False
+    third = driver.settle(2, task_id=7, max_recipients=32, max_batches=1)
+    assert third.complete is True
+    assert chain.pruned == [(7, 3)]

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Sequence
@@ -248,7 +249,19 @@ class TranscriptAuditor:
         findings: list[AuditFinding] = []
 
         if reveal is None:
-            return TranscriptAuditResult(False, 0, [AuditFinding(FINDING_NO_REVEAL)])
+            # A missing shared-FS/DA object cannot prove whether the worker
+            # withheld it or the transport/mount failed. Until the protocol
+            # has a worker-signed publication receipt, that ambiguity is an
+            # infrastructure outcome: abstain, never slash and never PASS.
+            return TranscriptAuditResult(
+                False,
+                0,
+                [AuditFinding(FINDING_NO_REVEAL)],
+                0,
+                0,
+                0.0,
+                AuditVerdict.INCONCLUSIVE,
+            )
         if steps is None:
             # The chain could not scope this audit — no pinned beacon, or the
             # commitment carried no PoTT binding. That is a verifier/chain
@@ -348,6 +361,36 @@ class TranscriptAuditor:
                 False, 0, findings, 0, 0, 0.0, AuditVerdict.INCONCLUSIVE
             )
         try:
+            chain_scale_log2 = int(on_chain["scale_log2"])
+            chain_num_leaves = int(on_chain["num_leaves"])
+            hyper_scale_log2 = int(hyper_params["scale_log2"])
+            hyper_num_steps = int(hyper_params["num_steps"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            findings.append(
+                AuditFinding(
+                    FINDING_NOT_REEXECUTABLE,
+                    detail=f"chain transcript profile unavailable: {str(exc)[:120]}",
+                )
+            )
+            return TranscriptAuditResult(
+                False, 0, findings, 0, 0, 0.0, AuditVerdict.INCONCLUSIVE
+            )
+        if (
+            scale_log2 != chain_scale_log2
+            or scale_log2 != hyper_scale_log2
+            or chain_num_leaves != hyper_num_steps
+        ):
+            # These are three preimages supplied/committed by the worker, not
+            # a verifier capability question. Letting them diverge permits a
+            # coarse reveal grid to masquerade as the calibrated profile.
+            findings.append(
+                AuditFinding(
+                    FINDING_COMMITMENT_MISMATCH,
+                    detail="transcript scale/length profile",
+                )
+            )
+            return TranscriptAuditResult(False, 0, findings)
+        try:
             expected_commitment = training_commitment(
                 data_root=data_root,
                 model_root=model_root,
@@ -376,7 +419,12 @@ class TranscriptAuditor:
         reexecuted = 0
         max_deviation = 0.0
         try:
-            epsilon, policy_id, min_reexecuted_steps = self._resolve_policy(
+            (
+                epsilon,
+                policy_id,
+                min_reexecuted_steps,
+                expected_hyper_params,
+            ) = self._resolve_policy(
                 worker=worker,
                 task_id=task_id,
                 epoch=epoch,
@@ -396,6 +444,29 @@ class TranscriptAuditor:
                 findings=findings,
                 verdict=AuditVerdict.INCONCLUSIVE,
                 expected_steps=len(expected_steps),
+            )
+
+        profile_mismatch = _execution_profile_mismatch(
+            hyper_params, expected_hyper_params
+        )
+        if profile_mismatch is not None:
+            findings.append(
+                AuditFinding(
+                    FINDING_NOT_REEXECUTABLE,
+                    detail=(
+                        "committed worker hyperparameters are outside the "
+                        f"calibrated execution profile: {profile_mismatch}"
+                    ),
+                )
+            )
+            return TranscriptAuditResult(
+                passed=False,
+                score_bps=0,
+                findings=findings,
+                verdict=AuditVerdict.INCONCLUSIVE,
+                expected_steps=len(expected_steps),
+                policy_id=policy_id,
+                min_reexecuted_steps=min_reexecuted_steps,
             )
 
         if len(expected_steps) < min_reexecuted_steps:
@@ -510,6 +581,18 @@ class TranscriptAuditor:
                 findings.append(AuditFinding(FINDING_NOT_REEXECUTABLE, step=step))
                 continue
             deviation = _max_abs_difference(recomputed, entry["state_after"])
+            if not math.isfinite(deviation):
+                # A verifier-side NaN/Inf or incompatible model length cannot
+                # prove worker misconduct. It also can never satisfy PASS:
+                # IEEE comparisons make ``nan > epsilon`` false.
+                findings.append(
+                    AuditFinding(
+                        FINDING_NOT_REEXECUTABLE,
+                        step=step,
+                        detail="non-finite or incompatible re-executed state",
+                    )
+                )
+                continue
             max_deviation = max(max_deviation, deviation)
             reexecuted += 1
             if deviation > epsilon:
@@ -571,7 +654,7 @@ class TranscriptAuditor:
         epoch: int,
         shard_index: int,
         fallback: float,
-    ) -> tuple[float, int | None, int]:
+    ) -> tuple[float, int | None, int, dict[str, Any] | None]:
         """Resolve ε and policy identity without trusting a local default.
 
         A fixed float remains supported for deterministic tests and legacy
@@ -581,6 +664,7 @@ class TranscriptAuditor:
         production never falls back to a verifier-local epsilon.
         """
         epsilon = self._epsilon
+        expected_hyper_params: dict[str, Any] | None = None
         if callable(epsilon):
             try:
                 policy = epsilon(
@@ -607,6 +691,12 @@ class TranscriptAuditor:
                     epsilon = policy["epsilon"]
                     policy_id = int(policy["policy_id"])
                     min_steps = int(policy["min_reexecuted_steps"])
+                    raw_expected = policy.get("expected_hyper_params")
+                    if raw_expected is not None and not isinstance(
+                        raw_expected, dict
+                    ):
+                        raise TypeError("expected_hyper_params must be an object")
+                    expected_hyper_params = raw_expected
                 except (KeyError, TypeError, ValueError) as exc:
                     raise AuditPolicyUnavailable(
                         "malformed chain audit-policy snapshot"
@@ -619,14 +709,16 @@ class TranscriptAuditor:
             policy_id = None
             min_steps = 1
         if epsilon is None:
-            return fallback, policy_id, min_steps
+            return fallback, policy_id, min_steps, expected_hyper_params
         try:
             resolved = float(epsilon)
         except (TypeError, ValueError):
             raise AuditPolicyUnavailable("audit epsilon is not numeric")
-        if resolved <= 0.0:
-            raise AuditPolicyUnavailable("audit epsilon must be positive")
-        return resolved, policy_id, min_steps
+        if not math.isfinite(resolved) or resolved <= 0.0:
+            raise AuditPolicyUnavailable(
+                "audit epsilon must be finite and positive"
+            )
+        return resolved, policy_id, min_steps, expected_hyper_params
 
     def _chain_data_root(
         self, task_id: int, worker: str, epoch: int
@@ -673,4 +765,60 @@ def _max_abs_difference(left: Sequence[float], right: Sequence[float]) -> float:
     """
     if len(left) != len(right):
         return float("inf")
-    return max((abs(float(a) - float(b)) for a, b in zip(left, right)), default=0.0)
+    maximum = 0.0
+    for actual, claimed in zip(left, right, strict=True):
+        difference = abs(float(actual) - float(claimed))
+        if not math.isfinite(difference):
+            return float("inf")
+        maximum = max(maximum, difference)
+    return maximum
+
+
+def _execution_profile_mismatch(
+    actual: dict[str, Any], expected: dict[str, Any] | None
+) -> str | None:
+    """Return the first calibrated hyperparameter mismatch, if any.
+
+    The training commitment proves only that the worker chose one immutable
+    preimage. It does not prove that this preimage belongs to the runtime
+    profile whose epsilon was calibrated. Production policy providers attach
+    the locally derived expected fields after matching the on-chain runtime
+    fingerprint. A mismatch is policy incompatibility, so callers abstain
+    rather than accusing the worker.
+    """
+    if expected is None:
+        return None
+    allowed = {
+        "batch_size",
+        "clip_norm",
+        "dtype",
+        "learning_rate",
+        "num_steps",
+        "optimizer",
+        "scale_log2",
+    }
+    if not expected or not set(expected).issubset(allowed):
+        return "malformed expected execution profile"
+    numeric_fields = {"clip_norm", "learning_rate"}
+    integer_fields = {"batch_size", "num_steps", "scale_log2"}
+    for name, expected_value in expected.items():
+        if name not in actual:
+            return f"missing {name}"
+        try:
+            if name in numeric_fields:
+                actual_value = float(actual[name])
+                wanted = float(expected_value)
+                matches = (
+                    math.isfinite(actual_value)
+                    and math.isfinite(wanted)
+                    and actual_value == wanted
+                )
+            elif name in integer_fields:
+                matches = int(actual[name]) == int(expected_value)
+            else:
+                matches = str(actual[name]) == str(expected_value)
+        except (TypeError, ValueError, OverflowError):
+            matches = False
+        if not matches:
+            return f"{name}={actual.get(name)!r}, expected {expected_value!r}"
+    return None

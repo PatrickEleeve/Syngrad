@@ -70,6 +70,17 @@ impl RoundLossProvider for () {
     }
 }
 
+/// Whether a worker's contribution for a training epoch is still inside the
+/// delayed audit-selection, base-vote or fraud-challenge lifecycle.
+///
+/// Defined in rewards and implemented by the runtime so this pallet does not
+/// reach directly into FL-PoW storage. Settlement must defer while this returns
+/// true: a provisional FAIL cannot be paid and later downgraded to a partial
+/// late-audit slash.
+pub trait AuditFinalityProvider<AccountId> {
+    fn has_unresolved(epoch: u32, worker: &AccountId) -> bool;
+}
+
 /// S5: this worker's leave-one-out alignment for a task/epoch, in bps
 /// (±10_000). Wired in the runtime to
 /// `flchain_aggregation::Pallet::worker_alignment_bps`.
@@ -198,9 +209,10 @@ pub mod pallet {
     use flchain_task_registry::{TaskId, WORKER_RESERVE_ID};
 
     use super::{
-        AlignmentProvider, ContributionScore, DEFAULT_REPUTATION, MAX_REPUTATION,
-        RoundFinalizedProvider, RoundLossProvider, SketchVerificationStatus, SlashReason,
-        SlashRecord, TaskContributionScore, apply_slash, quality_factor_bps, update_reputation,
+        AlignmentProvider, AuditFinalityProvider, ContributionScore, DEFAULT_REPUTATION,
+        MAX_REPUTATION, RoundFinalizedProvider, RoundLossProvider, SketchVerificationStatus,
+        SlashReason, SlashRecord, TaskContributionScore, apply_slash, quality_factor_bps,
+        update_reputation,
     };
 
     #[pallet::config]
@@ -233,6 +245,11 @@ pub mod pallet {
         /// round for the epoch reached `Finalized`/`Settled` (wired to the
         /// aggregation pallet in the runtime). V1 tasks are unaffected.
         type RoundFinalized: RoundFinalizedProvider;
+
+        /// O(1) FL-PoW finality gate, wired by the runtime. A worker's epoch
+        /// contribution remains in reward escrow while a delayed selection or
+        /// scheduled/provisional audit is unresolved.
+        type AuditFinality: AuditFinalityProvider<Self::AccountId>;
 
         /// Per-commitment cap on self-reported `num_samples`, applied at
         /// observer time (spec 14): samples beyond the cap earn nothing, so
@@ -477,6 +494,22 @@ pub mod pallet {
         OptionQuery,
     >;
 
+    /// Last contribution key inspected by bounded reward settlement for an
+    /// epoch.
+    ///
+    /// Unresolved audits deliberately leave their contribution in place. A
+    /// fixed `iter_prefix().take(limit)` would therefore revisit the same
+    /// blocked hash prefix forever and starve ready workers behind it. This
+    /// cursor advances after every inspected entry (paid or deferred). Once
+    /// the suffix is exhausted, the same call uses its remaining scan budget
+    /// at the prefix beginning, so a full rotation never needs an unproductive
+    /// extra crank. The AccountId is enough to reconstruct the full raw
+    /// double-map key.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_settlement_cursor)]
+    pub type EpochSettlementCursor<T: Config> =
+        StorageMap<_, Blake2_128Concat, u32, T::AccountId, OptionQuery>;
+
     /// Live audit-failure exclusion per `(task, training epoch, worker)`.
     #[pallet::storage]
     #[pallet::getter(fn epoch_audit_failures)]
@@ -487,6 +520,41 @@ pub mod pallet {
             NMapKey<Blake2_128Concat, u32>, // task training epoch
             NMapKey<Blake2_128Concat, T::AccountId>,
         ),
+        bool,
+        ValueQuery,
+    >;
+
+    /// Terminal audit abstention per `(task, training epoch, worker)`.
+    ///
+    /// An inconclusive audit makes only that task contribution non-payable;
+    /// unlike [`EpochAuditFailures`], it is never folded into audit stats,
+    /// reliability or slashing. The marker remains live until the worker's
+    /// epoch contribution is drained by settlement.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_audit_inconclusive)]
+    pub type EpochAuditInconclusive<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, flchain_task_registry::TaskId>,
+            NMapKey<Blake2_128Concat, u32>,
+            NMapKey<Blake2_128Concat, T::AccountId>,
+        ),
+        bool,
+        ValueQuery,
+    >;
+
+    /// O(1) indication that a worker has at least one live inconclusive task
+    /// in this epoch. Settlement uses it to fail closed when
+    /// [`EpochWorkerTasksOverflow`] means the individual task marker may no
+    /// longer be present in the bounded task index.
+    #[pallet::storage]
+    #[pallet::getter(fn epoch_audit_inconclusive_present)]
+    pub type EpochAuditInconclusivePresent<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        u32,
+        Blake2_128Concat,
+        T::AccountId,
         bool,
         ValueQuery,
     >;
@@ -704,6 +772,13 @@ pub mod pallet {
             account: T::AccountId,
             status: SketchVerificationStatus,
         },
+        /// A terminal audit abstention withheld this task contribution from
+        /// payout without attributing fault to the worker.
+        AuditContributionWithheld {
+            task_id: flchain_task_registry::TaskId,
+            epoch: u32,
+            account: T::AccountId,
+        },
     }
 
     #[pallet::error]
@@ -714,6 +789,9 @@ pub mod pallet {
         /// The legacy report path cannot overwrite a chain-verified
         /// `(task, epoch, worker)` sketch status.
         SketchStatusChainVerified,
+        /// A sketch status cannot be recorded for a task contribution that was
+        /// not admitted to this worker's bounded reward index.
+        ContributionNotTracked,
     }
 
     #[pallet::call]
@@ -787,6 +865,10 @@ pub mod pallet {
                 !EpochSketchChainVerified::<T>::get((task_id, epoch, &worker)),
                 Error::<T>::SketchStatusChainVerified
             );
+            ensure!(
+                EpochTaskContributions::<T>::contains_key((task_id, epoch, &worker)),
+                Error::<T>::ContributionNotTracked
+            );
             EpochSketchStatus::<T>::insert((task_id, epoch, &worker), status);
             Self::deposit_event(Event::EpochSketchStatusRecorded {
                 task_id,
@@ -807,13 +889,25 @@ pub mod pallet {
         #[pallet::call_index(7)]
         #[pallet::weight({
             let n = (*max_recipients).min(T::MaxRewardRecipients::get()).max(1);
-            Weight::from_parts(100_000_000, 0)
+            // Per recipient, cleanup walks the union of three 16-entry task
+            // indexes (worker, failed-audit and sketch tasks), never the
+            // unbounded global EpochTouchedTasks prefix.
+            let cleanup_tasks = 48u64;
+            Weight::from_parts(150_000_000, 48 * 1024)
                 .saturating_mul(u64::from(n))
                 .saturating_add(T::DbWeight::get().reads_writes(
-                    // Contribution walk plus bounded touched-task cleanup
-                    //: n prefix reads and n marker/alignment writes.
-                    2u64.saturating_add(u64::from(n).saturating_mul(2)),
-                    u64::from(n).saturating_mul(3).saturating_add(2),
+                    // Cursor + contribution walk, two O(1) FL-PoW
+                    // audit-finality counters per inspected recipient, the
+                    // three bounded index reads, and up to five removals for
+                    // every indexed task.
+                    3u64.saturating_add(
+                        u64::from(n).saturating_mul(24u64.saturating_add(cleanup_tasks)),
+                    ),
+                    u64::from(n)
+                        .saturating_mul(
+                            24u64.saturating_add(cleanup_tasks.saturating_mul(5)),
+                        )
+                        .saturating_add(3),
                 ))
         })]
         pub fn settle_epoch_rewards_batch(
@@ -1031,6 +1125,22 @@ pub mod pallet {
                 .collect()
         }
 
+        /// Task ids whose terminal audit outcome was inconclusive and whose
+        /// contribution therefore must be withheld without worker-fault
+        /// penalties.
+        fn live_audit_inconclusive_tasks(
+            epoch: u32,
+            worker: &T::AccountId,
+        ) -> Vec<flchain_task_registry::TaskId> {
+            if !EpochAuditInconclusivePresent::<T>::get(epoch, worker) {
+                return Vec::new();
+            }
+            EpochWorkerTasks::<T>::get(epoch, worker)
+                .into_iter()
+                .filter(|task_id| EpochAuditInconclusive::<T>::get((*task_id, epoch, worker)))
+                .collect()
+        }
+
         /// True when this (task, epoch, worker) has already been penalised —
         /// the per-task marker, or a settlement overflow slash that covered
         /// THIS omitted task ID (not every future task at the same epoch).
@@ -1118,40 +1228,50 @@ pub mod pallet {
             total_steps: u32,
             shard_coverage: u32,
             quality_score: u32,
-        ) {
+        ) -> bool {
+            // Establish the bounded per-worker task index BEFORE creating any
+            // per-task reward state. If a seventeenth distinct task arrives,
+            // keep the aggregate accounting so settlement can fail the whole
+            // worker epoch closed, but do not create an unindexable task value
+            // that would require a global EpochTouchedTasks scan to reclaim.
+            let task_tracked = EpochWorkerTasks::<T>::mutate(epoch, &worker, |tasks| {
+                if tasks.contains(&task_id) || tasks.try_push(task_id).is_ok() {
+                    true
+                } else {
+                    EpochWorkerTasksOverflow::<T>::insert(epoch, &worker, true);
+                    false
+                }
+            });
             EpochWorkerCommitments::<T>::mutate(epoch, &worker, |count| {
                 *count = count.saturating_add(1);
             });
-            EpochWorkerTasks::<T>::mutate(epoch, &worker, |tasks| {
-                if !tasks.contains(&task_id) && tasks.try_push(task_id).is_err() {
-                    EpochWorkerTasksOverflow::<T>::insert(epoch, &worker, true);
-                }
-            });
-            EpochTaskContributions::<T>::mutate((task_id, epoch, &worker), |maybe_score| {
-                let mut score = maybe_score.take().unwrap_or(TaskContributionScore {
-                    total_samples: 0,
-                    total_steps: 0,
-                    commitment_count: 0,
-                    shard_coverage: 0,
-                    quality_score: 0,
+            if task_tracked {
+                EpochTaskContributions::<T>::mutate((task_id, epoch, &worker), |maybe_score| {
+                    let mut score = maybe_score.take().unwrap_or(TaskContributionScore {
+                        total_samples: 0,
+                        total_steps: 0,
+                        commitment_count: 0,
+                        shard_coverage: 0,
+                        quality_score: 0,
+                    });
+                    let prior_commitments = score.commitment_count;
+                    score.total_samples = score.total_samples.saturating_add(total_samples);
+                    score.total_steps = score.total_steps.saturating_add(total_steps);
+                    score.commitment_count = score.commitment_count.saturating_add(1);
+                    score.shard_coverage = score.shard_coverage.saturating_add(shard_coverage);
+                    score.quality_score = if prior_commitments == 0 {
+                        quality_score.min(10_000)
+                    } else {
+                        let total_quality = (score.quality_score as u64)
+                            .saturating_mul(prior_commitments as u64)
+                            .saturating_add(quality_score.min(10_000) as u64);
+                        total_quality
+                            .saturating_div(score.commitment_count as u64)
+                            .min(10_000) as u32
+                    };
+                    *maybe_score = Some(score);
                 });
-                let prior_commitments = score.commitment_count;
-                score.total_samples = score.total_samples.saturating_add(total_samples);
-                score.total_steps = score.total_steps.saturating_add(total_steps);
-                score.commitment_count = score.commitment_count.saturating_add(1);
-                score.shard_coverage = score.shard_coverage.saturating_add(shard_coverage);
-                score.quality_score = if prior_commitments == 0 {
-                    quality_score.min(10_000)
-                } else {
-                    let total_quality = (score.quality_score as u64)
-                        .saturating_mul(prior_commitments as u64)
-                        .saturating_add(quality_score.min(10_000) as u64);
-                    total_quality
-                        .saturating_div(score.commitment_count as u64)
-                        .min(10_000) as u32
-                };
-                *maybe_score = Some(score);
-            });
+            }
             EpochContributions::<T>::mutate(epoch, &worker, |maybe_score| {
                 let mut score = maybe_score.take().unwrap_or(ContributionScore {
                     account: worker.clone(),
@@ -1185,24 +1305,46 @@ pub mod pallet {
                 };
                 *maybe_score = Some(score);
             });
+            task_tracked
+        }
+
+        /// Union of every bounded task index that can own ephemeral
+        /// per-worker reward state. Each source is capped at 16, so cleanup is
+        /// at most 48 candidates regardless of the global number of tasks that
+        /// happen to share this training-epoch number.
+        fn indexed_epoch_worker_tasks(
+            epoch: u32,
+            account: &T::AccountId,
+        ) -> Vec<flchain_task_registry::TaskId> {
+            let mut tasks: Vec<flchain_task_registry::TaskId> = Vec::new();
+            for task_id in EpochWorkerTasks::<T>::get(epoch, account)
+                .into_iter()
+                .chain(EpochAuditFailedTasks::<T>::get(epoch, account))
+                .chain(EpochSketchTasks::<T>::get(epoch, account))
+            {
+                if !tasks.contains(&task_id) {
+                    tasks.push(task_id);
+                }
+            }
+            tasks
         }
 
         pub(crate) fn remove_epoch_worker_state(epoch: u32, account: &T::AccountId) {
-            let touched_tasks: Vec<flchain_task_registry::TaskId> =
-                EpochTouchedTasks::<T>::iter_prefix(epoch)
-                    .map(|(task_id, _)| task_id)
-                    .collect();
-            for task_id in touched_tasks {
+            for task_id in Self::indexed_epoch_worker_tasks(epoch, account) {
                 EpochAuditFailures::<T>::remove((task_id, epoch, account.clone()));
+                EpochAuditInconclusive::<T>::remove((task_id, epoch, account.clone()));
                 EpochSketchStatus::<T>::remove((task_id, epoch, account.clone()));
                 EpochSketchChainVerified::<T>::remove((task_id, epoch, account.clone()));
                 EpochTaskContributions::<T>::remove((task_id, epoch, account.clone()));
             }
             EpochAuditStats::<T>::remove(epoch, account);
+            EpochAuditInconclusivePresent::<T>::remove(epoch, account);
             EpochSketchTasks::<T>::remove(epoch, account);
             EpochSketchTasksOverflow::<T>::remove(epoch, account);
             EpochWorkerTasks::<T>::remove(epoch, account);
             EpochWorkerTasksOverflow::<T>::remove(epoch, account);
+            EpochAuditFailedTasks::<T>::remove(epoch, account);
+            EpochAuditFailedTasksOverflow::<T>::remove(epoch, account);
             EpochContributions::<T>::remove(epoch, account);
             EpochWorkerCommitments::<T>::remove(epoch, account);
             // Idempotency markers survive so late audit verdicts cannot stack
@@ -1246,17 +1388,60 @@ pub mod pallet {
             }
 
             let limit = max_recipients.min(T::MaxRewardRecipients::get()).max(1) as usize;
-            let contributions: Vec<ContributionScore<T::AccountId>> =
-                EpochContributions::<T>::iter_prefix(prev_epoch)
+            let resume = EpochSettlementCursor::<T>::get(prev_epoch);
+            let mut inspected: Vec<(T::AccountId, ContributionScore<T::AccountId>)> =
+                match resume.as_ref() {
+                    Some(last) => EpochContributions::<T>::iter_prefix_from(
+                        prev_epoch,
+                        EpochContributions::<T>::hashed_key_for(prev_epoch, last),
+                    )
                     .take(limit)
-                    .filter_map(|(_, score)| (score.commitment_count > 0).then_some(score))
-                    .collect();
+                    .collect(),
+                    None => EpochContributions::<T>::iter_prefix(prev_epoch)
+                        .take(limit)
+                        .collect(),
+                };
+            if resume.is_some() && inspected.len() < limit {
+                // `iter_prefix_from` starts strictly after the cursor's raw
+                // key. Spend only the unused part of this call's bound on the
+                // prefix. Stop when reaching the first suffix entry: when the
+                // map has fewer entries than `limit`, blindly taking the
+                // remaining budget would otherwise inspect/pay suffix entries
+                // twice in one call.
+                let first_suffix = inspected.first().map(|(account, _)| account.clone());
+                for entry in EpochContributions::<T>::iter_prefix(prev_epoch) {
+                    if first_suffix.as_ref() == Some(&entry.0) || inspected.len() >= limit {
+                        break;
+                    }
+                    inspected.push(entry);
+                }
+            }
+            if let Some((last, _)) = inspected.last() {
+                EpochSettlementCursor::<T>::insert(prev_epoch, last);
+            } else {
+                EpochSettlementCursor::<T>::remove(prev_epoch);
+            }
+            let contributions: Vec<ContributionScore<T::AccountId>> = inspected
+                .into_iter()
+                .filter_map(|(_, score)| {
+                    // The batch bound counts inspected entries, including
+                    // deferred ones, so the caller cannot scan an
+                    // unbounded prefix looking for a preferred payout set.
+                    // A blocked entry remains stored and prevents the
+                    // epoch from being marked settled; ready workers in
+                    // the same bounded batch may still progress.
+                    (score.commitment_count > 0
+                        && !T::AuditFinality::has_unresolved(prev_epoch, &score.account))
+                    .then_some(score)
+                })
+                .collect();
 
             if contributions.is_empty() {
                 if EpochContributions::<T>::iter_prefix(prev_epoch)
                     .next()
                     .is_none()
                 {
+                    EpochSettlementCursor::<T>::remove(prev_epoch);
                     if Self::mark_epoch_settled(prev_epoch, limit as u32) {
                         EpochRewardPool::<T>::remove(prev_epoch);
                     }
@@ -1275,6 +1460,42 @@ pub mod pallet {
             for contribution in contributions.into_iter() {
                 let account = contribution.account.clone();
                 let audit_failed = Self::live_audit_failed_tasks(prev_epoch, &account);
+                let has_inconclusive =
+                    EpochAuditInconclusivePresent::<T>::get(prev_epoch, &account);
+                let audit_inconclusive = Self::live_audit_inconclusive_tasks(prev_epoch, &account);
+                let task_index_overflow = EpochWorkerTasksOverflow::<T>::get(prev_epoch, &account);
+                if task_index_overflow {
+                    // A contribution spanning more than 16 distinct tasks
+                    // cannot be partitioned safely. The admission path keeps
+                    // aggregate accounting but never creates per-task state
+                    // for the omitted task, so bounded cleanup remains exact.
+                    // Fail the entire worker epoch closed without treating the
+                    // overflow itself as worker fault. A separately proven
+                    // audit failure is still penalized once.
+                    let (_, audit_failures) = EpochAuditStats::<T>::get(prev_epoch, &account);
+                    if !audit_failed.is_empty() || audit_failures > 0 {
+                        Self::mark_known_failed_tasks_slashed(prev_epoch, &account);
+                        // Untracked failed-task IDs are recorded in
+                        // EpochAuditOverflowedTasks by the observer. This
+                        // worker-level marker makes their late duplicate
+                        // verdicts idempotent after the single slash below.
+                        EpochAuditFailureOverflowSlashed::<T>::insert(prev_epoch, &account, true);
+                        Self::slash_account_for_reason(
+                            account.clone(),
+                            SlashReason::AuditFailure,
+                            prev_epoch,
+                        );
+                    }
+                    Self::remove_epoch_worker_state(prev_epoch, &account);
+                    continue;
+                }
+                if has_inconclusive && audit_inconclusive.is_empty() {
+                    // `Present` without an indexed marker is conservative
+                    // legacy/corrupt state. No task component can be identified,
+                    // so withhold the whole worker epoch without slashing.
+                    Self::remove_epoch_worker_state(prev_epoch, &account);
+                    continue;
+                }
                 let sketch_overflow = EpochSketchTasksOverflow::<T>::get(prev_epoch, &account);
                 if sketch_overflow && audit_failed.is_empty() {
                     // Overflowed sketch-task tracking cannot be settled per
@@ -1283,14 +1504,19 @@ pub mod pallet {
                     continue;
                 }
                 let sketch_failures = Self::v2_sketch_failures(prev_epoch, &account);
-                let mut failed_tasks = audit_failed.clone();
+                let mut excluded_tasks = audit_failed.clone();
+                for task_id in audit_inconclusive.iter() {
+                    if !excluded_tasks.contains(task_id) {
+                        excluded_tasks.push(*task_id);
+                    }
+                }
                 for (task_id, _) in sketch_failures.iter() {
-                    if !failed_tasks.contains(task_id) {
-                        failed_tasks.push(*task_id);
+                    if !excluded_tasks.contains(task_id) {
+                        excluded_tasks.push(*task_id);
                     }
                 }
 
-                if !failed_tasks.is_empty() {
+                if !excluded_tasks.is_empty() {
                     if !audit_failed.is_empty() {
                         // Mark failed tasks BEFORE slashing so a later
                         // duplicate verdict cannot stack another penalty.
@@ -1307,9 +1533,9 @@ pub mod pallet {
                         prev_epoch,
                         &account,
                         contribution,
-                        &failed_tasks,
+                        &excluded_tasks,
                     ) {
-                        Some(clean) => eligible_contributions.push((clean, failed_tasks)),
+                        Some(clean) => eligible_contributions.push((clean, excluded_tasks)),
                         None => Self::remove_epoch_worker_state(prev_epoch, &account),
                     }
                 } else {
@@ -1420,23 +1646,7 @@ pub mod pallet {
                     amount: reward,
                     reputation: updated,
                 });
-                let touched_tasks: Vec<flchain_task_registry::TaskId> =
-                    EpochTouchedTasks::<T>::iter_prefix(prev_epoch)
-                        .map(|(task_id, _)| task_id)
-                        .collect();
-                EpochContributions::<T>::remove(prev_epoch, &account);
-                EpochWorkerCommitments::<T>::remove(prev_epoch, &account);
-                EpochSketchTasks::<T>::remove(prev_epoch, &account);
-                EpochSketchTasksOverflow::<T>::remove(prev_epoch, &account);
-                EpochWorkerTasks::<T>::remove(prev_epoch, &account);
-                EpochWorkerTasksOverflow::<T>::remove(prev_epoch, &account);
-                for task_id in touched_tasks {
-                    EpochSketchStatus::<T>::remove((task_id, prev_epoch, &account));
-                    EpochSketchChainVerified::<T>::remove((task_id, prev_epoch, &account));
-                    EpochAuditFailures::<T>::remove((task_id, prev_epoch, &account));
-                    EpochTaskContributions::<T>::remove((task_id, prev_epoch, &account));
-                }
-                EpochAuditStats::<T>::remove(prev_epoch, &account);
+                Self::remove_epoch_worker_state(prev_epoch, &account);
                 num_recipients = num_recipients.saturating_add(1);
             }
             EpochRewardPool::<T>::insert(prev_epoch, pool_remaining);
@@ -1444,11 +1654,13 @@ pub mod pallet {
             if EpochContributions::<T>::iter_prefix(prev_epoch)
                 .next()
                 .is_none()
-                && Self::mark_epoch_settled(prev_epoch, limit as u32)
             {
-                // Drop any pool residue (e.g. funding drawn for workers that
-                // were later slashed) — the escrow behind it is already burned.
-                EpochRewardPool::<T>::remove(prev_epoch);
+                EpochSettlementCursor::<T>::remove(prev_epoch);
+                if Self::mark_epoch_settled(prev_epoch, limit as u32) {
+                    // Drop any pool residue (e.g. funding drawn for workers that
+                    // were later slashed) — the escrow behind it is already burned.
+                    EpochRewardPool::<T>::remove(prev_epoch);
+                }
             }
             Self::deposit_event(Event::EpochRewardsSettled {
                 epoch: prev_epoch,
@@ -1466,6 +1678,13 @@ pub mod pallet {
             epoch: u32,
             worker: &T::AccountId,
         ) {
+            // A task omitted after the bounded worker-task index overflow has
+            // no reward-side per-task contribution by construction. Do not
+            // create an orphan sketch status that bounded settlement cannot
+            // reclaim.
+            if !EpochTaskContributions::<T>::contains_key((task_id, epoch, worker)) {
+                return;
+            }
             let status = SketchVerificationStatus::Verified;
             EpochSketchChainVerified::<T>::insert((task_id, epoch, worker), true);
             if EpochSketchStatus::<T>::get((task_id, epoch, worker)) == Some(status) {
@@ -1620,7 +1839,7 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
                     u32,
                 >>::get(),
             );
-        pallet::Pallet::<T>::record_contribution_internal(
+        let task_tracked = pallet::Pallet::<T>::record_contribution_internal(
             task_id,
             epoch,
             worker.clone(),
@@ -1630,17 +1849,23 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
             10_000,
         );
         if requires_sketch {
-            pallet::EpochSketchTasks::<T>::mutate(epoch, worker, |tasks| {
-                if !tasks.contains(&task_id) {
-                    // On overflow (>16 distinct V2 tasks per worker-epoch) the
-                    // extra task cannot be tracked, so its round-finalized gate
-                    // is unverifiable; mark the overflow so settlement refuses
-                    // to settle the whole contribution (LOW-5).
-                    if tasks.try_push(task_id).is_err() {
-                        pallet::EpochSketchTasksOverflow::<T>::insert(epoch, worker, true);
+            if task_tracked {
+                pallet::EpochSketchTasks::<T>::mutate(epoch, worker, |tasks| {
+                    if !tasks.contains(&task_id) {
+                        // On overflow (>16 distinct V2 tasks per worker-epoch)
+                        // the extra task cannot be tracked, so its
+                        // round-finalized gate is unverifiable.
+                        if tasks.try_push(task_id).is_err() {
+                            pallet::EpochSketchTasksOverflow::<T>::insert(epoch, worker, true);
+                        }
                     }
-                }
-            });
+                });
+            } else {
+                // The general worker-task index overflowed first. Preserve the
+                // V2-specific observability bit without creating per-task
+                // sketch state.
+                pallet::EpochSketchTasksOverflow::<T>::insert(epoch, worker, true);
+            }
         }
 
         // Fund the epoch pool from the task's escrow: the drawn amount is
@@ -1671,7 +1896,8 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         // audit pass-rate multiplier into the ContributionWeight. Skip
         // when THIS task's epoch is already settled so a late verdict
         // cannot poison a later task that reuses the epoch number.
-        if !pallet::TaskSettledEpochs::<T>::get(task_id, epoch) {
+        let task_settled = pallet::TaskSettledEpochs::<T>::get(task_id, epoch);
+        if !task_settled {
             pallet::EpochAuditStats::<T>::mutate(epoch, worker, |(passes, failures)| {
                 if passed {
                     *passes = passes.saturating_add(1);
@@ -1681,13 +1907,23 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
             });
         }
         if !passed {
-            Self::note_audit_failed_task(epoch, worker, task_id);
+            let tracked = pallet::EpochWorkerTasks::<T>::get(epoch, worker).contains(&task_id);
+            let task_index_overflow = pallet::EpochWorkerTasksOverflow::<T>::get(epoch, worker);
+            let live_epoch = pallet::EpochContributions::<T>::contains_key(epoch, worker);
             // A live contribution for this task consumes the per-task flag at
             // settlement; a late verdict after settlement is penalized here.
-            if pallet::EpochContributions::<T>::contains_key(epoch, worker)
-                && !pallet::TaskSettledEpochs::<T>::get(task_id, epoch)
-            {
+            if live_epoch && !task_settled && tracked {
+                Self::note_audit_failed_task(epoch, worker, task_id);
                 pallet::EpochAuditFailures::<T>::insert((task_id, epoch, worker), true);
+            } else if live_epoch && !task_settled && task_index_overflow {
+                // This task was the seventeenth-or-later distinct task, so no
+                // unindexable live failure flag may be written. The worker-level
+                // failure tally above drives one fail-closed settlement slash;
+                // retain only the deliberate per-task idempotency marker.
+                pallet::EpochAuditOverflowedTasks::<T>::insert(
+                    (epoch, worker.clone(), task_id),
+                    true,
+                );
             } else {
                 // Idempotent per `(task, epoch, worker)` so a sibling task at
                 // the same training epoch is not suppressed by this penalty.
@@ -1712,5 +1948,48 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
                 }
             }
         }
+    }
+
+    fn on_audit_inconclusive(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+        worker: &T::AccountId,
+    ) {
+        // A late abstention for an already-drained task must not poison a
+        // sibling task that reuses the same training-epoch number.
+        if pallet::TaskSettledEpochs::<T>::get(task_id, epoch) {
+            return;
+        }
+
+        let tracked = pallet::EpochWorkerTasks::<T>::get(epoch, worker).contains(&task_id);
+        if !tracked {
+            if !pallet::EpochWorkerTasksOverflow::<T>::get(epoch, worker)
+                || pallet::EpochAuditInconclusivePresent::<T>::get(epoch, worker)
+            {
+                return;
+            }
+            // An overflowed task has no per-task reward state. The O(1)
+            // presence bit is sufficient to discard the whole worker epoch and
+            // does not leave an unindexable marker behind.
+            pallet::EpochAuditInconclusivePresent::<T>::insert(epoch, worker, true);
+            pallet::Pallet::<T>::deposit_event(pallet::Event::AuditContributionWithheld {
+                task_id,
+                epoch,
+                account: worker.clone(),
+            });
+            return;
+        }
+
+        if pallet::EpochAuditInconclusive::<T>::get((task_id, epoch, worker)) {
+            return;
+        }
+
+        pallet::EpochAuditInconclusive::<T>::insert((task_id, epoch, worker), true);
+        pallet::EpochAuditInconclusivePresent::<T>::insert(epoch, worker, true);
+        pallet::Pallet::<T>::deposit_event(pallet::Event::AuditContributionWithheld {
+            task_id,
+            epoch,
+            account: worker.clone(),
+        });
     }
 }

@@ -2,9 +2,10 @@
 
 The worker keeps reveal material in memory until the chain places the exact
 ``(worker, task, epoch, shard)`` commitment in ``PendingAudits``.  Only then is
-the material published into this private file-backed mailbox.  The auditor
-consumes (reads and deletes) the matching file before replaying the on-chain
-attestation.
+the material published into this private file-backed mailbox. Production
+verifier committees peek the worker-authenticated file without deleting it.
+The operator deletes it only after the chain's vote/challenge lifecycle is
+terminal; the legacy one-reader development resolver may consume it earlier.
 
 The mailbox directory is intentionally required to be private on POSIX
 (``0700``; reveal files are ``0600``).  It should be a dedicated worker/auditor
@@ -14,20 +15,25 @@ volume, not a public artifact or log directory.  Writes use a temporary file,
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import stat
 import tempfile
+from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 from .settlement import AuditReveal
 
-
-_SCHEMA = "flchain-dp-audit-reveal-v1"
+_SCHEMA = "flchain-dp-audit-reveal-v2"
+_LEGACY_SCHEMA = "flchain-dp-audit-reveal-v1"
+_SIGNATURE_DOMAIN = b"FLCHAIN-AUDIT-REVEAL-ENVELOPE-V1\x00"
+_VALUE_TYPE_KEY = "__flchain_audit_value_v1__"
+_ESCAPED_MAPPING = "mapping"
+_TENSOR_VALUE = "tensor"
+_BYTES_VALUE = "bytes"
 #: Cap on one mailbox entry.
 #:
 #: 16 KiB sufficed while a reveal was only DP material (a seed, a sigma, a
@@ -50,6 +56,40 @@ _SCHEMA = "flchain-dp-audit-reveal-v1"
 _MAX_REVEAL_BYTES = int(
     os.getenv("FLCHAIN_AUDIT_REVEAL_MAX_BYTES", str(64 * 1024 * 1024))
 )
+# A signed worker is still an untrusted input producer. Byte size alone is
+# not a memory bound for JSON: a compact list of small numbers expands into
+# millions of Python objects before torch copies it. These structural caps
+# are sized for the production demo/mnist-cnn profiles while keeping a
+# 512 MiB verifier container away from deterministic OOM.
+_MAX_JSON_SEPARATORS = 2_100_000
+_MAX_TRANSPORT_NODES = 2_100_000
+_MAX_TENSOR_ELEMENTS = 2_000_000
+_MAX_TRANSPORT_DEPTH = 32
+_MAX_MAPPING_ENTRIES = 100_000
+_MAX_TENSOR_RANK = 8
+# JSON's on-disk byte cap is not a verifier-memory cap.  In particular, one
+# large string may become a wide Python unicode object, and tagged hex values
+# allocate a second decoded buffer.  Keep both the individual and aggregate
+# forms bounded.  Mapping keys have a tighter bound because they are copied
+# into every decoded dictionary (including escaped mappings).
+_MAX_STRING_UTF8_BYTES = 4 * 1024 * 1024
+_MAX_TOTAL_UTF8_BYTES = 16 * 1024 * 1024
+_MAX_MAPPING_KEY_UTF8_BYTES = 4 * 1024
+_MAX_TOTAL_MAPPING_KEY_UTF8_BYTES = 4 * 1024 * 1024
+_MAX_DECODED_BYTES_VALUE = 2 * 1024 * 1024
+_MAX_TOTAL_DECODED_BYTES = 8 * 1024 * 1024
+_ALLOWED_TENSOR_DTYPES = {
+    "bfloat16",
+    "bool",
+    "float16",
+    "float32",
+    "float64",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint8",
+}
 
 
 class AuditRevealStoreError(ValueError):
@@ -59,11 +99,21 @@ class AuditRevealStoreError(ValueError):
 class AuditRevealStore:
     """Private, atomic file mailbox keyed by one selected commitment."""
 
-    def __init__(self, directory: str | os.PathLike[str]) -> None:
+    def __init__(
+        self,
+        directory: str | os.PathLike[str],
+        *,
+        signer: Callable[[bytes], bytes] | None = None,
+        verifier: Callable[[str, bytes, bytes], bool] | None = None,
+        require_auth: bool = False,
+    ) -> None:
         raw_directory = os.fspath(directory)
         if not raw_directory.strip():
             raise ValueError("audit reveal directory must not be empty")
         self.directory = Path(raw_directory).absolute()
+        self._signer = signer
+        self._verifier = verifier
+        self._require_auth = bool(require_auth)
         if self.directory.is_symlink():
             raise AuditRevealStoreError("audit reveal directory must not be a symlink")
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -98,12 +148,42 @@ class AuditRevealStore:
                 "dp_vrf_proof": material.dp_vrf_proof.hex(),
             },
         }
-        encoded = json.dumps(
-            payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
+        if material.transcript is not None:
+            payload["reveal"]["transcript"] = _encode_transport_value(
+                material.transcript
+            )
+        try:
+            _validate_transport_tree(payload)
+        except (MemoryError, RecursionError, TypeError, ValueError) as exc:
+            raise AuditRevealStoreError(
+                "audit reveal exceeds transport resource limits"
+            ) from exc
+        if self._signer is not None:
+            signature = bytes(self._signer(_signature_message(payload)))
+            if len(signature) != 64:
+                raise AuditRevealStoreError(
+                    "audit reveal signer must return a 64-byte signature"
+                )
+            payload["auth"] = {
+                "scheme": "substrate-sr25519",
+                "signature": signature.hex(),
+            }
+        elif self._require_auth:
+            raise AuditRevealStoreError(
+                "authenticated audit reveal publication requires a signer"
+            )
+        try:
+            _validate_transport_tree(payload)
+            encoded = json.dumps(
+                payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        except (MemoryError, RecursionError, TypeError, ValueError) as exc:
+            raise AuditRevealStoreError(
+                "audit reveal exceeds transport resource limits"
+            ) from exc
         if len(encoded) > _MAX_REVEAL_BYTES:
             raise AuditRevealStoreError("audit reveal entry exceeds size limit")
 
@@ -170,6 +250,27 @@ class AuditRevealStore:
         """
         return self._read_entry(worker, task_id, epoch, shard_index, delete=True)
 
+    def delete(
+        self,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+    ) -> bool:
+        """Delete a terminal entry without parsing attacker-controlled data.
+
+        Committee readers must never call this. The operator janitor calls it
+        only after the chain proves the vote/challenge lifecycle is terminal.
+        """
+        key = _normalize_key(worker, task_id, epoch, shard_index)
+        path = self._entry_path(*key)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        self._fsync_directory()
+        return True
+
     def _read_entry(
         self,
         worker: str,
@@ -203,11 +304,29 @@ class AuditRevealStore:
         if len(encoded) > _MAX_REVEAL_BYTES:
             raise AuditRevealStoreError("audit reveal entry exceeds size limit")
         try:
+            _validate_json_resource_shape(encoded)
+            # The pre-scan above accounts UTF-8 bytes.  Decode explicitly so
+            # json.loads cannot auto-detect UTF-16/32 and bypass that budget.
             payload = json.loads(encoded.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            _validate_transport_tree(payload)
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            MemoryError,
+            RecursionError,
+            TypeError,
+            ValueError,
+        ) as exc:
             raise AuditRevealStoreError("audit reveal entry is not valid JSON") from exc
-        if not isinstance(payload, dict) or payload.get("schema") != _SCHEMA:
+        if not isinstance(payload, dict) or payload.get("schema") not in {
+            _SCHEMA,
+            _LEGACY_SCHEMA,
+        }:
             raise AuditRevealStoreError("unsupported audit reveal schema")
+        if self._require_auth and payload.get("schema") != _SCHEMA:
+            raise AuditRevealStoreError(
+                "authenticated production audit reveals require the v2 schema"
+            )
         stored_key = payload.get("key")
         if not isinstance(stored_key, dict):
             raise AuditRevealStoreError("audit reveal key is missing")
@@ -222,12 +341,69 @@ class AuditRevealStore:
             raise AuditRevealStoreError("audit reveal key is malformed") from exc
         if decoded_key != key:
             raise AuditRevealStoreError("audit reveal key does not match mailbox path")
+        auth = payload.get("auth")
+        if auth is None:
+            if self._require_auth:
+                raise AuditRevealStoreError(
+                    "audit reveal is missing worker authentication"
+                )
+        else:
+            if (
+                not isinstance(auth, dict)
+                or auth.get("scheme") != "substrate-sr25519"
+                or not isinstance(auth.get("signature"), str)
+            ):
+                raise AuditRevealStoreError("audit reveal authentication is malformed")
+            if self._verifier is None:
+                if self._require_auth:
+                    raise AuditRevealStoreError(
+                        "audit reveal authentication has no verifier"
+                    )
+            else:
+                unsigned = dict(payload)
+                unsigned.pop("auth", None)
+                try:
+                    signature = _bytes_exact(
+                        auth["signature"], "audit reveal signature", 64
+                    )
+                    authentic = self._verifier(
+                        key[0], _signature_message(unsigned), signature
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise AuditRevealStoreError(
+                        "audit reveal authentication is malformed"
+                    ) from exc
+                if not authentic:
+                    raise AuditRevealStoreError(
+                        "audit reveal worker signature is invalid"
+                    )
         material = payload.get("reveal")
         if not isinstance(material, dict):
             raise AuditRevealStoreError("audit reveal material is missing")
-        return _normalize_reveal(material)
+        if "transcript" in material:
+            material = dict(material)
+            try:
+                material["transcript"] = _decode_transport_value(material["transcript"])
+            except (
+                TypeError,
+                ValueError,
+                ImportError,
+                MemoryError,
+                RecursionError,
+            ) as exc:
+                raise AuditRevealStoreError(
+                    "audit reveal transcript encoding is malformed"
+                ) from exc
+        try:
+            return _normalize_reveal(material, transcript_is_normalized=True)
+        except AuditRevealStoreError:
+            raise
+        except (MemoryError, RecursionError, TypeError, ValueError) as exc:
+            raise AuditRevealStoreError("audit reveal material is malformed") from exc
 
-    def _entry_path(self, worker: str, task_id: int, epoch: int, shard_index: int) -> Path:
+    def _entry_path(
+        self, worker: str, task_id: int, epoch: int, shard_index: int
+    ) -> Path:
         digest = hashlib.sha256(
             b"FLCHAIN-DP-AUDIT-REVEAL-PATH-V1\x00"
             + worker.encode("utf-8")
@@ -245,9 +421,13 @@ class AuditRevealStore:
         if os.name != "posix":
             return
         if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
-            raise AuditRevealStoreError("audit reveal directory must be owned by this user")
+            raise AuditRevealStoreError(
+                "audit reveal directory must be owned by this user"
+            )
         if stat.S_IMODE(info.st_mode) & 0o077:
-            raise AuditRevealStoreError("audit reveal directory permissions must be 0700 or stricter")
+            raise AuditRevealStoreError(
+                "audit reveal directory permissions must be 0700 or stricter"
+            )
 
     def _fsync_directory(self) -> None:
         if os.name != "posix":
@@ -259,6 +439,261 @@ class AuditRevealStore:
             os.close(descriptor)
 
 
+def _signature_message(payload: Mapping[str, Any]) -> bytes:
+    """Canonical worker-authentication preimage for one v2 mailbox envelope."""
+    return _SIGNATURE_DOMAIN + json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+class _TransportResourceBudget:
+    """Allocation-relevant counters shared by publishers and readers."""
+
+    def __init__(self) -> None:
+        self.nodes = 0
+        self.tensor_elements = 0
+        self.utf8_bytes = 0
+        self.mapping_key_utf8_bytes = 0
+        self.decoded_bytes = 0
+
+    def add_node(self, depth: int) -> None:
+        self.nodes += 1
+        if self.nodes > _MAX_TRANSPORT_NODES:
+            raise ValueError("audit reveal contains too many decoded values")
+        if depth > _MAX_TRANSPORT_DEPTH:
+            raise ValueError("audit reveal nesting exceeds the depth limit")
+
+    def add_string(self, value: str, *, mapping_key: bool = False) -> None:
+        self.add_utf8_size(_utf8_size(value), mapping_key=mapping_key)
+
+    def add_utf8_size(self, size: int, *, mapping_key: bool = False) -> None:
+        if size > _MAX_STRING_UTF8_BYTES:
+            raise ValueError("audit reveal string exceeds the UTF-8 byte limit")
+        self.utf8_bytes += size
+        if self.utf8_bytes > _MAX_TOTAL_UTF8_BYTES:
+            raise ValueError("audit reveal strings exceed the total UTF-8 byte limit")
+        if mapping_key:
+            if size > _MAX_MAPPING_KEY_UTF8_BYTES:
+                raise ValueError(
+                    "audit reveal mapping key exceeds the UTF-8 byte limit"
+                )
+            self.mapping_key_utf8_bytes += size
+            if self.mapping_key_utf8_bytes > _MAX_TOTAL_MAPPING_KEY_UTF8_BYTES:
+                raise ValueError(
+                    "audit reveal mapping keys exceed the total UTF-8 byte limit"
+                )
+
+    def add_decoded_bytes(self, size: int) -> None:
+        if size > _MAX_DECODED_BYTES_VALUE:
+            raise ValueError("audit reveal byte value exceeds the decoded byte limit")
+        self.decoded_bytes += size
+        if self.decoded_bytes > _MAX_TOTAL_DECODED_BYTES:
+            raise ValueError(
+                "audit reveal byte values exceed the total decoded byte limit"
+            )
+
+    def add_tensor(self, elements: int) -> None:
+        if elements > _MAX_TENSOR_ELEMENTS:
+            raise ValueError("transcript tensor allocation exceeds the limit")
+        self.tensor_elements += elements
+        if self.tensor_elements > _MAX_TENSOR_ELEMENTS:
+            raise ValueError("transcript tensors exceed the total element limit")
+
+
+def _utf8_size(value: str) -> int:
+    """Return the exact UTF-8 size without allocating another large string."""
+    size = 0
+    for character in value:
+        codepoint = ord(character)
+        if codepoint <= 0x7F:
+            size += 1
+        elif codepoint <= 0x7FF:
+            size += 2
+        elif 0xD800 <= codepoint <= 0xDFFF:
+            raise ValueError("audit reveal string contains an unpaired surrogate")
+        elif codepoint <= 0xFFFF:
+            size += 3
+        else:
+            size += 4
+    return size
+
+
+def _json_hex_code_unit(encoded: bytes, offset: int) -> int:
+    digits = encoded[offset : offset + 4]
+    if len(digits) != 4 or any(not _is_ascii_hex(byte) for byte in digits):
+        raise ValueError("audit reveal JSON unicode escape is malformed")
+    return int(digits, 16)
+
+
+def _scan_json_string(encoded: bytes, offset: int) -> tuple[int, int]:
+    """Scan one JSON string and return (decoded UTF-8 size, next offset)."""
+    utf8_bytes = 0
+    while offset < len(encoded):
+        byte = encoded[offset]
+        if byte == 0x22:  # quote
+            return utf8_bytes, offset + 1
+        if byte < 0x20:
+            raise ValueError("audit reveal JSON string contains a control byte")
+        if byte != 0x5C:  # backslash; raw UTF-8 has identical byte length
+            utf8_bytes += 1
+            if utf8_bytes > _MAX_STRING_UTF8_BYTES:
+                raise ValueError(
+                    "audit reveal JSON string exceeds the UTF-8 byte limit"
+                )
+            offset += 1
+            continue
+        if offset + 1 >= len(encoded):
+            raise ValueError("audit reveal JSON escape is truncated")
+        escape = encoded[offset + 1]
+        if escape in b'"\\/bfnrt':
+            utf8_bytes += 1
+            offset += 2
+        elif escape == 0x75:  # u
+            codepoint = _json_hex_code_unit(encoded, offset + 2)
+            offset += 6
+            if 0xD800 <= codepoint <= 0xDBFF:
+                if encoded[offset : offset + 2] != b"\\u":
+                    raise ValueError("audit reveal JSON surrogate pair is malformed")
+                low = _json_hex_code_unit(encoded, offset + 2)
+                if not 0xDC00 <= low <= 0xDFFF:
+                    raise ValueError("audit reveal JSON surrogate pair is malformed")
+                utf8_bytes += 4
+                offset += 6
+            elif 0xDC00 <= codepoint <= 0xDFFF:
+                raise ValueError("audit reveal JSON surrogate pair is malformed")
+            elif codepoint <= 0x7F:
+                utf8_bytes += 1
+            elif codepoint <= 0x7FF:
+                utf8_bytes += 2
+            else:
+                utf8_bytes += 3
+        else:
+            raise ValueError("audit reveal JSON escape is malformed")
+        if utf8_bytes > _MAX_STRING_UTF8_BYTES:
+            raise ValueError("audit reveal JSON string exceeds the UTF-8 byte limit")
+    raise ValueError("audit reveal JSON string is unterminated")
+
+
+def _validate_json_resource_shape(encoded: bytes) -> None:
+    """Reject deep, dense, or string-heavy JSON before ``json.loads``."""
+    depth = 0
+    separators = 0
+    offset = 0
+    budget = _TransportResourceBudget()
+    while offset < len(encoded):
+        byte = encoded[offset]
+        if byte == 0x22:
+            string_size, offset = _scan_json_string(encoded, offset + 1)
+            budget.add_utf8_size(string_size)
+            continue
+        if byte in (0x5B, 0x7B):  # [ {
+            depth += 1
+            if depth > _MAX_TRANSPORT_DEPTH:
+                raise ValueError("audit reveal JSON nesting exceeds the depth limit")
+        elif byte in (0x5D, 0x7D):  # ] }
+            depth -= 1
+            if depth < 0:
+                raise ValueError("audit reveal JSON delimiters are malformed")
+        elif byte in (0x2C, 0x3A):  # comma / colon
+            separators += 1
+            if separators > _MAX_JSON_SEPARATORS:
+                raise ValueError("audit reveal JSON contains too many values")
+        offset += 1
+    if depth != 0:
+        raise ValueError("audit reveal JSON delimiters are malformed")
+
+
+def _validate_transport_tree(root: Any) -> None:
+    """Precisely bound strings, keys, byte buffers, nodes and tensors."""
+    budget = _TransportResourceBudget()
+
+    def visit(value: Any, depth: int, *, mapping_key: bool = False) -> None:
+        budget.add_node(depth)
+        if value is None or isinstance(value, (bool, int)):
+            return
+        if isinstance(value, str):
+            budget.add_string(value, mapping_key=mapping_key)
+            return
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError("audit reveal contains a non-finite number")
+            return
+        if isinstance(value, list):
+            if len(value) > _MAX_TRANSPORT_NODES:
+                raise ValueError("audit reveal list exceeds the item limit")
+            for item in value:
+                visit(item, depth + 1)
+            return
+        if not isinstance(value, dict):
+            raise TypeError("audit reveal contains an unsupported JSON value")
+        if len(value) > _MAX_MAPPING_ENTRIES or any(
+            not isinstance(key, str) for key in value
+        ):
+            raise ValueError("audit reveal mapping is too large or malformed")
+        for key in value:
+            visit(key, depth + 1, mapping_key=True)
+
+        kind = value.get(_VALUE_TYPE_KEY)
+        if kind == _ESCAPED_MAPPING:
+            if set(value) != {_VALUE_TYPE_KEY, "items"}:
+                raise ValueError("escaped transcript mapping is malformed")
+            items = value["items"]
+            if not isinstance(items, list) or len(items) > _MAX_MAPPING_ENTRIES:
+                raise ValueError("escaped transcript mapping is malformed")
+            visit(kind, depth + 1)
+            budget.add_node(depth + 1)  # the items list
+            seen: set[str] = set()
+            for entry in items:
+                budget.add_node(depth + 2)  # the [key, value] pair
+                if (
+                    not isinstance(entry, list)
+                    or len(entry) != 2
+                    or not isinstance(entry[0], str)
+                    or entry[0] in seen
+                ):
+                    raise ValueError("escaped transcript mapping entry is malformed")
+                seen.add(entry[0])
+                visit(entry[0], depth + 3, mapping_key=True)
+                visit(entry[1], depth + 3)
+            return
+        if kind == _BYTES_VALUE:
+            if set(value) != {_VALUE_TYPE_KEY, "hex"}:
+                raise ValueError("transcript byte envelope is malformed")
+            hex_value = value["hex"]
+            decoded_size = _validated_hex_size(hex_value)
+            budget.add_decoded_bytes(decoded_size)
+        elif kind == _TENSOR_VALUE:
+            if set(value) != {_VALUE_TYPE_KEY, "dtype", "shape", "values"}:
+                raise ValueError("transcript tensor envelope is malformed")
+            dtype_value = value["dtype"]
+            if not isinstance(dtype_value, str):
+                raise ValueError("transcript tensor dtype is malformed")
+            dtype_name = dtype_value.removeprefix("torch.")
+            if dtype_name not in _ALLOWED_TENSOR_DTYPES:
+                raise ValueError("transcript tensor dtype is unsupported")
+            shape_raw = value["shape"]
+            values = value["values"]
+            if not isinstance(shape_raw, list) or len(shape_raw) > _MAX_TENSOR_RANK:
+                raise ValueError("transcript tensor rank exceeds the limit")
+            if any(
+                type(dimension) is not int or dimension < 0 for dimension in shape_raw
+            ):
+                raise ValueError("transcript tensor shape is malformed")
+            expected = math.prod(shape_raw) if shape_raw else 1
+            if not isinstance(values, list):
+                raise ValueError("transcript tensor allocation exceeds the limit")
+            if len(values) != expected:
+                raise ValueError("transcript tensor shape does not match its values")
+            budget.add_tensor(expected)
+        for item in value.values():
+            visit(item, depth + 1)
+
+    visit(root, 0)
+
+
 def _normalize_key(
     worker: Any,
     task_id: Any,
@@ -266,41 +701,251 @@ def _normalize_key(
     shard_index: Any,
 ) -> tuple[str, int, int, int]:
     worker_value = str(worker)
-    if not worker_value or len(worker_value.encode("utf-8")) > 512:
+    try:
+        worker_size = _utf8_size(worker_value)
+    except ValueError as exc:
+        raise ValueError("audit worker identity is not valid UTF-8") from exc
+    if not worker_value or worker_size > 512:
         raise ValueError("audit worker identity must contain 1..512 UTF-8 bytes")
     values = (int(task_id), int(epoch), int(shard_index))
     limits = ((1 << 64) - 1, (1 << 64) - 1, (1 << 32) - 1)
-    if any(value < 0 or value > limit for value, limit in zip(values, limits, strict=True)):
+    if any(
+        value < 0 or value > limit for value, limit in zip(values, limits, strict=True)
+    ):
         raise ValueError("audit key integers are out of range")
     return worker_value, values[0], values[1], values[2]
 
 
-def _normalize_reveal(reveal: AuditReveal | Mapping[str, Any]) -> AuditReveal:
+def _normalize_reveal(
+    reveal: AuditReveal | Mapping[str, Any],
+    *,
+    transcript_is_normalized: bool = False,
+) -> AuditReveal:
     def field(name: str) -> Any:
         if isinstance(reveal, Mapping):
             try:
                 return reveal[name]
             except KeyError as exc:
-                raise AuditRevealStoreError(f"audit reveal field {name!r} is missing") from exc
+                raise AuditRevealStoreError(
+                    f"audit reveal field {name!r} is missing"
+                ) from exc
         return getattr(reveal, name)
 
-    sigma = float(field("dp_sigma"))
+    try:
+        sigma = float(field("dp_sigma"))
+        beacon_block = int(field("beacon_block"))
+    except (TypeError, ValueError) as exc:
+        raise AuditRevealStoreError("audit reveal scalar is malformed") from exc
     if not math.isfinite(sigma) or sigma <= 0:
         raise AuditRevealStoreError("dp_sigma must be finite and positive")
-    beacon_block = int(field("beacon_block"))
     if beacon_block < 0 or beacon_block > (1 << 64) - 1:
         raise AuditRevealStoreError("beacon_block is out of range")
+    transcript_value = (
+        reveal.get("transcript")
+        if isinstance(reveal, Mapping)
+        else getattr(reveal, "transcript", None)
+    )
+    if (
+        transcript_is_normalized
+        and transcript_value is not None
+        and not isinstance(transcript_value, dict)
+    ):
+        raise AuditRevealStoreError("transcript must be a JSON object")
     return AuditReveal(
         dp_noise_seed=_bytes32(field("dp_noise_seed"), "dp_noise_seed"),
         dp_sigma=sigma,
         local_entropy=_bytes32(field("local_entropy"), "local_entropy"),
         chain_beacon=_bytes32(field("chain_beacon"), "chain_beacon"),
         beacon_block=beacon_block,
-        dp_vrf_pre_output=_bytes32(
-            field("dp_vrf_pre_output"), "dp_vrf_pre_output"
-        ),
+        dp_vrf_pre_output=_bytes32(field("dp_vrf_pre_output"), "dp_vrf_pre_output"),
         dp_vrf_proof=_bytes_exact(field("dp_vrf_proof"), "dp_vrf_proof", 64),
+        transcript=(
+            transcript_value
+            if transcript_is_normalized
+            else _normalize_transcript(transcript_value)
+        ),
     )
+
+
+def _normalize_transcript(value: Any) -> dict[str, Any] | None:
+    """Return a detached, finite JSON transcript or reject the envelope.
+
+    PoTT openings can be tens of MiB and contain nested model/batch state. A
+    transport encode/decode creates a detached value while applying the same
+    no-NaN/no-custom-object contract as the mailbox.  Avoiding an intermediate
+    ``dumps``/``loads`` round trip prevents two full-size string copies before
+    the publish-side resource budget has accepted the transcript.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise AuditRevealStoreError("transcript must be a JSON object")
+    try:
+        transport_value = _encode_transport_value(value)
+        _validate_transport_tree(transport_value)
+        normalized = _decode_transport_value(transport_value)
+    except (MemoryError, RecursionError, TypeError, ValueError) as exc:
+        raise AuditRevealStoreError(
+            "transcript must contain only finite JSON values"
+        ) from exc
+    if not isinstance(normalized, dict):
+        raise AuditRevealStoreError("transcript must be a JSON object")
+    return normalized
+
+
+def _encode_transport_value(value: Any) -> Any:
+    """Encode tensor-backed records after allocation-safe source validation."""
+    budget = _TransportResourceBudget()
+
+    def encode(item: Any, depth: int) -> Any:
+        budget.add_node(depth)
+        if item is None or isinstance(item, (str, bool, int)):
+            if isinstance(item, str):
+                budget.add_string(item)
+            return item
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("transcript contains a non-finite number")
+            return item
+        if isinstance(item, (bytes, bytearray, memoryview)):
+            size = item.nbytes if isinstance(item, memoryview) else len(item)
+            budget.add_decoded_bytes(size)
+            return {_VALUE_TYPE_KEY: _BYTES_VALUE, "hex": bytes(item).hex()}
+        if isinstance(item, Mapping):
+            if len(item) > _MAX_MAPPING_ENTRIES:
+                raise ValueError("transcript mapping exceeds the entry limit")
+            for key in item:
+                if not isinstance(key, str):
+                    raise TypeError("transcript mapping keys must be strings")
+                budget.add_node(depth + 1)
+                budget.add_string(key, mapping_key=True)
+            if _VALUE_TYPE_KEY in item:
+                return {
+                    _VALUE_TYPE_KEY: _ESCAPED_MAPPING,
+                    "items": [
+                        [key, encode(nested, depth + 1)] for key, nested in item.items()
+                    ],
+                }
+            return {key: encode(nested, depth + 1) for key, nested in item.items()}
+        if isinstance(item, (list, tuple)):
+            if len(item) > _MAX_TRANSPORT_NODES:
+                raise ValueError("transcript list exceeds the item limit")
+            return [encode(nested, depth + 1) for nested in item]
+
+        shape_raw = getattr(item, "shape", None)
+        tolist = getattr(item, "tolist", None)
+        if shape_raw is not None and callable(tolist):
+            shape = [int(dimension) for dimension in shape_raw]
+            if len(shape) > _MAX_TENSOR_RANK or any(
+                dimension < 0 for dimension in shape
+            ):
+                raise ValueError("transcript tensor shape is malformed")
+            dtype_value = str(getattr(item, "dtype", ""))
+            dtype_name = dtype_value.removeprefix("torch.")
+            if dtype_name not in _ALLOWED_TENSOR_DTYPES:
+                raise ValueError("transcript tensor dtype is unsupported")
+            expected = math.prod(shape) if shape else 1
+            budget.add_tensor(expected)
+            tensor = item
+            detach = getattr(tensor, "detach", None)
+            if callable(detach):
+                tensor = detach()
+            cpu = getattr(tensor, "cpu", None)
+            if callable(cpu):
+                tensor = cpu()
+            reshape = getattr(tensor, "reshape", None)
+            flat = (
+                reshape(-1).tolist()
+                if callable(reshape)
+                else _flatten_json(tensor.tolist())
+            )
+            if not isinstance(flat, list) or len(flat) != expected:
+                raise ValueError("transcript tensor shape does not match its values")
+            return {
+                _VALUE_TYPE_KEY: _TENSOR_VALUE,
+                "dtype": dtype_value,
+                "shape": shape,
+                "values": flat,
+            }
+        raise TypeError(f"unsupported transcript value {type(item).__name__}")
+
+    return encode(value, 0)
+
+
+def _flatten_json(value: Any) -> list[Any]:
+    if isinstance(value, list):
+        flattened: list[Any] = []
+        for item in value:
+            flattened.extend(_flatten_json(item))
+        return flattened
+    return [value]
+
+
+def _is_ascii_hex(codepoint: int) -> bool:
+    return (
+        0x30 <= codepoint <= 0x39
+        or 0x41 <= codepoint <= 0x46
+        or 0x61 <= codepoint <= 0x66
+    )
+
+
+def _validated_hex_size(value: Any) -> int:
+    """Validate tagged transport hex without allocating its decoded buffer."""
+    if not isinstance(value, str) or len(value) % 2:
+        raise ValueError("transcript byte encoding is malformed")
+    if any(not _is_ascii_hex(ord(character)) for character in value):
+        raise ValueError("transcript byte encoding is malformed")
+    return len(value) // 2
+
+
+def _decode_transport_value(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_decode_transport_value(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    kind = value.get(_VALUE_TYPE_KEY)
+    if kind == _ESCAPED_MAPPING and set(value) == {_VALUE_TYPE_KEY, "items"}:
+        items = value.get("items")
+        if not isinstance(items, list):
+            raise ValueError("escaped transcript mapping is malformed")
+        decoded: dict[str, Any] = {}
+        for entry in items:
+            if (
+                not isinstance(entry, list)
+                or len(entry) != 2
+                or not isinstance(entry[0], str)
+                or entry[0] in decoded
+            ):
+                raise ValueError("escaped transcript mapping entry is malformed")
+            decoded[entry[0]] = _decode_transport_value(entry[1])
+        return decoded
+    if kind == _BYTES_VALUE and set(value) == {_VALUE_TYPE_KEY, "hex"}:
+        hex_value = value["hex"]
+        _validated_hex_size(hex_value)
+        return bytes.fromhex(hex_value)
+    if kind == _TENSOR_VALUE and set(value) == {
+        _VALUE_TYPE_KEY,
+        "dtype",
+        "shape",
+        "values",
+    }:
+        import torch
+
+        dtype_name = str(value["dtype"]).removeprefix("torch.")
+        dtype = getattr(torch, dtype_name, None)
+        if not isinstance(dtype, torch.dtype):
+            raise ValueError(f"unsupported transcript tensor dtype {dtype_name!r}")
+        shape = [int(dimension) for dimension in value["shape"]]
+        if any(dimension < 0 for dimension in shape):
+            raise ValueError("transcript tensor shape is negative")
+        values = value["values"]
+        if not isinstance(values, list):
+            raise ValueError("transcript tensor values are malformed")
+        expected = math.prod(shape) if shape else 1
+        if len(values) != expected:
+            raise ValueError("transcript tensor shape does not match its values")
+        return torch.tensor(values, dtype=dtype).reshape(shape)
+    return {key: _decode_transport_value(item) for key, item in value.items()}
 
 
 def _bytes32(value: Any, name: str) -> bytes:
@@ -309,16 +954,22 @@ def _bytes32(value: Any, name: str) -> bytes:
 
 def _bytes_exact(value: Any, name: str, length: int) -> bytes:
     if isinstance(value, str):
-        encoded = value[2:] if value.startswith("0x") else value
+        encoded = value.removeprefix("0x")
+        if len(encoded) != length * 2 or any(
+            not _is_ascii_hex(ord(character)) for character in encoded
+        ):
+            raise AuditRevealStoreError(f"{name} must be {length}-byte hex")
         try:
             raw = bytes.fromhex(encoded)
         except ValueError as exc:
             raise AuditRevealStoreError(f"{name} must be {length}-byte hex") from exc
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        size = value.nbytes if isinstance(value, memoryview) else len(value)
+        if size != length:
+            raise AuditRevealStoreError(f"{name} must be exactly {length} bytes")
+        raw = bytes(value)
     else:
-        try:
-            raw = bytes(value)
-        except (TypeError, ValueError) as exc:
-            raise AuditRevealStoreError(f"{name} must be exactly {length} bytes") from exc
+        raise AuditRevealStoreError(f"{name} must be exactly {length} bytes")
     if len(raw) != length:
         raise AuditRevealStoreError(f"{name} must be exactly {length} bytes")
     return raw

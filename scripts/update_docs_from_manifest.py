@@ -57,6 +57,15 @@ def table(manifest: dict) -> str:
         "| Consensus | `{consensus}` |\n"
         "| Validator source | `{validator_source}` |\n"
         "| Audit probability (bps) | `{audit_probability_bps}` |\n"
+        "| Audited PoTT steps per round | `{audited_steps_per_round}` |\n"
+        "| Base audit committee size | `{base_audit_committee_size}` |\n"
+        "| Minimum eligible audit verifiers | `{min_eligible_audit_verifiers}` |\n"
+        "| Audit commit phase (blocks) | `{audit_commit_phase_blocks}` |\n"
+        "| Audit vote total window (blocks) | `{audit_vote_total_blocks}` |\n"
+        "| Audit outcomes | `{audit_outcomes}` |\n"
+        "| `INCONCLUSIVE` reward policy | `{inconclusive_reward_policy}` |\n"
+        "| `retry_audit_committee` call index | "
+        "`{retry_audit_committee_call_index}` |\n"
         "| Commitment profiles | `{commitment_profiles}` |\n"
         "| Runtime pallets | `{runtime_pallets}` |\n"
         "| Protobuf package | `{protobuf_package}` |\n"
@@ -65,13 +74,20 @@ def table(manifest: dict) -> str:
         "{flags}"
     ).format(
         consensus=", ".join(manifest["consensus"]),
+        audit_outcomes=", ".join(manifest["audit_outcomes"]),
         commitment_profiles=", ".join(manifest["commitment_profiles"]),
         runtime_pallets=", ".join(manifest["runtime_pallets"]),
         flags=flags,
         **{
             key: value
             for key, value in manifest.items()
-            if key not in {"consensus", "commitment_profiles", "runtime_pallets"}
+            if key
+            not in {
+                "consensus",
+                "audit_outcomes",
+                "commitment_profiles",
+                "runtime_pallets",
+            }
         },
     )
 

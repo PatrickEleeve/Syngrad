@@ -43,6 +43,7 @@ import json
 import os
 import time
 import traceback
+from functools import lru_cache
 
 from flchain_fl.chain_client import SubstrateRPCClient
 from flchain_fl.verifier import RoundVerifier
@@ -60,6 +61,62 @@ SHARDS = [
 ]
 POTT = os.getenv("VERIFIER_POTT", "").strip().lower() in {"1", "true", "yes", "on"}
 
+_LOCAL_EPSILON_OVERRIDE_MODES = frozenset(
+    {"dev", "development", "devnet", "local", "test"}
+)
+
+
+def _validate_local_epsilon_override(*, enabled: bool, deployment_mode: str) -> None:
+    """Fail closed unless a local epsilon override is explicitly non-production."""
+    mode = deployment_mode.strip().lower()
+    if enabled and mode not in _LOCAL_EPSILON_OVERRIDE_MODES:
+        allowed = ", ".join(sorted(_LOCAL_EPSILON_OVERRIDE_MODES))
+        raise RuntimeError(
+            "FLCHAIN_DEV_ALLOW_LOCAL_EPSILON requires an explicit development "
+            f"deployment mode ({allowed}); got {mode or '<empty>'}"
+        )
+
+
+def _validated_audit_vote_state_path(
+    *, state_path: str | None, deployment_mode: str
+) -> str | None:
+    """Require durable nonce state anywhere a production verifier can vote."""
+    normalized = str(state_path or "").strip()
+    if deployment_mode.strip().lower() == "production" and not normalized:
+        raise RuntimeError(
+            "production VERIFIER_POTT requires FLCHAIN_AUDIT_VOTE_STATE; "
+            "an unrevealed on-chain commitment is slashable"
+        )
+    return normalized or None
+
+
+@lru_cache(maxsize=32)
+def _derive_local_runtime_fingerprint(
+    model_name: str,
+    batch_size: int,
+    max_grad_norm: float,
+    scale_log2: int,
+) -> bytes:
+    """Fingerprint the verifier code and numerical runtime actually in use."""
+    from flchain_fl.model_zoo import build_trainer
+    from flchain_fl.runtime_profile import (
+        build_runtime_profile,
+        runtime_profile_fingerprint,
+    )
+
+    profile = build_runtime_profile(
+        build_trainer(
+            model_name,
+            batch_size=batch_size,
+            max_grad_norm=max_grad_norm,
+        ),
+        model_name=model_name,
+        batch_size=batch_size,
+        max_grad_norm=max_grad_norm,
+        scale_log2=scale_log2,
+    )
+    return bytes.fromhex(runtime_profile_fingerprint(profile))
+
 
 def build_audit_voter(chain):
     """This account's commit-reveal audit voter, or `None` if PoTT is off.
@@ -70,7 +127,7 @@ def build_audit_voter(chain):
     """
     if not POTT:
         return None
-    from flchain_fl.audit_committee import AuditCommitteeVoter
+    from flchain_fl.audit_committee import AuditCommitteeVoter, DpEnvelopeEvaluator
     from flchain_fl.audit_transport import AuditRevealStore
     from flchain_fl.step_reexec import TorchStepReexecutor
     from flchain_fl.transcript_audit import TranscriptAuditor
@@ -83,20 +140,46 @@ def build_audit_voter(chain):
             "votes without re-executing is the pre-P2b behaviour"
         )
 
-    def factory():
+    verifier_batch_size = int(os.getenv("VERIFIER_EVAL_BATCH_SIZE", "8"))
+    verifier_max_grad_norm = float(os.getenv("MAX_GRADIENT_NORM", "10.0"))
+
+    def build_verifier_trainer():
         from flchain_fl.model_zoo import build_trainer
 
-        trainer = build_trainer(
+        return build_trainer(
             model_name,
-            batch_size=int(os.getenv("VERIFIER_EVAL_BATCH_SIZE", "8")),
-            max_grad_norm=float(os.getenv("MAX_GRADIENT_NORM", "10.0")),
+            batch_size=verifier_batch_size,
+            max_grad_norm=verifier_max_grad_norm,
         )
+
+    profile_trainer = build_verifier_trainer()
+    expected_static_hyper = {
+        "batch_size": verifier_batch_size,
+        "clip_norm": verifier_max_grad_norm,
+        "optimizer": type(profile_trainer.optimizer).__name__,
+        "dtype": str(next(profile_trainer.model.parameters()).dtype),
+        "learning_rate": float(
+            profile_trainer.optimizer.param_groups[0].get("lr", 0.0)
+        ),
+    }
+
+    def factory():
+        trainer = build_verifier_trainer()
         return trainer.model, trainer.optimizer, trainer.loss_fn
 
     epsilon_raw = os.getenv("VERIFIER_POTT_EPSILON", "").strip()
     dev_epsilon_override = os.getenv(
         "FLCHAIN_DEV_ALLOW_LOCAL_EPSILON", ""
     ).strip().lower() in {"1", "true", "yes", "on"}
+    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production").strip().lower()
+    _validate_local_epsilon_override(
+        enabled=dev_epsilon_override,
+        deployment_mode=deployment_mode,
+    )
+    audit_vote_state_path = _validated_audit_vote_state_path(
+        state_path=os.getenv("FLCHAIN_AUDIT_VOTE_STATE"),
+        deployment_mode=deployment_mode,
+    )
 
     def epsilon_provider(*, worker, task_id, epoch, shard_index):
         """Prefer the chain audit-execution policy; never infer ε from env in
@@ -122,26 +205,46 @@ def build_audit_voter(chain):
         if not policy:
             raise AuditPolicyUnavailable("no chain audit-policy snapshot")
 
-        expected_fingerprint = os.getenv(
-            "VERIFIER_MODEL_RUNTIME_FINGERPRINT", ""
-        ).strip()
-        try:
-            expected = bytes.fromhex(expected_fingerprint)
-        except ValueError as exc:
+        chain_fingerprint = bytes(policy.get("model_runtime_fingerprint") or b"")
+        transcript_meta_reader = getattr(chain, "get_commitment_transcript_meta", None)
+        if not callable(transcript_meta_reader):
             raise AuditPolicyIncompatible(
-                "VERIFIER_MODEL_RUNTIME_FINGERPRINT must be 32-byte hex"
-            ) from exc
-        actual = bytes(policy.get("model_runtime_fingerprint") or b"")
-        if not dev_epsilon_override and len(expected) != 32:
-            raise AuditPolicyIncompatible(
-                "VERIFIER_MODEL_RUNTIME_FINGERPRINT is required in production"
+                "chain client cannot read the committed transcript profile"
             )
-        if expected and actual != expected:
+        try:
+            transcript_meta = transcript_meta_reader(
+                task_id, worker, epoch, shard_index
+            )
+            training_steps = int((transcript_meta or {})["num_leaves"])
+            if training_steps <= 0:
+                raise ValueError("committed transcript length must be positive")
+            scale_log2 = int((transcript_meta or {})["scale_log2"])
+            local_fingerprint = _derive_local_runtime_fingerprint(
+                model_name,
+                verifier_batch_size,
+                verifier_max_grad_norm,
+                scale_log2,
+            )
+        except Exception as exc:  # noqa: BLE001 - abstain, never worker FAIL
             raise AuditPolicyIncompatible(
-                "verifier model runtime fingerprint does not match the chain policy"
+                f"cannot derive local verifier runtime profile: {str(exc)[:120]}"
+            ) from exc
+        if len(chain_fingerprint) != 32:
+            raise AuditPolicyIncompatible(
+                "chain model runtime fingerprint is malformed"
+            )
+        if chain_fingerprint != local_fingerprint:
+            raise AuditPolicyIncompatible(
+                "locally derived verifier runtime fingerprint does not match "
+                "the chain policy"
             )
 
         resolved = dict(policy)
+        resolved["expected_hyper_params"] = {
+            **expected_static_hyper,
+            "num_steps": training_steps,
+            "scale_log2": scale_log2,
+        }
         if epsilon_raw and dev_epsilon_override:
             resolved["epsilon"] = float(epsilon_raw)
         return resolved
@@ -154,9 +257,18 @@ def build_audit_voter(chain):
     return AuditCommitteeVoter(
         chain,
         account_pubkey=chain.account_pubkey(None),
-        reveal_store=AuditRevealStore(os.environ["FLCHAIN_DP_AUDIT_REVEAL_DIR"]),
+        reveal_store=AuditRevealStore(
+            os.environ["FLCHAIN_DP_AUDIT_REVEAL_DIR"],
+            verifier=getattr(chain, "verify_audit_reveal_signature", None),
+            require_auth=(deployment_mode == "production"),
+        ),
+        # The envelope's DP seed/sigma, delayed beacon and registered-key VRF
+        # are independent of PoTT step replay. The voter conjoins both
+        # tri-state outcomes: only DP PASS + PoTT PASS can become a PASS vote.
+        evaluator=DpEnvelopeEvaluator(chain),
         auditor=auditor,
-        state_path=os.getenv("FLCHAIN_AUDIT_VOTE_STATE") or None,
+        state_path=audit_vote_state_path,
+        require_persistent_state=(deployment_mode == "production"),
         grace_blocks=int(os.getenv("VERIFIER_AUDIT_GRACE_BLOCKS", "20")),
     )
 
@@ -192,6 +304,13 @@ def _build_chain_with_retry() -> SubstrateRPCClient:
             time.sleep(INTERVAL)
 
 
+def _audit_tasks_for_pass(
+    verifiers: dict[tuple[int, int], RoundVerifier],
+) -> tuple[int, ...]:
+    """Unique task order for one sidecar pass, independent of shard count."""
+    return tuple(dict.fromkeys(task_id for task_id, _shard in verifiers))
+
+
 def main() -> None:
     chain = _build_chain_with_retry()
     verifiers = {
@@ -212,9 +331,6 @@ def main() -> None:
                     verdict = verifier.run_once()
                     if verdict is not None:
                         print(verdict.to_json(), flush=True)
-                    if audit_voter is not None:
-                        for event in audit_voter.run_once(task_id):
-                            print(json.dumps(event), flush=True)
                 except Exception as exc:
                     # Deterministic "nothing to do"/"already voted" outcomes
                     # are expected; anything else is worth a traceback.
@@ -229,6 +345,26 @@ def main() -> None:
                         )
                     ):
                         traceback.print_exc()
+            # Audit voting is task-scoped, not shard-scoped. Running it inside
+            # the loop above let a multi-shard verifier commit for the first
+            # shard and reveal during the second shard in the SAME outer pass.
+            # Drive it exactly once per unique task after all round checks.
+            if audit_voter is not None:
+                for task_id in _audit_tasks_for_pass(verifiers):
+                    try:
+                        for event in audit_voter.run_once(task_id):
+                            print(json.dumps(event), flush=True)
+                    except Exception as exc:
+                        message = str(exc)
+                        if not any(
+                            marker in message
+                            for marker in (
+                                "AuditVoteClosed",
+                                "AuditNotFound",
+                                "NotCommitteeMember",
+                            )
+                        ):
+                            traceback.print_exc()
         except Exception:
             traceback.print_exc()
             # A node restart leaves the websocket permanently broken;

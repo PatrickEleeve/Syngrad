@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
+import os
+import stat
+from pathlib import Path
 
+import pytest
 from flchain_fl.audit_committee import (
     AuditCommitteeVoter,
+    AuditVoteStateError,
+    DpEnvelopeEvaluator,
     PendingVote,
     audit_key,
+    challenge_key,
     vote_commitment,
 )
+from flchain_fl.transcript_audit import AuditVerdict
 
 
 class _FakeChain:
-    def __init__(self, *, committee, deadline=100, block=1):
+    def __init__(self, *, committee, deadline=100, commit_deadline=90, block=1):
         self.pending = [{"worker": "w1", "epoch": 1, "shard_index": 0}]
         self.committee = committee
         self.deadline = deadline
+        self.commit_deadline = commit_deadline
         self.block = block
         self.commits: list[tuple] = []
         self.reveals: list[tuple] = []
@@ -32,6 +41,9 @@ class _FakeChain:
 
     def audit_vote_deadline(self, key):
         return self.deadline
+
+    def audit_vote_commit_deadline(self, key):
+        return self.commit_deadline
 
     def audit_steps_for(self, task_id, worker, epoch, shard_index):
         return [1, 2, 3]
@@ -73,6 +85,120 @@ class _Store:
 ME = b"verifier-1".ljust(32, b"\x00")
 
 
+def test_required_vote_state_is_private_durable_and_corruption_fails_closed(
+    monkeypatch, tmp_path
+):
+    monkeypatch.delenv("FLCHAIN_AUDIT_VOTE_STATE", raising=False)
+    with pytest.raises(AuditVoteStateError, match="requires FLCHAIN_AUDIT_VOTE_STATE"):
+        AuditCommitteeVoter(
+            _FakeChain(committee=[]),
+            account_pubkey=ME,
+            require_persistent_state=True,
+        )
+
+    state = tmp_path / "votes.json"
+    directory_syncs = []
+    original_sync = AuditCommitteeVoter._fsync_state_directory
+
+    def tracked_sync(self):
+        directory_syncs.append(Path(self._state_path).parent)
+        return original_sync(self)
+
+    monkeypatch.setattr(
+        AuditCommitteeVoter,
+        "_fsync_state_directory",
+        tracked_sync,
+    )
+    AuditCommitteeVoter(
+        _FakeChain(committee=[]),
+        account_pubkey=ME,
+        state_path=str(state),
+        require_persistent_state=True,
+    )
+    assert directory_syncs == [tmp_path]
+    if os.name == "posix":
+        assert stat.S_IMODE(state.stat().st_mode) == 0o600
+        assert stat.S_IMODE(tmp_path.stat().st_mode) == 0o700
+
+    state.write_text("{not-json", encoding="utf-8")
+    if os.name == "posix":
+        state.chmod(0o600)
+    with pytest.raises(AuditVoteStateError, match="could not be read"):
+        AuditCommitteeVoter(
+            _FakeChain(committee=[]),
+            account_pubkey=ME,
+            state_path=str(state),
+            require_persistent_state=True,
+        )
+
+
+def test_duplicate_commit_is_acknowledged_only_after_exact_chain_match(tmp_path):
+    key = b"k" * 32
+    vote = PendingVote(
+        task_id=0,
+        worker="w1",
+        epoch=1,
+        shard_index=0,
+        policy_id=0,
+        passed=True,
+        audit_score_bps=9_000,
+        evidence_hash=None,
+        nonce=b"n" * 32,
+    )
+    expected = vote_commitment(
+        ME,
+        key,
+        vote.policy_id,
+        vote.passed,
+        vote.audit_score_bps,
+        vote.evidence_hash,
+        vote.nonce,
+    )
+
+    class _DuplicateChain:
+        def __init__(self, stored):
+            self.stored = stored
+
+        def commit_audit_vote(self, *_args):
+            raise RuntimeError("DuplicateAuditVote")
+
+        def audit_vote_commit(self, observed_key):
+            assert observed_key == key
+            return self.stored
+
+    matched = AuditCommitteeVoter(
+        _DuplicateChain(expected),
+        account_pubkey=ME,
+        state_path=str(tmp_path / "matched.json"),
+    )
+    event = matched._commit(key.hex(), vote)
+    assert event["event"] == "audit_vote_committed"
+    assert vote.committed is True
+    assert vote.commit_may_be_on_chain is False
+
+    mismatched_vote = PendingVote(
+        task_id=0,
+        worker="w1",
+        epoch=1,
+        shard_index=0,
+        policy_id=0,
+        passed=True,
+        audit_score_bps=9_000,
+        evidence_hash=None,
+        nonce=b"x" * 32,
+    )
+    mismatched = AuditCommitteeVoter(
+        _DuplicateChain(b"z" * 32),
+        account_pubkey=ME,
+        state_path=str(tmp_path / "mismatched.json"),
+    )
+    with pytest.raises(AuditVoteStateError, match="does not match"):
+        mismatched._commit(key.hex(), mismatched_vote)
+    assert mismatched_vote.committed is False
+    assert mismatched_vote.commit_may_be_on_chain is True
+    assert key.hex() in mismatched._pending
+
+
 def test_voter_never_commits_before_the_grace_window_expires():
     # Regression for blocker B2: a worker publishes its reveal only AFTER
     # seeing itself in PendingAudits, so "no reveal yet" is the normal early
@@ -96,11 +222,23 @@ def test_voter_never_commits_before_the_grace_window_expires():
     assert events[0]["event"] == "audit_vote_deferred"
     assert events[0]["reason"] == "awaiting_worker_reveal"
 
-    # Once the grace window closes, a missing reveal IS a failure — never an
-    # automatic pass.
+    # Once the grace window closes, absence is still ambiguous: a remote
+    # filesystem/DA outage cannot be distinguished from worker withholding.
+    # The real tri-state auditor abstains, so model that outcome here.
     chain.block = 85
-    voter.run_once(0)
-    assert len(chain.commits) == 1
+
+    class _MissingIsInconclusive(_Auditor):
+        def audit(self, **kwargs):
+            result = super().audit(**kwargs)
+            result.verdict = AuditVerdict.INCONCLUSIVE
+            result.passed = False
+            result.score_bps = 0
+            return result
+
+    voter._auditor = _MissingIsInconclusive(passed=False)
+    events = voter.run_once(0)
+    assert events[0]["event"] == "audit_vote_abstained"
+    assert chain.commits == []
 
 
 def test_voter_peeks_and_never_consumes_the_reveal():
@@ -144,6 +282,7 @@ def test_commit_then_reveal_round_trips_the_on_chain_hash(tmp_path):
 
     # A fresh voter (restart) must still owe — and be able to produce — the
     # reveal, because an unrevealed commitment is slashed on-chain.
+    chain.block = chain.commit_deadline
     resumed = AuditCommitteeVoter(
         chain,
         account_pubkey=ME,
@@ -157,6 +296,98 @@ def test_commit_then_reveal_round_trips_the_on_chain_hash(tmp_path):
 
     key = audit_key(0, chain.account_pubkey("w1"), 1, 0)
     assert vote_commitment(ME, key, 0, passed, score, evidence, nonce) == commitment
+
+
+def test_lost_commit_response_keeps_nonce_and_reveals_after_restart(tmp_path):
+    class _IncludedThenDisconnected(_FakeChain):
+        def commit_audit_vote(self, *args):
+            super().commit_audit_vote(*args)
+            raise ConnectionError("websocket closed after inclusion")
+
+    chain = _IncludedThenDisconnected(
+        committee=[ME.hex()], commit_deadline=50, deadline=100, block=1
+    )
+    state = str(tmp_path / "votes.json")
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        grace_blocks=0,
+        state_path=state,
+        auditor=_Auditor(passed=True),
+    )
+
+    with pytest.raises(ConnectionError, match="after inclusion"):
+        voter.run_once(0)
+    pending = next(iter(voter._pending.values()))
+    original_nonce = pending.nonce
+    assert pending.committed is False
+    assert pending.commit_may_be_on_chain is True
+
+    # The local acknowledgement was lost, but the chain may already have the
+    # commit. A restart in reveal phase must use the retained nonce instead of
+    # deleting state and exposing an honest verifier to MissedRevealSlashBps.
+    chain.block = chain.commit_deadline
+    resumed = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        state_path=state,
+        auditor=_Auditor(passed=True),
+    )
+    events = resumed.run_once(0)
+    assert events[0]["event"] == "audit_vote_revealed"
+    assert chain.reveals[0][-1] == original_nonce
+    assert resumed._pending == {}
+
+
+def test_voter_never_reveals_while_commit_phase_is_open():
+    chain = _FakeChain(committee=[ME.hex()], commit_deadline=50, deadline=100, block=1)
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        grace_blocks=0,
+        auditor=_Auditor(passed=True),
+    )
+
+    assert voter.run_once(0)[0]["event"] == "audit_vote_committed"
+    assert voter.run_once(0)[0]["event"] == "audit_vote_reveal_deferred"
+    assert chain.reveals == []
+
+    chain.block = 50
+    assert voter.run_once(0)[0]["event"] == "audit_vote_revealed"
+    assert len(chain.reveals) == 1
+
+
+def test_voter_abstains_when_spec33_commit_deadline_rpc_is_missing():
+    chain = _FakeChain(committee=[ME.hex()])
+    chain.audit_vote_commit_deadline = None
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+    )
+
+    events = voter.run_once(0)
+    assert events[0]["reason"] == "audit_vote_phase_rpc_unavailable"
+    assert chain.commits == []
+    assert chain.reveals == []
+
+
+def test_voter_records_coverage_warning_for_missing_committee():
+    chain = _FakeChain(committee=[])
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+    )
+
+    events = voter.run_once(0)
+    assert events[0]["reason"] == "audit_committee_unavailable"
+    assert chain.commits == []
 
 
 def test_voter_ignores_audits_it_was_not_sampled_onto():
@@ -178,6 +409,10 @@ def test_audit_key_matches_the_documented_domain():
     assert key != audit_key(7, b"\x02" * 32, 3, 2)
     assert key != audit_key(7, b"\x01" * 32, 4, 2)
     assert key != audit_key(7, b"\x01" * 32, 3, 3)
+    assert (
+        challenge_key(key).hex()
+        == "396f1cc3febca140a355038213b8b0078fd942643f885453e1c6dcc56437deea"
+    )
 
 
 def test_vote_commitment_binds_every_field():
@@ -223,7 +458,6 @@ class _Auditor:
     def audit(self, **kwargs):
         self.calls.append(kwargs)
 
-        from flchain_fl.transcript_audit import AuditVerdict
         from types import SimpleNamespace
 
         steps = kwargs.get("steps")
@@ -257,6 +491,176 @@ class _StepChain(_FakeChain):
         return self.steps
 
 
+class _ChallengeChain(_StepChain):
+    def __init__(self):
+        super().__init__([1, 2, 3], committee=["5Verifier"])
+        self.pending = []
+        self.challenge_work = [{"worker": "w1", "epoch": 1, "shard_index": 0}]
+        self.challenge_commits: list[tuple] = []
+        self.challenge_reveals: list[tuple] = []
+        self.committee_keys: list[bytes] = []
+        self.attempt = 1
+
+    def list_open_audit_challenges(self, task_id):
+        assert task_id == 0
+        return list(self.challenge_work)
+
+    def account_pubkey(self, account):
+        if account == "5Verifier":
+            return ME
+        return super().account_pubkey(account)
+
+    def audit_committee(self, key):
+        self.committee_keys.append(bytes(key))
+        return list(self.committee)
+
+    def audit_challenge_attempt(self, key):
+        return self.attempt
+
+    def commit_audit_challenge_vote(self, *args):
+        self.challenge_commits.append(args)
+
+    def reveal_audit_challenge_vote(self, *args):
+        self.challenge_reveals.append(args)
+
+
+class _ReopenedChallengeChain(_ChallengeChain):
+    """Models an inconclusive close/reopen that cleared the old commit map."""
+
+    missing_commit_error: str | None = None
+
+    def reveal_audit_challenge_vote(self, *args):
+        if self.missing_commit_error is not None:
+            message = self.missing_commit_error
+            self.missing_commit_error = None
+            raise RuntimeError(message)
+        super().reveal_audit_challenge_vote(*args)
+
+
+def test_voter_enumerates_and_uses_public_challenge_vote_calls(tmp_path):
+    chain = _ChallengeChain()
+    state = str(tmp_path / "challenge-votes.json")
+    voter = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+        state_path=state,
+        grace_blocks=0,
+    )
+
+    events = voter.run_once(0)
+    base = audit_key(0, chain.account_pubkey("w1"), 1, 0)
+    scoped = challenge_key(base)
+    assert chain.committee_keys == [scoped]
+    assert events[0]["challenge"] is True
+    assert len(chain.challenge_commits) == 1
+    assert chain.commits == []
+    commitment = chain.challenge_commits[0][-1]
+
+    chain.block = chain.commit_deadline
+    resumed = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=True),
+        state_path=state,
+    )
+    events = resumed.run_once(0)
+    assert events[0]["event"] == "audit_vote_revealed"
+    assert events[0]["challenge"] is True
+    assert len(chain.challenge_reveals) == 1
+    (_task, _worker, _epoch, _shard, passed, score, evidence, nonce) = (
+        chain.challenge_reveals[0]
+    )
+    assert vote_commitment(ME, scoped, 0, passed, score, evidence, nonce) == commitment
+    assert chain.reveals == []
+
+
+def test_reopened_challenge_recommits_in_new_commit_phase_with_fresh_nonce(tmp_path):
+    chain = _ReopenedChallengeChain()
+    state = str(tmp_path / "reopened-challenge-votes.json")
+    first = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=False),
+        state_path=state,
+        grace_blocks=0,
+    )
+    first.run_once(0)
+    base = audit_key(0, chain.account_pubkey("w1"), 1, 0)
+    scoped_hex = challenge_key(base).hex()
+    original = first._pending[scoped_hex]
+    original_nonce = original.nonce
+    original_commitment = chain.challenge_commits[-1][-1]
+
+    # The first challenge closed inconclusively while this process was down,
+    # clearing the on-chain commit. The attempt counter lets the restart detect
+    # the reuse of the challenge key while the NEW commit phase is still open.
+    chain.attempt = 2
+    restarted = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=False),
+        state_path=state,
+        grace_blocks=0,
+    )
+    events = restarted.run_once(0)
+    assert events[0]["event"] == "audit_vote_committed"
+    reset = restarted._pending[scoped_hex]
+    assert reset.committed is True
+    assert reset.challenge_attempt == 2
+    assert reset.nonce != original_nonce
+    assert reset.passed is original.passed
+    assert reset.audit_score_bps == original.audit_score_bps
+    assert reset.evidence_hash == original.evidence_hash
+
+    replacement_commitment = chain.challenge_commits[-1][-1]
+    assert replacement_commitment != original_commitment
+
+    # A second process restart proves the replacement was fsync-persisted. It
+    # remains secret through the rest of commit phase and reveals only after
+    # the chain crosses commit_deadline.
+    deferred = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=False),
+        state_path=state,
+        grace_blocks=0,
+    )
+    assert deferred._pending[scoped_hex].nonce == reset.nonce
+    events = deferred.run_once(0)
+    assert events[0]["event"] == "audit_vote_reveal_deferred"
+
+    chain.block = chain.commit_deadline
+    revealer = AuditCommitteeVoter(
+        chain,
+        account_pubkey=ME,
+        reveal_store=_Store(present=True),
+        auditor=_Auditor(passed=False),
+        state_path=state,
+        grace_blocks=0,
+    )
+    events = revealer.run_once(0)
+    assert events[0]["event"] == "audit_vote_revealed"
+    (_task, _worker, _epoch, _shard, passed, score, evidence, nonce) = (
+        chain.challenge_reveals[-1]
+    )
+    assert vote_commitment(
+        ME,
+        bytes.fromhex(scoped_hex),
+        0,
+        passed,
+        score,
+        evidence,
+        nonce,
+    ) == replacement_commitment
+    assert scoped_hex not in revealer._pending
+
+
 def test_voter_votes_the_auditors_verdict_and_commits_its_evidence():
     chain = _StepChain([1, 2, 3], committee=[ME.hex()], deadline=100, block=1)
     auditor = _Auditor(passed=False)
@@ -276,6 +680,7 @@ def test_voter_votes_the_auditors_verdict_and_commits_its_evidence():
     assert len(chain.commits) == 1
 
     # And the commitment binds the FAIL verdict plus the evidence hash.
+    chain.block = chain.commit_deadline
     voter.run_once(0)
     (_t, _w, _e, _s, passed, score, evidence, nonce) = chain.reveals[0]
     assert passed is False and score == 10_000
@@ -310,8 +715,6 @@ def test_inconclusive_audit_abstains_instead_of_committing_fail():
     # FL-002: infrastructure failure is not worker FAIL. The tri-state
     # auditor returns INCONCLUSIVE and the voter must abstain without writing
     # a commit/reveal pair.
-    from flchain_fl.transcript_audit import AuditVerdict
-
     class _InconclusiveAuditor(_Auditor):
         def audit(self, **kwargs):
             super().audit(**kwargs)
@@ -339,6 +742,173 @@ def test_inconclusive_audit_abstains_instead_of_committing_fail():
     assert chain.reveals == []
 
 
+class _ComponentEvaluator:
+    def __init__(self, verdict):
+        self.verdict = verdict
+
+    def evaluate(self, **kwargs):
+        del kwargs
+        evidence = b"\x07" * 32 if self.verdict is AuditVerdict.FAIL else None
+        return (
+            self.verdict is AuditVerdict.PASS,
+            10_000 if self.verdict is AuditVerdict.PASS else 0,
+            evidence,
+            self.verdict,
+            0,
+        )
+
+
+class _ComponentAuditor(_Auditor):
+    def __init__(self, verdict):
+        super().__init__(passed=verdict is AuditVerdict.PASS)
+        self.verdict = verdict
+
+    def audit(self, **kwargs):
+        from types import SimpleNamespace
+
+        self.calls.append(kwargs)
+        expected = len(kwargs.get("steps") or [])
+        return SimpleNamespace(
+            passed=self.verdict is AuditVerdict.PASS,
+            score_bps=10_000 if self.verdict is AuditVerdict.PASS else 0,
+            evidence=b"\x08" * 32 if self.verdict is AuditVerdict.FAIL else None,
+            policy_id=0,
+            expected_steps=expected,
+            steps_checked=expected,
+            steps_reexecuted=expected,
+            verdict=self.verdict,
+        )
+
+
+def test_dp_and_pott_outcomes_are_conjoined_with_fail_dominating_uncertainty():
+    cases = (
+        (AuditVerdict.PASS, AuditVerdict.PASS, AuditVerdict.PASS),
+        (AuditVerdict.FAIL, AuditVerdict.PASS, AuditVerdict.FAIL),
+        (AuditVerdict.PASS, AuditVerdict.FAIL, AuditVerdict.FAIL),
+        (AuditVerdict.INCONCLUSIVE, AuditVerdict.PASS, AuditVerdict.INCONCLUSIVE),
+        (AuditVerdict.PASS, AuditVerdict.INCONCLUSIVE, AuditVerdict.INCONCLUSIVE),
+        # A definite violation remains actionable even if the other component
+        # cannot be evaluated; uncertainty must not erase cryptographic proof.
+        (AuditVerdict.FAIL, AuditVerdict.INCONCLUSIVE, AuditVerdict.FAIL),
+    )
+    chain = _StepChain([1, 2, 3], committee=[ME.hex()])
+    for dp_verdict, pott_verdict, expected in cases:
+        voter = AuditCommitteeVoter(
+            chain,
+            account_pubkey=ME,
+            evaluator=_ComponentEvaluator(dp_verdict),
+            auditor=_ComponentAuditor(pott_verdict),
+        )
+        outcome = voter._evaluate("w1", 0, 1, 0, {"transcript": {}})
+        assert outcome[3] is expected
+        assert outcome[0] is (expected is AuditVerdict.PASS)
+        if expected is AuditVerdict.FAIL:
+            assert outcome[2] is not None
+
+
+class _DpChain(_StepChain):
+    def __init__(self, commitment, *, beacon_ok=True, vrf_ok=True):
+        super().__init__([1, 2, 3], committee=[ME.hex()])
+        self.commitment = commitment
+        self.beacon_ok = beacon_ok
+        self.vrf_ok = vrf_ok
+
+    def list_commitments(self, task_id):
+        assert task_id == 0
+        return [dict(self.commitment)]
+
+    def validate_dp_noise_beacon(self, worker, block, block_hash, submitted_at):
+        assert worker == "w1"
+        assert block == 5 and submitted_at == 10
+        assert len(block_hash) == 32
+        return self.beacon_ok
+
+    def verify_dp_vrf(self, worker, **kwargs):
+        assert worker == "w1"
+        assert kwargs["task_id"] == 0
+        return self.vrf_ok
+
+
+def _dp_fixture():
+    from flchain_fl.dp import derive_dp_noise_seed
+    from flchain_fl.settlement import AuditReveal
+    from flchain_fl.vss_prover import DpPolicy, _dp_noise_commitment, quantize_dp_sigma
+
+    local_entropy = b"\x11" * 32
+    chain_beacon = b"\x22" * 32
+    sigma = 1.25
+    policy = DpPolicy(
+        sample_rate_milli=1_000,
+        clip_norm_quantized=1_000_000,
+        accountant_id=1,
+    )
+    seed = derive_dp_noise_seed(
+        local_entropy,
+        chain_beacon,
+        task_id=0,
+        epoch=1,
+        shard_index=0,
+    )
+    reveal = AuditReveal(
+        dp_noise_seed=seed,
+        dp_sigma=sigma,
+        local_entropy=local_entropy,
+        chain_beacon=chain_beacon,
+        beacon_block=5,
+        dp_vrf_pre_output=b"\x33" * 32,
+        dp_vrf_proof=b"\x44" * 64,
+    )
+    commitment = {
+        "worker": "w1",
+        "epoch": 1,
+        "shard_index": 0,
+        "submitted_at": 10,
+        # substrate-interface commonly decodes H256 values with a 0x prefix.
+        "dp_noise_commitment": "0x" + _dp_noise_commitment(seed, sigma, policy),
+        "dp_sigma_quantized": quantize_dp_sigma(sigma),
+        "dp_policy": policy,
+    }
+    return commitment, reveal
+
+
+def test_dp_envelope_evaluator_opens_beacon_vrf_and_noise_commitment():
+    commitment, reveal = _dp_fixture()
+    evaluator = DpEnvelopeEvaluator(_DpChain(commitment))
+    outcome = evaluator.evaluate(
+        worker="w1", task_id=0, epoch=1, shard_index=0, reveal=reveal
+    )
+    assert outcome[:2] == (True, 10_000)
+    assert outcome[3] is AuditVerdict.PASS
+
+    # The same signed envelope cannot claim a different sigma than the value
+    # pre-committed on chain.
+    from dataclasses import replace
+
+    reveal = replace(reveal, dp_sigma=0.25)
+    outcome = evaluator.evaluate(
+        worker="w1", task_id=0, epoch=1, shard_index=0, reveal=reveal
+    )
+    assert outcome[3] is AuditVerdict.FAIL
+    assert outcome[2] is not None
+
+
+def test_dp_envelope_evaluator_distinguishes_violation_from_verifier_outage():
+    commitment, reveal = _dp_fixture()
+    invalid = DpEnvelopeEvaluator(_DpChain(commitment, vrf_ok=False)).evaluate(
+        worker="w1", task_id=0, epoch=1, shard_index=0, reveal=reveal
+    )
+    assert invalid[3] is AuditVerdict.FAIL
+
+    class _UnavailableVrfChain(_DpChain):
+        def verify_dp_vrf(self, worker, **kwargs):
+            raise ConnectionError("VRF backend unavailable")
+
+    unavailable = DpEnvelopeEvaluator(_UnavailableVrfChain(commitment)).evaluate(
+        worker="w1", task_id=0, epoch=1, shard_index=0, reveal=reveal
+    )
+    assert unavailable[3] is AuditVerdict.INCONCLUSIVE
+
+
 def test_legacy_pending_vote_defaults_to_committed():
     # Records persisted by the previous version have no `committed` field
     # and were written only after commit_audit_vote succeeded. Defaulting
@@ -355,11 +925,17 @@ def test_legacy_pending_vote_defaults_to_committed():
         "nonce": "aa" * 32,
         "committed_at": 42,
     }
-    assert PendingVote.from_json(payload).committed is True
+    restored = PendingVote.from_json(payload)
+    assert restored.committed is True
+    assert restored.commit_may_be_on_chain is False
     payload["committed"] = False
-    assert PendingVote.from_json(payload).committed is False
+    restored = PendingVote.from_json(payload)
+    assert restored.committed is False
+    assert restored.commit_may_be_on_chain is True
     payload["committed"] = True
-    assert PendingVote.from_json(payload).committed is True
+    restored = PendingVote.from_json(payload)
+    assert restored.committed is True
+    assert restored.commit_may_be_on_chain is False
 
 
 def test_closed_audit_commit_is_not_marked_committed():

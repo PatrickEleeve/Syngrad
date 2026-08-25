@@ -7,15 +7,23 @@ architecture, component interactions, and design decisions.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `32` |
-| FL protocol version | `2` |
+| Runtime `spec_version` | `33` |
+| FL protocol version | `3` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
+| Audited PoTT steps per round | `3` |
+| Base audit committee size | `7` |
+| Minimum eligible audit verifiers | `7` |
+| Audit commit phase (blocks) | `100` |
+| Audit vote total window (blocks) | `200` |
+| Audit outcomes | `PASS, FAIL, INCONCLUSIVE` |
+| `INCONCLUSIVE` reward policy | `withhold-task-no-slash` |
+| `retry_audit_committee` call index | `18` |
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
 | Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
 | Protobuf package | `flchain.v1` |
-| Python min supported runtime spec | `21` |
+| Python min supported runtime spec | `33` |
 | PoTT required in production | `True` |
 | Default audit policy configured in production | `True` |
 | Unattested finalize allowed in production | `False` |
@@ -44,7 +52,8 @@ architecture, component interactions, and design decisions.
 │  GPU workers · CPU workers · Edge devices · Storage     │
 ├─────────────────────────────────────────────────────────┤
 │  Layer 0: Private Data Silos                            │
-│  Hospitals · Banks · IoT · Enterprises (data in-situ)   │
+│  Data stays local except bounded records disclosed by   │
+│  selected T1 audits to their verifier committee         │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -157,7 +166,7 @@ TaskRegistry pallet                    (on-chain)
     ▼
 Worker daemon                          (off-chain Python)
     │  1. Pull shard weights from IPFS (model_cid)
-    │  2. Train k steps with DP-SGD on local data
+    │  2. Train k steps; per-sample DP-SGD is optional, not chain-enforced
     │  3. Quantize gradient norm: S = int(‖∇‖ * 2^bits)
     │  4. Lift: S_lifted = S + u * p_0
     │  5. Commit: C_S = g^S_lifted · h^r mod N
@@ -169,17 +178,24 @@ FL-PoW pallet                          (on-chain NIZK verification)
     │  Phase 1: structural checks (model hash, num_steps)
     │  Phase 2: verify π_range via Boudot sub-proofs
     │  Phase 3: verify π_mod via Σ-protocol equation
-    │  Phase 4: VRF audit selection (25% in the current production manifest)
+    │  Phase 4: delayed VRF audit selection (25% in the current manifest)
     │  Phase 5: statistical anomaly check (norm deviation)
     │  → store in VerifiedCommitments[task_id]
+    │  If selected: retain reward escrow; worker publishes an authenticated
+    │  reveal; an exact 7/7 eligible committee votes in separate commit/reveal
+    │  phases. PASS/FAIL is provisional through the challenge window;
+    │  missing/unverifiable input is INCONCLUSIVE and withholds only that task
+    │  contribution without worker FAIL/slash. Call 18 retries a missing draw.
     ▼
 SecureAggregator                       (off-chain Python gRPC server)
     │  Collect masked inputs from surviving workers (≥ ⌈2n/3⌉)
-    │  Unmask dropped workers via threshold shares
+    │  Apply the profile's configured masking/dropout path
     │  Σ masked_inputs → Σ g_i (masks cancel)
-    │  Upload new checkpoint to IPFS → new_cid
+    │  Publish the checkpoint through the configured DA backend
     ▼
 Rewards pallet                         (on-chain)
+    │  Wait until delayed selection and every provisional/challenge audit is
+    │  terminal; unresolved workers remain escrowed behind a bounded cursor
     │  ContributionWeight (Shapley-style approximation, permutation sampling)
     │  × audit pass rate × reliability × clipped loss delta (spec 14)
     │  R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
@@ -213,7 +229,9 @@ Two tracks run asynchronously and synchronise at **epoch** boundaries.
 - **Cycle**: one round per epoch (~10 min = 200 DPoS blocks)
 - **Work**: `k` local SGD steps (adaptive, targeting 30 s/round)
 - **Proof**: VSS integer commitment + Σ-protocol NIZKs (on-chain verified)
-- **Purpose**: cryptographic proof of useful compute contribution
+- **Purpose**: bind the submitted scalar/vector evidence and probabilistically
+  check useful work by re-executing every selected step. This is an `m`-of-`k`
+  spot check, not a cryptographic proof that all claimed training ran.
 
 ### Why Hybrid?
 
@@ -277,15 +295,14 @@ For a full 21-delegate DPoS testnet, run multiple node instances with `--bob`, `
 etc. and connect them via `--bootnodes`.  The `local_testnet.sh` script handles this for
 up to 4 validators.
 
-### Production Checklist
+### Production launch gates
 
-- [ ] Replace demo RSA parameters with distributed key generation (Boneh-Franklin MPC)
-- [ ] Configure IPFS nodes with adequate pinning/storage
-- [ ] Set `target_epsilon` and `noise_multiplier` per privacy budget policy
-- [ ] Enable Prometheus scraping (`--prometheus-external`)
-- [ ] Set `--max-runtime-instances` and `--wasm-execution Compiled` for throughput
-- [ ] Use a dedicated keystore (not `--alice` dev key)
-- [ ] Review `AUDIT_PROBABILITY` and `SLASH_FRACTION` for economic parameters
+The authoritative checklist is `docs/PRODUCTION_READINESS.md`. In particular,
+launch still requires an independently reviewed RSA ceremony, held-out fleet
+calibration bound into genesis, target-hardware runtime weights and a real Linux
+WASM build, authenticated/confidential remote reveal DA, dedicated keys and
+governance, plus multi-host WAN/finality/failure-injection soak evidence.
+Completing a single-host Compose rehearsal does not satisfy those gates.
 
 ---
 

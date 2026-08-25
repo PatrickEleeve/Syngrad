@@ -3,7 +3,7 @@
 # Every machine runs this same file with the per-host .env produced by
 # scripts/gen_deployment.py (which also writes ./node.key next to it).
 # Roles are selected by COMPOSE_PROFILES in the .env: the validator node
-# always runs; "aggregator" and "worker" are opt-in profiles.
+# always runs; "aggregator", "worker", and "verifier" are opt-in profiles.
 #
 # Usage on each machine (from the directory holding .env + node.key):
 #   docker compose -f <repo>/docker/docker-compose.host.yml --env-file .env up -d
@@ -76,7 +76,9 @@ services:
       - "${FLCHAIN_NODE_PROMETHEUS_BIND_HOST:-127.0.0.1}:${FLCHAIN_NODE_PROMETHEUS_PORT:-9615}:${FLCHAIN_NODE_PROMETHEUS_PORT:-9615}"
     volumes:
       - node-data:/data
-      - ./node.key:/keys/node.key:ro
+      # Always pass an absolute path from the host bundle. Relative bind paths
+      # resolve beside the Compose file, not beside --env-file.
+      - ${FLCHAIN_NODE_KEY_HOST_PATH:?set absolute path to this host's node.key}:/keys/node.key:ro
     healthcheck:
       test:
         [
@@ -102,17 +104,26 @@ services:
     environment:
       AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
       AGGREGATOR_PORT: ${FLCHAIN_AGGREGATOR_PORT:-8080}
-      AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:?generated .env required}
+      # Do not use :? here: Compose interpolates disabled profile services.
+      # The generated devnet env and the production preflight/role overlay
+      # require this value whenever the aggregator role is actually enabled.
+      AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:-}
       AGGREGATOR_V2_ROUND_DEADLINE_SECONDS: ${AGGREGATOR_V2_ROUND_DEADLINE_SECONDS:-120}
+      CHECKPOINT_PATH: /var/lib/flchain-checkpoints
+      AGGREGATOR_STATE_FILE: /var/lib/flchain-checkpoints/v2_global_model.json
+      FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
       # Cross-machine gRPC without TLS: acceptable ONLY on a private,
       # firewalled devnet segment. Configure TLS_CERT_PATH/TLS_KEY_PATH and
       # drop this before any non-private deployment.
-      FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-1}
+      FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-0}
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-devnet}
       HOME: /tmp/flchain
       XDG_CACHE_HOME: /tmp/.cache
     tmpfs:
       - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
+    volumes:
+      - checkpoint-data:/var/lib/flchain-checkpoints
+      - ops-report-data:/var/lib/flchain-ops
     ports:
       - "${FLCHAIN_AGGREGATOR_BIND_HOST:-0.0.0.0}:${FLCHAIN_AGGREGATOR_PORT:-8080}:8080"
     depends_on:
@@ -149,6 +160,7 @@ services:
       args:
         <<: *common-build-args
         PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+        PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
     read_only: true
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-devnet}
@@ -156,18 +168,30 @@ services:
       # Workers talk to their own host's node over the compose network.
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
       CHAIN_SIGNER_URI: ${CHAIN_SIGNER_URI:-//Alice}
-      CHAIN_SUDO_URI: ${CHAIN_SUDO_URI:-//Alice}
-      CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-1}
-      FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-1}
-      AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:?generated .env required}
+      CHAIN_SUDO_URI: ${CHAIN_SUDO_URI:-}
+      CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-0}
+      FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-0}
+      # Disabled profiles are still interpolated by Compose; role-aware
+      # validation rejects an empty value when this worker is enabled.
+      AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:-}
       # The aggregator host's address, from gen_deployment.py.
-      AGGREGATOR_URL: ${AGGREGATOR_URL:?generated .env required}
+      AGGREGATOR_URL: ${AGGREGATOR_URL:-}
       TASK_ID: ${TASK_ID:-0}
       USE_RUST_VSS: ${USE_RUST_VSS:-1}
       WORKER_ID: ${WORKER_ID:-worker-host}
       WORKER_MODEL: ${WORKER_MODEL:-demo}
       MNIST_DATA_DIR: ${MNIST_DATA_DIR:-}
       LOCAL_STEPS: ${LOCAL_STEPS:-50}
+      BATCH_SIZE: ${BATCH_SIZE:-8}
+      MAX_GRADIENT_NORM: ${MAX_GRADIENT_NORM:-10.0}
+      OMP_NUM_THREADS: ${OMP_NUM_THREADS:-1}
+      MKL_NUM_THREADS: ${MKL_NUM_THREADS:-1}
+      OPENBLAS_NUM_THREADS: ${OPENBLAS_NUM_THREADS:-1}
+      FLCHAIN_POTT: ${FLCHAIN_POTT:-0}
+      FLCHAIN_POTT_DIR: /var/lib/flchain/pott
+      FLCHAIN_DP_STATE_FILE: /var/lib/flchain/dp-accountant.json
+      FLCHAIN_VRF_SEED_FILE: /var/lib/flchain/vrf-seed.bin
+      FLCHAIN_DP_AUDIT_REVEAL_DIR: /var/lib/flchain-audit/reveals
       MAX_ROUNDS: ${MAX_ROUNDS:-0}
       ROUND_INTERVAL_SECONDS: ${ROUND_INTERVAL_SECONDS:-5}
       HOME: /tmp/flchain
@@ -184,6 +208,89 @@ services:
     security_opt:
       - no-new-privileges:true
     logging: *common-logging
+    volumes:
+      - worker-data:/var/lib/flchain
+      # The default is host-local and is therefore sufficient only for a
+      # co-located worker/verifier. For cross-machine audits, set
+      # FLCHAIN_AUDIT_REVEAL_VOLUME on every host to the same pre-mounted,
+      # access-controlled POSIX filesystem. A future DA transport can replace
+      # that operational bridge without changing this mailbox path.
+      - "${FLCHAIN_AUDIT_REVEAL_VOLUME:-audit-reveal-data}:/var/lib/flchain-audit"
+
+  verifier:
+    profiles: ["verifier"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
+    mem_limit: ${FLCHAIN_VERIFIER_MEM_LIMIT:-512m}
+    cpus: ${FLCHAIN_VERIFIER_CPUS:-0.5}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+      args:
+        <<: *common-build-args
+        PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+        PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
+    read_only: true
+    environment:
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-devnet}
+      CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
+      # Generated verifier bundles always set VERIFIER_SIGNER_URI explicitly.
+      # The fallback keeps `docker compose config` usable for hosts whose
+      # verifier profile is disabled; production still rejects dev keys.
+      CHAIN_SIGNER_URI: ${VERIFIER_SIGNER_URI:-${CHAIN_SIGNER_URI:-//Alice}}
+      CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-0}
+      TASK_ID: ${TASK_ID:-0}
+      VERIFIER_TASK_IDS: ${VERIFIER_TASK_IDS:-}
+      VERIFIER_SHARDS: ${VERIFIER_SHARDS:-0}
+      VERIFIER_INTERVAL_SECONDS: ${VERIFIER_INTERVAL_SECONDS:-15}
+      VERIFIER_DA_BACKEND: ${VERIFIER_DA_BACKEND:-}
+      VERIFIER_DA_URL: ${VERIFIER_DA_URL:-}
+      VERIFIER_DA_DIR: ${VERIFIER_DA_DIR:-}
+      VERIFIER_EVAL_MODEL: ${VERIFIER_EVAL_MODEL:-}
+      VERIFIER_EVAL_BATCH_SIZE: ${VERIFIER_EVAL_BATCH_SIZE:-8}
+      MAX_GRADIENT_NORM: ${MAX_GRADIENT_NORM:-10.0}
+      OMP_NUM_THREADS: ${OMP_NUM_THREADS:-1}
+      MKL_NUM_THREADS: ${MKL_NUM_THREADS:-1}
+      OPENBLAS_NUM_THREADS: ${OPENBLAS_NUM_THREADS:-1}
+      VERIFIER_EVAL_SEED: ${VERIFIER_EVAL_SEED:-1337}
+      VERIFIER_EVAL_SAMPLES: ${VERIFIER_EVAL_SAMPLES:-256}
+      VERIFIER_POTT: ${VERIFIER_POTT:-0}
+      VERIFIER_POTT_EPSILON: ${VERIFIER_POTT_EPSILON:-}
+      VERIFIER_AUDIT_GRACE_BLOCKS: ${VERIFIER_AUDIT_GRACE_BLOCKS:-20}
+      FLCHAIN_DP_AUDIT_REVEAL_DIR: /var/lib/flchain-audit/reveals
+      FLCHAIN_AUDIT_VOTE_STATE: /var/lib/flchain-votes/audit-votes.json
+      FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
+      PYTHONPATH: /app/fl
+      HOME: /tmp/flchain
+      XDG_CACHE_HOME: /tmp/.cache
+    volumes:
+      - verifier-vote-data:/var/lib/flchain-votes
+      - ops-report-data:/var/lib/flchain-ops
+      # This must resolve to the same mailbox as every potentially audited
+      # worker. A missing/unreachable remote reveal is INCONCLUSIVE and this
+      # verifier must abstain; it is never evidence of worker failure.
+      - "${FLCHAIN_AUDIT_REVEAL_VOLUME:-audit-reveal-data}:/var/lib/flchain-audit:ro"
+    entrypoint: ["python", "/app/scripts/verifier_loop.py"]
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
+    depends_on:
+      node:
+        condition: service_healthy
+    pids_limit: ${FLCHAIN_PYTHON_PIDS_LIMIT:-256}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *common-logging
 
 volumes:
   node-data:
+  worker-data:
+  checkpoint-data:
+  verifier-vote-data:
+  ops-report-data:
+  # Host-local by default. Production multi-host PoTT must override the
+  # service mount with FLCHAIN_AUDIT_REVEAL_VOLUME pointing at a controlled
+  # shared POSIX mount until the remote DA reveal transport exists.
+  audit-reveal-data:

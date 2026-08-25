@@ -321,14 +321,13 @@ pub struct ShardAssignmentData<AccountId> {
 // NOTE(M2): `RoundRecordData` migrated to the flchain-aggregation pallet
 // (superseded by `AggregateProposalData` inside the round state machine).
 
-/// A dataset commitment that has been superseded but is retained so an audit
-/// of a round that ran under it can still resolve its `data_root`
-/// (docs/FLPOW_SECURITY.md S2, check 0).
+/// A legacy dataset commitment retained by a pre-spec-33 replacement.
 ///
-/// Retention depth is deliberately ONE. A worker that re-commits twice inside
-/// the audit horizon loses the ability to answer an audit of the oldest
-/// round — which fails *its own* audit. That is self-punishing, not
-/// exploitable, so paying for an unbounded history buys nothing.
+/// Spec 33 makes a `(task, worker)` dataset commitment immutable for the task
+/// lifetime because an unavailable historical root is `INCONCLUSIVE`, not
+/// worker `FAIL`; allowing another replacement would otherwise let a worker
+/// erase the evidence needed by an open audit or fraud challenge. The type and
+/// trailing `previous` field remain decodable for existing state.
 #[derive(
     Clone,
     Copy,
@@ -379,7 +378,8 @@ pub struct DatasetCommitmentData<BlockNumber> {
     /// of the call).
     pub effective_from_epoch: u32,
     pub committed_at: BlockNumber,
-    /// The entry this one replaced, retained for in-flight audits.
+    /// A pre-spec-33 entry this one replaced. New commitments never populate
+    /// this field; it remains in the SCALE layout for compatibility.
     pub previous: Option<SupersededDatasetCommitment>,
 }
 

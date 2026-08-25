@@ -39,7 +39,7 @@ A critical consequence of the VSS layer is that it \emph{decouples input validit
 This paper makes the following contributions:
 
 \begin{enumerate}
-    \item We design \flchain{}, a hybrid FL-PoW + DPoS blockchain that transforms mining compute into productive Federated Learning training, targeting distributed pre-training of large language models (7B--70B parameters).
+    \item We design \flchain{}, an Aura/GRANDPA blockchain over DPoS-elected authorities with a separate FL-PoW contribution-verification protocol. Large-model distributed pre-training remains a design target, not a demonstrated production profile.
 
     \item We introduce a VSS-based verification layer using Integer Commitments over $\QRN{}$ with two NIZK relations ($\Rrange{}$ via Boudot square decomposition~\cite{boudot2000range} and $\Rmod{}$ via shifted-base $\Sigma$-protocols) that verifies gradient validity on-chain without trusted setup, at 25$\times$ lower proving cost than zk-SNARK alternatives.
 
@@ -50,4 +50,4 @@ This paper makes the following contributions:
 
 \subsection{Paper Organization}
 
-Section~\ref{sec:architecture} presents the five-layer system architecture. Section~\ref{sec:consensus} details the hybrid FL-PoW + DPoS consensus protocol, including the epoch lifecycle and adaptive difficulty. Section~\ref{sec:privacy} formally specifies the VSS-based privacy stack. Section~\ref{sec:incentives} describes the token economics and incentive design. Section~\ref{sec:evaluation} provides benchmark results and analysis. Section~\ref{sec:conclusion} discusses limitations and future work.
+Section~\ref{sec:architecture} presents the five-layer system architecture. Section~\ref{sec:consensus} details Aura/GRANDPA consensus and the separate FL contribution-verification lifecycle, including adaptive difficulty. Section~\ref{sec:privacy} formally specifies the VSS-based privacy stack. Section~\ref{sec:incentives} describes the token economics and incentive design. Section~\ref{sec:evaluation} provides benchmark results and analysis. Section~\ref{sec:conclusion} discusses limitations and future work.

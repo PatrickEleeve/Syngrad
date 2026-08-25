@@ -132,6 +132,11 @@ epoch stall at 2298.
 actually settled (check its logs), let it drain the audit backlog and settle the
 gap (~15 min). **Never set START_EPOCH far above or below the live epoch.**
 
+**Current spec-33 follow-up:** the operator now discovers its normal restart
+frontier from task-scoped `Rewards.TaskSettledEpochs`, bounds fee-paying
+settlement batches per tick and defers known unresolved-audit epochs. Keep
+`OPERATOR_START_EPOCH` only as an explicit gap-repair override.
+
 ---
 
 ## 4. The connectivity waiver

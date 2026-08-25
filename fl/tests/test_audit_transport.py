@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
-from pathlib import Path
 import stat
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,17 +14,26 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from flchain_fl.audit_transport import AuditRevealStore
-from flchain_fl.chain_client import InMemoryChainClient, SubstrateRPCClient
+from scripts.auditor_settle_loop import (
+    close_elapsed_audit_challenges,
+    close_elapsed_audit_votes,
+    discover_settlement_frontier,
+    drain_pending_audits,
+    prune_terminal_audit_reveals,
+    validate_audit_transport_config,
+)
+
+from flchain_fl import audit_transport
+from flchain_fl.audit_transport import AuditRevealStore, AuditRevealStoreError
+from flchain_fl.chain_client import (
+    AuditPruneSnapshot,
+    InMemoryChainClient,
+    SubstrateRPCClient,
+)
 from flchain_fl.dp import derive_dp_noise_seed
 from flchain_fl.settlement import AuditReveal
 from flchain_fl.vss_prover import DpPolicy, _dp_noise_commitment, quantize_dp_sigma
 from flchain_fl.worker import FLWorker
-from scripts.auditor_settle_loop import (
-    drain_pending_audits,
-    validate_audit_transport_config,
-)
-
 
 TASK_ID = 7
 LOCAL_ENTROPY = b"l" * 32
@@ -75,6 +85,249 @@ def test_store_round_trip_is_atomic_private_and_consuming(tmp_path):
     assert store.consume("alice", TASK_ID, 3, 2) is None
 
 
+def test_authenticated_reveal_detects_transport_tampering(tmp_path):
+    from substrateinterface import Keypair
+
+    worker = Keypair.create_from_uri("//Alice")
+    directory = tmp_path / "signed-reveals"
+    writer = AuditRevealStore(directory, signer=worker.sign, require_auth=True)
+    destination = writer.publish(worker.ss58_address, TASK_ID, 3, 2, _reveal())
+    reader = AuditRevealStore(
+        directory,
+        verifier=lambda account, message, signature: (
+            account == worker.ss58_address and worker.verify(message, signature)
+        ),
+        require_auth=True,
+    )
+    assert reader.peek(worker.ss58_address, TASK_ID, 3, 2) == _reveal()
+
+    payload = json.loads(destination.read_text(encoding="utf-8"))
+    payload["reveal"]["dp_sigma"] = 9.9
+    destination.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(AuditRevealStoreError, match="signature is invalid"):
+        reader.peek(worker.ss58_address, TASK_ID, 3, 2)
+
+
+def test_production_reader_rejects_unsigned_legacy_reveal(tmp_path):
+    directory = tmp_path / "unsigned-reveals"
+    AuditRevealStore(directory).publish("alice", TASK_ID, 3, 2, _reveal())
+    reader = AuditRevealStore(
+        directory,
+        verifier=lambda *_args: True,
+        require_auth=True,
+    )
+    with pytest.raises(AuditRevealStoreError, match="missing worker authentication"):
+        reader.peek("alice", TASK_ID, 3, 2)
+
+
+def test_terminal_delete_does_not_consume_other_keys(tmp_path):
+    store = AuditRevealStore(tmp_path / "cleanup-reveals")
+    store.publish("alice", TASK_ID, 3, 2, _reveal())
+    assert store.delete("alice", TASK_ID, 3, 1) is False
+    assert store.delete("alice", TASK_ID, 3, 2) is True
+    assert store.delete("alice", TASK_ID, 3, 2) is False
+
+
+def test_reader_rejects_resource_amplifying_transcript_tree(tmp_path, monkeypatch):
+    store = AuditRevealStore(tmp_path / "bounded-reveals")
+    path = store.publish(
+        "alice",
+        TASK_ID,
+        3,
+        2,
+        {**vars(_reveal()), "transcript": {"values": list(range(8))}},
+    )
+    monkeypatch.setattr(audit_transport, "_MAX_TRANSPORT_NODES", 6)
+    with pytest.raises(AuditRevealStoreError, match="not valid JSON"):
+        store.peek("alice", TASK_ID, 3, 2)
+    assert path.exists(), "committee reads must remain non-destructive"
+
+
+def test_reader_caps_total_tensor_allocation_before_torch_decode(tmp_path, monkeypatch):
+    store = AuditRevealStore(tmp_path / "tensor-cap-reveals")
+    path = store.publish("alice", TASK_ID, 3, 2, _reveal())
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["reveal"]["transcript"] = {
+        "tensor": {
+            "__flchain_audit_value_v1__": "tensor",
+            "dtype": "torch.float32",
+            "shape": [4],
+            "values": [1.0, 2.0, 3.0, 4.0],
+        }
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(audit_transport, "_MAX_TENSOR_ELEMENTS", 3)
+    with pytest.raises(AuditRevealStoreError, match="not valid JSON"):
+        store.peek("alice", TASK_ID, 3, 2)
+
+
+def test_signed_reader_rejects_large_string_before_json_loads(tmp_path, monkeypatch):
+    """A valid worker signature must not buy an allocation before auth checks."""
+    from substrateinterface import Keypair
+
+    worker = Keypair.create_from_uri("//Alice")
+    directory = tmp_path / "large-signed-string"
+    path = AuditRevealStore(directory, signer=worker.sign).publish(
+        worker.ss58_address, TASK_ID, 3, 2, _reveal()
+    )
+    original_loads = audit_transport.json.loads
+    payload = original_loads(path.read_text(encoding="utf-8"))
+    payload["reveal"]["transcript"] = {"large": "x" * 513}
+    payload.pop("auth")
+    payload["auth"] = {
+        "scheme": "substrate-sr25519",
+        "signature": worker.sign(audit_transport._signature_message(payload)).hex(),
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loads_called = False
+
+    def tracked_loads(*args, **kwargs):
+        nonlocal loads_called
+        loads_called = True
+        return original_loads(*args, **kwargs)
+
+    monkeypatch.setattr(audit_transport, "_MAX_STRING_UTF8_BYTES", 512)
+    monkeypatch.setattr(audit_transport.json, "loads", tracked_loads)
+    reader = AuditRevealStore(
+        directory,
+        verifier=lambda account, message, signature: (
+            account == worker.ss58_address and worker.verify(message, signature)
+        ),
+        require_auth=True,
+    )
+    with pytest.raises(AuditRevealStoreError, match="not valid JSON"):
+        reader.peek(worker.ss58_address, TASK_ID, 3, 2)
+    assert loads_called is False
+
+
+def test_json_prescan_counts_decoded_unicode_utf8_exactly(monkeypatch):
+    # key = 1 byte; EURO SIGN = 3; the surrogate pair decodes to 4.
+    encoded = b'{"x":"\\u20ac\\ud83d\\ude00"}'
+    monkeypatch.setattr(audit_transport, "_MAX_STRING_UTF8_BYTES", 7)
+    monkeypatch.setattr(audit_transport, "_MAX_TOTAL_UTF8_BYTES", 8)
+    audit_transport._validate_json_resource_shape(encoded)
+
+    monkeypatch.setattr(audit_transport, "_MAX_TOTAL_UTF8_BYTES", 7)
+    with pytest.raises(ValueError, match="total UTF-8"):
+        audit_transport._validate_json_resource_shape(encoded)
+
+
+def test_transport_tree_counts_mapping_keys_and_string_values(monkeypatch):
+    tree = {"é": "🙂"}  # 2 key bytes + 4 value bytes.
+    monkeypatch.setattr(audit_transport, "_MAX_STRING_UTF8_BYTES", 4)
+    monkeypatch.setattr(audit_transport, "_MAX_MAPPING_KEY_UTF8_BYTES", 2)
+    monkeypatch.setattr(audit_transport, "_MAX_TOTAL_UTF8_BYTES", 6)
+    audit_transport._validate_transport_tree(tree)
+
+    monkeypatch.setattr(audit_transport, "_MAX_TOTAL_UTF8_BYTES", 5)
+    with pytest.raises(ValueError, match="total UTF-8"):
+        audit_transport._validate_transport_tree(tree)
+    monkeypatch.setattr(audit_transport, "_MAX_TOTAL_UTF8_BYTES", 6)
+    monkeypatch.setattr(audit_transport, "_MAX_MAPPING_KEY_UTF8_BYTES", 1)
+    with pytest.raises(ValueError, match="mapping key"):
+        audit_transport._validate_transport_tree(tree)
+
+
+def test_publish_caps_individual_and_cumulative_string_utf8(tmp_path, monkeypatch):
+    store = AuditRevealStore(tmp_path / "publish-string-budget")
+    monkeypatch.setattr(audit_transport, "_MAX_STRING_UTF8_BYTES", 128)
+    with pytest.raises(AuditRevealStoreError, match="finite JSON values"):
+        store.publish(
+            "alice",
+            TASK_ID,
+            3,
+            2,
+            {**vars(_reveal()), "transcript": {"value": "x" * 129}},
+        )
+
+    monkeypatch.setattr(audit_transport, "_MAX_STRING_UTF8_BYTES", 100)
+    monkeypatch.setattr(audit_transport, "_MAX_TOTAL_UTF8_BYTES", 150)
+    with pytest.raises(ValueError, match="total UTF-8"):
+        audit_transport._encode_transport_value({"first": "x" * 80, "second": "y" * 80})
+    assert not list(store.directory.glob("reveal-*.json"))
+
+
+def test_publish_caps_mapping_keys_and_decoded_byte_values(tmp_path, monkeypatch):
+    store = AuditRevealStore(tmp_path / "publish-byte-budget")
+    monkeypatch.setattr(audit_transport, "_MAX_MAPPING_KEY_UTF8_BYTES", 4)
+    with pytest.raises(AuditRevealStoreError, match="finite JSON values"):
+        store.publish(
+            "alice",
+            TASK_ID,
+            3,
+            2,
+            {**vars(_reveal()), "transcript": {"large": 1}},
+        )
+
+    monkeypatch.setattr(audit_transport, "_MAX_MAPPING_KEY_UTF8_BYTES", 4_096)
+    monkeypatch.setattr(audit_transport, "_MAX_DECODED_BYTES_VALUE", 4)
+    with pytest.raises(AuditRevealStoreError, match="finite JSON values"):
+        store.publish(
+            "alice",
+            TASK_ID,
+            3,
+            2,
+            {**vars(_reveal()), "transcript": {"blob": b"12345"}},
+        )
+
+    monkeypatch.setattr(audit_transport, "_MAX_DECODED_BYTES_VALUE", 4)
+    monkeypatch.setattr(audit_transport, "_MAX_TOTAL_DECODED_BYTES", 6)
+    with pytest.raises(AuditRevealStoreError, match="finite JSON values"):
+        store.publish(
+            "alice",
+            TASK_ID,
+            3,
+            2,
+            {
+                **vars(_reveal()),
+                "transcript": {"a": b"1234", "b": b"5678"},
+            },
+        )
+    assert not list(store.directory.glob("reveal-*.json"))
+
+
+def test_reader_caps_tagged_hex_before_decoding(tmp_path, monkeypatch):
+    store = AuditRevealStore(tmp_path / "read-byte-budget")
+    path = store.publish("alice", TASK_ID, 3, 2, _reveal())
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["reveal"]["transcript"] = {
+        "blob": {
+            "__flchain_audit_value_v1__": "bytes",
+            "hex": "00" * 5,
+        }
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    monkeypatch.setattr(audit_transport, "_MAX_DECODED_BYTES_VALUE", 4)
+
+    def must_not_decode(_value):
+        raise AssertionError("tagged bytes were decoded before budget validation")
+
+    monkeypatch.setattr(audit_transport, "_decode_transport_value", must_not_decode)
+    with pytest.raises(AuditRevealStoreError, match="not valid JSON"):
+        store.peek("alice", TASK_ID, 3, 2)
+
+    payload["reveal"]["transcript"] = {
+        "first": {"__flchain_audit_value_v1__": "bytes", "hex": "00" * 3},
+        "second": {"__flchain_audit_value_v1__": "bytes", "hex": "00" * 3},
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(audit_transport, "_MAX_DECODED_BYTES_VALUE", 3)
+    monkeypatch.setattr(audit_transport, "_MAX_TOTAL_DECODED_BYTES", 5)
+    with pytest.raises(AuditRevealStoreError, match="not valid JSON"):
+        store.peek("alice", TASK_ID, 3, 2)
+
+
+def test_normalize_transcript_does_not_use_json_round_trip(monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("normalization must not serialize the whole transcript")
+
+    monkeypatch.setattr(audit_transport.json, "dumps", forbidden)
+    monkeypatch.setattr(audit_transport.json, "loads", forbidden)
+    assert audit_transport._normalize_transcript({"blob": b"ok"}) == {"blob": b"ok"}
+
+
 class _AuditChain:
     def __init__(self) -> None:
         self.pending = [
@@ -124,9 +377,7 @@ class _AuditChain:
     def list_commitments(self, task_id):
         return list(self.commitments) if int(task_id) == TASK_ID else []
 
-    def validate_dp_noise_beacon(
-        self, worker, block_number, block_hash, submitted_at
-    ):
+    def validate_dp_noise_beacon(self, worker, block_number, block_hash, submitted_at):
         return (
             worker == "alice"
             and block_number == 10
@@ -207,12 +458,440 @@ def test_unverified_bypass_is_explicit_and_forbidden_in_production():
             reveal_directory=str(Path("private-reveals")),
             allow_unverified_audits=True,
         )
-    with pytest.raises(RuntimeError, match="required in production"):
+    # The production operator never reads verdict material, but it does own
+    # the terminal janitor. Omitting the mailbox/queue would retain raw
+    # batches and optimizer state forever.
+    with pytest.raises(RuntimeError, match="required for production cleanup"):
         validate_audit_transport_config(
             deployment_mode="production",
             reveal_directory=None,
             allow_unverified_audits=False,
+            resolve_audits=False,
         )
+    validate_audit_transport_config(
+        deployment_mode="production",
+        reveal_directory=str(Path("private-reveals")),
+        allow_unverified_audits=False,
+        resolve_audits=False,
+        cleanup_state_path=str(Path("audit-cleanup.json")),
+    )
+    with pytest.raises(RuntimeError, match="consumes the shared reveal"):
+        validate_audit_transport_config(
+            deployment_mode="production",
+            reveal_directory=str(Path("private-reveals")),
+            allow_unverified_audits=False,
+            resolve_audits=True,
+        )
+
+
+def test_production_operator_closes_without_consuming_verifier_reveal(tmp_path):
+    class _CommitteeChain:
+        def __init__(self) -> None:
+            self.closed = []
+
+        def get_block_number(self):
+            return 50
+
+        def list_pending_audits(self, task_id):
+            assert task_id == TASK_ID
+            return [{"worker": "alice", "epoch": 3, "shard_index": 2}]
+
+        def account_pubkey(self, worker):
+            assert worker == "alice"
+            return b"a" * 32
+
+        def audit_vote_deadline(self, key):
+            assert len(key) == 32
+            return 40
+
+        def close_audit_vote(self, task_id, worker, epoch, shard_index):
+            self.closed.append((task_id, worker, epoch, shard_index))
+
+    store = AuditRevealStore(tmp_path / "committee-reveals")
+    store.publish("alice", TASK_ID, 3, 2, _reveal())
+    chain = _CommitteeChain()
+
+    assert close_elapsed_audit_votes(chain, task_id=TASK_ID) == (1, 0)
+    assert chain.closed == [(TASK_ID, "alice", 3, 2)]
+    # Both verifier readers can still peek after the operator pass.
+    assert store.peek("alice", TASK_ID, 3, 2) == _reveal()
+    assert store.peek("alice", TASK_ID, 3, 2) == _reveal()
+
+
+def test_operator_retries_missing_committee_without_resolving_worker():
+    class _CommitteeUnavailableChain:
+        def __init__(self) -> None:
+            self.retried = []
+
+        def get_block_number(self):
+            return 50
+
+        def list_pending_audits(self, task_id):
+            assert task_id == TASK_ID
+            return [{"worker": "alice", "epoch": 3, "shard_index": 2}]
+
+        def account_pubkey(self, worker):
+            assert worker == "alice"
+            return b"a" * 32
+
+        def audit_vote_deadline(self, key):
+            assert len(key) == 32
+            return None
+
+        def retry_audit_committee(self, task_id, worker, epoch, shard_index):
+            self.retried.append((task_id, worker, epoch, shard_index))
+
+        def close_audit_vote(self, *_args):
+            raise AssertionError("a missing committee has no vote window to close")
+
+    chain = _CommitteeUnavailableChain()
+
+    assert close_elapsed_audit_votes(chain, task_id=TASK_ID) == (0, 1)
+    assert chain.retried == [(TASK_ID, "alice", 3, 2)]
+
+
+def test_operator_persists_call18_backoff_before_retry(tmp_path):
+    class _CommitteeUnavailableChain:
+        def __init__(self) -> None:
+            self.block = 100
+            self.retried = []
+
+        def get_block_number(self):
+            return self.block
+
+        def list_pending_audits(self, task_id):
+            assert task_id == TASK_ID
+            return [{"worker": "alice", "epoch": 3, "shard_index": 2}]
+
+        def account_pubkey(self, worker):
+            assert worker == "alice"
+            return b"a" * 32
+
+        def audit_vote_deadline(self, key):
+            assert len(key) == 32
+            return None
+
+        def settled_audit_vote(self, key):
+            assert len(key) == 32
+            return None
+
+        def retry_audit_committee(self, task_id, worker, epoch, shard_index):
+            self.retried.append((task_id, worker, epoch, shard_index))
+
+    chain = _CommitteeUnavailableChain()
+    state = tmp_path / "ops" / "audit-cleanup.json"
+
+    assert close_elapsed_audit_votes(
+        chain,
+        task_id=TASK_ID,
+        cleanup_state_path=str(state),
+        retry_backoff_blocks=10,
+    ) == (0, 1)
+    assert len(chain.retried) == 1
+
+    # Same process or a restarted process reads the same durable cooldown.
+    assert close_elapsed_audit_votes(
+        chain,
+        task_id=TASK_ID,
+        cleanup_state_path=str(state),
+        retry_backoff_blocks=10,
+    ) == (0, 1)
+    chain.block = 109
+    assert close_elapsed_audit_votes(
+        chain,
+        task_id=TASK_ID,
+        cleanup_state_path=str(state),
+        retry_backoff_blocks=10,
+    ) == (0, 1)
+    assert len(chain.retried) == 1
+
+    chain.block = 110
+    assert close_elapsed_audit_votes(
+        chain,
+        task_id=TASK_ID,
+        cleanup_state_path=str(state),
+        retry_backoff_blocks=10,
+    ) == (0, 1)
+    assert len(chain.retried) == 2
+
+
+def test_settlement_frontier_resumes_from_task_markers_without_history_replay():
+    class _Chain:
+        def __init__(self, settled_through):
+            self.settled_through = settled_through
+            self.reads = []
+
+        def is_task_epoch_settled(self, task_id, epoch):
+            self.reads.append((task_id, epoch))
+            return epoch <= self.settled_through
+
+    caught_up = _Chain(settled_through=98)
+    assert discover_settlement_frontier(
+        caught_up,
+        task_id=TASK_ID,
+        current_epoch=100,
+        settle_lag=1,
+    ) == 98
+    assert caught_up.reads == [(TASK_ID, 98)]
+
+    backlog = _Chain(settled_through=95)
+    assert discover_settlement_frontier(
+        backlog,
+        task_id=TASK_ID,
+        current_epoch=100,
+        settle_lag=1,
+    ) == 95
+    assert backlog.reads == [
+        (TASK_ID, 98),
+        (TASK_ID, 97),
+        (TASK_ID, 96),
+        (TASK_ID, 95),
+    ]
+    assert discover_settlement_frontier(
+        backlog,
+        task_id=TASK_ID,
+        current_epoch=100,
+        settle_lag=1,
+        configured_start=12,
+    ) == 12
+
+
+def test_operator_retains_reveal_through_challenge_window_then_prunes(tmp_path):
+    class _LifecycleChain:
+        def __init__(self) -> None:
+            self.block = 50
+            self.pending = [{"worker": "alice", "epoch": 3, "shard_index": 2}]
+            self.settled = None
+            self.challenge = False
+            self.pruned = []
+            self.retried = []
+
+        def get_block_number(self):
+            return self.block
+
+        def list_pending_audits(self, task_id):
+            assert task_id == TASK_ID
+            return list(self.pending)
+
+        def account_pubkey(self, worker):
+            assert worker == "alice"
+            return b"a" * 32
+
+        def audit_vote_deadline(self, key):
+            assert len(key) == 32
+            return None if self.settled is not None else 40
+
+        def retry_audit_committee(self, task_id, worker, epoch, shard_index):
+            self.retried.append((task_id, worker, epoch, shard_index))
+
+        def close_audit_vote(self, task_id, worker, epoch, shard_index):
+            assert (task_id, worker, epoch, shard_index) == (TASK_ID, "alice", 3, 2)
+            # A determinate base verdict is provisional: PendingAudits remains
+            # until call 15 applies the sole worker-facing result.
+            self.settled = {"verdict": True, "challenge_deadline": 70}
+
+        def settled_audit_vote(self, key):
+            assert len(key) == 32
+            return self.settled
+
+        def audit_challenge_open(self, key):
+            assert len(key) == 32
+            return self.challenge
+
+        def prune_settled_audit_votes(self, task_id, worker, epoch, shard_index):
+            self.pruned.append((task_id, worker, epoch, shard_index))
+            self.settled = None
+            self.pending = []
+
+    chain = _LifecycleChain()
+    store = AuditRevealStore(tmp_path / "lifecycle-reveals")
+    store.publish("alice", TASK_ID, 3, 2, _reveal())
+    state = tmp_path / "ops" / "audit-cleanup.json"
+
+    assert close_elapsed_audit_votes(
+        chain, task_id=TASK_ID, cleanup_state_path=str(state)
+    ) == (1, 0)
+    assert chain.pending, "a provisional base verdict must remain pending"
+    # Base close removes the live deadline, but the provisional verdict is
+    # still in its challenge window and must never be mistaken for a failed
+    # initial committee draw.
+    assert close_elapsed_audit_votes(chain, task_id=TASK_ID) == (0, 1)
+    assert chain.retried == []
+    assert prune_terminal_audit_reveals(
+        chain, reveal_store=store, cleanup_state_path=str(state)
+    ) == (0, 1)
+    assert store.peek("alice", TASK_ID, 3, 2) == _reveal()
+
+    chain.block = 70
+    chain.challenge = True
+    assert prune_terminal_audit_reveals(
+        chain, reveal_store=store, cleanup_state_path=str(state)
+    ) == (0, 1)
+    chain.challenge = False
+    assert prune_terminal_audit_reveals(
+        chain, reveal_store=store, cleanup_state_path=str(state)
+    ) == (1, 0)
+    assert chain.pruned == [(TASK_ID, "alice", 3, 2)]
+    assert store.peek("alice", TASK_ID, 3, 2) is None
+
+
+def test_operator_registers_cleanup_before_permissionless_external_close(tmp_path):
+    class _ExternalCloseChain:
+        def __init__(self) -> None:
+            self.block = 30
+            self.pending = [{"worker": "alice", "epoch": 3, "shard_index": 2}]
+            self.settled = None
+
+        def get_block_number(self):
+            return self.block
+
+        def list_pending_audits(self, task_id):
+            assert task_id == TASK_ID
+            return list(self.pending)
+
+        def account_pubkey(self, worker):
+            assert worker == "alice"
+            return b"a" * 32
+
+        def audit_vote_deadline(self, key):
+            assert len(key) == 32
+            return 40
+
+        def close_audit_vote(self, *args):
+            raise AssertionError("the local operator must not close before deadline")
+
+        def settled_audit_vote(self, key):
+            assert len(key) == 32
+            return self.settled
+
+        def audit_challenge_open(self, key):
+            assert len(key) == 32
+            return False
+
+        def prune_settled_audit_votes(self, task_id, worker, epoch, shard_index):
+            assert (task_id, worker, epoch, shard_index) == (
+                TASK_ID,
+                "alice",
+                3,
+                2,
+            )
+            self.settled = None
+            self.pending = []
+
+    chain = _ExternalCloseChain()
+    store = AuditRevealStore(tmp_path / "external-close-reveals")
+    store.publish("alice", TASK_ID, 3, 2, _reveal())
+    state = tmp_path / "ops" / "audit-cleanup.json"
+
+    # Merely observing an open pending audit durably registers its reveal.
+    assert close_elapsed_audit_votes(
+        chain, task_id=TASK_ID, cleanup_state_path=str(state)
+    ) == (0, 1)
+
+    # Any account may now close it while this operator is between polls. The
+    # provisional audit remains pending, but the persisted tuple still lets
+    # the janitor prioritize settled state, drive call 15 at the deadline and
+    # delete afterwards.
+    chain.settled = {"verdict": True, "challenge_deadline": 50}
+    chain.block = 41
+    assert prune_terminal_audit_reveals(
+        chain, reveal_store=store, cleanup_state_path=str(state)
+    ) == (0, 1)
+    chain.block = 50
+    assert prune_terminal_audit_reveals(
+        chain, reveal_store=store, cleanup_state_path=str(state)
+    ) == (1, 0)
+    assert store.peek("alice", TASK_ID, 3, 2) is None
+
+
+def test_operator_retains_one_cycle_on_call15_not_found_with_stale_pending(tmp_path):
+    class _RacingChain:
+        def __init__(self) -> None:
+            self.block = 30
+            self.pending = [{"worker": "alice", "epoch": 3, "shard_index": 2}]
+            self.settled = None
+
+        def get_block_number(self):
+            return self.block
+
+        def list_pending_audits(self, task_id):
+            assert task_id == TASK_ID
+            return list(self.pending)
+
+        def account_pubkey(self, worker):
+            assert worker == "alice"
+            return b"a" * 32
+
+        def audit_vote_deadline(self, key):
+            assert len(key) == 32
+            return 40
+
+        def close_audit_vote(self, *_args):
+            raise AssertionError("base vote is still open")
+
+        def settled_audit_vote(self, key):
+            assert len(key) == 32
+            return self.settled
+
+        def audit_challenge_open(self, key):
+            assert len(key) == 32
+            return False
+
+        def prune_settled_audit_votes(self, *_args):
+            raise RuntimeError("AuditNotFound")
+
+    chain = _RacingChain()
+    store = AuditRevealStore(tmp_path / "racing-reveals")
+    store.publish("alice", TASK_ID, 3, 2, _reveal())
+    state = tmp_path / "ops" / "audit-cleanup.json"
+    assert close_elapsed_audit_votes(
+        chain, task_id=TASK_ID, cleanup_state_path=str(state)
+    ) == (0, 1)
+
+    chain.block = 70
+    chain.settled = {"verdict": True, "challenge_deadline": 70}
+    assert prune_terminal_audit_reveals(
+        chain, reveal_store=store, cleanup_state_path=str(state)
+    ) == (0, 1)
+    assert store.peek("alice", TASK_ID, 3, 2) == _reveal()
+
+    # A fresh observation confirms the racing finalizer removed both maps;
+    # only then may the janitor delete the reveal.
+    chain.pending = []
+    chain.settled = None
+    assert prune_terminal_audit_reveals(
+        chain, reveal_store=store, cleanup_state_path=str(state)
+    ) == (1, 0)
+    assert store.peek("alice", TASK_ID, 3, 2) is None
+
+
+def test_operator_closes_elapsed_challenge_work():
+    class _ChallengeChain:
+        def __init__(self):
+            self.block = 50
+            self.closed = []
+
+        def get_block_number(self):
+            return self.block
+
+        def list_open_audit_challenges(self, task_id):
+            assert task_id == TASK_ID
+            return [{"worker": "alice", "epoch": 3, "shard_index": 2}]
+
+        def account_pubkey(self, worker):
+            assert worker == "alice"
+            return b"a" * 32
+
+        def audit_vote_deadline(self, key):
+            assert len(key) == 32
+            return 40
+
+        def close_audit_challenge(self, task_id, worker, epoch, shard_index):
+            self.closed.append((task_id, worker, epoch, shard_index))
+
+    chain = _ChallengeChain()
+    assert close_elapsed_audit_challenges(chain, task_id=TASK_ID) == (1, 0)
+    assert chain.closed == [(TASK_ID, "alice", 3, 2)]
 
 
 class _WorkerAuditChain:
@@ -229,6 +908,16 @@ class _WorkerAuditChain:
     def list_pending_audits(self, task_id):
         assert int(task_id) == TASK_ID
         return list(self.pending)
+
+    def get_audit_prune_snapshot(self, task_id, epoch_workers):
+        assert int(task_id) == TASK_ID
+        del epoch_workers
+        return AuditPruneSnapshot(
+            task_epoch=4,
+            pending_audits=tuple(dict(entry) for entry in self.pending),
+            selection_pending=frozenset(),
+            finalized_block_hash="test-finalized",
+        )
 
 
 def test_worker_publishes_only_its_chain_selected_reveal(tmp_path):
@@ -247,8 +936,9 @@ def test_worker_publishes_only_its_chain_selected_reveal(tmp_path):
 
     store = AuditRevealStore(tmp_path / "reveals")
     assert worker.publish_selected_audit_reveals(store) == 1
-    assert ("5Signer", TASK_ID, 4, 1) not in worker.audit_reveals
+    assert worker.audit_reveals[("5Signer", TASK_ID, 4, 1)]["opening_published"] is True
     assert ("5Signer", TASK_ID, 4, 2) in worker.audit_reveals
+    assert worker.publish_selected_audit_reveals(store) == 0
     assert store.consume("5Signer", TASK_ID, 4, 1) == selected
     assert store.consume("5Signer", TASK_ID, 4, 2) is None
 
@@ -291,9 +981,9 @@ def _disclosure_worker(tmp_path, *, transcript):
 
 
 def test_publishing_a_reveal_charges_the_disclosure_ledger(tmp_path):
-    """The count must reflect what ACTUALLY left the silo, so it is charged
-    after a successful publish and derived from the payload rather than the
-    nominal AuditedStepsPerRound x batch_size."""
+    """The exact payload count is journaled before publication and reconciled
+    to its keyed target after success, rather than using the nominal
+    AuditedStepsPerRound x batch_size."""
     transcript = {
         "steps": [
             {"index": 0, "batch": [{"index": i} for i in range(64)]},

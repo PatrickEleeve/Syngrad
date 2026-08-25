@@ -1,0 +1,18 @@
+# Production-only aggregator secrets. Apply this overlay only on a host that
+# runs the aggregator role. Keeping it separate lets worker-only hosts render
+# their Compose config without receiving the aggregator private key.
+
+services:
+  aggregator:
+    environment:
+      FLCHAIN_DEPLOYMENT_MODE: production
+      AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:?set a private aggregator authentication token}
+      CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
+      CHAIN_SIGNER_URI: ${AGGREGATOR_SIGNER_URI:?set the bonded production aggregator signer}
+      TLS_CERT_PATH: /run/flchain-secrets/aggregator.crt
+      TLS_KEY_PATH: /run/flchain-secrets/aggregator.key
+      FLCHAIN_PARAMS_FILE: /run/flchain-secrets/public-params.json
+    volumes:
+      - ${FLCHAIN_AGGREGATOR_TLS_CERT_HOST_PATH:?set an absolute host path to the aggregator TLS certificate}:/run/flchain-secrets/aggregator.crt:ro
+      - ${FLCHAIN_AGGREGATOR_TLS_KEY_HOST_PATH:?set an absolute host path to the aggregator TLS private key}:/run/flchain-secrets/aggregator.key:ro
+      - ${FLCHAIN_PARAMS_HOST_PATH:?set an absolute host path to the non-demo public parameters}:/run/flchain-secrets/public-params.json:ro

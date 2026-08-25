@@ -41,7 +41,11 @@ explicit and rejected in production.
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
+import stat
+import tempfile
 import time
 import traceback
 
@@ -62,6 +66,19 @@ DEPLOYMENT_MODE = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
 REVEAL_DIRECTORY = os.getenv("FLCHAIN_DP_AUDIT_REVEAL_DIR")
 MIN_DP_SIGMA_QUANTIZED = int(os.getenv("MIN_DP_SIGMA_QUANTIZED", "0"))
 AUDIT_REVEAL_GRACE_BLOCKS = int(os.getenv("AUDIT_REVEAL_GRACE_BLOCKS", "20"))
+AUDIT_COMMITTEE_RETRY_BLOCKS = int(
+    os.getenv("AUDIT_COMMITTEE_RETRY_BLOCKS", "50")
+)
+SETTLE_BATCHES_PER_TICK = int(
+    os.getenv("OPERATOR_SETTLE_BATCHES_PER_TICK", "2")
+)
+AUDIT_CLEANUP_STATE = os.getenv(
+    "OPERATOR_AUDIT_CLEANUP_STATE",
+    "/var/lib/flchain-ops/audit-reveal-cleanup.json" if REVEAL_DIRECTORY else "",
+)
+_CLEANUP_SCHEMA = "flchain-audit-reveal-cleanup-v1"
+_MAX_CLEANUP_STATE_BYTES = 4 * 1024 * 1024
+_MAX_CLEANUP_ENTRIES = 4096
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -83,6 +100,14 @@ UNATTESTED_FINALIZE = _env_flag(
 
 
 ALLOW_UNVERIFIED_AUDITS = _env_flag("OPERATOR_ALLOW_UNVERIFIED_AUDITS", False)
+# The legacy single-operator resolver consumes (deletes) a reveal after one
+# read. A production audit committee has multiple independent verifier
+# readers, all of which must `peek` the same selected reveal. Therefore the
+# operator is only an audit *closer* in production; explicit local/dev runs
+# may retain the historical one-reader resolver.
+RESOLVE_AUDITS = _env_flag(
+    "OPERATOR_RESOLVE_AUDITS", DEPLOYMENT_MODE != "production"
+)
 # Audit verdicts are a committee threshold vote (ceil(2c/3) of the DPoS
 # delegates). On the dev/devnet chains the operator holds the well-known
 # delegate keys and casts all votes itself; a production operator only
@@ -133,7 +158,9 @@ def validate_audit_transport_config(
     deployment_mode: str,
     reveal_directory: str | None,
     allow_unverified_audits: bool,
+    resolve_audits: bool = False,
     committee_uris: list[str] | None = None,
+    cleanup_state_path: str | None = None,
 ) -> None:
     """Reject unsafe audit-loop settings before any vote is cast."""
     if deployment_mode.strip().lower() != "production":
@@ -142,9 +169,18 @@ def validate_audit_transport_config(
         raise RuntimeError(
             "OPERATOR_ALLOW_UNVERIFIED_AUDITS is forbidden in production"
         )
+    if resolve_audits:
+        raise RuntimeError(
+            "OPERATOR_RESOLVE_AUDITS is forbidden in production: the legacy "
+            "resolver consumes the shared reveal needed by verifier committees"
+        )
     if not reveal_directory:
         raise RuntimeError(
-            "FLCHAIN_DP_AUDIT_REVEAL_DIR is required in production"
+            "FLCHAIN_DP_AUDIT_REVEAL_DIR is required for production cleanup"
+        )
+    if not cleanup_state_path:
+        raise RuntimeError(
+            "OPERATOR_AUDIT_CLEANUP_STATE is required in production"
         )
     # The `//Alice,//Bob,//Charlie` default is the local/dev committee and
     # must never reach production: those keys are public.
@@ -283,6 +319,370 @@ def drain_pending_audits(
     return resolved, skipped, bypassed
 
 
+def _cleanup_entry_id(entry: dict) -> tuple[str, int, int, int]:
+    return (
+        str(entry["worker"]),
+        int(entry["task_id"]),
+        int(entry["epoch"]),
+        int(entry["shard_index"]),
+    )
+
+
+def _load_cleanup_entries(path_value: str) -> list[dict]:
+    path = Path(path_value)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return []
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise RuntimeError("audit cleanup state must be a regular file")
+    if info.st_size > _MAX_CLEANUP_STATE_BYTES:
+        raise RuntimeError("audit cleanup state exceeds size limit")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or payload.get("schema") != _CLEANUP_SCHEMA:
+        raise RuntimeError("unsupported audit cleanup state schema")
+    raw_entries = payload.get("entries")
+    if not isinstance(raw_entries, list) or len(raw_entries) > _MAX_CLEANUP_ENTRIES:
+        raise RuntimeError("audit cleanup state entries are malformed")
+    entries: list[dict] = []
+    for raw in raw_entries:
+        if not isinstance(raw, dict):
+            raise RuntimeError("audit cleanup entry is malformed")
+        try:
+            entry = {
+                "worker": str(raw["worker"]),
+                "task_id": int(raw["task_id"]),
+                "epoch": int(raw["epoch"]),
+                "shard_index": int(raw["shard_index"]),
+                "audit_key": str(raw["audit_key"]),
+                "retry_after_block": int(raw.get("retry_after_block", 0)),
+            }
+            if len(bytes.fromhex(entry["audit_key"])) != 32:
+                raise ValueError("audit key length")
+            if entry["retry_after_block"] < 0:
+                raise ValueError("negative retry block")
+            _cleanup_entry_id(entry)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("audit cleanup entry is malformed") from exc
+        entries.append(entry)
+    return entries
+
+
+def _save_cleanup_entries(path_value: str, entries: list[dict]) -> None:
+    if len(entries) > _MAX_CLEANUP_ENTRIES:
+        raise RuntimeError("audit cleanup queue is full")
+    path = Path(path_value)
+    path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    encoded = json.dumps(
+        {"schema": _CLEANUP_SCHEMA, "entries": entries},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if len(encoded) > _MAX_CLEANUP_STATE_BYTES:
+        raise RuntimeError("audit cleanup state exceeds size limit")
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=path.parent, prefix=".audit-cleanup-", suffix=".tmp"
+    )
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            descriptor = -1
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_name, path)
+        if os.name == "posix":
+            os.chmod(path, 0o600)
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
+def _schedule_reveal_cleanup(path_value: str, entry: dict) -> None:
+    entries = _load_cleanup_entries(path_value)
+    identity = _cleanup_entry_id(entry)
+    if all(_cleanup_entry_id(existing) != identity for existing in entries):
+        entries.append(dict(entry))
+        _save_cleanup_entries(path_value, entries)
+
+
+def _committee_retry_due(
+    path_value: str,
+    identity: tuple[str, int, int, int],
+    now: int,
+) -> bool:
+    """Return whether the durable call-18 cooldown has elapsed."""
+    for entry in _load_cleanup_entries(path_value):
+        if _cleanup_entry_id(entry) == identity:
+            return int(now) >= int(entry.get("retry_after_block", 0))
+    return True
+
+
+def _defer_committee_retry(
+    path_value: str,
+    identity: tuple[str, int, int, int],
+    retry_after_block: int,
+) -> None:
+    """Write-ahead the next call-18 attempt so response loss cannot spin."""
+    entries = _load_cleanup_entries(path_value)
+    found = False
+    for entry in entries:
+        if _cleanup_entry_id(entry) == identity:
+            entry["retry_after_block"] = int(retry_after_block)
+            found = True
+            break
+    if not found:
+        raise RuntimeError("audit retry state is missing its cleanup identity")
+    _save_cleanup_entries(path_value, entries)
+
+
+def prune_terminal_audit_reveals(
+    chain,
+    *,
+    reveal_store: AuditRevealStore,
+    cleanup_state_path: str,
+) -> tuple[int, int]:
+    """Delete reveals only after every vote/challenge reader is finished.
+
+    The queue is persisted *before* `close_audit_vote`, closing the crash
+    window where the pending audit disappears before the janitor remembers
+    its key. A determinate base close deliberately remains in `PendingAudits`
+    while its verdict is provisional, so settled state takes precedence over
+    that queue: once the deadline expires, this janitor drives call 15 to
+    finalize before deleting the reveal. An open challenge retains it until
+    adjudication. An inconclusive base close has no challengeable verdict and
+    is terminal as soon as `PendingAudits` disappears.
+    """
+    entries = _load_cleanup_entries(cleanup_state_path)
+    if not entries:
+        return (0, 0)
+    now = int(chain.get_block_number())
+    pending_by_task: dict[int, set[tuple[str, int, int, int]]] = {}
+    retained: list[dict] = []
+    deleted = 0
+    for entry in entries:
+        identity = _cleanup_entry_id(entry)
+        task_id = identity[1]
+        if task_id not in pending_by_task:
+            pending_by_task[task_id] = {
+                (
+                    str(raw["worker"]),
+                    task_id,
+                    int(raw["epoch"]),
+                    int(raw["shard_index"]),
+                )
+                for raw in chain.list_pending_audits(task_id)
+            }
+        key = bytes.fromhex(entry["audit_key"])
+        settled = chain.settled_audit_vote(key)
+        challenge_open = chain.audit_challenge_open(key)
+        if settled is not None:
+            deadline = int(settled["challenge_deadline"])
+            if challenge_open or now < deadline:
+                retained.append(entry)
+                continue
+            try:
+                chain.prune_settled_audit_votes(
+                    task_id, identity[0], identity[2], identity[3]
+                )
+            except Exception as exc:  # noqa: BLE001 - idempotent RPC race
+                if "AuditNotFound" in str(exc):
+                    # Another caller may have finalized between these RPC
+                    # reads, or an upgrade node may expose the maps at
+                    # slightly different snapshots. If our cached pending
+                    # view still says the audit is live, retain one cycle and
+                    # require a fresh observation before deleting evidence.
+                    if identity in pending_by_task[task_id]:
+                        retained.append(entry)
+                        continue
+                else:
+                    retained.append(entry)
+                    continue
+        elif challenge_open:
+            # Defensive: current runtime keeps SettledAuditVotes while a
+            # challenge exists, but never delete evidence if those maps are
+            # observed out of sync during an upgrade/RPC race.
+            retained.append(entry)
+            continue
+        elif identity in pending_by_task[task_id]:
+            # An unsettled base audit is still live. This check intentionally
+            # follows the settled branch: provisional verdicts also remain in
+            # PendingAudits until call 15 applies the sole worker-facing
+            # result, and treating pending as authoritative first would
+            # deadlock that finalization forever.
+            retained.append(entry)
+            continue
+
+        try:
+            reveal_store.delete(*identity)
+        except OSError:
+            retained.append(entry)
+            continue
+        deleted += 1
+
+    _save_cleanup_entries(cleanup_state_path, retained)
+    return deleted, len(retained)
+
+
+def close_elapsed_audit_votes(
+    chain,
+    *,
+    task_id: int,
+    cleanup_state_path: str | None = None,
+    retry_backoff_blocks: int = 50,
+) -> tuple[int, int]:
+    """Permissionlessly tally elapsed committee votes without reading reveals.
+
+    The selected reveal belongs to the verifier committee and is intentionally
+    left untouched. This operator only closes vote windows after their on-chain
+    deadline, which keeps queue progress independent of any one verifier while
+    preserving the mailbox for every sampled member.
+    """
+    from flchain_fl.audit_committee import audit_key
+
+    now = int(chain.get_block_number())
+    closed = 0
+    waiting = 0
+    for raw_entry in chain.list_pending_audits(task_id):
+        entry = dict(raw_entry)
+        worker = str(entry["worker"])
+        epoch = int(entry["epoch"])
+        shard_index = int(entry["shard_index"])
+        try:
+            key = audit_key(
+                int(task_id),
+                bytes(chain.account_pubkey(worker)),
+                epoch,
+                shard_index,
+            )
+            if cleanup_state_path:
+                # Register every still-pending reveal on first observation,
+                # not only immediately before this process closes it. Closing
+                # is permissionless: another operator can win that race and
+                # remove PendingAudits before our next poll. Persisting while
+                # the audit is open leaves the janitor enough identity to
+                # honor the settled vote/challenge lifecycle afterwards.
+                _schedule_reveal_cleanup(
+                    cleanup_state_path,
+                    {
+                        "worker": worker,
+                        "task_id": int(task_id),
+                        "epoch": epoch,
+                        "shard_index": shard_index,
+                        "audit_key": key.hex(),
+                    },
+                )
+            deadline = chain.audit_vote_deadline(key)
+            if deadline is None:
+                # A determinate base vote clears its live deadline/committee
+                # but deliberately remains pending throughout the challenge
+                # window. That is not a failed initial draw. Let the cleanup
+                # janitor drive call 15 (or an open challenge) instead of
+                # submitting call 18 and trying to reopen the base lifecycle.
+                settled_reader = getattr(chain, "settled_audit_vote", None)
+                if callable(settled_reader) and settled_reader(key) is not None:
+                    waiting += 1
+                    continue
+                identity = (worker, int(task_id), epoch, shard_index)
+                if cleanup_state_path and not _committee_retry_due(
+                    cleanup_state_path, identity, now
+                ):
+                    waiting += 1
+                    continue
+                # A delayed selection whose verifier pool was temporarily
+                # short remains pending and reward-escrowed. Spec 33 call 18
+                # lets any signed operator retry the draw after availability
+                # recovers; a failed draw is still a successful extrinsic and
+                # retains the pending audit for a later pass.
+                if cleanup_state_path:
+                    # Write the cooldown before submitting. If the RPC
+                    # response is lost after inclusion, a restart still waits
+                    # instead of paying for the same successful/unavailable
+                    # retry on every poll.
+                    _defer_committee_retry(
+                        cleanup_state_path,
+                        identity,
+                        now + max(1, int(retry_backoff_blocks)),
+                    )
+                chain.retry_audit_committee(
+                    int(task_id), worker, epoch, shard_index
+                )
+                waiting += 1
+                continue
+            if now < int(deadline):
+                waiting += 1
+                continue
+            chain.close_audit_vote(int(task_id), worker, epoch, shard_index)
+            closed += 1
+        except Exception as exc:  # noqa: BLE001 - one audit must not block others
+            if any(
+                marker in str(exc)
+                for marker in ("AuditVoteOpen", "AuditNotFound")
+            ):
+                waiting += 1
+                continue
+            waiting += 1
+            print(
+                f"audit vote close deferred: epoch={epoch} worker={worker} "
+                f"error={exc}",
+                flush=True,
+            )
+    return closed, waiting
+
+
+def close_elapsed_audit_challenges(chain, *, task_id: int) -> tuple[int, int]:
+    """Permissionlessly adjudicate elapsed second-opinion committees."""
+    from flchain_fl.audit_committee import audit_key, challenge_key
+
+    now = int(chain.get_block_number())
+    closed = 0
+    waiting = 0
+    for raw_entry in chain.list_open_audit_challenges(task_id):
+        entry = dict(raw_entry)
+        worker = str(entry["worker"])
+        epoch = int(entry["epoch"])
+        shard_index = int(entry["shard_index"])
+        try:
+            base = audit_key(
+                int(task_id),
+                bytes(chain.account_pubkey(worker)),
+                epoch,
+                shard_index,
+            )
+            deadline = chain.audit_vote_deadline(challenge_key(base))
+            if deadline is None or now < int(deadline):
+                waiting += 1
+                continue
+            chain.close_audit_challenge(
+                int(task_id), worker, epoch, shard_index
+            )
+            closed += 1
+        except Exception as exc:  # noqa: BLE001 - isolate independent challenges
+            if any(
+                marker in str(exc)
+                for marker in ("AuditVoteOpen", "AuditNotFound")
+            ):
+                waiting += 1
+                continue
+            waiting += 1
+            print(
+                f"audit challenge close deferred: epoch={epoch} worker={worker} "
+                f"error={exc}",
+                flush=True,
+            )
+    return closed, waiting
+
+
 def _build_chain_with_retry() -> SubstrateRPCClient:
     while True:
         try:
@@ -299,23 +699,68 @@ def _build_chain_with_retry() -> SubstrateRPCClient:
             time.sleep(INTERVAL)
 
 
+def discover_settlement_frontier(
+    chain,
+    *,
+    task_id: int,
+    current_epoch: int,
+    settle_lag: int,
+    configured_start: int | None = None,
+) -> int:
+    """Resume from the newest contiguous on-chain task settlement marker.
+
+    Walking backwards from the latest eligible epoch makes the normal restart
+    path O(1): a caught-up operator sees that marker immediately. An explicit
+    ``OPERATOR_START_EPOCH`` remains available for repairing an unusual gap.
+    """
+    if configured_start is not None:
+        return max(0, int(configured_start))
+    latest_eligible = max(0, int(current_epoch) - max(0, int(settle_lag)) - 1)
+    settled_reader = getattr(chain, "is_task_epoch_settled", None)
+    if not callable(settled_reader):
+        return 0
+    cursor = latest_eligible
+    while cursor > 0 and not settled_reader(int(task_id), cursor):
+        cursor -= 1
+    return cursor
+
+
 def main() -> None:
+    if AUDIT_COMMITTEE_RETRY_BLOCKS < 1:
+        raise RuntimeError("AUDIT_COMMITTEE_RETRY_BLOCKS must be >= 1")
+    if SETTLE_BATCHES_PER_TICK < 1:
+        raise RuntimeError("OPERATOR_SETTLE_BATCHES_PER_TICK must be >= 1")
     validate_audit_transport_config(
         deployment_mode=DEPLOYMENT_MODE,
         reveal_directory=REVEAL_DIRECTORY,
         allow_unverified_audits=ALLOW_UNVERIFIED_AUDITS,
+        resolve_audits=RESOLVE_AUDITS,
         committee_uris=COMMITTEE_URIS,
+        cleanup_state_path=AUDIT_CLEANUP_STATE or None,
     )
     chain = _build_chain_with_retry()
     driver = SettlementDriver(chain)
     reveal_store = (
-        AuditRevealStore(REVEAL_DIRECTORY) if REVEAL_DIRECTORY else None
+        AuditRevealStore(REVEAL_DIRECTORY)
+        if REVEAL_DIRECTORY and (RESOLVE_AUDITS or AUDIT_CLEANUP_STATE)
+        else None
     )
-    last_settled = int(os.getenv("OPERATOR_START_EPOCH", "0"))
+    configured_start_raw = os.getenv("OPERATOR_START_EPOCH")
+    configured_start = (
+        int(configured_start_raw) if configured_start_raw is not None else None
+    )
+    last_settled = discover_settlement_frontier(
+        chain,
+        task_id=TASK_ID,
+        current_epoch=chain.get_task_epoch(TASK_ID),
+        settle_lag=SETTLE_LAG,
+        configured_start=configured_start,
+    )
 
     print(
         f"operator loop: rpc={RPC_URL} task={TASK_ID} interval={INTERVAL}s "
-        f"unattested_finalize={int(UNATTESTED_FINALIZE)}",
+        f"unattested_finalize={int(UNATTESTED_FINALIZE)} "
+        f"legacy_audit_resolver={int(RESOLVE_AUDITS)}",
         flush=True,
     )
     while True:
@@ -420,27 +865,84 @@ def main() -> None:
                 except Exception:
                     traceback.print_exc()
 
-            # 1. Verify and resolve only those selected audits whose private
-            # reveal has arrived. Missing reveals never pass by default.
+            # 1. Production leaves the shared selected reveal untouched for
+            # every sampled verifier and only closes elapsed committee votes.
+            # The destructive one-reader resolver remains explicit dev-only.
             try:
-                drain_pending_audits(
-                    chain,
-                    task_id=TASK_ID,
-                    reveal_store=reveal_store,
-                    committee_uris=COMMITTEE_URIS,
-                    min_dp_sigma_quantized=MIN_DP_SIGMA_QUANTIZED,
-                    allow_unverified_audits=ALLOW_UNVERIFIED_AUDITS,
-                    reveal_grace_blocks=AUDIT_REVEAL_GRACE_BLOCKS,
-                )
+                if RESOLVE_AUDITS:
+                    # Dev/local deployments still need the same recoverable
+                    # committee bootstrap as production. This pass retries a
+                    # missing draw (and closes an already elapsed window)
+                    # before the legacy single-reader resolver attempts to
+                    # cast votes.
+                    close_elapsed_audit_votes(
+                        chain,
+                        task_id=TASK_ID,
+                        cleanup_state_path=AUDIT_CLEANUP_STATE or None,
+                        retry_backoff_blocks=AUDIT_COMMITTEE_RETRY_BLOCKS,
+                    )
+                    drain_pending_audits(
+                        chain,
+                        task_id=TASK_ID,
+                        reveal_store=reveal_store,
+                        committee_uris=COMMITTEE_URIS,
+                        min_dp_sigma_quantized=MIN_DP_SIGMA_QUANTIZED,
+                        allow_unverified_audits=ALLOW_UNVERIFIED_AUDITS,
+                        reveal_grace_blocks=AUDIT_REVEAL_GRACE_BLOCKS,
+                    )
+                else:
+                    close_elapsed_audit_votes(
+                        chain,
+                        task_id=TASK_ID,
+                        cleanup_state_path=AUDIT_CLEANUP_STATE or None,
+                        retry_backoff_blocks=AUDIT_COMMITTEE_RETRY_BLOCKS,
+                    )
+                    close_elapsed_audit_challenges(chain, task_id=TASK_ID)
+                    if reveal_store is not None and AUDIT_CLEANUP_STATE:
+                        deleted, retained = prune_terminal_audit_reveals(
+                            chain,
+                            reveal_store=reveal_store,
+                            cleanup_state_path=AUDIT_CLEANUP_STATE,
+                        )
+                        if deleted:
+                            print(
+                                "audit reveal cleanup: "
+                                f"deleted={deleted} retained={retained}",
+                                flush=True,
+                            )
             except Exception:
                 traceback.print_exc()
 
             # 2. Record contributions + settle every fully-elapsed epoch.
             current = chain.get_task_epoch(TASK_ID)
+            pending_epochs = {
+                int(dict(entry)["epoch"])
+                for entry in chain.list_pending_audits(TASK_ID)
+            }
             for past in range(last_settled + 1, max(current - SETTLE_LAG, last_settled)):
                 try:
+                    if chain.is_task_epoch_settled(TASK_ID, past):
+                        last_settled = past
+                        continue
+                    if past in pending_epochs:
+                        print(
+                            f"settlement deferred: epoch {past} has unresolved audit work",
+                            flush=True,
+                        )
+                        break
                     recorded = driver.record_contributions(TASK_ID, past)
-                    driver.settle(past, task_id=TASK_ID)
+                    snapshot = driver.settle(
+                        past,
+                        task_id=TASK_ID,
+                        max_batches=SETTLE_BATCHES_PER_TICK,
+                    )
+                    if not snapshot.complete:
+                        print(
+                            f"settlement yielded: epoch {past} submitted "
+                            f"{snapshot.batches_submitted} bounded batch(es)",
+                            flush=True,
+                        )
+                        break
                     print(f"settled epoch {past} (contributions={recorded})", flush=True)
                     last_settled = past
                 except Exception:

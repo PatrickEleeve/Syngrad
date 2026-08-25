@@ -43,6 +43,10 @@ class AuditReveal:
     claimed_privatized_norm: float | None = None
     reexecuted_clipped_norm: float | None = None
     max_gradient_norm: float | None = None
+    # P2b PoTT opening carried in the same selected-only envelope as the DP
+    # material.  The file transport must preserve this field: dropping it
+    # turns every otherwise honest transcript audit into a malformed reveal.
+    transcript: dict[str, Any] | None = None
 
 
 @dataclass
@@ -280,6 +284,8 @@ class AuditorDaemon:
 class SettlementSnapshot:
     epoch: int
     contributions_recorded: int
+    complete: bool = True
+    batches_submitted: int = 0
     reward_balances: dict[str, int] = field(default_factory=dict)
     reputations: dict[str, int] = field(default_factory=dict)
     slash_counts: dict[str, int] = field(default_factory=dict)
@@ -336,6 +342,7 @@ class SettlementDriver:
         *,
         task_id: int | None = None,
         max_recipients: int = 32,
+        max_batches: int | None = None,
         workers: list[str] | None = None,
     ) -> SettlementSnapshot:
         """Settle ``epoch`` (rewards + reputation + slashes) and prune it.
@@ -350,18 +357,34 @@ class SettlementDriver:
         are exhausted (Codex P1).
         """
         batch_size = max(1, int(max_recipients))
+        batch_budget = max(
+            1,
+            int(
+                self._MAX_SETTLE_BATCHES
+                if max_batches is None
+                else max_batches
+            ),
+        )
+        batches_submitted = 0
         settled = getattr(self._chain, "is_epoch_settled", None)
         if callable(settled):
-            for _ in range(self._MAX_SETTLE_BATCHES):
+            for _ in range(batch_budget):
                 if settled(epoch):
                     break
                 self._chain.settle_epoch_rewards_batch(
                     epoch=epoch, max_recipients=batch_size
                 )
-            else:
-                raise RuntimeError(
-                    f"epoch {epoch} still unsettled after "
-                    f"{self._MAX_SETTLE_BATCHES} settle batches"
+                batches_submitted += 1
+            if not settled(epoch):
+                # A blocked audit can leave every recipient deferred while the
+                # pallet cursor rotates. Yield to the operator's next tick so
+                # vote closing/retry work runs again instead of submitting up
+                # to 1024 fee-paying, no-progress extrinsics synchronously.
+                return SettlementSnapshot(
+                    epoch=epoch,
+                    contributions_recorded=0,
+                    complete=False,
+                    batches_submitted=batches_submitted,
                 )
         else:
             # Test fakes without SettledEpochs: bound by this task's observed
@@ -373,6 +396,7 @@ class SettlementDriver:
                 self._chain.settle_epoch_rewards_batch(
                     epoch=epoch, max_recipients=batch_size
                 )
+                batches_submitted += 1
         if task_id is not None:
             # The settled epoch's slots can be reclaimed; keep the current one.
             # Pruning is retention-gated on-chain (RetentionNotElapsed while
@@ -389,7 +413,12 @@ class SettlementDriver:
                 except Exception as exc:  # noqa: BLE001 - retention window
                     if "RetentionNotElapsed" not in str(exc):
                         raise
-        snapshot = SettlementSnapshot(epoch=epoch, contributions_recorded=0)
+        snapshot = SettlementSnapshot(
+            epoch=epoch,
+            contributions_recorded=0,
+            complete=True,
+            batches_submitted=batches_submitted,
+        )
         for worker in workers or []:
             snapshot.reward_balances[worker] = self._chain.get_reward_balance(worker)
             snapshot.reputations[worker] = self._chain.get_reputation(worker)

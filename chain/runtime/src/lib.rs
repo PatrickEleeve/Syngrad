@@ -60,7 +60,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // and cohort sweeps; finalize-only rewards sketch latch.
     // 32: FL-001 protocol manifest + FL-002 tri-state audit policy surface +
     // FL-007 dataset-backed num_samples gate; FL protocol version bumped to 2.
-    spec_version: 32,
+    // 33: authenticated reveal-envelope v2; permissionless settled-vote
+    // pruning; enumerable challenge work, challenge-key commit/reveal and
+    // missing-committee recovery (FlPow call indices 15..=18).
+    spec_version: 33,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -76,7 +79,19 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// v2 (FL-001/FL-002/FL-007): tri-state audit verdict semantics and the
 /// chain-side audit-policy read path. Older v1 nodes must not interpret a
 /// v2 sidecar's INCONCLUSIVE abstention as a FAIL vote.
-pub const FL_PROTOCOL_VERSION: u32 = 2;
+///
+/// v3: the selected-reveal mailbox carries the PoTT transcript using the v2
+/// finite tagged codec and authenticates its canonical envelope with the
+/// worker's sr25519 account. Mixed v2/v3 sidecars must not roll through a live
+/// audit window: unsigned or legacy envelopes cause v3 verifiers to abstain.
+pub const FL_PROTOCOL_VERSION: u32 = 3;
+
+/// Number of PoTT transcript steps sampled and re-executed per audited round.
+///
+/// Exported so the node's chain-spec parser and generated capability manifest
+/// validate an injected policy against the exact runtime limit instead of a
+/// duplicated literal.
+pub const AUDITED_STEPS_PER_ROUND: u32 = 3;
 
 #[cfg(feature = "std")]
 pub fn native_version() -> sp_version::NativeVersion {
@@ -529,6 +544,9 @@ impl pallet_fl_pow::AuditCommitteeProvider<AccountId> for DposAuditCommittee {
     fn member_count() -> u32 {
         Dpos::active_delegates().len() as u32
     }
+    fn members() -> Vec<AccountId> {
+        Dpos::active_delegates().into_inner()
+    }
 }
 
 impl pallet_fl_pow::Config for Runtime {
@@ -577,9 +595,12 @@ impl pallet_fl_pow::Config for Runtime {
     type MaxChallengeCommittee = ConstU32<14>;
     type MinAuditCommitteeSize = ConstU32<7>;
     type AuditVoteDeadlineBlocks = ConstU32<200>;
+    // First half of the 200-block window is commit-only; reveals are accepted
+    // only during the second half, after every member's choice is sealed.
+    type AuditCommitPhaseBlocks = ConstU32<100>;
     /// P2b: `m` = 3 of `k` steps re-executed per audit — 0.6% of a k=500
     /// round, which is what makes a high audit rate affordable.
-    type AuditedStepsPerRound = ConstU32<3>;
+    type AuditedStepsPerRound = ConstU32<AUDITED_STEPS_PER_ROUND>;
     // S4 cohort anomaly (docs/FLPOW_SECURITY.md). FLAG-ONLY: exceeding the
     // cutoff schedules an audit, never a rejection — a slash still requires a
     // committee verdict. 3.5 is the conventional robust-z cutoff.
@@ -594,6 +615,10 @@ impl pallet_fl_pow::Config for Runtime {
     type ChallengeWindowBlocks = ConstU32<600>;
     // The second opinion has to be harder to capture than the first.
     type ChallengeCommitteeMultiplier = ConstU32<2>;
+    // One retry rotates the independently sampled committee after an
+    // inconclusive first attempt; the second inconclusive finalizes the
+    // provisional base verdict so evidence cannot be held forever.
+    type MaxChallengeAttempts = ConstU32<2>;
     // A costless wrong challenge griefs every honest committee; an
     // overturned verdict is worse, so it costs more.
     type FailedChallengeSlashBps = ConstU32<1_000>;
@@ -628,6 +653,16 @@ pub struct AggregationRoundFinalized;
 impl pallet_rewards::RoundFinalizedProvider for AggregationRoundFinalized {
     fn is_finalized(task_id: pallet_task_registry::TaskId, epoch: u32) -> bool {
         Aggregation::is_epoch_round_finalized(task_id, epoch)
+    }
+}
+
+/// Reward escrow wiring: a contribution cannot settle while FL-PoW is still
+/// resolving its delayed audit draw or while any scheduled/provisional audit
+/// for that worker and training epoch remains open.
+pub struct FlPowAuditFinality;
+impl pallet_rewards::AuditFinalityProvider<AccountId> for FlPowAuditFinality {
+    fn has_unresolved(epoch: u32, worker: &AccountId) -> bool {
+        FlPow::has_unresolved_audit_work(epoch, worker)
     }
 }
 
@@ -666,6 +701,7 @@ impl pallet_rewards::Config for Runtime {
     // Reward units drawn from a task's escrow per verified commitment.
     type BaseRewardPerCommitment = ConstU128<100>;
     type RoundFinalized = AggregationRoundFinalized;
+    type AuditFinality = FlPowAuditFinality;
     // Spec 14 scoring inputs: self-reported samples cap and the loss-delta
     // clip bound (milli-units; ±1.000 in loss units).
     type MaxSamplesPerCommitment = ConstU32<4_096>;

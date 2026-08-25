@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import ipaddress
 import json
 import os
 import secrets
 import time
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
@@ -22,12 +22,36 @@ except ImportError:  # pragma: no cover - exercised when the wheel is not instal
 
 from ._encoding import (
     bytes_to_int as _bytes_to_int,
+)
+from ._encoding import (
     int_to_bytes as _int_to_bytes,
+)
+from ._encoding import (
     mapping_get as _mapping_get,
+)
+from ._encoding import (
     model_hash_bytes as _model_hash_bytes,
 )
-from .chain_client import InMemoryChainClient, SubstrateRPCClient
-from .chain_client import _params_id_from_public_params
+from .audit_reveal_state import (
+    DISCLOSURE_BASE_AUDITS_FIELD,
+    DISCLOSURE_BASE_RECORDS_FIELD,
+    DISCLOSURE_CHARGED_FIELD,
+    DISCLOSURE_JOURNAL_FIELDS,
+    DISCLOSURE_RECORDS_FIELD,
+    MAX_PENDING_AUDIT_REVEALS,
+    OPENING_PUBLISHED_FIELD,
+    SUBMISSION_CONFIRMED,
+    SUBMISSION_PREPARED,
+    SUBMISSION_STATE_FIELD,
+    SUBMISSION_STATES,
+    SUBMISSION_SUBMITTING,
+    PendingAuditRevealState,
+)
+from .chain_client import (
+    InMemoryChainClient,
+    SubstrateRPCClient,
+    _params_id_from_public_params,
+)
 from .config import FLConfig
 from .data_loader import TorchDataLoader
 from .dp import DifferentialPrivacy, RDPAccountant, derive_dp_noise_seed
@@ -87,6 +111,21 @@ class WorkerResult:
     num_steps: int = 0
     loss: float = 0.0
     v2_update: dict[str, Any] | None = None
+
+
+class PendingCommitmentRecoveryError(RuntimeError):
+    """A retained opening makes re-training this exact round unsafe.
+
+    ``status`` distinguishes a durable pre-submission guard (``prepared``), an
+    exact on-chain match (``confirmed``), an unreadable/non-boolean chain
+    answer (``unknown``), and a prior submission attempt whose current absence
+    cannot exclude mempool/inclusion ambiguity (``ambiguous``).
+    """
+
+    def __init__(self, status: str, submission_state: str, message: str) -> None:
+        super().__init__(message)
+        self.status = str(status)
+        self.submission_state = str(submission_state)
 
 
 class AggregatorClient:
@@ -1111,7 +1150,7 @@ class FLWorker:
             )
         if self._dp_state_file:
             parent = os.path.dirname(os.path.abspath(self._dp_state_file))
-            os.makedirs(parent, exist_ok=True)
+            os.makedirs(parent, mode=0o700, exist_ok=True)
             self.dp_accountant = RDPAccountant.load_state(self._dp_state_file)
             # Create/validate the state file before doing any training. The
             # chain budget is the rollback-resistant authority; this file
@@ -1154,11 +1193,34 @@ class FLWorker:
             vrf_public_key=vrf_pub,
         )
         self.prover = self._build_prover()
-        # (worker, task_id, epoch, shard_index) -> DP audit reveal material,
-        # bounded. Including worker prevents cross-worker reuse in a shared
-        # reveal transport.
-        self.audit_reveals: dict[tuple[str, int, int, int], dict[str, Any]] = {}
-        self._max_audit_reveals = 256
+        # (worker, task_id, epoch, shard_index) -> DP audit reveal material.
+        # This MUST survive the delay between commitment inclusion and audit
+        # selection.  A worker restart during that window must not turn an
+        # otherwise answerable audit into an inconclusive missing reveal.
+        explicit_reveal_state = os.getenv("FLCHAIN_AUDIT_REVEAL_STATE_FILE", "").strip()
+        if explicit_reveal_state:
+            self._audit_reveal_state_file = explicit_reveal_state
+        elif self._dp_state_file:
+            self._audit_reveal_state_file = os.path.join(
+                os.path.dirname(os.path.abspath(self._dp_state_file)),
+                "audit-reveal-state",
+                "pending.json",
+            )
+        else:
+            self._audit_reveal_state_file = None
+        if deployment_mode == "production" and not self._audit_reveal_state_file:
+            raise RuntimeError(
+                "durable pending audit reveal state is required in production"
+            )
+        self._audit_reveal_state = (
+            PendingAuditRevealState(self._audit_reveal_state_file)
+            if self._audit_reveal_state_file
+            else None
+        )
+        self.audit_reveals: dict[tuple[str, int, int, int], dict[str, Any]] = (
+            self._audit_reveal_state.load() if self._audit_reveal_state else {}
+        )
+        self._max_audit_reveals = MAX_PENDING_AUDIT_REVEALS
         # P2a: set by `enable_pott()` once the shard assignment is known.
         # Absent = rounds submit no transcript binding and are unauditable.
         self.pott_session: Any = None
@@ -1210,11 +1272,160 @@ class FLWorker:
         epoch: int,
         shard_index: int,
     ) -> dict[str, Any] | None:
-        """Return and erase reveal material for one selected commitment."""
+        """Return one selected opening once and retain its durable tombstone."""
         key = (str(worker), int(task_id), int(epoch), int(shard_index))
         if key[0] != self._audit_worker_identity():
             return None
-        return self.audit_reveals.pop(key, None)
+        reveal = self.audit_reveals.get(key)
+        if reveal is None or self._audit_opening_published(reveal):
+            return None
+        self._set_audit_opening_published(key)
+        return self._audit_reveal_material(reveal)
+
+    def _persist_audit_reveals(self) -> None:
+        state = getattr(self, "_audit_reveal_state", None)
+        if state is not None:
+            state.save(self.audit_reveals)
+
+    def _store_audit_reveal(
+        self,
+        key: tuple[str, int, int, int],
+        reveal: dict[str, Any],
+    ) -> None:
+        marker = object()
+        previous = self.audit_reveals.get(key, marker)
+        self.audit_reveals[key] = reveal
+        try:
+            self._persist_audit_reveals()
+        except Exception:
+            if previous is marker:
+                self.audit_reveals.pop(key, None)
+            else:
+                self.audit_reveals[key] = previous
+            raise
+
+    def _prune_finished_audit_reveals(
+        self,
+        snapshot: tuple[
+            int,
+            list[dict[str, Any]],
+            frozenset[tuple[int, str]],
+        ]
+        | None = None,
+    ) -> int:
+        """Delete only keys retired in one GRANDPA-finalized state snapshot.
+
+        Task epoch, delayed-selection counters, and pending audits must all be
+        queried at the same finalized block hash. Sequential best-head reads
+        are unsafe even in a monotone hand-off order: a transient fork can show
+        an advanced task epoch while the canonical finalized state still needs
+        this opening.
+
+        A missing snapshot API, malformed result, or finality/RPC failure
+        retains evidence. It is safer to stop at the bounded queue limit than
+        to guess that an old commitment was not selected and silently destroy
+        its only opening.
+        """
+        if not self.audit_reveals:
+            return 0
+        if snapshot is None:
+            try:
+                snapshot = self._finalized_audit_snapshot()
+            except Exception:  # noqa: BLE001 - unknown means retain, never delete
+                return 0
+        current_epoch, pending_entries, selection_pending = snapshot
+        task_id = int(self.config.chain.task_id)
+
+        candidates = [
+            key
+            for key, reveal in self.audit_reveals.items()
+            if key[1] == task_id
+            and key[2] < current_epoch
+            # A disclosure journal is written immediately before the mailbox
+            # publish.  Until its charge completes, publication may already
+            # have reached durable storage even when the later opening
+            # tombstone did not, so no pruning path may discard it.
+            and reveal.get(DISCLOSURE_CHARGED_FIELD) is not False
+        ]
+        if not candidates:
+            return 0
+
+        try:
+            pending_keys = {
+                (
+                    str(entry.get("worker", "")),
+                    task_id,
+                    int(entry["epoch"]),
+                    int(entry["shard_index"]),
+                )
+                for entry in pending_entries
+            }
+        except Exception:  # noqa: BLE001 - unknown means retain, never delete
+            return 0
+
+        removable = [
+            key
+            for key in candidates
+            if key not in pending_keys and (key[2], key[0]) not in selection_pending
+        ]
+        if not removable:
+            return 0
+        snapshot = dict(self.audit_reveals)
+        for key in removable:
+            self.audit_reveals.pop(key, None)
+        try:
+            self._persist_audit_reveals()
+        except Exception:
+            self.audit_reveals = snapshot
+            raise
+        return len(removable)
+
+    def _finalized_audit_snapshot(
+        self,
+    ) -> tuple[
+        int,
+        list[dict[str, Any]],
+        frozenset[tuple[int, str]],
+    ]:
+        """Return strictly normalized audit state from one finalized block."""
+        reader = getattr(self.chain_client, "get_audit_prune_snapshot", None)
+        if not callable(reader):
+            raise RuntimeError("chain client has no finalized audit snapshot reader")
+        task_id = int(self.config.chain.task_id)
+        epoch_workers = {
+            (int(key[2]), str(key[0]))
+            for key in self.audit_reveals
+            if int(key[1]) == task_id
+        }
+        raw = reader(task_id, epoch_workers)
+        finalized_hash = getattr(raw, "finalized_block_hash", None)
+        if not isinstance(finalized_hash, str) or not finalized_hash:
+            raise RuntimeError("finalized audit snapshot has no block identity")
+        task_epoch = getattr(raw, "task_epoch", None)
+        if isinstance(task_epoch, bool) or not isinstance(task_epoch, int):
+            raise RuntimeError("finalized audit snapshot has an invalid task epoch")
+        pending = [dict(entry) for entry in getattr(raw, "pending_audits")]
+        selection: set[tuple[int, str]] = set()
+        for item in getattr(raw, "selection_pending"):
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise RuntimeError("finalized audit snapshot has an invalid selection")
+            epoch, worker = item
+            if isinstance(epoch, bool) or not isinstance(epoch, int):
+                raise RuntimeError("finalized audit snapshot has an invalid selection")
+            selection.add((epoch, str(worker)))
+        return task_epoch, pending, frozenset(selection)
+
+    def _ensure_audit_reveal_capacity(
+        self, key: tuple[str, int, int, int]
+    ) -> None:
+        if key in self.audit_reveals or len(self.audit_reveals) < self._max_audit_reveals:
+            return
+        self._prune_finished_audit_reveals()
+        if len(self.audit_reveals) >= self._max_audit_reveals:
+            raise RuntimeError(
+                "pending audit reveal state is full; refusing a new commitment "
+                "until delayed selections can be verified and pruned"
+            )
 
     def _audit_worker_identity(self) -> str:
         """Return the identity represented in ``PendingAudits`` storage."""
@@ -1223,17 +1434,177 @@ class FLWorker:
             return str(self.config.worker.worker_id)
         return str(resolver(self.config.worker.worker_id))
 
+    def _audit_reveal_key(
+        self, epoch: int, shard_index: int
+    ) -> tuple[str, int, int, int]:
+        return (
+            self._audit_worker_identity(),
+            int(self.config.chain.task_id),
+            int(epoch),
+            int(shard_index),
+        )
+
+    @staticmethod
+    def _audit_submission_state(reveal: dict[str, Any]) -> str:
+        # Missing state is a pre-state-machine entry. It may have survived an
+        # ambiguous RPC response, so it is never treated as ``prepared``.
+        state = str(reveal.get(SUBMISSION_STATE_FIELD, SUBMISSION_SUBMITTING))
+        return state if state in SUBMISSION_STATES else SUBMISSION_SUBMITTING
+
+    @staticmethod
+    def _audit_opening_published(reveal: dict[str, Any]) -> bool:
+        return reveal.get(OPENING_PUBLISHED_FIELD) is True
+
+    @staticmethod
+    def _audit_reveal_material(reveal: dict[str, Any]) -> dict[str, Any]:
+        """Strip private submission metadata from an audit opening payload."""
+        return {
+            field: value
+            for field, value in reveal.items()
+            if field
+            not in {
+                SUBMISSION_STATE_FIELD,
+                OPENING_PUBLISHED_FIELD,
+                *DISCLOSURE_JOURNAL_FIELDS,
+            }
+        }
+
+    def _set_audit_submission_state(
+        self,
+        key: tuple[str, int, int, int],
+        submission_state: str,
+    ) -> None:
+        if submission_state not in SUBMISSION_STATES:
+            raise ValueError(f"invalid audit reveal submission state {submission_state!r}")
+        reveal = self.audit_reveals.get(key)
+        if reveal is None:
+            raise RuntimeError("pending audit reveal disappeared during submission")
+        if self._audit_submission_state(reveal) == submission_state:
+            return
+        self._store_audit_reveal(
+            key,
+            {**reveal, SUBMISSION_STATE_FIELD: submission_state},
+        )
+
+    def _set_audit_opening_published(
+        self, key: tuple[str, int, int, int]
+    ) -> None:
+        reveal = self.audit_reveals.get(key)
+        if reveal is None:
+            raise RuntimeError("pending audit reveal disappeared during publication")
+        if self._audit_opening_published(reveal):
+            return
+        self._store_audit_reveal(
+            key,
+            {**reveal, OPENING_PUBLISHED_FIELD: True},
+        )
+
+    def require_round_submission_safe(
+        self,
+        epoch: int,
+        shard_index: int,
+    ) -> None:
+        """Fail closed before re-training a round with a retained opening.
+
+        A ``prepared`` entry proves the submit RPC was never entered because
+        the transition to ``submitting`` is durably fsynced first. It does *not*
+        prove whether the separately persisted local RDP charge completed. The
+        worker therefore parks that state too: automatically retraining and
+        replacing it can charge the same logical round repeatedly after a proof
+        backend failure or a crash between the two durable files. Once an RPC
+        was attempted, a false lookup additionally cannot exclude a
+        mempool/inclusion race.
+        """
+        key = self._audit_reveal_key(epoch, shard_index)
+        reveal = self.audit_reveals.get(key)
+        if reveal is None:
+            return
+        submission_state = self._audit_submission_state(reveal)
+        if submission_state not in SUBMISSION_STATES:
+            submission_state = SUBMISSION_SUBMITTING
+
+        checker = getattr(self.chain_client, "is_commitment_verified", None)
+        if not callable(checker):
+            raise PendingCommitmentRecoveryError(
+                "unknown",
+                submission_state,
+                "cannot reconcile retained audit opening: the chain client has "
+                "no exact commitment reader",
+            )
+        try:
+            # On Substrate this MUST be the signer SS58, not the friendly
+            # WORKER_ID label; VerifiedCommitments is keyed by the signer.
+            matched = checker(
+                self._audit_worker_identity(),
+                int(self.config.chain.task_id),
+                int(epoch),
+                int(shard_index),
+            )
+        except Exception as exc:
+            raise PendingCommitmentRecoveryError(
+                "unknown",
+                submission_state,
+                "cannot reconcile retained audit opening because the exact "
+                "on-chain commitment query failed",
+            ) from exc
+        if not isinstance(matched, bool):
+            raise PendingCommitmentRecoveryError(
+                "unknown",
+                submission_state,
+                "cannot reconcile retained audit opening because the exact "
+                "on-chain commitment query returned a non-boolean result",
+            )
+        if matched:
+            if submission_state != SUBMISSION_CONFIRMED:
+                self._set_audit_submission_state(key, SUBMISSION_CONFIRMED)
+            raise PendingCommitmentRecoveryError(
+                "confirmed",
+                SUBMISSION_CONFIRMED,
+                "the exact round commitment is already on-chain; retaining its "
+                "opening and refusing to re-train or spend privacy budget",
+            )
+        if submission_state == SUBMISSION_PREPARED:
+            raise PendingCommitmentRecoveryError(
+                "prepared",
+                submission_state,
+                "this round has durable pre-submission material whose local RDP "
+                "charge may already have completed; refusing to retrain or "
+                "overwrite it without explicit reconciliation",
+            )
+        raise PendingCommitmentRecoveryError(
+            "ambiguous",
+            submission_state,
+            "a commitment RPC was already attempted for this retained opening; "
+            "current absence cannot exclude mempool/inclusion ambiguity, so the "
+            "worker refuses to overwrite it",
+        )
+
     def publish_selected_audit_reveals(self, store: Any) -> int:
         """Publish only reveals that the chain has selected for audit.
 
-        Reveal material remains memory-only until the exact commitment key is
-        present in ``PendingAudits``.  A failed atomic publish restores the
-        in-memory entry so the next poll can retry without losing evidence.
+        Reveal material remains in private durable worker state until the exact
+        commitment key is present in ``PendingAudits``. After a successful
+        mailbox publish the entry becomes a durable, non-republishable restart
+        guard; it is pruned only after the task epoch advances and delayed
+        selection is authoritatively complete.
         """
+        # A previous process may have durably published the mailbox entry and
+        # then died before its disclosure charge (or before that charge's
+        # completion marker). Reconcile every such keyed journal before reading
+        # chain work or pruning anything; a disappeared PendingAudit must not
+        # make an already-disclosed payload invisible to the local ledger.
+        self._reconcile_pending_audit_disclosures()
+        if not self.audit_reveals:
+            return 0
+        try:
+            snapshot = self._finalized_audit_snapshot()
+        except Exception:  # noqa: BLE001 - no finality means no disclosure/deletion
+            return 0
         worker = self._audit_worker_identity()
         task_id = int(self.config.chain.task_id)
         published = 0
-        for entry in self.chain_client.list_pending_audits(task_id):
+        _current_epoch, pending, _selection_pending = snapshot
+        for entry in pending:
             if str(entry.get("worker", "")) != worker:
                 continue
             key = (
@@ -1242,57 +1613,161 @@ class FLWorker:
                 int(entry["epoch"]),
                 int(entry["shard_index"]),
             )
-            reveal = self.consume_audit_reveal(*key)
+            reveal = self.audit_reveals.get(key)
             if reveal is None:
+                continue
+            if self._audit_opening_published(reveal):
                 continue
             # P2b: attach the transcript opening for the steps the CHAIN
             # selected. Without it the committee has nothing to re-execute
             # and scores the round as unauditable — which is a failure, so a
             # PoTT worker that skips this is slashing itself.
             transcript = self._pott_audit_reveal(key[2], key[3])
+            self._prepare_audit_disclosure(key, transcript)
+            # Preparing the disclosure journal replaces the in-memory mapping,
+            # so build the public material from the refreshed entry.
+            reveal = self.audit_reveals[key]
+            material = self._audit_reveal_material(reveal)
             if transcript is not None:
-                reveal = {**reveal, "transcript": transcript}
-            try:
-                store.publish(*key, reveal)
-            except Exception:
-                self.audit_reveals[key] = reveal
-                raise
-            # T1 disclosure accounting (S7). Charged AFTER a successful
-            # publish and never before: this counts records that actually
-            # left the silo, so a publish that failed and will be retried
-            # must not be double-charged. Tracked separately from epsilon —
-            # an audit reveal is a full disclosure of a subsample, not a
-            # Gaussian mechanism, so the two are reported side by side and
-            # never summed (see dp.AuditDisclosureLedger).
-            self._charge_audit_disclosure(transcript)
+                material["transcript"] = transcript
+            store.publish(*key, material)
+            # Keep a durable tombstone (and the small opening itself) until the
+            # task epoch advances. Removing it here re-enabled duplicate
+            # training on the daemon's next iteration after a restart.
+            self._set_audit_opening_published(key)
+            # T1 disclosure accounting (S7). The keyed write-ahead journal
+            # distinguishes a charge that never started from one whose
+            # accountant save completed but whose completion marker did not.
+            # Once that publication intent exists, a crash/error cannot prove
+            # the payload stayed private, so restart conservatively charges it
+            # once even when the later opening tombstone is absent.
+            self._reconcile_audit_disclosure(key)
             published += 1
+        self._prune_finished_audit_reveals(snapshot)
         return published
 
-    def _charge_audit_disclosure(self, transcript: dict[str, Any] | None) -> None:
-        """Record the raw records this reveal disclosed, best-effort.
-
-        Counts what the payload ACTUALLY carries rather than the configured
-        `AuditedStepsPerRound × batch_size`: a partial opening discloses
-        less, and charging the nominal figure would overstate the leak for
-        exactly the workers who leaked least."""
+    @staticmethod
+    def _audit_disclosure_records(transcript: dict[str, Any] | None) -> int | None:
+        """Count records in the exact payload, or ``None`` for DP-only reveals."""
         if transcript is None:
+            return None
+        try:
+            return sum(
+                len(step.get("batch") or []) for step in transcript.get("steps") or []
+            )
+        except (AttributeError, TypeError):
+            return None
+
+    def _prepare_audit_disclosure(
+        self,
+        key: tuple[str, int, int, int],
+        transcript: dict[str, Any] | None,
+    ) -> None:
+        """Durably journal one selected raw-record disclosure before publish.
+
+        The journal stores the ledger's exact pre-charge counters. Those totals
+        make the later reconciliation idempotent even when the accountant file
+        was fsynced but this audit entry's completion bit was not.
+        """
+        reveal = self.audit_reveals.get(key)
+        if reveal is None:
+            raise RuntimeError("pending audit reveal disappeared before publication")
+        records = self._audit_disclosure_records(transcript)
+        has_journal = DISCLOSURE_RECORDS_FIELD in reveal
+        if has_journal:
+            if records is None or int(reveal[DISCLOSURE_RECORDS_FIELD]) != records:
+                raise RuntimeError(
+                    "audit disclosure payload changed after its durable journal "
+                    "was prepared"
+                )
+            return
+        if records is None:
             return
         accountant = getattr(self, "dp_accountant", None)
         ledger = getattr(accountant, "audit_disclosure", None)
         if ledger is None:
             return
-        try:
-            records = sum(
-                len(step.get("batch") or []) for step in transcript.get("steps") or []
+        self._store_audit_reveal(
+            key,
+            {
+                **reveal,
+                DISCLOSURE_RECORDS_FIELD: records,
+                DISCLOSURE_BASE_RECORDS_FIELD: int(ledger.disclosed_records),
+                DISCLOSURE_BASE_AUDITS_FIELD: int(ledger.audits),
+                DISCLOSURE_CHARGED_FIELD: False,
+            },
+        )
+
+    def _reconcile_audit_disclosure(
+        self, key: tuple[str, int, int, int]
+    ) -> bool:
+        """Charge one publication-intent journal exactly once when needed."""
+        reveal = self.audit_reveals.get(key)
+        if (
+            reveal is None
+            or DISCLOSURE_RECORDS_FIELD not in reveal
+            or reveal.get(DISCLOSURE_CHARGED_FIELD) is True
+        ):
+            return False
+        accountant = getattr(self, "dp_accountant", None)
+        ledger = getattr(accountant, "audit_disclosure", None)
+        if ledger is None:
+            raise RuntimeError(
+                "published audit disclosure cannot be reconciled without its ledger"
             )
-        except (AttributeError, TypeError):
+
+        records = int(reveal[DISCLOSURE_RECORDS_FIELD])
+        base_records = int(reveal[DISCLOSURE_BASE_RECORDS_FIELD])
+        base_audits = int(reveal[DISCLOSURE_BASE_AUDITS_FIELD])
+        current = (int(ledger.disclosed_records), int(ledger.audits))
+        before = (base_records, base_audits)
+        after = (base_records + records, base_audits + 1)
+        if current == before:
+            ledger.record_disclosure(records)
+        elif current != after:
+            # Another writer or a rolled-back/partially restored accountant
+            # makes additive repair ambiguous. Stop rather than under-counting
+            # this disclosure or charging it twice.
+            raise RuntimeError(
+                "audit disclosure ledger diverged from its keyed durable journal"
+            )
+
+        state_file = getattr(self, "_dp_state_file", None)
+        if state_file:
+            # Do not swallow this error: the published entry remains journaled
+            # and every later loop/restart retries the idempotent reconciliation.
+            accountant.save_state(state_file)
+        self._store_audit_reveal(
+            key,
+            {**self.audit_reveals[key], DISCLOSURE_CHARGED_FIELD: True},
+        )
+        return True
+
+    def _reconcile_pending_audit_disclosures(self) -> int:
+        """Repair every unconfirmed publication intent before chain work."""
+        reconciled = 0
+        for key in list(self.audit_reveals):
+            if self._reconcile_audit_disclosure(key):
+                reconciled += 1
+        return reconciled
+
+    def _charge_audit_disclosure(self, transcript: dict[str, Any] | None) -> None:
+        """Legacy in-process helper retained for callers outside publication.
+
+        Publication itself uses the keyed journal above. This helper has no
+        crash-safe audit key and therefore must never be used on that path.
+        """
+        records = self._audit_disclosure_records(transcript)
+        if records is None:
+            return
+        accountant = getattr(self, "dp_accountant", None)
+        ledger = getattr(accountant, "audit_disclosure", None)
+        if ledger is None:
             return
         ledger.record_disclosure(records)
-        if self._dp_state_file:
-            try:
-                accountant.save_state(self._dp_state_file)
-            except Exception:  # noqa: BLE001 - accounting must not fail a publish
-                pass
+        state_file = getattr(self, "_dp_state_file", None)
+        if state_file:
+            accountant.save_state(state_file)
 
     def _pott_audit_reveal(self, epoch: int, shard_index: int) -> dict[str, Any] | None:
         """The transcript opening for a selected audit, or `None`.
@@ -1389,7 +1864,8 @@ class FLWorker:
             )
         print(json.dumps(detail), flush=True)
 
-    def _record_privacy_spend(self, num_steps: int) -> float:
+    def _project_privacy_spend(self, num_steps: int) -> float:
+        """Fail before local preparation when a round cannot fit the budget."""
         num_steps = int(num_steps)
         if num_steps <= 0:
             raise ValueError("num_steps must be positive for DP accounting")
@@ -1405,8 +1881,12 @@ class FLWorker:
                 f"{projected_epsilon:.6f} exceeds target "
                 f"{self.config.privacy.dp_target_epsilon:.6f}"
             )
+        return projected_epsilon
+
+    def _record_privacy_spend(self, num_steps: int) -> float:
+        projected_epsilon = self._project_privacy_spend(num_steps)
         self.dp_accountant.record_steps(
-            num_steps,
+            int(num_steps),
             sigma=self.config.privacy.dp_sigma,
             sampling_rate=self.config.privacy.dp_sampling_rate,
         )
@@ -1501,6 +1981,11 @@ class FLWorker:
         v2_update: dict[str, Any] | None = None,
         transcript_meta: dict[str, Any] | None = None,
     ) -> WorkerResult:
+        reveal_key = self._audit_reveal_key(epoch, shard_index)
+        # Defense in depth for direct callers: daemon-level reconciliation is
+        # intentionally before training, but nobody may enter the DP-spend /
+        # opening-overwrite section while an earlier submission is unresolved.
+        self.require_round_submission_safe(epoch, shard_index)
         # MED-10: an empty data loader yields num_samples == 0. Fail loudly
         # and STOP this round instead of committing a zero gradient (which the
         # chain rejects) or letting the daemon retry forever, and never spend
@@ -1513,7 +1998,15 @@ class FLWorker:
         effective_num_steps = (
             int(num_steps) if num_steps is not None else int(self.config.worker.local_steps)
         )
-        self._record_privacy_spend(effective_num_steps)
+        # The real charge stays after the durable ``prepared`` guard, but a
+        # read-only budget preflight belongs before all round preparation. A
+        # known exhausted budget must not strand a prepared opening that can
+        # only be cleared by operator reconciliation.
+        self._project_privacy_spend(effective_num_steps)
+        # Never evict an older opening to make room: its delayed selection may
+        # still resolve in a later block. Refuse this commitment before the
+        # bounded durable queue or local privacy journal advances.
+        self._ensure_audit_reveal_capacity(reveal_key)
         # M7: mix fresh worker entropy with the on-chain round seed so noise
         # cannot be pre-ground before the chain fixes the round randomness;
         # the derived seed is still what the attestation commits to (and is
@@ -1535,26 +2028,31 @@ class FLWorker:
         # Retain the DP audit material so this worker can answer a
         # probabilistic audit for this commitment (see flchain_fl.settlement).
         clipped_norm = max(0.0, min(gradient_norm, self.dp.max_gradient_norm))
-        reveal_key = (
-            self._audit_worker_identity(),
-            int(self.config.chain.task_id),
-            int(epoch),
-            int(shard_index),
+        self._store_audit_reveal(
+            reveal_key,
+            {
+                "dp_noise_seed": dp_seed,
+                "dp_sigma": self.config.privacy.dp_sigma,
+                "local_entropy": local_entropy,
+                "chain_beacon": chain_beacon,
+                "beacon_block": beacon_block,
+                "dp_vrf_pre_output": dp_vrf_pre_output,
+                "dp_vrf_proof": dp_vrf_proof,
+                "claimed_privatized_norm": privatized_norm,
+                "reexecuted_clipped_norm": clipped_norm,
+                "max_gradient_norm": self.dp.max_gradient_norm,
+                # This state is durable before any submission RPC is entered.
+                SUBMISSION_STATE_FIELD: SUBMISSION_PREPARED,
+                OPENING_PUBLISHED_FIELD: False,
+            },
         )
-        self.audit_reveals[reveal_key] = {
-            "dp_noise_seed": dp_seed,
-            "dp_sigma": self.config.privacy.dp_sigma,
-            "local_entropy": local_entropy,
-            "chain_beacon": chain_beacon,
-            "beacon_block": beacon_block,
-            "dp_vrf_pre_output": dp_vrf_pre_output,
-            "dp_vrf_proof": dp_vrf_proof,
-            "claimed_privatized_norm": privatized_norm,
-            "reexecuted_clipped_norm": clipped_norm,
-            "max_gradient_norm": self.dp.max_gradient_norm,
-        }
-        while len(self.audit_reveals) > self._max_audit_reveals:
-            self.audit_reveals.pop(next(iter(self.audit_reveals)))
+        # Persist the round guard BEFORE the local RDP charge. Every operation
+        # above is local preparation and releases nothing; a beacon/VRF/noise or
+        # state-write failure must therefore consume no budget. Conversely, a
+        # crash after this point leaves ``prepared`` behind, and the recovery
+        # guard parks rather than automatically charging/retraining the same
+        # logical round a second time.
+        self._record_privacy_spend(effective_num_steps)
         proof_context = ProofContext(
             task_id=self.config.chain.task_id,
             epoch=epoch,
@@ -1604,10 +2102,15 @@ class FLWorker:
                 shard_index,
                 self.chain_client,
             )
+            # The fsynced state transition is the write-ahead submission intent.
+            # After this point a lost response is ambiguous even if a later
+            # storage query currently returns false.
+            self._set_audit_submission_state(reveal_key, SUBMISSION_SUBMITTING)
             try:
                 submission_index = self.chain_client.submit_commitment(
                     self.config.chain.task_id, payload
                 )
+                self._set_audit_submission_state(reveal_key, SUBMISSION_CONFIRMED)
                 last_error = None
                 break
             except ConnectionError as exc:
@@ -1621,6 +2124,10 @@ class FLWorker:
                     )
                 ):
                     raise
+                # These markers are decoded on-chain dispatch rejections, so a
+                # freshly signed in-process retry is safe. Keep the durable
+                # state at ``submitting`` nevertheless: ``prepared`` is reserved
+                # as proof that no submission RPC was ever entered.
                 last_error = exc
         if last_error is not None:
             raise last_error
@@ -1650,6 +2157,7 @@ class FLWorker:
         masked_payload: bytes | None = None,
         transcript_meta: dict[str, Any] | None = None,
     ) -> WorkerResult:
+        self.require_round_submission_safe(epoch, shard_index)
         if not quantized_values:
             raise ValueError("quantized_values must not be empty")
         v2_update = _build_v2_update_metadata(
@@ -1747,8 +2255,17 @@ class FLWorker:
         shard_index: int,
         epoch: int,
     ) -> WorkerResult:
+        # This is deliberately before `_pott_begin`: beginning PoTT mutates the
+        # loader/recorder, and training writes per-step state. Recovery must not
+        # touch either when an earlier submission may already be live.
+        self.require_round_submission_safe(epoch, shard_index)
         recorder = self._pott_begin(trainer, epoch)
         train_result = trainer.train_steps(self.config.worker.local_steps)
+        # Reconcile again before persisting the transcript or entering the DP
+        # section, closing the window in which a previously ambiguous submit
+        # becomes visible while this local training call is running.
+        self.require_round_submission_safe(epoch, shard_index)
+        transcript_meta = self._pott_finish(recorder)
         return self.process_round(
             gradient_norm=train_result.gradient_norm,
             shard_index=shard_index,
@@ -1756,7 +2273,7 @@ class FLWorker:
             epoch=epoch,
             num_steps=train_result.num_steps,
             loss=train_result.loss,
-            transcript_meta=self._pott_finish(recorder),
+            transcript_meta=transcript_meta,
         )
 
     def _compress_delta(self, delta: list[float]) -> tuple[list[float], dict[str, int]]:
@@ -1818,17 +2335,20 @@ class FLWorker:
           fixed coordinate window (``vector_meta.vector_len`` = uniform
           window size ``ceil(len/num_shards)``, zero-padded last shard).
         """
+        self.require_round_submission_safe(epoch, shard_index)
         adapter_only = bool(getattr(trainer, "adapter_only", False))
         recorder = self._pott_begin(trainer, epoch)
         if adapter_only:
             from .model_vector import flatten_trainable_state
 
             before, _ = flatten_trainable_state(trainer.model)
-            train_result = trainer.train_steps(self.config.worker.local_steps)
-            after, _ = flatten_trainable_state(trainer.model)
         else:
             before, _ = flatten_state(trainer.model.state_dict())
-            train_result = trainer.train_steps(self.config.worker.local_steps)
+        train_result = trainer.train_steps(self.config.worker.local_steps)
+        self.require_round_submission_safe(epoch, shard_index)
+        if adapter_only:
+            after, _ = flatten_trainable_state(trainer.model)
+        else:
             after, _ = flatten_state(trainer.model.state_dict())
         delta = [a - b for a, b in zip(after, before, strict=True)]
         delta, compression_meta = self._compress_delta(delta)
@@ -1854,6 +2374,7 @@ class FLWorker:
             from .model_sharding import shard_slice
 
             quantized = shard_slice(quantized, num_shards, int(shard_index))
+        transcript_meta = self._pott_finish(recorder)
         result = self.process_v2_vector_round(
             gradient_norm=train_result.gradient_norm,
             quantized_values=quantized,
@@ -1862,7 +2383,7 @@ class FLWorker:
             epoch=epoch,
             num_steps=train_result.num_steps,
             loss=train_result.loss,
-            transcript_meta=self._pott_finish(recorder),
+            transcript_meta=transcript_meta,
         )
         if result.v2_update is not None:
             result.v2_update["compression"] = dict(compression_meta)
@@ -2808,13 +3329,14 @@ def _build_chain_client(config: FLConfig, chain_backend: str):
     if chain_backend == "substrate":
         auto_seal = _env_flag("CHAIN_AUTO_SEAL", False)
         signer_uri = os.getenv("CHAIN_SIGNER_URI")
-        sudo_uri = os.getenv("CHAIN_SUDO_URI")
+        sudo_uri = os.getenv("CHAIN_SUDO_URI") or None
         if not signer_uri:
             raise RuntimeError("CHAIN_SIGNER_URI is required for substrate backend")
-        if sudo_uri is None:
-            sudo_uri = signer_uri
         if os.getenv("CHAIN_ALLOW_DEV_KEYS", "0") != "1":
-            for label, value in {"CHAIN_SIGNER_URI": signer_uri, "CHAIN_SUDO_URI": sudo_uri}.items():
+            for label, value in {
+                "CHAIN_SIGNER_URI": signer_uri,
+                "CHAIN_SUDO_URI": sudo_uri,
+            }.items():
                 if value in {"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"}:
                     raise RuntimeError(f"{label} uses a public dev key; set CHAIN_ALLOW_DEV_KEYS=1 only for local tests")
         return SubstrateRPCClient(
@@ -2880,7 +3402,11 @@ def main() -> int:
     if audit_reveal_directory:
         from .audit_transport import AuditRevealStore
 
-        audit_reveal_store = AuditRevealStore(audit_reveal_directory)
+        audit_reveal_store = AuditRevealStore(
+            audit_reveal_directory,
+            signer=getattr(chain_client, "sign_audit_reveal", None),
+            require_auth=(deployment_mode == "production"),
+        )
 
     # Prefer the on-chain public parameters when available so the worker proves
     # against exactly what validators verify. Falls back to whatever the worker
@@ -3203,6 +3729,47 @@ def main() -> int:
                 time.sleep(max(round_interval_seconds, 3.0))
                 continue
 
+            resumed = _resume_round_result(pending_round, epoch)
+            if resumed is None:
+                try:
+                    worker.require_round_submission_safe(epoch, shard_index)
+                except PendingCommitmentRecoveryError as exc:
+                    # No watchdog is armed and no trainer/PoTT state has been
+                    # touched. Re-poll until the epoch advances or an operator
+                    # reconciles the ambiguous submission; never call a
+                    # duplicate "done" merely because the chain rejected it.
+                    recovery_action = {
+                        "confirmed": (
+                            "restore exact aggregator round materials or use the "
+                            "operator-approved stuck-epoch recovery procedure"
+                        ),
+                        "unknown": "restore authoritative chain RPC and reconcile",
+                        "prepared": (
+                            "reconcile the durable pre-submission material and its "
+                            "local privacy charge before retrying"
+                        ),
+                        "ambiguous": (
+                            "wait for inclusion/finality or perform explicit operator "
+                            "reconciliation"
+                        ),
+                    }.get(exc.status, "perform explicit operator reconciliation")
+                    print(
+                        json.dumps(
+                            {
+                                "event": "round_submission_recovery_parked",
+                                "epoch": epoch,
+                                "shard_index": shard_index,
+                                "status": exc.status,
+                                "submission_state": exc.submission_state,
+                                "recovery_action": recovery_action,
+                                "error": str(exc)[:200],
+                            }
+                        ),
+                        flush=True,
+                    )
+                    time.sleep(max(round_interval_seconds, 3.0))
+                    continue
+
             config.worker.local_steps = _resolve_min_local_steps(
                 chain_client, base_local_steps
             )
@@ -3278,9 +3845,9 @@ def main() -> int:
                             # Shard-range rounds zero-pad the shared vector
                             # beyond the model size; the model's coordinates
                             # are always the leading manifest.total entries.
-                            from .model_vector import unflatten
-
                             import torch
+
+                            from .model_vector import unflatten
 
                             updated = [
                                 base[i] + float(delta[i])
@@ -3330,7 +3897,6 @@ def main() -> int:
                         )
 
             try:
-                resumed = _resume_round_result(pending_round, epoch)
                 if resumed is not None:
                     # A previous iteration already committed this epoch
                     # on-chain but died in an aggregator leg — replay the
@@ -3401,23 +3967,13 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001
                 # A single round's failure must not crash the process: exiting
                 # drops the worker until docker restarts it, and the restarted
-                # process — not knowing what it already submitted — re-submits
-                # and hits DuplicateCommitment, cascading into a restart burst
-                # (observed live on the devnet). Two cases:
-                #   * DuplicateCommitment (spec-16 fl-pow error 0x22): this
-                #     worker already submitted for ``epoch`` from a PREVIOUS
-                #     process (a live restart lost the round-resume cache and
-                #     the original materials with it); mark the epoch done and
-                #     wait for it to advance. In-process retries never land
-                #     here — ``pending_round`` replays the aggregator legs
-                #     without re-committing.
-                #   * anything else (submit timeout, aggregator hiccup): log
-                #     and retry the next iteration at the live chain epoch —
-                #     resuming from ``pending_round`` when the on-chain
-                #     commitment already landed.
+                # process must reconcile the retained write-ahead submission
+                # state before any retry can train again. A later aggregator
+                # hiccup still resumes from ``pending_round`` with identical
+                # materials. DuplicateCommitment is NEVER interpreted as
+                # completion: doing so can strand the data plane and discard
+                # the only audit opening after a response-loss restart.
                 msg = str(exc)
-                if "0x22000000" in msg.lower() or "duplicatecommitment" in msg.lower():
-                    last_processed_epoch = epoch
                 print(
                     json.dumps(
                         {"event": "round_error", "epoch": epoch, "error": msg[:200]}

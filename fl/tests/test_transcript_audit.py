@@ -20,6 +20,7 @@ from flchain_fl.transcript_audit import (
     FINDING_LEAF_PATH_INVALID,
     FINDING_NO_DATASET_COMMITMENT,
     FINDING_NO_REVEAL,
+    FINDING_NOT_REEXECUTABLE,
     FINDING_STEP_MISMATCH,
     AuditVerdict,
     TranscriptAuditor,
@@ -130,6 +131,8 @@ def honest_round(tmp_path):
     chain.commitment_meta = {
         "training_commitment": meta["training_commitment"],
         "transcript_root": meta["transcript_root"],
+        "num_leaves": meta["num_leaves"],
+        "scale_log2": meta["scale_log2"],
     }
     chain.get_commitment_transcript_meta = lambda *_a, **_k: chain.commitment_meta
 
@@ -225,6 +228,8 @@ def test_a_fabricated_step_is_caught(honest_round):
     fixture["chain"].commitment_meta = {
         "training_commitment": honest_round["meta"]["training_commitment"],
         "transcript_root": forged_root,
+        "num_leaves": honest_round["meta"]["num_leaves"],
+        "scale_log2": honest_round["meta"]["scale_log2"],
     }
 
     result = _audit(fixture, reveal=reveal)
@@ -239,9 +244,10 @@ def test_a_fabricated_step_is_caught(honest_round):
 # --- the other checks ----------------------------------------------------
 
 
-def test_a_missing_reveal_is_a_failure_never_a_pass(honest_round):
+def test_a_missing_reveal_is_inconclusive_never_worker_fail_or_pass(honest_round):
     result = _audit(honest_round, reveal=None)
     assert not result.passed and result.score_bps == 0
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
     assert [f.kind for f in result.findings] == [FINDING_NO_REVEAL]
 
 
@@ -277,6 +283,17 @@ def test_lying_about_batch_size_breaks_the_commitment(honest_round):
     result = _audit(honest_round)
     assert not result.passed
     assert any(f.kind == FINDING_COMMITMENT_MISMATCH for f in result.findings)
+
+
+def test_reveal_scale_must_match_chain_and_hyper_profile(honest_round):
+    honest_round["reveal"]["scale_log2"] = 8
+    result = _audit(honest_round)
+    assert result.verdict is AuditVerdict.FAIL
+    assert any(
+        finding.kind == FINDING_COMMITMENT_MISMATCH
+        and "scale/length" in finding.detail
+        for finding in result.findings
+    )
 
 
 def test_a_substituted_batch_is_caught(honest_round):
@@ -357,6 +374,28 @@ def test_reexecutor_exception_is_inconclusive_not_worker_fail(honest_round):
     assert result.steps_reexecuted == 0
 
 
+def test_non_finite_reexecution_is_inconclusive_not_a_silent_pass(honest_round):
+    # IEEE comparisons make ``nan > epsilon`` false. Without an explicit
+    # finite-value gate, a broken numerical backend could therefore turn an
+    # unverifiable step into PASS and split an audit committee.
+    class _ReturnsNaN:
+        def step(self, **kwargs):  # noqa: D102
+            return [float("nan")] * len(kwargs["state_before"])
+
+    auditor = TranscriptAuditor(honest_round["chain"], reexecutor=_ReturnsNaN())
+    result = auditor.audit(
+        worker="",
+        task_id=TASK,
+        epoch=EPOCH,
+        shard_index=0,
+        steps=honest_round["steps"],
+        reveal=honest_round["reveal"],
+    )
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert not result.passed
+    assert result.steps_reexecuted == 0
+
+
 def test_epsilon_comes_from_chain_policy_provider(honest_round):
     # Two verifier sidecars with different local environment values must still
     # converge on the chain policy. The audit module never reads os.environ;
@@ -384,6 +423,22 @@ def test_epsilon_comes_from_chain_policy_provider(honest_round):
     assert result.passed
     assert result.verdict is AuditVerdict.PASS
     assert result.policy_id == 7
+
+
+@pytest.mark.parametrize("epsilon", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_policy_epsilon_abstains(honest_round, epsilon):
+    """A malformed policy value cannot exploit IEEE comparisons to PASS."""
+    result = _audit(
+        honest_round,
+        epsilon=lambda **scope: {
+            "policy_id": 7,
+            "epsilon": epsilon,
+            "min_reexecuted_steps": 3,
+        },
+    )
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert not result.passed
+    assert result.steps_reexecuted == 0
 
 
 def test_policy_lookup_is_scoped_to_the_audited_worker():
@@ -432,6 +487,31 @@ def test_incompatible_chain_policy_abstains(honest_round):
     )
     assert result.verdict is AuditVerdict.INCONCLUSIVE
     assert not result.passed
+
+
+def test_self_consistent_hyperparameters_outside_calibrated_profile_abstain(
+    honest_round,
+):
+    """A valid commitment cannot make an uncalibrated execution profile PASS."""
+
+    def policy(**_scope):
+        return {
+            "policy_id": 7,
+            "epsilon": 0.01,
+            "min_reexecuted_steps": 3,
+            "expected_hyper_params": {"batch_size": 8, "clip_norm": 1.0},
+        }
+
+    result = _audit(honest_round, epsilon=policy)
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert not result.passed
+    assert result.steps_reexecuted == 0
+    assert result.policy_id == 7
+    assert any(
+        finding.kind == FINDING_NOT_REEXECUTABLE
+        and "calibrated execution profile" in finding.detail
+        for finding in result.findings
+    )
 
 
 def test_chain_policy_rpc_failure_abstains(honest_round):
@@ -491,6 +571,44 @@ def test_the_transcript_is_unwrapped_from_the_worker_reveal_envelope(honest_roun
         "transcript": honest_round["reveal"],
     }
     result = _audit(honest_round, reveal=enveloped)
+    assert result.passed, result.findings
+    assert result.steps_reexecuted == len(honest_round["steps"])
+
+
+def test_selected_reveal_transport_preserves_transcript_for_reexecution(
+    honest_round, tmp_path
+):
+    """Exercise the real worker mailbox boundary before PoTT verification.
+
+    A serializer that retains only the DP fields makes the direct-envelope
+    test above pass while every cross-process verifier receives a malformed
+    reveal. This pins the selected-only transport and auditor together.
+    """
+    from flchain_fl.audit_transport import AuditRevealStore
+
+    store = AuditRevealStore(tmp_path / "selected-reveals")
+    store.publish(
+        WORKER,
+        TASK,
+        EPOCH,
+        0,
+        {
+            "dp_noise_seed": b"n" * 32,
+            "dp_sigma": 1.1,
+            "local_entropy": b"l" * 32,
+            "chain_beacon": b"b" * 32,
+            "beacon_block": 10,
+            "dp_vrf_pre_output": b"p" * 32,
+            "dp_vrf_proof": b"v" * 64,
+            "transcript": honest_round["reveal"],
+        },
+    )
+
+    transported = store.peek(WORKER, TASK, EPOCH, 0)
+    assert transported is not None
+    assert transported.transcript is not None
+    assert len(transported.transcript["steps"]) == len(honest_round["steps"])
+    result = _audit(honest_round, reveal=transported)
     assert result.passed, result.findings
     assert result.steps_reexecuted == len(honest_round["steps"])
 

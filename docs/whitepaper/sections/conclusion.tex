@@ -3,11 +3,11 @@
 
 \subsection{Summary}
 
-We have presented \flchain{}, a decentralized compute network that transforms the wasted energy of Proof-of-Work mining into productive Federated Learning training. The system's hybrid FL-PoW + DPoS consensus mechanism decouples fast block production (3-second DPoS blocks) from heavyweight compute verification (30-second FL-PoW rounds), enabling high transaction throughput alongside meaningful machine learning output.
+We have presented \flchain{}, a decentralized compute network for productive Federated Learning training. Aura slot authoring and GRANDPA finality run over DPoS-elected session authorities; a separate FL-PoW protocol verifies contribution evidence at the slower training cadence. FL verification does not participate in fork choice or block finality.
 
 The core technical contribution is the VSS-based verification layer built on Integer Commitments over $\QRN{}$. By proving gradient validity through $\Sigma$-protocol NIZKs---$\Rrange{}$ for norm bounds and $\Rmod{}$ for shard consistency---\flchain{} achieves on-chain verification without trusted setup, at approximately 25$\times$ lower proving cost than zk-SNARK alternatives. Critically, the VSS layer's pre-validation of all inputs enables a semi-honest simplification of the secure aggregation protocol, reducing communication overhead by approximately 40\% compared to malicious-secure variants.
 
-The four-layer privacy defense (differential privacy, semi-honest secure aggregation, VSS input validation, and probabilistic audit) provides strong privacy guarantees with formal security properties: completeness, soundness under the Strong RSA assumption, and zero-knowledge in the Random Oracle Model. The Shapley-weighted incentive mechanism with progressive slashing ensures that honest computation is the dominant strategy for rational participants.
+The underlying VSS proof relations have formal completeness, soundness under the Strong RSA assumption, and zero-knowledge properties in the Random Oracle Model. End-to-end privacy remains conditional: the deployed default does not enforce per-sample DP-SGD, secure aggregation is semi-honest, and selected T1 audits disclose bounded raw records to their committee. The Shapley-weighted incentive and progressive slashing model seeks negative expected value for cheating under declared audit-cost and bond assumptions; it is not an unconditional proof that honest computation is dominant.
 
 \subsection{Limitations}
 

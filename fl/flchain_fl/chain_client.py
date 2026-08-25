@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
 import os
 import socket
 import threading
 import time
+from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar
 
 from ._encoding import int_to_bytes as _int_to_bytes
@@ -68,6 +68,16 @@ class TaskRecord:
     epoch: int = 1
 
 
+@dataclass(frozen=True, slots=True)
+class AuditPruneSnapshot:
+    """Audit work and retirement guards from one finalized chain state."""
+
+    task_epoch: int
+    pending_audits: tuple[dict[str, Any], ...]
+    selection_pending: frozenset[tuple[int, str]]
+    finalized_block_hash: str
+
+
 #: Phases of the on-chain aggregation-round state machine mirrored by the
 #: in-memory client (chain/pallets/aggregation, spec 11).
 _LIVE_ROUND_PHASES = (
@@ -88,6 +98,10 @@ class InMemoryChainClient:
         self.tasks: dict[int, TaskRecord] = {}
         #: task_id -> pending audit requests (mirrors FlPow.PendingAudits).
         self.pending_audits: dict[int, list[dict[str, Any]]] = {}
+        # Delayed selections not yet resolved, keyed like
+        # PendingSelectionsByEpochWorker. Tests may populate this explicitly;
+        # zero is the normal in-memory default once selection has resolved.
+        self.pending_selection_counts: dict[tuple[int, str], int] = {}
         # Authoritative task-facing params id.  In spec 16 this may be the
         # ceremony-bound id rather than ``PublicParams.params_id()`` (the
         # legacy hash of the group fields alone).
@@ -193,9 +207,10 @@ class InMemoryChainClient:
     ) -> str:
         """S2 mirror of `TaskRegistry::commit_task_dataset`.
 
-        Effective from the task's NEXT epoch, and supersedes at most one prior
-        entry — the same shape the pallet enforces, so a test that passes here
-        is testing the real resolution rule.
+        Effective from the task's NEXT epoch and immutable for that
+        ``(task, worker)``. An exact retry is idempotent; changed data must use
+        a new task, matching the pallet rule that keeps audit/challenge evidence
+        available for the full task lifetime.
         """
         if not int(n_records) or not any(_hash32_bytes(data_root)):
             raise ValueError("dataset commitment must be non-empty")
@@ -203,20 +218,22 @@ class InMemoryChainClient:
         task = self.tasks.get(int(task_id))
         epoch = int(getattr(task, "epoch", 0) or 0)
         existing = self.dataset_commitments.get(key)
+        if existing is not None:
+            if (
+                bytes(existing["data_root"]) == bytes(_hash32_bytes(data_root))
+                and int(existing["n_records"]) == int(n_records)
+            ):
+                return "in-memory"
+            raise ValueError(
+                "dataset commitment is immutable for this task; changed data "
+                "requires a new task"
+            )
         self.dataset_commitments[key] = {
             "data_root": bytes(_hash32_bytes(data_root)),
             "n_records": int(n_records),
             "effective_from_epoch": epoch + 1,
             "committed_at": 0,
-            "previous": (
-                {
-                    "data_root": existing["data_root"],
-                    "n_records": existing["n_records"],
-                    "effective_from_epoch": existing["effective_from_epoch"],
-                }
-                if existing
-                else None
-            ),
+            "previous": None,
         }
         return "in-memory"
 
@@ -359,6 +376,34 @@ class InMemoryChainClient:
         for a path the worker's own comments claim the in-memory backend
         supports. Tests populate ``pending_audits`` directly."""
         return list(self.pending_audits.get(int(task_id), []))
+
+    def get_audit_prune_snapshot(
+        self,
+        task_id: int,
+        epoch_workers: set[tuple[int, str]],
+    ) -> AuditPruneSnapshot:
+        """Copy the in-memory audit state as the finalized-snapshot twin."""
+        task_id = int(task_id)
+        if task_id not in self.tasks:
+            raise KeyError(f"task {task_id} is not registered")
+        normalized = {
+            (int(epoch), str(worker)) for epoch, worker in epoch_workers
+        }
+        return AuditPruneSnapshot(
+            task_epoch=int(self.tasks[task_id].epoch),
+            pending_audits=tuple(
+                dict(entry) for entry in self.pending_audits.get(task_id, [])
+            ),
+            selection_pending=frozenset(
+                (epoch, worker)
+                for epoch, worker in normalized
+                if int(self.pending_selection_counts.get((epoch, worker), 0)) > 0
+            ),
+            finalized_block_hash="in-memory",
+        )
+
+    def audit_selection_pending(self, epoch: int, worker: str) -> bool:
+        return int(self.pending_selection_counts.get((int(epoch), str(worker)), 0)) > 0
 
     def get_task_epoch(self, task_id: int) -> int:
         if task_id not in self.tasks:
@@ -995,7 +1040,10 @@ class SubstrateRPCClient:
             _validate_signer_uri("CHAIN_SUDO_URI", effective_sudo_uri)
 
         try:
-            from substrateinterface import Keypair, SubstrateInterface  # type: ignore[import-untyped]
+            from substrateinterface import (  # type: ignore[import-untyped]
+                Keypair,
+                SubstrateInterface,
+            )
         except ImportError as exc:
             raise ImportError(
                 "The 'substrate-interface' package is required for SubstrateRPCClient. "
@@ -1045,16 +1093,12 @@ class SubstrateRPCClient:
         # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
         self._check_runtime_capability()
 
-    #: Oldest runtime spec_version this client supports (spec 21 re-keyed
-    #: the Aggregation round storage by `(task_id, shard_index)` — this
-    #: client always queries the shard-keyed shape — and changed the
-    #: receipt-digest layout (RECEIPT-V2 with shard_index); spec 15 appended
-    #: the `task_profile` field to `CreateTaskParams`/`TrainingTaskData`
-    #: (M6 data-plane profile); spec 14 added the
-    #: `Aggregation.report_round_loss` committee surface; spec 13 changed
-    #: the SCALE layout of `TaskRegistry.bond_aggregator` and added the M4
-    #: attestation/challenge surface).
-    MIN_SUPPORTED_SPEC_VERSION = 21
+    #: Oldest runtime spec_version this client supports. Spec 33 introduces
+    #: FL protocol v3's authenticated audit-reveal envelope and the
+    #: permissionless settled-vote pruning call used by the production
+    #: operator. Running this client against an older runtime would otherwise
+    #: fail late or silently retain protocol state indefinitely.
+    MIN_SUPPORTED_SPEC_VERSION = 33
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(
@@ -1090,6 +1134,27 @@ class SubstrateRPCClient:
         """Signer SS58 identity stored in on-chain audit requests."""
         del worker_id
         return self.account_id
+
+    def sign_audit_reveal(self, message: bytes) -> bytes:
+        """Authenticate a selected reveal as this worker's chain account."""
+        return bytes(self._signer.sign(bytes(message)))
+
+    def verify_audit_reveal_signature(
+        self, worker: str, message: bytes, signature: bytes
+    ) -> bool:
+        """Verify a reveal envelope against the worker account stored on-chain."""
+        from substrateinterface import (  # type: ignore[import-untyped]
+            Keypair,
+            KeypairType,
+        )
+
+        public_key = self.account_pubkey(worker)
+        return bool(
+            Keypair(
+                public_key=public_key,
+                crypto_type=KeypairType.SR25519,
+            ).verify(bytes(message), bytes(signature))
+        )
 
     def is_connected(self) -> bool:
         try:
@@ -1552,7 +1617,9 @@ class SubstrateRPCClient:
         Takes effect at the task's NEXT epoch, so it can never retroactively
         cover a round already being audited. Requires the signer to be a live
         registered worker AND present in the task's assignments — this repo has
-        no "join task" step, the scheduler attaches workers.
+        no "join task" step, the scheduler attaches workers. The commitment is
+        immutable for the task lifetime; changed data requires a new task so an
+        open audit or fraud challenge never loses its historical root.
         """
         call = self._substrate.compose_call(
             call_module="TaskRegistry",
@@ -2095,14 +2162,66 @@ class SubstrateRPCClient:
         result = self._query_value("FlPow", "PendingAudits", [task_id])
         return [dict(entry) for entry in (result or [])]
 
+    def get_audit_prune_snapshot(
+        self,
+        task_id: int,
+        epoch_workers: set[tuple[int, str]],
+    ) -> AuditPruneSnapshot:
+        """Read publish/prune state at one GRANDPA-finalized block hash.
+
+        Pinning all three storage families to the same immutable state avoids
+        both cross-head TOCTOU and best-head reorgs. A caller must treat any
+        exception as unknown and retain its private opening.
+        """
+        finalized_hash = self._get_finalized_head_hash()
+        task = self._query_value(
+            "TaskRegistry",
+            "Tasks",
+            [int(task_id)],
+            block_hash=finalized_hash,
+        )
+        if task is None:
+            raise ConnectionError(f"task {task_id} not found at finalized head")
+        task_epoch = int(task.get("epoch", 0)) if isinstance(task, dict) else 0
+        raw_pending = self._query_value(
+            "FlPow",
+            "PendingAudits",
+            [int(task_id)],
+            block_hash=finalized_hash,
+        )
+        normalized = {
+            (int(epoch), str(worker)) for epoch, worker in epoch_workers
+        }
+        selection_pending: set[tuple[int, str]] = set()
+        for epoch, worker in sorted(normalized):
+            raw = self._query_value(
+                "FlPow",
+                "PendingSelectionsByEpochWorker",
+                [epoch, self._resolve_account_id(worker)],
+                block_hash=finalized_hash,
+            )
+            if int(raw or 0) > 0:
+                selection_pending.add((epoch, worker))
+        return AuditPruneSnapshot(
+            task_epoch=task_epoch,
+            pending_audits=tuple(dict(entry) for entry in (raw_pending or [])),
+            selection_pending=frozenset(selection_pending),
+            finalized_block_hash=finalized_hash,
+        )
+
+    def list_open_audit_challenges(self, task_id: int) -> list[dict[str, Any]]:
+        """Enumerable second-opinion work for challenge committees."""
+        result = self._query_value("FlPow", "OpenAuditChallenges", [task_id])
+        return [dict(entry) for entry in (result or [])]
+
     def audit_steps_for(
         self, task_id: int, worker: str, epoch: int, shard_index: int
     ) -> list[int] | None:
         """P2b: the transcript steps this audit probes, per the CHAIN.
 
         `None` = the audit cannot be scoped: the delayed beacon has not
-        resolved, or the commitment carried no PoTT binding. The auditor
-        treats that as a FAILURE — an unauditable round is not a clean one.
+        resolved, or the commitment carried no PoTT binding. The tri-state
+        auditor treats that as INCONCLUSIVE and abstains; it is never PASS.
 
         Derived from the pinned beacon rather than recomputed from live
         entropy: `AuditEntropy` keeps moving, and a verifier deriving
@@ -2315,9 +2434,84 @@ class SubstrateRPCClient:
         return members
 
     def audit_vote_deadline(self, key: bytes) -> int | None:
-        """The chain deadline for this audit's commit/reveal window."""
+        """The chain deadline at which this audit's reveal phase closes."""
         raw = self._query_value("FlPow", "AuditVoteDeadlines", ["0x" + key.hex()])
         return int(raw) if raw is not None else None
+
+    def audit_vote_commit_deadline(self, key: bytes) -> int | None:
+        """The chain deadline at which this audit's commit phase closes.
+
+        Spec 33 keeps this in a distinct storage item so the existing
+        ``AuditVoteDeadlines`` SCALE value remains the reveal deadline.
+        Missing storage is a protocol mismatch, never permission to collapse
+        commit and reveal into one copyable phase.
+        """
+        raw = self._query_value(
+            "FlPow", "AuditVoteCommitDeadlines", ["0x" + key.hex()]
+        )
+        return int(raw) if raw is not None else None
+
+    def audit_vote_commit(self, key: bytes) -> bytes | None:
+        """This signer's exact on-chain commitment under an audit vote key.
+
+        A ``DuplicateAuditVote`` dispatch error proves only that *some*
+        commitment already exists for this verifier and key. Recovery may
+        treat it as acknowledgement of the locally retained nonce only when
+        these bytes match exactly.
+        """
+        raw = self._query_value(
+            "FlPow",
+            "AuditVoteCommits",
+            ["0x" + bytes(key).hex(), self._resolve_account_id(None)],
+        )
+        if raw is None:
+            return None
+        return _strict_hash32_bytes(raw, field="FlPow.AuditVoteCommits")
+
+    def audit_selection_pending(self, epoch: int, worker: str) -> bool:
+        """Whether delayed audit selection still needs this worker's opening."""
+        raw = self._query_value(
+            "FlPow",
+            "PendingSelectionsByEpochWorker",
+            [int(epoch), self._resolve_account_id(worker)],
+        )
+        return int(raw or 0) > 0
+
+    def audit_challenge_attempt(self, key: bytes) -> int:
+        """Current bounded challenge attempt for a base audit key."""
+        raw = self._query_value(
+            "FlPow", "AuditChallengeAttempts", ["0x" + key.hex()]
+        )
+        return int(raw or 0)
+
+    def settled_audit_vote(self, key: bytes) -> dict[str, Any] | None:
+        """Retained verdict metadata needed to honor the challenge window."""
+        raw = self._query_value("FlPow", "SettledAuditVotes", ["0x" + key.hex()])
+        if raw is None:
+            return None
+        if isinstance(raw, dict):
+            verdict = raw.get("verdict", raw.get("0"))
+            deadline = raw.get("challenge_deadline", raw.get("2"))
+            if verdict is None or deadline is None:
+                values = list(raw.values())
+                if len(values) >= 3:
+                    verdict, deadline = values[0], values[2]
+        else:
+            values = list(raw)
+            if len(values) < 3:
+                raise ValueError("SettledAuditVotes returned a malformed tuple")
+            verdict, deadline = values[0], values[2]
+        if verdict is None or deadline is None:
+            raise ValueError("SettledAuditVotes is missing verdict/deadline")
+        return {
+            "verdict": bool(verdict),
+            "challenge_deadline": int(deadline),
+        }
+
+    def audit_challenge_open(self, key: bytes) -> bool:
+        """Whether a second committee still needs the original reveal."""
+        raw = self._query_value("FlPow", "AuditChallenges", ["0x" + key.hex()])
+        return raw is not None
 
     def commit_audit_vote(
         self,
@@ -2376,6 +2570,63 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=keypair or self._signer)
 
+    def commit_audit_challenge_vote(
+        self,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        commitment: bytes,
+        *,
+        keypair: Any | None = None,
+    ) -> str:
+        """Commit under the challenge key for an open second opinion."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="commit_audit_challenge_vote",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+                "commitment": list(_hash32_bytes(commitment)),
+            },
+        )
+        return self._submit_call(call, keypair=keypair or self._signer)
+
+    def reveal_audit_challenge_vote(
+        self,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        passed: bool,
+        audit_score_bps: int,
+        evidence_hash: bytes | str | None,
+        nonce: bytes,
+        *,
+        keypair: Any | None = None,
+    ) -> str:
+        """Reveal a previously committed challenge-committee verdict."""
+        evidence: list[int] | None = None
+        if evidence_hash is not None:
+            evidence = list(_hash32_bytes(evidence_hash))
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="reveal_audit_challenge_vote",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+                "passed": bool(passed),
+                "audit_score_bps": int(audit_score_bps),
+                "evidence_hash": evidence,
+                "nonce": list(_hash32_bytes(nonce)),
+            },
+        )
+        return self._submit_call(call, keypair=keypair or self._signer)
+
     def close_audit_vote(
         self, task_id: int, worker: str, epoch: int, shard_index: int
     ) -> str:
@@ -2392,45 +2643,59 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
-    def _resolve_audit_legacy(
-        self,
-        *,
-        task_id: int,
-        worker: str,
-        epoch: int,
-        shard_index: int,
-        passed: bool,
-        audit_score_bps: int,
-        committee_uris: list[str] | None,
+    def retry_audit_committee(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
     ) -> str:
-        """Bootstrap fallback for audits with no P1 committee/deadline yet."""
-        keypairs = self._committee_keypairs(committee_uris)
-        result = ""
-        last_error: Exception | None = None
-        for keypair in keypairs:
-            call = self._substrate.compose_call(
-                call_module="FlPow",
-                call_function="vote_audit",
-                call_params={
-                    "task_id": task_id,
-                    "worker": self._resolve_account_id(worker),
-                    "epoch": epoch,
-                    "shard_index": shard_index,
-                    "passed": passed,
-                    "audit_score_bps": audit_score_bps,
-                },
-            )
-            try:
-                result = self._submit_call(call, keypair=keypair)
-            except Exception as exc:
-                message = str(exc)
-                if "DuplicateAuditVote" in message or "AuditNotFound" in message:
-                    last_error = exc
-                    continue
-                raise
-        if not result and last_error is not None and len(keypairs) == 1:
-            raise last_error
-        return result
+        """Permissionlessly retry a missing base-audit committee draw.
+
+        Runtime spec 33 keeps an audit pending when its delayed selection
+        cannot draw the minimum committee. Call 18 may be submitted by any
+        signed account after the immutable beacon/policy bindings exist; it
+        cannot re-roll a committee whose voting window has already opened.
+        """
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="retry_audit_committee",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def close_audit_challenge(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> str:
+        """Permissionlessly adjudicate an elapsed challenge committee vote."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="close_audit_challenge",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def prune_settled_audit_votes(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> str:
+        """Permissionlessly prune verdict votes after their challenge window."""
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="prune_settled_audit_votes",
+            call_params={
+                "task_id": task_id,
+                "worker": self._resolve_account_id(worker),
+                "epoch": epoch,
+                "shard_index": shard_index,
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
 
     def resolve_audit(
         self,
@@ -2446,24 +2711,28 @@ class SubstrateRPCClient:
     ) -> str:
         """Cast committee vote(s) on a pending audit.
 
-        The default path is P1 commit/reveal: for each controlled committee
-        key this commits, then immediately reveals the same verdict, and
-        closes/tallies the audit when the chain window has elapsed.
-        ``vote_audit`` remains only as the bootstrap fallback for audits that
-        have no drawn committee/deadline yet.
+        Spec 33 has disjoint on-chain commit and reveal phases. Each call does
+        only the action admitted by the current block, then permissionlessly
+        closes/tallies after the reveal deadline. Missing committee/deadline
+        state is a coverage failure and remains pending; the retired plaintext
+        ``vote_audit`` path is never used.
         """
         key = self._audit_key(task_id, worker, epoch, shard_index)
-        deadline = self.audit_vote_deadline(key)
+        reveal_deadline = self.audit_vote_deadline(key)
+        commit_deadline = self.audit_vote_commit_deadline(key)
         committee = self.audit_committee(key)
-        if deadline is None:
-            return self._resolve_audit_legacy(
-                task_id=task_id,
-                worker=worker,
-                epoch=epoch,
-                shard_index=shard_index,
-                passed=passed,
-                audit_score_bps=audit_score_bps,
-                committee_uris=committee_uris,
+        if reveal_deadline is None or commit_deadline is None:
+            raise RuntimeError(
+                "AuditCommitteeUnavailable: spec 33 requires both commit and "
+                "reveal deadlines; audit remains pending"
+            )
+        if commit_deadline >= reveal_deadline:
+            raise RuntimeError(
+                "AuditVotePhaseInvalid: commit deadline must precede reveal deadline"
+            )
+        if not committee:
+            raise RuntimeError(
+                "AuditCommitteeUnavailable: no sampled committee; audit remains pending"
             )
 
         from .audit_committee import vote_commitment
@@ -2480,75 +2749,77 @@ class SubstrateRPCClient:
         result = ""
         last_error: Exception | None = None
         submitted = 0
+        now = self.get_block_number()
         for keypair in keypairs:
             voter_pubkey = self._keypair_public_bytes(keypair)
-            if committee and voter_pubkey not in {
+            if voter_pubkey not in {
                 self._account_pubkey_bytes(member) for member in committee
             }:
                 continue
             nonce = self._audit_vote_nonce(keypair, key)
-            commitment = vote_commitment(
-                voter_pubkey,
-                key,
-                policy_id,
-                passed,
-                int(audit_score_bps),
-                evidence,
-                nonce,
-            )
-            try:
-                result = self.commit_audit_vote(
-                    task_id,
-                    worker,
-                    epoch,
-                    shard_index,
-                    commitment,
-                    keypair=keypair,
-                )
-                submitted += 1
-            except Exception as exc:
-                message = str(exc)
-                if "DuplicateAuditVote" in message:
-                    # A previous pass already committed this deterministic
-                    # vote; reveal it again with the same nonce.
-                    submitted += 1
-                elif "AuditVoteClosed" in message or "AuditNotFound" in message:
-                    last_error = exc
-                    continue
-                else:
-                    raise
-            try:
-                result = self.reveal_audit_vote(
-                    task_id,
-                    worker,
-                    epoch,
-                    shard_index,
+            if now < commit_deadline:
+                commitment = vote_commitment(
+                    voter_pubkey,
+                    key,
+                    policy_id,
                     passed,
-                    audit_score_bps,
-                    evidence_hash,
+                    int(audit_score_bps),
+                    evidence,
                     nonce,
-                    keypair=keypair,
                 )
-                submitted += 1
-            except Exception as exc:
-                message = str(exc)
-                if not any(
-                    marker in message
-                    for marker in (
-                        "DuplicateAuditVote",
-                        "AuditVoteClosed",
-                        "AuditNotFound",
+                try:
+                    result = self.commit_audit_vote(
+                        task_id,
+                        worker,
+                        epoch,
+                        shard_index,
+                        commitment,
+                        keypair=keypair,
                     )
-                ):
-                    raise
+                    submitted += 1
+                except Exception as exc:
+                    message = str(exc)
+                    if "DuplicateAuditVote" in message:
+                        submitted += 1
+                    elif "AuditVoteClosed" in message or "AuditNotFound" in message:
+                        last_error = exc
+                        continue
+                    else:
+                        raise
+            elif now < reveal_deadline:
+                try:
+                    result = self.reveal_audit_vote(
+                        task_id,
+                        worker,
+                        epoch,
+                        shard_index,
+                        passed,
+                        audit_score_bps,
+                        evidence_hash,
+                        nonce,
+                        keypair=keypair,
+                    )
+                    submitted += 1
+                except Exception as exc:
+                    message = str(exc)
+                    if not any(
+                        marker in message
+                        for marker in (
+                            "DuplicateAuditVote",
+                            "AuditVoteNotCommitted",
+                            "AuditVoteClosed",
+                            "AuditNotFound",
+                        )
+                    ):
+                        raise
+                    last_error = exc
 
         if not result and last_error is not None and submitted == 0:
             raise last_error
 
-        # Close is permissionless and idempotent. Before the deadline this
-        # raises AuditVoteOpen, which just means another pass will tally.
+        # Close is permissionless and idempotent after the reveal phase.
         try:
-            if self.get_block_number() >= deadline:
+            if now >= reveal_deadline:
                 result = self.close_audit_vote(task_id, worker, epoch, shard_index)
         except Exception as exc:
             message = str(exc)
@@ -2587,6 +2858,22 @@ class SubstrateRPCClient:
             return bool(self._query_value("Rewards", "SettledEpochs", [int(epoch)]))
         except Exception:  # noqa: BLE001 - read-only; assume not settled on error
             return False
+
+    def is_task_epoch_settled(self, task_id: int, epoch: int) -> bool:
+        """True once this task's contribution state for ``epoch`` was drained.
+
+        Unlike the global high-water mark, this storage remains correct when
+        independent tasks reuse the same training-epoch number. Operators use
+        it to resume from the on-chain frontier after a restart instead of
+        replaying every historical epoch from zero.
+        """
+        return bool(
+            self._query_value(
+                "Rewards",
+                "TaskSettledEpochs",
+                [int(task_id), int(epoch)],
+            )
+        )
 
     def prune_verified_commitments(self, task_id: int, *, before_epoch: int) -> str:
         """Reclaim verified-commitment buffer slots (signed, retention-gated).
@@ -2641,6 +2928,23 @@ class SubstrateRPCClient:
             return 0
         block = self._substrate.get_block_number(finalized_hash)
         return int(block or 0)
+
+    def _get_finalized_head_hash(self) -> str:
+        """Return one strictly decoded GRANDPA-finalized block hash."""
+        response = self._retry_rpc(
+            "chain_getFinalizedHead",
+            lambda: self._substrate.rpc_request("chain_getFinalizedHead", []),
+        )
+        value = response.get("result") if isinstance(response, dict) else response
+        if value is None:
+            raise ConnectionError("chain_getFinalizedHead returned no block hash")
+        try:
+            block_hash = _strict_hash32_bytes(value, field="GRANDPA finalized head")
+        except (TypeError, ValueError) as exc:
+            raise ConnectionError(
+                "chain_getFinalizedHead returned an invalid block hash"
+            ) from exc
+        return "0x" + block_hash.hex()
 
     def get_dp_noise_beacon(self, task_id: int) -> tuple[int, bytes]:
         """Return the immutable-key delayed, finalized DP beacon.
@@ -3232,15 +3536,20 @@ class SubstrateRPCClient:
         module: str,
         storage_function: str,
         params: list[Any] | None = None,
+        *,
+        block_hash: str | None = None,
     ) -> Any:
+        query_kwargs: dict[str, Any] = {
+            "module": module,
+            "storage_function": storage_function,
+            "params": params or [],
+        }
+        if block_hash is not None:
+            query_kwargs["block_hash"] = block_hash
         try:
             result = self._retry_rpc(
                 f"{module}.{storage_function}",
-                lambda: self._substrate.query(
-                    module=module,
-                    storage_function=storage_function,
-                    params=params or [],
-                ),
+                lambda: self._substrate.query(**query_kwargs),
             )
             return getattr(result, "value", result)
         except Exception as exc:

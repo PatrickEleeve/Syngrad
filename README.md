@@ -1,21 +1,32 @@
 # FLChain
 
-Decentralized compute network that replaces wasteful PoW hash computation with useful Federated Learning training tasks. Workers earn rewards by contributing verified gradient updates to global model training through a hybrid FL-PoW + DPoS consensus.
+Decentralized compute network for Federated Learning training tasks. Aura and
+GRANDPA provide consensus over DPoS-elected session authorities; the separate
+FL-PoW path verifies and rewards worker contributions without participating in
+fork choice or block finality.
 
 **Cryptographic foundation**: Verifiable Secret Sharing over rings with Integer Commitments in RSA groups (QR_N), adapted from *"A Proof System for Rings"* (Chen, Guo, Liu — NYU Shanghai, 2025).
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `32` |
-| FL protocol version | `2` |
+| Runtime `spec_version` | `33` |
+| FL protocol version | `3` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
+| Audited PoTT steps per round | `3` |
+| Base audit committee size | `7` |
+| Minimum eligible audit verifiers | `7` |
+| Audit commit phase (blocks) | `100` |
+| Audit vote total window (blocks) | `200` |
+| Audit outcomes | `PASS, FAIL, INCONCLUSIVE` |
+| `INCONCLUSIVE` reward policy | `withhold-task-no-slash` |
+| `retry_audit_committee` call index | `18` |
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
 | Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
 | Protobuf package | `flchain.v1` |
-| Python min supported runtime spec | `21` |
+| Python min supported runtime spec | `33` |
 | PoTT required in production | `True` |
 | Default audit policy configured in production | `True` |
 | Unattested finalize allowed in production | `False` |
@@ -45,16 +56,14 @@ read-only root filesystems for the Python services, bounded container logs, and
 safer RPC defaults.
 
 > **Scope of "end-to-end" today.** The current worker trains a small
-> demonstration model on synthetic data, and secure aggregation operates on the
-> committed scalar gradient *norm* — the on-chain VSS boundedness proof and audit
-> pipeline are real, but the masked gradient *vectors* are not yet unmasked,
-> summed, and folded back into a shared global model. The V2 vector-aggregation →
-> model-update closed loop (per `docs/V2_DESIGN.md`) is **in progress**;
-> distributed pre-training of a 7B+ LLM remains the target scenario, not the
-> current demo scale. Block authoring is Aura over the DPoS-elected authority set
-> with GRANDPA finality over a **fixed devnet voter set** (set id 0; the
-> DPoS-rotated voter set lands with the pallet-session standardization, M1 of
-> the production-testnet plan).
+> demonstration model on synthetic data. The V2 vector-aggregation →
+> model-update loop (per `docs/V2_DESIGN.md`) is wired end-to-end at demo scale:
+> masked vector chunks are opened, checked, aggregated, folded into the global
+> model, and redistributed. Vector dropout recovery, large-model checkpoint
+> transport and a production multi-machine deployment remain incomplete;
+> distributed pre-training of a 7B+ LLM is a target scenario, not a current
+> capability. Block authoring is Aura and finality is GRANDPA; both authority
+> keys rotate atomically from the DPoS-elected session set.
 >
 > **Security semantics, honestly stated** (see `docs/THREAT_MODEL.md`): the
 > V1Norm profile is a research prototype — its NIZKs prove range/consistency of
@@ -62,22 +71,24 @@ safer RPC defaults.
 > correctness (that is probabilistic audit + economics). The DP layer is a
 > policy *attestation* over the norm path, not enforced per-sample DP-SGD. A
 > V2 round record is an accountable claim by a bonded, leader-elected
-> aggregator — chain-side vector binding is M3. Since runtime spec 9 the
+> aggregator, with chain-side vector binding and aggregate-sketch recomputation.
+> Since runtime spec 9 the
 > normal protocol path (task creation → verification → audit → settlement →
 > pruning) requires **no Root**: tasks are creator-funded (reward escrow),
-> rewards are conservation-bound to that escrow, and audit verdicts are a
-> ceil(2c/3) committee vote of the DPoS delegates.
+> rewards are conservation-bound to that escrow. PoTT audit committees are
+> sampled from a bonded verifier pool after at least seven eligible bonded
+> verifiers remain after excluding the audited worker; before the one-way
+> bootstrap latch closes, the active DPoS delegates are the fallback.
+> Round-finalization attestations remain a separate DPoS-delegate committee.
 
-| Component | Status | Tests |
-|---|---|---|
-| `privacy/` — VSS, NIZK, modular secure aggregation, DP | Done | 69 (incl. VSS + Boudot `R_range`/`R_mod` + secure-agg round-trips) |
-| `chain/pallets/fl-pow/` — FRAME pallet, on-chain NIZK verification | Done | 17 |
-| `chain/pallets/task-registry/` — task lifecycle, shard scheduler | Done | 15 |
-| `chain/pallets/rewards/` — ContributionWeights (Shapley-style), slashing, reputation | Done | 32 |
-| `chain/pallets/dpos/` — DPoS pallet, election, rotation, genesis seeding, benchmark-ready weights | Done | 21 (+5 pallet benchmarks under `runtime-benchmarks`) |
-| `chain/runtime/` — `construct_runtime!`, runtime APIs, WASM blob | Done | 6 |
-| `chain/node/` — Substrate node binary (Aura / DPoS-gated dev authoring) | Done | — |
-| `fl/` — Python worker, trainer integration, gRPC aggregator, DP | Done | 155 (with the PyO3 wheel + `torch`/`opacus`; the wheel-less CI job skips those) |
+| Component | Mechanism status |
+|---|---|
+| `privacy/` — VSS, NIZK, modular secure aggregation, DP | Implemented; production ceremony and policy gates still apply |
+| `chain/pallets/fl-pow/` — commitment verification and probabilistic audits | Implemented; fleet calibration and independent verifier capacity remain launch gates |
+| `chain/pallets/task-registry/` — task lifecycle and shard scheduler | Implemented |
+| `chain/pallets/rewards/` — contribution scoring, slashing and reputation | Implemented with bounded settlement |
+| `chain/pallets/dpos/` + runtime/node | Aura/GRANDPA session rotation implemented; real multi-host soak remains a launch gate |
+| `fl/` — Python worker, trainer, aggregator and verifier | Implemented for the admitted profiles; remote authenticated reveal DA remains blocked |
 
 ### Protocol Hardening Now Enforced
 
@@ -87,6 +98,11 @@ safer RPC defaults.
 - DH secure aggregation masks and unmasks per `(task_id, epoch)` round, recovering dropped-worker masks only after every survivor reveals the required signed pairwise mask contributions and `ceil(2n/3)` survivors remain.
 - The FL-PoW pallet rejects mismatched task epochs, unassigned shard submissions, missing DP attestations, malformed setup parameters, and forged VRF audit proofs.
 - VRF-selected commitments enter an on-chain pending-audit queue; audit resolutions are stored on-chain for later slashing/reputation workflows.
+- Protocol-3 audit reveals are finite, resource-bounded, worker-sr25519-signed
+  v2 envelopes. Missing, malformed, authentication-invalid or resource-excess
+  input is `INCONCLUSIVE` and makes the verifier abstain; it is never worker
+  `FAIL` or `PASS`. Base/challenge committees use distinct commit–reveal calls,
+  and terminal state is pruned only after the fraud-challenge lifecycle.
 
 ### Security-Audit Remediation (2026-06)
 
@@ -95,7 +111,10 @@ Two audit rounds plus follow-ups (see `CHANGELOG.md`) hardened the stack:
 - **Secure aggregation** now masks over the output group `Z_{2^k}` (default 64-bit, configurable) with full-width masks combined modulo `2^k`, so a single masked value is uniformly random to an honest-but-curious aggregator (previously 48-bit, non-modular).
 - **DP policy and budget are enforced on-chain; DP-SGD execution is not**: commitments bind sigma, sample rate, clip norm and accountant id, while `MinDpSigmaQuantized` plus the per-worker/task budget reject under-declared or exhausted policies. Selected audits verify the delayed chain beacon, immutable-key VRF and reproducible noise attestation. This protects the committed scalar-norm path; Opacus per-sample DP-SGD is available but is not automatically proven by the chain.
 - **Consensus safety**: length-safe parent-hash handling (no `on_initialize` panic), fresh workers without a calibrated baseline are forced into the audit set, and DPoS weights are declared via a benchmark-ready `WeightInfo` trait.
-- **Deployment is secure-by-default**: Compose defaults to production mode with insecure gRPC and dev keys off, and the aggregator refuses to start in production with insecure opt-ins or a plaintext public bind.
+- **Compose security defaults fail closed**: production mode keeps insecure
+  gRPC and dev keys off, and the aggregator refuses plaintext public binds.
+  These defaults are not a production-readiness claim; the remaining launch
+  gates are tracked in `docs/PRODUCTION_READINESS.md`.
 
 ### Development Phases
 
@@ -106,9 +125,10 @@ Phase 3  Incentives & Scale  [##########] ~95% (rewards/slashing on real staked 
 Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a project-status remediation pass: ZK-hiding blinding fix, Mironov RDP bound in Rust, real stake slashing, fl-pow weights, verified block authoring + local multi-validator networking; V2 vector-aggregation closed loop foundations in place, Aura + GRANDPA finality wired with DPoS-rotated session keys)
 ```
 
-> The single-host 3-validator chain builds and runs; every Rust and Python test
-> suite is green. See **Known Gaps** for the V2 closed loop and multi-machine
-> topology that remain in progress.
+> The single-host 3-validator chain builds and runs. See **Known Gaps** for the
+> production multi-machine topology, remote audit-reveal availability and
+> large-model/vector-dropout work that remain in progress. Repository tests do
+> not substitute for fleet calibration or WAN/failure-soak evidence.
 
 ### Known Gaps
 
@@ -137,9 +157,13 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
   inline over gRPC today), and multi-machine deployment. Distributed 7B+ LLM
   pre-training remains the target scenario, not the current scale.
 - **Multi-machine topology**: a single-host 3-validator Docker Compose stack now
-  forms a network (unified genesis, fixed primary node key matching the
-  bootnode), but a validated multi-*machine* production topology (per-host node
-  keys, external bootnode addressing, keystore provisioning) is not yet shipped.
+  forms a network, and the devnet generator provisions per-host libp2p keys,
+  external bootnode/reserved-peer addresses and role-specific identities. A
+  production multi-*machine* authority/control-plane bundle and WAN/finality
+  soak are not yet shipped. In particular, the audit-reveal mailbox is a local
+  POSIX volume suitable only for a trusted co-located rehearsal; production
+  multi-host launch is blocked on a remote authenticated and confidential DA
+  transport with per-worker write ACLs and verifier read ACLs.
   Docker Compose is secure-by-default (`FLCHAIN_DEPLOYMENT_MODE=production`,
   insecure gRPC and dev keys off); local dev opts down via the banner-marked
   `docker/compose.env.example`, and `production` mode rejects dev authority flags,
@@ -371,7 +395,7 @@ worker health probe on top of the earlier non-root and localhost-bind changes.
 | Layer | Technology |
 |---|---|
 | Blockchain | Substrate (Polkadot SDK), FRAME pallets |
-| Consensus | FL-PoW verification + DPoS-gated slot authoring on dev; next validation target is multi-validator deployment |
+| Consensus | Aura slot authoring + GRANDPA finality over DPoS-elected session authorities; FL-PoW is a separate contribution-verification path |
 | Cryptography | Integer Commitments over QR_N, Σ-protocol NIZKs (Fiat-Shamir) |
 | FL Engine | Python: worker/aggregator with full-width modular secure aggregation (Bonawitz), optional Opacus DP-SGD |
 | Privacy | VSS input validation, differential privacy (RDP accountant + on-chain minimum-sigma), reproducible DP noise attestation |

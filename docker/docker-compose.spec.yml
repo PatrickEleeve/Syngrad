@@ -3,9 +3,12 @@
 # WASM runtime builds are not reproducible across CPU architectures, so on a
 # mixed arm64/x86 fleet each host's natively built `--chain local` genesis has
 # a different hash and the nodes refuse to peer. Export the raw spec once on
-# one host, copy `local-raw.json` next to each host's .env, and start with:
+# one host, copy `local-raw.json` to each host, set its absolute host path,
+# and start with:
 #
-#   FLCHAIN_CHAIN_SPEC=/spec/local-raw.json \
+#   FLCHAIN_CHAIN_SPEC_HOST_PATH="$PWD/local-raw.json" \
+#   FLCHAIN_NODE_KEY_HOST_PATH="$PWD/node.key" \
+#   FLCHAIN_CHAIN_SPEC=/spec/chain-raw.json \
 #   docker compose -f flchain/docker/docker-compose.host.yml \
 #     -f flchain/docker/docker-compose.spec.yml --env-file .env up -d --build
 #
@@ -14,4 +17,4 @@
 services:
   node:
     volumes:
-      - ./local-raw.json:/spec/local-raw.json:ro
+      - ${FLCHAIN_CHAIN_SPEC_HOST_PATH:?set an absolute host path to the frozen raw chain spec}:/spec/chain-raw.json:ro

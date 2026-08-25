@@ -29,7 +29,7 @@ RUN groupadd --system --gid "${FLCHAIN_GID}" flchain && \
 WORKDIR /app
 COPY --chown=flchain:flchain fl/ fl/
 
-RUN pip install --no-cache-dir -e './fl[s3,ipfs]' && \
+RUN pip install --no-cache-dir -e './fl[s3,ipfs,substrate]' && \
     pip install --no-cache-dir 'numpy>=2.0'
 
 ENV HOME=/home/flchain \

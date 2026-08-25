@@ -1,0 +1,145 @@
+"""Production verifier runtime-profile and development override gates."""
+
+from __future__ import annotations
+
+import ast
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from flchain_fl.runtime_profile import RUNTIME_SOURCE_FILES  # noqa: E402
+
+from scripts import verifier_loop  # noqa: E402
+
+
+def test_audit_voter_task_schedule_is_unique_across_shards():
+    verifiers = {
+        (7, 0): object(),
+        (7, 1): object(),
+        (9, 0): object(),
+        (7, 2): object(),
+        (9, 1): object(),
+    }
+
+    assert verifier_loop._audit_tasks_for_pass(verifiers) == (7, 9)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["", "production", "prodution", "prod", "staging", "unknown"],
+)
+def test_local_epsilon_override_fails_closed_outside_explicit_dev_modes(mode):
+    with pytest.raises(RuntimeError, match="explicit development"):
+        verifier_loop._validate_local_epsilon_override(
+            enabled=True,
+            deployment_mode=mode,
+        )
+
+
+@pytest.mark.parametrize("mode", ["dev", "development", "devnet", "local", "test"])
+def test_local_epsilon_override_allows_only_explicit_dev_modes(mode):
+    verifier_loop._validate_local_epsilon_override(
+        enabled=True,
+        deployment_mode=mode,
+    )
+
+
+def test_production_audit_voter_requires_durable_nonce_state():
+    with pytest.raises(RuntimeError, match="FLCHAIN_AUDIT_VOTE_STATE"):
+        verifier_loop._validated_audit_vote_state_path(
+            state_path=None,
+            deployment_mode="production",
+        )
+
+    assert (
+        verifier_loop._validated_audit_vote_state_path(
+            state_path=" /var/lib/flchain-ops/audit-votes.json ",
+            deployment_mode="production",
+        )
+        == "/var/lib/flchain-ops/audit-votes.json"
+    )
+    assert (
+        verifier_loop._validated_audit_vote_state_path(
+            state_path=None,
+            deployment_mode="local",
+        )
+        is None
+    )
+
+
+def test_runtime_fingerprint_is_derived_not_read_from_operator_env(monkeypatch):
+    claimed = "ab" * 32
+    monkeypatch.setenv("VERIFIER_MODEL_RUNTIME_FINGERPRINT", claimed)
+    verifier_loop._derive_local_runtime_fingerprint.cache_clear()
+    first = verifier_loop._derive_local_runtime_fingerprint("demo", 8, 10.0, 16)
+
+    monkeypatch.setenv("VERIFIER_MODEL_RUNTIME_FINGERPRINT", "cd" * 32)
+    verifier_loop._derive_local_runtime_fingerprint.cache_clear()
+    second = verifier_loop._derive_local_runtime_fingerprint("demo", 8, 10.0, 16)
+
+    assert first == second
+    assert first != bytes.fromhex(claimed)
+    assert len(first) == 32
+
+
+def test_runtime_profile_hashes_policy_and_transport_critical_sources():
+    assert {
+        "fl/flchain_fl/audit_transport.py",
+        "fl/flchain_fl/chain_client.py",
+        "fl/flchain_fl/gradient_quantizer.py",
+        "fl/flchain_fl/pott_session.py",
+        "fl/flchain_fl/settlement.py",
+        "fl/flchain_fl/sketch.py",
+        "fl/flchain_fl/transcript_audit.py",
+        "fl/flchain_fl/vss_prover.py",
+        "scripts/verifier_loop.py",
+    }.issubset(RUNTIME_SOURCE_FILES)
+
+
+def test_runtime_source_inventory_covers_local_import_closure():
+    inventory = set(RUNTIME_SOURCE_FILES)
+    package_dir = ROOT / "fl" / "flchain_fl"
+    package_modules = {
+        path.stem: f"fl/flchain_fl/{path.name}"
+        for path in package_dir.glob("*.py")
+    }
+    missing: list[tuple[str, str]] = []
+    for relative in RUNTIME_SOURCE_FILES:
+        tree = ast.parse((ROOT / relative).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            modules: list[str] = []
+            if node.level and relative.startswith("fl/flchain_fl/"):
+                modules = (
+                    [node.module.split(".")[0]]
+                    if node.module
+                    else [alias.name.split(".")[0] for alias in node.names]
+                )
+            elif node.module and node.module.startswith("flchain_fl."):
+                modules = [node.module.split(".")[1]]
+            for module in modules:
+                dependency = package_modules.get(module)
+                if dependency and dependency not in inventory:
+                    missing.append((relative, dependency))
+    assert missing == []
+
+
+def test_runtime_fingerprint_binds_digest_qualified_container_image(monkeypatch):
+    monkeypatch.setenv(
+        "FLCHAIN_CAL_IMAGE", "registry.example/flchain@sha256:" + "a" * 64
+    )
+    verifier_loop._derive_local_runtime_fingerprint.cache_clear()
+    first = verifier_loop._derive_local_runtime_fingerprint("demo", 8, 10.0, 16)
+
+    monkeypatch.setenv(
+        "FLCHAIN_CAL_IMAGE", "registry.example/flchain@sha256:" + "b" * 64
+    )
+    verifier_loop._derive_local_runtime_fingerprint.cache_clear()
+    second = verifier_loop._derive_local_runtime_fingerprint("demo", 8, 10.0, 16)
+
+    assert first != second

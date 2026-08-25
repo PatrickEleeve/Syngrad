@@ -7,13 +7,14 @@ multiaddrs of every *other* host (peer ids are derived locally, so no
 start-once bootstrap dance), role profiles, and the shared aggregator token.
 
 Examples:
-  # 3 machines: A validates + aggregates + works, B and C validate + work
+  # 3 machines: each validates, works, and verifies; A also aggregates
   python scripts/gen_deployment.py --out deploy \
-      --host machine-a=10.0.0.1:vaw \
-      --host machine-b=10.0.0.2:vw \
-      --host machine-c=devnet-c.example.com:vw
+      --host machine-a=10.0.0.1:vawr \
+      --host machine-b=10.0.0.2:vwr \
+      --host machine-c=devnet-c.example.com:vwr
 
-Roles: v = validator, a = aggregator (exactly one host), w = worker.
+Roles: v = validator, a = aggregator (exactly one host), w = worker,
+r = verifier (requires v in generated devnet bundles).
 Then copy deploy/<host>/ to each machine and run:
   docker compose -f docker/docker-compose.host.yml --env-file .env up -d
 See docs/DEPLOYMENT.md for the full procedure and the 72h soak gate.
@@ -38,7 +39,7 @@ def main() -> int:
         action="append",
         required=True,
         metavar="NAME=ADDRESS[:ROLES]",
-        help="a machine: name=address:roles with roles from {v,a,w} (default v)",
+        help="a machine: name=address:roles with roles from {v,a,w,r} (default v)",
     )
     parser.add_argument("--out", default="deploy", help="output directory (default: deploy)")
     parser.add_argument("--chain", default="local", help="chain spec (default: local)")
@@ -69,6 +70,7 @@ def main() -> int:
                 ("v", bundle.spec.validator),
                 ("a", bundle.spec.aggregator),
                 ("w", bundle.spec.worker),
+                ("r", bundle.spec.verifier),
             )
             if enabled
         )
