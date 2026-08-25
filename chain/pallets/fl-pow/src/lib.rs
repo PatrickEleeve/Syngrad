@@ -978,6 +978,15 @@ pub mod pallet {
     #[pallet::getter(fn require_transcript)]
     pub type RequireTranscript<T: Config> = StorageValue<_, bool, ValueQuery>;
 
+    /// Whether every accepted commitment must carry V2.1 vector metadata
+    /// whose `payload_root` is present and non-zero (FL-005). The field stays
+    /// optional in the stored commitment so pre-v4 SCALE values remain
+    /// decodable; production genesis turns this policy on and thereby rejects
+    /// legacy V1/V2 submissions at verification time.
+    #[pallet::storage]
+    #[pallet::getter(fn require_payload_root)]
+    pub type RequirePayloadRoot<T: Config> = StorageValue<_, bool, ValueQuery>;
+
     /// FL-002: next audit-policy id. Policy 0 is the genesis default.
     #[pallet::storage]
     #[pallet::getter(fn audit_policy_count)]
@@ -1356,6 +1365,10 @@ pub mod pallet {
         /// production genesis sets it `true` — without it the chain has no
         /// compute-integrity guarantee at all.
         pub require_transcript: bool,
+        /// Whether commitments must bind a non-zero masked-payload Merkle
+        /// root (FL-005). Dev/local chains may explicitly leave this `false`;
+        /// production genesis must set it `true`.
+        pub require_payload_root: bool,
         /// FL-002: calibrated default PoTT audit-execution policy. Production
         /// specs must provide one; dev/local specs may leave it `None`.
         pub default_audit_policy: Option<AuditExecutionPolicyData>,
@@ -1369,6 +1382,7 @@ pub mod pallet {
                 allow_insecure_demo_params: T::AllowInsecureDemoParams::get(),
                 dp_budget_limit_milli: T::MaxDpBudgetMilli::get(),
                 require_transcript: false,
+                require_payload_root: false,
                 default_audit_policy: None,
                 _config: Default::default(),
             }
@@ -1381,6 +1395,7 @@ pub mod pallet {
             AllowDemoParams::<T>::put(self.allow_insecure_demo_params);
             DpBudgetLimit::<T>::put(self.dp_budget_limit_milli);
             RequireTranscript::<T>::put(self.require_transcript);
+            RequirePayloadRoot::<T>::put(self.require_payload_root);
             if let Some(policy) = self.default_audit_policy.as_ref() {
                 assert!(
                     Pallet::<T>::audit_policy_is_valid(policy),
@@ -1573,6 +1588,7 @@ pub mod pallet {
                 worker_record,
                 task_id: commitment.task_id,
                 require_transcript: RequireTranscript::<T>::get(),
+                require_payload_root: RequirePayloadRoot::<T>::get(),
             };
             let outcome = verify_commitment(&commitment, &task, &params, &context)
                 .map_err(Self::map_verification_error)?;
@@ -3010,13 +3026,14 @@ pub mod pallet {
 
         /// V2 commitment bindings for `(task, epoch)` (M3): one entry per
         /// verified `V2Sketch` commitment —
-        /// `(worker, shard_index, update_root, Some(vector_len) if V2.1)`.
+        /// `(worker, shard_index, update_root, Some(vector_len) if V2.1,
+        /// payload_root if protocol-v4 metadata committed one)`.
         /// Consumed by the aggregation pallet's opening verification through
         /// the runtime-wired `V2CommitmentProvider` adapter.
         pub fn v2_commitment_bindings(
             task_id: flchain_task_registry::TaskId,
             epoch: u32,
-        ) -> Vec<(T::AccountId, u16, [u8; 32], Option<u32>)> {
+        ) -> Vec<(T::AccountId, u16, [u8; 32], Option<u32>, Option<[u8; 32]>)> {
             VerifiedCommitments::<T>::get(task_id)
                 .iter()
                 .filter(|commitment| {
@@ -3030,6 +3047,7 @@ pub mod pallet {
                         commitment.shard_index,
                         commitment.update_root,
                         commitment.vector_meta.map(|meta| meta.vector_len),
+                        commitment.vector_meta.and_then(|meta| meta.payload_root),
                     )
                 })
                 .collect()

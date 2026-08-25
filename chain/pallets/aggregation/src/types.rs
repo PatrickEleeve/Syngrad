@@ -321,6 +321,19 @@ pub const PROPOSAL_BINDING_DOMAIN: &[u8; 23] = b"FLCHAIN-AGG-PROPOSAL-V1";
 /// Python twin: `flchain_fl.receipts.receipt_digest`.
 pub const RECEIPT_DOMAIN: &[u8; 22] = b"FLCHAIN-AGG-RECEIPT-V2";
 
+/// Domain-separation prefix for payload-root-bound chunk receipts (FL
+/// protocol v4).
+///
+/// `receipt_digest_v3 = blake2_256(FLCHAIN-AGG-RECEIPT-V3 ‖
+/// protocol_version:u32 LE ‖ SCALE(worker) ‖ task_id:u64 LE ‖
+/// shard_index:u16 LE ‖ round_id:u32 LE ‖ attempt:u32 LE ‖ scope:u8 ‖
+/// payload_root:[u8; 32] ‖ chunk_index:u32 LE ‖ chunk_hash:[u8; 32])`.
+/// The production runtime's `AccountId32` SCALE encoding is exactly the raw
+/// 32-byte worker public key. [`RECEIPT_DOMAIN`] deliberately remains V2 so
+/// historical evidence keeps its byte-for-byte verification semantics.
+/// Python twin: `flchain_fl.receipts.receipt_digest_v3`.
+pub const RECEIPT_V3_DOMAIN: &[u8; 22] = b"FLCHAIN-AGG-RECEIPT-V3";
+
 /// Receipt scope discriminants (the `scope` byte of the receipt digest).
 pub const RECEIPT_SCOPE_CHUNK: u8 = 0;
 pub const RECEIPT_SCOPE_OPENING: u8 = 1;
@@ -389,6 +402,24 @@ pub enum RoundChallengeEvidence<AccountId> {
         /// Chunk index (chunk scope) or 0 (opening scope).
         index: u32,
         payload_hash: [u8; 32],
+        signature: [u8; 64],
+    },
+    /// FL protocol-v4 chunk receipt. Unlike the historical V2 variant, the
+    /// leader signature binds both the exact masked-payload Merkle root and
+    /// the protocol version, so a valid receipt cannot be transplanted onto
+    /// a different committed payload or reinterpreted across versions.
+    ///
+    /// This variant is intentionally appended (SCALE discriminant 2). The
+    /// two historical variants retain discriminants 0 and 1 and therefore
+    /// remain byte-for-byte decodable. This enum is an extrinsic argument and
+    /// is not stored by this pallet, so the additive variant requires no
+    /// storage migration.
+    SelectiveOmissionV3 {
+        worker: AccountId,
+        protocol_version: u32,
+        payload_root: [u8; 32],
+        chunk_index: u32,
+        chunk_hash: [u8; 32],
         signature: [u8; 64],
     },
 }

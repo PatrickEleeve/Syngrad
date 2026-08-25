@@ -70,8 +70,8 @@ pub use pallet::*;
 pub use types::{
     AggregateProposalData, AggregatorSlashReason, AttemptRecordData, CoordinateOpeningData,
     OpeningRecordData, PROPOSAL_BINDING_DOMAIN, RECEIPT_DOMAIN, RECEIPT_SCOPE_CHUNK,
-    RECEIPT_SCOPE_OPENING, ROUND_CONTEXT_DOMAIN, RoundChallengeEvidence, RoundContext, RoundId,
-    RoundOutcomeData, RoundPhase, RoundStateData, ShardIndex,
+    RECEIPT_SCOPE_OPENING, RECEIPT_V3_DOMAIN, ROUND_CONTEXT_DOMAIN, RoundChallengeEvidence,
+    RoundContext, RoundId, RoundOutcomeData, RoundPhase, RoundStateData, ShardIndex,
 };
 
 use frame_support::BoundedVec;
@@ -90,6 +90,11 @@ pub struct V2CommitmentInfo<AccountId> {
     /// on-chain, the round falls back to the bonded-aggregator
     /// `record_epoch_sketch_status` path).
     pub vector_len: Option<u32>,
+    /// FL protocol-v4 Merkle root of the exact masked upload chunks. `None`
+    /// for historical V2 commitments whose stored vector metadata predates
+    /// the payload-root requirement. This provider DTO is never SCALE-stored;
+    /// adding the read-only field does not change pallet storage layout.
+    pub payload_root: Option<[u8; 32]>,
 }
 
 /// Source of verified V2 gradient commitments for a `(task, epoch)`. Wired
@@ -207,6 +212,69 @@ pub type CoordinateOpeningOf<T> = CoordinateOpeningData<
 >;
 pub type OpeningRecordOf<T> =
     OpeningRecordData<BoundedVec<i128, <T as pallet::Config>::MaxOpenedCoords>>;
+
+#[allow(clippy::too_many_arguments)]
+fn receipt_digest_v3_encoded_worker(
+    protocol_version: u32,
+    encoded_worker: &[u8],
+    task_id: flchain_task_registry::TaskId,
+    shard_index: ShardIndex,
+    round_id: RoundId,
+    attempt: u32,
+    scope: u8,
+    payload_root: &[u8; 32],
+    chunk_index: u32,
+    chunk_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut preimage = sp_std::vec::Vec::with_capacity(
+        RECEIPT_V3_DOMAIN.len() + 4 + encoded_worker.len() + 8 + 2 + 4 + 4 + 1 + 32 + 4 + 32,
+    );
+    preimage.extend_from_slice(RECEIPT_V3_DOMAIN);
+    preimage.extend_from_slice(&protocol_version.to_le_bytes());
+    preimage.extend_from_slice(encoded_worker);
+    preimage.extend_from_slice(&task_id.to_le_bytes());
+    preimage.extend_from_slice(&shard_index.to_le_bytes());
+    preimage.extend_from_slice(&round_id.to_le_bytes());
+    preimage.extend_from_slice(&attempt.to_le_bytes());
+    preimage.push(scope);
+    preimage.extend_from_slice(payload_root);
+    preimage.extend_from_slice(&chunk_index.to_le_bytes());
+    preimage.extend_from_slice(chunk_hash);
+    sp_io::hashing::blake2_256(&preimage)
+}
+
+/// Exact cross-language FL protocol-v4 receipt digest for a production
+/// 32-byte worker public key.
+///
+/// Unlike the generic pallet-associated wrapper used by mock runtimes, this
+/// public helper's worker input is statically fixed to 32 bytes and therefore
+/// has exactly the Python `receipt_digest_v3` wire layout on every caller.
+#[allow(clippy::too_many_arguments)]
+pub fn receipt_digest_v3(
+    protocol_version: u32,
+    worker_pubkey: &[u8; 32],
+    task_id: flchain_task_registry::TaskId,
+    shard_index: ShardIndex,
+    round_id: RoundId,
+    attempt: u32,
+    scope: u8,
+    payload_root: &[u8; 32],
+    chunk_index: u32,
+    chunk_hash: &[u8; 32],
+) -> [u8; 32] {
+    receipt_digest_v3_encoded_worker(
+        protocol_version,
+        worker_pubkey,
+        task_id,
+        shard_index,
+        round_id,
+        attempt,
+        scope,
+        payload_root,
+        chunk_index,
+        chunk_hash,
+    )
+}
 
 #[frame_support::pallet]
 pub mod pallet {
@@ -1444,6 +1512,11 @@ pub mod pallet {
         ///   submission receipt (issued over gRPC — see
         ///   [`crate::RECEIPT_DOMAIN`]) for a worker absent from the frozen
         ///   `RoundParticipants` set. 20% slash.
+        /// * [`RoundChallengeEvidence::SelectiveOmissionV3`]: the additive
+        ///   FL protocol-v4 form, binding the receipt to its exact payload
+        ///   Merkle root and protocol version (see
+        ///   [`crate::RECEIPT_V3_DOMAIN`]). Same objective omission proof and
+        ///   slash semantics; historical V2 evidence remains valid.
         #[pallet::call_index(11)]
         #[pallet::weight(<T as Config>::WeightInfo::submit_round_challenge())]
         pub fn submit_round_challenge(
@@ -2741,6 +2814,125 @@ pub mod pallet {
                     );
                     Ok(())
                 }
+                RoundChallengeEvidence::SelectiveOmissionV3 {
+                    worker,
+                    protocol_version,
+                    payload_root,
+                    chunk_index,
+                    chunk_hash,
+                    signature,
+                } => {
+                    // The version is both signed and required to match the
+                    // live round's application protocol. Without this guard,
+                    // a leader could mint a syntactically valid V3 receipt
+                    // under an unsupported future/legacy interpretation.
+                    ensure!(
+                        protocol_version == T::FlProtocolVersion::get(),
+                        Error::<T>::ChallengeInvalid
+                    );
+                    ensure!(
+                        OmissionClaims::<T>::get((task_id, shard_index, &worker))
+                            != Some((state.round_id, state.attempt)),
+                        Error::<T>::ChallengeAlreadyClaimed
+                    );
+                    // As for historical evidence, omission becomes objective
+                    // only after the participant set is frozen.
+                    let participants = RoundParticipants::<T>::get(task_id, shard_index)
+                        .ok_or(Error::<T>::PhaseMismatch)?;
+                    ensure!(
+                        !participants.contains(&worker),
+                        Error::<T>::ChallengeInvalid
+                    );
+
+                    // A leader signature proves that the aggregator issued a
+                    // receipt, but without this join a worker could present a
+                    // correctly signed receipt for an arbitrary, uncommitted
+                    // root. Resolve the current task epoch's finalized
+                    // commitment and require exactly one matching
+                    // (worker, shard) record whose stored payload root equals
+                    // the receipt root. Missing legacy roots and impossible
+                    // duplicate/equivocating records both fail closed.
+                    // Finalizing the last active shard advances `task.epoch`
+                    // immediately, while the finalized round remains
+                    // challengeable. Prefer the archived round's epoch
+                    // snapshot whenever an outcome exists; only a genuinely
+                    // live round may fall back to the task's current epoch.
+                    // A terminal pre-snapshot/corrupt outcome is
+                    // unverifiable and therefore rejected, never joined to a
+                    // later epoch's commitment by accident.
+                    let outcome = RoundOutcomes::<T>::get((task_id, shard_index, state.round_id));
+                    let task_epoch = match outcome {
+                        Some(outcome) => {
+                            ensure!(
+                                outcome.attempt == state.attempt,
+                                Error::<T>::ChallengeInvalid
+                            );
+                            match outcome.task_epoch {
+                                Some(epoch) => epoch,
+                                None => {
+                                    ensure!(state.phase.is_live(), Error::<T>::ChallengeInvalid);
+                                    flchain_task_registry::Pallet::<T>::tasks(task_id)
+                                        .ok_or(Error::<T>::ChallengeInvalid)?
+                                        .epoch
+                                }
+                            }
+                        }
+                        None => {
+                            ensure!(state.phase.is_live(), Error::<T>::ChallengeInvalid);
+                            flchain_task_registry::Pallet::<T>::tasks(task_id)
+                                .ok_or(Error::<T>::ChallengeInvalid)?
+                                .epoch
+                        }
+                    };
+                    let mut commitments =
+                        T::CommitmentSource::verified_v2_commitments(task_id, task_epoch)
+                            .into_iter()
+                            .filter(|info| {
+                                info.shard_index == shard_index && info.worker == worker
+                            });
+                    let commitment = commitments.next().ok_or(Error::<T>::ChallengeInvalid)?;
+                    ensure!(commitments.next().is_none(), Error::<T>::ChallengeInvalid);
+                    ensure!(
+                        commitment.payload_root == Some(payload_root),
+                        Error::<T>::ChallengeInvalid
+                    );
+                    let digest = Self::receipt_digest_v3(
+                        protocol_version,
+                        &worker,
+                        task_id,
+                        shard_index,
+                        state.round_id,
+                        state.attempt,
+                        RECEIPT_SCOPE_CHUNK,
+                        &payload_root,
+                        chunk_index,
+                        &chunk_hash,
+                    );
+                    ensure!(
+                        T::LeaderSignature::verify(&state.leader, &digest, &signature),
+                        Error::<T>::ChallengeInvalid
+                    );
+                    OmissionClaims::<T>::insert(
+                        (task_id, shard_index, &worker),
+                        (state.round_id, state.attempt),
+                    );
+                    Self::deposit_event(Event::RoundChallengeAccepted {
+                        task_id,
+                        shard_index,
+                        round_id: state.round_id,
+                        attempt: state.attempt,
+                        challenger,
+                        reason: AggregatorSlashReason::SelectiveOmission,
+                    });
+                    Self::slash_leader(
+                        task_id,
+                        shard_index,
+                        &state,
+                        AggregatorSlashReason::SelectiveOmission,
+                        T::SelectiveOmissionSlashBps::get(),
+                    );
+                    Ok(())
+                }
             }
         }
 
@@ -3267,6 +3459,41 @@ pub mod pallet {
             preimage.extend_from_slice(&index.encode());
             preimage.extend_from_slice(payload_hash);
             sp_io::hashing::blake2_256(&preimage)
+        }
+
+        /// Payload-root-bound chunk-receipt digest (FL protocol v4).
+        ///
+        /// The field order and fixed-width little-endian encoding are the
+        /// byte-for-byte twin of Python's
+        /// `flchain_fl.receipts.receipt_digest_v3`. The production
+        /// `AccountId32` SCALE encoding contributes exactly the raw 32-byte
+        /// worker public key. The V2 helper above is intentionally unchanged
+        /// for historical selective-omission evidence.
+        #[allow(clippy::too_many_arguments)]
+        pub fn receipt_digest_v3(
+            protocol_version: u32,
+            worker: &T::AccountId,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            round_id: RoundId,
+            attempt: u32,
+            scope: u8,
+            payload_root: &[u8; 32],
+            chunk_index: u32,
+            chunk_hash: &[u8; 32],
+        ) -> [u8; 32] {
+            super::receipt_digest_v3_encoded_worker(
+                protocol_version,
+                &worker.encode(),
+                task_id,
+                shard_index,
+                round_id,
+                attempt,
+                scope,
+                payload_root,
+                chunk_index,
+                chunk_hash,
+            )
         }
 
         /// Slash the current attempt's leader at `bps` of its remaining

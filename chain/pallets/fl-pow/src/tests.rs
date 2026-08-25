@@ -186,6 +186,15 @@ fn default_audit_policy_raw_storage_is_bare_scale_u32() {
     });
 }
 
+#[test]
+fn payload_root_policy_defaults_to_explicit_dev_false() {
+    new_test_ext().execute_with(|| {
+        assert!(!FlPow::require_payload_root());
+        let key = crate::RequirePayloadRoot::<Test>::hashed_key();
+        assert_eq!(sp_io::storage::get(&key), Some(vec![0u8].into()));
+    });
+}
+
 fn task(params: &PublicParams) -> TrainingTask {
     TrainingTask {
         task_profile: Default::default(),
@@ -1197,10 +1206,26 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
 
         commitment.update_root = [8u8; 32];
         commitment.masked_payload_hash = [9u8; 32];
+        crate::RequirePayloadRoot::<Test>::put(true);
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment.clone()),
+            crate::Error::<Test>::VectorMetaInvalid
+        );
+        commitment.vector_meta = Some(VectorCommitmentMetaData {
+            payload_root: Some([10u8; 32]),
+            ..v21_meta()
+        });
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
             commitment.clone(),
         ));
+        let bindings = FlPow::v2_commitment_bindings(0, 1);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].0, 1);
+        assert_eq!(bindings[0].1, 0);
+        assert_eq!(bindings[0].2, [8u8; 32]);
+        assert_eq!(bindings[0].3, Some(128));
+        assert_eq!(bindings[0].4, Some([10u8; 32]));
         assert_eq!(FlPow::v2_commitment_shards(0, 1), vec![0]);
         assert!(crate::VerifiedV2CommitmentShards::<Test>::contains_key(
             0, 1
@@ -1847,6 +1872,31 @@ fn v21_meta() -> VectorCommitmentMetaData {
     }
 }
 
+#[test]
+fn v21_vector_meta_historical_scale_layout_is_unchanged() {
+    // FL-005 deliberately keeps `payload_root: Option<[u8; 32]>` in place.
+    // These exact pre-v4 bytes pin both the field order and Option encoding so
+    // the new genesis policy cannot accidentally become a stored-type change.
+    let without_root = v21_meta().encode();
+    assert_eq!(
+        without_root,
+        vec![
+            0x80, 0x00, 0x00, 0x00, // vector_len = 128 (u32 LE)
+            0x20, 0x00, 0x00, 0x00, // chunk_count = 32 (u32 LE)
+            0x01, 0x00, // quantization_version = 1 (u16 LE)
+            0x00, // payload_root = None
+        ]
+    );
+
+    let with_root = VectorCommitmentMetaData {
+        payload_root: Some([0xA5; 32]),
+        ..v21_meta()
+    }
+    .encode();
+    assert_eq!(&with_root[..11], &[0x80, 0, 0, 0, 0x20, 0, 0, 0, 1, 0, 1]);
+    assert_eq!(&with_root[11..], &[0xA5; 32]);
+}
+
 /// A V2 task + fully valid commitment pair for pure `verify_commitment`
 /// tests of the V2.1 metadata surface.
 fn v2_verify_fixture() -> (
@@ -1894,6 +1944,36 @@ fn v21_vector_meta_accepted_when_valid() {
         ..v21_meta()
     });
     assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+}
+
+#[test]
+fn production_payload_root_policy_rejects_legacy_absence() {
+    let (_params, task, mut commitment, context, payload) = v2_verify_fixture();
+
+    let strict = VerificationContext {
+        require_payload_root: true,
+        ..context.clone()
+    };
+    // Legacy V2.0 has no vector metadata at all.
+    assert_eq!(
+        verify_commitment(&commitment, &task, &payload, &strict).unwrap_err(),
+        VerificationError::VectorMetaInvalid,
+    );
+
+    // V2.1 without the new root remains decodable but is not admissible under
+    // the production policy.
+    commitment.vector_meta = Some(v21_meta());
+    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+    assert_eq!(
+        verify_commitment(&commitment, &task, &payload, &strict).unwrap_err(),
+        VerificationError::VectorMetaInvalid,
+    );
+
+    commitment.vector_meta = Some(VectorCommitmentMetaData {
+        payload_root: Some([7u8; 32]),
+        ..v21_meta()
+    });
+    assert!(verify_commitment(&commitment, &task, &payload, &strict).is_ok());
 }
 
 #[test]

@@ -39,12 +39,15 @@ value.
 
 1. The task scheduler assigns model shards and publishes the task profile.
 2. Workers train locally (optionally with profile-enabled DP-SGD), quantize
-   their gradient shard, and compute:
+   their gradient shard, ask the aggregator to freeze the complete
+   chain-assigned same-shard DH cohort, and compute:
    - `update_root`: Merkle root of salted quantized coordinate leaves.
-   - `masked_payload_hash`: hash of the encrypted or DH-masked vector payload.
+   - `payload_root`: canonical protocol-4 Merkle root over the exact ordered
+     DH-masked upload chunks.
+   - `masked_payload_hash`: hash of those ordered chunk bytes concatenated.
    - `norm_commitment`: integer commitment to the quantized L2 norm.
-3. Workers submit the metadata and norm NIZKs on-chain before the sketch seed is
-   available.
+3. Workers fsync the exact chunks/root/opening material, then submit the
+   metadata and norm NIZKs on-chain before the sketch seed is available.
 4. The next block derives `sketch_seed` from post-submission entropy.
 5. Workers submit `SketchOpening` records for the coordinates selected by the
    delayed seed.
@@ -65,12 +68,32 @@ V2.0 anchored `update_root` on-chain but only checked it structurally
 opening verification and aggregate-sketch consistency on-chain. A commitment
 opts in by carrying `vector_meta` (new OPTIONAL SCALE field appended to
 `GradientCommitment`): `{vector_len: u32, chunk_count: u32,
-quantization_version: u16 (= 1), payload_root: Option<[u8;32]>}`.
-`payload_root` (Merkle root over ordered masked-payload chunk hashes) is
-optional until the off-chain aggregator produces it — today only the
-whole-payload `masked_payload_hash` exists (TODO M3 follow-up). Commitments
-without `vector_meta` are legacy V2.0 and keep the bonded-aggregator
-`record_epoch_sketch_status` path (deprecated).
+quantization_version: u16 (= 1), payload_root: Option<[u8;32]>}`. Protocol 4
+constructs `payload_root` before chain submission from the exact masked chunks;
+production `RequirePayloadRoot` rejects the historical absence. The `Option`
+is retained only to decode legacy SCALE bytes and for explicit dev fixtures.
+Commitments without `vector_meta` are legacy V2.0 and keep the
+bonded-aggregator `record_epoch_sketch_status` path (deprecated and not
+admitted by production protocol 4).
+
+### Masked-payload chunk tree (protocol 4; locked in
+`fl/tests/vectors/payload_chunks_v4.json`)
+
+For chunk `i`, let `chunk_hash = SHA256(chunk_bytes)` and encode:
+
+```text
+"FLCHAIN-PAYLOAD-CHUNK-V1"
+|| protocol_version:u32 BE || task_id:u64 BE || epoch:u32 BE
+|| shard_index:u16 BE || vector_len:u32 BE || total_chunks:u32 BE
+|| chunk_index:u32 BE || chunk_hash:[u8;32]
+```
+
+The leaf is `SHA256(0x00 || payload_len:u64 BE || payload)` and an internal
+node is `SHA256(0x01 || left || right)`; an odd final node pairs with itself.
+Every unary/streaming frame carries the sibling path. Before storage or a
+receipt signature, the aggregator matches root, update root, dimensions and
+whole-payload hash to the exact finalized FlPow commitment. Receipt V3 then
+binds protocol/root/index/hash to the chain round context; see ADR 0036.
 
 ### Byte-level specification (locked; golden vectors:
 `fl/tests/vectors/v21_golden.json`, Rust twin in

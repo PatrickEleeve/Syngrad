@@ -59,6 +59,7 @@ def test_twox128_matches_known_substrate_prefixes():
 def _patch_spec(
     fl_pow: dict, aggregation: dict, task_registry: dict | None = None
 ) -> dict:
+    fl_pow = {"requirePayloadRoot": True, **fl_pow}
     if task_registry is None:
         task_registry = {"unbondingDelayBlocks": 201_600, "allowUnpricedTasks": False}
     return {
@@ -495,6 +496,7 @@ def test_patch_spec_production_ok():
         ("flPow", "allowInsecureDemoParams", 0),
         ("aggregation", "allowUnattestedFinalize", "false"),
         ("flPow", "requireTranscript", 1),
+        ("flPow", "requirePayloadRoot", 1),
         ("taskRegistry", "allowUnpricedTasks", ""),
     ],
 )
@@ -572,12 +574,16 @@ def test_patch_spec_seed_provenance_is_warning_not_default_violation():
 
 def test_patch_spec_dev_flags_flagged():
     spec = _patch_spec(
-        {"allowInsecureDemoParams": True, "dpBudgetLimitMilli": 0},
+        {
+            "allowInsecureDemoParams": True,
+            "dpBudgetLimitMilli": 0,
+            "requirePayloadRoot": False,
+        },
         {"allowUnattestedFinalize": True},
         task_registry={},  # absent delay = instant unbonding = violation
     )
     violations, warnings = check_spec(spec)
-    assert len(violations) == 7
+    assert len(violations) == 8
     assert any("allowInsecureDemoParams" in v for v in violations)
     assert any("allowUnattestedFinalize" in v for v in violations)
     assert any("dpBudgetLimitMilli" in v for v in violations)
@@ -585,6 +591,7 @@ def test_patch_spec_dev_flags_flagged():
     # P2a: the runtime default is the permissive rollout value, so an absent
     # flag is a violation — a chain without it accepts unauditable rounds.
     assert any("requireTranscript" in v for v in violations)
+    assert any("requirePayloadRoot" in v for v in violations)
     # S8: an unpriced task is one whose bond cannot be shown to deter it.
     assert any("allowUnpricedTasks" in v for v in violations)
     # FL-002: production verifiers need an on-chain ε policy.
@@ -616,6 +623,24 @@ def test_patch_spec_missing_aggregation_flag_fails():
     assert any("absent" in v for v in violations)
 
 
+def test_patch_spec_missing_payload_root_flag_fails():
+    spec = _patch_spec(
+        {
+            "dpBudgetLimitMilli": 100_000,
+            "requireTranscript": True,
+            "defaultAuditPolicy": _valid_audit_policy(),
+        },
+        {"allowUnattestedFinalize": False},
+    )
+    del spec["genesis"]["runtimeGenesis"]["patch"]["flPow"][
+        "requirePayloadRoot"
+    ]
+
+    violations, _ = check_spec(spec)
+
+    assert any("requirePayloadRoot" in item for item in violations)
+
+
 # --- raw specs ---------------------------------------------------------------
 
 
@@ -625,6 +650,7 @@ def _raw_spec(
     budget: str | None = None,
     delay: str | None = "0x8013030000000000",  # SCALE u64 LE: 201_600
     require_transcript: str | None = "0x01",
+    require_payload_root: str | None = "0x01",
     allow_unpriced: str | None = "0x00",
     audit_policy: str | None = "0x00000000",  # SCALE u32 policy id 0
     audit_policy_count: str | None = "0x01000000",  # SCALE u32 count 1
@@ -640,6 +666,10 @@ def _raw_spec(
         top["0x" + storage_key("TaskRegistry", "UnbondingDelay")] = delay
     if require_transcript is not None:
         top["0x" + storage_key("FlPow", "RequireTranscript")] = require_transcript
+    if require_payload_root is not None:
+        top["0x" + storage_key("FlPow", "RequirePayloadRoot")] = (
+            require_payload_root
+        )
     if allow_unpriced is not None:
         top["0x" + storage_key("TaskRegistry", "AllowUnpriced")] = allow_unpriced
     if audit_policy_count is not None:
@@ -667,6 +697,7 @@ def test_raw_spec_production_ok():
         ("FlPow", "AllowDemoParams", "0x0000"),
         ("Aggregation", "AllowUnattested", "0x02"),
         ("FlPow", "RequireTranscript", "0x0100"),
+        ("FlPow", "RequirePayloadRoot", "0x02"),
         ("TaskRegistry", "AllowUnpriced", "0x"),
     ],
 )
@@ -771,16 +802,18 @@ def test_raw_spec_dev_flags_flagged():
             budget="0x0000000000000000",
             delay="0x0000000000000000",
             require_transcript="0x00",
+            require_payload_root="0x00",
             allow_unpriced="0x01",
             audit_policy="0x00",  # malformed: stored policy id is SCALE u32
         )
     )
-    assert len(violations) == 7
+    assert len(violations) == 8
     assert any("AllowDemoParams" in v for v in violations)
     assert any("AllowUnattested" in v for v in violations)
     assert any("DpBudgetLimit" in v for v in violations)
     assert any("UnbondingDelay" in v for v in violations)
     assert any("RequireTranscript" in v for v in violations)
+    assert any("RequirePayloadRoot" in v for v in violations)
     assert any("AllowUnpriced" in v for v in violations)
     assert any("DefaultAuditPolicy" in v for v in violations)
     assert warnings == []
@@ -793,11 +826,12 @@ def test_raw_spec_missing_keys_fail():
             None,
             delay=None,
             require_transcript=None,
+            require_payload_root=None,
             allow_unpriced=None,
             audit_policy=None,
         )
     )
-    assert len(violations) == 8
+    assert len(violations) == 9
 
 
 def test_unrecognized_spec_raises():

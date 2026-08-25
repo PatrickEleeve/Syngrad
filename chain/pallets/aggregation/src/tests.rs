@@ -250,6 +250,7 @@ fn ensure_legacy_commitment(task_id: u64, shard: u16) {
                 shard_index: shard,
                 update_root: [1u8; 32],
                 vector_len: None,
+                payload_root: None,
             },
         );
     }
@@ -1888,6 +1889,7 @@ fn info_for(worker: u64, wv: &WorkerVector) -> V2CommitmentInfo<u64> {
         shard_index: 0,
         update_root: wv.root,
         vector_len: Some(wv.values.len() as u32),
+        payload_root: None,
     }
 }
 
@@ -2258,6 +2260,7 @@ fn v21_submit_openings_rejects_tampering() {
                 shard_index: 0,
                 update_root: [0xAB; 32], // not `other.root`
                 vector_len: Some(other.values.len() as u32),
+                payload_root: None,
             },
         );
         assert_noop!(
@@ -2432,6 +2435,7 @@ fn v21_legacy_v20_round_skips_openings() {
                 shard_index: 0,
                 update_root: [0xCD; 32],
                 vector_len: None,
+                payload_root: None,
             },
         );
         let leader = run_to_seed_finalized(task);
@@ -3004,6 +3008,477 @@ fn omission_challenge_verifies_receipt_and_slashes() {
 }
 
 #[test]
+fn omission_v3_challenge_binds_root_chunk_version_and_round_context() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let protocol_version = 1u32;
+        let payload_root = [0x22u8; 32];
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        register_v2_commitment(
+            task,
+            epoch,
+            crate::V2CommitmentInfo {
+                worker: 2,
+                shard_index: 0,
+                update_root: [0x11; 32],
+                vector_len: None,
+                payload_root: Some(payload_root),
+            },
+        );
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let (leader, _hash) = run_round_to_attesting(task);
+        let state = Aggregation::rounds(task, 0).unwrap();
+
+        // Worker 2 has a leader-signed chunk receipt but is absent from the
+        // frozen participant set. Worker 1 is included and cannot claim.
+        crate::pallet::RoundParticipants::<Test>::insert(
+            task,
+            0,
+            BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64]).unwrap(),
+        );
+        let chunk_index = 7u32;
+        let chunk_hash = [0x33u8; 32];
+        let digest = Aggregation::receipt_digest_v3(
+            protocol_version,
+            &2u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            chunk_index,
+            &chunk_hash,
+        );
+        let evidence = |version, root, index, hash, signature| {
+            crate::RoundChallengeEvidence::SelectiveOmissionV3 {
+                worker: 2u64,
+                protocol_version: version,
+                payload_root: root,
+                chunk_index: index,
+                chunk_hash: hash,
+                signature,
+            }
+        };
+        let signature = mock_signature(leader, &digest);
+
+        // Even a leader-valid receipt for an arbitrary root is not evidence
+        // unless that root is the omitted worker's unique on-chain
+        // commitment.
+        let mut changed_root = payload_root;
+        changed_root[0] ^= 1;
+        let changed_root_digest = Aggregation::receipt_digest_v3(
+            protocol_version,
+            &2u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &changed_root,
+            chunk_index,
+            &chunk_hash,
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                evidence(
+                    protocol_version,
+                    changed_root,
+                    chunk_index,
+                    chunk_hash,
+                    mock_signature(leader, &changed_root_digest)
+                ),
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                evidence(
+                    protocol_version,
+                    payload_root,
+                    chunk_index + 1,
+                    chunk_hash,
+                    signature
+                ),
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+        let mut changed_hash = chunk_hash;
+        changed_hash[0] ^= 1;
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                evidence(
+                    protocol_version,
+                    payload_root,
+                    chunk_index,
+                    changed_hash,
+                    signature
+                ),
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                evidence(
+                    protocol_version + 1,
+                    payload_root,
+                    chunk_index,
+                    chunk_hash,
+                    signature
+                ),
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
+        // A signature from another leader or another round context cannot be
+        // replayed into the current (task, shard, round, attempt).
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                evidence(
+                    protocol_version,
+                    payload_root,
+                    chunk_index,
+                    chunk_hash,
+                    mock_signature(other_aggregator(leader), &digest),
+                ),
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+        for stale_digest in [
+            Aggregation::receipt_digest_v3(
+                protocol_version,
+                &2u64,
+                task,
+                0,
+                state.round_id + 1,
+                state.attempt,
+                crate::RECEIPT_SCOPE_CHUNK,
+                &payload_root,
+                chunk_index,
+                &chunk_hash,
+            ),
+            Aggregation::receipt_digest_v3(
+                protocol_version,
+                &2u64,
+                task,
+                0,
+                state.round_id,
+                state.attempt + 1,
+                crate::RECEIPT_SCOPE_CHUNK,
+                &payload_root,
+                chunk_index,
+                &chunk_hash,
+            ),
+            Aggregation::receipt_digest_v3(
+                protocol_version,
+                &2u64,
+                task,
+                1,
+                state.round_id,
+                state.attempt,
+                crate::RECEIPT_SCOPE_CHUNK,
+                &payload_root,
+                chunk_index,
+                &chunk_hash,
+            ),
+        ] {
+            assert_noop!(
+                Aggregation::submit_round_challenge(
+                    RuntimeOrigin::signed(ANYONE),
+                    task,
+                    evidence(
+                        protocol_version,
+                        payload_root,
+                        chunk_index,
+                        chunk_hash,
+                        mock_signature(leader, &stale_digest),
+                    ),
+                ),
+                crate::Error::<Test>::ChallengeInvalid,
+            );
+        }
+
+        let included_digest = Aggregation::receipt_digest_v3(
+            protocol_version,
+            &1u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            chunk_index,
+            &chunk_hash,
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::SelectiveOmissionV3 {
+                    worker: 1,
+                    protocol_version,
+                    payload_root,
+                    chunk_index,
+                    chunk_hash,
+                    signature: mock_signature(leader, &included_digest),
+                },
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
+        // The exact V3 evidence takes the existing omission slash path.
+        assert_ok!(Aggregation::submit_round_challenge(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            evidence(
+                protocol_version,
+                payload_root,
+                chunk_index,
+                chunk_hash,
+                signature
+            ),
+        ));
+        assert_eq!(aggregator_bond(leader), 4_000);
+        assert!(aggregator_listed(leader));
+
+        // V2 and V3 share the same per-worker/attempt double-jeopardy guard.
+        let historical_hash = [0x44u8; 32];
+        let historical_digest = Aggregation::receipt_digest(
+            &2u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            chunk_index,
+            &historical_hash,
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::SelectiveOmission {
+                    worker: 2,
+                    scope: crate::RECEIPT_SCOPE_CHUNK,
+                    index: chunk_index,
+                    payload_hash: historical_hash,
+                    signature: mock_signature(leader, &historical_digest),
+                },
+            ),
+            crate::Error::<Test>::ChallengeAlreadyClaimed,
+        );
+    });
+}
+
+#[test]
+fn omission_v3_rejects_missing_legacy_payload_root() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        register_v2_commitment(
+            task,
+            epoch,
+            crate::V2CommitmentInfo {
+                worker: 2,
+                shard_index: 0,
+                update_root: [0x11; 32],
+                vector_len: None,
+                payload_root: None,
+            },
+        );
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let (leader, _hash) = run_round_to_attesting(task);
+        let state = Aggregation::rounds(task, 0).unwrap();
+        crate::pallet::RoundParticipants::<Test>::insert(
+            task,
+            0,
+            BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64]).unwrap(),
+        );
+        let claimed_root = [0x22u8; 32];
+        let chunk_hash = [0x33u8; 32];
+        let digest = Aggregation::receipt_digest_v3(
+            1,
+            &2u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &claimed_root,
+            7,
+            &chunk_hash,
+        );
+
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::SelectiveOmissionV3 {
+                    worker: 2,
+                    protocol_version: 1,
+                    payload_root: claimed_root,
+                    chunk_index: 7,
+                    chunk_hash,
+                    signature: mock_signature(leader, &digest),
+                },
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+        assert_eq!(aggregator_bond(leader), 5_000);
+    });
+}
+
+#[test]
+fn omission_v3_finalized_round_uses_archived_task_epoch() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let committed_epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let payload_root = [0x22u8; 32];
+        register_v2_commitment(
+            task,
+            committed_epoch,
+            crate::V2CommitmentInfo {
+                worker: 2,
+                shard_index: 0,
+                update_root: [0x11; 32],
+                vector_len: None,
+                payload_root: Some(payload_root),
+            },
+        );
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let (leader, _hash) = run_round_to_attesting(task);
+        crate::pallet::RoundParticipants::<Test>::insert(
+            task,
+            0,
+            BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64]).unwrap(),
+        );
+        assert_ok!(Aggregation::finalize_unattested(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+        ));
+
+        let state = Aggregation::rounds(task, 0).unwrap();
+        let outcome = Aggregation::round_outcomes((task, 0, state.round_id)).unwrap();
+        assert_eq!(state.phase, RoundPhase::Finalized);
+        assert_eq!(outcome.task_epoch, Some(committed_epoch));
+        assert_eq!(
+            TaskRegistry::tasks(task).unwrap().epoch,
+            committed_epoch + 1,
+            "single-shard finalization must reproduce the epoch-advance boundary",
+        );
+
+        let chunk_hash = [0x33u8; 32];
+        let digest = Aggregation::receipt_digest_v3(
+            1,
+            &2u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            7,
+            &chunk_hash,
+        );
+        assert_ok!(Aggregation::submit_round_challenge(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            crate::RoundChallengeEvidence::SelectiveOmissionV3 {
+                worker: 2,
+                protocol_version: 1,
+                payload_root,
+                chunk_index: 7,
+                chunk_hash,
+                signature: mock_signature(leader, &digest),
+            },
+        ));
+        assert_eq!(aggregator_bond(leader), 4_000);
+    });
+}
+
+#[test]
+fn omission_v3_rejects_ambiguous_commitment_bindings() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let payload_root = [0x22u8; 32];
+        for update_root in [[0x11; 32], [0x12; 32]] {
+            register_v2_commitment(
+                task,
+                epoch,
+                crate::V2CommitmentInfo {
+                    worker: 2,
+                    shard_index: 0,
+                    update_root,
+                    vector_len: None,
+                    payload_root: Some(payload_root),
+                },
+            );
+        }
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let (leader, _hash) = run_round_to_attesting(task);
+        let state = Aggregation::rounds(task, 0).unwrap();
+        crate::pallet::RoundParticipants::<Test>::insert(
+            task,
+            0,
+            BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64]).unwrap(),
+        );
+        let chunk_hash = [0x33u8; 32];
+        let digest = Aggregation::receipt_digest_v3(
+            1,
+            &2u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            7,
+            &chunk_hash,
+        );
+
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::SelectiveOmissionV3 {
+                    worker: 2,
+                    protocol_version: 1,
+                    payload_root,
+                    chunk_index: 7,
+                    chunk_hash,
+                    signature: mock_signature(leader, &digest),
+                },
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+        assert_eq!(aggregator_bond(leader), 5_000);
+    });
+}
+
+#[test]
 fn withholding_slash_accumulates_per_timeout() {
     new_test_ext().execute_with(|| {
         // Bespoke fixture with a SINGLE bonded aggregator so every rotated
@@ -3118,6 +3593,107 @@ fn m4_digest_layouts_match_python_golden_vectors() {
         ),
         blake2_256(&mock_preimage),
     );
+
+    // --- receipt digest V3 (FL protocol v4, payload-root bound) ----------
+    let payload_root: [u8; 32] = core::array::from_fn(|i| (i + 32) as u8);
+    let chunk_hash = [0xA5u8; 32];
+    let mut v3_preimage = Vec::new();
+    v3_preimage.extend_from_slice(crate::RECEIPT_V3_DOMAIN);
+    v3_preimage.extend_from_slice(&4u32.encode());
+    v3_preimage.extend_from_slice(&worker32); // AccountId32 == raw pubkey
+    v3_preimage.extend_from_slice(&0x0102030405060708u64.encode());
+    v3_preimage.extend_from_slice(&0x090Au16.encode());
+    v3_preimage.extend_from_slice(&0x0B0C0D0Eu32.encode());
+    v3_preimage.extend_from_slice(&0x0F101112u32.encode());
+    v3_preimage.push(crate::RECEIPT_SCOPE_CHUNK);
+    v3_preimage.extend_from_slice(&payload_root);
+    v3_preimage.extend_from_slice(&0x13141516u32.encode());
+    v3_preimage.extend_from_slice(&chunk_hash);
+    assert_eq!(
+        crate::receipt_digest_v3(
+            4,
+            &worker32,
+            0x0102030405060708,
+            0x090A,
+            0x0B0C0D0E,
+            0x0F101112,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            0x13141516,
+            &chunk_hash,
+        ),
+        blake2_256(&v3_preimage),
+    );
+    assert_eq!(
+        hex_string(&crate::receipt_digest_v3(
+            4,
+            &worker32,
+            0x0102030405060708,
+            0x090A,
+            0x0B0C0D0E,
+            0x0F101112,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            0x13141516,
+            &chunk_hash,
+        )),
+        "b6bb003b0ee80ff389e1a836cc5a3e60cdd4612c4d871f86aec5590ef8addc8f",
+    );
+
+    // Tie the pallet helper itself to the same layout for the mock u64
+    // account type; production AccountId32 supplies the 32-byte worker field
+    // exercised by the cross-language golden above.
+    let mut mock_v3_preimage = Vec::new();
+    mock_v3_preimage.extend_from_slice(crate::RECEIPT_V3_DOMAIN);
+    mock_v3_preimage.extend_from_slice(&4u32.encode());
+    mock_v3_preimage.extend_from_slice(&9u64.encode());
+    mock_v3_preimage.extend_from_slice(&7u64.encode());
+    mock_v3_preimage.extend_from_slice(&1u16.encode());
+    mock_v3_preimage.extend_from_slice(&3u32.encode());
+    mock_v3_preimage.extend_from_slice(&2u32.encode());
+    mock_v3_preimage.push(crate::RECEIPT_SCOPE_CHUNK);
+    mock_v3_preimage.extend_from_slice(&payload_root);
+    mock_v3_preimage.extend_from_slice(&5u32.encode());
+    mock_v3_preimage.extend_from_slice(&chunk_hash);
+    assert_eq!(
+        Aggregation::receipt_digest_v3(
+            4,
+            &9u64,
+            7,
+            1,
+            3,
+            2,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            5,
+            &chunk_hash,
+        ),
+        blake2_256(&mock_v3_preimage),
+    );
+
+    // Appending V3 evidence must not renumber historical SCALE variants.
+    let conflict = crate::RoundChallengeEvidence::<u64>::ConflictingProposal {
+        alternative_proposal_hash: [0u8; 32],
+        signature: [0u8; 64],
+    };
+    let historical = crate::RoundChallengeEvidence::<u64>::SelectiveOmission {
+        worker: 9,
+        scope: crate::RECEIPT_SCOPE_CHUNK,
+        index: 5,
+        payload_hash: chunk_hash,
+        signature: [0u8; 64],
+    };
+    let v3 = crate::RoundChallengeEvidence::<u64>::SelectiveOmissionV3 {
+        worker: 9,
+        protocol_version: 4,
+        payload_root,
+        chunk_index: 5,
+        chunk_hash,
+        signature: [0u8; 64],
+    };
+    assert_eq!(conflict.encode()[0], 0);
+    assert_eq!(historical.encode()[0], 1);
+    assert_eq!(v3.encode()[0], 2);
 
     // --- proposal binding hash ---------------------------------------------
     let mut proposal_preimage = Vec::new();
@@ -3713,6 +4289,7 @@ fn shard_rounds_scope_participants_to_their_shard() {
                 shard_index: 1,
                 update_root: [9u8; 32],
                 vector_len: Some(4),
+                payload_root: None,
             },
         );
         assert_ok!(Aggregation::crank_round_shard(

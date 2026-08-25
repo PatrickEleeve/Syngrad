@@ -34,12 +34,23 @@ EPOCH = 4
 QUANT_BITS = 16
 SKETCH_DIM = 4
 
-PUBKEYS = [bytes([i + 1]) * 32 for i in range(3)]
+PUBKEYS = [bytes([i + 1]) * 32 for i in range(4)]
 
 
-def _start_stack(num_workers: int, vector_length: int, monkeypatch, wait="0"):
+def _start_stack(
+    num_workers: int,
+    vector_length: int,
+    monkeypatch,
+    wait="0",
+    *,
+    shard_indexes: list[int] | None = None,
+):
     monkeypatch.setenv("AGGREGATOR_ENFORCE_EXCLUSION", "1")
     monkeypatch.setenv("AGGREGATOR_EXCLUSION_WAIT_SECONDS", wait)
+    # The frozen Prepare cohort, not this legacy fold flag, must scope S6b.
+    monkeypatch.setenv("FLCHAIN_SHARD_RANGES", "0")
+    shard_indexes = shard_indexes or [0] * num_workers
+    assert len(shard_indexes) == num_workers
     server = AggregatorGrpcServer(
         port=0,
         min_steps=1,
@@ -54,13 +65,16 @@ def _start_stack(num_workers: int, vector_length: int, monkeypatch, wait="0"):
         client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
         client.wait_until_ready(timeout=5)
         assert client.register_worker(
-            f"worker-{index}", EPOCH, chain_pubkey=PUBKEYS[index]
+            f"worker-{index}",
+            EPOCH,
+            chain_pubkey=PUBKEYS[index],
+            chain_shard_index=shard_indexes[index],
         ).accepted
         clients.append(client)
     return server, clients
 
 
-def _submit(client, index: int, values: list[int]):
+def _submit(client, index: int, values: list[int], *, shard_index: int = 0):
     worker_id = f"worker-{index}"
     salts = [
         hashlib.sha256(f"{worker_id}:{i}".encode()).digest()[:16]
@@ -71,7 +85,7 @@ def _submit(client, index: int, values: list[int]):
         worker_id=worker_id,
         task_id=TASK_ID,
         epoch=EPOCH,
-        shard_index=index,
+        shard_index=shard_index,
         quantized_values=values,
         commitment_ref=root,
         chunk_size=2,
@@ -79,7 +93,7 @@ def _submit(client, index: int, values: list[int]):
     return salts, root
 
 
-def _open(client, index, values, salts, root, seed):
+def _open(client, index, values, salts, root, seed, *, shard_index: int = 0):
     worker_id = f"worker-{index}"
     return client.submit_sketch_opening(
         worker_id=worker_id,
@@ -89,7 +103,7 @@ def _open(client, index, values, salts, root, seed):
             worker_id=worker_id,
             task_id=TASK_ID,
             epoch=EPOCH,
-            shard_index=index,
+            shard_index=shard_index,
             quantized_values=values,
             salts=salts,
             update_root=root,
@@ -116,10 +130,9 @@ def test_an_excluded_worker_is_masked_out_of_the_finalized_aggregate(monkeypatch
         # leader reorder creates — the chain reaches OpeningsVerified (where
         # close_openings runs the statistic) while chunks are still flowing,
         # and the background refresher has the answer before the fold.
-        for shard in range(3):
-            server.service.set_round_exclusion(
-                TASK_ID, [PUBKEYS[2]], shard_index=shard, known=True
-            )
+        server.service.set_round_exclusion(
+            TASK_ID, [PUBKEYS[2]], shard_index=0, known=True
+        )
         committed = [_submit(clients[i], i, vectors[i]) for i in range(3)]
 
         for index in (0, 1):
@@ -150,6 +163,70 @@ def test_an_excluded_worker_is_masked_out_of_the_finalized_aggregate(monkeypatch
         server.stop()
 
 
+def test_exclusion_and_verdict_barrier_are_isolated_by_prepared_shard(monkeypatch):
+    """A shard-1 participant never joined shard 0's frozen mask cohort.
+
+    It enters through its own Prepare cohort and is excluded there. That
+    exclusion cannot become a shard-0 dropout/reveal obligation or quorum
+    input, even with shard-range folding off.
+    """
+
+    vectors = {
+        0: [1, 2, 3, 4],
+        1: [5, 6, 7, 8],
+        2: [9, 10, 11, 12],
+        3: [999, 999, 999, 999],
+    }
+    server, clients = _start_stack(
+        4,
+        4,
+        monkeypatch,
+        shard_indexes=[0, 0, 0, 1],
+    )
+    try:
+        server.service.set_round_exclusion(TASK_ID, [], shard_index=0, known=True)
+        server.service.set_round_exclusion(
+            TASK_ID, [PUBKEYS[3]], shard_index=1, known=True
+        )
+        committed = {
+            index: _submit(
+                clients[index],
+                index,
+                vectors[index],
+                shard_index=1 if index == 3 else 0,
+            )
+            # Make both cohorts active before shard 0's last vector lands.
+            for index in (0, 1, 3, 2)
+        }
+
+        seed, dropped = clients[0].wait_for_round_sketch(
+            worker_id="worker-0", task_id=TASK_ID, epoch=EPOCH, timeout=5
+        )
+        assert dropped == []
+        assert (
+            clients[3]
+            .get_round_sketch_seed(
+                worker_id="worker-3", task_id=TASK_ID, epoch=EPOCH
+            )
+            .ready
+            is False
+        )
+
+        for index in range(3):
+            salts, root = committed[index]
+            _open(clients[index], index, vectors[index], salts, root, seed)
+
+        result = server.service.v2_round_result(TASK_ID, EPOCH)
+        assert result is not None
+        assert result["survivors"] == ["worker-0", "worker-1", "worker-2"]
+        assert result["dropped"] == ["worker-3"]
+        assert result["aggregate_quantized"] == [
+            sum(values) for values in zip(vectors[0], vectors[1], vectors[2])
+        ]
+    finally:
+        server.stop()
+
+
 def test_mass_exclusion_stalls_the_round_instead_of_folding_a_rump(monkeypatch):
     """A statistic that flags most of the cohort is far likelier to be
     miscalibrated than to have caught a majority attack. Below the dropout
@@ -157,10 +234,9 @@ def test_mass_exclusion_stalls_the_round_instead_of_folding_a_rump(monkeypatch):
     vectors = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]
     server, clients = _start_stack(3, 4, monkeypatch)
     try:
-        for shard in range(3):
-            server.service.set_round_exclusion(
-                TASK_ID, [PUBKEYS[1], PUBKEYS[2]], shard_index=shard, known=True
-            )
+        server.service.set_round_exclusion(
+            TASK_ID, [PUBKEYS[1], PUBKEYS[2]], shard_index=0, known=True
+        )
         for i in range(3):
             _submit(clients[i], i, vectors[i])
 
@@ -180,10 +256,9 @@ def test_the_round_waits_for_a_pending_verdict_then_applies_it(monkeypatch):
     vectors = [[1, 2, 3, 4], [5, 6, 7, 8], [900, 900, 900, 900]]
     server, clients = _start_stack(3, 4, monkeypatch, wait="30")
     try:
-        for shard in range(3):
-            server.service.set_round_exclusion(
-                TASK_ID, [], shard_index=shard, known=False
-            )
+        server.service.set_round_exclusion(
+            TASK_ID, [], shard_index=0, known=False
+        )
         committed = [_submit(clients[i], i, vectors[i]) for i in range(3)]
 
         # Everyone uploaded, but the chain has not spoken: no seed.
@@ -194,10 +269,9 @@ def test_the_round_waits_for_a_pending_verdict_then_applies_it(monkeypatch):
             is False
         )
 
-        for shard in range(3):
-            server.service.set_round_exclusion(
-                TASK_ID, [PUBKEYS[2]], shard_index=shard, known=True
-            )
+        server.service.set_round_exclusion(
+            TASK_ID, [PUBKEYS[2]], shard_index=0, known=True
+        )
 
         seed, dropped = clients[0].wait_for_round_sketch(
             worker_id="worker-0", task_id=TASK_ID, epoch=EPOCH, timeout=5

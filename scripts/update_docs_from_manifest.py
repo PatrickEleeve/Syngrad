@@ -38,6 +38,8 @@ def table(manifest: dict) -> str:
     flags = (
         "| PoTT required in production | "
         f"`{bool(manifest['pott_required_in_production'])}` |\n"
+        "| Payload root required in production | "
+        f"`{bool(manifest['payload_root_required_in_production'])}` |\n"
         "| Default audit policy configured in production | "
         f"`{bool(manifest['default_audit_policy_configured_in_production'])}` |\n"
         "| Unattested finalize allowed in production | "

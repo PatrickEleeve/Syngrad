@@ -57,6 +57,7 @@ from .data_loader import TorchDataLoader
 from .dp import DifferentialPrivacy, RDPAccountant, derive_dp_noise_seed
 from .gradient_quantizer import quantize_vector
 from .model_vector import flatten_state
+from .payload_manifest import PAYLOAD_PROTOCOL_VERSION, build_payload_manifest
 from .round_watchdog import RoundWatchdog
 from .secure_agg import (
     DHMaskingProtocol,
@@ -299,6 +300,129 @@ class AggregatorClient:
         self._peer_public_keys_by_epoch[epoch] = peer_keys
         return peer_keys
 
+    def prepare_v2_payload(
+        self,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        quantized_values: list[int],
+        chunk_size: int = 1024,
+        timeout: float = 30.0,
+        poll_interval: float = 0.2,
+    ) -> dict[str, Any]:
+        """Freeze the cohort and build the exact masked V4 upload payload.
+
+        This runs before ``submit_commitment``.  The returned chunk bytes,
+        proofs and root are retained in ``v2_update`` and the later upload
+        sends them verbatim; the post-commit path never re-masks the vector.
+        """
+
+        if self._secure_agg_protocol != "dh":
+            raise RuntimeError("vector secure aggregation requires the DH protocol")
+        if not quantized_values:
+            raise ValueError("quantized_values must not be empty")
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        self._cleanup_session_state(epoch)
+        private_key, public_key = self._ensure_dh_keypair(epoch)
+        total_chunks = max(1, -(-len(quantized_values) // int(chunk_size)))
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        response = None
+        while True:
+            request = worker_pb2.VectorPrepareRequest(
+                worker_id=worker_id,
+                task_id=int(task_id),
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+                dh_public_key=bytes(public_key),
+                vector_length=len(quantized_values),
+                total_chunks=total_chunks,
+                protocol_version=PAYLOAD_PROTOCOL_VERSION,
+            )
+            response = self._call_with_retry(
+                "prepare_vector_upload",
+                lambda request=request: self._stub.PrepareVectorUpload(
+                    request, **self._rpc_call_kwargs()
+                ),
+            )
+            if response.ready:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "timed out waiting for authoritative masking cohort: "
+                    f"{response.message}"
+                )
+            self._sleep(max(0.01, float(poll_interval)))
+
+        cohort_hash = bytes(response.cohort_hash)
+        if len(cohort_hash) != 32:
+            raise RuntimeError("aggregator returned a malformed cohort commitment")
+        peer_keys = {
+            str(peer_id): bytes(public_key)
+            for peer_id, public_key in response.peer_public_keys.items()
+        }
+        if any(len(key) != 32 for key in peer_keys.values()):
+            raise RuntimeError("aggregator returned a malformed peer DH key")
+        self._peer_public_keys_by_epoch[int(epoch)] = dict(peer_keys)
+
+        private_bytes = DHMaskingProtocol.raw_private_bytes(private_key)
+        secure_round_id = _secure_agg_round_id(task_id, epoch)
+        masked = DHMaskingProtocol.mask_vector(
+            [int(value) for value in quantized_values],
+            worker_id,
+            private_bytes,
+            public_key,
+            peer_keys,
+            secure_round_id,
+        )
+        chunks = chunk_vector(masked, chunk_size=int(chunk_size))
+        if len(chunks) != total_chunks:
+            raise RuntimeError("masked vector chunk count changed after cohort preparation")
+
+        stream_hashes: dict[str, bytes] = {}
+        for peer_id, peer_public_key in peer_keys.items():
+            stream_bytes = self._signed_unmask_stream_bytes(
+                worker_id=worker_id,
+                private_bytes=private_bytes,
+                own_public_key=public_key,
+                peer_id=peer_id,
+                peer_public_key=peer_public_key,
+                round_id=secure_round_id,
+                vector_length=len(quantized_values),
+            )
+            stream_hashes[peer_id] = DHMaskingProtocol.unmask_stream_commitment(
+                task_id=task_id,
+                epoch=epoch,
+                revealer_id=worker_id,
+                dropped_peer_id=peer_id,
+                stream_bytes=stream_bytes,
+            )
+
+        manifest = build_payload_manifest(
+            chunks,
+            protocol_version=PAYLOAD_PROTOCOL_VERSION,
+            task_id=int(task_id),
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+            vector_len=len(quantized_values),
+        )
+        return {
+            "protocol_version": PAYLOAD_PROTOCOL_VERSION,
+            "cohort_hash": cohort_hash,
+            "payload_root": manifest.root,
+            "masked_payload_hash": hashlib.sha256(b"".join(chunks)).digest(),
+            "chunks": tuple(bytes(chunk) for chunk in chunks),
+            "payload_hashes": tuple(manifest.chunk_hashes),
+            "payload_proofs": tuple(
+                tuple(manifest.proof(index)) for index in range(len(chunks))
+            ),
+            "stream_hashes": stream_hashes,
+            "vector_length": len(quantized_values),
+            "total_chunks": len(chunks),
+        }
+
     def heartbeat(self, worker_id: str, epoch: int, current_step: int):
         self._cleanup_session_state(epoch)
         request = worker_pb2.WorkerHeartbeat(
@@ -442,6 +566,9 @@ class AggregatorClient:
         total_chunks: int = 0,
         vector_length: int = 0,
         unmask_stream_hashes: dict[str, bytes] | None = None,
+        payload_root: bytes,
+        payload_proof: list[bytes] | tuple[bytes, ...],
+        protocol_version: int = PAYLOAD_PROTOCOL_VERSION,
     ):
         self._cleanup_session_state(epoch)
         request = worker_pb2.GradientChunkRequest(
@@ -456,6 +583,9 @@ class AggregatorClient:
             total_chunks=total_chunks,
             vector_length=vector_length,
             unmask_stream_hashes=unmask_stream_hashes or {},
+            payload_root=bytes(payload_root),
+            payload_proof=[bytes(item) for item in payload_proof],
+            protocol_version=int(protocol_version),
         )
         response = self._call_with_retry(
             "submit_gradient_chunk",
@@ -464,6 +594,14 @@ class AggregatorClient:
                 **self._rpc_call_kwargs(),
             ),
         )
+        if (
+            bytes(response.payload_root) != bytes(payload_root)
+            or int(response.protocol_version) != int(protocol_version)
+        ):
+            raise RuntimeError(
+                "aggregator chunk acknowledgement is bound to a different "
+                "payload root or protocol version"
+            )
         self._persist_receipt(
             response,
             worker_id=worker_id,
@@ -472,6 +610,8 @@ class AggregatorClient:
             scope=0,
             index=chunk_index,
             payload_hash=payload_hash,
+            payload_root=bytes(payload_root),
+            protocol_version=int(protocol_version),
         )
         return response
 
@@ -485,6 +625,8 @@ class AggregatorClient:
         scope: int,
         index: int,
         payload_hash: bytes,
+        payload_root: bytes | None = None,
+        protocol_version: int = 0,
     ) -> None:
         """Store an M4 aggregator receipt if the response carries one."""
         if self._receipt_store is None:
@@ -506,6 +648,10 @@ class AggregatorClient:
                     scope=int(scope),
                     index=int(index),
                     payload_hash=bytes(payload_hash).hex(),
+                    payload_root=(
+                        bytes(payload_root).hex() if payload_root is not None else ""
+                    ),
+                    protocol_version=int(protocol_version),
                     signature=signature.hex(),
                     signer=bytes(getattr(response, "receipt_signer", b"") or b"").hex(),
                 )
@@ -546,6 +692,12 @@ class AggregatorClient:
                         payload_hash=bytes(
                             getattr(entry, "payload_hash", b"") or b""
                         ).hex(),
+                        payload_root=bytes(
+                            getattr(entry, "payload_root", b"") or b""
+                        ).hex(),
+                        protocol_version=int(
+                            getattr(entry, "protocol_version", 0) or 0
+                        ),
                         signature=signature.hex(),
                         signer=bytes(
                             getattr(entry, "receipt_signer", b"") or b""
@@ -565,49 +717,48 @@ class AggregatorClient:
         quantized_values: list[int],
         commitment_ref: bytes,
         chunk_size: int = 1024,
+        prepared_payload: dict[str, Any] | None = None,
     ) -> int:
-        """Mask the quantized update vector and upload it in chunks.
-
-        Pairwise DH masks are applied per coordinate (keyed to the global
-        coordinate index), so the aggregator's coordinate-wise sum over all
-        workers cancels the masks and yields the true sum of updates. Returns
-        the number of chunks submitted."""
+        """Upload the exact pre-commit masked payload and its Merkle proofs."""
         if self._secure_agg_protocol != "dh":
             raise RuntimeError("vector secure aggregation requires the DH protocol")
-        peer_keys = self.share_key(worker_id, epoch)
-        private_key, public_key = self._ensure_dh_keypair(epoch)
-        private_bytes = DHMaskingProtocol.raw_private_bytes(private_key)
-        round_id = _secure_agg_round_id(task_id, epoch)
-        masked = DHMaskingProtocol.mask_vector(
-            [int(v) for v in quantized_values],
-            worker_id,
-            private_bytes,
-            public_key,
-            peer_keys,
-            round_id,
-        )
-        # Precommit the signed mask stream applied vs every peer: if a peer
-        # later drops, this worker reveals the stream (RevealVectorUnmask) and
-        # the aggregator verifies it against these chunk-0 hashes.
-        stream_hashes: dict[str, bytes] = {}
-        for peer_id, peer_public_key in peer_keys.items():
-            stream_bytes = self._signed_unmask_stream_bytes(
+        if prepared_payload is None:
+            if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+                raise RuntimeError(
+                    "production upload requires payload prepared before the chain commitment"
+                )
+            # Compatibility for local data-plane tests only. Production never
+            # reaches this post-commit preparation path.
+            prepared_payload = self.prepare_v2_payload(
                 worker_id=worker_id,
-                private_bytes=private_bytes,
-                own_public_key=public_key,
-                peer_id=peer_id,
-                peer_public_key=peer_public_key,
-                round_id=round_id,
-                vector_length=len(quantized_values),
-            )
-            stream_hashes[peer_id] = DHMaskingProtocol.unmask_stream_commitment(
                 task_id=task_id,
                 epoch=epoch,
-                revealer_id=worker_id,
-                dropped_peer_id=peer_id,
-                stream_bytes=stream_bytes,
+                shard_index=shard_index,
+                quantized_values=quantized_values,
+                chunk_size=chunk_size,
             )
-        chunks = chunk_vector(masked, chunk_size=chunk_size)
+        chunks = [bytes(chunk) for chunk in prepared_payload["chunks"]]
+        payload_hashes = [bytes(item) for item in prepared_payload["payload_hashes"]]
+        payload_proofs = [
+            tuple(bytes(item) for item in proof)
+            for proof in prepared_payload["payload_proofs"]
+        ]
+        payload_root = bytes(prepared_payload["payload_root"])
+        protocol_version = int(prepared_payload["protocol_version"])
+        stream_hashes = {
+            str(peer): bytes(digest)
+            for peer, digest in prepared_payload["stream_hashes"].items()
+        }
+        vector_length = int(prepared_payload["vector_length"])
+        if (
+            protocol_version != PAYLOAD_PROTOCOL_VERSION
+            or len(payload_root) != 32
+            or len(chunks) != int(prepared_payload["total_chunks"])
+            or len(payload_hashes) != len(chunks)
+            or len(payload_proofs) != len(chunks)
+            or vector_length != len(quantized_values)
+        ):
+            raise RuntimeError("prepared payload metadata is inconsistent")
         if _env_flag("FLCHAIN_STREAMING"):
             return self._stream_v2_chunks(
                 worker_id=worker_id,
@@ -616,8 +767,12 @@ class AggregatorClient:
                 shard_index=shard_index,
                 chunks=chunks,
                 commitment_ref=commitment_ref,
-                vector_length=len(quantized_values),
+                vector_length=vector_length,
                 stream_hashes=stream_hashes,
+                payload_root=payload_root,
+                payload_hashes=payload_hashes,
+                payload_proofs=payload_proofs,
+                protocol_version=protocol_version,
             )
         for index, chunk in enumerate(chunks):
             self.submit_gradient_chunk(
@@ -627,11 +782,14 @@ class AggregatorClient:
                 shard_index=shard_index,
                 chunk_index=index,
                 masked_chunk=chunk,
-                payload_hash=hashlib.sha256(chunk).digest(),
+                payload_hash=payload_hashes[index],
                 commitment_ref=commitment_ref,
                 total_chunks=len(chunks),
-                vector_length=len(quantized_values),
+                vector_length=vector_length,
                 unmask_stream_hashes=stream_hashes if index == 0 else None,
+                payload_root=payload_root,
+                payload_proof=payload_proofs[index],
+                protocol_version=protocol_version,
             )
         return len(chunks)
 
@@ -646,6 +804,10 @@ class AggregatorClient:
         commitment_ref: bytes,
         vector_length: int,
         stream_hashes: dict[str, bytes],
+        payload_root: bytes,
+        payload_hashes: list[bytes],
+        payload_proofs: list[tuple[bytes, ...]],
+        protocol_version: int,
         round_id: int = 0,
         attempt: int = 0,
     ) -> int:
@@ -662,7 +824,7 @@ class AggregatorClient:
             + worker_id.encode()
             + int(task_id).to_bytes(8, "big")
             + int(epoch).to_bytes(4, "big")
-            + bytes(commitment_ref)
+            + bytes(payload_root)
         ).hexdigest()
         status = self._call_with_retry(
             "query_upload",
@@ -674,10 +836,17 @@ class AggregatorClient:
                     round_id=round_id,
                     attempt=attempt,
                     idempotency_token=token,
+                    payload_root=bytes(payload_root),
+                    protocol_version=int(protocol_version),
                 ),
                 **self._rpc_call_kwargs(),
             ),
         )
+        if status.known and (
+            bytes(status.payload_root) != bytes(payload_root)
+            or int(status.protocol_version) != int(protocol_version)
+        ):
+            raise RuntimeError("resume status is bound to another payload root")
         start = int(status.last_sequence) + 1 if status.known else 0
 
         def frames():
@@ -691,11 +860,14 @@ class AggregatorClient:
                         shard_index=shard_index,
                         chunk_index=index,
                         masked_chunk=chunk,
-                        payload_hash=hashlib.sha256(chunk).digest(),
+                        payload_hash=payload_hashes[index],
                         commitment_ref=commitment_ref,
                         total_chunks=len(chunks),
                         vector_length=vector_length,
                         unmask_stream_hashes=stream_hashes if index == 0 else {},
+                        payload_root=bytes(payload_root),
+                        payload_proof=list(payload_proofs[index]),
+                        protocol_version=int(protocol_version),
                     ),
                     sequence=index,
                     idempotency_token=token,
@@ -720,6 +892,8 @@ class AggregatorClient:
                         round_id=round_id,
                         attempt=attempt,
                         idempotency_token=token,
+                        payload_root=bytes(payload_root),
+                        protocol_version=int(protocol_version),
                     ),
                     **self._rpc_call_kwargs(),
                 )
@@ -732,6 +906,11 @@ class AggregatorClient:
             ack = self._call_with_retry("stream_gradient_chunks", _stream_attempt)
             if not ack.accepted:
                 raise RuntimeError(f"streaming upload rejected: {ack.message}")
+            if (
+                bytes(ack.payload_root) != bytes(payload_root)
+                or int(ack.protocol_version) != int(protocol_version)
+            ):
+                raise RuntimeError("stream acknowledgement is bound to another payload root")
             # The ack carries receipts for the FULL stored vector (including
             # chunks from an earlier aborted stream), so persisting from the
             # ack alone covers everything without double-writing the status
@@ -1221,9 +1400,52 @@ class FLWorker:
             self._audit_reveal_state.load() if self._audit_reveal_state else {}
         )
         self._max_audit_reveals = MAX_PENDING_AUDIT_REVEALS
+        explicit_payload_dir = os.getenv("FLCHAIN_PREPARED_PAYLOAD_DIR", "").strip()
+        if explicit_payload_dir:
+            payload_dir = explicit_payload_dir
+        elif self._dp_state_file:
+            payload_dir = os.path.join(
+                os.path.dirname(os.path.abspath(self._dp_state_file)),
+                "prepared-payloads",
+            )
+        else:
+            payload_dir = ""
+        if deployment_mode == "production" and not payload_dir:
+            raise RuntimeError(
+                "durable FLCHAIN_PREPARED_PAYLOAD_DIR is required in production"
+            )
+        if payload_dir:
+            from .prepared_payload import PreparedPayloadStore
+
+            self._prepared_payload_store = PreparedPayloadStore(payload_dir)
+        else:
+            self._prepared_payload_store = None
         # P2a: set by `enable_pott()` once the shard assignment is known.
         # Absent = rounds submit no transcript binding and are unauditable.
         self.pott_session: Any = None
+
+    def _persist_prepared_v2_update(
+        self, v2_update: dict[str, Any], *, epoch: int, shard_index: int
+    ) -> None:
+        store = self._prepared_payload_store
+        if store is None:
+            if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+                raise RuntimeError("production prepared payload store is unavailable")
+            return
+        prepared = v2_update.get("prepared_payload")
+        if not isinstance(prepared, dict):
+            raise ValueError("V2 update has no prepared masked payload")
+        path = store.save(
+            worker_id=self.config.worker.worker_id,
+            task_id=int(self.config.chain.task_id),
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+            update_root=bytes(v2_update["update_root"]),
+            quantized_values=[int(value) for value in v2_update["quantized_values"]],
+            salts=[bytes(salt) for salt in v2_update["salts"]],
+            prepared_payload=prepared,
+        )
+        v2_update["prepared_payload_path"] = path
 
     def enable_pott(self, shard_index: int, *, state_dir: str | None = None) -> Any:
         """Turn on Proof of Training Transcript for this worker.
@@ -2003,6 +2225,13 @@ class FLWorker:
         # known exhausted budget must not strand a prepared opening that can
         # only be cleared by operator reconciliation.
         self._project_privacy_spend(effective_num_steps)
+        if v2_update is not None:
+            # The exact masked bytes must survive any crash after the chain
+            # commitment. Persist and fsync them before DP spend or submission
+            # intent advances; a storage failure releases nothing.
+            self._persist_prepared_v2_update(
+                v2_update, epoch=int(epoch), shard_index=int(shard_index)
+            )
         # Never evict an older opening to make room: its delayed selection may
         # still resolve in a later block. Refuse this commitment before the
         # bounded durable queue or local privacy journal advances.
@@ -2156,10 +2385,20 @@ class FLWorker:
         sketch_seed: bytes | None = None,
         masked_payload: bytes | None = None,
         transcript_meta: dict[str, Any] | None = None,
+        prepared_payload: dict[str, Any] | None = None,
+        payload_preparer: Any = None,
     ) -> WorkerResult:
         self.require_round_submission_safe(epoch, shard_index)
         if not quantized_values:
             raise ValueError("quantized_values must not be empty")
+        if prepared_payload is None and payload_preparer is not None:
+            prepared_payload = payload_preparer(
+                quantized_values=list(quantized_values),
+                task_id=int(self.config.chain.task_id),
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+                worker_id=self.config.worker.worker_id,
+            )
         v2_update = _build_v2_update_metadata(
             worker_id=self.config.worker.worker_id,
             task_id=self.config.chain.task_id,
@@ -2171,6 +2410,7 @@ class FLWorker:
             sketch_seed=sketch_seed,
             sketch_dim=self.config.verification.sketch_dim,
             masked_payload=masked_payload,
+            prepared_payload=prepared_payload,
         )
         return self.process_round(
             gradient_norm=gradient_norm,
@@ -2313,6 +2553,8 @@ class FLWorker:
         trainer: LocalTrainer,
         shard_index: int,
         epoch: int,
+        *,
+        payload_preparer: Any = None,
     ) -> WorkerResult:
         """Train locally and submit a V2Sketch-profile commitment.
 
@@ -2384,6 +2626,7 @@ class FLWorker:
             num_steps=train_result.num_steps,
             loss=train_result.loss,
             transcript_meta=transcript_meta,
+            payload_preparer=payload_preparer,
         )
         if result.v2_update is not None:
             result.v2_update["compression"] = dict(compression_meta)
@@ -2619,6 +2862,21 @@ def _bundle_to_proto_commitment(
         update_root=metadata.get("update_root", b""),
         masked_payload_hash=metadata.get("masked_payload_hash", b""),
         params_id=metadata.get("params_id", b""),
+        protocol_version=(
+            PAYLOAD_PROTOCOL_VERSION if metadata.get("verification_profile") == "V2Sketch" else 0
+        ),
+        vector_meta=(
+            flchain_pb2.VectorCommitmentMetaData(
+                vector_len=int(metadata["vector_meta"]["vector_len"]),
+                chunk_count=int(metadata["vector_meta"]["chunk_count"]),
+                quantization_version=int(
+                    metadata["vector_meta"]["quantization_version"]
+                ),
+                payload_root=bytes(metadata["vector_meta"]["payload_root"]),
+            )
+            if metadata.get("vector_meta") is not None
+            else None
+        ),
     )
 
 
@@ -2635,6 +2893,7 @@ def _build_v2_update_metadata(
     sketch_dim: int = 128,
     masked_payload: bytes | None = None,
     chunk_size: int = 1024,
+    prepared_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not quantized_values:
         raise ValueError("quantized_values must not be empty")
@@ -2650,8 +2909,83 @@ def _build_v2_update_metadata(
         raise ValueError("params_id must be 32 bytes")
 
     update_root = coordinate_merkle_root(quantized_values, salts)
-    payload = masked_payload or encode_int_vector(quantized_values)
-    masked_payload_hash = hashlib.sha256(payload).digest()
+    if prepared_payload is None:
+        if (
+            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+            == "production"
+        ):
+            raise RuntimeError(
+                "production V2 commitment requires a pre-commit masked payload"
+            )
+        # Single-worker/local fallback: with an empty peer set the actual
+        # masked vector is the quantized vector itself. Multi-worker daemons
+        # always pass AggregatorClient.prepare_v2_payload instead.
+        if masked_payload is not None:
+            raise ValueError(
+                "masked_payload bytes are ambiguous without chunk boundaries; "
+                "pass prepared_payload"
+            )
+        local_chunks = chunk_vector(quantized_values, chunk_size=chunk_size)
+        local_manifest = build_payload_manifest(
+            local_chunks,
+            protocol_version=PAYLOAD_PROTOCOL_VERSION,
+            task_id=int(task_id),
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+            vector_len=len(quantized_values),
+        )
+        prepared_payload = {
+            "protocol_version": PAYLOAD_PROTOCOL_VERSION,
+            "cohort_hash": b"\x00" * 32,
+            "payload_root": local_manifest.root,
+            "masked_payload_hash": hashlib.sha256(
+                b"".join(local_chunks)
+            ).digest(),
+            "chunks": tuple(local_chunks),
+            "payload_hashes": tuple(local_manifest.chunk_hashes),
+            "payload_proofs": tuple(
+                tuple(local_manifest.proof(index))
+                for index in range(len(local_chunks))
+            ),
+            "stream_hashes": {},
+            "vector_length": len(quantized_values),
+            "total_chunks": len(local_chunks),
+        }
+    chunks = tuple(bytes(chunk) for chunk in prepared_payload.get("chunks", ()))
+    if not chunks:
+        raise ValueError("prepared_payload must contain at least one chunk")
+    prepared_manifest = build_payload_manifest(
+        chunks,
+        protocol_version=int(prepared_payload.get("protocol_version", -1)),
+        task_id=int(task_id),
+        epoch=int(epoch),
+        shard_index=int(shard_index),
+        vector_len=len(quantized_values),
+    )
+    if (
+        int(prepared_payload.get("protocol_version", -1))
+        != PAYLOAD_PROTOCOL_VERSION
+        or int(prepared_payload.get("vector_length", -1))
+        != len(quantized_values)
+        or int(prepared_payload.get("total_chunks", -1)) != len(chunks)
+        or bytes(prepared_payload.get("payload_root", b""))
+        != prepared_manifest.root
+    ):
+        raise ValueError("prepared payload context/root is inconsistent")
+    payload_hashes = tuple(
+        bytes(item) for item in prepared_payload.get("payload_hashes", ())
+    )
+    payload_proofs = tuple(
+        tuple(bytes(item) for item in proof)
+        for proof in prepared_payload.get("payload_proofs", ())
+    )
+    if payload_hashes != prepared_manifest.chunk_hashes or payload_proofs != tuple(
+        tuple(prepared_manifest.proof(index)) for index in range(len(chunks))
+    ):
+        raise ValueError("prepared payload hashes/proofs are inconsistent")
+    masked_payload_hash = hashlib.sha256(b"".join(chunks)).digest()
+    if bytes(prepared_payload.get("masked_payload_hash", b"")) != masked_payload_hash:
+        raise ValueError("prepared masked_payload_hash is inconsistent")
     opening = build_sketch_opening(
         worker_id=worker_id,
         task_id=task_id,
@@ -2671,16 +3005,13 @@ def _build_v2_update_metadata(
             "update_root": update_root,
             "masked_payload_hash": masked_payload_hash,
             "params_id": params_id,
-            # V2.1 (spec 12): opt this commitment into on-chain opening
-            # verification. payload_root stays None until the chunked
-            # payload root lands off-chain (chain accepts optional).
+            # FL-005 / protocol v4: the chain commitment binds the exact
+            # pre-masked off-chain chunks before any upload occurs.
             "vector_meta": {
                 "vector_len": len(quantized_values),
-                "chunk_count": max(
-                    1, -(-len(quantized_values) // chunk_size)
-                ),
+                "chunk_count": len(chunks),
                 "quantization_version": 1,
-                "payload_root": None,
+                "payload_root": prepared_manifest.root,
             },
         },
         "opening": opening,
@@ -2693,6 +3024,12 @@ def _build_v2_update_metadata(
         # round's delayed shared seed (same commitments, different coords).
         "quantized_values": list(quantized_values),
         "salts": list(salts),
+        "prepared_payload": {
+            **prepared_payload,
+            "chunks": chunks,
+            "payload_root": prepared_manifest.root,
+            "masked_payload_hash": masked_payload_hash,
+        },
     }
 
 
@@ -3049,6 +3386,7 @@ def _submit_v2_data_plane(
         shard_index=shard_index,
         quantized_values=v2_update["quantized_values"],
         commitment_ref=v2_update["update_root"],
+        prepared_payload=v2_update["prepared_payload"],
     )
     seed, dropped_worker_ids = aggregator_client.wait_for_round_sketch(
         worker_id=worker_id,
@@ -3914,6 +4252,11 @@ def main() -> int:
                             trainer=trainer,
                             shard_index=shard_index,
                             epoch=epoch,
+                            payload_preparer=(
+                                aggregator_client.prepare_v2_payload
+                                if aggregator_client is not None
+                                else None
+                            ),
                         )
                     else:
                         result = worker.process_training_round(

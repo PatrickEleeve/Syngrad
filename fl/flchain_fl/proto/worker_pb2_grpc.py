@@ -68,6 +68,11 @@ class WorkerServiceStub(object):
                 request_serializer=worker__pb2.KeyShareRequest.SerializeToString,
                 response_deserializer=worker__pb2.KeyShareResponse.FromString,
                 _registered_method=True)
+        self.PrepareVectorUpload = channel.unary_unary(
+                '/flchain.v1.WorkerService/PrepareVectorUpload',
+                request_serializer=worker__pb2.VectorPrepareRequest.SerializeToString,
+                response_deserializer=worker__pb2.VectorPrepareResponse.FromString,
+                _registered_method=True)
         self.RevealUnmaskShares = channel.unary_unary(
                 '/flchain.v1.WorkerService/RevealUnmaskShares',
                 request_serializer=worker__pb2.UnmaskRequest.SerializeToString,
@@ -139,6 +144,17 @@ class WorkerServiceServicer(object):
 
     def ShareKey(self, request, context):
         """Worker shares DH public key for pairwise masking
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def PrepareVectorUpload(self, request, context):
+        """Before posting the on-chain commitment, freeze the authoritative
+        same-shard masking cohort and obtain every peer key needed to construct
+        the exact masked payload. The request is idempotent; ready=false means
+        assigned peers or their keys are not all available yet and the worker
+        must retry without committing or uploading.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -221,6 +237,11 @@ def add_WorkerServiceServicer_to_server(servicer, server):
                     servicer.ShareKey,
                     request_deserializer=worker__pb2.KeyShareRequest.FromString,
                     response_serializer=worker__pb2.KeyShareResponse.SerializeToString,
+            ),
+            'PrepareVectorUpload': grpc.unary_unary_rpc_method_handler(
+                    servicer.PrepareVectorUpload,
+                    request_deserializer=worker__pb2.VectorPrepareRequest.FromString,
+                    response_serializer=worker__pb2.VectorPrepareResponse.SerializeToString,
             ),
             'RevealUnmaskShares': grpc.unary_unary_rpc_method_handler(
                     servicer.RevealUnmaskShares,
@@ -414,6 +435,33 @@ class WorkerService(object):
             '/flchain.v1.WorkerService/ShareKey',
             worker__pb2.KeyShareRequest.SerializeToString,
             worker__pb2.KeyShareResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PrepareVectorUpload(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/flchain.v1.WorkerService/PrepareVectorUpload',
+            worker__pb2.VectorPrepareRequest.SerializeToString,
+            worker__pb2.VectorPrepareResponse.FromString,
             options,
             channel_credentials,
             insecure,

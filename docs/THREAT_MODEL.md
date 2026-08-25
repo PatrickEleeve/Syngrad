@@ -1,8 +1,8 @@
 # FLChain Threat Model (Testnet Program Baseline)
 
 Honest statement of what each mechanism does and does not defend against, as
-implemented at runtime spec_version 34. Updated per milestone; claims here must
-never be stronger than the code.
+implemented at runtime spec_version 35 / FL protocol 4. Updated per milestone;
+claims here must never be stronger than the code.
 
 ## Task profiles and privacy claims (spec 15)
 
@@ -43,9 +43,10 @@ chain safety/liveness.
 |---|---|---|
 | VSS norm commitment + NIZKs (V1) | Out-of-range gradient *norms*; commitment/shard inconsistency | **Scalar norm only** — proves nothing about the full gradient vector. Research-prototype profile; dev/local only. |
 | V2 sketch profile | Aggregate ≠ committed updates | **Chain-verified since spec 12 (V2.1)**: salted-Merkle coordinate openings at chain-derived indices + on-chain aggregate-sketch recomputation; a mismatch objectively challenges the attempt and (spec 13) slashes the leader 30%. Legacy V2.0 commitments remain an accountable off-chain claim. |
+| Payload-root transport (FL protocol 4, spec 35) | Chunk substitution, truncation, reordering, cross-round replay, or an off-chain payload that differs from the worker's commitment | Production requires a non-zero `payload_root`. Each Merkle leaf binds protocol/task/epoch/shard, vector length, chunk count/index and the chunk hash. The aggregator verifies the proof and then the ordered whole-payload hash against the one exact on-chain commitment for `(worker, task, epoch, shard)` read from one explicitly pinned GRANDPA-finalized state. `PrepareVectorUpload` first freezes the finalized authoritative assigned DH cohort, keys and dimensions. Exact duplicate chunks are idempotent; a different chunk at an occupied index, a reused stream token with another root, or an out-of-order sequence is rejected. Honest limits: cohort/upload session state at the aggregator is process-local, and this transport carries masked updates, not audit reveals. |
 | Round attestation quorum (M4, spec 13) | A lying leader finalizing a bad round | `attest_round` by the DPoS delegate committee, ceil(2c/3), votes bound to the canonical proposal binding hash (swap/rotation invalidates votes). Inherits DPoS trust; the verifier sidecar only recomputes what is on-chain (sketch, advisory participant root) — transcript_root is byte-bound to the published DA transcript (the aggregator's anchor hash is a field inside it) and the verifier replays every stored byte — per-part sha256 for chunked payloads, then the reassembled whole. Deadline without quorum → `Challenged` + withholding slash. `finalize_unattested` is a genesis-gated legacy dev bridge (`allow_unattested_finalize=false` in production). |
-| Signed submission receipts (M4, spec 13) | Silent selective censorship by the leader | Aggregator sr25519-signs a domain-separated digest of every accepted chunk/opening; workers persist receipts locally (`FLCHAIN_RECEIPT_DIR`). A receipt for a worker absent from the frozen participant set is on-chain `SelectiveOmission` evidence (20% slash). Limits: receipts bind chain identities (workers registering without a chain pubkey get none) and the (round, attempt) context the aggregator declares; issued only when the aggregator configures a signing key. |
-| Challenge extrinsic (M4, spec 13) | Conflicting proposals / provable omission | `submit_round_challenge` verifies the leader signature + mismatch (30% slash, eviction) or the receipt + participant-set absence (20%). Double-jeopardy guarded per attempt. Withholding (2%/timeout, accumulating) and wrong aggregates (30%) are chain-detected without a challenge. |
+| Signed submission receipts (M4, spec 13; V3 digest in protocol 4) | Silent selective censorship by the leader | For protocol-4 chunks, the aggregator sr25519-signs the V3 receipt digest over protocol version, worker/task/shard, round/attempt, scope, `payload_root`, chunk index and chunk hash, after Merkle, cohort and chain-binding checks and, when the vector becomes complete, the whole-payload check. The chain round/attempt plus the unique task/shard commitment establish the challenged epoch; the receipt digest does not carry a separate epoch field. Workers persist receipts locally (`FLCHAIN_RECEIPT_DIR`). Historical receipt encodings/domains remain independently decodable. Limits: receipts require a chain identity and configured aggregator signing key. |
+| Challenge extrinsic (M4, spec 13; V3 evidence in protocol 4) | Conflicting proposals / provable omission | `submit_round_challenge` verifies the leader signature + mismatch (30% slash, eviction) or receipt + participant-set absence (20%). `SelectiveOmissionV3` additionally verifies the V3 domain/signature and requires its `payload_root` to equal the exact on-chain commitment; historical evidence variants retain their SCALE discriminants. Double-jeopardy is guarded per attempt. Withholding (2%/timeout, accumulating) and wrong aggregates (30%) are chain-detected without a challenge. |
 | DP attestation | Norm-level privacy leakage; sigma/policy under-reporting | **Policy attestation, not enforced DP-SGD.** Clips/noises the scalar norm; per-sample Opacus exists but is not wired into the committed pipeline. Spec 16 binds sample rate, clip norm, sigma and RDP accountant id; budget-enabled chains require it. Entropy is a verifiable VRF under an immutable pre-registered key over one exact delayed finalized beacon, preventing the old worker-selected beacon/key grind. The selected-only v2 reveal envelope is worker-sr25519-authenticated; it reads commitment/policy from chain and verifies beacon + VRF + attestation. Missing, unreadable, malformed or authentication-invalid material is `INCONCLUSIVE` and causes abstention, never worker FAIL. Honest limit: the selected committee learns the full seed and can remove noise from that audited scalar norm; unselected seeds stay private. The chain's conservative per-(worker,task) budget is authoritative; the local tight accountant is persistent but host-file rollback is not cryptographically prevented. |
 | Ceremony-bound public params (M7, spec 16) | Untraceable / operator-chosen RSA groups on production chains | `set_public_params` carries `transcript_hash`; with `AllowDemoParams=false`, `params_id` binds the transcript plus full canonical `N/g/h`, ordered CRT prime set, lift bound, threshold and randomness bound. Production tooling validates the referenced multi-party transcript and reads chain state back. Honest limit: the chain verifies the BINDING, not ceremony quality; distributed generation remains an external governance/deployment dependency validated by `scripts/verify_rsa_ceremony.py`. |
 | Finality-lagged round seed (M7, spec 16) | Head-author grinding of round randomness | `finalize_seed` entropy = the block hash `SeedFinalityLagBlocks` (5) below the head, folded with the RoundContext — the author including the extrinsic cannot also choose the entropy block. Residual: a heuristic finality depth, not an on-chain finality proof; ≥lag consecutive colluding authors, or a >lag reorg during a finality stall, can still bias it. |
@@ -55,15 +56,73 @@ chain safety/liveness.
 | Slashing (named reserves) | Cheap cheating | Real reserved-currency burns for workers AND (spec 13) aggregators: `AGGREGATOR_RESERVE_ID` slashed 30/30/20/2% (wrong aggregate / conflicting proposal / proven omission / per-timeout withholding), 30%-tier slashes evict from the leader registry. Worker and aggregator unbonding go through `UnbondingDelay` (A2, spec 20): the account leaves service immediately but the named reserve stays reserved and fully slashable by late-landing audits and challenges until claimed. Production genesis must set it positive (`check_prod_spec.py` asserts it) and it MUST exceed the audit-resolution horizon. |
 | Consensus (Aura + GRANDPA) | Chain safety | The GRANDPA voter set is rotated per session from the DPoS election (`SessionManager = historical::NoteHistoricalRoot<Runtime, Dpos>`, atomic `SessionKeys{aura, grandpa}`); equivocation slashing landed at M1. Residual: multi-validator rotation is verified in tests, not yet on a live multi-machine network (B2). Clock skew is a hard liveness requirement (3s slots). |
 | Aggregator leader election | Fixed-aggregator SPOF | Deterministic (hash-based) selection + timeout rotation (spec 11) + on-chain endpoint discovery (spec 13, worker opt-in `FLCHAIN_ENDPOINT_FROM_CHAIN=1`) + attestation quorum (spec 13). Still **not stake-weighted** (M5 scoring). |
-| Aggregator gRPC input hardening | Malformed/oversized inputs, sequence abuse | Spec 13 bounded scope: per-worker chunk budget (`AGGREGATOR_MAX_CHUNKS_PER_WORKER`), per-chunk byte cap (`AGGREGATOR_MAX_CHUNK_BYTES`), explicit `OUT_OF_RANGE` on out-of-order sequence numbers, unknown-worker rejection, auth token for non-loopback binds. Systematic surface fuzzing: seeded descriptor-driven fuzz pass in `fl/tests/test_grpc_fuzz.py` (every RPC incl. streaming + raw wire bytes; invariant = deliberate status codes only, never UNKNOWN/INTERNAL, server keeps serving afterwards). |
+| Aggregator gRPC input hardening | Malformed/oversized inputs, sequence abuse | Per-worker chunk budget (`AGGREGATOR_MAX_CHUNKS_PER_WORKER`), per-chunk byte cap (`AGGREGATOR_MAX_CHUNK_BYTES`), unknown-worker rejection and auth token for non-loopback binds remain enforced. Protocol 4 adds contextual Merkle proofs, a root/version-bound stream token, strictly increasing frame sequence, exact-duplicate idempotency, mutation rejection, and `QueryUpload` bitmap/receipt recovery for an interrupted RPC while the aggregator process remains live. Systematic descriptor-driven fuzzing covers every RPC including streaming and raw wire bytes. Honest limit: server upload sessions/chunks are not yet durably restored after an aggregator restart. |
 | Governance emergency pause (M8, spec 17) | A live incident / bad runtime with no clean stop point; unsafe rollback | `aggregation.set_paused(true)` (Root) freezes the round cadence — `crank_round` opens no new round/attempt — while in-flight rounds still settle/prune, so the chain quiesces before a WASM rollback (`docs/RELEASE.md`). Honest limits: it does NOT halt block production, transfers, or already-live rounds' leader/committee calls (it is a cadence brake, not a chain halt); and Root is a **single sudo key** on the bootstrap testnet — the multisig+timelock with a fast emergency-pause track is a pre-mainnet governance change, not yet implemented. |
 | Faucet rate limiting (M8) | Testnet-token drain / faucet-account depletion by an outsider | `scripts/faucet.py` enforces a persisted per-address cooldown + a global sliding-window cap and validates the ss58 checksum before any transfer. Honest limits: address-based limits are **Sybil-bypassable** (an attacker generates fresh addresses up to the global cap) — the global cap bounds the bleed rate but not a determined drainer; put the endpoint behind a proxy/CAPTCHA and fund conservatively. Testnet tokens have no value, so this is a spam/availability control, not a security boundary. |
+
+### Protocol-4 masked-payload boundary
+
+The protocol-4 transport closes a specific equivocation window: the worker can
+no longer commit only metadata and later choose different masked vector bytes
+for the aggregator. Its boundaries are:
+
+* **Freeze before commitment.** `PrepareVectorUpload` resolves the complete
+  same-shard assignee set from chain state and waits for every assigned DH key.
+  Once ready, the aggregator rejects changes to the cohort, keys, vector
+  dimensions or chunk count. Chunk 0 must also commit an unmask stream for
+  exactly every frozen peer. The returned `cohort_hash` identifies the frozen
+  response for worker-side persistence, but it is neither carried on each
+  chunk nor stored as a separate on-chain field; the server's frozen prepare
+  state remains part of the enforcement boundary.
+* **One chain identity, one payload.** `fl-pow` rejects a second commitment for
+  `(worker, task, epoch, shard)`. Production genesis sets
+  `RequirePayloadRoot=true`, requiring `vector_meta`, a present non-zero
+  `payload_root`, and valid vector metadata. The historical
+  `VectorCommitmentMetaData.payload_root: Option<Hash>` SCALE layout is retained
+  only so pre-v4 state remains decodable. Before accepting bytes, the aggregator
+  resolves one GRANDPA-finalized head, requires exactly one matching commitment
+  from storage at that immutable hash, and checks its
+  `payload_root`, `update_root`, chunk count, vector length and final
+  `masked_payload_hash`; absent, duplicate or unreadable chain state fails
+  closed as a retryable/precondition error. Production submission likewise
+  waits until its exact uniqueness key is visible through this finalized
+  resolver before allowing the worker to start upload; finality/RPC failure is
+  temporarily unverifiable, not worker failure.
+* **Integrity, order and replay.** A leaf commits
+  `protocol_version || task_id || epoch || shard || vector_len || total_chunks ||
+  chunk_index || SHA256(chunk)`, with domain-separated leaf and internal-node
+  hashes. Proof verification prevents substitution and cross-context replay;
+  index-ordered reassembly plus `masked_payload_hash` prevents truncation or
+  permutation. Exact retransmission is idempotent, mutation at the same index
+  is rejected, and one streaming session token cannot be rebound to another
+  root/version.
+* **Accountable omission.** A protocol-4 chunk receipt uses the V3 receipt
+  digest and binds the accepted root, index and chunk hash as well as the chain
+  and round context. `SelectiveOmissionV3` verifies that receipt against the
+  same on-chain `payload_root` before applying omission evidence; it does not
+  reinterpret historical receipt/evidence variants.
+* **Persistent retry boundary.** In production the worker persists the exact
+  prepared masked chunks, quantized values/salts, Merkle data and root before
+  chain submission and refuses a differing overwrite. Ambiguous chain inclusion
+  is parked and reconciled instead of regenerating or spending again. Within a live
+  aggregator process, `QueryUpload` returns the root/version, verified bitmap
+  and receipts needed to resume an interrupted stream. The aggregator's upload
+  sessions/chunks are currently memory-only, and the worker's durable prepared
+  payload is not yet wired into a complete automatic daemon-restart replay
+  loop; restart recovery therefore remains an operational/code gap rather than
+  a claimed guarantee.
+
+This is **masked-update payload transport**, not audit-reveal data
+availability. It never publishes the selected PoTT records, optimizer state or
+other verifier reveal material, and supplies no verifier read ACL,
+confidentiality or accountable remote-availability receipt. The POSIX
+audit-reveal mailbox and its A5 replacement remain a separate launch blocker.
 
 ## Top open risks (ranked, drive the roadmap)
 
 **Read this first.** Items 1–9 are closed or mitigated; they are kept
 struck-through because the RESIDUALS under each are the part that still
-  matters. As of spec 34 the genuinely open items are:
+  matters. As of spec 35 / FL protocol 4 the genuinely open items are:
 
 * **A launch blocker that is not a code gap**: ε — the audit's tolerance —
   has never been measured across heterogeneous hardware (7b). Everything
@@ -72,7 +131,8 @@ struck-through because the RESIDUALS under each are the part that still
 * **The T1 audit reveal** (item 10): bounded, enforced and counted, but a
   real disclosure of raw records, and deliberately not folded into ε.
 * **Volumetric DoS** (item 11): deployment-level.
-* **Remote reveal DA is a launch blocker**: the signed envelope authenticates
+* **Remote audit-reveal DA is a launch blocker**: protocol-4 payload transport
+  carries masked update chunks only. The signed reveal envelope authenticates
   content, but shared POSIX supplies neither accountable remote availability nor
   production confidentiality/role ACLs.
 * Plus the standing residuals under 4, 7, 8 and 9 — read them, not the
@@ -80,7 +140,12 @@ struck-through because the RESIDUALS under each are the part that still
 
 1. ~~Consensus identity~~ — closed at M1 (session/Aura/GRANDPA + offences).
 2. ~~Round lifecycle off-chain~~ — closed at M2 (aggregation pallet).
-3. ~~Vector binding~~ — closed at M3 (V2.1 on-chain openings + sketch).
+3. ~~Vector binding~~ — V2.1 on-chain openings/sketch closed aggregate binding
+   at M3; FL protocol 4/spec 35 additionally closes masked-payload byte
+   substitution with a required chain-bound `payload_root`, frozen prepare
+   cohort and V3 omission evidence. Residuals are the process-local aggregator
+   upload state and incomplete automatic daemon-restart replay described above;
+   neither changes the separate audit-reveal DA blocker.
 4. ~~Single-verdict aggregation / unprovable censorship~~ — closed at M4
    (attestation quorum, receipts, challenges, slashing). The audit-committee
    trust residual is conditionally mitigated: after seven eligible bonded

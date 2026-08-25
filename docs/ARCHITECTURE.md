@@ -7,8 +7,8 @@ architecture, component interactions, and design decisions.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `34` |
-| FL protocol version | `3` |
+| Runtime `spec_version` | `35` |
+| FL protocol version | `4` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -49,8 +49,9 @@ architecture, component interactions, and design decisions.
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
 | Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
 | Protobuf package | `flchain.v1` |
-| Python min supported runtime spec | `34` |
+| Python min supported runtime spec | `35` |
 | PoTT required in production | `True` |
+| Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
 | Unattested finalize allowed in production | `False` |
 | Per-shard aggregation rounds | `True` |

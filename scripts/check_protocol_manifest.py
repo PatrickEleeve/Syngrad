@@ -732,6 +732,9 @@ def extract_production_flags() -> dict[str, Any]:
     )
     return {
         "pott_required_in_production": bool(fl_pow.get("requireTranscript", False)),
+        "payload_root_required_in_production": bool(
+            fl_pow.get("requirePayloadRoot", False)
+        ),
         "default_audit_policy_configured_in_production": policy_configured,
         "production_default_audit_policy": {
             "epsilon_quantized": int(audit_policy.get("epsilonQuantized", 0) or 0),

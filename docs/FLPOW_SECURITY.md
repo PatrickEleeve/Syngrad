@@ -101,6 +101,7 @@ the task profile, because it changes what the network promises data owners.
 | The committed norm is in `[0, P_min)` | **Yes** — `R_range` NIZK | True but weak: bounds a number the worker picked |
 | The shard residue matches the commitment | **Yes** — `R_mod` NIZK | Prevents cross-shard inconsistency, says nothing about training |
 | The opened coordinates match the committed update vector | **Yes** — spec 12 Merkle openings at chain-derived indices | Real and valuable: binds the *submitted vector* |
+| Each accepted masked upload chunk belongs to the committed payload | **Yes in protocol 4** — context-bound payload Merkle path plus exact finalized commitment lookup | Binds transport bytes/root/index/count to the chain commitment; it does not reveal or prove the private update by itself |
 | The aggregate equals the sum of committed updates | **Yes** — on-chain sketch recomputation | Real; catches a lying leader |
 | DP noise parameters match what was declared | **Yes** — `dp_noise_commitment` pre-commitment + selected reveal | Real; the one honest audit path that exists |
 | **`num_steps` training steps were performed** | **Partly** — P2a/P2b | The transcript binds the whole trajectory and an audit re-executes `m` of `k` steps. Not a proof of *all* `k`: skipping a fraction `j/k` evades all probes with probability `((k−j)/k)^m` |
@@ -110,6 +111,20 @@ the task profile, because it changes what the network promises data owners.
 | **The verdict-makers are accountable** | **Yes** — P1 + S3.3 | After seven eligible bonded verifiers remain once the audited worker is excluded and the bootstrap latch closes, 7/7 committees are sampled from that bonded pool rather than block producers; before then active DPoS delegates are the fallback. Votes use commit–reveal and a wrong verdict is slashable via the enumerable second-opinion challenge path. This is role separation, not proof that operators are statistically independent. |
 | **The reward's α-term reflects individual work** | **Yes** — S5 | Leave-one-out alignment scales the round loss delta per worker, so a near-zero update forfeits the performance bonus |
 | **Cheating is negative-EV** | **Conditionally** — S8 | The bond inequality is enforced at task creation; it rests on a creator-declared `C_round` and a conventional λ = 3 (see docs/TOKENOMICS.md §5) |
+
+Protocol 4 closes the previously separate transport gap. Before an
+irreversible commitment, `PrepareVectorUpload` freezes the complete
+chain-assigned same-shard DH cohort; the worker masks once, constructs the
+canonical `FLCHAIN-PAYLOAD-CHUNK-V1` tree over those exact chunks, and fsyncs
+the manifest/opening material. Production `RequirePayloadRoot` rejects
+rootless commitments. The aggregator then verifies every chunk hash/path and
+matches root, update root, dimensions and concatenated payload hash to the
+worker's exact finalized commitment before storage or receipt signature.
+Receipt V3 signs the same root/index/hash in the chain round context, and the
+on-chain `SelectiveOmissionV3` challenge additionally checks that signed root
+against the omitted worker's verified commitment. Unknown/unavailable chain or
+storage state is retryable infrastructure failure, not worker `FAIL`. See ADR
+0036 for the byte layout and reset boundary.
 
 ---
 

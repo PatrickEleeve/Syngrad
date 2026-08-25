@@ -7,8 +7,9 @@ pytest.importorskip("grpc")
 import grpc
 
 from flchain_fl.aggregator import AggregatorGrpcServer
+from flchain_fl.payload_manifest import PAYLOAD_PROTOCOL_VERSION, build_payload_manifest
 from flchain_fl.secure_agg import PairwiseMaskingProtocol
-from flchain_fl.proto import flchain_pb2
+from flchain_fl.proto import flchain_pb2, worker_pb2
 from flchain_fl.vss_prover import ProofContext, PublicParams, VSSConfig, VSSProver
 from flchain_fl.worker import AggregatorClient
 from flchain_fl.aggregator import SecureAggregator
@@ -16,6 +17,7 @@ from flchain_fl.sketch import (
     coordinate_merkle_proof,
     coordinate_merkle_root,
     derive_signed_coordinates,
+    encode_int_vector,
 )
 
 
@@ -60,6 +62,77 @@ def _proof_context(
         shard_index=shard_index,
         worker=worker_id.encode(),
         model_hash=_model_hash_bytes(model_hash),
+    )
+
+
+_V4_UPDATE_ROOT = hashlib.sha256(b"grpc-test-update-root-v4").digest()
+
+
+def _prepare_v4_chunks(
+    client,
+    *,
+    worker_id: str,
+    task_id: int,
+    epoch: int,
+    chunks,
+    vector_length: int | None = None,
+    prepare: bool = True,
+):
+    exact_chunks = tuple(bytes(chunk) for chunk in chunks)
+    vector_length = len(exact_chunks) if vector_length is None else int(vector_length)
+    manifest = build_payload_manifest(
+        exact_chunks,
+        protocol_version=PAYLOAD_PROTOCOL_VERSION,
+        task_id=task_id,
+        epoch=epoch,
+        shard_index=0,
+        vector_len=vector_length,
+    )
+    if prepare:
+        _, public_key = client._ensure_dh_keypair(epoch)
+        response = client._stub.PrepareVectorUpload(
+            worker_pb2.VectorPrepareRequest(
+                worker_id=worker_id,
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=0,
+                dh_public_key=public_key,
+                vector_length=vector_length,
+                total_chunks=len(exact_chunks),
+                protocol_version=PAYLOAD_PROTOCOL_VERSION,
+            )
+        )
+        assert response.ready is True, response.message
+    return exact_chunks, vector_length, manifest
+
+
+def _submit_v4_chunk(
+    client,
+    *,
+    worker_id: str,
+    task_id: int,
+    epoch: int,
+    chunks,
+    vector_length: int,
+    manifest,
+    chunk_index: int,
+    commitment_ref: bytes = _V4_UPDATE_ROOT,
+):
+    chunk = chunks[chunk_index]
+    return client.submit_gradient_chunk(
+        worker_id=worker_id,
+        task_id=task_id,
+        epoch=epoch,
+        shard_index=0,
+        chunk_index=chunk_index,
+        masked_chunk=chunk,
+        payload_hash=manifest.chunk_hashes[chunk_index],
+        commitment_ref=commitment_ref,
+        total_chunks=len(chunks),
+        vector_length=vector_length,
+        payload_root=manifest.root,
+        payload_proof=manifest.proof(chunk_index),
+        protocol_version=PAYLOAD_PROTOCOL_VERSION,
     )
 
 
@@ -113,29 +186,16 @@ def test_aggregator_grpc_server_accepts_v2_chunk_and_sketch_opening():
     vector_values = [11, -22, 33]
     salts = [bytes([index + 1]) * 16 for index in range(len(vector_values))]
     update_root = coordinate_merkle_root(vector_values, salts)
-    sketch_seed = b"s" * 32
-    coords = derive_signed_coordinates(sketch_seed, len(vector_values), 3)
-    coordinate_openings = [
-        flchain_pb2.SketchCoordinateOpening(
-            coordinate_index=coord.index,
-            quantized_value=vector_values[coord.index],
-            chunk_index=coord.index,
-            merkle_proof=coordinate_merkle_proof(vector_values, salts, coord.index),
-            chunk_salt=salts[coord.index],
-        )
-        for coord in coords
-    ]
-    sketch_values = [coord.sign * vector_values[coord.index] for coord in coords]
 
     server = AggregatorGrpcServer(
         port=0,
         min_steps=1,
-        secure_agg_protocol="simple",
+        secure_agg_protocol="dh",
         v2_vector_length=len(vector_values),
         v2_sketch_dim=3,
     )
     bound_port = server.start()
-    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
 
     try:
         client.wait_until_ready(timeout=5)
@@ -149,18 +209,45 @@ def test_aggregator_grpc_server_accepts_v2_chunk_and_sketch_opening():
         )
         assert registration.accepted is True
 
-        chunk_response = client.submit_gradient_chunk(
+        chunks, vector_length, manifest = _prepare_v4_chunks(
+            client,
             worker_id="worker-v2",
             task_id=11,
             epoch=7,
-            shard_index=0,
+            chunks=[encode_int_vector(vector_values)],
+            vector_length=len(vector_values),
+        )
+        chunk_response = _submit_v4_chunk(
+            client,
+            worker_id="worker-v2",
+            task_id=11,
+            epoch=7,
+            chunks=chunks,
+            vector_length=vector_length,
+            manifest=manifest,
             chunk_index=0,
-            masked_chunk=b"masked-gradient-chunk",
-            payload_hash=b"p" * 32,
-            commitment_ref=b"commitment-ref",
+            commitment_ref=update_root,
         )
         assert chunk_response.accepted is True
         assert chunk_response.chunks_received == 1
+        assert chunk_response.payload_root == manifest.root
+        assert chunk_response.protocol_version == PAYLOAD_PROTOCOL_VERSION
+
+        sketch_seed = client.wait_for_round_sketch_seed(
+            worker_id="worker-v2", task_id=11, epoch=7, timeout=5
+        )
+        coords = derive_signed_coordinates(sketch_seed, len(vector_values), 3)
+        coordinate_openings = [
+            flchain_pb2.SketchCoordinateOpening(
+                coordinate_index=coord.index,
+                quantized_value=vector_values[coord.index],
+                chunk_index=coord.index,
+                merkle_proof=coordinate_merkle_proof(vector_values, salts, coord.index),
+                chunk_salt=salts[coord.index],
+            )
+            for coord in coords
+        ]
+        sketch_values = [coord.sign * vector_values[coord.index] for coord in coords]
 
         opening_response = client.submit_sketch_opening(
             worker_id="worker-v2",
@@ -181,10 +268,11 @@ def test_aggregator_grpc_server_accepts_v2_chunk_and_sketch_opening():
         assert opening_response.accepted is True
         assert server.service.aggregate_sketch_for(11, 7) == sketch_values
         assert server.service.verify_round_aggregate_sketch(11, 7, sketch_values) is True
-        aggregate_result = server.service.aggregate_round(11, 7)
-        assert aggregate_result.aggregate_sketch == sketch_values
-        assert len(aggregate_result.participant_set_hash) == 32
-        assert len(aggregate_result.aggregation_transcript_hash) == 32
+        round_result = server.service.v2_round_result(11, 7)
+        assert round_result is not None
+        assert round_result["aggregate_quantized"] == vector_values
+        assert len(round_result["participant_set_hash"]) == 32
+        assert len(round_result["transcript_hash"]) == 32
     finally:
         client.close()
         server.stop(0)
@@ -851,7 +939,7 @@ def _hardening_server(**kwargs):
     return AggregatorGrpcServer(
         port=0,
         min_steps=1,
-        secure_agg_protocol="simple",
+        secure_agg_protocol="dh",
         **kwargs,
     )
 
@@ -859,20 +947,27 @@ def _hardening_server(**kwargs):
 def test_aggregator_rejects_oversized_chunk_with_clear_error():
     server = _hardening_server(max_chunk_bytes=64)
     bound_port = server.start()
-    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
     try:
         client.wait_until_ready(timeout=5)
         client.register_worker("worker-h", 1)
+        chunks, vector_length, manifest = _prepare_v4_chunks(
+            client,
+            worker_id="worker-h",
+            task_id=1,
+            epoch=1,
+            chunks=[b"x" * 65],
+        )
         with pytest.raises(grpc.RpcError) as exc_info:
-            client.submit_gradient_chunk(
+            _submit_v4_chunk(
+                client,
                 worker_id="worker-h",
                 task_id=1,
                 epoch=1,
-                shard_index=0,
+                chunks=chunks,
+                vector_length=vector_length,
+                manifest=manifest,
                 chunk_index=0,
-                masked_chunk=b"x" * 65,
-                payload_hash=b"p" * 32,
-                commitment_ref=b"ref",
             )
         assert exc_info.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
         assert "per-chunk limit" in exc_info.value.details()
@@ -884,10 +979,18 @@ def test_aggregator_rejects_oversized_chunk_with_clear_error():
 def test_aggregator_rejects_out_of_order_sequence_numbers():
     server = _hardening_server(max_chunks_per_worker=8)
     bound_port = server.start()
-    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
     try:
         client.wait_until_ready(timeout=5)
         client.register_worker("worker-h", 1)
+        chunks, vector_length, manifest = _prepare_v4_chunks(
+            client,
+            worker_id="worker-h",
+            task_id=1,
+            epoch=1,
+            chunks=[b"chunk-0", b"chunk-1", b"chunk-2"],
+            vector_length=6,
+        )
         # chunk_index beyond the declared total_chunks.
         with pytest.raises(grpc.RpcError) as exc_info:
             client.submit_gradient_chunk(
@@ -896,15 +999,18 @@ def test_aggregator_rejects_out_of_order_sequence_numbers():
                 epoch=1,
                 shard_index=0,
                 chunk_index=3,
-                masked_chunk=b"chunk",
-                payload_hash=b"p" * 32,
-                commitment_ref=b"ref",
-                total_chunks=3,
-                vector_length=6,
+                masked_chunk=b"chunk-out-of-range",
+                payload_hash=hashlib.sha256(b"chunk-out-of-range").digest(),
+                commitment_ref=_V4_UPDATE_ROOT,
+                total_chunks=len(chunks),
+                vector_length=vector_length,
+                payload_root=manifest.root,
+                payload_proof=manifest.proof(0),
+                protocol_version=PAYLOAD_PROTOCOL_VERSION,
             )
         assert exc_info.value.code() == grpc.StatusCode.OUT_OF_RANGE
-        assert "out of order" in exc_info.value.details()
-        # Undeclared totals: sequence numbers are still bounded.
+        assert "must be below" in exc_info.value.details()
+        # Even a fully V4-bound request remains index-bounded.
         with pytest.raises(grpc.RpcError) as exc_info:
             client.submit_gradient_chunk(
                 worker_id="worker-h",
@@ -912,12 +1018,26 @@ def test_aggregator_rejects_out_of_order_sequence_numbers():
                 epoch=1,
                 shard_index=0,
                 chunk_index=99,
-                masked_chunk=b"chunk",
-                payload_hash=b"p" * 32,
-                commitment_ref=b"ref",
+                masked_chunk=b"chunk-out-of-range",
+                payload_hash=hashlib.sha256(b"chunk-out-of-range").digest(),
+                commitment_ref=_V4_UPDATE_ROOT,
+                total_chunks=len(chunks),
+                vector_length=vector_length,
+                payload_root=manifest.root,
+                payload_proof=manifest.proof(0),
+                protocol_version=PAYLOAD_PROTOCOL_VERSION,
             )
         assert exc_info.value.code() == grpc.StatusCode.OUT_OF_RANGE
         # Declared totals above the per-worker budget are rejected outright.
+        oversized_chunks = tuple(f"chunk-{index}".encode() for index in range(9))
+        oversized_manifest = build_payload_manifest(
+            oversized_chunks,
+            protocol_version=PAYLOAD_PROTOCOL_VERSION,
+            task_id=1,
+            epoch=1,
+            shard_index=0,
+            vector_len=18,
+        )
         with pytest.raises(grpc.RpcError) as exc_info:
             client.submit_gradient_chunk(
                 worker_id="worker-h",
@@ -925,11 +1045,14 @@ def test_aggregator_rejects_out_of_order_sequence_numbers():
                 epoch=1,
                 shard_index=0,
                 chunk_index=0,
-                masked_chunk=b"chunk",
-                payload_hash=b"p" * 32,
-                commitment_ref=b"ref",
+                masked_chunk=oversized_chunks[0],
+                payload_hash=oversized_manifest.chunk_hashes[0],
+                commitment_ref=_V4_UPDATE_ROOT,
                 total_chunks=9,
                 vector_length=18,
+                payload_root=oversized_manifest.root,
+                payload_proof=oversized_manifest.proof(0),
+                protocol_version=PAYLOAD_PROTOCOL_VERSION,
             )
         assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     finally:
@@ -940,19 +1063,27 @@ def test_aggregator_rejects_out_of_order_sequence_numbers():
 def test_aggregator_rejects_unknown_worker_chunks():
     server = _hardening_server()
     bound_port = server.start()
-    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
     try:
         client.wait_until_ready(timeout=5)
+        chunks, vector_length, manifest = _prepare_v4_chunks(
+            client,
+            worker_id="never-registered",
+            task_id=1,
+            epoch=1,
+            chunks=[b"chunk"],
+            prepare=False,
+        )
         with pytest.raises(grpc.RpcError) as exc_info:
-            client.submit_gradient_chunk(
+            _submit_v4_chunk(
+                client,
                 worker_id="never-registered",
                 task_id=1,
                 epoch=1,
-                shard_index=0,
+                chunks=chunks,
+                vector_length=vector_length,
+                manifest=manifest,
                 chunk_index=0,
-                masked_chunk=b"chunk",
-                payload_hash=b"p" * 32,
-                commitment_ref=b"ref",
             )
         assert exc_info.value.code() == grpc.StatusCode.FAILED_PRECONDITION
     finally:
@@ -963,20 +1094,27 @@ def test_aggregator_rejects_unknown_worker_chunks():
 def test_aggregator_enforces_per_worker_chunk_budget():
     server = _hardening_server(max_chunks_per_worker=2)
     bound_port = server.start()
-    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
     try:
         client.wait_until_ready(timeout=5)
         client.register_worker("worker-h", 1)
-        for index in range(2):
-            response = client.submit_gradient_chunk(
+        chunks, vector_length, manifest = _prepare_v4_chunks(
+            client,
+            worker_id="worker-h",
+            task_id=1,
+            epoch=1,
+            chunks=[b"chunk-0", b"chunk-1"],
+        )
+        for index in range(len(chunks)):
+            response = _submit_v4_chunk(
+                client,
                 worker_id="worker-h",
                 task_id=1,
                 epoch=1,
-                shard_index=0,
+                chunks=chunks,
+                vector_length=vector_length,
+                manifest=manifest,
                 chunk_index=index,
-                masked_chunk=b"chunk",
-                payload_hash=b"p" * 32,
-                commitment_ref=b"ref",
             )
             assert response.accepted is True
         # A third distinct sequence number is over the per-worker budget
@@ -988,12 +1126,27 @@ def test_aggregator_enforces_per_worker_chunk_budget():
                 epoch=1,
                 shard_index=0,
                 chunk_index=5,
-                masked_chunk=b"chunk",
-                payload_hash=b"p" * 32,
-                commitment_ref=b"ref",
+                masked_chunk=b"chunk-overflow",
+                payload_hash=hashlib.sha256(b"chunk-overflow").digest(),
+                commitment_ref=_V4_UPDATE_ROOT,
+                total_chunks=len(chunks),
+                vector_length=vector_length,
+                payload_root=manifest.root,
+                payload_proof=manifest.proof(0),
+                protocol_version=PAYLOAD_PROTOCOL_VERSION,
             )
         assert exc_info.value.code() == grpc.StatusCode.OUT_OF_RANGE
-        # Replacing an existing record is still rejected as a duplicate.
+        # Replacing an existing record necessarily changes the committed V4
+        # root and is rejected before it can mutate the stored chunk.
+        replacement_chunks = (chunks[0], b"different-chunk")
+        replacement_manifest = build_payload_manifest(
+            replacement_chunks,
+            protocol_version=PAYLOAD_PROTOCOL_VERSION,
+            task_id=1,
+            epoch=1,
+            shard_index=0,
+            vector_len=vector_length,
+        )
         with pytest.raises(grpc.RpcError) as exc_info:
             client.submit_gradient_chunk(
                 worker_id="worker-h",
@@ -1001,18 +1154,25 @@ def test_aggregator_enforces_per_worker_chunk_budget():
                 epoch=1,
                 shard_index=0,
                 chunk_index=1,
-                masked_chunk=b"different-chunk",
-                payload_hash=b"q" * 32,
-                commitment_ref=b"ref",
+                masked_chunk=replacement_chunks[1],
+                payload_hash=replacement_manifest.chunk_hashes[1],
+                commitment_ref=_V4_UPDATE_ROOT,
+                total_chunks=len(replacement_chunks),
+                vector_length=vector_length,
+                payload_root=replacement_manifest.root,
+                payload_proof=replacement_manifest.proof(1),
+                protocol_version=PAYLOAD_PROTOCOL_VERSION,
             )
-        assert exc_info.value.code() == grpc.StatusCode.ALREADY_EXISTS
+        assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+        stored = server.service._chunks_by_round[(1, 1)]["worker-h"]
+        assert stored[1]["masked_chunk"] == chunks[1]
     finally:
         client.close()
         server.stop(0)
 
 
 def test_aggregator_signs_receipts_and_worker_persists_them(tmp_path, monkeypatch):
-    from flchain_fl.receipts import ReceiptStore, receipt_digest
+    from flchain_fl.receipts import ReceiptStore, receipt_digest_v3
 
     signer = _FakeReceiptSigner()
     chain_pubkey = b"\x21" * 32
@@ -1020,26 +1180,46 @@ def test_aggregator_signs_receipts_and_worker_persists_them(tmp_path, monkeypatc
     server.service.set_receipt_context(11, 4, 2)
     bound_port = server.start()
     monkeypatch.setenv("FLCHAIN_RECEIPT_DIR", str(tmp_path))
-    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
     try:
         client.wait_until_ready(timeout=5)
         client.register_worker("worker-r", 7, chain_pubkey=chain_pubkey)
-        payload_hash = hashlib.sha256(b"chunk-bytes").digest()
-        response = client.submit_gradient_chunk(
+        chunks, vector_length, manifest = _prepare_v4_chunks(
+            client,
             worker_id="worker-r",
             task_id=11,
             epoch=7,
-            shard_index=0,
-            chunk_index=3,
-            masked_chunk=b"chunk-bytes",
-            payload_hash=payload_hash,
-            commitment_ref=b"ref",
+            chunks=[b"chunk-0", b"chunk-1", b"chunk-2", b"chunk-bytes"],
         )
+        response = _submit_v4_chunk(
+            client,
+            worker_id="worker-r",
+            task_id=11,
+            epoch=7,
+            chunks=chunks,
+            vector_length=vector_length,
+            manifest=manifest,
+            chunk_index=3,
+        )
+        payload_hash = manifest.chunk_hashes[3]
         assert response.accepted is True
         assert response.receipt_signer == signer.public_key
         assert response.receipt_round_id == 4
         assert response.receipt_attempt == 2
-        expected_digest = receipt_digest(chain_pubkey, 11, 4, 2, 0, 3, payload_hash)
+        assert response.payload_root == manifest.root
+        assert response.protocol_version == PAYLOAD_PROTOCOL_VERSION
+        expected_digest = receipt_digest_v3(
+            PAYLOAD_PROTOCOL_VERSION,
+            chain_pubkey,
+            11,
+            0,
+            4,
+            2,
+            0,
+            manifest.root,
+            3,
+            payload_hash,
+        )
         assert signer.signed == [expected_digest]
         assert (
             response.receipt_signature
@@ -1055,6 +1235,8 @@ def test_aggregator_signs_receipts_and_worker_persists_them(tmp_path, monkeypatc
         assert receipts[0].scope == 0
         assert receipts[0].index == 3
         assert receipts[0].payload_hash == payload_hash.hex()
+        assert receipts[0].payload_root == manifest.root.hex()
+        assert receipts[0].protocol_version == PAYLOAD_PROTOCOL_VERSION
         assert receipts[0].signature == response.receipt_signature.hex()
         assert receipts[0].signer == signer.public_key.hex()
     finally:
@@ -1066,23 +1248,32 @@ def test_aggregator_omits_receipts_without_chain_pubkey():
     signer = _FakeReceiptSigner()
     server = _hardening_server(receipt_signer=signer)
     bound_port = server.start()
-    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="simple")
+    client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
     try:
         client.wait_until_ready(timeout=5)
         # No chain_pubkey at registration: receipts cannot bind a chain
         # identity, so none are issued.
         client.register_worker("worker-n", 1)
-        response = client.submit_gradient_chunk(
+        chunks, vector_length, manifest = _prepare_v4_chunks(
+            client,
             worker_id="worker-n",
             task_id=1,
             epoch=1,
-            shard_index=0,
+            chunks=[b"chunk"],
+        )
+        response = _submit_v4_chunk(
+            client,
+            worker_id="worker-n",
+            task_id=1,
+            epoch=1,
+            chunks=chunks,
+            vector_length=vector_length,
+            manifest=manifest,
             chunk_index=0,
-            masked_chunk=b"chunk",
-            payload_hash=b"p" * 32,
-            commitment_ref=b"ref",
         )
         assert response.accepted is True
+        assert response.payload_root == manifest.root
+        assert response.protocol_version == PAYLOAD_PROTOCOL_VERSION
         assert response.receipt_signature == b""
         assert signer.signed == []
     finally:

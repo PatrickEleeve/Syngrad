@@ -132,7 +132,13 @@ where
     if commitment.model_hash != task.model_hash {
         return Err(VerificationError::ModelMismatch);
     }
-    validate_commitment_profile(commitment, task, params_payload, context.max_vector_len)?;
+    validate_commitment_profile(
+        commitment,
+        task,
+        params_payload,
+        context.max_vector_len,
+        context.require_payload_root,
+    )?;
     if commitment.epoch != task.epoch {
         return Err(VerificationError::EpochMismatch);
     }
@@ -471,12 +477,30 @@ fn validate_commitment_profile<AccountId, Bytes, Name, Primes>(
     task: &TrainingTaskData<Name, Primes>,
     params_payload: &PublicParamsPayloadData<Bytes>,
     max_vector_len: u32,
+    require_payload_root: bool,
 ) -> Result<(), VerificationError>
 where
     Bytes: AsRef<[u8]>,
 {
     if commitment.verification_profile != task.verification_profile {
         return Err(VerificationError::VerificationProfileMismatch);
+    }
+
+    // FL-005: production must bind the chain commitment to the exact ordered
+    // set of masked transport chunks. Keep the existing optional fields and
+    // SCALE layout so historical commitments remain decodable, but reject
+    // their legacy absence whenever the genesis policy is enabled. Performing
+    // this check in the pure verifier (rather than only in the extrinsic)
+    // keeps every Rust verification entry point on the same fail-closed rule.
+    if require_payload_root {
+        let payload_root = commitment
+            .vector_meta
+            .as_ref()
+            .and_then(|meta| meta.payload_root.as_ref())
+            .ok_or(VerificationError::VectorMetaInvalid)?;
+        if payload_root.iter().all(|byte| *byte == 0) {
+            return Err(VerificationError::VectorMetaInvalid);
+        }
     }
 
     match task.verification_profile {

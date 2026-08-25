@@ -54,6 +54,8 @@ RUNTIME_SOURCE_FILES = (
     "fl/flchain_fl/runtime_profile.py",
     "fl/flchain_fl/model_zoo.py",
     "fl/flchain_fl/ops_report.py",
+    "fl/flchain_fl/payload_manifest.py",
+    "fl/flchain_fl/prepared_payload.py",
     "fl/flchain_fl/receipts.py",
     "fl/flchain_fl/round_context.py",
     "fl/flchain_fl/round_watchdog.py",

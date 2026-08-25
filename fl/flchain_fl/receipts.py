@@ -35,11 +35,14 @@ from typing import Any, Iterator
 
 __all__ = [
     "RECEIPT_DOMAIN",
+    "RECEIPT_V3_DOMAIN",
     "PROPOSAL_BINDING_DOMAIN",
     "SCOPE_CHUNK",
     "SCOPE_OPENING",
     "blake2_256",
     "receipt_digest",
+    "receipt_preimage_v3",
+    "receipt_digest_v3",
     "proposal_binding_hash",
     "Receipt",
     "ReceiptStore",
@@ -51,6 +54,10 @@ __all__ = [
 #: from one shard's data plane cannot back an omission challenge against
 #: another shard's participant set.
 RECEIPT_DOMAIN = b"FLCHAIN-AGG-RECEIPT-V2"
+#: Domain prefix for payload-root-bound receipts introduced by FL protocol
+#: v4. ``RECEIPT_DOMAIN`` remains the V2 value so historical receipts retain
+#: byte-for-byte verification semantics.
+RECEIPT_V3_DOMAIN = b"FLCHAIN-AGG-RECEIPT-V3"
 #: Domain prefix of the canonical proposal binding hash. Rust twin:
 #: ``flchain_aggregation::PROPOSAL_BINDING_DOMAIN``.
 PROPOSAL_BINDING_DOMAIN = b"FLCHAIN-AGG-PROPOSAL-V1"
@@ -140,6 +147,105 @@ def receipt_digest(
     return blake2_256(preimage)
 
 
+def _uint_le(value: int, bits: int, name: str) -> bytes:
+    """Encode one canonical unsigned integer without implicit coercion."""
+    if type(value) is not int:  # bool and int-coercible strings are not canonical.
+        raise TypeError(f"{name} must be an integer")
+    maximum = (1 << bits) - 1
+    if value < 0 or value > maximum:
+        raise ValueError(f"{name} must be in range 0..{maximum}")
+    return value.to_bytes(bits // 8, "little")
+
+
+def _bytes32(value: bytes, name: str) -> bytes:
+    """Require an exact immutable 32-byte protocol field."""
+    if type(value) is not bytes:
+        raise TypeError(f"{name} must be bytes")
+    if len(value) != 32:
+        raise ValueError(f"{name} must be 32 bytes")
+    return value
+
+
+def receipt_preimage_v3(
+    protocol_version: int,
+    worker_pubkey: bytes,
+    task_id: int,
+    shard_index: int,
+    round_id: int,
+    attempt: int,
+    scope: int,
+    payload_root: bytes,
+    chunk_index: int,
+    chunk_hash: bytes,
+) -> bytes:
+    """Canonical bytes signed by an FL protocol v4 chunk receipt.
+
+    Layout::
+
+        FLCHAIN-AGG-RECEIPT-V3
+        || protocol_version:u32 LE
+        || worker_pubkey:[u8; 32]
+        || task_id:u64 LE
+        || shard_index:u16 LE
+        || round_id:u32 LE
+        || attempt:u32 LE
+        || scope:u8
+        || payload_root:[u8; 32]
+        || chunk_index:u32 LE
+        || chunk_hash:[u8; 32]
+
+    The domain and explicit protocol version prevent V2 receipts from being
+    upgraded by reinterpretation. Every integer is type/range checked before
+    encoding, and all cryptographic byte fields have exact lengths.
+    """
+    if type(scope) is not int:
+        raise TypeError("scope must be an integer")
+    if scope not in (SCOPE_CHUNK, SCOPE_OPENING):
+        raise ValueError(f"unknown receipt scope {scope}")
+    return (
+        RECEIPT_V3_DOMAIN
+        + _uint_le(protocol_version, 32, "protocol_version")
+        + _bytes32(worker_pubkey, "worker_pubkey")
+        + _uint_le(task_id, 64, "task_id")
+        + _uint_le(shard_index, 16, "shard_index")
+        + _uint_le(round_id, 32, "round_id")
+        + _uint_le(attempt, 32, "attempt")
+        + bytes([scope])
+        + _bytes32(payload_root, "payload_root")
+        + _uint_le(chunk_index, 32, "chunk_index")
+        + _bytes32(chunk_hash, "chunk_hash")
+    )
+
+
+def receipt_digest_v3(
+    protocol_version: int,
+    worker_pubkey: bytes,
+    task_id: int,
+    shard_index: int,
+    round_id: int,
+    attempt: int,
+    scope: int,
+    payload_root: bytes,
+    chunk_index: int,
+    chunk_hash: bytes,
+) -> bytes:
+    """Return blake2b-256 of :func:`receipt_preimage_v3`."""
+    return blake2_256(
+        receipt_preimage_v3(
+            protocol_version,
+            worker_pubkey,
+            task_id,
+            shard_index,
+            round_id,
+            attempt,
+            scope,
+            payload_root,
+            chunk_index,
+            chunk_hash,
+        )
+    )
+
+
 def proposal_binding_hash(
     round_ctx_hash: bytes,
     participant_root: bytes,
@@ -196,6 +302,8 @@ class Receipt:
     payload_hash: str = ""
     signature: str = ""
     signer: str = ""
+    protocol_version: int = 0
+    payload_root: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> str:

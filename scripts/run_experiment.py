@@ -231,9 +231,13 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
     coordinate-wise sum (pairwise masks cancel), audits it against the
     Merkle-verified openings, and folds the mean delta into the global model.
 
-    The demo chain uses a single funded account, so all shard commitments are
-    signed by it; the aggregator side runs num_workers genuinely distinct
-    DH identities."""
+    The demo chain uses a single funded account, so its contributions must use
+    distinct shard indices to satisfy the on-chain uniqueness key. Under
+    protocol 4 those shards are independent one-member Prepare cohorts: this
+    path validates payload-root/finality/opening/fold control flow, but it is
+    **not** evidence of pairwise-masking privacy or dropout recovery. That
+    acceptance path requires distinct chain accounts assigned to the same
+    shard (the cluster harness/tests provide that topology)."""
     import torch
 
     from flchain_fl.model_vector import flatten_state, unflatten
@@ -287,13 +291,26 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
         # Phase 1: local training + on-chain V2Sketch commitment per worker.
         results = []
         for index, actor in enumerate(actors):
+            def prepare_payload(*, quantized_values, task_id, epoch, shard_index, **_):
+                return actor["client"].prepare_v2_payload(
+                    worker_id=actor["worker_id"],
+                    task_id=task_id,
+                    epoch=epoch,
+                    shard_index=shard_index,
+                    quantized_values=quantized_values,
+                )
+
             result = worker.process_v2_training_round(
-                trainer=actor["trainer"], shard_index=index, epoch=epoch
+                trainer=actor["trainer"],
+                shard_index=index,
+                epoch=epoch,
+                payload_preparer=prepare_payload,
             )
             results.append(result)
 
-        # Phase 2: masked vector upload (chunked); the shared sketch seed is
-        # fixed by the aggregator only after the last worker's chunks land.
+        # Phase 2: protocol-4 payload-root-bound vector upload. Because this
+        # single-signer demo maps one actor to each shard, each actor belongs
+        # to an independent one-member masking cohort (see the docstring).
         for index, actor in enumerate(actors):
             update = results[index].v2_update
             actor["client"].submit_v2_vector(
@@ -303,6 +320,7 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
                 shard_index=index,
                 quantized_values=update["quantized_values"],
                 commitment_ref=update["update_root"],
+                prepared_payload=update["prepared_payload"],
             )
 
         # Phase 3: delayed-seed sketch openings (Merkle-bound to the on-chain

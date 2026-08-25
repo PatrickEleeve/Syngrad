@@ -36,7 +36,12 @@ def _start_stack(num_workers: int, vector_length: int):
     for index in range(num_workers):
         client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")
         client.wait_until_ready(timeout=5)
-        registration = client.register_worker(f"worker-{index}", EPOCH)
+        # These workers intentionally form one masking cohort. Workers assigned
+        # to different shards have independent Prepare cohorts and never apply
+        # pairwise DH masks to each other.
+        registration = client.register_worker(
+            f"worker-{index}", EPOCH, chain_shard_index=0
+        )
         assert registration.accepted is True
         clients.append(client)
     return server, clients
@@ -61,7 +66,7 @@ def _run_round(server, clients, vectors, *, opened_vectors=None):
             worker_id=worker_id,
             task_id=TASK_ID,
             epoch=EPOCH,
-            shard_index=index,
+            shard_index=0,
             quantized_values=vectors[index],
             commitment_ref=update_root,
             chunk_size=2,
@@ -78,7 +83,7 @@ def _run_round(server, clients, vectors, *, opened_vectors=None):
             worker_id=worker_id,
             task_id=TASK_ID,
             epoch=EPOCH,
-            shard_index=index,
+            shard_index=0,
             quantized_values=opened_vectors[index],
             salts=salts,
             update_root=update_root,
@@ -176,7 +181,7 @@ def test_opening_with_wrong_seed_is_rejected_after_round_seed_fixed():
                 worker_id=worker_id,
                 task_id=TASK_ID,
                 epoch=EPOCH,
-                shard_index=index,
+                shard_index=0,
                 quantized_values=vectors[index],
                 commitment_ref=update_root,
             )

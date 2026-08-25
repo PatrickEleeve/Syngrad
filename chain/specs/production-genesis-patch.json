@@ -3,6 +3,7 @@
     "allowInsecureDemoParams": false,
     "dpBudgetLimitMilli": 100000,
     "requireTranscript": true,
+    "requirePayloadRoot": true,
     "defaultAuditPolicy": {
       "epsilonQuantized": 8000000,
       "epsilonScale": 6,

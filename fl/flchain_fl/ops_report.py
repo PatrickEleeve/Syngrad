@@ -41,6 +41,9 @@ COUNTER_FIELDS = frozenset(
         # S6b: the round folded WITHOUT an exclusion verdict (bounded wait
         # expired) — enforcement silently degraded to observe-only.
         "exclusion_verdict_missing",
+        # V4 dropout: the frozen same-shard cohort fell below its recovery
+        # threshold and the round attempt was abandoned.
+        "rounds_abandoned_below_quorum",
         "reward_accounting_total",
         "slash_accounting_total",
     }
