@@ -3,7 +3,7 @@ use crate as flchain_rewards;
 use flchain_fl_pow as pallet_fl_pow;
 use flchain_task_registry as pallet_task_registry;
 use frame_support::{
-    BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl, parameter_types,
+    BoundedVec, PalletId, assert_noop, assert_ok, construct_runtime, derive_impl, parameter_types,
     traits::{ConstBool, ConstU16, ConstU32, ConstU64, ConstU128},
 };
 use sp_runtime::BuildStorage;
@@ -53,6 +53,8 @@ impl pallet_task_registry::Config for Test {
     type MaxActiveTasks = ConstU32<64>;
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
+    type TaskCompletionGuard = ();
+    type TaskCompletionObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
@@ -64,6 +66,7 @@ impl pallet_task_registry::Config for Test {
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
+    type TaskCompletionCooldownBlocks = frame_support::traits::ConstU64<0>;
     type MaxCheckpointCidLen = ConstU32<96>;
     // Low floor so the reward-conservation tests can under-fund a task.
     type MinTaskRewardBudget = ConstU128<100>;
@@ -74,6 +77,7 @@ impl pallet_task_registry::Config for Test {
 parameter_types! {
     pub const AuditProbability: Perbill = Perbill::from_percent(5);
     pub const MaxNormDeviationMultiplier: u128 = 3;
+    pub const TestRewardPalletId: PalletId = PalletId(*b"fl/rewar");
 }
 
 /// Mock audit committee (unused by these tests, required by fl-pow Config).
@@ -134,6 +138,8 @@ std::thread_local! {
     /// answers in the real runtime).
     static FINALIZED_ROUNDS: std::cell::RefCell<std::collections::BTreeSet<(u64, u32)>> =
         const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    static TERMINAL_FAILED_ROUNDS: std::cell::RefCell<std::collections::BTreeSet<(u64, u32)>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
     static CHAIN_EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static AUDIT_FINALITY_QUERIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -155,6 +161,10 @@ pub struct TestRoundFinalized;
 impl crate::RoundFinalizedProvider for TestRoundFinalized {
     fn is_finalized(task_id: u64, epoch: u32) -> bool {
         FINALIZED_ROUNDS.with(|set| set.borrow().contains(&(task_id, epoch)))
+    }
+
+    fn is_terminal_failure(task_id: u64, epoch: u32) -> bool {
+        TERMINAL_FAILED_ROUNDS.with(|set| set.borrow().contains(&(task_id, epoch)))
     }
 }
 
@@ -179,6 +189,13 @@ fn take_audit_finality_queries() -> u32 {
 /// Mark the aggregation round for (task, epoch) as `Finalized` in the mock.
 fn mark_round_finalized(task_id: u64, epoch: u32) {
     FINALIZED_ROUNDS.with(|set| {
+        set.borrow_mut().insert((task_id, epoch));
+    });
+}
+
+/// Mark a round as terminally failed for infrastructure/committee reasons.
+fn mark_round_terminal_failure(task_id: u64, epoch: u32) {
+    TERMINAL_FAILED_ROUNDS.with(|set| {
         set.borrow_mut().insert((task_id, epoch));
     });
 }
@@ -208,6 +225,9 @@ impl crate::Config for Test {
     type MaxRewardRecipients = ConstU32<8>;
     type MaxSlashHistory = ConstU32<4>;
     type Currency = Balances;
+    type RewardPalletId = TestRewardPalletId;
+    type RewardMaturityDelay = ConstU64<2>;
+    type MaxMatureRewardsPerCall = ConstU32<2>;
     type BaseRewardPerCommitment = ConstU128<100>;
     type RoundFinalized = TestRoundFinalized;
     type AuditFinality = TestAuditFinality;
@@ -222,6 +242,7 @@ impl crate::Config for Test {
 
 fn new_test_ext() -> sp_io::TestExternalities {
     FINALIZED_ROUNDS.with(|set| set.borrow_mut().clear());
+    TERMINAL_FAILED_ROUNDS.with(|set| set.borrow_mut().clear());
     ROUND_LOSS.with(|map| map.borrow_mut().clear());
     CHAIN_EPOCH.with(|cell| cell.set(0));
     AUDIT_FINALITY_QUERIES.with(|cell| cell.set(0));
@@ -239,6 +260,33 @@ fn new_test_ext() -> sp_io::TestExternalities {
 
 /// Task creator whose escrow funds the reward pools in these tests.
 const CREATOR: u64 = 50;
+/// Test-only source of real currency used to seed backed claimable balances.
+/// Production has no equivalent faucet: protocol rewards enter through task
+/// escrow and the verified-commitment observer only.
+const REWARD_FUNDER: u64 = 100;
+
+fn fund_backed_reward(account: u64, amount: u128) {
+    use frame_support::traits::{Currency, ExistenceRequirement};
+
+    if amount > 0 {
+        <Balances as Currency<u64>>::transfer(
+            &REWARD_FUNDER,
+            &Rewards::reward_pot_account(),
+            amount,
+            ExistenceRequirement::AllowDeath,
+        )
+        .expect("test funder covers backed reward");
+        crate::ClaimableRewards::<Test>::mutate(account, |balance| {
+            *balance = balance.checked_add(amount).expect("test reward fits");
+        });
+        crate::TotalRewardLiability::<Test>::mutate(|total| {
+            *total = total.checked_add(amount).expect("test liability fits");
+        });
+    }
+    if Rewards::reputation_scores(account) == 0 {
+        crate::ReputationScores::<Test>::insert(account, DEFAULT_REPUTATION);
+    }
+}
 
 /// Create a funded V1 task and return its id.
 fn create_funded_task(reward_budget: u128) -> u64 {
@@ -286,10 +334,330 @@ fn note_commitment(
     );
 }
 
+/// Rewrite a spec-34 draw into the state shape left by the retired design:
+/// the aggregate pool and contribution remain, but its currency was burned
+/// and neither the global nor epoch-local backing counter covers it.
+fn simulate_legacy_unbacked_pool(epoch: u32, amount: u128) {
+    use frame_support::traits::Currency;
+
+    let pot = Rewards::reward_pot_account();
+    let (imbalance, remainder) = <Balances as Currency<u64>>::slash(&pot, amount);
+    assert_eq!(remainder, 0);
+    drop(imbalance);
+
+    let remaining_epoch_backing = Rewards::backed_epoch_reward_pool(epoch)
+        .checked_sub(amount)
+        .expect("test legacy rewrite is covered by epoch backing");
+    if remaining_epoch_backing == 0 {
+        crate::BackedEpochRewardPool::<Test>::remove(epoch);
+    } else {
+        crate::BackedEpochRewardPool::<Test>::insert(epoch, remaining_epoch_backing);
+    }
+    crate::TotalEpochPoolLiability::<Test>::mutate(|total| {
+        *total = total
+            .checked_sub(amount)
+            .expect("test legacy rewrite is covered by global backing");
+    });
+}
+
+#[test]
+fn legacy_reward_funding_is_retired_and_legacy_ious_are_not_claimable() {
+    new_test_ext().execute_with(|| {
+        crate::RewardBalances::<Test>::insert(7, 777);
+
+        assert_noop!(
+            Rewards::fund_account(RuntimeOrigin::root(), 7, 1),
+            crate::Error::<Test>::LegacyRewardFundingRetired,
+        );
+        assert_noop!(
+            Rewards::claim_rewards(RuntimeOrigin::signed(7), 1),
+            crate::Error::<Test>::InsufficientClaimableRewards,
+        );
+
+        assert_eq!(Rewards::legacy_reward_balances(7), 777);
+        assert_eq!(Rewards::claimable_rewards(7), 0);
+        assert_eq!(Rewards::total_reward_liability(), 0);
+        assert_eq!(Rewards::reward_pot_balance(), 0);
+    });
+}
+
+#[test]
+fn pending_rewards_mature_in_bounded_batches_only_after_the_delay() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        let task = create_funded_task(1_000);
+        for (worker, shard) in [(7, 0), (8, 1), (9, 2)] {
+            note_commitment(task, 1, worker, shard, 256, 90, false);
+        }
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::next_reward_id(), 3);
+        assert_eq!(Rewards::maturity_cursor(), 0);
+        let pending_total: u128 = [7, 8, 9]
+            .into_iter()
+            .map(Rewards::pending_reward_balances)
+            .sum();
+        assert!(pending_total > 0);
+        assert_eq!(pending_total, Rewards::total_reward_liability());
+        assert_eq!(Rewards::reward_pot_balance(), pending_total);
+        assert_noop!(
+            Rewards::claim_rewards(RuntimeOrigin::signed(7), 1),
+            crate::Error::<Test>::InsufficientClaimableRewards,
+        );
+        assert_noop!(
+            Rewards::mature_rewards(RuntimeOrigin::signed(99), 0),
+            crate::Error::<Test>::InvalidMaturityBatch,
+        );
+
+        // A premature crank is an idempotent no-op.
+        System::set_block_number(11);
+        assert_ok!(Rewards::mature_rewards(RuntimeOrigin::signed(99), 10));
+        assert_eq!(Rewards::maturity_cursor(), 0);
+
+        // Runtime MaxMatureRewardsPerCall is two, even when the caller asks
+        // for more. The second call drains the third FIFO entry.
+        System::set_block_number(12);
+        assert_ok!(Rewards::mature_rewards(RuntimeOrigin::signed(99), 10));
+        assert_eq!(Rewards::maturity_cursor(), 2);
+        assert!(Rewards::pending_rewards(2).is_some());
+        assert_ok!(Rewards::mature_rewards(RuntimeOrigin::signed(99), 10));
+        assert_eq!(Rewards::maturity_cursor(), 3);
+        assert!(Rewards::pending_rewards(2).is_none());
+        assert_eq!(
+            [7, 8, 9]
+                .into_iter()
+                .map(Rewards::claimable_rewards)
+                .sum::<u128>(),
+            pending_total,
+        );
+        assert_eq!(Rewards::total_reward_liability(), pending_total);
+        assert_eq!(Rewards::reward_pot_balance(), pending_total);
+    });
+}
+
+#[test]
+fn claims_are_signed_partial_atomic_and_cannot_be_replayed() {
+    new_test_ext().execute_with(|| {
+        fund_backed_reward(7, 1_000);
+        let worker_free_before = Balances::free_balance(7);
+
+        assert_noop!(
+            Rewards::claim_rewards(RuntimeOrigin::signed(7), 0),
+            crate::Error::<Test>::ZeroClaimAmount,
+        );
+        assert_noop!(
+            Rewards::claim_rewards(RuntimeOrigin::signed(8), 1),
+            crate::Error::<Test>::InsufficientClaimableRewards,
+        );
+        assert_noop!(
+            Rewards::claim_rewards(RuntimeOrigin::signed(7), 1_001),
+            crate::Error::<Test>::InsufficientClaimableRewards,
+        );
+
+        assert_ok!(Rewards::claim_rewards(RuntimeOrigin::signed(7), 400));
+        assert_eq!(Balances::free_balance(7), worker_free_before + 400);
+        assert_eq!(Rewards::claimable_rewards(7), 600);
+        assert_eq!(Rewards::total_reward_liability(), 600);
+        assert_eq!(Rewards::total_rewards_claimed(), 400);
+        assert_eq!(Rewards::reward_pot_balance(), 600);
+
+        assert_ok!(Rewards::claim_rewards(RuntimeOrigin::signed(7), 600));
+        assert_eq!(Balances::free_balance(7), worker_free_before + 1_000);
+        assert_eq!(Rewards::claimable_rewards(7), 0);
+        assert_eq!(Rewards::total_reward_liability(), 0);
+        assert_eq!(Rewards::total_rewards_claimed(), 1_000);
+        assert_eq!(Rewards::reward_pot_balance(), 0);
+        assert_noop!(
+            Rewards::claim_rewards(RuntimeOrigin::signed(7), 1),
+            crate::Error::<Test>::InsufficientClaimableRewards,
+        );
+    });
+}
+
+#[test]
+fn preclaim_slash_reduces_pending_and_burns_matching_pot_backing() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        let task = create_funded_task(1_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+
+        let pending_before = Rewards::pending_reward_balances(7);
+        let pot_before = Rewards::reward_pot_balance();
+        let burned_before = Rewards::total_rewards_burned();
+        let expected_slash = pending_before / 10;
+        assert!(expected_slash > 0);
+        assert_eq!(pot_before, pending_before);
+
+        assert_ok!(Rewards::slash_account(
+            RuntimeOrigin::root(),
+            7,
+            SlashReason::AuditFailure,
+            1,
+        ));
+        assert_eq!(
+            Rewards::pending_reward_balances(7),
+            pending_before - expected_slash,
+        );
+        assert_eq!(Rewards::pending_slash_debt(7), expected_slash);
+        assert_eq!(Rewards::reward_pot_balance(), pot_before - expected_slash);
+        assert_eq!(
+            Rewards::total_rewards_burned(),
+            burned_before + expected_slash,
+        );
+        assert_eq!(
+            Rewards::total_reward_liability(),
+            pending_before - expected_slash,
+        );
+
+        System::set_block_number(12);
+        assert_ok!(Rewards::mature_rewards(RuntimeOrigin::signed(99), 2));
+        assert_eq!(Rewards::pending_reward_balances(7), 0);
+        assert_eq!(Rewards::pending_slash_debt(7), 0);
+        assert_eq!(
+            Rewards::claimable_rewards(7),
+            pending_before - expected_slash,
+        );
+        assert_eq!(
+            Rewards::reward_pot_balance(),
+            Rewards::total_reward_liability()
+        );
+    });
+}
+
+#[test]
+fn settlement_postcheck_rolls_back_an_unbacked_legacy_pool() {
+    use frame_support::traits::Currency;
+
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        let task = create_funded_task(1_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+        assert_eq!(Rewards::epoch_reward_pool(1), 100);
+
+        // Simulate pre-spec-34 state: an epoch-pool number exists, but its
+        // creator funding was burned and the new liability counter is empty.
+        let pot = Rewards::reward_pot_account();
+        let (imbalance, remainder) = <Balances as Currency<u64>>::slash(&pot, 100);
+        assert_eq!(remainder, 0);
+        drop(imbalance);
+        crate::TotalEpochPoolLiability::<Test>::put(0);
+
+        assert_noop!(
+            Rewards::settle_epoch_rewards_batch(RuntimeOrigin::root(), 1, 8),
+            crate::Error::<Test>::RewardPotInsolvent,
+        );
+        assert_eq!(Rewards::epoch_reward_pool(1), 100);
+        assert_eq!(Rewards::next_reward_id(), 0);
+        assert_eq!(Rewards::pending_reward_balances(7), 0);
+        assert!(Rewards::epoch_contributions(1, 7).is_some());
+        assert!(!Rewards::settled_epoch(1));
+    });
+}
+
+#[test]
+fn legacy_epoch_pool_cannot_borrow_another_epochs_new_backing() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        let legacy_task = create_funded_task(1_000);
+        note_commitment(legacy_task, 1, 7, 0, 256, 90, false);
+        simulate_legacy_unbacked_pool(1, 100);
+
+        let backed_task = create_funded_task(1_000);
+        note_commitment(backed_task, 2, 8, 0, 256, 90, false);
+
+        // Global accounting is solvent because only epoch 2's new draw is a
+        // liability. It must not make epoch 1's retired pool settleable.
+        assert_eq!(Rewards::reward_pot_balance(), 100);
+        assert_eq!(Rewards::total_epoch_pool_liability(), 100);
+        assert_eq!(Rewards::epoch_reward_pool(1), 100);
+        assert_eq!(Rewards::backed_epoch_reward_pool(1), 0);
+        assert_eq!(Rewards::epoch_reward_pool(2), 100);
+        assert_eq!(Rewards::backed_epoch_reward_pool(2), 100);
+
+        assert_noop!(
+            Rewards::settle_epoch_rewards_batch(RuntimeOrigin::signed(99), 1, 8),
+            crate::Error::<Test>::EpochRewardPoolBackingMismatch,
+        );
+        assert_eq!(Rewards::epoch_reward_pool(1), 100);
+        assert_eq!(Rewards::pending_reward_balances(7), 0);
+        assert!(Rewards::epoch_contributions(1, 7).is_some());
+    });
+}
+
+#[test]
+fn legacy_epoch_pool_cannot_mix_with_a_new_draw_for_the_same_epoch() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        let task = create_funded_task(1_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+        simulate_legacy_unbacked_pool(1, 100);
+
+        // A second, real spec-34 draw is attributed to epoch 1. The aggregate
+        // pool now mixes 100 legacy units with 100 backed units and remains
+        // fail-closed despite the global pot/counter being solvent.
+        note_commitment(task, 1, 8, 1, 256, 90, false);
+        assert_eq!(Rewards::reward_pot_balance(), 100);
+        assert_eq!(Rewards::total_epoch_pool_liability(), 100);
+        assert_eq!(Rewards::epoch_reward_pool(1), 200);
+        assert_eq!(Rewards::backed_epoch_reward_pool(1), 100);
+
+        assert_noop!(
+            Rewards::settle_epoch_rewards_batch(RuntimeOrigin::root(), 1, 8),
+            crate::Error::<Test>::EpochRewardPoolBackingMismatch,
+        );
+        assert_eq!(Rewards::epoch_reward_pool(1), 200);
+        assert_eq!(Rewards::backed_epoch_reward_pool(1), 100);
+        assert_eq!(Rewards::next_reward_id(), 0);
+        assert!(Rewards::epoch_contributions(1, 7).is_some());
+        assert!(Rewards::epoch_contributions(1, 8).is_some());
+    });
+}
+
+#[test]
+fn healthy_settlement_drains_and_clears_epoch_backing() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(10);
+        let task = create_funded_task(1_000);
+        note_commitment(task, 1, 7, 0, 256, 90, false);
+        note_commitment(task, 1, 8, 1, 256, 90, false);
+        assert_eq!(Rewards::epoch_reward_pool(1), 200);
+        assert_eq!(Rewards::backed_epoch_reward_pool(1), 200);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            1,
+        ));
+        assert_eq!(
+            Rewards::backed_epoch_reward_pool(1),
+            Rewards::epoch_reward_pool(1),
+        );
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::epoch_reward_pool(1), 0);
+        assert_eq!(Rewards::backed_epoch_reward_pool(1), 0);
+        assert!(!crate::BackedEpochRewardPool::<Test>::contains_key(1));
+        assert!(Rewards::settled_epoch(1));
+    });
+}
+
 #[test]
 fn slashing_escalates_and_tracks_history() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
 
         assert_ok!(Rewards::slash_account(
             RuntimeOrigin::root(),
@@ -596,8 +964,8 @@ fn late_audit_failure_slashes_after_the_epoch_already_settled() {
 #[test]
 fn provisional_failure_is_escrowed_then_excluded_from_rewards() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 8, 1_000));
+        fund_backed_reward(7, 10_000);
+        fund_backed_reward(8, 1_000);
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 7, 0, 256, 90, false);
         note_commitment(task, 1, 8, 1, 128, 60, false);
@@ -691,7 +1059,7 @@ fn delayed_selection_also_blocks_early_settlement() {
 #[test]
 fn inconclusive_audit_withholds_all_work_without_slash_or_stats() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         assert_ok!(TaskRegistry::register_worker(
             RuntimeOrigin::signed(7),
             48,
@@ -762,7 +1130,7 @@ fn inconclusive_audit_withholds_all_work_without_slash_or_stats() {
 #[test]
 fn inconclusive_task_is_withheld_but_clean_sibling_still_pays() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         let task_a = create_funded_task(100_000);
         let task_b = create_funded_task(100_000);
         note_commitment(task_a, 1, 7, 0, 256, 90, false);
@@ -833,7 +1201,7 @@ fn inconclusive_with_overflowed_task_index_fails_closed_without_slash() {
 #[test]
 fn failed_untracked_overflow_task_slashes_once_without_orphan_live_state() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         let tasks: Vec<u64> = (0..17).map(|_| create_funded_task(1_000)).collect();
         for (shard, task) in tasks.iter().enumerate() {
             note_commitment(*task, 1, 7, shard as u16, 32, 10, false);
@@ -942,7 +1310,7 @@ fn audit_failure_before_and_after_settlement_does_not_double_slash() {
     // by the flag gate; a second verdict that lands AFTER settlement (when the
     // contribution is already gone) must not slash again.
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 7, 0, 256, 90, false);
 
@@ -993,7 +1361,7 @@ fn overflowed_failed_task_ids_do_not_double_slash_after_settlement() {
     // per-task reward/failure value, but its deliberate persistent overflow
     // marker must still make a late duplicate verdict idempotent.
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         let mut tasks = Vec::new();
         for _ in 0..17 {
             tasks.push(create_funded_task(10_000));
@@ -1124,7 +1492,7 @@ fn late_audit_stats_do_not_poison_a_reopened_epoch() {
 #[test]
 fn slash_escalation_uses_chain_epoch_not_task_epoch() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         set_chain_epoch(5);
         // Task-local epochs 100 then 1 would invert a training-epoch window.
         assert_ok!(Rewards::slash_account(
@@ -1215,7 +1583,7 @@ fn slash_migrates_legacy_history_on_access() {
             &old.encode(),
         );
 
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         assert_ok!(Rewards::slash_account(
             RuntimeOrigin::root(),
             7,
@@ -1256,8 +1624,8 @@ fn legacy_slash_records_do_not_escalate_in_the_genesis_window() {
             &crate::SlashHistory::<Test>::hashed_key_for(7u64),
             &old.encode(),
         );
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 8, 10_000));
+        fund_backed_reward(7, 10_000);
+        fund_backed_reward(8, 10_000);
         assert_ok!(Rewards::slash_account(
             RuntimeOrigin::root(),
             8,
@@ -1280,7 +1648,7 @@ fn legacy_slash_records_do_not_escalate_in_the_genesis_window() {
 #[test]
 fn slash_escalation_resets_after_chain_epoch_window() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         set_chain_epoch(1);
         assert_ok!(Rewards::slash_account(
             RuntimeOrigin::root(),
@@ -1374,7 +1742,7 @@ fn overflow_of_sketch_tasks_marks_contribution_unsettleable() {
     // task's round-finalized gate cannot be verified) — but the honest worker
     // is NOT slashed for overflowing.
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         // 17 distinct V2 tasks in one epoch: 16 tracked + 1 overflowed.
         // Small per-task budget so 17 tasks fit within CREATOR's genesis
         // balance.
@@ -1562,7 +1930,7 @@ fn settlement_reads_round_loss_from_provider() {
 #[test]
 fn sketch_status_is_per_task_and_clean_task_still_settles() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         let task_a = create_funded_task(100_000);
         let task_b = create_funded_task(100_000);
         note_commitment(task_a, 1, 7, 0, 256, 90, true);
@@ -1599,7 +1967,7 @@ fn sketch_status_is_per_task_and_clean_task_still_settles() {
 #[test]
 fn audit_failure_is_per_task_and_clean_sibling_task_still_settles() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         let task_a = create_funded_task(100_000);
         let task_b = create_funded_task(100_000);
         note_commitment(task_a, 1, 7, 0, 256, 90, false);
@@ -1845,8 +2213,8 @@ fn reward_pool_is_capped_by_task_escrow() {
 #[test]
 fn settle_epoch_slashes_failed_audits_and_excludes_rewards() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 8, 1_000));
+        fund_backed_reward(7, 10_000);
+        fund_backed_reward(8, 1_000);
 
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 7, 0, 256, 90, false);
@@ -1876,7 +2244,7 @@ fn settle_epoch_slashes_failed_audits_and_excludes_rewards() {
 #[test]
 fn settle_epoch_requires_v2_sketch_verification_before_reward() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 7, 0, 256, 90, true);
         // The round finalized, but no sketch status was ever reported: the
@@ -1945,9 +2313,9 @@ fn settle_epoch_rewards_v2_verified_sketch_contributor() {
 }
 
 #[test]
-fn settle_epoch_slashes_v2_contribution_when_round_not_finalized() {
+fn settle_epoch_defers_v2_contribution_until_round_is_terminal() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 7, 0, 256, 90, true);
         // The contribution's V2 task is tracked for the epoch.
@@ -1968,28 +2336,108 @@ fn settle_epoch_slashes_v2_contribution_when_round_not_finalized() {
             SketchVerificationStatus::Verified,
         ));
 
+        let pot_before = Rewards::reward_pot_balance();
         assert_ok!(Rewards::settle_epoch_rewards_batch(
             RuntimeOrigin::root(),
             1,
             8,
         ));
 
-        // Treated exactly like a missing sketch verification.
-        assert_eq!(Rewards::slash_count(7), 1);
-        assert_eq!(
-            Rewards::slash_history(7)[0].reason,
-            SlashReason::MissingSketchOpening
-        );
-        assert_eq!(Rewards::reward_balances(7), 9_000);
+        // Missing aggregation finality is infrastructure still in progress,
+        // not evidence of a missing worker opening. Preserve all state for a
+        // later permissionless crank and do not touch stake/rewards.
+        assert_eq!(Rewards::slash_count(7), 0);
+        assert_eq!(Rewards::reward_balances(7), 10_000);
+        assert!(Rewards::epoch_contributions(1, 7).is_some());
+        assert!(!Rewards::settled_epoch(1));
+        assert!(Rewards::has_unsettled_task_rewards(task));
+        assert_eq!(Rewards::reward_pot_balance(), pot_before);
+
+        // Once the same chain fact becomes terminal Finalized, the already
+        // verified sketch can settle normally without a synthetic penalty.
+        mark_round_finalized(task, 1);
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::root(),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::slash_count(7), 0);
+        assert!(Rewards::reward_balances(7) > 10_000);
         assert!(Rewards::epoch_contributions(1, 7).is_none());
         assert_eq!(Rewards::last_settled_epoch(), 1);
+        assert!(!Rewards::has_unsettled_task_rewards(task));
+    });
+}
+
+#[test]
+fn terminal_round_failure_withholds_v2_reward_without_worker_slash() {
+    new_test_ext().execute_with(|| {
+        fund_backed_reward(7, 10_000);
+        let task = create_funded_task(100_000);
+        note_commitment(task, 1, 7, 0, 256, 90, true);
+        let burned_before = Rewards::total_rewards_burned();
+        mark_round_terminal_failure(task, 1);
+        System::set_block_number(1);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8,
+        ));
+
+        assert_eq!(Rewards::slash_count(7), 0);
+        assert!(Rewards::slash_history(7).is_empty());
+        assert_eq!(Rewards::reward_balances(7), 10_000);
+        assert_eq!(Rewards::pending_reward_balances(7), 0);
+        assert!(Rewards::epoch_contributions(1, 7).is_none());
+        assert!(Rewards::task_epoch_settled(task, 1));
+        assert!(Rewards::settled_epoch(1));
+        assert!(!Rewards::has_unsettled_task_rewards(task));
+        assert_eq!(Rewards::epoch_reward_pool(1), 0);
+        assert_eq!(Rewards::total_rewards_burned(), burned_before + 100);
+        assert!(System::events().iter().any(|record| {
+            matches!(
+                record.event,
+                RuntimeEvent::Rewards(crate::Event::AuditContributionWithheld {
+                    task_id,
+                    epoch: 1,
+                    account: 7,
+                }) if task_id == task
+            )
+        }));
+    });
+}
+
+#[test]
+fn terminal_round_failure_withholds_only_its_task_component() {
+    new_test_ext().execute_with(|| {
+        fund_backed_reward(7, 10_000);
+        let failed_task = create_funded_task(100_000);
+        let clean_task = create_funded_task(100_000);
+        note_commitment(failed_task, 1, 7, 0, 256, 90, true);
+        note_commitment(clean_task, 1, 7, 0, 256, 90, false);
+        mark_round_terminal_failure(failed_task, 1);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8,
+        ));
+
+        assert_eq!(Rewards::slash_count(7), 0);
+        assert!(Rewards::reward_balances(7) > 10_000);
+        assert!(Rewards::reward_balances(7) <= 10_100);
+        assert!(Rewards::task_epoch_settled(failed_task, 1));
+        assert!(Rewards::task_epoch_settled(clean_task, 1));
+        assert!(!Rewards::has_unsettled_task_rewards(failed_task));
+        assert!(!Rewards::has_unsettled_task_rewards(clean_task));
     });
 }
 
 #[test]
 fn round_finalized_gate_applies_per_task_and_spares_v1_contributions() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         // Worker 7: V2 contribution on a task whose round never finalizes.
         // Worker 8: plain V1 contribution in the same epoch.
         let v2_task = create_funded_task(100_000);
@@ -2002,22 +2450,22 @@ fn round_finalized_gate_applies_per_task_and_spares_v1_contributions() {
             8,
         ));
 
-        // V2 contributor slashed by the round gate; V1-style contributor
-        // (requires_sketch = false) settles normally.
-        assert_eq!(Rewards::slash_count(7), 1);
-        assert_eq!(
-            Rewards::slash_history(7)[0].reason,
-            SlashReason::MissingSketchOpening
-        );
+        // The pending V2 contributor is deferred without fault attribution;
+        // the V1-style contributor (requires_sketch = false) can still settle
+        // in the same bounded crank.
+        assert_eq!(Rewards::slash_count(7), 0);
+        assert_eq!(Rewards::reward_balances(7), 10_000);
+        assert!(Rewards::epoch_contributions(1, 7).is_some());
         assert_eq!(Rewards::slash_count(8), 0);
         assert!(Rewards::reward_balances(8) > 0);
+        assert!(!Rewards::settled_epoch(1));
     });
 }
 
 #[test]
 fn settle_epoch_slashes_v2_sketch_mismatch() {
     new_test_ext().execute_with(|| {
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 7, 10_000));
+        fund_backed_reward(7, 10_000);
         let task = create_funded_task(100_000);
         note_commitment(task, 1, 7, 0, 256, 90, true);
         mark_round_finalized(task, 1);
@@ -2052,7 +2500,7 @@ fn settle_epoch_slashes_v2_sketch_mismatch() {
 fn settle_epoch_rewards_updates_reputation() {
     new_test_ext().execute_with(|| {
         // Give worker initial reputation.
-        assert_ok!(Rewards::fund_account(RuntimeOrigin::root(), 10, 0));
+        fund_backed_reward(10, 0);
 
         let initial_rep = Rewards::reputation_scores(10);
         assert_eq!(initial_rep, DEFAULT_REPUTATION);
@@ -2299,6 +2747,40 @@ fn settlement_cursor_wrap_does_not_duplicate_entries_below_the_call_limit() {
             assert!(paid > 0 && paid <= 100, "worker was paid more than once");
         }
         assert!(Rewards::settled_epoch(1));
+    });
+}
+
+#[test]
+fn unsettled_task_reward_epoch_count_tracks_first_touch_and_settlement() {
+    new_test_ext().execute_with(|| {
+        let task = create_funded_task(100_000);
+
+        note_commitment(task, 1, 10, 0, 128, 50, false);
+        note_commitment(task, 1, 20, 1, 128, 50, false);
+        assert_eq!(Rewards::unsettled_reward_epochs_by_task(task), 1);
+        assert!(Rewards::has_unsettled_task_rewards(task));
+
+        note_commitment(task, 2, 10, 0, 128, 50, false);
+        assert_eq!(Rewards::unsettled_reward_epochs_by_task(task), 2);
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            1,
+            8,
+        ));
+        assert_eq!(Rewards::unsettled_reward_epochs_by_task(task), 1);
+        assert!(Rewards::has_unsettled_task_rewards(task));
+
+        assert_ok!(Rewards::settle_epoch_rewards_batch(
+            RuntimeOrigin::signed(99),
+            2,
+            8,
+        ));
+        assert_eq!(Rewards::unsettled_reward_epochs_by_task(task), 0);
+        assert!(!Rewards::has_unsettled_task_rewards(task));
+        assert!(!crate::UnsettledRewardEpochsByTask::<Test>::contains_key(
+            task
+        ));
     });
 }
 

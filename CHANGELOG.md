@@ -6,6 +6,90 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL-003 / runtime spec 34: backed reward pot, maturity and claims
+
+- Replaced the burn-and-unredeemable-IOU reward path with a stable Rewards
+  sovereign account derived from `PalletId(*b"fl/rewar")`. A verified
+  contribution now moves the creator's actual `TASK_RESERVE_ID` imbalance
+  directly into that account with `resolve_creating`; only the amount moved
+  reduces `TaskRewardEscrow` and enters `EpochRewardPool`, preserving issuance
+  and preventing an unfunded reward liability.
+- Settlement still waits for terminal audit/challenge state. Each non-zero
+  award now becomes a uniquely indexed `PendingRewards` entry with a
+  one-block maturity delay rather than an immediately credited accounting
+  balance. Permissionless call 10 `mature_rewards(max_items)` advances a
+  bounded FIFO cursor and moves only the unslashed amount to
+  `ClaimableRewards`.
+- Added signed call 11 `claim_rewards(amount)`. It supports partial claims and
+  transactionally transfers real free balance from the sovereign pot to the
+  beneficiary; zero, over-claim and insolvent-pot paths fail without consuming
+  the claim. The Python client exposes settlement, maturity, claim and
+  backed-liability queries plus task completion request/finalize/read helpers,
+  and raises its minimum runtime floor to spec 34.
+- Call index 0 remains occupied but `fund_account` is retired: an authorized
+  Root call returns `LegacyRewardFundingRetired`, while signed callers still
+  fail origin authorization. The pre-spec-34
+  `RewardBalances` storage prefix is frozen as an unbacked legacy ledger and
+  is deliberately excluded from `ClaimableRewards`; legacy IOUs cannot be
+  silently converted into spendable currency.
+- Added `PendingRewardBalances`, lazy `PendingSlashDebt`, `NextRewardId`,
+  `MaturityCursor`, `LastRewardUnlockAt`, `TotalEpochPoolLiability`,
+  `TotalRewardLiability`, `TotalRewardsClaimed`, `TotalRewardsBurned`, and
+  epoch-local `BackedEpochRewardPool`.
+  Reward and epoch-pool liabilities are checked against the pot free balance.
+  Settlement also requires exact equality between each `EpochRewardPool` and
+  its spec-34 backing, so a historical unbacked pool cannot borrow currency
+  deposited for another epoch or newly mixed into the same epoch; mismatch is
+  `EpochRewardPoolBackingMismatch`.
+  New lifecycle events cover pending, maturity, claims, backed slashes and
+  burned epoch residue; new errors cover the retired funding call, invalid
+  maturity/claim input, id overflow and insolvency.
+- Reward slashing now reduces effective pending/claimable liability and burns
+  the same actual amount from the pot. `PendingSlashDebt` prevents a slashed
+  gross queue entry from reappearing when it matures. Any unallocated
+  `EpochRewardPool` residue is likewise explicitly slashed/burned rather than
+  disappearing from only the liability side.
+- Because a creator's tasks share `TASK_RESERVE_ID`, new
+  `CreatorRewardEscrowTotal` tracks their aggregate ledger. Draw and completion
+  require it to equal the creator's named reserve, preventing a corrupt task
+  ledger from taking or refunding a sibling task's backing.
+- Task completion is now two-phase. Creator/Root call 18
+  `request_task_completion` snapshots the task epoch, closes new commitment
+  admission immediately, and starts a 1,400-block cooldown. The request is
+  transactional with `TaskCompletionObserver`: Aggregation freezes the bounded
+  committed/live shard frontier in new `CompletionDrainPendingShards` and
+  `CompletionDrainStatus` storage; snapshot failure rolls back the request.
+  The snapshot unions admitted shards into `EpochActiveShards` without
+  deleting carry-forward siblings, preventing partial multi-shard barrier
+  finality. A carry-only sibling is not pending and gains no shutdown round
+  right; if the admitted frontier drains without the complete barrier, the
+  cached terminal failure makes Rewards withhold without worker fault.
+  FlPow's new `VerifiedV2CommitmentShards` compact index supplies the bounded
+  shard set, while `PendingSelectionsByTask`, Rewards'
+  `UnsettledRewardEpochsByTask`, and the Aggregation cache provide task-local
+  completion state. Missing compact-index state falls back to authoritative
+  commitments, while a live request missing its Aggregation snapshot fails
+  closed as undrained. The request weight is parameterized by
+  `MaxAssignmentsPerTask` and includes the observer scan. Existing
+  call 4 becomes a permissionless signed/Root finalizer after both that
+  cooldown and the runtime aggregation+audit+reward drain proof pass. Task-local
+  FlPow/Rewards counters and the Aggregation cache avoid repeatedly decoding
+  proof-bearing commitments. Finalization cleans the cache, transactionally
+  refunds still-undrawn escrow to the stored creator (never the finalizer),
+  emits `TaskRewardRefunded`, and returns `EscrowInvariantViolated` without
+  cleanup on a reserve/ledger mismatch.
+- Runtime `spec_version` is 34 and `FL_PROTOCOL_VERSION` remains 3 because no
+  protobuf, receipt, proof or signature domain changed. This is a testnet-reset
+  boundary with no migration for legacy reward IOUs, creator aggregate
+  ledgers, `TaskCompletionRequests`, `CompletionDrainStatus`,
+  `CompletionDrainPendingShards`, `VerifiedV2CommitmentShards`,
+  `PendingSelectionsByTask`, `UnsettledRewardEpochsByTask`, or in-flight reward
+  state. An accidental live upgrade fails closed on non-zero legacy epoch
+  pools or a completion request without its snapshot; neither condition is
+  made drainable by new funding. Spec-33 and spec-34 reward clients/operators
+  must not be mixed.
+  See ADR 0035 and `docs/COMPAT.md`.
+
 ### FL protocol 3 / runtime spec 33: authenticated audit-reveal lifecycle
 
 - Audit-reveal files use the finite, tagged

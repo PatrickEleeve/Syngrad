@@ -68,10 +68,11 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         // Reads: task, assignments, params, worker record, dedup key,
         // difficulty, DP budget limit and worker/task DP spend.
         // Writes: pending audits, audit selections and both reward-escrow
-        // counters, verified commitments, dedup key, epoch range and DP spend.
-        // Plus the NIZK verification ref_time and proof size.
+        // counters, the task-level completion counter, verified commitments,
+        // the lightweight V2 shard index, dedup key, epoch range and DP
+        // spend. Plus the NIZK verification ref_time and proof size.
         T::DbWeight::get()
-            .reads_writes(10, 8)
+            .reads_writes(12, 10)
             .saturating_add(Weight::from_parts(NIZK_VERIFY_REF_TIME, SUBMIT_PROOF_SIZE))
     }
 
@@ -205,13 +206,18 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         let n = entries as u64;
         // Reads PendingAudits once, then for every old commitment may inspect
         // base deadline, provisional verdict and open challenge before the
-        // bounded commitment vector is rewritten.
+        // bounded commitment vector is rewritten. Rebuilding the lightweight
+        // V2 presence index may write one small key for every distinct epoch
+        // represented by the bounded input (worst case: `entries`).
         T::DbWeight::get()
-            .reads_writes(2u64.saturating_add(n.saturating_mul(3)), 1)
+            .reads_writes(
+                2u64.saturating_add(n.saturating_mul(3)),
+                1u64.saturating_add(n),
+            )
             .saturating_add(Weight::from_parts(
-                20_000_000u64.saturating_add(n.saturating_mul(100_000)),
+                20_000_000u64.saturating_add(n.saturating_mul(150_000)),
                 4u64.saturating_mul(1024)
-                    .saturating_add(n.saturating_mul(256)),
+                    .saturating_add(n.saturating_mul(320)),
             ))
     }
 
@@ -226,15 +232,16 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     fn on_initialize(selections: u32) -> Weight {
         let n = selections as u64;
         // Takes the per-block selection list and, per selection, derives audit
-        // entropy, releases the delayed-selection counter and may push a
-        // pending audit plus its unresolved-audit counter. Selected work also
-        // snapshots policy, reads the bounded verifier pool/fallback and may
-        // write a committee, beacon and deadline. Charge every item as that
-        // worst case; the hook cannot know the draw result before execution.
+        // entropy, releases both delayed-selection counters (task and
+        // epoch/worker) and may push a pending audit plus its unresolved-audit
+        // counter. Selected work also snapshots policy, reads the bounded
+        // verifier pool/fallback and may write a committee, beacon and
+        // deadline. Charge every item as that worst case; the hook cannot know
+        // the draw result before execution.
         T::DbWeight::get()
             .reads_writes(
-                n.saturating_mul(12).saturating_add(2),
-                n.saturating_mul(9).saturating_add(1),
+                n.saturating_mul(13).saturating_add(2),
+                n.saturating_mul(10).saturating_add(1),
             )
             .saturating_add(Weight::from_parts(
                 n.saturating_mul(100_000_000),
@@ -312,9 +319,9 @@ impl WeightInfo for () {
     }
     fn prune_verified_commitments(entries: u32) -> Weight {
         Weight::from_parts(
-            20_000_000u64.saturating_add((entries as u64).saturating_mul(100_000)),
+            20_000_000u64.saturating_add((entries as u64).saturating_mul(150_000)),
             4u64.saturating_mul(1024)
-                .saturating_add((entries as u64).saturating_mul(256)),
+                .saturating_add((entries as u64).saturating_mul(320)),
         )
     }
     fn prune_audit_results(_entries: u32) -> Weight {

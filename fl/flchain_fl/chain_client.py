@@ -16,6 +16,14 @@ PUBLIC_DEV_KEY_URIS = frozenset(
     {"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"}
 )
 
+# AccountId32 encoding of `PalletId(*b"fl/rewar").into_account_truncating()`:
+# `TypeId("modl") || SCALE(PalletId) || SCALE(()) || trailing zeroes`.
+# The protocol manifest and a dedicated test lock this public account identity
+# to the runtime source so monitoring cannot silently query the wrong pot.
+REWARD_POT_ACCOUNT_ID_HEX = "0x" + (
+    b"modl" + b"fl/rewar" + bytes(20)
+).hex()
+
 
 def _commitment_is_verified(
     commitments: list[Any],
@@ -1093,12 +1101,12 @@ class SubstrateRPCClient:
         # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
         self._check_runtime_capability()
 
-    #: Oldest runtime spec_version this client supports. Spec 33 introduces
-    #: FL protocol v3's authenticated audit-reveal envelope and the
-    #: permissionless settled-vote pruning call used by the production
-    #: operator. Running this client against an older runtime would otherwise
-    #: fail late or silently retain protocol state indefinitely.
-    MIN_SUPPORTED_SPEC_VERSION = 33
+    #: Oldest runtime spec_version this client supports. Spec 34 replaces the
+    #: burned-escrow IOU ledger with a sovereign reward pot plus pending,
+    #: maturity and signed-claim calls. Reading the legacy RewardBalances key
+    #: against an older runtime would otherwise misreport an unbacked number as
+    #: spendable rewards.
+    MIN_SUPPORTED_SPEC_VERSION = 34
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(
@@ -1303,6 +1311,52 @@ class SubstrateRPCClient:
             call_params={"epoch": epoch, "max_tasks": 8},
         )
         return self._submit_call(call, keypair=self._signer)
+
+    def request_task_completion(self, task_id: int) -> str:
+        """Announce the creator-authorized, two-phase shutdown of a task.
+
+        The request immediately closes commitment admission and snapshots the
+        task epoch to drain.  The runtime enforces the cooldown and does not
+        refund escrow until aggregation, audit, and reward work is empty.
+        """
+        call = self._substrate.compose_call(
+            call_module="TaskRegistry",
+            call_function="request_task_completion",
+            call_params={"task_id": int(task_id)},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def complete_task(self, task_id: int) -> str:
+        """Permissionlessly finalize a requested task once every guard passes."""
+        call = self._substrate.compose_call(
+            call_module="TaskRegistry",
+            call_function="complete_task",
+            call_params={"task_id": int(task_id)},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def get_task_completion_request(self, task_id: int) -> dict[str, int] | None:
+        """Return the task's shutdown snapshot, or ``None`` if still open."""
+        result = self._query_value(
+            "TaskRegistry", "TaskCompletionRequests", [int(task_id)]
+        )
+        if result is None:
+            return None
+        if not isinstance(result, dict):
+            raise ConnectionError(
+                "TaskRegistry.TaskCompletionRequests returned an unexpected "
+                "non-object value"
+            )
+        try:
+            return {
+                "requested_at": int(_mapping_get(result, "requested_at")),
+                "complete_after": int(_mapping_get(result, "complete_after")),
+                "drain_epoch": int(_mapping_get(result, "drain_epoch")),
+            }
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConnectionError(
+                "TaskRegistry.TaskCompletionRequests returned malformed data"
+            ) from exc
 
     def set_public_params(
         self,
@@ -2847,6 +2901,35 @@ class SubstrateRPCClient:
         )
         return self._submit_call(call, keypair=self._signer)
 
+    def mature_rewards(self, max_items: int = 32) -> str:
+        """Move a bounded FIFO prefix of due rewards into claimable balances.
+
+        This is a permissionless maintenance crank.  Callers should inspect
+        ``MaturityCursor``, ``NextRewardId`` and the pending item at the cursor
+        before submitting it; otherwise an early/no-op call still pays a fee.
+        """
+        max_items = int(max_items)
+        if not 1 <= max_items <= 0xFFFF_FFFF:
+            raise ValueError("max_items must be between 1 and u32::MAX")
+        call = self._substrate.compose_call(
+            call_module="Rewards",
+            call_function="mature_rewards",
+            call_params={"max_items": max_items},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
+    def claim_rewards(self, amount: int) -> str:
+        """Claim ``amount`` from the caller's claimable reward balance."""
+        amount = int(amount)
+        if not 1 <= amount <= ((1 << 128) - 1):
+            raise ValueError("amount must be between 1 and u128::MAX")
+        call = self._substrate.compose_call(
+            call_module="Rewards",
+            call_function="claim_rewards",
+            call_params={"amount": amount},
+        )
+        return self._submit_call(call, keypair=self._signer)
+
     def is_epoch_settled(self, epoch: int) -> bool:
         """True when the rewards pallet has marked ``epoch`` fully settled.
 
@@ -3115,13 +3198,85 @@ class SubstrateRPCClient:
         )
         return dict(result) if result is not None else None
 
-    def get_reward_balance(self, worker_id: str) -> int:
+    def get_claimable_reward_balance(self, worker_id: str | None = None) -> int:
+        """Reward units immediately claimable by ``worker_id`` (or the signer)."""
         result = self._query_value(
             "Rewards",
-            "RewardBalances",
+            "ClaimableRewards",
             [self._resolve_account_id(worker_id)],
         )
         return int(result or 0)
+
+    def get_pending_reward_balance(self, worker_id: str | None = None) -> int:
+        """Reward units waiting behind the on-chain maturity boundary."""
+        result = self._query_value(
+            "Rewards",
+            "PendingRewardBalances",
+            [self._resolve_account_id(worker_id)],
+        )
+        return int(result or 0)
+
+    def get_reward_balance(self, worker_id: str | None = None) -> int:
+        """Compatibility alias for :meth:`get_claimable_reward_balance`.
+
+        Before runtime spec 34 this represented an internal reward ledger.
+        It now deliberately excludes pending rewards so callers never display
+        funds that cannot yet be claimed as available.
+        """
+        return self.get_claimable_reward_balance(worker_id)
+
+    def get_reward_maturity_cursor(self) -> int:
+        """ID of the next FIFO reward entry considered by the maturity crank."""
+        return int(self._query_value("Rewards", "MaturityCursor") or 0)
+
+    def get_next_reward_id(self) -> int:
+        """Exclusive upper bound of allocated pending reward IDs."""
+        return int(self._query_value("Rewards", "NextRewardId") or 0)
+
+    def get_pending_reward(self, reward_id: int) -> dict[str, Any] | None:
+        """Return one pending FIFO entry, or ``None`` for a consumed hole."""
+        reward_id = int(reward_id)
+        if not 0 <= reward_id <= 0xFFFF_FFFF_FFFF_FFFF:
+            raise ValueError("reward_id must be between 0 and u64::MAX")
+        result = self._query_value("Rewards", "PendingRewards", [reward_id])
+        if result is None:
+            return None
+        if not isinstance(result, dict):
+            raise ConnectionError(
+                "Rewards.PendingRewards returned an unexpected non-object value"
+            )
+        return dict(result)
+
+    def get_reward_liabilities(self) -> dict[str, int]:
+        """Return the two backed liability classes and their exact sum."""
+        epoch_pool = int(
+            self._query_value("Rewards", "TotalEpochPoolLiability") or 0
+        )
+        reward = int(self._query_value("Rewards", "TotalRewardLiability") or 0)
+        return {
+            "epoch_pool": epoch_pool,
+            "pending_and_claimable": reward,
+            "total": epoch_pool + reward,
+        }
+
+    def get_reward_pot_balance(self) -> int:
+        """Free balance of the spec-34 Rewards sovereign account."""
+        account = self._query_value(
+            "System", "Account", [REWARD_POT_ACCOUNT_ID_HEX]
+        ) or {}
+        if not isinstance(account, dict):
+            raise ConnectionError("System.Account returned a non-object reward pot")
+        data = account.get("data") or account.get("Data") or {}
+        if not isinstance(data, dict):
+            raise ConnectionError("reward pot System.Account.data is not an object")
+        return int(data.get("free", data.get("Free", 0)) or 0)
+
+    def get_reward_accounting_totals(self) -> dict[str, int]:
+        """Cumulative on-chain claim and explicit reward-burn counters."""
+        return {
+            "claimed": int(self._query_value("Rewards", "TotalRewardsClaimed") or 0),
+            "burned": int(self._query_value("Rewards", "TotalRewardsBurned") or 0),
+        }
 
     def get_reputation(self, worker_id: str) -> int:
         result = self._query_value(

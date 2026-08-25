@@ -72,6 +72,12 @@ AUDIT_COMMITTEE_RETRY_BLOCKS = int(
 SETTLE_BATCHES_PER_TICK = int(
     os.getenv("OPERATOR_SETTLE_BATCHES_PER_TICK", "2")
 )
+MATURE_BATCHES_PER_TICK = int(
+    os.getenv("OPERATOR_MATURE_BATCHES_PER_TICK", "2")
+)
+MATURE_ITEMS_PER_BATCH = int(
+    os.getenv("OPERATOR_MATURE_ITEMS_PER_BATCH", "32")
+)
 AUDIT_CLEANUP_STATE = os.getenv(
     "OPERATOR_AUDIT_CLEANUP_STATE",
     "/var/lib/flchain-ops/audit-reveal-cleanup.json" if REVEAL_DIRECTORY else "",
@@ -725,11 +731,95 @@ def discover_settlement_frontier(
     return cursor
 
 
+class RewardMaturityCrank:
+    """Bounded, state-aware driver for the permissionless maturity call.
+
+    A signed no-op still costs a fee.  The driver therefore submits only when
+    the FIFO cursor points at a due entry (or a consumed hole that the runtime
+    must skip).  If a successful extrinsic does not advance the cursor, that
+    exact cursor/next/pending frontier is quarantined across ticks until chain
+    state changes, preventing an operator from paying for the same no-op
+    forever.
+    """
+
+    def __init__(self, chain, *, max_batches: int, max_items: int) -> None:
+        if int(max_batches) < 1:
+            raise ValueError("max_batches must be >= 1")
+        if int(max_items) < 1:
+            raise ValueError("max_items must be >= 1")
+        self.chain = chain
+        self.max_batches = int(max_batches)
+        self.max_items = int(max_items)
+        self._stalled_frontier: tuple[int, int, str] | None = None
+
+    def _frontier(self) -> tuple[int, int, dict | None]:
+        cursor = int(self.chain.get_reward_maturity_cursor())
+        next_reward_id = int(self.chain.get_next_reward_id())
+        pending = (
+            self.chain.get_pending_reward(cursor)
+            if cursor < next_reward_id
+            else None
+        )
+        return cursor, next_reward_id, pending
+
+    @staticmethod
+    def _fingerprint(
+        frontier: tuple[int, int, dict | None],
+    ) -> tuple[int, int, str]:
+        cursor, next_reward_id, pending = frontier
+        return (
+            cursor,
+            next_reward_id,
+            json.dumps(pending, sort_keys=True, separators=(",", ":"), default=str),
+        )
+
+    def _is_due(self, frontier: tuple[int, int, dict | None]) -> bool:
+        cursor, next_reward_id, pending = frontier
+        if cursor >= next_reward_id:
+            return False
+        # A hole can arise after an entry has already been consumed; the
+        # runtime crank is responsible for advancing across it.
+        if pending is None:
+            return True
+        unlock_at = pending.get("unlock_at", pending.get("unlockAt"))
+        if unlock_at is None:
+            raise RuntimeError(
+                "Rewards.PendingRewards cursor entry is missing unlock_at"
+            )
+        return int(self.chain.get_block_number()) >= int(unlock_at)
+
+    def run_once(self) -> int:
+        """Submit at most ``max_batches`` due cranks; return calls submitted."""
+        submitted = 0
+        for _ in range(self.max_batches):
+            frontier = self._frontier()
+            fingerprint = self._fingerprint(frontier)
+            if fingerprint == self._stalled_frontier:
+                break
+            if not self._is_due(frontier):
+                self._stalled_frontier = None
+                break
+
+            before_cursor = frontier[0]
+            self.chain.mature_rewards(max_items=self.max_items)
+            submitted += 1
+            after = self._frontier()
+            if after[0] <= before_cursor:
+                self._stalled_frontier = self._fingerprint(after)
+                break
+            self._stalled_frontier = None
+        return submitted
+
+
 def main() -> None:
     if AUDIT_COMMITTEE_RETRY_BLOCKS < 1:
         raise RuntimeError("AUDIT_COMMITTEE_RETRY_BLOCKS must be >= 1")
     if SETTLE_BATCHES_PER_TICK < 1:
         raise RuntimeError("OPERATOR_SETTLE_BATCHES_PER_TICK must be >= 1")
+    if MATURE_BATCHES_PER_TICK < 1:
+        raise RuntimeError("OPERATOR_MATURE_BATCHES_PER_TICK must be >= 1")
+    if MATURE_ITEMS_PER_BATCH < 1:
+        raise RuntimeError("OPERATOR_MATURE_ITEMS_PER_BATCH must be >= 1")
     validate_audit_transport_config(
         deployment_mode=DEPLOYMENT_MODE,
         reveal_directory=REVEAL_DIRECTORY,
@@ -740,6 +830,11 @@ def main() -> None:
     )
     chain = _build_chain_with_retry()
     driver = SettlementDriver(chain)
+    maturity_crank = RewardMaturityCrank(
+        chain,
+        max_batches=MATURE_BATCHES_PER_TICK,
+        max_items=MATURE_ITEMS_PER_BATCH,
+    )
     reveal_store = (
         AuditRevealStore(REVEAL_DIRECTORY)
         if REVEAL_DIRECTORY and (RESOLVE_AUDITS or AUDIT_CLEANUP_STATE)
@@ -913,6 +1008,21 @@ def main() -> None:
             except Exception:
                 traceback.print_exc()
 
+            # 1b. Mature only a due FIFO prefix.  This is deliberately a
+            # separate bounded crank from epoch settlement: settled rewards
+            # cross a post-settlement block boundary before becoming
+            # claimable, and a premature signed call would waste a fee.
+            try:
+                matured_batches = maturity_crank.run_once()
+                if matured_batches:
+                    print(
+                        "reward maturity: submitted "
+                        f"{matured_batches} bounded batch(es)",
+                        flush=True,
+                    )
+            except Exception:
+                traceback.print_exc()
+
             # 2. Record contributions + settle every fully-elapsed epoch.
             current = chain.get_task_epoch(TASK_ID)
             pending_epochs = {
@@ -957,6 +1067,11 @@ def main() -> None:
             try:
                 chain = build_chain()
                 driver = SettlementDriver(chain)
+                maturity_crank = RewardMaturityCrank(
+                    chain,
+                    max_batches=MATURE_BATCHES_PER_TICK,
+                    max_items=MATURE_ITEMS_PER_BATCH,
+                )
                 print("rpc client reconnected", flush=True)
             except Exception:
                 traceback.print_exc()

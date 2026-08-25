@@ -99,6 +99,23 @@ pub trait V2CommitmentProvider<AccountId> {
         task_id: flchain_task_registry::TaskId,
         epoch: u32,
     ) -> sp_std::vec::Vec<V2CommitmentInfo<AccountId>>;
+
+    /// Unique shard ids that have at least one verified V2 commitment in the
+    /// epoch. Runtime adapters should override this with a lightweight
+    /// presence index; the default preserves source compatibility by deriving
+    /// the set from the full commitment records.
+    fn verified_v2_commitment_shards(
+        task_id: flchain_task_registry::TaskId,
+        epoch: u32,
+    ) -> sp_std::vec::Vec<ShardIndex> {
+        let mut shards = sp_std::vec::Vec::new();
+        for info in Self::verified_v2_commitments(task_id, epoch) {
+            if !shards.contains(&info.shard_index) {
+                shards.push(info.shard_index);
+            }
+        }
+        shards
+    }
 }
 
 impl<AccountId> V2CommitmentProvider<AccountId> for () {
@@ -106,6 +123,13 @@ impl<AccountId> V2CommitmentProvider<AccountId> for () {
         _task_id: flchain_task_registry::TaskId,
         _epoch: u32,
     ) -> sp_std::vec::Vec<V2CommitmentInfo<AccountId>> {
+        sp_std::vec::Vec::new()
+    }
+
+    fn verified_v2_commitment_shards(
+        _task_id: flchain_task_registry::TaskId,
+        _epoch: u32,
+    ) -> sp_std::vec::Vec<ShardIndex> {
         sp_std::vec::Vec::new()
     }
 }
@@ -551,6 +575,35 @@ pub mod pallet {
         Blake2_128Concat,
         u32,
         BoundedVec<(ShardIndex, RoundId), T::MaxTaskShards>,
+        ValueQuery,
+    >;
+
+    /// Snapshotted task-completion drain status:
+    /// `(drain_epoch, had_verified_commitments, terminal_failure)`.
+    ///
+    /// Written transactionally by [`Pallet::begin_completion_drain`] from
+    /// task-registry's completion-request observer. Together with
+    /// [`CompletionDrainPendingShards`] it makes the completion and rewards
+    /// guards O(1) instead of re-decoding proof-bearing commitments for every
+    /// recipient. A live request with no matching status fails closed:
+    /// completion remains blocked and rewards cannot infer terminal failure.
+    #[pallet::storage]
+    #[pallet::getter(fn completion_drain_status)]
+    pub type CompletionDrainStatus<T: Config> =
+        StorageMap<_, Blake2_128Concat, TaskId, (u32, bool, bool), OptionQuery>;
+
+    /// Shards whose pre-request aggregation work is not yet terminal in the
+    /// snapshotted drain epoch. The key is removed on task completion; an
+    /// empty stored vector while the request is live means aggregation is
+    /// drained. Capacity and every request-time scan are bounded by
+    /// `MaxTaskShards`.
+    #[pallet::storage]
+    #[pallet::getter(fn completion_drain_pending_shards)]
+    pub type CompletionDrainPendingShards<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        TaskId,
+        BoundedVec<ShardIndex, T::MaxTaskShards>,
         ValueQuery,
     >;
 
@@ -1133,6 +1186,9 @@ pub mod pallet {
         /// sibling shard, so its next round cannot open yet. Transient —
         /// the crank succeeds once the barrier completes.
         EpochBarrierPending,
+        /// The task is closing and this opening would not drain an already
+        /// verified contribution or retry its current live round.
+        TaskCompletionPending,
     }
 
     #[pallet::call]
@@ -2830,6 +2886,227 @@ pub mod pallet {
             FinalizedEpochRounds::<T>::contains_key(task_id, epoch)
         }
 
+        /// Transactional hook for task-registry's completion request.
+        /// Snapshots the finite set of shards admitted before the request,
+        /// freezes committed shards into the epoch barrier, and caches the
+        /// pending/terminal state used by completion and reward guards.
+        pub fn begin_completion_drain(task_id: TaskId, drain_epoch: u32) -> DispatchResult {
+            let request = flchain_task_registry::Pallet::<T>::task_completion_request(task_id)
+                .ok_or(Error::<T>::TaskCompletionPending)?;
+            ensure!(
+                request.drain_epoch == drain_epoch,
+                Error::<T>::TaskCompletionPending
+            );
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(task.epoch == drain_epoch, Error::<T>::TaskCompletionPending);
+            ensure!(
+                u32::from(task.model.num_shards) <= T::MaxTaskShards::get(),
+                Error::<T>::TooManyActiveShards
+            );
+
+            let committed_shards =
+                T::CommitmentSource::verified_v2_commitment_shards(task_id, drain_epoch);
+            let mut candidates: BoundedVec<ShardIndex, T::MaxTaskShards> = Default::default();
+            for shard_index in committed_shards.iter().copied() {
+                ensure!(
+                    u32::from(shard_index) < u32::from(task.model.num_shards),
+                    Error::<T>::UnknownShard
+                );
+                if !candidates.contains(&shard_index) {
+                    candidates
+                        .try_push(shard_index)
+                        .map_err(|_| Error::<T>::TooManyActiveShards)?;
+                }
+            }
+            // Empty rounds opened before the request are admitted work too,
+            // even though they have no verified contribution yet.
+            for shard_index in 0..task.model.num_shards {
+                if Rounds::<T>::get(task_id, shard_index).is_some_and(|state| state.phase.is_live())
+                    && !candidates.contains(&shard_index)
+                {
+                    candidates
+                        .try_push(shard_index)
+                        .map_err(|_| Error::<T>::TooManyActiveShards)?;
+                }
+            }
+
+            // Freeze before any shard can finalize against the pre-request
+            // active set. The task-registry call invokes this hook inside the
+            // same storage transaction that publishes the request.
+            EpochActiveShards::<T>::try_mutate(task_id, drain_epoch, |active| -> DispatchResult {
+                // Carry-forward shards are part of the protocol's epoch
+                // barrier and MUST remain: deleting an uncommitted sibling
+                // here would let a creator request shutdown and make one
+                // committed shard advance a multi-shard epoch alone. They do
+                // not enter the drain frontier unless they also have admitted
+                // commitment/live work; an incomplete carried barrier becomes
+                // terminal failure (Rewards abstains) once that frontier is
+                // empty.
+                for shard_index in candidates.iter().copied() {
+                    if !active.contains(&shard_index) {
+                        active
+                            .try_push(shard_index)
+                            .map_err(|_| Error::<T>::TooManyActiveShards)?;
+                    }
+                }
+                Ok(())
+            })?;
+
+            let mut pending: BoundedVec<ShardIndex, T::MaxTaskShards> = Default::default();
+            for shard_index in candidates.iter().copied() {
+                if !Self::round_is_terminal_for_epoch(task_id, shard_index, drain_epoch) {
+                    pending
+                        .try_push(shard_index)
+                        .map_err(|_| Error::<T>::TooManyActiveShards)?;
+                }
+            }
+            let had_verified_commitments = !committed_shards.is_empty();
+            let terminal_failure = had_verified_commitments
+                && pending.is_empty()
+                && !Self::is_epoch_round_finalized(task_id, drain_epoch);
+            CompletionDrainPendingShards::<T>::insert(task_id, pending);
+            CompletionDrainStatus::<T>::insert(
+                task_id,
+                (drain_epoch, had_verified_commitments, terminal_failure),
+            );
+            Ok(())
+        }
+
+        /// Cleanup hook invoked immediately before task-registry removes a
+        /// completed task's request. Ephemeral drain/barrier state is no
+        /// longer actionable after the task becomes `Completed`.
+        pub fn finish_completion_drain(task_id: TaskId, drain_epoch: u32) {
+            if CompletionDrainStatus::<T>::get(task_id)
+                .is_none_or(|(epoch, _, _)| epoch != drain_epoch)
+            {
+                return;
+            }
+            CompletionDrainStatus::<T>::remove(task_id);
+            CompletionDrainPendingShards::<T>::remove(task_id);
+            EpochActiveShards::<T>::remove(task_id, drain_epoch);
+            EpochShardProgress::<T>::remove(task_id, drain_epoch);
+
+            // Successful finalization may have advanced the task before the
+            // completion cooldown elapsed and seeded an otherwise-unused next
+            // epoch barrier. Reclaim that ephemeral carry as well.
+            if let Some(current_epoch) = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .map(|task| task.epoch)
+                .filter(|epoch| *epoch != drain_epoch)
+            {
+                EpochActiveShards::<T>::remove(task_id, current_epoch);
+                EpochShardProgress::<T>::remove(task_id, current_epoch);
+            }
+        }
+
+        /// Remove a shard from the cached drain frontier once it reaches a
+        /// terminal outcome strictly attributed to the snapshotted epoch.
+        /// Called after the barrier update on successful finalization so the
+        /// cached terminal-failure bit observes the final barrier result.
+        fn note_completion_shard_terminal(task_id: TaskId, epoch: u32, shard_index: ShardIndex) {
+            let Some((drain_epoch, had_verified_commitments, _)) =
+                CompletionDrainStatus::<T>::get(task_id)
+            else {
+                return;
+            };
+            if drain_epoch != epoch
+                || !Self::round_is_terminal_for_epoch(task_id, shard_index, epoch)
+            {
+                return;
+            }
+            let drained = CompletionDrainPendingShards::<T>::mutate(task_id, |pending| {
+                pending.retain(|shard| *shard != shard_index);
+                pending.is_empty()
+            });
+            let terminal_failure = drained
+                && had_verified_commitments
+                && !Self::is_epoch_round_finalized(task_id, epoch);
+            CompletionDrainStatus::<T>::insert(
+                task_id,
+                (drain_epoch, had_verified_commitments, terminal_failure),
+            );
+        }
+
+        /// Whether aggregation still has bounded, actionable work admitted
+        /// before a task's completion request.
+        ///
+        /// The scan is bounded by `MaxTaskShards`. A live round always counts
+        /// as work, including an empty round opened before the request. For
+        /// each shard with an already verified contribution in `drain_epoch`,
+        /// work remains until that shard has a terminal outcome explicitly
+        /// attributed to the same epoch. A `Closed` outcome is drained work
+        /// (and a terminal aggregation failure), not permission to start an
+        /// unbounded sequence of replacement rounds.
+        pub fn has_completion_work(task_id: TaskId, drain_epoch: u32) -> bool {
+            let Some(request) =
+                flchain_task_registry::Pallet::<T>::task_completion_request(task_id)
+            else {
+                return true;
+            };
+            if request.drain_epoch != drain_epoch {
+                return true;
+            }
+            if Self::is_epoch_round_finalized(task_id, drain_epoch) {
+                return false;
+            }
+            if let Some((snapshotted_epoch, _, _)) = CompletionDrainStatus::<T>::get(task_id) {
+                if snapshotted_epoch != drain_epoch {
+                    return true;
+                }
+                return CompletionDrainPendingShards::<T>::decode_len(task_id).unwrap_or_default()
+                    > 0;
+            }
+
+            // A live request without its transactional observer snapshot is
+            // corrupt/unmigrated state. Never infer "drained" by rescanning:
+            // completion must fail closed until governance migrates or the
+            // testnet is reset.
+            true
+        }
+
+        fn round_is_terminal_for_epoch(
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            epoch: u32,
+        ) -> bool {
+            let Some(state) = Rounds::<T>::get(task_id, shard_index) else {
+                return false;
+            };
+            RoundOutcomes::<T>::get((task_id, shard_index, state.round_id)).is_some_and(|outcome| {
+                outcome.task_epoch == Some(epoch) && outcome.phase.is_terminal()
+            })
+        }
+
+        /// True once a CLOSING epoch with verified contributions has no live
+        /// drain work left but failed to complete its all-shards finalization
+        /// barrier. A normal `Closed` round is not epoch-terminal because the
+        /// interval cadence may still open a successor in the same task
+        /// epoch; only a completion request seals that cadence. Rewards uses
+        /// this distinction to abstain instead of treating
+        /// infrastructure/aggregator failure as worker fault.
+        pub fn is_epoch_round_terminal_failure(task_id: TaskId, epoch: u32) -> bool {
+            let Some(request) =
+                flchain_task_registry::Pallet::<T>::task_completion_request(task_id)
+            else {
+                return false;
+            };
+            if request.drain_epoch != epoch {
+                return false;
+            }
+            if Self::is_epoch_round_finalized(task_id, epoch) {
+                return false;
+            }
+            if let Some((snapshotted_epoch, _, terminal_failure)) =
+                CompletionDrainStatus::<T>::get(task_id)
+            {
+                return snapshotted_epoch == epoch && terminal_failure;
+            }
+
+            // Missing snapshot is unknown, never terminal failure: rewards
+            // must defer rather than burn/abstain on unverifiable state.
+            false
+        }
+
         /// Aggregate committee-median loss delta (milli-units) of training
         /// epoch `epoch`: the SATURATING SUM of every finalized shard
         /// round's committee median for that epoch (per-shard rounds
@@ -3052,6 +3329,15 @@ pub mod pallet {
             let task_epoch =
                 flchain_task_registry::Pallet::<T>::tasks(task_id).map(|task| task.epoch);
 
+            // A completion request may arrive after this round was opened.
+            // Freeze every sibling shard that already had a verified
+            // contribution before applying any finalization side effect, so
+            // the first live shard cannot satisfy a stale one-shard barrier
+            // and strand unopened work in the snapshotted epoch.
+            if let Some(epoch) = task_epoch {
+                Self::freeze_completion_drain_shards(task_id, epoch)?;
+            }
+
             // Rewards latch is written only here, on Finalized, for the
             // CURRENT attempt's frozen participant set. `fail_attempt` and the
             // retry path clear `RoundParticipants`, so workers dropped by a
@@ -3160,6 +3446,10 @@ pub mod pallet {
                 }
             }
 
+            if let Some(epoch) = task_epoch {
+                Self::note_completion_shard_terminal(task_id, epoch, shard_index);
+            }
+
             Self::deposit_event(Event::RoundFinalized {
                 task_id,
                 shard_index,
@@ -3226,12 +3516,17 @@ pub mod pallet {
                 (shard_index as u32) < task.model.num_shards as u32,
                 Error::<T>::UnknownShard
             );
+            Self::ensure_completion_round_may_open(&task, task_id, shard_index, round_id, attempt)?;
             let leader = Self::round_leader(task_id, shard_index, round_id, attempt)
                 .ok_or(Error::<T>::NoAggregators)?;
             // Epoch barrier registration (spec 21; keyed by (task, epoch)
             // since spec 23 — a round always accounts to the epoch it opens
             // in, never to whatever epoch happens to be current when it
-            // finalizes).
+            // finalizes). During completion, freeze the FULL set of shards
+            // that already have verified contributions before opening the
+            // first drain round. The same freeze is repeated at finalization
+            // because the request may have arrived after this round opened.
+            Self::freeze_completion_drain_shards(task_id, task.epoch)?;
             EpochActiveShards::<T>::try_mutate(task_id, task.epoch, |active| -> DispatchResult {
                 if !active.contains(&shard_index) {
                     active
@@ -3353,6 +3648,8 @@ pub mod pallet {
 
             {
                 // No retry possible: the round closes without an aggregate.
+                let task_epoch =
+                    flchain_task_registry::Pallet::<T>::tasks(task_id).map(|task| task.epoch);
                 RoundOutcomes::<T>::insert(
                     (task_id, shard_index, state.round_id),
                     RoundOutcomeOf::<T> {
@@ -3365,8 +3662,11 @@ pub mod pallet {
                         finalized_at: None,
                         settled_at: None,
                         ended_at: now,
-                        // A Closed round never advanced an epoch.
-                        task_epoch: None,
+                        // A Closed round never advanced the task epoch, but
+                        // retaining the epoch it attempted lets completion
+                        // and reward settlement distinguish terminal
+                        // infrastructure failure from a round still pending.
+                        task_epoch,
                         // ... and produced no accountable checkpoint to
                         // evaluate a loss delta against.
                         loss_report: None,
@@ -3377,6 +3677,9 @@ pub mod pallet {
                 closed.ended_at = Some(now);
                 let (round_id, attempts) = (closed.round_id, closed.attempt);
                 Rounds::<T>::insert(task_id, shard_index, closed);
+                if let Some(epoch) = task_epoch {
+                    Self::note_completion_shard_terminal(task_id, epoch, shard_index);
+                }
                 Self::deposit_event(Event::RoundClosed {
                     task_id,
                     shard_index,
@@ -3385,6 +3688,118 @@ pub mod pallet {
                 });
                 Ok(())
             }
+        }
+
+        /// Snapshot every shard with a verified contribution in a closing
+        /// epoch into that epoch's barrier. This is intentionally safe to
+        /// call both while opening and while finalizing a round: the bounded
+        /// active set is de-duplicated, and outside the request's exact
+        /// `drain_epoch` it is a no-op.
+        fn freeze_completion_drain_shards(task_id: TaskId, epoch: u32) -> DispatchResult {
+            let Some(request) =
+                flchain_task_registry::Pallet::<T>::task_completion_request(task_id)
+            else {
+                return Ok(());
+            };
+            if request.drain_epoch != epoch {
+                return Ok(());
+            }
+            // The observer snapshot already froze the complete pre-request
+            // shard set transactionally. Keep this path only as defensive
+            // barrier protection for corrupt/unmigrated fail-closed state.
+            if CompletionDrainStatus::<T>::get(task_id)
+                .is_some_and(|(snapshotted_epoch, _, _)| snapshotted_epoch == epoch)
+            {
+                return Ok(());
+            }
+
+            let task = flchain_task_registry::Pallet::<T>::tasks(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(
+                u32::from(task.model.num_shards) <= T::MaxTaskShards::get(),
+                Error::<T>::TooManyActiveShards
+            );
+            let committed_shards =
+                T::CommitmentSource::verified_v2_commitment_shards(task_id, epoch);
+            EpochActiveShards::<T>::try_mutate(task_id, epoch, |active| -> DispatchResult {
+                for shard_index in committed_shards.iter().copied() {
+                    ensure!(
+                        u32::from(shard_index) < u32::from(task.model.num_shards),
+                        Error::<T>::UnknownShard
+                    );
+                    if !active.contains(&shard_index) {
+                        active
+                            .try_push(shard_index)
+                            .map_err(|_| Error::<T>::TooManyActiveShards)?;
+                    }
+                }
+                Ok(())
+            })
+        }
+
+        /// During completion, admit no new training work while preserving a
+        /// finite drain path for work that was already verified.
+        ///
+        /// * A task with no round yet may open one drain round for a shard
+        ///   that has a verified contribution in the snapshotted epoch.
+        /// * A live round may retry the same `round_id` until its normal
+        ///   `MaxAttemptsPerRound` bound is exhausted.
+        /// * A terminal round from an older epoch may open the one drain round
+        ///   for the snapshotted epoch.
+        /// * Once that epoch records any terminal outcome, cadence cannot
+        ///   open another round for the shard.
+        fn ensure_completion_round_may_open(
+            task: &flchain_task_registry::TrainingTaskOf<T>,
+            task_id: TaskId,
+            shard_index: ShardIndex,
+            round_id: RoundId,
+            attempt: u32,
+        ) -> DispatchResult {
+            let Some(request) =
+                flchain_task_registry::Pallet::<T>::task_completion_request(task_id)
+            else {
+                return Ok(());
+            };
+            ensure!(
+                task.epoch == request.drain_epoch,
+                Error::<T>::TaskCompletionPending
+            );
+            let Some((snapshotted_epoch, _, _)) = CompletionDrainStatus::<T>::get(task_id) else {
+                return Err(Error::<T>::TaskCompletionPending.into());
+            };
+            ensure!(
+                snapshotted_epoch == request.drain_epoch
+                    && CompletionDrainPendingShards::<T>::get(task_id).contains(&shard_index),
+                Error::<T>::TaskCompletionPending
+            );
+
+            match Rounds::<T>::get(task_id, shard_index) {
+                None => {
+                    ensure!(
+                        round_id == 1 && attempt == 1,
+                        Error::<T>::TaskCompletionPending
+                    );
+                }
+                Some(current) if current.phase.is_live() => {
+                    ensure!(
+                        round_id == current.round_id
+                            && attempt == current.attempt.saturating_add(1),
+                        Error::<T>::TaskCompletionPending
+                    );
+                }
+                Some(current) => {
+                    let prior_epoch =
+                        RoundOutcomes::<T>::get((task_id, shard_index, current.round_id))
+                            .and_then(|outcome| outcome.task_epoch);
+                    ensure!(
+                        attempt == 1
+                            && round_id == current.round_id.saturating_add(1)
+                            && prior_epoch.is_some_and(|epoch| epoch < request.drain_epoch),
+                        Error::<T>::TaskCompletionPending
+                    );
+                }
+            }
+            Ok(())
         }
 
         /// Finality-gated round randomness (M7, closes the M2 TODO):

@@ -1,11 +1,12 @@
 # Tokenomics — the economic safety condition
 
 Scope note, up front: this document covers **S8 of `docs/FLPOW_SECURITY.md`**
-— the inequality that has to hold for cheating to be negative-EV, and the
-worked numbers behind it. It is not a full token-design document. The token
-table and reward formula in `CLAUDE.md` remain the reference for those; what
-was missing, and what this fills, is that *nothing stated or enforced the
-relationship between the bond, the slash and the audit rate*.
+— the inequality that has to hold for cheating to be negative-EV, the worked
+numbers behind it, and the conservation boundary that makes an earned reward
+redeemable. It is not a full token-design document. Runtime constants, pallet
+storage, and the generated protocol manifest are authoritative; this document
+explains the economic relationship between the bond, slash, audit rate, task
+budget, and backed reward liability.
 
 ---
 
@@ -117,7 +118,81 @@ cheating, so permitting them re-opens the gap for any task that opts out.
 
 ---
 
-## 5. What this does not cover
+## 5. Reward custody and conservation (spec 34)
+
+Deterrence is meaningful only if honest rewards are payable without introducing
+an inflation path. Task creation therefore reserves a creator-funded budget.
+When a verified contribution becomes eligible for the epoch pool,
+task-registry moves the amount actually drawn from that named reserve into the
+rewards pallet's `fl/rewar` sovereign account. The epoch pool is recorded only
+after that currency movement. This is a transfer of existing issuance, not a
+burn followed by an internal IOU.
+
+One creator's tasks share the same `TASK_RESERVE_ID` currency bucket.
+`CreatorRewardEscrowTotal` is therefore the authoritative aggregate companion
+to the individual task ledgers. Create/draw/complete preserve or require
+equality with the named reserve; if one task ledger is corrupt, the protocol
+refuses to draw or refund rather than consuming a sibling task's funding.
+
+Settlement first waits for terminal audit/challenge state, then allocates the
+backed pool into `PendingRewards`. Spec 34 imposes a one-block maturity delay;
+the bounded `mature_rewards` crank moves the unslashed remainder to
+`ClaimableRewards`, and `claim_rewards` transfers real free balance to the
+signed beneficiary. Pending and claimable rewards form one backed liability:
+
+```text
+reward_pot_free_balance
+  >= TotalEpochPoolLiability + TotalRewardLiability
+
+for each epoch e:
+  EpochRewardPool[e] == BackedEpochRewardPool[e]
+```
+
+The second invariant is deliberately stricter than global solvency. Only
+spec-34 draws increment `BackedEpochRewardPool`; allocation and residue burn
+decrement/clear it with the aggregate pool. A legacy pool cannot become
+payable merely because another epoch funded the same sovereign account or a
+new draw was added to the old epoch.
+
+Reward slashing applies its fraction once across effective pending plus
+claimable rewards and burns the same actual amount from the pot. Lazy pending
+debt ensures a slashed queued entry cannot reappear at maturity. Unallocated
+epoch residue is explicitly burned. When a task completes, any creator escrow
+that never entered the shared pool is unreserved and refunded. Completion is a
+two-phase shutdown: creator/Root call 18 closes new commitment admission and
+starts a 1,400-block minimum cooldown. That call is transactional with a
+bounded Aggregation snapshot of all committed or already-live drain shards;
+FlPow `VerifiedV2CommitmentShards` supplies the compact shard set, Aggregation
+stores it in `CompletionDrainPendingShards` with terminal state in
+`CompletionDrainStatus`, and task-local `PendingSelectionsByTask` /
+`UnsettledRewardEpochsByTask` close the audit/reward sides. Missing snapshot
+state fails closed as undrained, while missing terminal state withholds rather
+than blaming a worker. Existing epoch-barrier carry is preserved, so one
+committed shard cannot finalize a multi-shard epoch alone; a carry-only sibling
+is not actionable drain work and gains no shutdown round right. An incomplete
+barrier after all admitted shards terminate is cached as terminal aggregation
+failure and produces reward abstention. Existing call 4 is
+then permissionless but remains blocked until aggregation, audit/challenge,
+and reward state for the snapshotted epoch has drained. It cleans the snapshot
+on success. The finalizer cannot redirect funds: the stored creator is the
+fixed beneficiary.
+
+The old `RewardBalances` storage is a frozen unbacked ledger and is never
+accepted by `claim_rewards`. Root call 0 is retained only to preserve its public
+call index: Root receives `LegacyRewardFundingRetired`, and signed callers fail
+the origin check. Spec 34 uses a testnet reset instead of a storage migration;
+historical non-zero epoch pools have no per-epoch backing and fail closed on an
+accidental live upgrade. Converting them on a non-reset network would require
+real treasury backing plus separately reviewed reward and creator-total
+migrations. The reset also starts `TaskCompletionRequests`,
+`CompletionDrainStatus`, `CompletionDrainPendingShards`,
+`VerifiedV2CommitmentShards`, `PendingSelectionsByTask`, and
+`UnsettledRewardEpochsByTask` empty; bypassing either equality or snapshot
+guard is not a rollout strategy.
+
+---
+
+## 6. What this does not cover
 
 Stated plainly, because an economic argument that hides its assumptions is
 worse than none:

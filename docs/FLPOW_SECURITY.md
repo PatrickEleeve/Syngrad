@@ -634,6 +634,55 @@ best-effort and remains a residual.
   plaintext path cannot resolve it.
   **"No committee available" is a coverage failure, not a pass.**
 
+### Spec-34 task completion drain boundary
+
+A creator cannot terminate a task in the middle of the audit lifecycle and
+recover escrow needed by already admitted work. TaskRegistry call 18
+`request_task_completion` snapshots the task's current `drain_epoch`, rejects
+all later commitment submissions, and starts a 1,400-block minimum cooldown.
+It deliberately leaves existing round, selection, base-vote, challenge, and
+settlement transitions live. The request and Aggregation's bounded snapshot of
+every committed or already-live shard are one storage transaction; a snapshot
+failure rolls the request back instead of publishing an incomplete barrier.
+
+After that minimum, call 4 is permissionless but the runtime completion guard
+still requires all of the following to be empty/terminal:
+
+- aggregation work for the snapshotted task epoch, including live attempts and
+  verified contributions that still need a terminal shard outcome;
+- delayed audit selections plus scheduled, voting, provisional, or challenged
+  audit work for the task;
+- reward contribution and epoch-pool state attributable to the task/epoch.
+
+FlPow's compact `VerifiedV2CommitmentShards` index supplies the bounded
+request-time shard set. Its `PendingSelectionsByTask` counter, Rewards'
+`UnsettledRewardEpochsByTask` counter, and Aggregation's
+`CompletionDrainPendingShards` plus O(1) terminal-failure bit in
+`CompletionDrainStatus` avoid repeatedly decoding proof-bearing commitments in
+the completion/reward hot paths. Terminal shard transitions update that cache,
+and successful completion removes it. Missing compact index state falls back
+to authoritative verified commitments; a live request missing its Aggregation
+snapshot remains undrained, and absent terminal status withholds instead of
+assigning worker fault.
+
+The observer unions admitted shards into the existing epoch barrier and never
+deletes a carry-forward sibling. Only the snapshotted pending shards may
+open/retry during shutdown; carry alone grants no new round right. If those
+admitted shards become terminal without satisfying the preserved all-shards
+barrier, the cached terminal-failure bit makes Rewards abstain without worker
+fault and closes the cadence rather than inventing more work.
+
+Unavailable committee or aggregator infrastructure therefore leaves
+`TaskCompletionInFlight`; it is never translated into worker `FAIL`. The
+caller that drives finalization cannot redirect the refund: undrawn escrow
+returns to the stored creator. This state-based gate, not the 1,400-block
+clock, is the security boundary.
+
+All five named storage items above are additive in spec 34 and have no live
+migration. Testnet reset starts them and `TaskCompletionRequests` empty; an
+accidental live upgrade must reset/rollback or use a separately reviewed
+migration, never bypass the conservative missing-snapshot behavior.
+
 ### S4 — Cohort-relative anomaly detection *(closes G4)*
 
 Add a cohort-relative detector alongside the self-history one:
@@ -938,7 +987,7 @@ State these plainly; they do not go away.
    account and so can never be excluded at all.
 8. **The bond condition rests on a declared cost.** `expected_round_cost` is
    creator-supplied and unverifiable on-chain; λ = 3 is a convention, not a
-   derivation. See docs/TOKENOMICS.md §5.
+   derivation. See docs/TOKENOMICS.md §§1–4.
 9. **Fleet ε evidence has not been collected.** Zero honest false positives
    on one machine bounds the encode/restore path, not the fleet's
    floating-point spread. The cross-host harness now separates calibration
@@ -953,7 +1002,8 @@ State these plainly; they do not go away.
 
 ## 7. Parameter appendix
 
-Deployed values, as of spec 33.
+Deployed values, as of spec 34 (the spec-34 reward change did not alter these
+audit parameters).
 
 | Parameter | Deployed | Rationale |
 |---|---|---|
@@ -971,6 +1021,7 @@ Deployed values, as of spec 33.
 | `MaxChallengeAttempts` | 2 | One attempt-number-rotated retry after an inconclusive challenge; the second inconclusive result terminally applies the provisional base verdict without slashing the challenger |
 | `MinWorkerBond` | `15_000` — secures `C_round ≤ 125` | Enforced against `λ · C_round / (P_audit · f_slash)` at task creation (S8); expected penalty 0.25·0.10·15 000 = 375 > 3× `BaseRewardPerCommitment` |
 | `EconomicSafetyMarginX100` (λ) | 300 (= 3.0) | Convention, not a derivation |
+| `TaskCompletionCooldownBlocks` | **1,400** | Minimum observation window after creator/Root closes commitment admission; cross-pallet aggregation/audit/reward drain remains mandatory afterward |
 | `MaxCohortZX100` | 350 (= 3.5) | Cohort-relative anomaly gate, FLAG-ONLY (S4) |
 | `MinCohortSize` | 5 | Median/MAD are not estimators below this |
 | `OutlierCoordBudgetBps` | 2 000 (20% of opened coords) | Robust-projection flagging, observe-only (S6a) |

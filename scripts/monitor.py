@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "fl"))
 
 from flchain_fl import FLConfig, InMemoryChainClient  # noqa: E402
+from flchain_fl.chain_client import REWARD_POT_ACCOUNT_ID_HEX  # noqa: E402
 
 
 @dataclass(slots=True)
@@ -43,6 +44,16 @@ class NetworkStatus:
     total_rewards_distributed: int
     active_delegates: int
     current_epoch: int
+    # ``total_rewards_distributed`` is retained as a compatibility alias for
+    # claimable rewards. Pending units have not crossed the maturity boundary.
+    total_rewards_claimable: int = 0
+    total_rewards_pending: int = 0
+    reward_epoch_pool_liability: int = 0
+    reward_pending_claimable_liability: int = 0
+    reward_pot_balance: int = 0
+    reward_solvency_margin: int = 0
+    total_rewards_claimed: int = 0
+    total_rewards_burned: int = 0
     aggregator_target: str | None = None
     aggregator_reachable: bool = False
     # M6 DA probe (-1 = unconfigured/no round to probe, 0/1 = probe result):
@@ -149,11 +160,20 @@ def query_chain_status(
         header = substrate.get_block_header(head)
         block_height = _extract_block_height(header)
         tasks = [value for _, value in _query_map(substrate, "TaskRegistry", "Tasks")]
-        workers = [value for _, value in _query_map(substrate, "TaskRegistry", "WorkerCapabilities")]
+        workers = [
+            value
+            for _, value in _query_map(substrate, "TaskRegistry", "WorkerCapabilities")
+        ]
         verified_commitment_sets = [
             value for _, value in _query_map(substrate, "FlPow", "VerifiedCommitments")
         ]
-        reward_balances = [value for _, value in _query_map(substrate, "Rewards", "RewardBalances")]
+        claimable_reward_balances = [
+            value for _, value in _query_map(substrate, "Rewards", "ClaimableRewards")
+        ]
+        pending_reward_balances = [
+            value
+            for _, value in _query_map(substrate, "Rewards", "PendingRewardBalances")
+        ]
         active_delegates = _as_list(_query_value(substrate, "Dpos", "ActiveDelegates"))
         current_epoch = _coerce_int(_query_value(substrate, "Dpos", "CurrentEpoch"))
 
@@ -164,10 +184,47 @@ def query_chain_status(
                 active_tasks += 1
 
         registered_workers = sum(
-            1 for worker in workers if _coerce_bool(_value_of(_value_of(worker).get("active", True)))
+            1
+            for worker in workers
+            if _coerce_bool(_value_of(_value_of(worker).get("active", True)))
         )
-        verified_commitments = sum(len(_as_list(value)) for value in verified_commitment_sets)
-        total_rewards_distributed = sum(_coerce_int(balance) for balance in reward_balances)
+        verified_commitments = sum(
+            len(_as_list(value)) for value in verified_commitment_sets
+        )
+        total_rewards_claimable = sum(
+            _coerce_int(balance) for balance in claimable_reward_balances
+        )
+        total_rewards_pending = sum(
+            _coerce_int(balance) for balance in pending_reward_balances
+        )
+        reward_epoch_pool_liability = _coerce_int(
+            _query_value(substrate, "Rewards", "TotalEpochPoolLiability")
+        )
+        reward_pending_claimable_liability = _coerce_int(
+            _query_value(substrate, "Rewards", "TotalRewardLiability")
+        )
+        total_rewards_claimed = _coerce_int(
+            _query_value(substrate, "Rewards", "TotalRewardsClaimed")
+        )
+        total_rewards_burned = _coerce_int(
+            _query_value(substrate, "Rewards", "TotalRewardsBurned")
+        )
+        pot_account = (
+            _value_of(
+                _query_value(
+                    substrate,
+                    "System",
+                    "Account",
+                    [REWARD_POT_ACCOUNT_ID_HEX],
+                )
+            )
+            or {}
+        )
+        pot_data = _value_of(pot_account.get("data", pot_account.get("Data", {}))) or {}
+        reward_pot_balance = _coerce_int(pot_data.get("free", pot_data.get("Free", 0)))
+        reward_solvency_margin = reward_pot_balance - (
+            reward_epoch_pool_liability + reward_pending_claimable_liability
+        )
 
         da_readable, da_match = _probe_da(substrate)
 
@@ -193,9 +250,17 @@ def query_chain_status(
             active_tasks=active_tasks,
             registered_workers=registered_workers,
             verified_commitments=verified_commitments,
-            total_rewards_distributed=total_rewards_distributed,
+            total_rewards_distributed=total_rewards_claimable,
             active_delegates=len(active_delegates),
             current_epoch=current_epoch,
+            total_rewards_claimable=total_rewards_claimable,
+            total_rewards_pending=total_rewards_pending,
+            reward_epoch_pool_liability=reward_epoch_pool_liability,
+            reward_pending_claimable_liability=reward_pending_claimable_liability,
+            reward_pot_balance=reward_pot_balance,
+            reward_solvency_margin=reward_solvency_margin,
+            total_rewards_claimed=total_rewards_claimed,
+            total_rewards_burned=total_rewards_burned,
             aggregator_target=aggregator_target,
             aggregator_reachable=aggregator_reachable,
             da_manifest_readable=da_readable,
@@ -267,7 +332,9 @@ def format_status(status: NetworkStatus) -> str:
     conn = "connected" if status.chain_connected else "disconnected"
     if status.aggregator_target:
         aggregator = "reachable" if status.aggregator_reachable else "unreachable"
-        aggregator_line = f"  Aggregator:            {status.aggregator_target} ({aggregator})"
+        aggregator_line = (
+            f"  Aggregator:            {status.aggregator_target} ({aggregator})"
+        )
     else:
         aggregator_line = "  Aggregator:            not configured"
 
@@ -285,7 +352,16 @@ def format_status(status: NetworkStatus) -> str:
         f"  Registered Workers:    {status.registered_workers}",
         f"  Active Delegates:      {status.active_delegates}",
         f"  Verified Commitments:  {status.verified_commitments}",
-        f"  Rewards Distributed:   {status.total_rewards_distributed} CMP",
+        f"  Rewards Claimable:     {status.total_rewards_claimable} CMP",
+        f"  Rewards Pending:       {status.total_rewards_pending} CMP",
+        f"  Reward Pot:            {status.reward_pot_balance} CMP",
+        f"  Epoch Pool Liability:  {status.reward_epoch_pool_liability} CMP",
+        f"  Reward Liability:      {status.reward_pending_claimable_liability} CMP",
+        f"  Total Liability:       "
+        f"{status.reward_epoch_pool_liability + status.reward_pending_claimable_liability} CMP",
+        f"  Reward Solvency:       {status.reward_solvency_margin:+d} CMP",
+        f"  Rewards Claimed:       {status.total_rewards_claimed} CMP",
+        f"  Rewards Burned:        {status.total_rewards_burned} CMP",
         "=" * 56,
         "",
     ]
@@ -309,15 +385,79 @@ def render_prometheus_metrics(
             epoch_duration_blocks - (status.block_height % epoch_duration_blocks)
         ) % epoch_duration_blocks
 
-    timestamp = datetime.fromisoformat(status.timestamp.replace("Z", "+00:00")).timestamp()
+    timestamp = datetime.fromisoformat(
+        status.timestamp.replace("Z", "+00:00")
+    ).timestamp()
     metrics: list[tuple[str, str, float | int, dict[str, str] | None]] = [
         ("substrate_block_height", "gauge", status.block_height, {"status": "best"}),
         ("flchain_chain_connected", "gauge", int(status.chain_connected), None),
-        ("flchain_aggregator_reachable", "gauge", int(status.aggregator_reachable), None),
+        (
+            "flchain_aggregator_reachable",
+            "gauge",
+            int(status.aggregator_reachable),
+            None,
+        ),
         ("flchain_active_tasks", "gauge", status.active_tasks, None),
         ("flchain_fl_pow_registered_workers", "gauge", status.registered_workers, None),
-        ("flchain_verified_commitments_total", "gauge", status.verified_commitments, None),
-        ("flchain_rewards_distributed_total", "gauge", status.total_rewards_distributed, None),
+        (
+            "flchain_verified_commitments_total",
+            "gauge",
+            status.verified_commitments,
+            None,
+        ),
+        (
+            "flchain_rewards_claimable",
+            "gauge",
+            status.total_rewards_claimable,
+            None,
+        ),
+        ("flchain_rewards_pending", "gauge", status.total_rewards_pending, None),
+        (
+            "flchain_reward_epoch_pool_liability",
+            "gauge",
+            status.reward_epoch_pool_liability,
+            None,
+        ),
+        (
+            "flchain_reward_pending_claimable_liability",
+            "gauge",
+            status.reward_pending_claimable_liability,
+            None,
+        ),
+        (
+            "flchain_reward_total_liability",
+            "gauge",
+            status.reward_epoch_pool_liability
+            + status.reward_pending_claimable_liability,
+            None,
+        ),
+        ("flchain_reward_pot_balance", "gauge", status.reward_pot_balance, None),
+        (
+            "flchain_reward_solvency_margin",
+            "gauge",
+            status.reward_solvency_margin,
+            None,
+        ),
+        (
+            "flchain_rewards_claimed_total",
+            "counter",
+            status.total_rewards_claimed,
+            None,
+        ),
+        (
+            "flchain_rewards_burned_total",
+            "counter",
+            status.total_rewards_burned,
+            None,
+        ),
+        # Compatibility metric: as of the backed reward-pot design this is
+        # claimable, not pending+claimable and not historical lifetime payout.
+        (
+            "flchain_rewards_distributed_total",
+            "gauge",
+            status.total_rewards_distributed,
+            None,
+        ),
         ("flchain_dpos_active_validators", "gauge", status.active_delegates, None),
         ("flchain_current_epoch", "gauge", status.current_epoch, None),
         ("flchain_epoch_blocks_remaining", "gauge", blocks_remaining, None),
@@ -330,12 +470,22 @@ def render_prometheus_metrics(
         )
     if status.da_manifest_hash_match >= 0:
         metrics.append(
-            ("flchain_da_manifest_hash_match", "gauge", status.da_manifest_hash_match, None)
+            (
+                "flchain_da_manifest_hash_match",
+                "gauge",
+                status.da_manifest_hash_match,
+                None,
+            )
         )
     # M8 on-chain gauges — only exposed when sourced from chain storage.
     if status.aggregation_active_rounds >= 0:
         metrics.append(
-            ("flchain_aggregation_active_rounds", "gauge", status.aggregation_active_rounds, None)
+            (
+                "flchain_aggregation_active_rounds",
+                "gauge",
+                status.aggregation_active_rounds,
+                None,
+            )
         )
     if status.dp_budget_limit_milli >= 0:
         metrics.append(

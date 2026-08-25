@@ -47,6 +47,14 @@ pub fn approximate_shapley_weights<AccountId: Clone + codec::Encode>(
 /// `FinalizedEpochRounds(task_id, E) -> round_id`.
 pub trait RoundFinalizedProvider {
     fn is_finalized(task_id: flchain_task_registry::TaskId, epoch: u32) -> bool;
+
+    /// Whether the round ended without a usable aggregate for reasons that
+    /// do not establish worker fault (for example an expired/aborted leader
+    /// or committee lifecycle). Such a terminal infrastructure outcome is an
+    /// abstention: rewards are withheld, but workers are not slashed.
+    fn is_terminal_failure(_task_id: flchain_task_registry::TaskId, _epoch: u32) -> bool {
+        false
+    }
 }
 
 /// The attestation committee's MEDIAN loss-delta report (milli-units,
@@ -145,6 +153,31 @@ pub struct ReputationUpdate<AccountId> {
     pub slashed: bool,
 }
 
+/// Monotonic identifier for a backed reward waiting out its maturity delay.
+///
+/// Reward ids are deliberately independent of task/training epoch numbers:
+/// task epochs may be reused by unrelated tasks and settlement is batched.
+pub type RewardId = u64;
+
+#[derive(
+    Clone,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    TypeInfo,
+    MaxEncodedLen,
+    RuntimeDebug,
+)]
+pub struct PendingRewardData<AccountId, BlockNumber> {
+    pub account: AccountId,
+    pub amount: u128,
+    pub unlock_at: BlockNumber,
+    /// Task training epoch used by the reward settlement/finality gate.
+    pub epoch: u32,
+}
+
 #[derive(
     Clone,
     Eq,
@@ -199,20 +232,22 @@ pub enum SketchVerificationStatus {
 #[frame_support::pallet]
 pub mod pallet {
     use frame_support::storage::StoragePrefixedMap;
-    use frame_support::traits::{ConstU32, NamedReservableCurrency};
-    use frame_support::{BoundedVec, pallet_prelude::*, weights::Weight};
+    use frame_support::traits::{
+        ConstU32, Currency, ExistenceRequirement, NamedReservableCurrency,
+    };
+    use frame_support::{BoundedVec, PalletId, pallet_prelude::*, weights::Weight};
     use frame_system::pallet_prelude::*;
     use sp_runtime::Perbill;
-    use sp_runtime::traits::Zero;
+    use sp_runtime::traits::{AccountIdConversion, Saturating, Zero};
     use sp_std::vec::Vec;
 
     use flchain_task_registry::{TaskId, WORKER_RESERVE_ID};
 
     use super::{
         AlignmentProvider, AuditFinalityProvider, ContributionScore, DEFAULT_REPUTATION,
-        MAX_REPUTATION, RoundFinalizedProvider, RoundLossProvider, SketchVerificationStatus,
-        SlashReason, SlashRecord, TaskContributionScore, apply_slash, quality_factor_bps,
-        update_reputation,
+        MAX_REPUTATION, PendingRewardData, RewardId, RoundFinalizedProvider, RoundLossProvider,
+        SketchVerificationStatus, SlashReason, SlashRecord, TaskContributionScore, apply_slash,
+        quality_factor_bps, update_reputation,
     };
 
     #[pallet::config]
@@ -231,11 +266,27 @@ pub mod pallet {
         type Currency: frame_support::traits::NamedReservableCurrency<
                 Self::AccountId,
                 ReserveIdentifier = [u8; 8],
+                Balance = u128,
             >;
 
+        /// Sovereign account holding the real currency that backs every
+        /// epoch-pool, pending and claimable reward liability.
+        #[pallet::constant]
+        type RewardPalletId: Get<PalletId>;
+
+        /// Explicit safety/observability delay after audit-final settlement.
+        /// Ordinary governance/protocol slashing can still debit backed
+        /// pending rewards during this interval.
+        #[pallet::constant]
+        type RewardMaturityDelay: Get<BlockNumberFor<Self>>;
+
+        /// Hard bound for the permissionless maturity crank.
+        #[pallet::constant]
+        type MaxMatureRewardsPerCall: Get<u32>;
+
         /// Reward units drawn from the task's escrow per verified commitment.
-        /// The epoch reward pool only ever contains what was actually drawn
-        /// (burned) from task escrows, so total rewards distributed can never
+        /// The epoch reward pool only ever contains what was actually moved
+        /// into the sovereign pot, so total rewards distributed can never
         /// exceed total task funding (reward conservation).
         #[pallet::constant]
         type BaseRewardPerCommitment: Get<u128>;
@@ -299,6 +350,21 @@ pub mod pallet {
 
     #[pallet::hooks]
     impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+        fn integrity_test() {
+            assert!(
+                !T::RewardMaturityDelay::get().is_zero(),
+                "RewardMaturityDelay must be positive",
+            );
+            assert!(
+                T::MaxMatureRewardsPerCall::get() > 0,
+                "MaxMatureRewardsPerCall must be positive",
+            );
+            assert!(
+                T::BaseRewardPerCommitment::get() >= <T as Config>::Currency::minimum_balance(),
+                "BaseRewardPerCommitment must be at least the existential deposit",
+            );
+        }
+
         fn on_runtime_upgrade() -> Weight {
             Self::migrate_slash_history_batch()
         }
@@ -308,20 +374,84 @@ pub mod pallet {
         }
     }
 
-    /// Internal reward ledger, credited only by epoch settlement (and root
-    /// `fund_account`) and debited by slashing.
+    /// Frozen pre-pot reward ledger.
     ///
-    /// DESIGN NOTE (LOW-8): there is currently NO in-chain extrinsic that
-    /// redeems this balance into a spendable free balance — the redemption
-    /// path lives outside this crate (off-chain bridge / payout layer;
-    /// **needs confirmation**). The ledger is the chain's authoritative
-    /// rewards claim, kept in the rewards pallet rather than the balances
-    /// pallet so slashing can claw it back atomically; adding a minimal
-    /// permissionless `claim_rewards` extrinsic is deferred follow-up work.
+    /// These values were created by the retired burn-and-IOU design and are
+    /// intentionally NOT redeemable by [`Pallet::claim_rewards`]. Silently
+    /// making them claimable would mint an unbacked liability. Testnets reset
+    /// this storage; a live-chain migration would first have to fund the pot
+    /// explicitly from governance/treasury assets.
     #[pallet::storage]
-    #[pallet::getter(fn reward_balances)]
+    #[pallet::getter(fn legacy_reward_balances)]
     pub type RewardBalances<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, u128, ValueQuery>;
+
+    /// FIFO queue of currency-backed rewards waiting out the maturity delay.
+    /// `MaturityCursor` walks monotonically through these Identity-hashed ids;
+    /// unlock blocks are non-decreasing by construction.
+    #[pallet::storage]
+    #[pallet::getter(fn pending_rewards)]
+    pub type PendingRewards<T: Config> = StorageMap<
+        _,
+        Identity,
+        RewardId,
+        PendingRewardData<T::AccountId, BlockNumberFor<T>>,
+        OptionQuery,
+    >;
+
+    /// Effective (already net of [`PendingSlashDebt`]) pending balance.
+    #[pallet::storage]
+    #[pallet::getter(fn pending_reward_balances)]
+    pub type PendingRewardBalances<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u128, ValueQuery>;
+
+    /// Lazy clawback applied to gross FIFO entries as they mature. This keeps
+    /// account slashing O(1) instead of scanning an unbounded pending queue.
+    #[pallet::storage]
+    #[pallet::getter(fn pending_slash_debt)]
+    pub type PendingSlashDebt<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u128, ValueQuery>;
+
+    /// Currency-backed, matured rewards available to `claim_rewards`.
+    #[pallet::storage]
+    #[pallet::getter(fn claimable_rewards)]
+    pub type ClaimableRewards<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u128, ValueQuery>;
+
+    #[pallet::storage]
+    #[pallet::getter(fn next_reward_id)]
+    pub type NextRewardId<T: Config> = StorageValue<_, RewardId, ValueQuery>;
+
+    /// Next FIFO reward id inspected by the maturity crank.
+    #[pallet::storage]
+    #[pallet::getter(fn maturity_cursor)]
+    pub type MaturityCursor<T: Config> = StorageValue<_, RewardId, ValueQuery>;
+
+    /// Monotonic unlock floor, allowing the crank to stop at its first
+    /// not-yet-mature entry without starving a later eligible item.
+    #[pallet::storage]
+    #[pallet::getter(fn last_reward_unlock_at)]
+    pub type LastRewardUnlockAt<T: Config> = StorageValue<_, BlockNumberFor<T>, ValueQuery>;
+
+    /// Sum of every live [`EpochRewardPool`] entry. Together with
+    /// `TotalRewardLiability` this is the amount the sovereign pot must back.
+    #[pallet::storage]
+    #[pallet::getter(fn total_epoch_pool_liability)]
+    pub type TotalEpochPoolLiability<T: Config> = StorageValue<_, u128, ValueQuery>;
+
+    /// Effective pending + claimable rewards (legacy IOUs excluded).
+    #[pallet::storage]
+    #[pallet::getter(fn total_reward_liability)]
+    pub type TotalRewardLiability<T: Config> = StorageValue<_, u128, ValueQuery>;
+
+    /// Cumulative observability counters used by conservation checks.
+    #[pallet::storage]
+    #[pallet::getter(fn total_rewards_claimed)]
+    pub type TotalRewardsClaimed<T: Config> = StorageValue<_, u128, ValueQuery>;
+
+    #[pallet::storage]
+    #[pallet::getter(fn total_rewards_burned)]
+    pub type TotalRewardsBurned<T: Config> = StorageValue<_, u128, ValueQuery>;
 
     #[pallet::storage]
     #[pallet::getter(fn reputation_scores)]
@@ -403,6 +533,14 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// Number of touched training epochs for this task that have not yet
+    /// crossed [`TaskSettledEpochs`]. This O(1) task-local guard lets callers
+    /// prevent task teardown while reward settlement still owns task state.
+    #[pallet::storage]
+    #[pallet::getter(fn unsettled_reward_epochs_by_task)]
+    pub type UnsettledRewardEpochsByTask<T: Config> =
+        StorageMap<_, Blake2_128Concat, flchain_task_registry::TaskId, u32, ValueQuery>;
+
     /// Chain-written sketch verification per `(task, training epoch, worker)`.
     #[pallet::storage]
     #[pallet::getter(fn epoch_sketch_chain_verified)]
@@ -419,8 +557,8 @@ pub mod pallet {
 
     /// Funded reward pool per epoch. Credited exclusively by
     /// [`Pallet::on_verified_commitment`] drawing from task escrows; debited
-    /// by settlement. Any residue (e.g. from slashed workers) is dropped when
-    /// the epoch finishes settling — the escrow was already burned.
+    /// by settlement. Any residue (e.g. from slashed workers) is explicitly
+    /// burned from the sovereign pot when the epoch finishes settling.
     #[pallet::storage]
     #[pallet::getter(fn epoch_reward_pool)]
     pub type EpochRewardPool<T: Config> = StorageMap<_, Blake2_128Concat, u32, u128, ValueQuery>;
@@ -733,6 +871,17 @@ pub mod pallet {
         OptionQuery,
     >;
 
+    /// Spec-34 currency backing attributed to each epoch reward pool.
+    ///
+    /// This deliberately remains separate from [`EpochRewardPool`]: pools
+    /// carried over from the retired burn-and-IOU design have no entry here,
+    /// so settlement cannot borrow newly deposited currency belonging to a
+    /// different epoch (or mix a new draw into an old unbacked pool).
+    #[pallet::storage]
+    #[pallet::getter(fn backed_epoch_reward_pool)]
+    pub type BackedEpochRewardPool<T: Config> =
+        StorageMap<_, Blake2_128Concat, u32, u128, ValueQuery>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -772,12 +921,46 @@ pub mod pallet {
             account: T::AccountId,
             status: SketchVerificationStatus,
         },
-        /// A terminal audit abstention withheld this task contribution from
-        /// payout without attributing fault to the worker.
+        /// A terminal audit or aggregation-infrastructure abstention withheld
+        /// this task contribution without attributing fault to the worker.
         AuditContributionWithheld {
             task_id: flchain_task_registry::TaskId,
             epoch: u32,
             account: T::AccountId,
+        },
+        /// Settlement converted backed epoch-pool funds into a delayed,
+        /// slashable reward liability.
+        RewardPending {
+            reward_id: RewardId,
+            account: T::AccountId,
+            amount: u128,
+            unlock_at: BlockNumberFor<T>,
+            epoch: u32,
+        },
+        /// A pending reward crossed its maturity boundary and became
+        /// claimable. `amount` is net of lazy pending slash debt.
+        RewardMatured {
+            reward_id: RewardId,
+            account: T::AccountId,
+            amount: u128,
+            slashed_amount: u128,
+        },
+        RewardsClaimed {
+            account: T::AccountId,
+            amount: u128,
+        },
+        /// Real pot-backed liabilities burned by a worker penalty.
+        BackedRewardsSlashed {
+            account: T::AccountId,
+            amount: u128,
+            reason: SlashReason,
+        },
+        /// Backing drawn for an epoch but not awarded (quality discount,
+        /// failed/withheld contribution, or underfilled pool) was explicitly
+        /// burned instead of becoming an invisible pot surplus.
+        EpochRewardResidueBurned {
+            epoch: u32,
+            amount: u128,
         },
     }
 
@@ -792,6 +975,17 @@ pub mod pallet {
         /// A sketch status cannot be recorded for a task contribution that was
         /// not admitted to this worker's bounded reward index.
         ContributionNotTracked,
+        /// Call index 0 is retained only as a tombstone. Legacy ledger
+        /// funding cannot create redeemable rewards.
+        LegacyRewardFundingRetired,
+        InvalidMaturityBatch,
+        ZeroClaimAmount,
+        InsufficientClaimableRewards,
+        RewardIdOverflow,
+        RewardPotInsolvent,
+        /// The epoch's aggregate pool contains currency that was not drawn
+        /// into the sovereign pot by the spec-34 funding path.
+        EpochRewardPoolBackingMismatch,
     }
 
     #[pallet::call]
@@ -800,20 +994,11 @@ pub mod pallet {
         #[pallet::weight(Weight::from_parts(50_000_000, 0))]
         pub fn fund_account(
             origin: OriginFor<T>,
-            account: T::AccountId,
-            amount: u128,
+            _account: T::AccountId,
+            _amount: u128,
         ) -> DispatchResult {
             ensure_root(origin)?;
-            let who = account;
-            RewardBalances::<T>::mutate(&who, |balance| *balance = balance.saturating_add(amount));
-            if ReputationScores::<T>::get(&who) == 0 {
-                ReputationScores::<T>::insert(&who, DEFAULT_REPUTATION);
-            }
-            Self::deposit_event(Event::RewardFunded {
-                account: who,
-                amount,
-            });
-            Ok(())
+            Err(Error::<T>::LegacyRewardFundingRetired.into())
         }
 
         // Call indices 1 and 2 (`distribute_rewards`, `apply_epoch_reputation`)
@@ -896,12 +1081,12 @@ pub mod pallet {
             Weight::from_parts(150_000_000, 48 * 1024)
                 .saturating_mul(u64::from(n))
                 .saturating_add(T::DbWeight::get().reads_writes(
-                    // Cursor + contribution walk, two O(1) FL-PoW
-                    // audit-finality counters per inspected recipient, the
-                    // three bounded index reads, and up to five removals for
-                    // every indexed task.
+                    // Cursor + contribution walk, O(1) FL-PoW audit-finality
+                    // counters, the three bounded task indexes, and the new
+                    // finalized/terminal aggregation gates (at most two extra
+                    // reads for each of 16 V2 task ids per recipient).
                     3u64.saturating_add(
-                        u64::from(n).saturating_mul(24u64.saturating_add(cleanup_tasks)),
+                        u64::from(n).saturating_mul(56u64.saturating_add(cleanup_tasks)),
                     ),
                     u64::from(n)
                         .saturating_mul(
@@ -910,6 +1095,7 @@ pub mod pallet {
                         .saturating_add(3),
                 ))
         })]
+        #[frame_support::transactional]
         pub fn settle_epoch_rewards_batch(
             origin: OriginFor<T>,
             epoch: u32,
@@ -918,7 +1104,122 @@ pub mod pallet {
             if ensure_root(origin.clone()).is_err() {
                 ensure_signed(origin)?;
             }
-            Self::settle_epoch_rewards_batch_internal(epoch, max_recipients);
+            Self::ensure_epoch_reward_pool_backed(epoch)?;
+            Self::ensure_reward_pot_solvent()?;
+            Self::settle_epoch_rewards_batch_internal(epoch, max_recipients)?;
+            Self::ensure_reward_pot_solvent()?;
+            Ok(())
+        }
+
+        /// Convert a bounded FIFO prefix of backed pending rewards into
+        /// claimable balances once their common chain-time delay has elapsed.
+        #[pallet::call_index(10)]
+        #[pallet::weight({
+            let n = (*max_items).min(T::MaxMatureRewardsPerCall::get()).max(1);
+            // Conservative hand estimate until target-hardware benchmarks:
+            // each entry touches the FIFO item, account debt/pending/claimable
+            // ledgers and global cursor/solvency state.
+            Weight::from_parts(100_000_000, 16 * 1024)
+                .saturating_mul(u64::from(n))
+                .saturating_add(T::DbWeight::get().reads_writes(
+                    7u64.saturating_mul(u64::from(n)).saturating_add(8),
+                    6u64.saturating_mul(u64::from(n)).saturating_add(2),
+                ))
+        })]
+        pub fn mature_rewards(origin: OriginFor<T>, max_items: u32) -> DispatchResult {
+            if ensure_root(origin.clone()).is_err() {
+                ensure_signed(origin)?;
+            }
+            ensure!(max_items > 0, Error::<T>::InvalidMaturityBatch);
+            Self::ensure_reward_pot_solvent()?;
+
+            let limit = max_items.min(T::MaxMatureRewardsPerCall::get());
+            let now = frame_system::Pallet::<T>::block_number();
+            let next = NextRewardId::<T>::get();
+            let mut cursor = MaturityCursor::<T>::get().min(next);
+            let mut inspected = 0u32;
+
+            while cursor < next && inspected < limit {
+                let Some(pending) = PendingRewards::<T>::get(cursor) else {
+                    cursor = cursor.saturating_add(1);
+                    inspected = inspected.saturating_add(1);
+                    continue;
+                };
+
+                // Unlocks are non-decreasing with reward id. Once the oldest
+                // live item is not ready, no later item can be ready either.
+                if now < pending.unlock_at {
+                    break;
+                }
+
+                let debt = PendingSlashDebt::<T>::get(&pending.account);
+                let applied_debt = debt.min(pending.amount);
+                let matured = pending.amount.saturating_sub(applied_debt);
+
+                PendingSlashDebt::<T>::mutate_exists(&pending.account, |maybe_debt| {
+                    let remaining = maybe_debt.unwrap_or_default().saturating_sub(applied_debt);
+                    *maybe_debt = (remaining > 0).then_some(remaining);
+                });
+                PendingRewardBalances::<T>::mutate_exists(&pending.account, |maybe_balance| {
+                    let remaining = maybe_balance.unwrap_or_default().saturating_sub(matured);
+                    *maybe_balance = (remaining > 0).then_some(remaining);
+                });
+                if matured > 0 {
+                    ClaimableRewards::<T>::mutate(&pending.account, |balance| {
+                        *balance = balance.saturating_add(matured);
+                    });
+                }
+                PendingRewards::<T>::remove(cursor);
+                Self::deposit_event(Event::RewardMatured {
+                    reward_id: cursor,
+                    account: pending.account,
+                    amount: matured,
+                    slashed_amount: applied_debt,
+                });
+                cursor = cursor.saturating_add(1);
+                inspected = inspected.saturating_add(1);
+            }
+
+            MaturityCursor::<T>::put(cursor);
+            Ok(())
+        }
+
+        /// Redeem matured, backed rewards into the caller's free balance.
+        /// Ledger mutation and currency transfer are atomic, so a failed
+        /// transfer cannot consume the claim.
+        #[pallet::call_index(11)]
+        #[pallet::weight(
+            // Includes pot solvency reads, three reward-ledger updates and
+            // the two-account currency transfer. Replace after benchmarking.
+            Weight::from_parts(200_000_000, 32 * 1024)
+                .saturating_add(T::DbWeight::get().reads_writes(10, 8))
+        )]
+        #[frame_support::transactional]
+        pub fn claim_rewards(origin: OriginFor<T>, amount: u128) -> DispatchResult {
+            let who = ensure_signed(origin)?;
+            ensure!(amount > 0, Error::<T>::ZeroClaimAmount);
+            Self::ensure_reward_pot_solvent()?;
+            ensure!(
+                ClaimableRewards::<T>::get(&who) >= amount,
+                Error::<T>::InsufficientClaimableRewards
+            );
+
+            ClaimableRewards::<T>::mutate_exists(&who, |maybe_balance| {
+                let remaining = maybe_balance.unwrap_or_default().saturating_sub(amount);
+                *maybe_balance = (remaining > 0).then_some(remaining);
+            });
+            TotalRewardLiability::<T>::mutate(|total| *total = total.saturating_sub(amount));
+            TotalRewardsClaimed::<T>::mutate(|total| *total = total.saturating_add(amount));
+            <T as Config>::Currency::transfer(
+                &Self::reward_pot_account(),
+                &who,
+                amount,
+                ExistenceRequirement::AllowDeath,
+            )?;
+            Self::deposit_event(Event::RewardsClaimed {
+                account: who,
+                amount,
+            });
             Ok(())
         }
     }
@@ -1046,8 +1347,140 @@ pub mod pallet {
                 .saturating_add(Weight::from_parts(10_000, 0))
         }
 
+        /// Deterministic sovereign account that owns all backing currency.
+        pub fn reward_pot_account() -> T::AccountId {
+            T::RewardPalletId::get().into_account_truncating()
+        }
+
+        pub fn reward_pot_balance() -> u128 {
+            <T as Config>::Currency::free_balance(&Self::reward_pot_account())
+        }
+
+        pub fn backed_liability() -> u128 {
+            TotalEpochPoolLiability::<T>::get().saturating_add(TotalRewardLiability::<T>::get())
+        }
+
+        /// True while at least one touched training epoch for `task_id` still
+        /// owns reward settlement state.
+        pub fn has_unsettled_task_rewards(task_id: flchain_task_registry::TaskId) -> bool {
+            UnsettledRewardEpochsByTask::<T>::get(task_id) > 0
+        }
+
+        fn ensure_reward_pot_solvent() -> DispatchResult {
+            ensure!(
+                Self::reward_pot_balance() >= Self::backed_liability(),
+                Error::<T>::RewardPotInsolvent
+            );
+            Ok(())
+        }
+
+        fn ensure_epoch_reward_pool_backed(epoch: u32) -> DispatchResult {
+            ensure!(
+                EpochRewardPool::<T>::get(epoch) == BackedEpochRewardPool::<T>::get(epoch),
+                Error::<T>::EpochRewardPoolBackingMismatch
+            );
+            Ok(())
+        }
+
+        /// Compatibility view used by Rust callers during the transition.
+        /// Legacy IOUs remain visible but only pending + claimable values are
+        /// backed and redeemable after maturity.
+        pub fn reward_balances(account: T::AccountId) -> u128 {
+            RewardBalances::<T>::get(&account)
+                .saturating_add(PendingRewardBalances::<T>::get(&account))
+                .saturating_add(ClaimableRewards::<T>::get(&account))
+        }
+
         pub fn balance_of(account: &T::AccountId) -> u128 {
-            RewardBalances::<T>::get(account)
+            Self::reward_balances(account.clone())
+        }
+
+        fn enqueue_pending_reward(
+            account: &T::AccountId,
+            amount: u128,
+            epoch: u32,
+        ) -> Result<RewardId, DispatchError> {
+            let reward_id = NextRewardId::<T>::get();
+            let next = reward_id
+                .checked_add(1)
+                .ok_or(Error::<T>::RewardIdOverflow)?;
+            let epoch_backing = BackedEpochRewardPool::<T>::get(epoch);
+            let remaining_epoch_backing = epoch_backing
+                .checked_sub(amount)
+                .ok_or(Error::<T>::EpochRewardPoolBackingMismatch)?;
+            let candidate_unlock = frame_system::Pallet::<T>::block_number()
+                .saturating_add(T::RewardMaturityDelay::get());
+            let unlock_at = candidate_unlock.max(LastRewardUnlockAt::<T>::get());
+
+            PendingRewards::<T>::insert(
+                reward_id,
+                PendingRewardData {
+                    account: account.clone(),
+                    amount,
+                    unlock_at,
+                    epoch,
+                },
+            );
+            PendingRewardBalances::<T>::mutate(account, |balance| {
+                *balance = balance.saturating_add(amount);
+            });
+            TotalEpochPoolLiability::<T>::mutate(|total| {
+                *total = total.saturating_sub(amount);
+            });
+            TotalRewardLiability::<T>::mutate(|total| {
+                *total = total.saturating_add(amount);
+            });
+            BackedEpochRewardPool::<T>::insert(epoch, remaining_epoch_backing);
+            NextRewardId::<T>::put(next);
+            LastRewardUnlockAt::<T>::put(unlock_at);
+            Self::deposit_event(Event::RewardPending {
+                reward_id,
+                account: account.clone(),
+                amount,
+                unlock_at,
+                epoch,
+            });
+            Ok(reward_id)
+        }
+
+        /// Burn real sovereign-pot currency. Callers must reduce the matching
+        /// liability first; the pot-solvency invariant guarantees no
+        /// remainder. Dropping the negative imbalance is the explicit burn
+        /// policy (there is no treasury pallet in this runtime).
+        fn burn_reward_pot(amount: u128) -> u128 {
+            if amount == 0 {
+                return 0;
+            }
+            // Never burn currency still needed by either liability class. In
+            // healthy state `available == amount` immediately after the
+            // caller reduced its matching liability; the cap is a final
+            // fail-closed guard against storage corruption/partial migration.
+            let available = Self::reward_pot_balance().saturating_sub(Self::backed_liability());
+            let requested = amount.min(available);
+            let (imbalance, remainder) =
+                <T as Config>::Currency::slash(&Self::reward_pot_account(), requested);
+            drop(imbalance);
+            let burned = requested.saturating_sub(remainder);
+            TotalRewardsBurned::<T>::mutate(|total| *total = total.saturating_add(burned));
+            burned
+        }
+
+        fn burn_epoch_pool_residue(epoch: u32) -> DispatchResult {
+            Self::ensure_epoch_reward_pool_backed(epoch)?;
+            let residue = EpochRewardPool::<T>::take(epoch);
+            BackedEpochRewardPool::<T>::remove(epoch);
+            if residue == 0 {
+                return Ok(());
+            }
+            TotalEpochPoolLiability::<T>::mutate(|total| {
+                *total = total.saturating_sub(residue);
+            });
+            let burned = Self::burn_reward_pot(residue);
+            Self::deposit_event(Event::EpochRewardResidueBurned {
+                epoch,
+                amount: burned,
+            });
+            Ok(())
         }
 
         pub fn reputation_of(account: &T::AccountId) -> u32 {
@@ -1164,9 +1597,54 @@ pub mod pallet {
             // value would fail-decode to empty and drop prior slashes.
             Self::ensure_slash_history_migrated(&account);
             let prior_offences = Self::recent_slash_offences(&account, T::ChainEpoch::get());
-            let current_balance = Self::reward_balances(&account);
-            let outcome = apply_slash(current_balance, &reason, prior_offences);
+            // The pre-pot ledger remains frozen, but retains the historical
+            // percentage reduction semantics for compatibility/telemetry.
+            let legacy_balance = RewardBalances::<T>::get(&account);
+            let outcome = apply_slash(legacy_balance, &reason, prior_offences);
             RewardBalances::<T>::insert(&account, outcome.remaining_balance);
+
+            // Apply the same percentage to effective pending + claimable
+            // backed rewards. Compute the deduction ONCE over
+            // their sum so splitting a small balance across the two buckets
+            // cannot gain a rounding unit. Pending is debited first; its FIFO
+            // entries stay gross and debt is consumed lazily at maturity,
+            // keeping this path O(1).
+            let pending_balance = PendingRewardBalances::<T>::get(&account);
+            let claimable_balance = ClaimableRewards::<T>::get(&account);
+            let backed_slashed = pending_balance
+                .saturating_add(claimable_balance)
+                .saturating_mul(outcome.applied_bps as u128)
+                .saturating_div(10_000);
+            let pending_slashed = backed_slashed.min(pending_balance);
+            let claimable_slashed = backed_slashed.saturating_sub(pending_slashed);
+            if pending_slashed > 0 {
+                PendingRewardBalances::<T>::insert(
+                    &account,
+                    pending_balance.saturating_sub(pending_slashed),
+                );
+                PendingSlashDebt::<T>::mutate(&account, |debt| {
+                    *debt = debt.saturating_add(pending_slashed);
+                });
+            }
+            if claimable_slashed > 0 {
+                ClaimableRewards::<T>::insert(
+                    &account,
+                    claimable_balance.saturating_sub(claimable_slashed),
+                );
+            }
+            if backed_slashed > 0 {
+                TotalRewardLiability::<T>::mutate(|total| {
+                    *total = total.saturating_sub(backed_slashed);
+                });
+                // Because only reward liability was reduced, burning this
+                // exact amount leaves the epoch-pool backing untouched.
+                let burned = Self::burn_reward_pot(backed_slashed);
+                Self::deposit_event(Event::BackedRewardsSlashed {
+                    account: account.clone(),
+                    amount: burned,
+                    reason,
+                });
+            }
             SlashCount::<T>::insert(&account, Self::slash_count(&account).saturating_add(1));
 
             // Slash the reserved on-chain worker bond by the same fraction, so a
@@ -1201,7 +1679,7 @@ pub mod pallet {
             SlashHistory::<T>::mutate(&account, |history| {
                 let record = SlashRecord {
                     reason,
-                    amount: outcome.slashed_amount,
+                    amount: outcome.slashed_amount.saturating_add(backed_slashed),
                     applied_bps: outcome.applied_bps,
                     epoch,
                     chain_epoch: T::ChainEpoch::get(),
@@ -1214,7 +1692,7 @@ pub mod pallet {
 
             Self::deposit_event(Event::AccountSlashed {
                 account,
-                amount: outcome.slashed_amount,
+                amount: outcome.slashed_amount.saturating_add(backed_slashed),
                 applied_bps: outcome.applied_bps,
                 reason,
             });
@@ -1351,14 +1829,6 @@ pub mod pallet {
             // slashes for an already-settled `(task, epoch, worker)`.
         }
 
-        /// Settle rewards for the previous epoch.
-        ///
-        /// Processes at most `MaxRewardRecipients` indexed workers. Larger
-        /// epochs must be advanced with repeated root batch calls.
-        pub fn settle_epoch_rewards(prev_epoch: u32) {
-            Self::settle_epoch_rewards_batch_internal(prev_epoch, T::MaxRewardRecipients::get());
-        }
-
         /// Copy at most `limit` touched tasks into [`TaskSettledEpochs`] and
         /// consume their alignment. Returns true once the prefix is empty
         /// and the epoch-number gate can close.
@@ -1373,6 +1843,10 @@ pub mod pallet {
                 TaskSettledEpochs::<T>::insert(task_id, epoch, true);
                 T::Alignment::consume_alignment(task_id, epoch);
                 EpochTouchedTasks::<T>::remove(epoch, task_id);
+                UnsettledRewardEpochsByTask::<T>::mutate_exists(task_id, |maybe_count| {
+                    let remaining = maybe_count.unwrap_or_default().saturating_sub(1);
+                    *maybe_count = (remaining > 0).then_some(remaining);
+                });
             }
             if EpochTouchedTasks::<T>::iter_prefix(epoch).next().is_some() {
                 return false;
@@ -1382,9 +1856,14 @@ pub mod pallet {
             true
         }
 
-        pub fn settle_epoch_rewards_batch_internal(prev_epoch: u32, max_recipients: u32) -> u32 {
+        fn settle_epoch_rewards_batch_internal(
+            prev_epoch: u32,
+            max_recipients: u32,
+        ) -> Result<u32, DispatchError> {
+            Self::ensure_epoch_reward_pool_backed(prev_epoch)?;
+            Self::ensure_reward_pot_solvent()?;
             if prev_epoch == 0 || SettledEpochs::<T>::get(prev_epoch) {
-                return 0;
+                return Ok(0);
             }
 
             let limit = max_recipients.min(T::MaxRewardRecipients::get()).max(1) as usize;
@@ -1443,14 +1922,14 @@ pub mod pallet {
                 {
                     EpochSettlementCursor::<T>::remove(prev_epoch);
                     if Self::mark_epoch_settled(prev_epoch, limit as u32) {
-                        EpochRewardPool::<T>::remove(prev_epoch);
+                        Self::burn_epoch_pool_residue(prev_epoch)?;
                     }
                     Self::deposit_event(Event::EpochRewardsSettled {
                         epoch: prev_epoch,
                         num_recipients: 0,
                     });
                 }
-                return 0;
+                return Ok(0);
             }
 
             // Eligible entries carry the tasks that failed so scoring can be
@@ -1459,6 +1938,15 @@ pub mod pallet {
                 Vec::new();
             for contribution in contributions.into_iter() {
                 let account = contribution.account.clone();
+                let (has_pending_v2_round, terminal_v2_tasks) =
+                    Self::v2_round_gate(prev_epoch, &account);
+                if has_pending_v2_round {
+                    // A non-terminal aggregation round is infrastructure work
+                    // still in progress. Preserve every worker/task component
+                    // so a later crank can decide it from terminal chain state;
+                    // absence of Finalized is never worker evidence.
+                    continue;
+                }
                 let audit_failed = Self::live_audit_failed_tasks(prev_epoch, &account);
                 let has_inconclusive =
                     EpochAuditInconclusivePresent::<T>::get(prev_epoch, &account);
@@ -1510,6 +1998,16 @@ pub mod pallet {
                         excluded_tasks.push(*task_id);
                     }
                 }
+                for task_id in terminal_v2_tasks.iter() {
+                    if !excluded_tasks.contains(task_id) {
+                        excluded_tasks.push(*task_id);
+                    }
+                    Self::deposit_event(Event::AuditContributionWithheld {
+                        task_id: *task_id,
+                        epoch: prev_epoch,
+                        account: account.clone(),
+                    });
+                }
                 for (task_id, _) in sketch_failures.iter() {
                     if !excluded_tasks.contains(task_id) {
                         excluded_tasks.push(*task_id);
@@ -1549,13 +2047,13 @@ pub mod pallet {
                     .is_none()
                     && Self::mark_epoch_settled(prev_epoch, limit as u32)
                 {
-                    EpochRewardPool::<T>::remove(prev_epoch);
+                    Self::burn_epoch_pool_residue(prev_epoch)?;
                 }
                 Self::deposit_event(Event::EpochRewardsSettled {
                     epoch: prev_epoch,
                     num_recipients: 0,
                 });
-                return 0;
+                return Ok(0);
             }
 
             // Complete the scoring inputs before paying, averaged only over
@@ -1630,9 +2128,9 @@ pub mod pallet {
                 pool_remaining = pool_remaining.saturating_sub(reward);
                 let account = entry.account.clone();
 
-                RewardBalances::<T>::mutate(&account, |balance| {
-                    *balance = balance.saturating_add(reward);
-                });
+                if reward > 0 {
+                    Self::enqueue_pending_reward(&account, reward, prev_epoch)?;
+                }
 
                 // Invariant: reputation uses the worker's batch-size-independent
                 // quality factor and the raw stored score.
@@ -1657,9 +2155,9 @@ pub mod pallet {
             {
                 EpochSettlementCursor::<T>::remove(prev_epoch);
                 if Self::mark_epoch_settled(prev_epoch, limit as u32) {
-                    // Drop any pool residue (e.g. funding drawn for workers that
-                    // were later slashed) — the escrow behind it is already burned.
-                    EpochRewardPool::<T>::remove(prev_epoch);
+                    // Funding not awarded is an explicit currency burn, not
+                    // an invisible sovereign-pot surplus.
+                    Self::burn_epoch_pool_residue(prev_epoch)?;
                 }
             }
             Self::deposit_event(Event::EpochRewardsSettled {
@@ -1667,7 +2165,7 @@ pub mod pallet {
                 num_recipients,
             });
 
-            num_recipients
+            Ok(num_recipients)
         }
 
         /// Record an on-chain-verified V2.1 sketch status for one
@@ -1707,20 +2205,22 @@ pub mod pallet {
             let mut failures = Vec::new();
 
             for task_id in sketch_tasks.iter() {
-                let reason = if !T::RoundFinalized::is_finalized(*task_id, epoch) {
-                    Some(SlashReason::MissingSketchOpening)
-                } else {
-                    match EpochSketchStatus::<T>::get((*task_id, epoch, account)) {
-                        Some(SketchVerificationStatus::Verified) => None,
-                        Some(SketchVerificationStatus::SketchMismatch) => {
-                            Some(SlashReason::SketchMismatch)
-                        }
-                        Some(SketchVerificationStatus::PayloadInconsistency) => {
-                            Some(SlashReason::PayloadInconsistency)
-                        }
-                        Some(SketchVerificationStatus::MissingOpening) | None => {
-                            Some(SlashReason::MissingSketchOpening)
-                        }
+                // Non-finalized tasks were either deferred or classified as
+                // terminal infrastructure failures by `v2_round_gate`; neither
+                // state is proof of worker misconduct.
+                if !T::RoundFinalized::is_finalized(*task_id, epoch) {
+                    continue;
+                }
+                let reason = match EpochSketchStatus::<T>::get((*task_id, epoch, account)) {
+                    Some(SketchVerificationStatus::Verified) => None,
+                    Some(SketchVerificationStatus::SketchMismatch) => {
+                        Some(SlashReason::SketchMismatch)
+                    }
+                    Some(SketchVerificationStatus::PayloadInconsistency) => {
+                        Some(SlashReason::PayloadInconsistency)
+                    }
+                    Some(SketchVerificationStatus::MissingOpening) | None => {
+                        Some(SlashReason::MissingSketchOpening)
                     }
                 };
                 if let Some(reason) = reason {
@@ -1728,6 +2228,28 @@ pub mod pallet {
                 }
             }
             failures
+        }
+
+        /// Return `(has_pending_round, terminal_failures)` for this worker's
+        /// bounded V2 task set. A pending round defers the entire aggregate
+        /// worker entry because its task components must be scored together;
+        /// terminal infrastructure failures can be removed as abstentions.
+        fn v2_round_gate(
+            epoch: u32,
+            account: &T::AccountId,
+        ) -> (bool, Vec<flchain_task_registry::TaskId>) {
+            let mut terminal_failures = Vec::new();
+            for task_id in EpochSketchTasks::<T>::get(epoch, account) {
+                if T::RoundFinalized::is_finalized(task_id, epoch) {
+                    continue;
+                }
+                if T::RoundFinalized::is_terminal_failure(task_id, epoch) {
+                    terminal_failures.push(task_id);
+                } else {
+                    return (true, Vec::new());
+                }
+            }
+            (false, terminal_failures)
         }
 
         /// Rebuild the aggregate contribution from only the worker's clean
@@ -1815,10 +2337,32 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         if pallet::TaskSettledEpochs::<T>::get(task_id, epoch) {
             return;
         }
+
+        // Move real reserved task funding into the sovereign pot BEFORE
+        // creating any contribution/reward liability. An exhausted task
+        // budget therefore produces no unbacked contribution record.
+        let pot = pallet::Pallet::<T>::reward_pot_account();
+        let drawn =
+            flchain_task_registry::Pallet::<T>::draw_task_reward(
+                task_id,
+                &pot,
+                <<T as pallet::Config>::BaseRewardPerCommitment as frame_support::traits::Get<
+                    u128,
+                >>::get(),
+            );
+        if drawn == 0 {
+            return;
+        }
+
         // A newly seen task reopens the epoch-number drain flag so a later
         // permissionless settle can pay it.
         pallet::SettledEpochs::<T>::remove(epoch);
-        pallet::EpochTouchedTasks::<T>::insert(epoch, task_id, true);
+        if !pallet::EpochTouchedTasks::<T>::contains_key(epoch, task_id) {
+            pallet::EpochTouchedTasks::<T>::insert(epoch, task_id, true);
+            pallet::UnsettledRewardEpochsByTask::<T>::mutate(task_id, |count| {
+                *count = count.saturating_add(1);
+            });
+        }
         // A late audit for a previously settled sibling task may have
         // written task-agnostic stats; drop them when this worker starts
         // a fresh contribution at the same training-epoch number.
@@ -1868,19 +2412,13 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
             }
         }
 
-        // Fund the epoch pool from the task's escrow: the drawn amount is
-        // burned from the creator's reserve, so every distributable reward
-        // unit is backed by real task funding.
-        let drawn =
-            flchain_task_registry::Pallet::<T>::draw_task_reward(
-                task_id,
-                <<T as pallet::Config>::BaseRewardPerCommitment as frame_support::traits::Get<
-                    u128,
-                >>::get(),
-            );
-        if drawn > 0 {
-            pallet::EpochRewardPool::<T>::mutate(epoch, |pool| *pool = pool.saturating_add(drawn));
-        }
+        pallet::EpochRewardPool::<T>::mutate(epoch, |pool| *pool = pool.saturating_add(drawn));
+        pallet::BackedEpochRewardPool::<T>::mutate(epoch, |backed| {
+            *backed = backed.saturating_add(drawn);
+        });
+        pallet::TotalEpochPoolLiability::<T>::mutate(|total| {
+            *total = total.saturating_add(drawn);
+        });
     }
 
     fn on_audit_resolved(

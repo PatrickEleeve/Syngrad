@@ -40,12 +40,34 @@ pub enum TaskStatus {
     Pending,
     Assigned,
     Completed,
-    /// NOTE(MED-6): reserved for a future cancel extrinsic — there is no
-    /// write point today, so a task can never actually reach this state.
-    /// Cancellation with an escrow refund is deliberately NOT implemented:
-    /// rewards are drawn from the creator's `TASK_RESERVE_ID` reserve by
-    /// burning it, so no refund path exists by design (see `draw_task_reward`).
+    /// Reserved for a future cancel extrinsic — there is no write point today,
+    /// so a task can never actually reach this state. Normal task completion
+    /// refunds only the undrawn named-reserve remainder; cancellation policy is
+    /// intentionally left undefined until an explicit call is implemented.
     Cancelled,
+}
+
+/// Two-phase shutdown boundary for an assigned task.
+///
+/// New commitments stop immediately at `requested_at`. The creator can
+/// reclaim undrawn escrow only at or after `complete_after` and only after the
+/// runtime-wired completion guard proves work from `drain_epoch` has drained.
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub struct TaskCompletionData<BlockNumber> {
+    pub requested_at: BlockNumber,
+    pub complete_after: BlockNumber,
+    pub drain_epoch: u32,
 }
 
 #[derive(

@@ -56,11 +56,14 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     fn crank_round(participants: u32) -> Weight {
         // Reads: round, task, bonded aggregators, interval, block number;
         // writes: round state (+ outcome on timeout close) plus a full
-        // RoundOpenings prefix clear (Codex P1).
+        // RoundOpenings prefix clear (Codex P1). Completion-aware open/close
+        // also reads the request snapshot and may update the cached pending
+        // shard/status keys. These are deliberately conservative pending a
+        // benchmark rerun with the shutdown path enabled.
         let n = participants as u64;
         T::DbWeight::get()
-            .reads_writes(5, 2u64.saturating_add(n))
-            .saturating_add(Weight::from_parts(50_000_000, 0))
+            .reads_writes(10, 6u64.saturating_add(n))
+            .saturating_add(Weight::from_parts(75_000_000, 16 * 1024))
     }
 
     fn close_commits() -> Weight {
@@ -93,9 +96,11 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     }
 
     fn finalize_unattested() -> Weight {
+        // Worst case includes completion-snapshot reads, barrier progress,
+        // and the O(1) drain frontier/status update.
         T::DbWeight::get()
-            .reads_writes(3, 2)
-            .saturating_add(Weight::from_parts(30_000_000, 0))
+            .reads_writes(12, 10)
+            .saturating_add(Weight::from_parts(60_000_000, 16 * 1024))
     }
 
     fn settle_round() -> Weight {
@@ -142,10 +147,12 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     }
 
     fn attest_round() -> Weight {
-        // Committee membership read + vote write + quorum evaluation.
+        // Committee membership read + vote write + quorum evaluation. At
+        // quorum this includes the same barrier and completion-cache writes
+        // as `finalize_unattested`.
         T::DbWeight::get()
-            .reads_writes(4, 2)
-            .saturating_add(Weight::from_parts(50_000_000, 0))
+            .reads_writes(13, 10)
+            .saturating_add(Weight::from_parts(80_000_000, 16 * 1024))
     }
 
     fn submit_round_challenge() -> Weight {
@@ -173,8 +180,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 impl WeightInfo for () {
     fn crank_round(participants: u32) -> Weight {
         Weight::from_parts(
-            50_000_000u64.saturating_add((participants as u64).saturating_mul(1_000)),
-            0,
+            75_000_000u64.saturating_add((participants as u64).saturating_mul(1_000)),
+            16 * 1024,
         )
     }
     fn close_commits() -> Weight {
@@ -187,7 +194,7 @@ impl WeightInfo for () {
         Weight::from_parts(100_000_000, 0)
     }
     fn finalize_unattested() -> Weight {
-        Weight::from_parts(30_000_000, 0)
+        Weight::from_parts(60_000_000, 16 * 1024)
     }
     fn settle_round() -> Weight {
         Weight::from_parts(30_000_000, 0)
@@ -206,7 +213,7 @@ impl WeightInfo for () {
         Weight::from_parts(100_000_000, 0)
     }
     fn attest_round() -> Weight {
-        Weight::from_parts(50_000_000, 0)
+        Weight::from_parts(80_000_000, 16 * 1024)
     }
     fn submit_round_challenge() -> Weight {
         Weight::from_parts(200_000_000, 0)

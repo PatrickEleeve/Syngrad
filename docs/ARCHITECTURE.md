@@ -7,7 +7,7 @@ architecture, component interactions, and design decisions.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `33` |
+| Runtime `spec_version` | `34` |
 | FL protocol version | `3` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -20,10 +20,36 @@ architecture, component interactions, and design decisions.
 | Audit outcomes | `PASS, FAIL, INCONCLUSIVE` |
 | `INCONCLUSIVE` reward policy | `withhold-task-no-slash` |
 | `retry_audit_committee` call index | `18` |
+| Reward funding model | `task-reserve-to-sovereign-pot` |
+| Reward sovereign `PalletId` | `fl/rewar` |
+| Reward claimable on chain | `True` |
+| Reward maturity policy | `audit-finality-then-delay` |
+| Reward maturity delay (blocks) | `1` |
+| Reward maturity batch cap | `64` |
+| `mature_rewards` / `claim_rewards` call indices | `10` / `11` |
+| Legacy Root reward funding | `False` |
+| Undrawn task escrow policy | `refund-creator` |
+| Reward slash/residue sink | `burn` |
+| Per-epoch reward backing | `strict-per-epoch-pool-equality` |
+| Legacy epoch-pool rollout | `fail-closed-reset-required` |
+| Task completion policy | `creator-request-permissionless-drained-finalize` |
+| Task completion request/finalize call indices | `18` / `4` |
+| Task completion cooldown (blocks) | `1400` |
+| Task completion drain scope | `aggregation-audit-reward` |
+| Rejects new commitments after completion request | `True` |
+| Completion escrow recipient | `stored-task-creator` |
+| Completion snapshot policy | `transactional-bounded-shard-snapshot` |
+| Missing completion snapshot | `fail-closed-reset-required` |
+| Completion request weight bound | `MaxAssignmentsPerTask` |
+| Completion carry policy | `preserve-barrier-carry-drain-admitted-only` |
+| Completion guard storage | `TaskRegistry.TaskCompletionRequests, Aggregation.CompletionDrainStatus, Aggregation.CompletionDrainPendingShards, FlPow.PendingSelectionsByTask, FlPow.VerifiedV2CommitmentShards, Rewards.UnsettledRewardEpochsByTask` |
+| Closing-epoch terminal failure | `closing-epoch-withhold-no-worker-fault` |
+| Creator reward escrow accounting | `aggregate-named-reserve-equality` |
+| Creator reward escrow storage | `TaskRegistry.CreatorRewardEscrowTotal` |
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
 | Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
 | Protobuf package | `flchain.v1` |
-| Python min supported runtime spec | `33` |
+| Python min supported runtime spec | `34` |
 | PoTT required in production | `True` |
 | Default audit policy configured in production | `True` |
 | Unattested finalize allowed in production | `False` |
@@ -92,9 +118,9 @@ chain/
 | Pallet | Responsibility | Key extrinsics |
 |---|---|---|
 | `fl-pow` | Verify commitments, schedule PoTT audits, manage bonded committee votes and chain-owned audit policies | `submit_commitment`, `set_public_params`, `set_audit_execution_policy`, `assign_task_audit_policy` |
-| `task-registry` | Task lifecycle, assignments, dataset commitments, and worker/aggregator/verifier bonds | `create_task`, `assign_task`, `register_worker`, `commit_task_dataset`, `bond_aggregator`, `bond_verifier` |
+| `task-registry` | Task lifecycle, two-phase guarded completion, assignments, dataset commitments, reward escrow, and worker/aggregator/verifier bonds | `create_task`, `assign_task`, `request_task_completion`, `complete_task`, `register_worker`, `commit_task_dataset`, `bond_aggregator`, `bond_verifier` |
 | `aggregation` | Per-shard round state machine, openings, proposals, attestations, challenges, and epoch barrier | `crank_round`, `submit_openings`, `propose_aggregate`, `attest_round` |
-| `rewards` | Escrow-funded rewards, slashing, reputation | `settle_epoch_rewards_batch` (permissionless crank), `record_epoch_sketch_status` (bonded aggregator), `fund_account` / `slash_account` (Root testnet tooling) |
+| `rewards` | Sovereign-pot-backed reward settlement, maturity, claims, slashing, and reputation | `settle_epoch_rewards_batch`, `mature_rewards` (permissionless cranks), `claim_rewards` (beneficiary), `record_epoch_sketch_status` (bonded aggregator), `slash_account` (Root) |
 | `dpos` | Elect the Session validator set used by Aura and GRANDPA | `register_candidate`, `delegate`, `run_election` |
 
 ### Privacy Library (`privacy/`)
@@ -196,13 +222,32 @@ SecureAggregator                       (off-chain Python gRPC server)
 Rewards pallet                         (on-chain)
     │  Wait until delayed selection and every provisional/challenge audit is
     │  terminal; unresolved workers remain escrowed behind a bounded cursor
+    │  Draw real creator escrow into the fl/rewar sovereign pot before
+    │  recording the corresponding epoch-pool liability
     │  ContributionWeight (Shapley-style approximation, permutation sampling)
     │  × audit pass rate × reliability × clipped loss delta (spec 14)
     │  R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
-    │  settle_epoch_rewards_batch (pays from the task-escrow-funded pool)
+    │  settle_epoch_rewards_batch → one-block-delayed PendingRewards
+    │  mature_rewards (bounded crank) → ClaimableRewards
+    │  claim_rewards (beneficiary signature) → real pot transfer
+    │  Reward slashes and epoch residue burn matching pot currency
+    │  request_task_completion closes commitment admission; after 1,400
+    │  blocks and aggregation+audit+reward drain, any signer may complete;
+    │  undrawn escrow always returns to the stored creator
     ▼
 Next epoch begins
 ```
+
+The reward pot is a custody account, not an issuance source. Its free balance
+must cover the sum of live epoch-pool liability plus effective pending and
+claimable rewards; each `EpochRewardPool` must also exactly equal its local
+`BackedEpochRewardPool`. A creator's shared named reserve must equal
+`CreatorRewardEscrowTotal`, preventing sibling-task reserve confusion. The
+pre-spec-34 `RewardBalances` storage prefix is retained only as a frozen,
+unbacked compatibility ledger and cannot be claimed. Runtime spec 34
+introduces this state model as a testnet-reset boundary; old non-zero epoch
+pools fail closed rather than borrowing new backing. The FL wire protocol
+remains version 3.
 
 ---
 

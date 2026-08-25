@@ -215,6 +215,8 @@ def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
     assert "OPERATOR_RESOLVE_AUDITS: 0" in operator
     assert "audit-reveal-data:/var/lib/flchain-audit" in operator
     assert "OPERATOR_AUDIT_CLEANUP_STATE" in operator
+    assert "OPERATOR_MATURE_BATCHES_PER_TICK" in operator
+    assert "OPERATOR_MATURE_ITEMS_PER_BATCH" in operator
 
     aggregator_image = (ROOT / "docker" / "Dockerfile.aggregator").read_text(
         encoding="utf-8"

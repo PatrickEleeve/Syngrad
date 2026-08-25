@@ -569,6 +569,28 @@ pub mod pallet {
         ValueQuery,
     >;
 
+    /// Lightweight presence index for verified V2 commitment shards, keyed
+    /// by `(task, training epoch)`.
+    ///
+    /// Aggregation completion/reward guards need only shard presence. Reading
+    /// [`VerifiedCommitments`] for every recipient would repeatedly decode
+    /// the bounded vector's proof blobs, so successful V2 submissions and
+    /// pruning rebuild this de-duplicated index. Absence of an index key is
+    /// treated as legacy/unmigrated state by [`Pallet::v2_commitment_shards`],
+    /// which falls back to the authoritative commitments instead of failing
+    /// open. An explicitly stored empty vector after pruning is authoritative.
+    #[pallet::storage]
+    #[pallet::getter(fn verified_v2_commitment_shards)]
+    pub type VerifiedV2CommitmentShards<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        flchain_task_registry::TaskId,
+        Blake2_128Concat,
+        u32,
+        BoundedVec<u16, T::MaxVerifiedCommitmentsPerTask>,
+        ValueQuery,
+    >;
+
     #[pallet::storage]
     #[pallet::getter(fn pending_audits)]
     pub type PendingAudits<T: Config> = StorageMap<
@@ -588,6 +610,19 @@ pub mod pallet {
         BoundedVec<AuditSelectionOf<T>, T::MaxVerifiedCommitmentsPerTask>,
         ValueQuery,
     >;
+
+    /// Number of delayed audit selections that have not reached their
+    /// entropy-resolution block, keyed by task.
+    ///
+    /// [`PendingAuditSelections`] is keyed by future block number, so a task
+    /// completion guard cannot find its entries without scanning an
+    /// unbounded set of block buckets. This O(1) companion is incremented
+    /// only after an entry is successfully queued and decremented exactly
+    /// once when that entry is consumed by the resolution hook.
+    #[pallet::storage]
+    #[pallet::getter(fn pending_selections_by_task)]
+    pub type PendingSelectionsByTask<T: Config> =
+        StorageMap<_, Blake2_128Concat, flchain_task_registry::TaskId, u32, ValueQuery>;
 
     /// Number of delayed audit selections that have not reached their entropy
     /// resolution block, keyed by `(training epoch, worker)`.
@@ -1301,6 +1336,9 @@ pub mod pallet {
         LegacyAuditVoteRetired,
         /// P1: reveals are forbidden during the commit-only phase.
         AuditRevealPhaseNotOpen,
+        /// The task creator requested completion. Work admitted before the
+        /// request may drain, but no new commitment can enter afterwards.
+        TaskCompletionPending,
     }
 
     #[pallet::genesis_config]
@@ -1449,6 +1487,10 @@ pub mod pallet {
             ensure!(
                 task.status == TaskStatus::Assigned,
                 Error::<T>::TaskNotAssigned
+            );
+            ensure!(
+                flchain_task_registry::Pallet::<T>::task_accepts_new_work(commitment.task_id),
+                Error::<T>::TaskCompletionPending
             );
             let assigned = flchain_task_registry::Pallet::<T>::assignments_for(commitment.task_id)
                 .iter()
@@ -1632,11 +1674,49 @@ pub mod pallet {
 
             let mut verified_commitment = commitment.clone();
             verified_commitment.submitted_at = submission_block;
-            VerifiedCommitments::<T>::try_mutate(commitment.task_id, |entries| {
-                entries
-                    .try_push(verified_commitment)
-                    .map_err(|_| Error::<T>::TooManyVerifiedCommitments)
-            })?;
+            let indexed_v2_shards: Option<BoundedVec<u16, T::MaxVerifiedCommitmentsPerTask>> =
+                VerifiedCommitments::<T>::try_mutate(
+                    commitment.task_id,
+                    |entries| -> Result<
+                        Option<BoundedVec<u16, T::MaxVerifiedCommitmentsPerTask>>,
+                        Error<T>,
+                    > {
+                        entries
+                            .try_push(verified_commitment)
+                            .map_err(|_| Error::<T>::TooManyVerifiedCommitments)?;
+                        if commitment.verification_profile
+                            != flchain_task_registry::VerificationProfile::V2Sketch
+                        {
+                            return Ok(None);
+                        }
+
+                        // Rebuild from the authoritative vector rather than merely
+                        // appending this shard. That lazily incorporates any
+                        // pre-index commitments from the same epoch during an
+                        // upgrade without ever treating a partial index as complete.
+                        let mut shards: BoundedVec<u16, T::MaxVerifiedCommitmentsPerTask> =
+                            Default::default();
+                        for entry in entries.iter().filter(|entry| {
+                            entry.epoch == commitment.epoch
+                                && entry.verification_profile
+                                    == flchain_task_registry::VerificationProfile::V2Sketch
+                        }) {
+                            if !shards.contains(&entry.shard_index) {
+                                shards
+                                    .try_push(entry.shard_index)
+                                    .map_err(|_| Error::<T>::TooManyVerifiedCommitments)?;
+                            }
+                        }
+                        Ok(Some(shards))
+                    },
+                )?;
+            if let Some(shards) = indexed_v2_shards {
+                VerifiedV2CommitmentShards::<T>::insert(
+                    commitment.task_id,
+                    commitment.epoch,
+                    shards,
+                );
+            }
 
             SubmittedCommitments::<T>::insert(
                 (
@@ -1785,34 +1865,70 @@ pub mod pallet {
         ) -> DispatchResult {
             Self::ensure_root_or_retention_elapsed(origin, task_id, before_epoch)?;
             let pending = PendingAudits::<T>::get(task_id);
-            let removed = VerifiedCommitments::<T>::mutate(task_id, |entries| {
-                let before = entries.len();
-                entries.retain(|commitment| {
-                    if commitment.epoch >= before_epoch {
-                        return true;
+            let (removed, rebuilt_v2_indexes) =
+                VerifiedCommitments::<T>::try_mutate(task_id, |entries| {
+                    // Capture every V2 epoch represented before pruning so an
+                    // epoch whose last commitment is removed receives an
+                    // explicit authoritative EMPTY index (rather than an
+                    // absent key that triggers the legacy fallback).
+                    let mut v2_epochs = Vec::new();
+                    for commitment in entries.iter().filter(|commitment| {
+                        commitment.verification_profile
+                            == flchain_task_registry::VerificationProfile::V2Sketch
+                    }) {
+                        if !v2_epochs.contains(&commitment.epoch) {
+                            v2_epochs.push(commitment.epoch);
+                        }
                     }
-                    // A challenge committee re-validates the original DP
-                    // opening and transcript profile from this commitment.
-                    // Epoch retention must not erase that evidence while a
-                    // settled verdict is still challengeable or challenged.
-                    let key = super::audit_key(
-                        task_id,
-                        &commitment.worker,
-                        commitment.epoch,
-                        commitment.shard_index,
-                    );
-                    let base_pending = pending.iter().any(|audit| {
-                        audit.worker == commitment.worker
-                            && audit.epoch == commitment.epoch
-                            && audit.shard_index == commitment.shard_index
+
+                    let before = entries.len();
+                    entries.retain(|commitment| {
+                        if commitment.epoch >= before_epoch {
+                            return true;
+                        }
+                        // A challenge committee re-validates the original DP
+                        // opening and transcript profile from this commitment.
+                        // Epoch retention must not erase that evidence while a
+                        // settled verdict is still challengeable or challenged.
+                        let key = super::audit_key(
+                            task_id,
+                            &commitment.worker,
+                            commitment.epoch,
+                            commitment.shard_index,
+                        );
+                        let base_pending = pending.iter().any(|audit| {
+                            audit.worker == commitment.worker
+                                && audit.epoch == commitment.epoch
+                                && audit.shard_index == commitment.shard_index
+                        });
+                        base_pending
+                            || AuditVoteDeadlines::<T>::contains_key(key)
+                            || SettledAuditVotes::<T>::contains_key(key)
+                            || AuditChallenges::<T>::contains_key(key)
                     });
-                    base_pending
-                        || AuditVoteDeadlines::<T>::contains_key(key)
-                        || SettledAuditVotes::<T>::contains_key(key)
-                        || AuditChallenges::<T>::contains_key(key)
-                });
-                (before - entries.len()) as u32
-            });
+
+                    let mut indexes = Vec::new();
+                    for epoch in v2_epochs {
+                        let mut shards: BoundedVec<u16, T::MaxVerifiedCommitmentsPerTask> =
+                            Default::default();
+                        for commitment in entries.iter().filter(|commitment| {
+                            commitment.epoch == epoch
+                                && commitment.verification_profile
+                                    == flchain_task_registry::VerificationProfile::V2Sketch
+                        }) {
+                            if !shards.contains(&commitment.shard_index) {
+                                shards
+                                    .try_push(commitment.shard_index)
+                                    .map_err(|_| Error::<T>::TooManyVerifiedCommitments)?;
+                            }
+                        }
+                        indexes.push((epoch, shards));
+                    }
+                    Ok::<_, Error<T>>(((before - entries.len()) as u32, indexes))
+                })?;
+            for (epoch, shards) in rebuilt_v2_indexes {
+                VerifiedV2CommitmentShards::<T>::insert(task_id, epoch, shards);
+            }
             Self::deposit_event(Event::VerifiedCommitmentsPruned {
                 task_id,
                 before_epoch,
@@ -2919,6 +3035,38 @@ pub mod pallet {
                 .collect()
         }
 
+        /// Unique shards with a verified V2 commitment in `(task, epoch)`.
+        ///
+        /// New submissions and pruning keep the compact storage index
+        /// authoritative, so completion and reward guards avoid decoding
+        /// proof-bearing commitment records. A missing key can only mean
+        /// zero commitments or pre-index state; derive from the source vector
+        /// in that case so an upgrade never fails open. Pruning writes an
+        /// explicit empty key once the final indexed commitment is removed.
+        pub fn v2_commitment_shards(
+            task_id: flchain_task_registry::TaskId,
+            epoch: u32,
+        ) -> Vec<u16> {
+            if VerifiedV2CommitmentShards::<T>::contains_key(task_id, epoch) {
+                return VerifiedV2CommitmentShards::<T>::get(task_id, epoch).into_inner();
+            }
+
+            let mut shards = Vec::new();
+            for commitment in VerifiedCommitments::<T>::get(task_id)
+                .iter()
+                .filter(|commitment| {
+                    commitment.epoch == epoch
+                        && commitment.verification_profile
+                            == flchain_task_registry::VerificationProfile::V2Sketch
+                })
+            {
+                if !shards.contains(&commitment.shard_index) {
+                    shards.push(commitment.shard_index);
+                }
+            }
+            shards
+        }
+
         fn epoch_round_time_ms(task_id: flchain_task_registry::TaskId, epoch: u32) -> Option<u64> {
             let (min_block, max_block) = EpochSubmissionRange::<T>::get(task_id, epoch)?;
             let span_blocks = max_block.saturating_sub(min_block).saturating_add(1);
@@ -2972,6 +3120,7 @@ pub mod pallet {
             resolve_at: u64,
             selection: AuditSelectionOf<T>,
         ) -> DispatchResult {
+            let task_id = selection.task_id;
             let epoch = selection.epoch;
             let worker = selection.worker.clone();
             PendingAuditSelections::<T>::try_mutate(resolve_at, |entries| {
@@ -2979,15 +3128,30 @@ pub mod pallet {
                     .try_push(selection)
                     .map_err(|_| Error::<T>::TooManyPendingAudits)
             })?;
+            PendingSelectionsByTask::<T>::mutate(task_id, |count| {
+                *count = count.saturating_add(1);
+            });
             PendingSelectionsByEpochWorker::<T>::mutate(epoch, &worker, |count| {
                 *count = count.saturating_add(1);
             });
             Ok(())
         }
 
-        fn finish_audit_selection(epoch: u32, worker: &T::AccountId) {
+        fn finish_audit_selection(
+            task_id: flchain_task_registry::TaskId,
+            epoch: u32,
+            worker: &T::AccountId,
+        ) {
+            PendingSelectionsByTask::<T>::mutate_exists(task_id, |maybe_count| {
+                let count = maybe_count.unwrap_or_default();
+                debug_assert!(count > 0, "resolved task selection must have been queued");
+                let remaining = count.saturating_sub(1);
+                *maybe_count = (remaining > 0).then_some(remaining);
+            });
             PendingSelectionsByEpochWorker::<T>::mutate_exists(epoch, worker, |maybe_count| {
-                let remaining = maybe_count.unwrap_or_default().saturating_sub(1);
+                let count = maybe_count.unwrap_or_default();
+                debug_assert!(count > 0, "resolved worker selection must have been queued");
+                let remaining = count.saturating_sub(1);
                 *maybe_count = (remaining > 0).then_some(remaining);
             });
         }
@@ -2998,6 +3162,16 @@ pub mod pallet {
         pub fn has_unresolved_audit_work(epoch: u32, worker: &T::AccountId) -> bool {
             PendingSelectionsByEpochWorker::<T>::get(epoch, worker) > 0
                 || UnresolvedAuditsByEpochWorker::<T>::get(epoch, worker) > 0
+        }
+
+        /// O(1) task-completion gate covering both pre-draw delayed audit
+        /// selections and every scheduled/provisional/challenged audit.
+        ///
+        /// Pending audits already live in a bounded per-task value, whose
+        /// encoded vector length can be read without decoding its entries.
+        pub fn has_unresolved_task_work(task_id: flchain_task_registry::TaskId) -> bool {
+            PendingSelectionsByTask::<T>::get(task_id) > 0
+                || PendingAudits::<T>::decode_len(task_id).unwrap_or_default() > 0
         }
 
         fn resolve_audit_selections(resolve_at: u64) {
@@ -3052,7 +3226,7 @@ pub mod pallet {
                 // The delayed decision is now known. A selected audit has its
                 // own independent unresolved counter; a non-selected
                 // commitment becomes eligible for settlement here.
-                Self::finish_audit_selection(selection.epoch, &selection.worker);
+                Self::finish_audit_selection(selection.task_id, selection.epoch, &selection.worker);
             }
         }
 

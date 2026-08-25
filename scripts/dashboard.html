@@ -277,7 +277,21 @@ function render(s) {
     tile("Difficulty k", fmt(s.difficulty_k), "min local SGD steps") +
     tile("Workers", `${fmt(activeWorkers)}`, `${fmt(workers.length)} registered`) +
     tile("Verified commitments", fmt(commits.length), "across all tasks") +
-    tile("Rewards distributed", fmt(s.total_rewards), "CMP (reward balances)");
+    tile(
+      "Claimable rewards",
+      fmt(s.total_claimable_rewards ?? s.total_rewards),
+      `${fmt(s.total_pending_rewards || 0)} CMP pending maturity`
+    ) +
+    tile(
+      "Reward pot",
+      `${fmt(s.reward_pot_balance || 0)} CMP`,
+      `${fmt(s.reward_total_liability || 0)} CMP total liability`
+    ) +
+    tile(
+      "Solvency margin",
+      `${Number(s.reward_solvency_margin || 0) >= 0 ? "+" : ""}${fmt(s.reward_solvency_margin || 0)} CMP`,
+      `${fmt(s.total_rewards_claimed || 0)} claimed · ${fmt(s.total_rewards_burned || 0)} burned`
+    );
 
   // pipeline strip
   const a = s.audits || { pending: 0, passed: 0, failed: 0 };
@@ -316,13 +330,14 @@ function render(s) {
   // workers table
   $("workers").innerHTML = workers.length ? `<table>
     <thead><tr><th>account</th><th>state</th><th class="num">submissions</th>
-    <th class="num">reputation</th><th class="num">rewards</th><th class="num">slashes</th></tr></thead>
+    <th class="num">reputation</th><th class="num">claimable</th><th class="num">pending</th><th class="num">slashes</th></tr></thead>
     <tbody>${workers.map((w) => `<tr>
       <td class="mono" title="${w.account}">${short(w.account)}</td>
       <td>${w.active ? "active" : "inactive"}${w.has_vrf_key ? " · vrf✓" : ""}</td>
       <td class="num">${fmt(w.submissions)}</td>
       <td class="num">${fmt(w.reputation)}</td>
-      <td class="num">${fmt(w.reward_balance)}</td>
+      <td class="num">${fmt(w.claimable_reward ?? w.reward_balance)}</td>
+      <td class="num">${fmt(w.pending_reward || 0)}</td>
       <td class="num"${w.slash_count ? ` style="color:var(--status-critical);font-weight:600"` : ""}>${fmt(w.slash_count)}</td>
     </tr>`).join("")}</tbody></table>` : `<div class="empty">no workers registered</div>`;
 

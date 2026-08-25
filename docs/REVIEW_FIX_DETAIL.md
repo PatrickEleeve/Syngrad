@@ -112,7 +112,7 @@
 | Med-3 | `lib.rs:998-1006` | `complete_task` 要求 `Assigned`，`TaskAlreadyCompleted` |
 | Med-4 | `scheduler.rs:39-73` | 同一任务内按 `max_concurrent_shards` 限流 |
 | Med-5 | `scheduler.rs:12-26` | 自报 `bandwidth/gpu/max_shards` clamp，reliability 恢复主导 |
-| Med-6 | `types.rs:43-49` | 明确"无退款是有意设计"注释（Cancelled 无写入点） |
+| Med-6 | `types.rs:43-49` | 当时明确 Cancelled 无写入点；spec 34 已进一步区分正常完成（退还未抽取 escrow）与仍未定义的未来 cancellation 政策 |
 | Med-7 | `lib.rs:869-878` | `crt_prime` 两两互异且 >1 校验 |
 | Med-8 | `lib.rs:1766-1778` | observer 当前 epoch 为空时回退处理上一 epoch 遗留任务 |
 | Low-9 | `lib.rs:1812-1824` | 标记 Assigned 前预检 `EpochAssignments` 容量 |
@@ -138,7 +138,7 @@
 | Low-5 | `lib.rs:428,1160-1162,1066,1078-1083` | `EpochSketchTasksOverflow` 标记，溢出贡献不可结算 |
 | Low-6 | `lib.rs:1124-1130` | `on_verified_commitment` 对已结算 epoch 直接返回，不再划扣 escrow |
 | Low-7 | `lib.rs:643,668-675` | `SLASH_ESCALATION_WINDOW_EPOCHS=10`，前科按窗口衰减 |
-| Low-8 | `lib.rs:244-253` | `RewardBalances` 兑现路径确认链内不存在，注释标注 needs confirmation |
+| Low-8 | `lib.rs:244-253` | 当时确认 `RewardBalances` 链内无兑现路径，注释标注 needs confirmation；该历史结论已由 spec 34 的真实 reward pot + `claim_rewards` 取代（见 5h） |
 
 新增 5 个回归测试；更新 `settle_epoch_rewards_updates_reputation` 断言。
 
@@ -293,7 +293,7 @@
 |---|---|---|
 | task-registry Low-7 / runtime Low-7 | extrinsic 权重硬编码、未挂 `WeightInfo` | 需专项 benchmark 生成 `SubstrateWeight`，非功能缺口；已注释 |
 | runtime Low-5 | `transaction_payment` RPC 缺失 | 需新增 `pallet-transaction-payment-rpc` 依赖，已注释 |
-| rewards Low-8 | `RewardBalances` 无兑现路径 | 确认链内无 claim extrinsic，兑现路径在链外；已注释 + needs confirmation |
+| rewards Low-8 | `RewardBalances` 无兑现路径 | 历史跳过项：当时链内无 claim extrinsic；已由 spec 34 闭环。旧 `RewardBalances` 保留为不可兑现的冻结账本，新奖励经 sovereign pot 、延迟成熟和链上 claim 支付 |
 | rewards Med-4 | 绑定 aggregator 可 grief-slash legacy V2.0 | 核实 aggregation 侧有 `AggregatorSlashReason` + `slash_leader` 独立惩罚；仅加归属约束注释 |
 | aggregation Low-2 | seed grind 窗口 | 判定有界且固有（leader 同时控制 close_commits 时机），改会破坏与 Python twin 的 seed 一致性 |
 | fl 加密/审计 High-1 子项 | 审计侧 VRF 校验 `local_entropy` | 需改 `dp_audit.py`（超出本组文件范围），已标注 |
@@ -324,7 +324,7 @@ PR #71 提交后 Codex 自动审查提出 4 条反馈，全部核实属实并已
 |---|---|---|---|---|
 | 1 | P1 | `fl/flchain_fl/chain_client.py` | HIGH-1 修复过严：生产模式构造客户端即强制要求 `CHAIN_SUDO_URI`，导致 leader/verifier/monitor 等从不做 Root 调用的客户端无法启动 | 改为**懒校验**：构造允许无 sudo_uri 通过，新增 `_require_sudo()`，仅当 `set_public_params`/`update_worker_record`/sudo 提交真正发起时才抛错要求配置 |
 | 2 | P1 | `scripts/validate_deployment_env.py` | 生产校验中 `CHAIN_ALLOW_DEV_KEYS=1` 会抑制所有 `//` 派生键检查，绕过 fail-closed | 生产模式对 `CHAIN_ALLOW_DEV_KEYS=1` 本身判为 finding，且不再用它抑制 dev 键检查 |
-| 3 | P2 | `chain/pallets/rewards/src/lib.rs:715,1005` | 首次结算/罚款时读原始 `ReputationScores` ValueQuery，新注册 worker（仅 Root `fund_account` 才初始化）读到 0 而非 DEFAULT | 改用 `reputation_of`：未初始化账户返回 DEFAULT 基数，已初始化仍读原始值（保留 HIGH-2 语义） |
+| 3 | P2 | `chain/pallets/rewards/src/lib.rs:715,1005` | 首次结算/罚款时读原始 `ReputationScores` ValueQuery，新注册 worker（当时仅 Root `fund_account` 才初始化）读到 0 而非 DEFAULT | 改用 `reputation_of`：未初始化账户返回 DEFAULT 基数，已初始化仍读原始值（保留 HIGH-2 语义）；spec 34 已将 Root `fund_account` 改为保留 ABI 的退役墓碑 |
 
 验证（本轮）：Python 定向测试 52 passed；全量 `pytest tests/` → 528 passed / 43 skipped；Rust `cargo test --workspace` → 351 passed / 2 ignored。
 
@@ -336,7 +336,7 @@ PR #71 提交后 Codex 自动审查提出 4 条反馈，全部核实属实并已
 |---|---|---|---|---|
 | 1 | P1 | `fl/flchain_fl/audit_committee.py` | commit 在落链前持久化，瞬态 RPC 错误后 `_pending` 仍标记为已提交，下一 pass 直接 reveal 一个链上从未收到的投票（可被罚） | `PendingVote` 增加 `committed` 状态：仅当 extrinsic 已入块（或确定性 duplicate 证明已入块）才置 true；未提交的 pending 下一 pass 重试 commit 而非 reveal |
 | 2 | P1 | `task-registry` `auto_assign_epoch_tasks` | LOW-11 限制 `epoch <= current`，而默认部署流程在链 epoch 0 时创建 epoch-1 任务，签名 assign 被 `EpochNotCurrent` 拒绝 | 放宽为 `epoch <= current + 1`（saturating_add），保留对任意远未来 epoch 的封堵 |
-| 3 | P1 | `task-registry` `complete_task` | 完成时删除 `TaskRewardEscrow` 账本但不 unreserve/burn，创建者保留资金永久滞留 | 完成时 `slash_reserved_named(TASK_RESERVE_ID, …)` 燃烧剩余 escrow（符合"奖励由燃烧 reserve 发放、无退款"设计） |
+| 3 | P1 | `task-registry` `complete_task` | 完成时删除 `TaskRewardEscrow` 账本但不 unreserve/burn，创建者保留资金永久滞留 | 当时改为燃烧剩余 escrow；该历史设计已被 spec 34 取代：已抽取资金进入 reward pot，未抽取 escrow 在完成时按精确金额 unreserve 退还，账本/保留金不一致则事务回滚 |
 | 4 | P2 | `rewards` `v2_sketch_slash_reason`/结算 | LOW-5 把 tracker overflow（诚实 worker 单 epoch 参与 >16 个 V2 任务）当作 `MissingSketchOpening` slash | 结算循环把 overflow 单独处理为**排除贡献不结算、不惩罚**；`v2_sketch_slash_reason` 仅处理已跟踪任务的 round-finalized 门 |
 
 验证（本轮）：Python 定向 60 passed；全量 `pytest tests/` → 528 passed / 43 skipped；Rust `cargo test --workspace` → 351 passed / 2 ignored。
@@ -383,11 +383,48 @@ PR #71 提交后 Codex 自动审查提出 4 条反馈，全部核实属实并已
 
 ---
 
+## 5h. FL-003 奖励资金闭环（2026-08-25，spec 34）
+
+| # | 位置 | 旧问题 | 当前实现 |
+|---|---|---|---|
+| 1 | `task-registry` 奖励抽取 | creator reserve 被 burn，但 rewards 只增加内部 IOU | 通过负不平衡量将实际抽取的 reserve 直接 resolve 到 `PalletId(*b"fl/rewar")` sovereign pot；仅实际到账金额进入 epoch pool/减少 task escrow |
+| 2 | `rewards` 结算与成熟 | 结算直接记 `RewardBalances`，无可支付性与有界成熟路径 | 审计/挑战终局后进入有序 `PendingRewards`；spec 34 延迟 1 块，`mature_rewards(max_items)` 由任意签名账户或 Root 有界推进持久游标 |
+| 3 | 链上兑现 | `RewardBalances` 没有 claim | `claim_rewards(amount)` 只允许 beneficiary 签名，支持部分领取，从 pot 转出真实 free balance；零额、超额、重复领取或转账失败都不会产生新价值 |
+| 4 | 奖励 slash/剩余 | 只改 IOU 或丢弃剩余无法证明资金守恒 | slash 在 effective pending + claimable 总额上只计算一次，优先减 pending，同额 burn pot backing；`PendingSlashDebt` 防止成熟时复活；epoch residue 显式 burn |
+| 5 | task 完成 | 剩余 escrow 被静默滞留/燃烧，或在已接纳工作未排空时提前退款 | creator/Root 先用 call 18 发起完成请求并立即关闭新 commitment；该请求与 Aggregation 对 committed/already-live shards 的有界 barrier snapshot 同一事务，失败则请求回滚。FlPow `VerifiedV2CommitmentShards` 提供轻量 shard 集，Aggregation 写 `CompletionDrainPendingShards` / `CompletionDrainStatus`，`PendingSelectionsByTask` 与 Rewards `UnsettledRewardEpochsByTask` 补齐 task-local guard；call 18 权重按 `MaxAssignmentsPerTask` 计入 observer scan。固定等待 1,400 blocks 后，任意 signer/Root 仅可在 aggregation + delayed/open audit/challenge + reward 状态全部排空后调用 call 4 完成；缺失 snapshot 按未排空处理，缺失 terminal marker 不记 worker FAIL；成功后 observer 清理 snapshot；退款目标固定为存储的 creator，保留金与账本不一致则事务回滚 |
+| 6 | Root/legacy/升级 | Root 可生成无 backing 的 IOU，旧状态无法安全解释 | call 0 保留 ABI：Root 返回 `LegacyRewardFundingRetired`，signed 仍为 `BadOrigin`；旧 `RewardBalances` 冻结且不可 claim；无存储迁移，测试网 reset；`spec_version=34`、`FL_PROTOCOL_VERSION=3` |
+| 7 | 同 creator 多 task | 全部任务共享同一 `TASK_RESERVE_ID`，损坏的单 task 账本可能误取 sibling reserve | 新增 `CreatorRewardEscrowTotal`；create/draw/complete 保持或要求 named reserve 等于该 creator 全部 live task ledger 之和，单 task 不一致时 fail closed |
+| 8 | epoch backing/rollout | 仅做全局 pot 偿付检查时，旧 epoch pool 可借另一 epoch 新资金，或与同 epoch 新 draw 混合后结算 | 新增 `BackedEpochRewardPool`；每次 spec-34 draw 同步增加，结算分配/残余 burn 同步扣减并清理；settlement 开始要求逐 epoch 精确相等，否则 `EpochRewardPoolBackingMismatch`。意外 live upgrade 安全拒绝但无法自动排空，必须 reset/rollback 或另行审计迁移 |
+
+可监控的核心不变式为
+`reward_pot_free_balance >= TotalEpochPoolLiability + TotalRewardLiability`。
+并且每个 epoch 必须满足
+`EpochRewardPool[e] == BackedEpochRewardPool[e]`，每个 creator 必须满足
+`named TASK_RESERVE_ID == CreatorRewardEscrowTotal[creator]`。全局后者覆盖
+effective pending 与 claimable；运维需同时推进 completion、settlement
+和 maturity，但任一 crank 停滞都只是活性问题，不得绕过审计最终性、
+跨 pallet drain 或 mint 支付。
+
+多 shard 关停时 snapshot 只向 `EpochActiveShards` 做 union，不删除历史
+carry；否则一个已提交 shard 可能单独满足 barrier。纯 carry、无已接纳
+commitment/live round 的 sibling 不进入 `CompletionDrainPendingShards`，
+也不能在关停后开新 round。有限 pending frontier 排空但 barrier 未完成
+时，缓存 terminal failure，Rewards abstain 且不归责 worker。
+
+Spec-34 无迁移 reset 清单还必须显式清空
+`TaskCompletionRequests`、`CompletionDrainStatus`、
+`CompletionDrainPendingShards`、`VerifiedV2CommitmentShards`、
+`PendingSelectionsByTask` 与 `UnsettledRewardEpochsByTask`。意外 live
+upgrade 若出现 request 但无 Aggregation snapshot，完成路径 fail closed；
+不能手工补零或把未知状态当作终局。
+
+---
+
 ## 6. 待办建议
 
 1. **专项权重 benchmark**：为 task-registry（及 dpos）生成 `SubstrateWeight` 并接线 runtime。
 2. **RPC 完善**：`transaction_payment` 费用估算 RPC（需新依赖）。
-3. **`RewardBalances` 兑现路径**：确认设计意图（链外 claim 或新增 pallet）。
+3. ~~**`RewardBalances` 兑现路径**~~：已于 spec 34 完成。旧账本不可兑现，新奖励由 sovereign pot 支撑，经延迟成熟后使用链上 `claim_rewards`。
 4. **跨进程量化位数一致性**：在 proto wire 上增加 `v2_quantization_bits` 字段做强制校验。
 5. **`dp_audit.py` 审计侧 VRF 校验**：补 `local_entropy` 来源的链上 VRF 验证。
 6. **完整链上验证**：本明细的 Rust 改动已通过 `cargo check` + `cargo test`；如需最终确认可跑 `cargo build --release`（耗时较长）。

@@ -11,7 +11,7 @@ use flchain_rewards as pallet_rewards;
 use flchain_task_registry as pallet_task_registry;
 use frame_support::genesis_builder_helper;
 use frame_support::{
-    construct_runtime, derive_impl, parameter_types,
+    PalletId, construct_runtime, derive_impl, parameter_types,
     traits::{ConstBool, ConstU8, ConstU16, ConstU32, ConstU64, ConstU128, KeyOwnerProofSystem},
     weights::{ConstantMultiplier, IdentityFee},
 };
@@ -63,7 +63,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 33: authenticated reveal-envelope v2; permissionless settled-vote
     // pruning; enumerable challenge work, challenge-key commit/reveal and
     // missing-committee recovery (FlPow call indices 15..=18).
-    spec_version: 33,
+    // 34: creator reserves fund a sovereign reward pot; audit-final rewards
+    // mature into permissionlessly claimable free balances (Rewards calls
+    // 10/11). Task completion became a two-phase, permissionlessly finalized
+    // drain that refunds only undrawn escrow (TaskRegistry call 18 + call 4).
+    spec_version: 34,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -85,6 +89,18 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// worker's sr25519 account. Mixed v2/v3 sidecars must not roll through a live
 /// audit window: unsigned or legacy envelopes cause v3 verifiers to abstain.
 pub const FL_PROTOCOL_VERSION: u32 = 3;
+
+/// A one-block post-settlement boundary keeps reward settlement and maturity
+/// independently observable. Audit/challenge finality is enforced before
+/// settlement; this delay is not a substitute for that security gate.
+pub const REWARD_MATURITY_DELAY_BLOCKS: u64 = 1;
+
+/// Hard bound for the permissionless reward-maturity crank.
+pub const MAX_MATURE_REWARDS_PER_CALL: u32 = 64;
+
+/// Minimum delay after a creator announces task completion. Actual completion
+/// also requires the runtime's aggregation/audit/reward drain guard to pass.
+pub const TASK_COMPLETION_COOLDOWN_BLOCKS: u64 = 1_400;
 
 /// Number of PoTT transcript steps sampled and re-executed per audited round.
 ///
@@ -339,6 +355,36 @@ impl frame_support::traits::Get<u32> for DposEpochProvider {
     }
 }
 
+/// Cross-pallet task shutdown proof. A completion request may refund its
+/// creator only after every commitment admitted before the request has left
+/// the aggregation, audit, and reward-settlement state machines.
+pub struct RuntimeTaskCompletionGuard;
+impl pallet_task_registry::TaskCompletionGuard for RuntimeTaskCompletionGuard {
+    fn is_drained(task_id: pallet_task_registry::TaskId, drain_epoch: u32) -> bool {
+        !FlPow::has_unresolved_task_work(task_id)
+            && !Rewards::has_unsettled_task_rewards(task_id)
+            && !Aggregation::has_completion_work(task_id, drain_epoch)
+    }
+}
+
+/// Transactional lifecycle bridge for the bounded aggregation drain. The
+/// request hook freezes all pre-request shard work before the completion
+/// request becomes externally visible; the completion hook reclaims the
+/// ephemeral drain/barrier state after the task escrow is safely refunded.
+pub struct RuntimeTaskCompletionObserver;
+impl pallet_task_registry::TaskCompletionObserver for RuntimeTaskCompletionObserver {
+    fn on_requested(
+        task_id: pallet_task_registry::TaskId,
+        drain_epoch: u32,
+    ) -> frame_support::dispatch::DispatchResult {
+        Aggregation::begin_completion_drain(task_id, drain_epoch)
+    }
+
+    fn on_completed(task_id: pallet_task_registry::TaskId, drain_epoch: u32) {
+        Aggregation::finish_completion_drain(task_id, drain_epoch);
+    }
+}
+
 impl pallet_task_registry::Config for Runtime {
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
@@ -348,6 +394,8 @@ impl pallet_task_registry::Config for Runtime {
     // Seeds task-registry CurrentEpoch from dpos on storage migration.
     type EpochProvider = DposEpochProvider;
     type TaskEpochObserver = FlPow;
+    type TaskCompletionGuard = RuntimeTaskCompletionGuard;
+    type TaskCompletionObserver = RuntimeTaskCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<false>;
     type Currency = Balances;
@@ -379,6 +427,7 @@ impl pallet_task_registry::Config for Runtime {
     // production-genesis-patch.json). Dev/local specs and the test
     // externalities explicitly opt back into instant unbonding.
     type DefaultUnbondingDelayBlocks = ConstU64<201_600>;
+    type TaskCompletionCooldownBlocks = ConstU64<TASK_COMPLETION_COOLDOWN_BLOCKS>;
     type MaxCheckpointCidLen = ConstU32<96>;
     // Task creators must escrow at least this reward budget (TASK_RESERVE_ID);
     // worker rewards are drawn from it, so tasks fund the rewards they emit.
@@ -420,6 +469,13 @@ impl pallet_aggregation::V2CommitmentProvider<AccountId> for FlPowV2Commitments 
                 }
             })
             .collect()
+    }
+
+    fn verified_v2_commitment_shards(
+        task_id: pallet_task_registry::TaskId,
+        epoch: u32,
+    ) -> Vec<u16> {
+        FlPow::v2_commitment_shards(task_id, epoch)
     }
 }
 
@@ -654,6 +710,10 @@ impl pallet_rewards::RoundFinalizedProvider for AggregationRoundFinalized {
     fn is_finalized(task_id: pallet_task_registry::TaskId, epoch: u32) -> bool {
         Aggregation::is_epoch_round_finalized(task_id, epoch)
     }
+
+    fn is_terminal_failure(task_id: pallet_task_registry::TaskId, epoch: u32) -> bool {
+        Aggregation::is_epoch_round_terminal_failure(task_id, epoch)
+    }
 }
 
 /// Reward escrow wiring: a contribution cannot settle while FL-PoW is still
@@ -694,10 +754,18 @@ impl pallet_rewards::AlignmentProvider<AccountId> for AggregationAlignment {
     }
 }
 
+parameter_types! {
+    /// Stable sovereign account that custody-holds every backed reward unit.
+    pub const RewardPotPalletId: PalletId = PalletId(*b"fl/rewar");
+}
+
 impl pallet_rewards::Config for Runtime {
     type MaxRewardRecipients = ConstU32<32>;
     type MaxSlashHistory = ConstU32<16>;
     type Currency = Balances;
+    type RewardPalletId = RewardPotPalletId;
+    type RewardMaturityDelay = ConstU64<REWARD_MATURITY_DELAY_BLOCKS>;
+    type MaxMatureRewardsPerCall = ConstU32<MAX_MATURE_REWARDS_PER_CALL>;
     // Reward units drawn from a task's escrow per verified commitment.
     type BaseRewardPerCommitment = ConstU128<100>;
     type RoundFinalized = AggregationRoundFinalized;
@@ -710,6 +778,19 @@ impl pallet_rewards::Config for Runtime {
     type Alignment = AggregationAlignment;
     type ChainEpoch = DposEpochProvider;
 }
+
+// Reward funding crosses the task-registry/rewards pallet boundary as a real
+// currency imbalance. Keep that boundary mechanically type-safe: changing
+// either pallet to a different currency makes the runtime fail to compile
+// instead of silently creating a pot that cannot receive task escrow.
+fn assert_reward_and_task_registry_currency_match<T>()
+where
+    T: pallet_rewards::Config
+        + pallet_task_registry::Config<Currency = <T as pallet_rewards::Config>::Currency>,
+{
+}
+
+const _: fn() = assert_reward_and_task_registry_currency_match::<Runtime>;
 
 pub type Executive = frame_executive::Executive<
     Runtime,
@@ -888,7 +969,10 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use frame_support::{assert_noop, assert_ok, traits::Currency};
+    use frame_support::{
+        assert_noop, assert_ok,
+        traits::{Currency, ExistenceRequirement},
+    };
 
     use super::{
         AccountId, Aggregation, Balances, Dpos, FlPow, Rewards, Runtime, RuntimeOrigin, System,
@@ -998,20 +1082,39 @@ mod tests {
     fn runtime_wires_rewards_pallet() {
         new_test_ext().execute_with(|| {
             let alice = account(1);
+            fund(&alice, 2_000);
 
-            assert_ok!(Rewards::fund_account(
-                RuntimeOrigin::root(),
-                alice.clone(),
-                1_000
+            assert_noop!(
+                Rewards::fund_account(RuntimeOrigin::root(), alice.clone(), 1_000),
+                flchain_rewards::Error::<Runtime>::LegacyRewardFundingRetired,
+            );
+
+            // Test-only backed seed: runtime wiring sends real currency to
+            // the same sovereign account the task-escrow observer uses.
+            let pot = Rewards::reward_pot_account();
+            assert_ok!(<Balances as Currency<AccountId>>::transfer(
+                &alice,
+                &pot,
+                1_000,
+                ExistenceRequirement::AllowDeath,
             ));
+            flchain_rewards::ClaimableRewards::<Runtime>::insert(&alice, 1_000);
+            flchain_rewards::TotalRewardLiability::<Runtime>::put(1_000);
+
             assert_ok!(Rewards::slash_account(
                 RuntimeOrigin::root(),
                 alice.clone(),
                 SlashReason::AuditFailure,
                 1,
             ));
-
-            assert!(Rewards::reward_balances(alice) < 1_000);
+            assert_eq!(Rewards::claimable_rewards(&alice), 900);
+            assert_eq!(Rewards::reward_pot_balance(), 900);
+            assert_ok!(Rewards::claim_rewards(
+                RuntimeOrigin::signed(alice.clone()),
+                900,
+            ));
+            assert_eq!(Rewards::claimable_rewards(&alice), 0);
+            assert_eq!(Rewards::reward_pot_balance(), 0);
         });
     }
 
@@ -1078,7 +1181,7 @@ mod tests {
                 3,
             ));
             assert_ok!(TaskRegistry::create_task(
-                RuntimeOrigin::signed(alice),
+                RuntimeOrigin::signed(alice.clone()),
                 CreateTaskParams {
                     task_profile: Default::default(),
                     epoch: 2,
@@ -1098,6 +1201,28 @@ mod tests {
             assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
 
             assert_eq!(TaskRegistry::task_assignments(0).len(), 1);
+
+            // The production runtime must not use task-registry's permissive
+            // unit guard. A task-local reward epoch blocks even a third-party
+            // finalizer until the cross-pallet state has drained.
+            flchain_rewards::UnsettledRewardEpochsByTask::<Runtime>::insert(0, 1);
+            assert_ok!(TaskRegistry::request_task_completion(
+                RuntimeOrigin::signed(alice),
+                0,
+            ));
+            let complete_after = TaskRegistry::task_completion_request(0)
+                .expect("completion request")
+                .complete_after;
+            System::set_block_number(complete_after);
+            assert_noop!(
+                TaskRegistry::complete_task(RuntimeOrigin::signed(account(9)), 0),
+                flchain_task_registry::Error::<Runtime>::TaskCompletionInFlight,
+            );
+            flchain_rewards::UnsettledRewardEpochsByTask::<Runtime>::remove(0);
+            assert_ok!(TaskRegistry::complete_task(
+                RuntimeOrigin::signed(account(9)),
+                0,
+            ));
         });
     }
 

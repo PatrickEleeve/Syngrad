@@ -632,7 +632,68 @@ Counters that require historical chain-event indexing (retries, failovers,
 slashing/reward totals, and DP-budget consumption) remain optional report keys
 until the production indexer is deployed.
 
-## 7. Emergency pause & rollback
+## 7. Spec-34 task shutdown and reset boundary
+
+Normal shutdown is a two-phase on-chain workflow, not an immediate creator
+refund:
+
+1. The stored task creator (or Root) submits TaskRegistry call 18
+   `request_task_completion(task_id)`. `SubstrateRPCClient` exposes
+   `request_task_completion` and `get_task_completion_request`; record the
+   returned `requested_at`, `complete_after`, and `drain_epoch`. The call is
+   transactional with Aggregation's bounded shard snapshot: it freezes every
+   committed or already-live shard into the drain barrier and writes
+   `CompletionDrainPendingShards` / `CompletionDrainStatus`, using FlPow's
+   compact `VerifiedV2CommitmentShards` source. A failed snapshot means no
+   completion request was recorded; investigate rather than assuming admission
+   closed. The declared weight charges this observer scan up to
+   `MaxAssignmentsPerTask`. The union snapshot preserves existing
+   `EpochActiveShards` carry, but only `CompletionDrainPendingShards` members
+   may open/retry during shutdown; a dormant carry-only sibling does not gain
+   new work.
+2. From that request onward FlPow rejects new commitments. Keep the existing
+   aggregation/audit operators running: rounds already admitted, delayed audit
+   selections, base/challenge votes, and reward settlement must still drain.
+3. Keep permissionless aggregation, audit retry/finalization, reward
+   settlement, and maturity cranks live. Infrastructure unavailability keeps
+   completion pending; never convert it into worker `FAIL` merely to unblock a
+   refund. Once every admitted pending shard is terminal, an unsatisfied
+   preserved multi-shard barrier is a cached aggregation terminal failure:
+   Rewards abstains/withholds, and operators do not open work for a carry-only
+   sibling.
+4. At or after `complete_after` (currently 1,400 blocks after the request), any
+   funded signer may call `SubstrateRPCClient.complete_task(task_id)`. Call 4
+   remains guarded by the live aggregation + audit/challenge + reward drain
+   proof, so `TaskCompletionInFlight` means operators must continue draining.
+   A successful call always refunds the undrawn reserve to the stored creator,
+   not the crank signer, and removes the temporary completion-drain cache.
+
+Alert on all three funding invariants before and after shutdown:
+
+```text
+named TASK_RESERVE_ID balance per creator == CreatorRewardEscrowTotal
+EpochRewardPool[e] == BackedEpochRewardPool[e]              for every e
+reward pot free >= TotalEpochPoolLiability + TotalRewardLiability
+```
+
+Spec 34 supplies no live-state migration. For the testnet reset, stop new task
+creation, request completion where drainable, resolve or explicitly abandon
+aggregation/audit/reward work, and start the replacement chain with empty
+`CreatorRewardEscrowTotal`, `TaskCompletionRequests`, legacy reward,
+Aggregation `CompletionDrainStatus` / `CompletionDrainPendingShards`, FlPow
+`VerifiedV2CommitmentShards` / `PendingSelectionsByTask`, Rewards
+`UnsettledRewardEpochsByTask`, epoch-pool/backing, pending, and claimable state.
+If spec 34 is accidentally installed over a chain with a historical non-zero
+epoch pool, settlement fails closed with `EpochRewardPoolBackingMismatch` even
+when another epoch funds the pot. Missing `VerifiedV2CommitmentShards` falls
+back to authoritative commitments; a live completion request missing
+`CompletionDrainStatus` is always undrained, and absent terminal status is not
+worker failure. Creator-total mismatches also block refund. Pause and
+reset/rollback; do not edit counters or bypass the guard. A
+value-preserving upgrade requires a separately reviewed, fully funded
+migration.
+
+## 8. Emergency pause & rollback
 
 The aggregation pallet ships a governance kill-switch for the round cadence
 (spec 17):
@@ -649,9 +710,10 @@ still run their leader/committee phase calls and can `settle_round` /
 incident response or runtime rollback: pause, let the chain quiesce, enact the
 WASM swap (`system.setCode` / `authorizeUpgrade`), confirm the head advances on
 the target `spec_version`, then unpause. This generic drain procedure does not
-make every version pair rollback-compatible. In particular, spec 33 / FL
+make every version pair rollback-compatible. In particular, spec 34 / FL
 protocol 3 requires a testnet reset and coordinated sidecar restart; no mixed
-v2/v3 rolling upgrade or 33→32 rollback is supplied (see `docs/COMPAT.md` and
-ADR 0034). Before mainnet, move Root behind a multisig+timelock
+spec-33/spec-34 reward deployment or 34→33 rollback is supplied. The earlier
+v2/v3 reset boundary remains documented separately (see `docs/COMPAT.md`, ADR
+0034, and ADR 0035). Before mainnet, move Root behind a multisig+timelock
 with `set_paused` on a fast emergency track (see `docs/RELEASE.md` → "Emergency
 governance").
