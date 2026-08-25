@@ -173,8 +173,9 @@ class PottSession:
         """Publish `data_root` on-chain unless it is already the live value.
 
         Idempotent by comparison, not by a local flag: a local flag would lie
-        after a chain reset, and re-committing needlessly supersedes the entry
-        an in-flight audit still needs.
+        after a chain reset. A task's first dataset commitment is immutable so
+        an in-flight base audit or fraud challenge can always resolve the same
+        root; changed data must be assigned a new task.
         """
         data_root, n_records = self.compute_data_root(loader)
         existing = None
@@ -184,12 +185,20 @@ class PottSession:
                 existing = reader(self._config.task_id, None)
             except Exception:  # noqa: BLE001 - a read failure must not skip the write
                 existing = None
-        if existing and bytes(existing.get("data_root", b"")) == data_root:
-            return {
-                "event": "pott_dataset_already_committed",
-                "data_root": data_root.hex(),
-                "n_records": n_records,
-            }
+        if existing:
+            if (
+                bytes(existing.get("data_root", b"")) == data_root
+                and int(existing.get("n_records", -1)) == n_records
+            ):
+                return {
+                    "event": "pott_dataset_already_committed",
+                    "data_root": data_root.hex(),
+                    "n_records": n_records,
+                }
+            raise RuntimeError(
+                "dataset commitment is immutable for this task; changed data "
+                "requires a new task"
+            )
         chain_client.commit_task_dataset(self._config.task_id, data_root, n_records)
         return {
             "event": "pott_dataset_committed",

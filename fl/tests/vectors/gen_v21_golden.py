@@ -48,7 +48,7 @@ def salts_for(worker: str, count: int) -> list[bytes]:
 
 def main() -> None:
     ctx = RoundContext(
-        protocol_version=2,
+        protocol_version=3,
         genesis_hash=b"\x11" * 32,
         task_id=7,
         round_id=3,

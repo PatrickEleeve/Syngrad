@@ -6,6 +6,201 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL protocol 3 / runtime spec 33: authenticated audit-reveal lifecycle
+
+- Audit-reveal files use the finite, tagged
+  `flchain-dp-audit-reveal-v2` envelope. The worker account signs the canonical
+  unsigned payload with sr25519 under a domain-separated signature preimage;
+  production verifiers resolve that worker identity from chain state before
+  replaying the reveal.
+- Missing, malformed, unsigned or signature-invalid reveal material is
+  `INCONCLUSIVE`, so a verifier abstains. Authentication or storage failure is
+  not evidence that a worker fabricated training and is never converted to
+  `FAIL` or `PASS`.
+- The plaintext `vote_audit` ABI remains reserved at call index 4 but now
+  always returns `LegacyAuditVoteRetired`; a missing sampled committee cannot
+  reopen it. Additive `AuditVoteCommitDeadlines` separates `commit_end` from
+  the existing `AuditVoteDeadlines` `reveal_end` for both base and challenge
+  committees. Reveals before commit close are rejected, eliminating the
+  same-window reveal-copy attack. Protocol-3 sidecars fail closed if either
+  deadline is unavailable and invoke a voter only once per task per polling
+  pass.
+- A scheduled audit that could not draw the minimum committee no longer stays
+  permanently stuck: permissionless `retry_audit_committee` at call index 18
+  retries the exact pending coordinates after their immutable beacon/policy
+  bindings exist, samples from that frozen beacon (never retry-time block
+  entropy), and cannot re-roll an opened or provisionally settled lifecycle.
+  Failed retries preserve pending reward escrow and emit coverage
+  unavailability. Committee admission now excludes the audited worker before
+  applying the minimum or closing the bootstrap latch, so the deployed 7/7
+  setting cannot silently collapse to six when the worker is also bonded as a
+  verifier.
+- The operator durably rate-limits unsuccessful call-18 attempts, yields
+  reward settlement after a small per-tick batch budget, and skips settlement
+  while that task/epoch has unresolved audit work. Restart recovery reads the
+  task-scoped on-chain settlement marker instead of replaying epoch zero.
+- Signed reveals are still untrusted input. In addition to the 64 MiB cap, the
+  reader bounds JSON nesting/nodes/separators, mapping size, tensor rank, total
+  tensor elements and accepted dtypes before allocation. Limit violations are
+  transport-unavailable `INCONCLUSIVE` outcomes, preventing compact signed JSON
+  from exhausting a 512 MiB verifier.
+- Committee members now read the mailbox non-destructively. The operator
+  persists a bounded cleanup queue before closing a vote, retains reveal
+  material throughout the fraud-challenge window and any open challenge, then
+  removes the terminal mailbox entry. The new permissionless FlPow call
+  `prune_settled_audit_votes` uses call index 15. A determinate base vote now
+  emits `AuditVerdictSettled` and remains provisional in `PendingAudits` plus
+  additive `SettledAuditScores` / `SettledAuditCommittees`; it does not notify
+  Rewards. After its deadline and while no challenge is open, call 15 uniquely
+  finalizes that verdict and only then removes the retained vote, score,
+  committee, beacon and policy binding. The operator checks settled state
+  before the still-pending queue entry so it can drive that finalization.
+- `OpenAuditChallenges` now exposes bounded original audit coordinates to the
+  second-opinion committee. Its members use the distinct
+  `commit_audit_challenge_vote` and `reveal_audit_challenge_vote` calls at
+  indices 16 and 17, voting under the challenge key while reusing the retained
+  base audit beacon and policy snapshot. The draw excludes the worker,
+  challenger and complete base committee (including non-revealers), and its
+  target uses the complete base size. A determinate adjudication uniquely
+  applies the second verdict, avoiding any attempt to reverse an irreversible
+  Rewards slash.
+- Challenge committee entropy is fixed to the retained base beacon and mixed
+  with additive `AuditChallengeAttempts`. `MaxChallengeAttempts = 2`: a first
+  `INCONCLUSIVE` attempt retains every replay binding and rotates one retry; a
+  second remains non-punitive to the challenger but terminally applies the
+  stored base provisional verdict. This bounds zero-cost liveness griefing
+  without misclassifying infrastructure failure as worker FAIL.
+- Permissionless reward settlement now escrows a worker while either its
+  delayed VRF decision or a scheduled/provisional audit is unresolved.
+  Additive O(1) indexes `PendingSelectionsByEpochWorker` and
+  `UnresolvedAuditsByEpochWorker` cover queue insertion through entropy
+  resolution and schedule through terminal pending removal respectively; the
+  runtime-wired Rewards gate skips only blocked candidates in the bounded
+  batch. `EpochSettlementCursor` advances across inspected blocked and ready
+  entries, so an unresolved hash prefix cannot starve later recipients while
+  every call remains bounded. This closes both the pre-draw race and the challenge-window race where
+  a terminal FAIL could otherwise retain a clean payout minus only a 10% late
+  slash.
+- Reward cleanup no longer scans the global `EpochTouchedTasks` prefix once
+  per recipient. It deduplicates three 16-entry worker indexes (at most 48
+  task IDs). A seventeenth task records only worker-level aggregate/overflow
+  state and creates no unindexed live per-task value; settlement discards that
+  worker epoch fail-closed. INCONCLUSIVE remains no-slash, while a separately
+  proven FAIL is applied at most once before cleanup.
+- Terminal base `INCONCLUSIVE` now emits a Rewards observer notification that
+  records `EpochAuditInconclusive` and withholds only the affected task
+  contribution. It does not increment FAIL statistics, reduce reliability or
+  slash the worker; clean sibling tasks remain payable. Thus missing evidence
+  cannot earn the neutral never-audited multiplier, but infrastructure
+  uncertainty is still not treated as worker misconduct.
+- Workers atomically persist unpublished/pending audit-reveal material with
+  private permissions and a write-ahead
+  `prepared → submitting → confirmed` state. The transition to `submitting` is
+  fsynced before the RPC; restart reconciliation queries the exact signer SS58
+  key. The opening is persisted as `prepared` before the separate local RDP
+  charge; because a crash cannot prove which durable write survived, every
+  retained state—including prepared plus chain absence—parks without
+  retraining, additional DP spend or opening overwrite. Successful selected
+  publication records an `opening_published` tombstone and keyed disclosure
+  journal; restart reconciliation repairs may-have-published accounting exactly
+  once before pruning. The same-epoch guard remains until epoch advance plus
+  completed selection.
+- Verifier pending-vote state fsyncs its nonce and
+  `commit_may_be_on_chain` before the commit RPC. A lost response retries the
+  identical commitment during commit phase and probes inclusion by revealing
+  the original nonce after the boundary; only an explicit
+  `AuditVoteNotCommitted` permits rotation. Production requires the private
+  state path; corrupt/unsafe state fails startup, atomic replacement fsyncs the
+  parent directory, and `DuplicateAuditVote` is accepted only when the exact
+  on-chain commitment matches the retained nonce. Infrastructure ambiguity
+  therefore cannot erase a possibly live commitment and cause a missed-reveal
+  slash.
+- Verified-commitment pruning retains the exact evidence used by matching
+  `PendingAudits`, live base votes, provisional verdicts and open challenges;
+  even Root pruning cannot erase material inside an accountability window.
+- A worker's first dataset commitment for a task is now immutable for that task
+  lifetime. Exact retries are idempotent; changed roots or record counts return
+  `DatasetCommitmentImmutable` and require a new task. This replaces depth-one
+  supersession, which let repeated updates evict evidence while an audit or
+  challenge was still open; missing evidence is correctly `INCONCLUSIVE`, so
+  eviction was not the self-punishing FAIL assumed by the older design.
+- The shared POSIX mailbox is admitted only for an explicitly acknowledged,
+  trusted single-host/co-located rehearsal. It does not provide remote
+  availability, confidentiality or role ACLs. A real multi-host production
+  launch remains blocked on an authenticated and confidential remote DA
+  transport with per-worker write ACLs and verifier read ACLs.
+- This is an incompatible sidecar/protocol transition: runtime
+  `spec_version` is 33 and `FL_PROTOCOL_VERSION` is 3. Testnets reset; open
+  base/challenge windows (including `OpenAuditChallenges`) and v1/unsigned
+  mailbox, pending-vote or cleanup state must be drained or discarded, and
+  workers, verifiers and operators must restart together. A
+  mixed v2/v3 rolling deployment is unsupported. See ADR 0034 and
+  `docs/COMPAT.md`.
+
+### Fleet PoTT calibration evidence and genesis-policy wiring
+
+- Replaced the circular in-sample ε check with a versioned two-phase campaign:
+  calibration selects and upward-quantizes a hashed candidate; disjoint
+  held-out rounds evaluate it as whole-audit false-positive trials with exact
+  one-sided Clopper–Pearson bounds and Bonferroni adjustment across directed
+  environment strata. Duplicate/inconclusive trials, an unbound candidate, or
+  a value above the pre-committed detection-sensitivity ceiling block policy
+  generation.
+- Reveal bundles are canonical hashed JSON, gzip-shardable, atomically written
+  mode 0600 and strictly schema/finite-value checked. Anonymous physical host
+  IDs are separate from a source/model/Python/PyTorch/backend/runtime-package
+  fingerprint, which production verifiers derive locally rather than accepting
+  from an environment variable. The harness supports only CPU
+  `demo`/`mnist-cnn` synthetic/public fixtures; LoRA, GPU and private data stay
+  outside the evidence profile and require an externally enforced launch scope
+  because task admission does not enforce dataset classification.
+- The frozen candidate precommits the complete held-out round corpus and every
+  environment stratum. Finalization re-derives sampled steps, round outcomes,
+  report summaries and duplicate identities from primary observations, emits
+  an ineligible tombstone instead of leaving a stale policy, and requires
+  attestations for both physical independence and the production profile scope.
+- Added calibrated compose overlays that pull one digest-qualified image for
+  every worker/verifier plus the leader/settlement control daemons and support
+  `up --no-build`, closing the gap between a documented image digest and the
+  actual deployed runtime. Role-specific production overlays keep the
+  aggregator TLS private key/public parameters off worker-only hosts, mount a
+  worker CA, require bonded worker/verifier/aggregator signers, replace the
+  single-host dev node identity, and persist aggregator checkpoint/state.
+- The production preflight now binds the deployment to the manifest's exact
+  model-runtime fingerprint, image digest, trajectory length, batch size,
+  clipping, dtype, quantization scale and single-thread numerical environment.
+  It validates signer/TLS/spec paths for only the enabled roles and rejects
+  profiles whose `audited_steps * batch_size` exceeds the runtime's 256-record
+  audit-reveal cap.
+- The one-validator, single-host secure-mode rehearsal now includes explicit
+  leader and permissionless settlement/operator profiles. It exercises the
+  service topology after explicit on-chain bootstrap, but is not described as
+  a Byzantine/finality-secure production cluster. The generated multi-host
+  bundle remains devnet-only; a production authority/control-plane bundle and
+  WAN/failure soak remain launch blockers.
+- `FLCHAIN_AUDIT_POLICY_PATH` now injects either a strict five-field policy or
+  an eligible generated candidate into `build-spec --chain testnet` before the
+  deployment raw spec is frozen. The public-testnet seed remains the fallback,
+  and the builder's DP ceiling now matches the checked-in production patch.
+- A verifier-side NaN/Inf or incompatible re-executed state is explicitly
+  `INCONCLUSIVE`; IEEE `NaN > epsilon == false` can no longer turn failed
+  numerical execution into PASS. Honest transcripts whose hyperparameters do
+  not match the calibrated policy are also `INCONCLUSIVE` rather than worker
+  `FAIL`. A dedicated CPU-Torch CI job prevents the calibration/replay tests
+  from being silently skipped.
+- The selected-reveal mailbox now round-trips the PoTT transcript (including
+  tensor-backed records) instead of silently serializing only its DP fields.
+  Production operators no longer consume the multi-reader reveal while it is
+  live; sampled verifier voters non-destructively peek it, and the operator
+  persists cleanup work before closing a window and deletes only terminal
+  entries after challenge retention. A missing remote reveal is `INCONCLUSIVE` because the
+  current shared-filesystem transport cannot prove worker withholding versus
+  infrastructure failure.
+- Added the full two-temporary-host runbook and ADR 0033. The calibration
+  artifact and genesis-injection work itself does not change SCALE or protocol
+  interfaces; the subsequent authenticated reveal lifecycle above does.
+  Real fleet measurements remain a launch gate.
+
 ### FL-001 / FL-002 / FL-007: protocol manifest, tri-state PoTT verdicts, chain policy ε, dataset-backed samples
 
 - `protocol/current-capabilities.json` is now the machine-checked protocol
@@ -41,9 +236,13 @@ Version tags use the `vX.Y.Z` format.
 enforced at both ends but invisible — `PRIVACY.md` said plainly that the RDP
 accountant did not cover it. `dp.AuditDisclosureLedger` now counts, per
 worker and across restarts, how many raw records have actually been revealed
-and in how many audits. The worker charges it AFTER a successful publish (a
-failed publish that will be retried must not be billed, let alone billed
-twice) and derives the count from the payload rather than the nominal
+and in how many audits. The worker derives the count from the exact payload
+and durably journals the ledger baseline/target immediately before publication.
+Once that publication-intent journal exists, a crash or transport error cannot
+prove that the mailbox write did not become visible, so restart reconciliation
+conservatively charges the disclosure exactly once. This avoids both
+under-counting a may-have-published payload and double charging it; the count is
+still based on the payload rather than the nominal
 `AuditedStepsPerRound × batch_size` — a partial opening leaks less, and the
 nominal figure would overstate the leak for exactly the workers who leaked
 least.
@@ -346,7 +545,7 @@ unauditable-but-valid submission rather than discarding real training — the
 accept/reject decision belongs on-chain in `RequireTranscript`, the only
 place that can enforce it uniformly.
 
-### FL-PoW Layer-4 train, P1c: the verifier-side voter (Python)
+### FL-PoW Layer-4 train, P1c: the verifier-side voter (historical spec 24; superseded by spec 33)
 
 Closes P1. Two of these are the difference between the mechanism working and
 it **slashing honest workers**:
@@ -366,6 +565,10 @@ it **slashing honest workers**:
   unrevealed commitment is slashed on-chain (indistinguishable from
   withholding), so a crash between the extrinsic and the state write must
   not cost the verifier its bond.
+  **Spec-33 note:** missing/unverifiable reveal material is now
+  `INCONCLUSIVE`/abstention with task-level reward withholding, never worker
+  FAIL. Pending votes now use pre-RPC write-ahead nonce persistence and
+  response-ambiguity recovery as documented in the current Unreleased section.
 * `scripts/monitor.py` exports audit COVERAGE from chain storage —
   `flchain_verifier_pool_size`, `flchain_audits_without_committee`,
   `flchain_inconclusive_audits`. Rising counts mean the effective audit rate
@@ -970,9 +1173,12 @@ same-epoch retry replays the aggregator legs with those exact materials
 (`round_resumed` event) — every leg accepts byte-identical
 re-submissions idempotently. This also stops retries from re-charging
 the DP accountant (previously each retry burned another full round of
-epsilon). The `DuplicateCommitment` → park-epoch fallback remains for
-process restarts, where the cache (and the original materials) are
-genuinely lost. Fidelity: `InMemoryChainClient.submit_commitment` now
+epsilon). At that historical point the `DuplicateCommitment` → park-epoch
+fallback remained for process restarts, where the cache (and the original
+materials) was genuinely lost. **Superseded by spec 33:** the worker now
+persists pre-RPC write-ahead opening/submission state, reconciles exact
+inclusion and never treats `DuplicateCommitment` as successful completion.
+Fidelity: `InMemoryChainClient.submit_commitment` now
 enforces the pallet's `SubmittedCommitments` uniqueness key
 (who, task, epoch, shard) with a `DuplicateCommitment`-marked error, so
 in-memory runs exercise the same failure surface as the live chain.
@@ -1468,7 +1674,10 @@ defects found reviewing the M8 faucet.
   auditable. Full seed material remains in memory until the exact commitment
   is selected; `AuditRevealStore` publishes a private atomic consume-on-read
   record, and the operator verifies chain commitment/policy/beacon/VRF before
-  voting. Missing reveals never auto-pass and fail after a grace period.
+  voting. Missing reveals never auto-pass and historically failed after a
+  grace period. **Superseded by spec 33:** missing or unverifiable material is
+  `INCONCLUSIVE`/abstention; a terminal no-quorum withholds only that task's
+  contribution without worker FAIL or slash.
 - **On-chain DP budget (spec 16)**: per `(worker, task)` storage
   `DpBudgetSpentMilli` accrues a conservative no-subsampling zCDP epsilon
   estimate per verified commitment (`round_epsilon_milli`; formula and

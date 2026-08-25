@@ -76,7 +76,8 @@ verifies and the chain binds via the spec-16 `params_id`. **Class
 Groups remain NOT required** (research upgrade).
 
 ### A4. FL-PoW training-correctness verification
-**Status: CLOSED in code (spec 24–28); one MEASUREMENT remains — see B4.**
+**Status: core verification mechanism CLOSED in code (spec 24–33); fleet
+measurement and remote publication remain launch blockers — see B4 and A5.**
 When this plan was written the chain could not distinguish real training
 from a well-formed fabrication: `num_steps` was self-reported, there was no
 dataset commitment, the audit verdict was a committee boolean with no
@@ -85,8 +86,18 @@ re-execution, and the committee was the validator set.
 All of that shipped. `docs/FLPOW_SECURITY.md` carries the design and the
 honest bounds; in brief:
 
-* **P1** — verifiers are a bonded pool sampled independently of block
-  producers, voting commit–reveal.
+* **P1** — before seven eligible bonded verifiers remain after excluding the
+  audited worker, active DPoS delegates are the audit bootstrap fallback. The
+  one-way latch then closes and exact 7/7 eligible non-worker base committees
+  are sampled from the bonded verifier pool, voting commit–reveal. That
+  conditionally separates roles; it does not prove the operators are
+  independent.
+  Registration count alone is not capacity: the base draw needs seven after
+  excluding the audited worker, and a 14-member challenge draw needs fourteen
+  additional eligible accounts after excluding that worker, the challenger and
+  the complete seven-member base committee. Deployment admission and alerts
+  must size for those exclusions; account count still does not prove physical
+  operator independence.
 * **P2** — Proof of Training Transcript + dataset pre-commitment; an audit
   re-executes a beacon-selected slice and compares recomputed state under ε.
   Cost ~0.6% of a round.
@@ -110,6 +121,33 @@ honest bounds; in brief:
    λ = 3, neither derived from a measured attacker model.
 4. **P6 (T2 enclave / T3 ZK verifiers)** remains unimplemented — the reason
    `create_task` rejects those tiers.
+5. **Production multi-host reveal DA remains unimplemented.** The signed v2
+   envelope authenticates worker content, but shared POSIX is only a trusted
+   single-host rehearsal and does not provide accountable remote availability,
+   confidentiality or per-role ACLs. See A5.
+
+### A5. Multi-host audit-reveal DA (LAUNCH BLOCKER)
+
+Protocol 3 signs the finite tagged reveal envelope with the worker's sr25519
+account. Missing, malformed, unsigned or signature-invalid input is
+`INCONCLUSIVE`, so the verifier abstains; storage/auth failure is never worker
+FAIL. Signed input is still resource-untrusted: byte, JSON structure, mapping,
+tensor rank/element and dtype caps run before allocation, and excess is also
+`INCONCLUSIVE` rather than a 512 MiB verifier OOM. Committee reads are
+non-destructive. A persistent operator cleanup queue
+retains evidence through the challenge window and open challenges. FlPow call
+15 finalizes/prunes an unchallenged base verdict, call 12 adjudicates an
+elapsed challenge, calls 16/17 carry challenge votes, and call 18 retries a
+missing base committee from its frozen beacon without re-rolling an opened or
+provisionally settled window. Retry cooldown and bounded-per-tick settlement
+keep an unavailable verifier pool from monopolizing the operator signer.
+
+That closes authenticity and lifecycle bugs, not remote publication. The POSIX
+mailbox is admitted only with an explicit single-host-rehearsal flag. Before any
+real multi-host launch, implement and validate an authenticated and confidential
+remote DA transport with per-worker write ACLs, verifier read ACLs, durable
+availability semantics and terminal cleanup. NFS/EFS or same-named Docker
+volumes are not an accepted production substitute.
 
 ### A4-followup / B4. Fleet ε calibration (LAUNCH BLOCKER)
 The audit's tolerance ε is what separates "floating-point reassociation
@@ -117,32 +155,74 @@ across different hardware" from "this worker fabricated its update". It has
 been measured at **0 false positives in-process on one machine**, which
 proves the encode/restore path is exact and proves nothing about a fleet.
 
-The tooling exists and is tested:
+The tooling now separates selection from evidence:
 
 ```bash
-# on representative WORKER hardware
-python scripts/calibrate_audit_epsilon.py --model mnist-cnn --rounds 20 \
-    --emit-reveals bundle.json
-# copy bundle.json to representative VERIFIER hardware, then
-python scripts/calibrate_audit_epsilon.py --audit-reveals bundle.json
+# worker A: private calibration reveal shard
+python scripts/calibrate_audit_epsilon.py --phase calibration \
+  --campaign-id cpu-v1 --host-id host-a --model mnist-cnn \
+  --rounds 400 --steps 50 --audited-steps 3 \
+  --emit-reveals calibration.json.gz
+
+# verifier B: cross-machine calibration report
+python scripts/calibrate_audit_epsilon.py --host-id host-b \
+  --audit-reveals calibration.json.gz --report-out calibration.report.json
 ```
 
-The report marks itself `single_machine: true` when both halves ran on the
-same host, so a same-machine run cannot be mistaken for the fleet number.
-Run it across the CPU/GPU/BLAS/thread-count combinations the network will
-actually have, and set ε from the observed spread. Shipping the deployed
-default without this is shipping a detector whose false-positive rate on
-real hardware nobody has measured — and false positives here slash honest
-workers.
+Calibration reports select and upward-quantize a frozen candidate. A disjoint
+`validation` partition then evaluates that candidate by whole audit round,
+not by correlated step. Finalization requires a one-sided exact binomial
+confidence upper bound below 0.1% in every directed environment stratum,
+rejects duplicate trials and any `INCONCLUSIVE` result, and emits canonical
+hashed manifest/policy artifacts. At 95% confidence, one zero-failure stratum
+needs 2,995 independent held-out rounds; multiple strata use Bonferroni
+adjustment. The operator must also pre-commit an epsilon safety ceiling so a
+numerically permissive but detection-useless policy cannot pass by construction.
+
+Host identity and execution profile are separate: different anonymous host IDs
+establish the campaign claim of physical separation, while an exact source,
+Python, PyTorch/backend, architecture, thread, model, optimizer and dtype
+fingerprint locks the supported runtime. The first supported profile is
+CPU-only `demo`/`mnist-cnn` on the repository synthetic fixture. GPU, LoRA,
+mixed architectures and private data are outside the evidence profile. The
+chain does not enforce that data classification at admission, so an operator
+attestation and permissioned task/host inventory remain required.
+
+The current emitter starts a fresh trainer for each statistical trial and a
+candidate binds one trajectory length `k`; it does not demonstrate later
+global-checkpoint states or every value of adaptive `CurrentDifficultyK`.
+Production must either be operationally restricted to the calibrated
+lifecycle/range or extend the campaign with representative evidence. The
+finalizer requires this scope attestation but cannot prove it cryptographically.
+
+Task/commitment admission also does not yet bind every calibrated execution
+hyperparameter. A self-consistent off-profile transcript forces an honest
+verifier to abstain. The affected task contribution is then withheld without a
+worker slash or reliability penalty; it is not paid with the neutral
+never-audited multiplier. The initial profile nevertheless requires a
+permissioned worker/task allowlist because repeated off-profile submissions can
+still waste audit capacity; open admission is blocked on a chain-level profile
+binding. Likewise, the worker-signed v2 envelope proves content
+authenticity but the temporary shared-filesystem transport has no accountable
+availability receipt. Missing/unreadable/authentication-invalid data therefore
+remains INCONCLUSIVE rather than being attributed to the worker. Shared POSIX
+is a trusted single-host rehearsal only; A5's remote confidentiality and ACL
+requirements remain unsatisfied.
+
+See `docs/FLEET_CALIBRATION.md` for sharding, privacy handling, candidate
+freeze, held-out validation, chain-spec injection and provenance verification.
+Until real machines produce an eligible manifest, this remains a launch
+blocker. Shipping the seed default would still mean nobody has bounded honest
+false positives on the deployed fleet.
 
 ## B. Production-required measurement & validation (not new features)
 
 ### B0. Audit remediation (DONE)
 A nine-dimension review of the chain, privacy crate, Python stack, scripts
-and docs produced 45 findings (11 high). All actionable items are fixed and
-regression-tested — see the CHANGELOG entries for spec 23. Nothing from
-that audit remains open; what follows is the pre-existing B1/B2 work, which
-needs target hardware and real machines rather than code.
+and docs produced 45 findings (11 high). Its spec-23 remediation list was fixed
+and regression-tested. A5 and B4 are later release gates and are not erased by
+that historical closure. The B-section work below needs target hardware and
+real machines; B2 can start only after A5's remote transport exists.
 
 ### B1. On-hardware weight benchmarks
 fl-pow and aggregation dispatch weights are hand-tuned conservative
@@ -155,7 +235,9 @@ already benchmark-generated). See `docs/BENCHMARKING.md`.
 Every smoke PASS so far is single-host loopback. Production needs the
 same round pipeline validated across real machines: WAN latency, NAT,
 TLS on every gRPC/RPC hop, clock skew, node restarts mid-round.
-This is a deployment/validation campaign, not a code slice.
+This campaign begins only after A5 supplies the remote audit-reveal transport;
+testing an NFS bridge cannot close that release gate. Once A5 lands, this is a
+deployment/validation campaign rather than another consensus-code slice.
 
 ### B3. Test-coverage closure
 **Code side DONE**: the nightly live-smoke workflow now runs a

@@ -1,0 +1,20 @@
+# Production runtime overlay: consume the exact registry digest used by the
+# fleet calibration campaign. The base file retains build metadata for local
+# development; production commands MUST pair this overlay with --no-build and
+# --pull always so no host silently substitutes a local build.
+
+x-calibrated-runtime-image: &calibrated-runtime-image
+  image: ${FLCHAIN_CAL_IMAGE:?set FLCHAIN_CAL_IMAGE to registry/name@sha256:digest}
+  pull_policy: always
+  environment:
+    FLCHAIN_CAL_IMAGE: ${FLCHAIN_CAL_IMAGE:?set FLCHAIN_CAL_IMAGE to registry/name@sha256:digest}
+
+services:
+  worker:
+    <<: *calibrated-runtime-image
+  leader:
+    <<: *calibrated-runtime-image
+  operator:
+    <<: *calibrated-runtime-image
+  verifier:
+    <<: *calibrated-runtime-image

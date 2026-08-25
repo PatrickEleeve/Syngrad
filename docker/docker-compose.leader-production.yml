@@ -1,0 +1,15 @@
+# Production credentials for the round leader in the single-host base stack.
+# The leader uses the bonded aggregator signer and verifies the local
+# aggregator over TLS with the same CA distributed to workers.
+
+services:
+  leader:
+    environment:
+      FLCHAIN_DEPLOYMENT_MODE: production
+      CHAIN_SIGNER_URI: ${AGGREGATOR_SIGNER_URI:?set the bonded production aggregator signer}
+      AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:?set the aggregator authentication token}
+      FLCHAIN_OBJECT_STORE: ${FLCHAIN_OBJECT_STORE:?set the production DA backend (s3)}
+      FLCHAIN_S3_BUCKET: ${FLCHAIN_S3_BUCKET:?set the production DA bucket}
+      AGGREGATOR_CA_CERT_PATH: /run/flchain-secrets/aggregator-ca.crt
+    volumes:
+      - ${FLCHAIN_AGGREGATOR_CA_CERT_HOST_PATH:?set an absolute host path to the aggregator CA certificate}:/run/flchain-secrets/aggregator-ca.crt:ro

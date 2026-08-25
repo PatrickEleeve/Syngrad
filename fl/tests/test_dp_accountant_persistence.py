@@ -4,9 +4,10 @@ retry / replay."""
 from __future__ import annotations
 
 import json
+import os
+import stat
 
 import pytest
-
 from flchain_fl.dp import RDPAccountant
 
 DELTA = 1e-5
@@ -104,3 +105,87 @@ def test_save_state_is_atomic_json(tmp_path):
     assert state["schema"] == RDPAccountant.STATE_SCHEMA
     assert state["steps"] == 1
     assert not (tmp_path / "dp_state.json.tmp").exists()
+
+
+def test_save_state_fsyncs_file_before_replace_and_directory_afterward(
+    monkeypatch, tmp_path
+):
+    path = tmp_path / "dp_state.json"
+    accountant = RDPAccountant()
+    _spend(accountant, 1)
+    events = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def record_fsync(descriptor):
+        kind = "directory" if stat.S_ISDIR(os.fstat(descriptor).st_mode) else "file"
+        events.append(("fsync", kind))
+        return real_fsync(descriptor)
+
+    def record_replace(source, destination):
+        events.append(("replace", os.path.abspath(destination)))
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    monkeypatch.setattr(os, "replace", record_replace)
+    accountant.save_state(path)
+
+    expected_events = [
+        ("fsync", "file"),
+        ("replace", os.path.abspath(path)),
+    ]
+    if os.name == "posix":
+        expected_events.append(("fsync", "directory"))
+    assert events == expected_events
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_save_state_reports_directory_fsync_failure_after_atomic_replace(
+    monkeypatch, tmp_path
+):
+    path = tmp_path / "dp_state.json"
+    accountant = RDPAccountant()
+    _spend(accountant, 1)
+
+    def fail_directory_fsync(_directory):
+        raise OSError("directory fsync failed")
+
+    monkeypatch.setattr(
+        RDPAccountant,
+        "_fsync_state_directory",
+        staticmethod(fail_directory_fsync),
+    )
+    with pytest.raises(OSError, match="directory fsync failed"):
+        accountant.save_state(path)
+
+    # The atomic replacement may be visible, but callers must not persist a
+    # dependent completion marker because save_state did not report success.
+    assert json.loads(path.read_text(encoding="utf-8"))["steps"] == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ownership modes required")
+def test_load_state_rejects_public_or_symlinked_private_state(tmp_path):
+    path = tmp_path / "dp_state.json"
+    accountant = RDPAccountant()
+    accountant.save_state(path)
+
+    path.chmod(0o644)
+    with pytest.raises(RuntimeError, match="private"):
+        RDPAccountant.load_state(path)
+
+    path.chmod(0o600)
+    symlink = tmp_path / "dp_state-link.json"
+    symlink.symlink_to(path)
+    with pytest.raises(RuntimeError, match="must not be a symlink"):
+        RDPAccountant.load_state(symlink)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ownership modes required")
+def test_save_state_rejects_non_private_parent_directory(tmp_path):
+    directory = tmp_path / "shared"
+    directory.mkdir(mode=0o755)
+    directory.chmod(0o755)
+
+    with pytest.raises(RuntimeError, match="owner-only"):
+        RDPAccountant().save_state(directory / "dp_state.json")

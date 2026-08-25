@@ -18,7 +18,7 @@ slashing to make cheating expensive and detectable.
 Every production task declares `verification_profile = V2_SKETCH` and stores:
 
 - `quantization_bits`: fixed-point precision for gradient vector entries.
-- `max_l2_norm`: clipping bound used by DP-SGD and norm proofs.
+- `max_l2_norm`: vector/norm clipping bound; optional DP-SGD may use it too.
 - `sketch_dim`: number of signed random coordinates used in each sketch.
 - `opened_coords_per_round`: number of committed coordinates opened after the
   delayed chain seed is known.
@@ -38,7 +38,8 @@ value.
 ## Epoch Flow
 
 1. The task scheduler assigns model shards and publishes the task profile.
-2. Workers train locally with DP-SGD, quantize their gradient shard, and compute:
+2. Workers train locally (optionally with profile-enabled DP-SGD), quantize
+   their gradient shard, and compute:
    - `update_root`: Merkle root of salted quantized coordinate leaves.
    - `masked_payload_hash`: hash of the encrypted or DH-masked vector payload.
    - `norm_commitment`: integer commitment to the quantized L2 norm.

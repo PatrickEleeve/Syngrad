@@ -70,7 +70,9 @@ x-worker-env: &worker-env
   CHAIN_BACKEND: ${CHAIN_BACKEND:-substrate}
   CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
   CHAIN_SIGNER_URI: ${CHAIN_SIGNER_URI:-//Alice}
-  CHAIN_SUDO_URI: ${CHAIN_SUDO_URI:-//Alice}
+  # Root is deliberately absent from production workers. Local compose.env
+  # opts into //Alice explicitly; production governance keeps Root offline.
+  CHAIN_SUDO_URI: ${CHAIN_SUDO_URI:-}
   CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-0}
   FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-0}
   TASK_ID: ${TASK_ID:-0}
@@ -84,6 +86,10 @@ x-worker-env: &worker-env
   FLCHAIN_LORA_REVISION: ${FLCHAIN_LORA_REVISION:-}
   MNIST_DATA_DIR: ${MNIST_DATA_DIR:-}
   LOCAL_STEPS: ${LOCAL_STEPS:-50}
+  BATCH_SIZE: ${BATCH_SIZE:-8}
+  OMP_NUM_THREADS: ${OMP_NUM_THREADS:-1}
+  MKL_NUM_THREADS: ${MKL_NUM_THREADS:-1}
+  OPENBLAS_NUM_THREADS: ${OPENBLAS_NUM_THREADS:-1}
   MAX_GRADIENT_NORM: ${MAX_GRADIENT_NORM:-10.0}
   DP_SIGMA: ${DP_SIGMA:-0.8}
   DP_TARGET_EPSILON: ${DP_TARGET_EPSILON:-100.0}
@@ -117,6 +123,7 @@ x-worker-common: &worker-common
     args:
       <<: *common-build-args
       PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+      PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
   read_only: true
   environment:
     <<: *worker-env
@@ -150,7 +157,7 @@ services:
     <<: *node-common
     command:
       - "--chain"
-      - "${FLCHAIN_CHAIN_SPEC:-local}"
+      - "${FLCHAIN_CHAIN_SPEC:-/spec/chain-raw.json}"
       - "--name"
       - "${FLCHAIN_NODE_NAME:-flchain-node-1}"
       - "--rpc-external"
@@ -201,7 +208,7 @@ services:
     profiles: ["multi-validator"]
     command:
       - "--chain"
-      - "${FLCHAIN_CHAIN_SPEC:-local}"
+      - "${FLCHAIN_CHAIN_SPEC:-/spec/chain-raw.json}"
       - "--name"
       - "flchain-node-bob"
       - "--rpc-external"
@@ -233,7 +240,7 @@ services:
     profiles: ["multi-validator"]
     command:
       - "--chain"
-      - "${FLCHAIN_CHAIN_SPEC:-local}"
+      - "${FLCHAIN_CHAIN_SPEC:-/spec/chain-raw.json}"
       - "--name"
       - "flchain-node-charlie"
       - "--rpc-external"
@@ -265,7 +272,7 @@ services:
     profiles: ["multi-validator"]
     command:
       - "--chain"
-      - "${FLCHAIN_CHAIN_SPEC:-local}"
+      - "${FLCHAIN_CHAIN_SPEC:-/spec/chain-raw.json}"
       - "--name"
       - "flchain-node-dave"
       - "--rpc-external"
@@ -480,9 +487,11 @@ services:
       args:
         <<: *common-build-args
         PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+        PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
     read_only: true
     environment:
       <<: *storage-env
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
       # The BONDED aggregator's signer — the same identity that bonded via
       # TaskRegistry.bond_aggregator, not a validator key.
@@ -503,15 +512,74 @@ services:
       HOME: /tmp/flchain
       XDG_CACHE_HOME: /tmp/.cache
     volumes:
-      - ../scripts/leader_loop.py:/app/leader_loop.py:ro
       - ops-report-data:/var/lib/flchain-ops
-    entrypoint: ["python", "/app/leader_loop.py"]
+    entrypoint: ["python", "/app/scripts/leader_loop.py"]
     tmpfs:
       - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
     depends_on:
       node:
         condition: service_healthy
       aggregator:
+        condition: service_healthy
+    pids_limit: ${FLCHAIN_PYTHON_PIDS_LIMIT:-256}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *common-logging
+
+  # Permissionless round crank, audit-vote closer, and settlement loop. This
+  # closes the production round lifecycle together with leader + verifier;
+  # leaving it off eventually fills bounded queues and leaves rewards pending.
+  operator:
+    profiles: ["operator"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
+    mem_limit: ${FLCHAIN_OPERATOR_MEM_LIMIT:-512m}
+    cpus: ${FLCHAIN_OPERATOR_CPUS:-0.5}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+      args:
+        <<: *common-build-args
+        PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+        PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
+    read_only: true
+    environment:
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
+      CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
+      OPERATOR_SIGNER_URI: ${OPERATOR_SIGNER_URI:-}
+      CHAIN_SUDO_URI: ${CHAIN_SUDO_URI:-}
+      CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-0}
+      TASK_ID: ${TASK_ID:-0}
+      OPERATOR_SHARDS: ${OPERATOR_SHARDS:-0}
+      OPERATOR_INTERVAL_SECONDS: ${OPERATOR_INTERVAL_SECONDS:-30}
+      OPERATOR_UNATTESTED_FINALIZE: ${OPERATOR_UNATTESTED_FINALIZE:-0}
+      OPERATOR_ALLOW_UNVERIFIED_AUDITS: ${OPERATOR_ALLOW_UNVERIFIED_AUDITS:-0}
+      # The verifier committee non-destructively peeks the shared reveal.
+      # This operator must never consume it in production. It does mount the
+      # mailbox solely to delete terminal entries after the on-chain challenge
+      # window (or an inconclusive close) and persists that cleanup queue.
+      OPERATOR_RESOLVE_AUDITS: 0
+      FLCHAIN_DP_AUDIT_REVEAL_DIR: /var/lib/flchain-audit/reveals
+      OPERATOR_AUDIT_CLEANUP_STATE: /var/lib/flchain-ops/audit-reveal-cleanup.json
+      AUDIT_COMMITTEE_RETRY_BLOCKS: ${AUDIT_COMMITTEE_RETRY_BLOCKS:-50}
+      OPERATOR_SETTLE_BATCHES_PER_TICK: ${OPERATOR_SETTLE_BATCHES_PER_TICK:-2}
+      OPERATOR_COMMITTEE_URIS: ${OPERATOR_COMMITTEE_URIS:-}
+      AUDIT_REVEAL_GRACE_BLOCKS: ${AUDIT_REVEAL_GRACE_BLOCKS:-20}
+      MIN_DP_SIGMA_QUANTIZED: ${MIN_DP_SIGMA_QUANTIZED:-0}
+      PYTHONPATH: /app/fl
+      HOME: /tmp/flchain
+      XDG_CACHE_HOME: /tmp/.cache
+    volumes:
+      - ops-report-data:/var/lib/flchain-ops
+      - audit-reveal-data:/var/lib/flchain-audit
+    entrypoint: ["python", "/app/scripts/auditor_settle_loop.py"]
+    tmpfs:
+      - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
+    depends_on:
+      node:
         condition: service_healthy
     pids_limit: ${FLCHAIN_PYTHON_PIDS_LIMIT:-256}
     cap_drop:
@@ -536,8 +604,10 @@ services:
       args:
         <<: *common-build-args
         PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+        PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
     read_only: true
     environment:
+      FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
       CHAIN_SIGNER_URI: ${VERIFIER_SIGNER_URI:-${CHAIN_SIGNER_URI:-//Alice}}
       CHAIN_ALLOW_DEV_KEYS: ${CHAIN_ALLOW_DEV_KEYS:-0}
@@ -554,6 +624,11 @@ services:
       # is enough: an approving pass evaluates the round's v2 DA checkpoint
       # on the fixed validation set and submits report_round_loss.
       VERIFIER_EVAL_MODEL: ${VERIFIER_EVAL_MODEL:-}
+      VERIFIER_EVAL_BATCH_SIZE: ${VERIFIER_EVAL_BATCH_SIZE:-8}
+      MAX_GRADIENT_NORM: ${MAX_GRADIENT_NORM:-10.0}
+      OMP_NUM_THREADS: ${OMP_NUM_THREADS:-1}
+      MKL_NUM_THREADS: ${MKL_NUM_THREADS:-1}
+      OPENBLAS_NUM_THREADS: ${OPENBLAS_NUM_THREADS:-1}
       VERIFIER_EVAL_SEED: ${VERIFIER_EVAL_SEED:-1337}
       VERIFIER_EVAL_SAMPLES: ${VERIFIER_EVAL_SAMPLES:-256}
       # lora family: base + adapter shape + optional pinned hub revision
@@ -570,16 +645,15 @@ services:
       # Requires VERIFIER_EVAL_MODEL (the auditor rebuilds that model family
       # to re-execute one step) and the reveal mailbox the workers publish to.
       VERIFIER_POTT: ${VERIFIER_POTT:-0}
-      # Tolerance for the recomputed state. Empty = the default floor; it can
-      # never go below one quantization unit 2^-scale_log2, under which a
-      # perturbation is invisible to the state hash anyway.
+      # Development-only tolerance override; production derives epsilon and
+      # the actual local runtime fingerprint from the chain policy/runtime.
       VERIFIER_POTT_EPSILON: ${VERIFIER_POTT_EPSILON:-}
       VERIFIER_AUDIT_GRACE_BLOCKS: ${VERIFIER_AUDIT_GRACE_BLOCKS:-20}
       FLCHAIN_DP_AUDIT_REVEAL_DIR: /var/lib/flchain-audit/reveals
       # An unrevealed vote commitment is SLASHED on-chain (it is
       # indistinguishable from withholding), so pending commitments must
       # survive a restart.
-      FLCHAIN_AUDIT_VOTE_STATE: /var/lib/flchain-ops/audit-votes.json
+      FLCHAIN_AUDIT_VOTE_STATE: /var/lib/flchain-votes/audit-votes.json
       FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
       # --- M6 DA verification (INDEPENDENT store — never the aggregator's
       # own copy). When set, an unverifiable DA layer makes the verifier
@@ -590,15 +664,16 @@ services:
       HOME: /tmp/flchain
       XDG_CACHE_HOME: /tmp/.cache
     volumes:
-      - ../scripts/verifier_loop.py:/app/verifier_loop.py:ro
+      # Vote nonces are commit-phase secrets. Keep them off the shared ops
+      # report volume mounted by the operator/monitor containers.
+      - verifier-vote-data:/var/lib/flchain-votes
       - ops-report-data:/var/lib/flchain-ops
-      # Read side of the P2b reveal mailbox. NOT read-only: whichever
-      # container starts first has to create the 0700 mailbox directory.
-      # Write access is not a hole — a forged reveal cannot match the
-      # on-chain `training_commitment` or `transcript_root`, so the audit's
-      # integrity rests on the commitment, never on file permissions.
-      - audit-reveal-data:/var/lib/flchain-audit
-    entrypoint: ["python", "/app/verifier_loop.py"]
+      # Read side only. The image pre-creates this mount point with the
+      # correct owner; a verifier must not be able to replace an honest
+      # worker's reveal. Worker signatures provide defense in depth against
+      # any other writer that can reach the shared volume.
+      - audit-reveal-data:/var/lib/flchain-audit:ro
+    entrypoint: ["python", "/app/scripts/verifier_loop.py"]
     tmpfs:
       - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
     depends_on:
@@ -779,6 +854,7 @@ volumes:
   worker-2-data:
   worker-3-data:
   worker-4-data:
+  verifier-vote-data:
   ops-report-data:
   checkpoint-data:
   # Shared worker->verifier audit reveal mailbox (P2b). A filesystem is

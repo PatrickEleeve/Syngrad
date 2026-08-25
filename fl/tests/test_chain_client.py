@@ -1,10 +1,10 @@
-import threading
-
 import hashlib
+import threading
+from types import SimpleNamespace
 
 import pytest
-
 from flchain_fl.chain_client import (
+    AuditPruneSnapshot,
     InMemoryChainClient,
     SubstrateRPCClient,
     _blob,
@@ -13,10 +13,139 @@ from flchain_fl.chain_client import (
     _params_id_from_public_params,
     _runtime_mod_proof,
     _runtime_range_proof,
-    _verification_profile_value,
     _validate_signer_uri,
+    _verification_profile_value,
 )
 from flchain_fl.vss_prover import PublicParams, VSSConfig, VSSProver
+
+
+def test_spec33_resolve_audit_never_falls_back_to_plaintext_vote():
+    client = object.__new__(SubstrateRPCClient)
+    client._audit_key = lambda *args: b"k" * 32
+    client.audit_vote_deadline = lambda key: None
+    client.audit_vote_commit_deadline = lambda key: None
+    client.audit_committee = lambda key: []
+
+    with pytest.raises(RuntimeError, match="audit remains pending"):
+        client.resolve_audit(
+            task_id=1,
+            worker="5Worker",
+            epoch=2,
+            shard_index=0,
+            passed=True,
+            audit_score_bps=10_000,
+        )
+
+
+def test_spec33_resolve_audit_does_not_reveal_during_commit_phase():
+    class _Keypair:
+        public_key = b"v" * 32
+        private_key = b"s" * 64
+
+    client = object.__new__(SubstrateRPCClient)
+    client._audit_key = lambda *args: b"k" * 32
+    client.audit_vote_deadline = lambda key: 20
+    client.audit_vote_commit_deadline = lambda key: 10
+    client.audit_committee = lambda key: ["verifier"]
+    client.audit_execution_policy = lambda *args: {"policy_id": 0}
+    client._committee_keypairs = lambda uris: [_Keypair()]
+    client._account_pubkey_bytes = lambda account: b"v" * 32
+    client.get_block_number = lambda: 5
+    commits = []
+    reveals = []
+    client.commit_audit_vote = lambda *args, **kwargs: commits.append(args) or "commit"
+    client.reveal_audit_vote = lambda *args, **kwargs: reveals.append(args) or "reveal"
+    client.close_audit_vote = lambda *args, **kwargs: "close"
+
+    assert (
+        client.resolve_audit(
+            task_id=1,
+            worker="5Worker",
+            epoch=2,
+            shard_index=0,
+            passed=True,
+            audit_score_bps=10_000,
+        )
+        == "commit"
+    )
+    assert len(commits) == 1
+    assert reveals == []
+
+    client.get_block_number = lambda: 10
+    assert (
+        client.resolve_audit(
+            task_id=1,
+            worker="5Worker",
+            epoch=2,
+            shard_index=0,
+            passed=True,
+            audit_score_bps=10_000,
+        )
+        == "reveal"
+    )
+    assert len(commits) == 1
+    assert len(reveals) == 1
+
+
+def test_retry_audit_committee_composes_permissionless_call_18():
+    calls = []
+
+    class _Substrate:
+        def compose_call(self, **kwargs):
+            calls.append(kwargs)
+            return "call-18"
+
+    client = object.__new__(SubstrateRPCClient)
+    client._substrate = _Substrate()
+    client._signer = object()
+    client._resolve_account_id = lambda worker: f"resolved:{worker}"
+    client._submit_call = lambda call, keypair=None: f"submitted:{call}"
+
+    assert client.retry_audit_committee(7, "5Worker", 9, 2) == "submitted:call-18"
+    assert calls == [
+        {
+            "call_module": "FlPow",
+            "call_function": "retry_audit_committee",
+            "call_params": {
+                "task_id": 7,
+                "worker": "resolved:5Worker",
+                "epoch": 9,
+                "shard_index": 2,
+            },
+        }
+    ]
+
+
+def test_audit_vote_commit_reads_this_signers_exact_storage_value():
+    queries = []
+    client = object.__new__(SubstrateRPCClient)
+    client._signer = SimpleNamespace(ss58_address="5Verifier")
+
+    def query(module, storage, params):
+        queries.append((module, storage, params))
+        return "0x" + ("ab" * 32)
+
+    client._query_value = query
+
+    assert client.audit_vote_commit(b"k" * 32) == bytes.fromhex("ab" * 32)
+    assert queries == [
+        (
+            "FlPow",
+            "AuditVoteCommits",
+            ["0x" + (b"k" * 32).hex(), "5Verifier"],
+        )
+    ]
+
+
+def test_task_epoch_settlement_query_uses_task_scoped_marker():
+    calls = []
+    client = object.__new__(SubstrateRPCClient)
+    client._query_value = lambda module, storage, keys: (
+        calls.append((module, storage, keys)) or True
+    )
+
+    assert client.is_task_epoch_settled(7, 9) is True
+    assert calls == [("Rewards", "TaskSettledEpochs", [7, 9])]
 
 
 def _make_rust_bundle():
@@ -295,6 +424,67 @@ def test_query_value_retries_transient_failures():
     client = _make_test_client(_FlakySubstrate())
     result = client._query_value("FlPow", "WorkerRecords", ["5Alice"])
     assert result == {"avg_norm_quantized": 1}
+
+
+def test_audit_snapshot_pins_every_storage_read_to_one_finalized_hash():
+    finalized_hash = "0x" + "44" * 32
+
+    class _FinalizedSnapshotSubstrate:
+        def __init__(self):
+            self.queries = []
+
+        def rpc_request(self, method, params):
+            assert (method, params) == ("chain_getFinalizedHead", [])
+            return {"result": finalized_hash}
+
+        def query(self, *, module, storage_function, params, block_hash):
+            self.queries.append((module, storage_function, params, block_hash))
+            if (module, storage_function) == ("TaskRegistry", "Tasks"):
+                return _FakeValue({"epoch": 7})
+            if (module, storage_function) == ("FlPow", "PendingAudits"):
+                return _FakeValue(
+                    [{"worker": "alice", "epoch": 6, "shard_index": 0}]
+                )
+            if storage_function == "PendingSelectionsByEpochWorker":
+                return _FakeValue(1 if params[0] == 5 else 0)
+            raise AssertionError((module, storage_function))
+
+    substrate = _FinalizedSnapshotSubstrate()
+    client = _make_test_client(substrate)
+    client._resolve_account_id = lambda worker: f"resolved:{worker}"
+
+    snapshot = client.get_audit_prune_snapshot(
+        9,
+        {(5, "alice"), (6, "bob")},
+    )
+
+    assert isinstance(snapshot, AuditPruneSnapshot)
+    assert snapshot.task_epoch == 7
+    assert snapshot.pending_audits == (
+        {"worker": "alice", "epoch": 6, "shard_index": 0},
+    )
+    assert snapshot.selection_pending == frozenset({(5, "alice")})
+    assert snapshot.finalized_block_hash == finalized_hash
+    assert len(substrate.queries) == 4
+    assert {query[3] for query in substrate.queries} == {finalized_hash}
+
+
+def test_in_memory_audit_snapshot_is_a_copy_of_one_state():
+    client = InMemoryChainClient()
+    client.create_task(1, "model")
+    client.pending_audits[1] = [
+        {"worker": "alice", "epoch": 1, "shard_index": 0}
+    ]
+    client.pending_selection_counts[(1, "alice")] = 1
+
+    snapshot = client.get_audit_prune_snapshot(1, {(1, "alice")})
+    client.tasks[1].epoch = 2
+    client.pending_audits[1][0]["epoch"] = 99
+    client.pending_selection_counts[(1, "alice")] = 0
+
+    assert snapshot.task_epoch == 1
+    assert snapshot.pending_audits[0]["epoch"] == 1
+    assert snapshot.selection_pending == frozenset({(1, "alice")})
 
 
 def test_submit_call_retries_same_extrinsic_after_transport_failure():

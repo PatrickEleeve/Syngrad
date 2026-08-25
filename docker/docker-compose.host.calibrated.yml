@@ -1,0 +1,15 @@
+# Multi-host counterpart to docker-compose.calibrated.yml. Keep this separate
+# because docker-compose.host.yml intentionally has a smaller service set.
+
+services:
+  worker:
+    image: ${FLCHAIN_CAL_IMAGE:?set FLCHAIN_CAL_IMAGE to registry/name@sha256:digest}
+    pull_policy: always
+    environment:
+      FLCHAIN_CAL_IMAGE: ${FLCHAIN_CAL_IMAGE:?set FLCHAIN_CAL_IMAGE to registry/name@sha256:digest}
+
+  verifier:
+    image: ${FLCHAIN_CAL_IMAGE:?set FLCHAIN_CAL_IMAGE to registry/name@sha256:digest}
+    pull_policy: always
+    environment:
+      FLCHAIN_CAL_IMAGE: ${FLCHAIN_CAL_IMAGE:?set FLCHAIN_CAL_IMAGE to registry/name@sha256:digest}

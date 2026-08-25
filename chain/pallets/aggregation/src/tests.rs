@@ -1618,7 +1618,7 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
 #[test]
 fn v21_golden_vectors_match_python() {
     let ctx = RoundContext {
-        protocol_version: 2,
+        protocol_version: 3,
         genesis_hash: [0x11; 32],
         task_id: 7,
         round_id: 3,
@@ -1630,24 +1630,24 @@ fn v21_golden_vectors_match_python() {
     };
     assert_eq!(
         ctx.hash(),
-        hex32("9db75ca495cf7dfecc173add9e3aeec3d5046d49fc0e6df1a5bcc55928c43a44"),
+        hex32("7b0425ec21cf82a3afd7eb0e86e96b5a9c4db92c1eeb55743dce40adb974c961"),
     );
 
     let round_seed = [0x44; 32];
     let opening_seed = binding::derive_opening_seed(&round_seed, &ctx.hash());
     assert_eq!(
         opening_seed,
-        hex32("b600e8e14813f4b9b4fc03e9b69721d40de13091bf0a7923b70efdd89df18310"),
+        hex32("a80defe8908885c239e9aad077b344597019d3fb25b965a678a9a899ccd2a98e"),
     );
 
     let coords = binding::derive_signed_coordinates(&opening_seed, 8, 6).unwrap();
     let expected_coords: Vec<(u64, bool)> = vec![
-        (3, false),
+        (6, false),
+        (4, false),
+        (3, true),
         (2, false),
+        (7, false),
         (5, false),
-        (4, true),
-        (1, true),
-        (0, false),
     ];
     assert_eq!(
         coords
@@ -1744,10 +1744,10 @@ fn v21_golden_vectors_match_python() {
     for sketch in &sketches {
         binding::sum_sketches(&mut total, sketch).unwrap();
     }
-    assert_eq!(total, vec![-6, -24, -72, -6, -14, -18]);
+    assert_eq!(total, vec![-6, 6, 6, -24, 6, -72]);
     assert_eq!(
         binding::aggregate_sketch_hash(&total),
-        hex32("1554d78e4edd42c9518a5040f369c9e2a52dcc35c44b48fb6b5caf78b222f300"),
+        hex32("be74a715707bde17494110d3f5442fd314f0d9b4d01916bc5f7798cf43ab0b74"),
     );
 }
 

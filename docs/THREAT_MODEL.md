@@ -1,7 +1,7 @@
 # FLChain Threat Model (Testnet Program Baseline)
 
 Honest statement of what each mechanism does and does not defend against, as
-implemented at runtime spec_version 17. Updated per milestone; claims here must
+implemented at runtime spec_version 33. Updated per milestone; claims here must
 never be stronger than the code.
 
 ## Task profiles and privacy claims (spec 15)
@@ -29,7 +29,8 @@ in docs/PRIVACY.md:
 |---|---|---|
 | Worker | Own data, own keys, own gradient submissions | Rewards without (full) work; peer data |
 | Aggregator (round leader) | Round data plane, transcript, checkpoint publication | Skip work, censor workers, corrupt the model |
-| Validator / delegate | Block production, audit-committee votes, (M4) attestations | Censorship, biased audits, reward capture |
+| Validator / delegate | Block production, round-attestation votes, and audit votes only during the pre-7-verifier bootstrap fallback | Censorship, biased bootstrap audits, reward capture |
+| Bonded verifier | PoTT base/challenge committee re-execution and commit–reveal votes | False verdicts, abstention/availability griefing, reveal disclosure |
 | Task creator | Task definition, reward escrow | Free training; targeted model corruption |
 | Outsider | Network access to public endpoints | DoS, spam, key theft |
 
@@ -45,11 +46,11 @@ chain safety/liveness.
 | Round attestation quorum (M4, spec 13) | A lying leader finalizing a bad round | `attest_round` by the DPoS delegate committee, ceil(2c/3), votes bound to the canonical proposal binding hash (swap/rotation invalidates votes). Inherits DPoS trust; the verifier sidecar only recomputes what is on-chain (sketch, advisory participant root) — transcript_root is byte-bound to the published DA transcript (the aggregator's anchor hash is a field inside it) and the verifier replays every stored byte — per-part sha256 for chunked payloads, then the reassembled whole. Deadline without quorum → `Challenged` + withholding slash. `finalize_unattested` is a genesis-gated legacy dev bridge (`allow_unattested_finalize=false` in production). |
 | Signed submission receipts (M4, spec 13) | Silent selective censorship by the leader | Aggregator sr25519-signs a domain-separated digest of every accepted chunk/opening; workers persist receipts locally (`FLCHAIN_RECEIPT_DIR`). A receipt for a worker absent from the frozen participant set is on-chain `SelectiveOmission` evidence (20% slash). Limits: receipts bind chain identities (workers registering without a chain pubkey get none) and the (round, attempt) context the aggregator declares; issued only when the aggregator configures a signing key. |
 | Challenge extrinsic (M4, spec 13) | Conflicting proposals / provable omission | `submit_round_challenge` verifies the leader signature + mismatch (30% slash, eviction) or the receipt + participant-set absence (20%). Double-jeopardy guarded per attempt. Withholding (2%/timeout, accumulating) and wrong aggregates (30%) are chain-detected without a challenge. |
-| DP attestation | Norm-level privacy leakage; sigma/policy under-reporting | **Policy attestation, not enforced DP-SGD.** Clips/noises the scalar norm; per-sample Opacus exists but is not wired into the committed pipeline. Spec 16 binds sample rate, clip norm, sigma and RDP accountant id; budget-enabled chains require it. Entropy is a verifiable VRF under an immutable pre-registered key over one exact delayed finalized beacon, preventing the old worker-selected beacon/key grind. The selected-only reveal transport reads commitment/policy from chain, verifies beacon + VRF + attestation, never auto-passes, and fails missing reveals after a grace period. Honest limit: the selected committee learns the full seed and can remove noise from that audited scalar norm; unselected seeds stay private. The chain's conservative per-(worker,task) budget is authoritative; the local tight accountant is persistent but host-file rollback is not cryptographically prevented. |
+| DP attestation | Norm-level privacy leakage; sigma/policy under-reporting | **Policy attestation, not enforced DP-SGD.** Clips/noises the scalar norm; per-sample Opacus exists but is not wired into the committed pipeline. Spec 16 binds sample rate, clip norm, sigma and RDP accountant id; budget-enabled chains require it. Entropy is a verifiable VRF under an immutable pre-registered key over one exact delayed finalized beacon, preventing the old worker-selected beacon/key grind. The selected-only v2 reveal envelope is worker-sr25519-authenticated; it reads commitment/policy from chain and verifies beacon + VRF + attestation. Missing, unreadable, malformed or authentication-invalid material is `INCONCLUSIVE` and causes abstention, never worker FAIL. Honest limit: the selected committee learns the full seed and can remove noise from that audited scalar norm; unselected seeds stay private. The chain's conservative per-(worker,task) budget is authoritative; the local tight accountant is persistent but host-file rollback is not cryptographically prevented. |
 | Ceremony-bound public params (M7, spec 16) | Untraceable / operator-chosen RSA groups on production chains | `set_public_params` carries `transcript_hash`; with `AllowDemoParams=false`, `params_id` binds the transcript plus full canonical `N/g/h`, ordered CRT prime set, lift bound, threshold and randomness bound. Production tooling validates the referenced multi-party transcript and reads chain state back. Honest limit: the chain verifies the BINDING, not ceremony quality; distributed generation remains an external governance/deployment dependency validated by `scripts/verify_rsa_ceremony.py`. |
 | Finality-lagged round seed (M7, spec 16) | Head-author grinding of round randomness | `finalize_seed` entropy = the block hash `SeedFinalityLagBlocks` (5) below the head, folded with the RoundContext — the author including the extrinsic cannot also choose the entropy block. Residual: a heuristic finality depth, not an on-chain finality proof; ≥lag consecutive colluding authors, or a >lag reorg during a finality stall, can still bias it. |
 | Secure aggregation (pairwise masking) | Aggregator reading individual updates | Semi-honest; O(n²) DH bounds scale (~100 workers). |
-| Probabilistic audit + **re-execution** (P1–P3, spec 24–28) | Fabricated training | **25%** VRF selection (raised from 5% once an audit cost ~0.6% of a round). The committee is a BONDED VERIFIER POOL sampled independently of block producers, voting commit–reveal, with verdicts challengeable by a larger disjoint committee (`challenge_audit_verdict`). An audit re-executes `AuditedStepsPerRound` (3) steps of the worker's pre-committed transcript against a pre-committed dataset and compares recomputed parameter state under an L∞ tolerance ε. Honest limits: a SPOT CHECK, not a proof — skipping `j/k` steps evades all `m` probes with probability `((k−j)/k)^m`; **ε is calibrated in-process only and must be measured across fleet hardware before launch**; the bond inequality holds against a creator-DECLARED `C_round` and a conventional λ = 3; beacon entropy remains foldable by consecutive colluding authors. |
+| Probabilistic audit + **re-execution** (P1–P3, spec 24–33) | Fabricated training | **25%** VRF selection. Before seven eligible bonded verifiers remain after excluding the audited worker, active DPoS delegates are the bootstrap fallback; the latch then closes permanently and exact 7/7 eligible non-worker committees are sampled from the verifier pool. This is conditional role separation, not proof of operator independence. Base and enumerable larger challenge committees vote in distinct commit–reveal domains (calls 8/9 and 16/17); call 18 permissionlessly retries a missing base draw without re-rolling an open window. An audit re-executes `AuditedStepsPerRound` (3) steps of the worker's pre-committed transcript against a pre-committed dataset and compares state under ε. Signed input remains untrusted: 64 MiB plus JSON structure/mapping/tensor-rank/element/dtype caps are checked before allocation, and any excess is `INCONCLUSIVE`/abstention. Honest limits: a SPOT CHECK, not a proof; real fleet calibration remains a launch gate; economics use creator-declared `C_round` and conventional λ = 3; beacon entropy remains grindable by consecutive colluding authors. |
 | Reward escrow + conservation | Reward inflation, Root reward injection | Enforced at spec 9: rewards mint only against burned task escrow; no Root injection path exists. |
 | Slashing (named reserves) | Cheap cheating | Real reserved-currency burns for workers AND (spec 13) aggregators: `AGGREGATOR_RESERVE_ID` slashed 30/30/20/2% (wrong aggregate / conflicting proposal / proven omission / per-timeout withholding), 30%-tier slashes evict from the leader registry. Worker and aggregator unbonding go through `UnbondingDelay` (A2, spec 20): the account leaves service immediately but the named reserve stays reserved and fully slashable by late-landing audits and challenges until claimed. Production genesis must set it positive (`check_prod_spec.py` asserts it) and it MUST exceed the audit-resolution horizon. |
 | Consensus (Aura + GRANDPA) | Chain safety | The GRANDPA voter set is rotated per session from the DPoS election (`SessionManager = historical::NoteHistoricalRoot<Runtime, Dpos>`, atomic `SessionKeys{aura, grandpa}`); equivocation slashing landed at M1. Residual: multi-validator rotation is verified in tests, not yet on a live multi-machine network (B2). Clock skew is a hard liveness requirement (3s slots). |
@@ -62,7 +63,7 @@ chain safety/liveness.
 
 **Read this first.** Items 1–9 are closed or mitigated; they are kept
 struck-through because the RESIDUALS under each are the part that still
-matters. As of spec 28 the genuinely open items are:
+  matters. As of spec 33 the genuinely open items are:
 
 * **A launch blocker that is not a code gap**: ε — the audit's tolerance —
   has never been measured across heterogeneous hardware (7b). Everything
@@ -71,6 +72,9 @@ matters. As of spec 28 the genuinely open items are:
 * **The T1 audit reveal** (item 10): bounded, enforced and counted, but a
   real disclosure of raw records, and deliberately not folded into ε.
 * **Volumetric DoS** (item 11): deployment-level.
+* **Remote reveal DA is a launch blocker**: the signed envelope authenticates
+  content, but shared POSIX supplies neither accountable remote availability nor
+  production confidentiality/role ACLs.
 * Plus the standing residuals under 4, 7, 8 and 9 — read them, not the
   strikethroughs.
 
@@ -78,10 +82,13 @@ matters. As of spec 28 the genuinely open items are:
 2. ~~Round lifecycle off-chain~~ — closed at M2 (aggregation pallet).
 3. ~~Vector binding~~ — closed at M3 (V2.1 on-chain openings + sketch).
 4. ~~Single-verdict aggregation / unprovable censorship~~ — closed at M4
-   (attestation quorum, receipts, challenges, slashing). Both residuals
-   are now closed too: the AUDIT committee is a bonded verifier pool
-   sampled independently of block producers (P1, spec 24) rather than the
-   DPoS delegate set, and DA verification replays every stored byte —
+   (attestation quorum, receipts, challenges, slashing). The audit-committee
+   trust residual is conditionally mitigated: after seven eligible bonded
+   verifiers remain once the audited worker is excluded and the one-way
+   bootstrap latch closes, the AUDIT committee is sampled from that bonded
+   pool rather than the DPoS delegate set. Before then DPoS is the
+   explicit fallback, and neither path proves operator independence. DA
+   verification replays every stored byte —
    per-part sha256 + size for chunked payloads, then the reassembled whole
    against the manifest entry (`_fetch_manifest_checkpoint`). Remaining
    residual: the ATTESTATION committee (round finalization, distinct from
@@ -96,24 +103,56 @@ matters. As of spec 28 the genuinely open items are:
    `scripts/check_prod_spec.py` CI gate on chain-spec flags. Residual:
    ceremony *quality* (distributed generation) is off-chain governance.
 7. ~~Training correctness is not verified at all~~ (G1/G2/G3) — closed by
-   the P1–P3 train (spec 24–28). An audit now re-executes
+   the P1–P3 train and protocol-3 lifecycle follow-up (spec 24–33). An audit now re-executes
    `AuditedStepsPerRound` steps of the worker's pre-committed training
    transcript against a pre-committed dataset and compares the recomputed
    parameter state under an L∞ tolerance ε; the committee is bonded,
    sampled, votes commit–reveal, and its verdicts are challengeable
-   (`challenge_audit_verdict`). **Four residuals, all real:**
+   (`challenge_audit_verdict`); `OpenAuditChallenges` plus calls 16/17 give the
+   second committee enumerable, domain-separated commit–reveal work. **The
+   following residuals are all real:**
    *(a)* detection is a SPOT CHECK — skipping `j/k` steps evades all `m`
    probes with probability `((k−j)/k)^m`;
-   *(b)* **ε has never been measured across heterogeneous hardware** — the
-   in-process 0% false-positive rate bounds the encode/restore path, not
-   the fleet's floating-point spread. This is a LAUNCH BLOCKER
-   (`PRODUCTION_READINESS.md` B4), because a mis-set ε slashes honest
+   *(b)* **production ε evidence has not been collected across the supported
+   fleet profile** — the in-process 0% false-positive rate bounds the
+   encode/restore path, not the fleet's floating-point spread. The harness now
+   freezes ε from calibration and applies per-stratum exact confidence bounds
+   only on disjoint held-out rounds, but real execution remains a LAUNCH
+   BLOCKER (`PRODUCTION_READINESS.md` B4), because a mis-set ε slashes honest
    workers;
    *(c)* the economic condition is enforced but against a creator-declared
    `C_round` and a conventional λ = 3;
    *(d)* data AUTHENTICITY stays unprovable — the commitment shows records
    predate audit selection, never that they are real rather than plausible
-   synthetic. A permanent limit of FL, not a roadmap item.
+   synthetic. A permanent limit of FL, not a roadmap item;
+   *(e)* the calibration harness supports a synthetic/public data profile but
+   task admission does not enforce dataset classification, so permissioned
+   deployment governance must keep private/unsupported tasks out;
+   *(f)* a candidate binds one `k` and fresh-initialization trajectories,
+   while production can adapt `CurrentDifficultyK` and train from later global
+   checkpoints. Extrapolating beyond the measured lifecycle/range is not
+   evidence and remains a launch-scope decision;
+   *(g)* host IDs and the permissioned hardware inventory are operator
+   attestations. Artifact hashes prove content integrity, not that labels are
+   distinct physical machines or that an unapproved host never joined;
+   *(h)* task/commitment admission does not chain-enforce every calibrated
+   hyperparameter. An off-profile but self-consistent worker transcript causes
+   the verifier to abstain (correctly, because mismatch is not proof of
+   cheating). A terminal inconclusive audit now withholds that task component
+   without worker punishment, so it cannot collect the neutral unaudited
+   multiplier; permissioned profile admission is still a first-launch
+   assumption because off-profile traffic can waste bounded audit capacity.
+   Open worker admission remains blocked on an on-chain profile binding;
+   *(i)* the v2 reveal envelope authenticates worker content, but the
+   shared-filesystem transport has no signed availability receipt, so a missing
+   object cannot distinguish worker withholding from NFS or mount failure.
+   Verifiers abstain rather than slash on that ambiguity. Shared POSIX is only a
+   trusted single-host rehearsal; authenticated/confidential remote DA with
+   per-worker write and verifier read ACLs remains a launch dependency. The
+   operator's persistent cleanup queue plus call 15 finalization/pruning, call
+   12 challenge adjudication, calls 16/17 challenge voting and call 18 missing-
+   committee retry (from the frozen beacon, with durable operator backoff)
+   bound the lifecycle but do not create remote availability.
 8. ~~Rewards carry no per-worker contribution signal~~ (G5) — closed at
    P4/S5. `ContributionScore.loss_delta_milli` is still the round's
    committee median, but it is now SCALED by a per-worker leave-one-out

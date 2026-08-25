@@ -19,9 +19,28 @@ from flchain_fl.deployment import (
 
 def _three_hosts() -> list[HostSpec]:
     return [
-        HostSpec(name="machine-a", address="10.0.0.1", validator=True, aggregator=True, worker=True),
-        HostSpec(name="machine-b", address="10.0.0.2", validator=True, worker=True),
-        HostSpec(name="machine-c", address="devnet-c.example.com", validator=True, worker=True),
+        HostSpec(
+            name="machine-a",
+            address="10.0.0.1",
+            validator=True,
+            aggregator=True,
+            worker=True,
+            verifier=True,
+        ),
+        HostSpec(
+            name="machine-b",
+            address="10.0.0.2",
+            validator=True,
+            worker=True,
+            verifier=True,
+        ),
+        HostSpec(
+            name="machine-c",
+            address="devnet-c.example.com",
+            validator=True,
+            worker=True,
+            verifier=True,
+        ),
     ]
 
 
@@ -66,8 +85,8 @@ def test_build_deployment_wires_bootnodes_authorities_and_roles():
     assert "/dns/devnet-c.example.com/tcp/30333/p2p/" in a_args
 
     # Roles: one aggregator, everyone points at it, shared token.
-    assert by_name["machine-a"].env["COMPOSE_PROFILES"] == "aggregator,worker"
-    assert by_name["machine-b"].env["COMPOSE_PROFILES"] == "worker"
+    assert by_name["machine-a"].env["COMPOSE_PROFILES"] == "aggregator,worker,verifier"
+    assert by_name["machine-b"].env["COMPOSE_PROFILES"] == "worker,verifier"
     tokens = {b.env["AGGREGATOR_AUTH_TOKEN"] for b in bundles}
     assert len(tokens) == 1
     for bundle in bundles:
@@ -76,6 +95,16 @@ def test_build_deployment_wires_bootnodes_authorities_and_roles():
     # Each worker host gets its own funded dev signer.
     signers = [by_name[n].env["CHAIN_SIGNER_URI"] for n in ("machine-a", "machine-b", "machine-c")]
     assert len(set(signers)) == 3
+    verifier_signers = [
+        by_name[n].env["VERIFIER_SIGNER_URI"]
+        for n in ("machine-a", "machine-b", "machine-c")
+    ]
+    assert verifier_signers == ["//Alice", "//Bob", "//Charlie"]
+    assert set(signers).isdisjoint(verifier_signers)
+    assert all(bundle.env["CHAIN_ALLOW_DEV_KEYS"] == "1" for bundle in bundles)
+    assert all(
+        bundle.env["FLCHAIN_ALLOW_INSECURE_GRPC"] == "1" for bundle in bundles
+    )
 
 
 def test_build_deployment_declares_the_fixed_set_as_reserved_peers():
@@ -103,6 +132,13 @@ def test_build_deployment_rejects_bad_topologies():
         build_deployment(hosts + [HostSpec(name="machine-d", address="10.0.0.4", validator=True)])
     with pytest.raises(ValueError, match="unique"):
         build_deployment([hosts[0], hosts[0]])
+    with pytest.raises(ValueError, match="requires a co-located validator"):
+        HostSpec(
+            name="verifier-only",
+            address="10.0.0.9",
+            validator=False,
+            verifier=True,
+        )
 
 
 def test_write_deployment_layout_and_permissions(tmp_path):
@@ -112,6 +148,7 @@ def test_write_deployment_layout_and_permissions(tmp_path):
     manifest = json.loads((out / "manifest.json").read_text())
     assert [entry["name"] for entry in manifest] == ["machine-a", "machine-b", "machine-c"]
     assert all("node_key" not in entry for entry in manifest)  # no secrets in manifest
+    assert all(entry["verifier"] is True for entry in manifest)
 
     for bundle in bundles:
         key_path = out / bundle.spec.name / "node.key"
@@ -129,10 +166,20 @@ def test_write_deployment_layout_and_permissions(tmp_path):
 
 
 def test_parse_host_arg_roles_and_defaults():
-    spec = parse_host_arg("machine-a=10.0.0.1:vaw")
-    assert (spec.validator, spec.aggregator, spec.worker) == (True, True, True)
+    spec = parse_host_arg("machine-a=10.0.0.1:vawr")
+    assert (spec.validator, spec.aggregator, spec.worker, spec.verifier) == (
+        True,
+        True,
+        True,
+        True,
+    )
     spec = parse_host_arg("machine-b=devnet-b.example.com")
-    assert (spec.validator, spec.aggregator, spec.worker) == (True, False, False)
+    assert (spec.validator, spec.aggregator, spec.worker, spec.verifier) == (
+        True,
+        False,
+        False,
+        False,
+    )
     with pytest.raises(ValueError):
         parse_host_arg("no-equals-sign")
     with pytest.raises(ValueError):

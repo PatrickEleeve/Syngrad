@@ -11,7 +11,9 @@ devnet with `docker/docker-compose.host.yml`:
 - the authority flag mapping onto the ``local`` chain spec's genesis Aura set
   (Alice / Bob / Charlie) for validator hosts;
 - role wiring: which host runs the aggregator, where workers point, and a
-  shared aggregator auth token.
+  shared aggregator auth token; verifier sidecars use their co-located
+  validator's dev account while worker accounts are allocated without nonce
+  collisions.
 
 This targets the *devnet* milestone: dev Aura authorities on a private
 network with unique node keys and real addresses. A public testnet replaces
@@ -44,6 +46,11 @@ LOCAL_SPEC_AUTHORITY_FLAGS = ("--alice", "--bob", "--charlie")
 # sharing it produces constant nonce-collision noise ("Priority is too low")
 # — observed live during the M1 soak (docs/SOAK_M1_RESULTS.md §7.5).
 DEV_WORKER_SIGNER_URIS = ("//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie")
+DEV_VALIDATOR_SIGNER_BY_FLAG = {
+    "--alice": "//Alice",
+    "--bob": "//Bob",
+    "--charlie": "//Charlie",
+}
 
 DEFAULT_P2P_PORT = 30333
 DEFAULT_RPC_PORT = 9944
@@ -104,6 +111,7 @@ class HostSpec:
     validator: bool = True
     aggregator: bool = False
     worker: bool = False
+    verifier: bool = False
     p2p_port: int = DEFAULT_P2P_PORT
     rpc_port: int = DEFAULT_RPC_PORT
 
@@ -116,7 +124,12 @@ class HostSpec:
             raise ValueError(f"host {self.name}: address is required")
         if not (0 < self.p2p_port < 65536 and 0 < self.rpc_port < 65536):
             raise ValueError(f"host {self.name}: port out of range")
-        if not (self.validator or self.aggregator or self.worker):
+        if self.verifier and not self.validator:
+            raise ValueError(
+                f"host {self.name}: the devnet verifier role requires a co-located "
+                "validator identity"
+            )
+        if not (self.validator or self.aggregator or self.worker or self.verifier):
             raise ValueError(f"host {self.name}: at least one role is required")
 
 
@@ -165,14 +178,34 @@ def build_deployment(
     if len(aggregators) != 1:
         raise ValueError("exactly one host must run the aggregator")
     aggregator_host = aggregators[0]
+    verifier_signer_by_host: dict[str, str] = {}
+    authority_index = 0
+    for host in hosts:
+        if not host.validator:
+            continue
+        authority_flag = LOCAL_SPEC_AUTHORITY_FLAGS[authority_index]
+        authority_index += 1
+        if host.verifier:
+            verifier_signer_by_host[host.name] = DEV_VALIDATOR_SIGNER_BY_FLAG[
+                authority_flag
+            ]
+
+    # A worker and verifier using the same dev account from different
+    # processes race the account nonce. Allocate workers only from the funded
+    # dev identities that are not already assigned to a verifier sidecar.
+    worker_signer_pool = tuple(
+        signer
+        for signer in DEV_WORKER_SIGNER_URIS
+        if signer not in set(verifier_signer_by_host.values())
+    )
     workers = [host for host in hosts if host.worker]
-    if len(workers) > len(DEV_WORKER_SIGNER_URIS):
+    if len(workers) > len(worker_signer_pool):
         raise ValueError(
-            f"at most {len(DEV_WORKER_SIGNER_URIS)} worker hosts are supported on the "
-            "devnet (one funded dev account each)"
+            f"at most {len(worker_signer_pool)} worker hosts are supported with this "
+            "verifier topology (one non-colliding funded dev account each)"
         )
     worker_signer_by_host = {
-        host.name: DEV_WORKER_SIGNER_URIS[index] for index, host in enumerate(workers)
+        host.name: worker_signer_pool[index] for index, host in enumerate(workers)
     }
 
     # Devnet ONLY: one shared aggregator auth token is embedded in every host's
@@ -231,6 +264,8 @@ def build_deployment(
             profiles.append("aggregator")
         if spec.worker:
             profiles.append("worker")
+        if spec.verifier:
+            profiles.append("verifier")
 
         env: dict[str, str] = {
             "FLCHAIN_HOST_NAME": spec.name,
@@ -254,6 +289,11 @@ def build_deployment(
             "CHAIN_RPC_URL": "ws://node:9944",
             "TASK_ID": str(task_id),
             "WORKER_ID": f"worker-{spec.name}",
+            # The generated bundle is explicitly a private devnet. Keeping
+            # this opt-in in the generated secret env (rather than as a
+            # compose default) prevents accidental production dev-key use.
+            "CHAIN_ALLOW_DEV_KEYS": "1",
+            "FLCHAIN_ALLOW_INSECURE_GRPC": "1",
         }
         if spec.worker:
             env["CHAIN_SIGNER_URI"] = worker_signer_by_host[spec.name]
@@ -263,6 +303,8 @@ def build_deployment(
             # mnemonic/seed CHAIN_SUDO_URI — never write a dev phrase into a
             # production .env.
             env["CHAIN_SUDO_URI"] = "//Alice"
+        if spec.verifier:
+            env["VERIFIER_SIGNER_URI"] = verifier_signer_by_host[spec.name]
         if spec.aggregator:
             env["FLCHAIN_AGGREGATOR_PORT"] = str(aggregator_port)
             env["FLCHAIN_AGGREGATOR_BIND_HOST"] = "0.0.0.0"
@@ -310,6 +352,7 @@ def write_deployment(bundles: list[HostBundle], out_dir: str | Path) -> Path:
                 "authority_flag": bundle.authority_flag,
                 "aggregator": bundle.spec.aggregator,
                 "worker": bundle.spec.worker,
+                "verifier": bundle.spec.verifier,
                 "p2p_port": bundle.spec.p2p_port,
                 "node_key_sha256": hashlib.sha256(bundle.node_key.encode()).hexdigest(),
             }
@@ -320,10 +363,10 @@ def write_deployment(bundles: list[HostBundle], out_dir: str | Path) -> Path:
 
 
 def parse_host_arg(raw: str) -> HostSpec:
-    """Parse ``name=address[:roles]`` where roles ⊆ {v,a,w} (default v).
+    """Parse ``name=address[:roles]`` where roles ⊆ {v,a,w,r} (default v).
 
-    Examples: ``machine-a=10.0.0.1:vaw`` (validator+aggregator+worker),
-    ``machine-c=devnet-c.example.com:vw``.
+    Examples: ``machine-a=10.0.0.1:vawr`` (validator+aggregator+worker+verifier),
+    ``machine-c=devnet-c.example.com:vwr``.
     """
     if "=" not in raw:
         raise ValueError(f"host spec {raw!r} must look like name=address[:roles]")
@@ -332,7 +375,7 @@ def parse_host_arg(raw: str) -> HostSpec:
     address = rest
     if ":" in rest and not rest.replace(":", "").isdigit():
         candidate_address, candidate_roles = rest.rsplit(":", 1)
-        if candidate_roles and set(candidate_roles) <= {"v", "a", "w"}:
+        if candidate_roles and set(candidate_roles) <= {"v", "a", "w", "r"}:
             address, roles = candidate_address, candidate_roles
     return HostSpec(
         name=name.strip(),
@@ -340,4 +383,5 @@ def parse_host_arg(raw: str) -> HostSpec:
         validator="v" in roles,
         aggregator="a" in roles,
         worker="w" in roles,
+        verifier="r" in roles,
     )

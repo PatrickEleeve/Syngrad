@@ -224,8 +224,8 @@ pub fn development_config() -> Result<ChainSpec, String> {
                 "allowInsecureDemoParams": true,
                 // M7: dev/local chains disable the conservative on-chain DP
                 // budget ceiling. The public testnet uses an explicit
-                // 300000 milli-epsilon policy, which admits ~3 default
-                // sigma=0.8 / 50-step rounds under the conservative bound.
+                // 100000 milli-epsilon ceiling matching the checked-in
+                // production genesis patch.
                 "dpBudgetLimitMilli": 0,
             },
         }))
@@ -283,8 +283,8 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
                 "allowInsecureDemoParams": true,
                 // M7: dev/local chains disable the conservative on-chain DP
                 // budget ceiling. The public testnet uses an explicit
-                // 300000 milli-epsilon policy, which admits ~3 default
-                // sigma=0.8 / 50-step rounds under the conservative bound.
+                // 100000 milli-epsilon policy, which admits ~1 default
+                // sigma=0.8 / 50-step round under the conservative bound.
                 "dpBudgetLimitMilli": 0,
             },
         }))
@@ -418,6 +418,159 @@ fn reject_duplicate_validator_accounts(seeds: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const AUDIT_POLICY_PATH_ENV: &str = "FLCHAIN_AUDIT_POLICY_PATH";
+
+fn public_testnet_seed_audit_policy() -> serde_json::Value {
+    serde_json::json!({
+        "epsilonQuantized": 8_000_000,
+        "epsilonScale": 6,
+        "minReexecutedSteps": 3,
+        "modelRuntimeFingerprint": (vec![1u8; 32]),
+        "calibrationManifestHash": (vec![2u8; 32]),
+    })
+}
+
+/// Parse either a direct camelCase audit-policy object or a generated
+/// candidate whose top-level `policy` field contains that object. Candidates
+/// are accepted for a live chain only when their held-out validation gate
+/// marked them production-eligible.
+fn parse_audit_policy_document(document: &str) -> Result<serde_json::Value, String> {
+    let root: serde_json::Value = serde_json::from_str(document)
+        .map_err(|err| format!("audit policy is not valid JSON: {err}"))?;
+    let policy = if let Some(policy) = root.get("policy") {
+        if root.get("artifact").and_then(|value| value.as_str())
+            != Some("flchain-pott-audit-policy-candidate")
+        {
+            return Err(
+                "wrapped audit policy must be an FLChain audit-policy candidate".to_string(),
+            );
+        }
+        if root.get("schema_version").and_then(|value| value.as_u64()) != Some(1) {
+            return Err("audit-policy candidate schema_version must be 1".to_string());
+        }
+        if root
+            .get("production_eligible")
+            .and_then(|value| value.as_bool())
+            != Some(true)
+        {
+            return Err("audit-policy candidate must set production_eligible=true".to_string());
+        }
+        policy
+    } else {
+        &root
+    };
+
+    let object = policy
+        .as_object()
+        .ok_or_else(|| "audit policy must be a JSON object".to_string())?;
+    const POLICY_FIELDS: [&str; 5] = [
+        "epsilonQuantized",
+        "epsilonScale",
+        "minReexecutedSteps",
+        "modelRuntimeFingerprint",
+        "calibrationManifestHash",
+    ];
+    if object.len() != POLICY_FIELDS.len()
+        || POLICY_FIELDS
+            .iter()
+            .any(|field| !object.contains_key(*field))
+    {
+        return Err(
+            "audit policy must contain exactly the runtime's five known fields".to_string(),
+        );
+    }
+
+    let positive_u64 = |field: &str| -> Result<u64, String> {
+        let value = object
+            .get(field)
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| format!("audit policy {field} must be an unsigned integer"))?;
+        if value == 0 {
+            return Err(format!("audit policy {field} must be greater than zero"));
+        }
+        Ok(value)
+    };
+
+    let epsilon_quantized = positive_u64("epsilonQuantized")?;
+    let epsilon_scale = object
+        .get("epsilonScale")
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| "audit policy epsilonScale must be an unsigned integer".to_string())?;
+    if epsilon_scale > 18 {
+        return Err("audit policy epsilonScale must be at most 18".to_string());
+    }
+    let min_reexecuted_steps = positive_u64("minReexecutedSteps")?;
+    if min_reexecuted_steps > u64::from(flchain_runtime::AUDITED_STEPS_PER_ROUND) {
+        return Err(format!(
+            "audit policy minReexecutedSteps exceeds runtime AuditedStepsPerRound ({})",
+            flchain_runtime::AUDITED_STEPS_PER_ROUND
+        ));
+    }
+
+    let hash32 = |field: &str| -> Result<Vec<u8>, String> {
+        let values = object
+            .get(field)
+            .and_then(|value| value.as_array())
+            .ok_or_else(|| format!("audit policy {field} must be a 32-byte array"))?;
+        if values.len() != 32 {
+            return Err(format!(
+                "audit policy {field} must contain exactly 32 bytes"
+            ));
+        }
+        let bytes = values
+            .iter()
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|byte| *byte <= u8::MAX.into())
+                    .map(|byte| byte as u8)
+                    .ok_or_else(|| {
+                        format!("audit policy {field} bytes must be integers in 0..=255")
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if bytes.iter().all(|byte| *byte == 0) {
+            return Err(format!("audit policy {field} must not be all zero"));
+        }
+        Ok(bytes)
+    };
+
+    let model_runtime_fingerprint = hash32("modelRuntimeFingerprint")?;
+    let calibration_manifest_hash = hash32("calibrationManifestHash")?;
+
+    // Return only the runtime's five known fields. Candidate metadata belongs
+    // to the off-chain provenance artifact and must not leak into genesis.
+    Ok(serde_json::json!({
+        "epsilonQuantized": epsilon_quantized,
+        "epsilonScale": epsilon_scale,
+        "minReexecutedSteps": min_reexecuted_steps,
+        "modelRuntimeFingerprint": model_runtime_fingerprint,
+        "calibrationManifestHash": calibration_manifest_hash,
+    }))
+}
+
+fn public_testnet_audit_policy() -> Result<serde_json::Value, String> {
+    let Some(path) = std::env::var_os(AUDIT_POLICY_PATH_ENV) else {
+        return Ok(public_testnet_seed_audit_policy());
+    };
+    if path.is_empty() {
+        return Err(format!("{AUDIT_POLICY_PATH_ENV} is set but empty"));
+    }
+    let path = std::path::PathBuf::from(path);
+    let document = std::fs::read_to_string(&path).map_err(|err| {
+        format!(
+            "cannot read {AUDIT_POLICY_PATH_ENV} file {}: {err}",
+            path.display()
+        )
+    })?;
+    parse_audit_policy_document(&document).map_err(|err| {
+        format!(
+            "invalid {AUDIT_POLICY_PATH_ENV} file {}: {err}",
+            path.display()
+        )
+    })
+}
+
 /// Public testnet chain spec: production security posture (strict RSA params,
 /// no unattested finalize, explicit on-chain DP budget) plus operator-supplied
 /// sudo/validator keys and bootnodes + telemetry from the environment.
@@ -426,11 +579,11 @@ fn reject_duplicate_validator_accounts(seeds: &[String]) -> Result<(), String> {
 /// the well-known dev seeds.
 pub fn public_testnet_config() -> Result<ChainSpec, String> {
     let (sudo_seed, validator_seeds) = public_testnet_authorities()?;
-    // FL-002 testnet calibration seed. A production deployer must replace
-    // both fingerprints with values emitted by
-    // scripts/calibrate_audit_epsilon.py for the deployed model runtime.
-    let model_runtime_fingerprint: [u8; 32] = [1u8; 32];
-    let calibration_manifest_hash: [u8; 32] = [2u8; 32];
+    // FL-002: an operator may inject a production-eligible calibration
+    // candidate before freezing the raw chain spec. With no override, retain
+    // the explicit public-testnet seed policy; it is structurally valid but
+    // is not evidence of fleet calibration.
+    let default_audit_policy = public_testnet_audit_policy()?;
 
     // Endow the sudo account and every validator; the DPoS candidate set is
     // the validator set itself (stake/reputation descend like the old dev
@@ -485,8 +638,10 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
             // nonzero on-chain DP budget ceiling.
             "flPow": {
                 "allowInsecureDemoParams": false,
-                // ~3 default DP rounds before exhaustion.
-                "dpBudgetLimitMilli": 300_000,
+                // Match the checked-in production patch: an explicit,
+                // conservative nonzero budget ceiling. Operators may choose
+                // a deployment-specific task policy below this chain limit.
+                "dpBudgetLimitMilli": 100_000,
                 // P2a (docs/FLPOW_SECURITY.md S1): commitments MUST carry the
                 // Proof of Training Transcript binding. Without it a
                 // commitment is unauditable — the chain cannot distinguish
@@ -496,15 +651,9 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
                 "requireTranscript": true,
                 // FL-002: a calibrated default audit-execution policy. The
                 // values here are the testnet calibration seed; a real
-                // deployment must replace the fingerprints with its own
-                // calibration manifest (scripts/calibrate_audit_epsilon.py).
-                "defaultAuditPolicy": {
-                    "epsilonQuantized": 8_000_000,
-                    "epsilonScale": 6,
-                    "minReexecutedSteps": 3,
-                    "modelRuntimeFingerprint": model_runtime_fingerprint,
-                    "calibrationManifestHash": calibration_manifest_hash,
-                },
+                // deployment supplies FLCHAIN_AUDIT_POLICY_PATH before
+                // generating and freezing its raw spec.
+                "defaultAuditPolicy": default_audit_policy,
             },
             // Phase-2 unattested-finalize bridge disabled on production chains.
             "aggregation": {
@@ -537,7 +686,7 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::reject_duplicate_validator_accounts;
+    use super::{parse_audit_policy_document, reject_duplicate_validator_accounts};
 
     const MNEMONIC_A: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     const MNEMONIC_B: &str =
@@ -597,5 +746,128 @@ mod tests {
         assert!(is_dev_seed_uri(&format!("{MNEMONIC_A}//0")));
         assert!(is_dev_seed_uri(&format!("{MNEMONIC_A}/0")));
         assert!(!is_dev_seed_uri(HEX_A));
+    }
+
+    fn valid_audit_policy() -> serde_json::Value {
+        serde_json::json!({
+            "epsilonQuantized": 122_071,
+            "epsilonScale": 9,
+            "minReexecutedSteps": 3,
+            "modelRuntimeFingerprint": (vec![7u8; 32]),
+            "calibrationManifestHash": (vec![9u8; 32]),
+        })
+    }
+
+    #[test]
+    fn parses_direct_audit_policy() {
+        let policy = valid_audit_policy();
+        assert_eq!(
+            parse_audit_policy_document(&policy.to_string()).expect("valid direct policy"),
+            policy
+        );
+    }
+
+    #[test]
+    fn parses_production_eligible_candidate_and_strips_metadata() {
+        let policy = valid_audit_policy();
+        let candidate = serde_json::json!({
+            "artifact": "flchain-pott-audit-policy-candidate",
+            "schema_version": 1,
+            "production_eligible": true,
+            "policy": policy,
+            "report_sha256": "metadata-does-not-enter-genesis",
+        });
+
+        assert_eq!(
+            parse_audit_policy_document(&candidate.to_string()).expect("eligible candidate"),
+            valid_audit_policy()
+        );
+    }
+
+    #[test]
+    fn rejects_candidate_that_did_not_pass_production_gate() {
+        let candidate = serde_json::json!({
+            "artifact": "flchain-pott-audit-policy-candidate",
+            "schema_version": 1,
+            "production_eligible": false,
+            "policy": valid_audit_policy(),
+        });
+        let err = parse_audit_policy_document(&candidate.to_string())
+            .expect_err("ineligible candidate must fail closed");
+        assert!(err.contains("production_eligible=true"));
+    }
+
+    #[test]
+    fn rejects_degenerate_audit_policy_fields() {
+        let invalid = [
+            ("zero epsilon", serde_json::json!(0), "epsilonQuantized"),
+            ("large scale", serde_json::json!(19), "epsilonScale"),
+            ("zero steps", serde_json::json!(0), "minReexecutedSteps"),
+            (
+                "too many steps",
+                serde_json::json!(flchain_runtime::AUDITED_STEPS_PER_ROUND + 1),
+                "AuditedStepsPerRound",
+            ),
+        ];
+        for (case, replacement, expected) in invalid {
+            let mut policy = valid_audit_policy();
+            let field = match case {
+                "zero epsilon" => "epsilonQuantized",
+                "large scale" => "epsilonScale",
+                "zero steps" => "minReexecutedSteps",
+                "too many steps" => "minReexecutedSteps",
+                _ => unreachable!(),
+            };
+            policy[field] = replacement;
+            let err = parse_audit_policy_document(&policy.to_string())
+                .expect_err("degenerate field must fail closed");
+            assert!(err.contains(expected), "unexpected {case} error: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_policy_fields_and_fake_wrappers() {
+        let mut direct = valid_audit_policy();
+        direct["ignoredTypo"] = serde_json::json!(true);
+        assert!(
+            parse_audit_policy_document(&direct.to_string())
+                .expect_err("unknown policy field must fail closed")
+                .contains("exactly")
+        );
+
+        let fake = serde_json::json!({
+            "artifact": "operator-invented-wrapper",
+            "schema_version": 1,
+            "production_eligible": true,
+            "policy": valid_audit_policy(),
+        });
+        assert!(
+            parse_audit_policy_document(&fake.to_string())
+                .expect_err("fake wrapper must fail closed")
+                .contains("FLChain audit-policy candidate")
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_zero_hashes() {
+        let cases = [
+            (serde_json::json!((vec![1u8; 31])), "exactly 32 bytes"),
+            (serde_json::json!((vec![0u8; 32])), "must not be all zero"),
+            (
+                serde_json::Value::Array(
+                    std::iter::once(serde_json::json!(256))
+                        .chain(std::iter::repeat_n(serde_json::json!(1), 31))
+                        .collect(),
+                ),
+                "0..=255",
+            ),
+        ];
+        for (replacement, expected) in cases {
+            let mut policy = valid_audit_policy();
+            policy["modelRuntimeFingerprint"] = replacement;
+            let err = parse_audit_policy_document(&policy.to_string())
+                .expect_err("malformed hash must fail closed");
+            assert!(err.contains(expected), "unexpected hash error: {err}");
+        }
     }
 }

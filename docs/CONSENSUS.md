@@ -8,15 +8,23 @@ fork choice. This document specifies both tracks and their interaction.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `32` |
-| FL protocol version | `2` |
+| Runtime `spec_version` | `33` |
+| FL protocol version | `3` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
+| Audited PoTT steps per round | `3` |
+| Base audit committee size | `7` |
+| Minimum eligible audit verifiers | `7` |
+| Audit commit phase (blocks) | `100` |
+| Audit vote total window (blocks) | `200` |
+| Audit outcomes | `PASS, FAIL, INCONCLUSIVE` |
+| `INCONCLUSIVE` reward policy | `withhold-task-no-slash` |
+| `retry_audit_committee` call index | `18` |
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
 | Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
 | Protobuf package | `flchain.v1` |
-| Python min supported runtime spec | `21` |
+| Python min supported runtime spec | `33` |
 | PoTT required in production | `True` |
 | Default audit policy configured in production | `True` |
 | Unattested finalize allowed in production | `False` |
@@ -32,7 +40,7 @@ fork choice. This document specifies both tracks and their interaction.
 
 | Property | Block Consensus | FL Verification |
 |---|---|---|
-| Purpose | Block production, tx ordering | Compute contribution proof |
+| Purpose | Block production, tx ordering | Probabilistic, challengeable contribution evidence |
 | Cycle time | ~3 seconds (Aura slot) | ~30 seconds (training round) |
 | Participants | 21 elected delegates | All registered workers |
 | Finality | GRANDPA, DPoS-rotated session voter keys | Per-epoch aggregation |
@@ -65,7 +73,8 @@ Session epoch N / task training epoch E
 │     Assignment considers GPU memory, reputation, and geographic locality.
 │
 ├─ [FL-PoW] Worker training
-│     Each worker trains for k local SGD steps with DP-SGD on private data.
+│     Each worker trains for k local SGD steps on private data; per-sample
+│     DP-SGD is an optional profile capability, not chain-enforced.
 │     k is adaptive (see Difficulty Adjustment below).
 │
 ├─ [FL-PoW] Commitment submission
@@ -99,6 +108,9 @@ Session epoch N / task training epoch E
       task-escrow-funded epoch reward pool by ContributionWeights
       (Shapley-style approximation × audit pass rate × reliability ×
       clipped committee-median loss delta — spec 14).
+      A worker is deferred while its delayed audit draw or any
+      scheduled/provisional audit remains unresolved; other ready workers in
+      the bounded batch may settle.
       R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
       Slashing applied for any verified violations.
       The task advances to E+1 only after every active shard finalizes.
@@ -231,16 +243,46 @@ records with Merkle paths into the pre-committed `data_root`, and the round
 seed. Each committee member RE-EXECUTES one optimizer step and accepts iff
 the recomputed state matches within `ε` (docs/FLPOW_SECURITY.md S1).
 
-The committee is SAMPLED from the bonded verifier pool — not the DPoS
-delegate set — and votes commit–reveal (`commit_audit_vote` /
-`reveal_audit_vote` / `close_audit_vote`); the verdict lands once ceil(2c/3)
-members agree. A failed verdict marks the worker slashable in the rewards
-pallet (settled at epoch settlement) — Root cannot resolve or forge audits.
+Before seven eligible bonded verifiers remain after excluding the audited
+worker, the active DPoS delegates are the audit bootstrap fallback. The
+one-way latch then closes permanently and the base committee is sampled 7/7
+from the eligible bonded-verifier pool. This conditionally separates the
+roles; it does not prove operator independence. If an already scheduled audit
+cannot draw that minimum, it remains pending and reward-escrowed; any signed
+operator can use call 18 to retry the exact draw after the immutable beacon and
+policy snapshot exist, without re-rolling an opened voting window.
+The committee votes commit–reveal (`commit_audit_vote` /
+`reveal_audit_vote` / `close_audit_vote`) across two chain-enforced phases:
+all commitments close before any reveal is accepted, and close is allowed only
+after the reveal deadline. Call 4's plaintext vote ABI is retired. The verdict
+lands once ceil(2c/3) members agree. That base PASS/FAIL is provisional and does not reach Rewards
+until its challenge window closes or a second committee decides it. Additive
+per-(epoch, worker) counters also escrow reward settlement while the delayed
+selection or any scheduled/provisional audit remains unresolved. A terminal
+failed verdict therefore excludes the failed task contribution at settlement
+instead of becoming a partially clawed-back late payout. Root cannot resolve
+or forge audits.
+
+Submission recovery preserves the same cryptographic statement across an
+ambiguous RPC response. Workers fsync `prepared → submitting → confirmed` and
+query the exact signer identity before any same-epoch retraining or DP spend;
+verifiers fsync the vote nonce before commit and reuse it across commit/reveal
+until the chain explicitly proves no commitment exists. Unknown inclusion is a
+liveness park, never permission to overwrite an opening or rotate a live vote.
+
+A terminal no-quorum result is `INCONCLUSIVE`, not worker `FAIL`. It releases
+the lifecycle counter only after Rewards marks the affected task component
+nonpayable without a slash or reliability change. A persistent bounded
+settlement cursor skips unresolved entries fairly, so they cannot starve ready
+workers later in the storage prefix.
 
 A settled verdict is itself challengeable for `ChallengeWindowBlocks` via
-`challenge_audit_verdict`: a larger second committee, excluding the original
-voters, re-adjudicates, and the losing side is slashed. This makes the
-committee accountable rather than merely trusted.
+`challenge_audit_verdict`: `OpenAuditChallenges` exposes the work coordinates
+and a larger second committee, excluding the worker, challenger and complete
+original committee (including non-revealers), uses calls 16/17
+to commit/reveal under the challenge key before `close_audit_challenge`
+adjudicates. The losing side is slashed. This makes the committee accountable
+rather than merely trusted.
 
 **Residual trust in audit selection (as implemented).** The resolution entropy
 is derived several blocks after submission and folds together the hashes of

@@ -40,12 +40,33 @@ Production validation also requires:
 - A non-zero `flPow.dpBudgetLimitMilli`; the checked-in production genesis
   patch uses `100000` and is gated in CI/release.
 - Durable, private `FLCHAIN_DP_STATE_FILE` and `FLCHAIN_VRF_SEED_FILE` storage.
+  The worker derives its bounded pre-selection audit-reveal state path beside
+  the DP state (or uses `FLCHAIN_AUDIT_REVEAL_STATE_FILE`) and enforces a 0700
+  directory plus 0600 atomic file. The entire `/var/lib/flchain` worker volume
+  must survive restarts; losing it turns answerable selections into terminal
+  nonpayable `INCONCLUSIVE` outcomes.
   Losing the former makes tight local accounting unavailable; changing the
   latter conflicts with the immutable on-chain VRF identity.
-- A private `FLCHAIN_DP_AUDIT_REVEAL_DIR` shared only between the worker and
-  authorized committee operator on that host. For cross-host transport, carry
-  this consume-on-read payload over an authenticated confidential channel;
-  never place selected seeds in logs or public object storage.
+- Alert on `round_submission_recovery_parked`. The worker's private state is a
+  write-ahead guard (`prepared/submitting/confirmed` plus
+  `opening_published`): an attempted submission with unknown inclusion is not
+  safe to retrain. Restore authoritative chain RPC and, for a confirmed V2
+  commitment, restore the exact aggregator round materials or follow an
+  explicitly approved stuck-epoch recovery procedure. Deleting the state file
+  to clear the alert can destroy the only audit opening and is not a recovery.
+- A private `FLCHAIN_DP_AUDIT_REVEAL_DIR` on an explicitly acknowledged trusted
+  single host. Workers write sr25519-authenticated v2 envelopes, verifier mounts
+  are read-only, and the operator has write access only for its durable terminal
+  cleanup queue. Missing/malformed/authentication-invalid material is
+  `INCONCLUSIVE`, never worker FAIL. Retain it through the challenge window;
+  never place selected records or seeds in logs or public object storage.
+- Keep the verifier memory limit at or above the calibrated 512 MiB profile and
+  do not disable the reveal reader's byte, JSON structure, mapping, tensor
+  rank/element or dtype caps. A signed worker is still an untrusted parser input;
+  cap violations are `INCONCLUSIVE`/abstention.
+- Do not export that POSIX mailbox as a production multi-host bridge. A real
+  release remains blocked on authenticated/confidential remote DA with
+  per-worker write ACLs, verifier read ACLs and supervised terminal cleanup.
 - No `FLCHAIN_ALLOW_INSECURE_UNMASK=1`; DH dropout recovery uses precommitted
   unmask-share openings by default.
 
@@ -72,6 +93,7 @@ Production validation also requires:
   passing repository tests is not a substitute for that audit.
 - Transparent class-group parameters remain future work and are rejected by the
   current RSA ceremony verifier.
-- The Compose files do not provide TLS termination, secret storage, or key
-  rotation. Add those in the deployment platform rather than committing secrets
-  to env files.
+- Production overlays mount aggregator TLS material, but Compose still does not
+  provide a secret manager, certificate/key rotation or remote audit-reveal DA.
+  Supply those in the deployment platform rather than committing secrets to env
+  files.

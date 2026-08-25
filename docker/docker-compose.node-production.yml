@@ -1,0 +1,12 @@
+# Production node identity for the single-host base stack. The per-host stack
+# already mounts this key in docker-compose.host.yml and does not use this
+# overlay.
+
+services:
+  node:
+    environment:
+      FLCHAIN_DEPLOYMENT_MODE: production
+      FLCHAIN_RPC_CORS: ${FLCHAIN_RPC_CORS:?set an explicit trusted RPC origin; production forbids all}
+      FLCHAIN_NODE_EXTRA_ARGS: ${FLCHAIN_NODE_EXTRA_ARGS:?set production node arguments including --node-key-file /keys/node.key}
+    volumes:
+      - ${FLCHAIN_NODE_KEY_HOST_PATH:?set an absolute path to this host's node.key}:/keys/node.key:ro

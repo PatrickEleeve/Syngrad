@@ -1802,7 +1802,7 @@ fn dataset_commitment_takes_effect_only_from_the_next_epoch() {
 }
 
 #[test]
-fn recommitting_retains_the_superseded_entry_for_in_flight_audits() {
+fn dataset_commitment_is_immutable_for_the_task_lifetime() {
     new_test_ext().execute_with(|| {
         const WORKER: u64 = 8;
         let task_id = task_with_assigned_worker(WORKER);
@@ -1815,26 +1815,48 @@ fn recommitting_retains_the_superseded_entry_for_in_flight_audits() {
             64
         ));
         assert_ok!(TaskRegistry::advance_task_epoch_unchecked(task_id));
+
+        // An exact retry is safe and idempotent.
         assert_ok!(TaskRegistry::commit_task_dataset(
             RuntimeOrigin::signed(WORKER),
             task_id,
-            [2u8; 32],
-            96
+            [1u8; 32],
+            64
         ));
+        // A changed root or claimed record count would erase the root an open
+        // base audit or later fraud challenge still needs, so changed data must
+        // use a new task.
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(
+                RuntimeOrigin::signed(WORKER),
+                task_id,
+                [2u8; 32],
+                96
+            ),
+            crate::Error::<Test>::DatasetCommitmentImmutable
+        );
+        assert_noop!(
+            TaskRegistry::commit_task_dataset(
+                RuntimeOrigin::signed(WORKER),
+                task_id,
+                [1u8; 32],
+                96
+            ),
+            crate::Error::<Test>::DatasetCommitmentImmutable
+        );
 
-        // An audit of the round that ran under the FIRST commitment still
-        // resolves; without retention it would look unauditable and the
-        // honest worker would be slashed for updating its shard.
+        // The original root remains resolvable across later epochs and cannot
+        // be pushed out of a depth-one history during the challenge window.
         assert_eq!(
             TaskRegistry::dataset_commitment_at(task_id, &WORKER, base + 1),
             Some(([1u8; 32], 64))
         );
         assert_eq!(
             TaskRegistry::dataset_commitment_at(task_id, &WORKER, base + 2),
-            Some(([2u8; 32], 96))
+            Some(([1u8; 32], 64))
         );
-        // Nothing covers a round before the first commitment: `None` means
-        // UNAUDITABLE, which the auditor must score as a failure.
+        // Nothing covers a round before the first commitment: `None` is
+        // unauditable, so an off-chain verifier abstains as INCONCLUSIVE.
         assert!(TaskRegistry::dataset_commitment_at(task_id, &WORKER, base).is_none());
     });
 }

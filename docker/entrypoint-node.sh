@@ -5,6 +5,36 @@ umask "${FLCHAIN_UMASK:-027}"
 
 all_args="$* ${FLCHAIN_NODE_EXTRA_ARGS:-}"
 if [ "${FLCHAIN_DEPLOYMENT_MODE:-local}" = "production" ]; then
+    chain_spec=""
+    expect_chain_value=0
+    # shellcheck disable=SC2086
+    for arg in "$@" ${FLCHAIN_NODE_EXTRA_ARGS:-}; do
+        if [ "$expect_chain_value" -eq 1 ]; then
+            if [ -n "$chain_spec" ]; then
+                echo "Refusing production start with multiple --chain arguments" >&2
+                exit 1
+            fi
+            chain_spec="$arg"
+            expect_chain_value=0
+            continue
+        fi
+        case "$arg" in
+            --chain)
+                expect_chain_value=1
+                ;;
+            --chain=*)
+                if [ -n "$chain_spec" ]; then
+                    echo "Refusing production start with multiple --chain arguments" >&2
+                    exit 1
+                fi
+                chain_spec="${arg#--chain=}"
+                ;;
+        esac
+    done
+    if [ "$expect_chain_value" -eq 1 ] || [ "$chain_spec" != "/spec/chain-raw.json" ]; then
+        echo "Refusing production start unless --chain is exactly /spec/chain-raw.json" >&2
+        exit 1
+    fi
     case " $all_args " in
         *" --alice "*|*" --bob "*|*" --charlie "*|*" --dave "*|*" --eve "*|*" --ferdie "*|*" --unsafe-force-node-key-generation "*)
             echo "Refusing production start with local dev authority flags or unsafe node key generation" >&2

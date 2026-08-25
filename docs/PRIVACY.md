@@ -81,14 +81,24 @@ beacons. Validator collusion over the delayed beacon remains the same
 chain-randomness trust boundary as probabilistic audit selection.
 
 The worker keeps reveal material in memory until its exact
-`(worker, task, epoch, shard)` appears in `PendingAudits`. It then writes a
-private atomic consume-on-read record (`FLCHAIN_DP_AUDIT_REVEAL_DIR`) containing
-the derived seed, beacon and VRF proof. Missing material never auto-passes and
-fails after `AUDIT_REVEAL_GRACE_BLOCKS`. This is the plan's selected-round
-reveal option, not a zero-knowledge interval proof: the selected committee can
-remove the scalar norm noise for audited rounds, so committee confidentiality
-is still assumed for that narrow disclosure. Unselected rounds never publish
-their seed.
+`(worker, task, epoch, shard)` appears in `PendingAudits`. It then writes the
+private, finite tagged `flchain-dp-audit-reveal-v2` envelope
+(`FLCHAIN_DP_AUDIT_REVEAL_DIR`) and sr25519-signs its canonical unsigned payload
+with the worker account. Committee members authenticate and read it
+non-destructively. Missing, unreadable, malformed or authentication-invalid
+material is `INCONCLUSIVE`, so the verifier abstains; it never auto-passes and
+is not evidence for worker FAIL. The operator persists terminal cleanup state,
+retains the reveal through any fraud-challenge window, and deletes it only once
+no reader can still need it. This is selected-round disclosure, not a
+zero-knowledge proof: the selected committee can remove the scalar norm noise
+for audited rounds, so committee confidentiality is still assumed. Unselected
+rounds never publish their seed.
+
+The shared POSIX mailbox is a trusted single-host/co-located rehearsal only.
+The signature authenticates content but provides neither remote availability
+nor confidentiality/role ACLs. Real multi-host production remains blocked on
+authenticated and confidential remote DA with per-worker write ACLs and
+verifier read ACLs.
 
 **On-chain DP budget (conservative ceiling).** Each verified commitment
 charges the `(worker, task)` pair `FlPow::DpBudgetSpentMilli` with a
@@ -226,20 +236,25 @@ Implemented in `chain/pallets/fl-pow/src/vrf.rs` + `verification.rs`.
 - 25% of submissions are selected for committee audit under the current
   production manifest (off-chain evidence)
 - Selected submissions are written to the pallet's pending-audit queue
-- The worker publishes only that selected round's DP seed/beacon/VRF proof;
-  auditors read the authoritative commitment and policy from chain
-- The audit committee (active DPoS delegates) resolves the queue on-chain by
-  threshold vote (`vote_audit(...)`, ceil(2c/3) agreeing members)
+- The worker publishes only that selected round's authenticated DP + PoTT
+  envelope; auditors read the authoritative commitment, beacon and policy from chain
+- Before seven eligible bonded verifiers remain after excluding the audited
+  worker, active DPoS delegates are the audit bootstrap fallback. The latch
+  then closes permanently and exact 7/7 eligible non-worker base committees
+  are sampled from the verifier pool. Base and larger
+  challenge committees vote in separate commit–reveal domains (calls 8/9 and
+  16/17); call 18 retries a missing base draw without re-rolling an open
+  window. Role separation does not prove operator independence.
 - A PoTT `PASS` requires re-execution of every chain-selected step under the
   snapshotted execution policy. Missing, unavailable, or incompatible evidence
   is `INCONCLUSIVE` and causes verifier abstention; only determined invalid
   evidence is `FAIL` and enters the slashing workflow.
 
-**Honest limit**: the production operator path verifies the DP policy/seed
-attestation, not an independent replay of private-data SGD. The repository has
-an optional norm-reexecution comparison hook when an agreed audit sample and
-independently computed clipped norm are available, but no deployed transport
-currently supplies that private training witness.
+**Honest limit**: a PoTT `PASS` independently re-executes every selected step,
+not all training steps and not a cryptographic proof of SGD. The selected
+committee receives the raw batches and optimizer/model state needed for that
+replay; this is a bounded but real privacy disclosure. A colluding committee can
+still lie, subject to the larger second-opinion challenge and slashing path.
 
 **Training-correctness claim (final wording, M7).** FLChain does NOT prove
 training correctness cryptographically (there is no ZK proof of SGD). The
@@ -396,10 +411,13 @@ they do different jobs —
 
 **It is now counted — and deliberately kept out of ε.**
 `dp.AuditDisclosureLedger` tracks, per worker and across restarts, how many
-raw records have actually been revealed and in how many audits. The worker
-charges the ledger **after** a successful publish (a failed publish that
-will be retried must not be billed, let alone billed twice) and counts what
-the payload actually carries rather than the nominal
+raw records have actually been revealed and in how many audits. Immediately
+before mailbox publication, the worker durably journals the exact payload
+count plus the ledger's baseline and target. If publication succeeds, or if a
+crash/transport error leaves its outcome ambiguous, restart reconciliation
+conservatively advances that keyed target exactly once. It cannot safely claim
+zero disclosure after the write may have become visible. The worker counts
+what the payload actually carries rather than the nominal
 `AuditedStepsPerRound × batch_size` — a partial opening leaks less, and
 charging the nominal figure would overstate the leak for exactly the workers
 who leaked least.

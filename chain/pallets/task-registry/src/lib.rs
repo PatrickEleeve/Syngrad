@@ -666,8 +666,8 @@ pub mod pallet {
             data_root: [u8; 32],
             n_records: u32,
             effective_from_epoch: u32,
-            /// True when this replaced an earlier commitment; the replaced
-            /// entry is retained (depth 1) for in-flight audits.
+            /// Retained in the event layout for compatibility. Spec-33 writes
+            /// are immutable and therefore always emit `false` here.
             replaced: bool,
         },
     }
@@ -769,6 +769,10 @@ pub mod pallet {
         /// S8: the task declared no round cost and this chain does not allow
         /// unpriced tasks (`AllowUnpricedTasks = false`).
         RoundCostRequired,
+        /// Spec 33: a `(task, worker)` dataset commitment is immutable for the
+        /// task lifetime. Updating it could evict the root needed by an open
+        /// audit or fraud challenge; changed data must use a new task.
+        DatasetCommitmentImmutable,
     }
 
     #[pallet::call]
@@ -1410,8 +1414,11 @@ pub mod pallet {
         /// The commitment takes effect at `task.epoch + 1`, never the current
         /// epoch. That is the whole point: a worker selected for audit must
         /// not be able to publish a fabricated dataset that retroactively
-        /// covers the round being audited. Re-committing retains the replaced
-        /// entry (depth 1) so an audit of the previous epoch still resolves.
+        /// covers the round being audited. The first commitment is immutable
+        /// for this `(task, worker)` until the task ends: allowing replacements
+        /// would let repeated updates evict the root an open audit/challenge
+        /// needs. An exact retry is an idempotent no-op; changed data requires a
+        /// new task.
         #[pallet::call_index(17)]
         #[pallet::weight(T::WeightInfo::commit_task_dataset())]
         pub fn commit_task_dataset(
@@ -1440,14 +1447,16 @@ pub mod pallet {
                 Error::<T>::WorkerNotAssignedToTask
             );
 
-            let effective_from_epoch = task.epoch.saturating_add(1);
             let existing = WorkerDatasetCommitments::<T>::get(task_id, &who);
-            let previous = existing.map(|entry| super::SupersededDatasetCommitment {
-                data_root: entry.data_root,
-                n_records: entry.n_records,
-                effective_from_epoch: entry.effective_from_epoch,
-            });
-            let replaced = previous.is_some();
+            if let Some(existing) = existing {
+                ensure!(
+                    existing.data_root == data_root && existing.n_records == n_records,
+                    Error::<T>::DatasetCommitmentImmutable
+                );
+                return Ok(());
+            }
+
+            let effective_from_epoch = task.epoch.saturating_add(1);
             WorkerDatasetCommitments::<T>::insert(
                 task_id,
                 &who,
@@ -1456,7 +1465,7 @@ pub mod pallet {
                     n_records,
                     effective_from_epoch,
                     committed_at: frame_system::Pallet::<T>::block_number(),
-                    previous,
+                    previous: None,
                 },
             );
             Self::deposit_event(Event::DatasetCommitted {
@@ -1465,7 +1474,7 @@ pub mod pallet {
                 data_root,
                 n_records,
                 effective_from_epoch,
-                replaced,
+                replaced: false,
             });
             Ok(())
         }
@@ -1696,10 +1705,9 @@ pub mod pallet {
         /// (S2 / S1 check 0), or `None` when it had committed nothing that
         /// covers that epoch.
         ///
-        /// `None` means **unauditable**, and an auditor must treat it as a
-        /// failed audit rather than a pass: a worker with no pre-commitment
-        /// can fabricate a dataset after being selected, which is exactly the
-        /// attack S2 exists to close.
+        /// `None` means **unauditable**. It can reflect unavailable chain state,
+        /// so an off-chain verifier must abstain (`INCONCLUSIVE`) rather than
+        /// manufacture either PASS or worker FAIL.
         pub fn dataset_commitment_at(
             task_id: TaskId,
             who: &T::AccountId,

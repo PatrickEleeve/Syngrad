@@ -1,7 +1,7 @@
-\section{Consensus Protocol: FL-PoW + DPoS Hybrid}
+\section{Aura/GRANDPA Consensus and FL Contribution Verification}
 \label{sec:consensus}
 
-\flchain{} employs a dual-track consensus mechanism that separates the concerns of block production (fast, lightweight) from compute verification (slow, heavyweight). The two tracks run asynchronously and synchronize at epoch boundaries.
+\flchain{} separates Aura/GRANDPA block consensus over DPoS-elected session authorities from the slower FL contribution-verification protocol. FL verification can gate contribution rewards but does not choose or finalize blocks. The two tracks run asynchronously and coordinate through on-chain epoch state.
 
 \subsection{Design Rationale}
 
@@ -17,7 +17,7 @@ Our hybrid design assigns each track to its strength:
 \toprule
 \textbf{Property} & \textbf{Block Consensus} & \textbf{FL Verification} \\
 \midrule
-Purpose & Block production, tx ordering & Compute contribution proof \\
+Purpose & Block production, tx ordering & Probabilistic contribution evidence \\
 Cycle time & $\sim$3 seconds (block) & $\sim$30 seconds (training round) \\
 Participants & 21 elected delegates & All registered workers \\
 Finality & GRANDPA & Per-epoch aggregation \\
@@ -45,7 +45,7 @@ Broadcast shard assignments and minimum training steps $k$\;
 
 \tcp{FL-PoW Track: Local Training}
 \ForEach{worker $w_i \in \mathcal{W}$}{
-    $g_i \leftarrow \textsc{TrainLocal}(\mathcal{M}_{n-1}[\text{shard}_{w_i}], \mathcal{D}_i^{\text{local}}, k)$ with DP-SGD\;
+    $g_i \leftarrow \textsc{TrainLocal}(\mathcal{M}_{n-1}[\text{shard}_{w_i}], \mathcal{D}_i^{\text{local}}, k)$ (optional profile-enabled DP-SGD)\;
     $S_i \leftarrow \textsc{Quantize}(\|g_i\|_2)$ \tcp*{Fixed-point integer}
     $(C_{S_i}, \pi_{\text{range}}, \pi_{\text{mod}}) \leftarrow \textsc{VSSCommit}(S_i, \text{shard}_{w_i})$\;
     Submit $\langle C_{S_i}, \pi_{\text{range}}, \pi_{\text{mod}}, \text{metadata} \rangle$ to chain\;
@@ -55,7 +55,7 @@ Broadcast shard assignments and minimum training steps $k$\;
 \ForEach{submitted commitment}{
     Verify $\Rrange{}$: $0 \leq S_i < P_{\min}$ via Boudot decomposition\;
     Verify $\Rmod{}$: $S_i \equiv s_{i,j} \pmod{p_j}$ for assigned shard $j$\;
-    \If{VRF audit selected (5\% probability)}{
+    \If{VRF audit selected (25\% probability in the current runtime)}{
         Schedule off-chain re-execution audit\;
     }
 }
@@ -86,7 +86,7 @@ DPoS blocks contain standard transactions (token transfers, staking operations, 
 The FL-PoW track operates at a coarser granularity than block production. Each FL-PoW ``round'' corresponds to one training iteration across all active workers and takes approximately 30 seconds, encompassing:
 
 \begin{enumerate}
-    \item \textbf{Local training} ($\sim$20s): Each worker performs $k$ steps of SGD on its local data shard with DP-SGD (per-sample clipping + Gaussian noise).
+    \item \textbf{Local training} ($\sim$20s in the historical benchmark): Each worker performs $k$ steps of SGD on its local data shard. Per-sample clipping and Gaussian DP-SGD are optional profile capabilities and are not proven by the chain.
     \item \textbf{Commitment generation} ($\sim$200ms): The worker quantizes its gradient norm to a fixed-point integer, generates the VSS integer commitment $C_S$, and produces NIZK proofs $\pi_{\text{range}}$ and $\pi_{\text{mod}}$.
     \item \textbf{On-chain submission and verification} ($\sim$5s): The commitment is submitted as a blockchain extrinsic. Validators verify the NIZK proofs on-chain ($\sim$50ms per proof).
     \item \textbf{Secure aggregation} ($\sim$5s): Verified workers participate in the four-phase Bonawitz protocol to compute the aggregate gradient without revealing individual contributions.
@@ -105,7 +105,7 @@ where $t_{\text{actual}}$ is the measured round time for epoch $n$, $t_{\text{ta
 
 \subsection{VRF-Based Probabilistic Audit}
 
-Full re-execution of every gradient submission is computationally infeasible ($O(n \cdot k)$ training cost per epoch). Instead, \flchain{} uses a Verifiable Random Function (VRF) to select 5\% of submissions for off-chain re-execution audit.
+Full re-execution of every gradient submission is computationally infeasible ($O(n \cdot k)$ training cost per epoch). Instead, the current runtime uses delayed VRF-derived selection to audit 25\% of submissions off chain.
 
 The audit process works as follows:
 

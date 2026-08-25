@@ -22,7 +22,7 @@ Environment:
   LEADER_OPENINGS_GRACE_SECONDS    openings grace window (default 60)
   LEADER_CHECKPOINT_MODEL          checkpoint model family
                                    (default WORKER_MODEL, then "demo")
-  FLCHAIN_OBJECT_STORE=s3|local    DA store (optional — zeros without one)
+  FLCHAIN_OBJECT_STORE=s3|local    DA store (required in production)
 
 Reuses the operator/verifier loop skeleton: reconnect on websocket death,
 idempotent passes, deterministic chain rejections tolerated.
@@ -58,6 +58,7 @@ CHECKPOINT_MODEL = (
     or "demo"
 )
 AGGREGATOR_URL = os.getenv("AGGREGATOR_URL", "aggregator:8080")
+DEPLOYMENT_MODE = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
 
 #: Deterministic chain rejections that are expected in normal operation
 #: (races with our own previous pass, another leader's slot, settled rounds).
@@ -114,8 +115,17 @@ def build_leaders() -> dict[int, RoundLeader]:
     store = None
     try:
         store = build_object_store()
-    except Exception as exc:  # noqa: BLE001 - loud but non-fatal (zeros manifest)
+    except Exception as exc:  # noqa: BLE001 - dev may deliberately run without DA
+        if DEPLOYMENT_MODE == "production":
+            raise RuntimeError(
+                "production leader requires a working FLCHAIN_OBJECT_STORE"
+            ) from exc
         print(f"leader: object store disabled: {exc}", flush=True)
+    if DEPLOYMENT_MODE == "production" and store is None:
+        raise RuntimeError(
+            "production leader requires FLCHAIN_OBJECT_STORE=s3 (or an "
+            "explicitly managed shared backend); refusing a zero DA manifest"
+        )
     return {
         (task_id, shard): RoundLeader(
             chain,

@@ -14,9 +14,9 @@ privacy guarantee and is not one, which is worse than reporting neither.
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
-
 from flchain_fl.dp import AuditDisclosureLedger, RDPAccountant
 
 
@@ -89,6 +89,8 @@ def test_a_pre_ledger_state_file_still_loads(tmp_path):
     legacy["schema"] = "flchain-rdp-accountant-state-v1"
     legacy.pop("audit_disclosure")
     path.write_text(json.dumps(legacy))
+    if os.name == "posix":
+        path.chmod(0o600)
 
     restored = RDPAccountant.load_state(str(path))
     assert restored.steps == 1

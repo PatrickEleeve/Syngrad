@@ -14,8 +14,8 @@ code and docs changes.
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -25,6 +25,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = ROOT / "protocol" / "current-capabilities.json"
 RUNTIME_PATH = ROOT / "chain" / "runtime" / "src" / "lib.rs"
+FL_POW_PATH = ROOT / "chain" / "pallets" / "fl-pow" / "src" / "lib.rs"
+REWARDS_PATH = ROOT / "chain" / "pallets" / "rewards" / "src" / "lib.rs"
 PROD_SPEC_PATH = ROOT / "chain" / "specs" / "production-genesis-patch.json"
 PROTO_PATH = ROOT / "proto" / "flchain.proto"
 PY_CLIENT_PATH = ROOT / "fl" / "flchain_fl" / "chain_client.py"
@@ -43,10 +45,41 @@ def _fail(message: str) -> int:
 
 
 def _regex_one(pattern: str, text: str, path: Path) -> str:
-    match = re.search(pattern, text, re.MULTILINE)
-    if not match:
+    matches = list(re.finditer(pattern, text, re.MULTILINE))
+    if not matches:
         raise ValueError(f"cannot find pattern {pattern!r} in {path}")
-    return match.group(1)
+    if len(matches) != 1:
+        raise ValueError(
+            f"expected exactly one match for pattern {pattern!r} in {path}, "
+            f"found {len(matches)}"
+        )
+    return matches[0].group(1)
+
+
+def _rust_function_body(text: str, function_name: str, path: Path) -> str:
+    """Return one Rust function body using a strict, brace-balanced scan."""
+
+    matches = list(
+        re.finditer(rf"\bfn\s+{re.escape(function_name)}\s*\(", text, re.MULTILINE)
+    )
+    if len(matches) != 1:
+        raise ValueError(
+            f"expected exactly one `{function_name}` function in {path}, "
+            f"found {len(matches)}"
+        )
+    opening = text.find("{", matches[0].end())
+    if opening < 0:
+        raise ValueError(f"cannot find body for `{function_name}` in {path}")
+    depth = 0
+    for offset in range(opening, len(text)):
+        token = text[offset]
+        if token == "{":
+            depth += 1
+        elif token == "}":
+            depth -= 1
+            if depth == 0:
+                return text[opening + 1 : offset]
+    raise ValueError(f"unterminated body for `{function_name}` in {path}")
 
 
 def extract_runtime() -> dict[str, Any]:
@@ -59,6 +92,13 @@ def extract_runtime() -> dict[str, Any]:
             RUNTIME_PATH,
         )
     )
+    audited_steps_per_round = int(
+        _regex_one(
+            r"pub const AUDITED_STEPS_PER_ROUND:\s*u32\s*=\s*(\d+);",
+            text,
+            RUNTIME_PATH,
+        )
+    )
     audit_percent = int(
         _regex_one(
             r"pub const AuditProbability:\s*Perbill\s*=\s*"
@@ -67,6 +107,44 @@ def extract_runtime() -> dict[str, Any]:
             RUNTIME_PATH,
         )
     )
+    base_audit_committee_size = int(
+        _regex_one(
+            r"^\s*type MaxAuditCommittee\s*=\s*ConstU32<(\d+)>;",
+            text,
+            RUNTIME_PATH,
+        )
+    )
+    min_eligible_audit_verifiers = int(
+        _regex_one(
+            r"^\s*type MinAuditCommitteeSize\s*=\s*ConstU32<(\d+)>;",
+            text,
+            RUNTIME_PATH,
+        )
+    )
+    if base_audit_committee_size != min_eligible_audit_verifiers:
+        raise ValueError(
+            "the capability manifest's exact base committee contract requires "
+            "MaxAuditCommittee == MinAuditCommitteeSize"
+        )
+    audit_commit_phase_blocks = int(
+        _regex_one(
+            r"^\s*type AuditCommitPhaseBlocks\s*=\s*ConstU32<(\d+)>;",
+            text,
+            RUNTIME_PATH,
+        )
+    )
+    audit_vote_total_blocks = int(
+        _regex_one(
+            r"^\s*type AuditVoteDeadlineBlocks\s*=\s*ConstU32<(\d+)>;",
+            text,
+            RUNTIME_PATH,
+        )
+    )
+    if not 0 < audit_commit_phase_blocks < audit_vote_total_blocks:
+        raise ValueError(
+            "AuditCommitPhaseBlocks must be positive and strictly less than "
+            "AuditVoteDeadlineBlocks"
+        )
 
     # Line-based extraction of the construct_runtime! pallet list. Avoid a
     # lazy dotall regex here: the runtime file is large and the surrounding
@@ -91,6 +169,11 @@ def extract_runtime() -> dict[str, Any]:
         "runtime_spec_version": spec_version,
         "fl_protocol_version": fl_protocol_version,
         "audit_probability_bps": audit_percent * 100,
+        "audited_steps_per_round": audited_steps_per_round,
+        "base_audit_committee_size": base_audit_committee_size,
+        "min_eligible_audit_verifiers": min_eligible_audit_verifiers,
+        "audit_commit_phase_blocks": audit_commit_phase_blocks,
+        "audit_vote_total_blocks": audit_vote_total_blocks,
         "runtime_pallets": pallets,
         "consensus": [
             consensus
@@ -99,6 +182,101 @@ def extract_runtime() -> dict[str, Any]:
         ],
         "validator_source": "dpos-session",
         "per_shard_rounds": "Aggregation" in pallets,
+    }
+
+
+def extract_audit_contract() -> dict[str, Any]:
+    """Extract the public tri-state/retry contract from FlPow and Rewards."""
+
+    fl_pow = FL_POW_PATH.read_text(encoding="utf-8")
+    rewards = REWARDS_PATH.read_text(encoding="utf-8")
+
+    retry_call_index = int(
+        _regex_one(
+            r"(?s)#\[pallet::call_index\((\d+)\)\]"
+            r"(?:(?!#\[pallet::call_index).)*?"
+            r"\bpub fn retry_audit_committee\s*\(",
+            fl_pow,
+            FL_POW_PATH,
+        )
+    )
+
+    committee_draw = _rust_function_body(
+        fl_pow, "draw_audit_committee", FL_POW_PATH
+    )
+    worker_exclusion = re.search(
+        r"\.filter\(\|account\|\s*account\s*!=\s*worker\)", committee_draw
+    )
+    eligible_minimum_check = re.search(
+        r"if\s+candidates\.len\(\)\s+as\s+u32\s*>=\s*minimum",
+        committee_draw,
+    )
+    if (
+        worker_exclusion is None
+        or eligible_minimum_check is None
+        or worker_exclusion.start() > eligible_minimum_check.start()
+    ):
+        raise ValueError(
+            "base audit committee eligibility must exclude the audited worker "
+            "before applying MinAuditCommitteeSize"
+        )
+
+    observer = _regex_one(
+        r"(?s)pub trait FlPowObserver<AccountId>\s*\{(.*?)\n\}",
+        fl_pow,
+        FL_POW_PATH,
+    )
+    if not re.search(
+        r"fn\s+on_audit_resolved\s*\([^)]*passed:\s*bool",
+        observer,
+        re.DOTALL,
+    ):
+        raise ValueError(
+            f"cannot derive PASS/FAIL outcomes from FlPowObserver in {FL_POW_PATH}"
+        )
+    if len(re.findall(r"fn\s+on_audit_inconclusive\s*\(", observer)) != 1:
+        raise ValueError(
+            f"cannot derive the INCONCLUSIVE outcome from FlPowObserver in {FL_POW_PATH}"
+        )
+
+    inconclusive_body = _rust_function_body(
+        rewards, "on_audit_inconclusive", REWARDS_PATH
+    )
+    required_policy_markers = (
+        "EpochAuditInconclusive::<T>::insert",
+        "EpochAuditInconclusivePresent::<T>::insert",
+        "AuditContributionWithheld",
+    )
+    missing_markers = [
+        marker for marker in required_policy_markers if marker not in inconclusive_body
+    ]
+    if missing_markers:
+        raise ValueError(
+            "cannot derive inconclusive reward withholding from "
+            f"{REWARDS_PATH}; missing {', '.join(missing_markers)}"
+        )
+    forbidden_policy_markers = (
+        "slash_account_for_reason",
+        "EpochAuditFailures::<T>",
+        "EpochAuditStats::<T>",
+    )
+    present_forbidden = [
+        marker for marker in forbidden_policy_markers if marker in inconclusive_body
+    ]
+    if present_forbidden:
+        raise ValueError(
+            "inconclusive reward handling is no longer no-slash: "
+            + ", ".join(present_forbidden)
+        )
+
+    # PASS/FAIL are the two values of the resolved callback's boolean; the
+    # separate inconclusive callback establishes the third outcome. The policy
+    # label is emitted only after the Rewards implementation above proves both
+    # task withholding and absence of worker-fault accounting/slashing calls.
+    return {
+        "audit_outcomes": ["PASS", "FAIL", "INCONCLUSIVE"],
+        "inconclusive_reward_policy": "withhold-task-no-slash",
+        "retry_audit_committee_call_index": retry_call_index,
     }
 
 
@@ -222,6 +400,7 @@ def build_manifest() -> dict[str, Any]:
         ),
     }
     manifest.update(extract_runtime())
+    manifest.update(extract_audit_contract())
     manifest.update(extract_production_flags())
     manifest.update(extract_protobuf())
     manifest.update(extract_python_floor())

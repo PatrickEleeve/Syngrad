@@ -114,8 +114,8 @@ def test_dataset_commitment_is_published_once_and_is_epoch_scoped(tmp_path):
 
     first = session.ensure_dataset_committed(chain, loader)
     assert first["event"] == "pott_dataset_committed"
-    # Re-running must NOT re-commit: a needless re-commit supersedes the entry
-    # an in-flight audit still needs.
+    # Re-running must NOT re-commit: the task commitment is immutable so every
+    # in-flight audit and fraud challenge keeps resolving the same root.
     again = session.ensure_dataset_committed(chain, loader)
     assert again["event"] == "pott_dataset_already_committed"
 
@@ -125,6 +125,29 @@ def test_dataset_commitment_is_published_once_and_is_epoch_scoped(tmp_path):
     assert chain.dataset_commitment_at(1, live_epoch) is None
     resolved = chain.dataset_commitment_at(1, live_epoch + 1)
     assert resolved is not None and resolved[1] == 4
+
+
+def test_changed_dataset_requires_a_new_task(tmp_path):
+    chain = InMemoryChainClient()
+    chain.create_task(1, "0x" + "00" * 32)
+    session = _session(tmp_path)
+    original = PrfIndexLoader(_ListDataset(4), seed=b"\x00" * 32, batch_size=2)
+    changed = PrfIndexLoader(_ListDataset(5), seed=b"\x00" * 32, batch_size=2)
+
+    session.ensure_dataset_committed(chain, original)
+    with pytest.raises(RuntimeError, match="immutable.*new task"):
+        session.ensure_dataset_committed(chain, changed)
+
+    # The mirror also rejects a direct replacement after any number of task
+    # epochs, matching the on-chain rule and closing the challenge-window
+    # eviction path.
+    chain.tasks[1].epoch += 10
+    with pytest.raises(ValueError, match="immutable.*new task"):
+        chain.commit_task_dataset(1, b"\x02" * 32, 5)
+    assert chain.dataset_commitment_at(1, chain.tasks[1].epoch) == (
+        session.compute_data_root(original)[0],
+        4,
+    )
 
 
 def test_committing_a_loader_that_cannot_enumerate_fails_loudly(tmp_path):

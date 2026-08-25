@@ -19,19 +19,22 @@ The reference 3-machine layout:
 
 | Machine | Roles | Runs |
 |---|---|---|
-| machine-a | validator + aggregator + worker | node (`--alice`), aggregator, worker |
-| machine-b | validator + worker | node (`--bob`), worker |
-| machine-c | validator + worker | node (`--charlie`), worker |
+| machine-a | validator + aggregator + worker + verifier | node (`--alice`), aggregator, worker, verifier |
+| machine-b | validator + worker + verifier | node (`--bob`), worker, verifier |
+| machine-c | validator + worker + verifier | node (`--charlie`), worker, verifier |
 
 Every machine runs the same compose file (`docker/docker-compose.host.yml`);
 roles are selected per host by `COMPOSE_PROFILES` in its generated `.env`.
 
 ### Heterogeneous hardware (macOS + Windows)
 
-The stack is Docker-only per host, so mixed operating systems and CPU
-architectures work: the base images (`rust`, `debian`, `python` official
-images) are multi-arch and each host **builds its own image natively** —
-arm64 on Apple Silicon, amd64 on Windows/WSL2. A worked mapping for a
+The development stack is Docker-only per host, so mixed operating systems and
+CPU architectures work: the base images (`rust`, `debian`, `python` official
+images) are multi-arch and each devnet host **builds its own image natively** —
+arm64 on Apple Silicon, amd64 on Windows/WSL2. That is not valid for a
+calibrated production PoTT profile: production workers and verifiers use the
+same digest-qualified image through the calibrated compose overlays described
+below. A worked development mapping for a
 Mac mini + Windows PC + MacBook Pro fleet:
 
 | Machine | Assign as | Why |
@@ -73,6 +76,7 @@ of regenerating `--chain local` locally.
 On one machine, after its image is built:
 
 ```bash
+FLCHAIN_NODE_KEY_HOST_PATH="$PWD/node.key" \
 docker compose -f flchain/docker/docker-compose.host.yml --env-file .env \
   run --rm --no-deps --entrypoint flchain-node node \
   build-spec --chain local --raw > local-raw.json
@@ -81,11 +85,14 @@ docker compose -f flchain/docker/docker-compose.host.yml --env-file .env \
 Copy `local-raw.json` next to each host's `.env` (same directory as
 `node.key`), then start every host with the
 `docker/docker-compose.spec.yml` overlay, which mounts the file at
-`/spec/local-raw.json`, and point `FLCHAIN_CHAIN_SPEC` at it (in the
-`.env` or inline):
+`/spec/chain-raw.json`. Set `FLCHAIN_CHAIN_SPEC_HOST_PATH` to the file's
+absolute host path; Compose-relative paths otherwise resolve against the
+Compose project and are easy to misdirect:
 
 ```bash
-FLCHAIN_CHAIN_SPEC=/spec/local-raw.json \
+FLCHAIN_CHAIN_SPEC_HOST_PATH="$PWD/local-raw.json" \
+FLCHAIN_NODE_KEY_HOST_PATH="$PWD/node.key" \
+FLCHAIN_CHAIN_SPEC=/spec/chain-raw.json \
 docker compose -f flchain/docker/docker-compose.host.yml \
   -f flchain/docker/docker-compose.spec.yml --env-file .env up -d --build
 ```
@@ -100,14 +107,37 @@ shared spec.
 
 ```bash
 python scripts/gen_deployment.py --out deploy \
-    --host machine-a=10.0.0.1:vaw \
-    --host machine-b=10.0.0.2:vw \
-    --host machine-c=10.0.0.3:vw
+    --host machine-a=10.0.0.1:vawr \
+    --host machine-b=10.0.0.2:vwr \
+    --host machine-c=10.0.0.3:vwr
 ```
 
-Roles: `v` validator, `a` aggregator (exactly one host), `w` worker.
+Roles: `v` validator, `a` aggregator (exactly one host), `w` worker, and `r`
+verifier. In generated devnet bundles `r` requires `v`; the generator assigns
+the verifier its co-located validator identity and chooses worker identities
+from the remaining funded accounts so independent processes do not race one
+account nonce.
 Addresses are whatever the *other* machines can reach — private IPs, VPN
 addresses, or DNS names.
+
+> **Devnet-only PoTT bridge; not a production design.** Docker networking does
+> not supply reveal availability. The
+> default `audit-reveal-data` volume is local to one host, so it supports only
+> that host's co-located worker/verifier pair. Before enabling PoTT across
+> machines in this private devnet, mount the same encrypted, access-controlled POSIX filesystem
+> (for example a private NFS/EFS mount) at an absolute path on every worker and
+> verifier host, then set `FLCHAIN_AUDIT_REVEAL_VOLUME=/mnt/flchain-audit` in
+> every private `.env`. A Docker named volume with the same name on multiple
+> machines is still multiple unrelated volumes. Protect the shared mount in
+> transit and at rest because reveal bundles contain raw batches and optimizer
+> state. The v2 envelope authenticates its worker writer, but this POSIX bridge
+> does not prove remote availability or enforce protocol-level role ACLs. It
+> must not be promoted to production: real multi-host launch is blocked on an
+> authenticated, confidential remote DA with per-worker write ACLs and verifier
+> read ACLs. If a
+> selected verifier cannot read a remote reveal, the result is
+> `INCONCLUSIVE` and the verifier abstains; infrastructure absence must never
+> be reported as worker `FAIL`.
 
 This writes, per host:
 
@@ -151,6 +181,7 @@ On each machine, from the directory holding that host's `.env` and
 `node.key` (clone the repo alongside or point `-f` at a checkout):
 
 ```bash
+FLCHAIN_NODE_KEY_HOST_PATH="$PWD/node.key" \
 docker compose -f flchain/docker/docker-compose.host.yml --env-file .env up -d --build
 ```
 
@@ -301,8 +332,27 @@ phrase from a BIP39 test file. The deployer supplies the sudo and validator
 keys via the environment variables above; the resulting raw spec carries the
 rotated production keys directly. Freeze **one** raw spec and ship it to every
 node (same reasoning as the devnet "one raw chain spec for mixed architectures"
-section above). Each validator node inserts its own key with
-`flchain-node key insert --key-type aura|gran --suri <its seed>`.
+section above). Each validator inserts the two session keys into its persistent
+keystore. The commands prompt for the private SURI, keeping it out of shell
+history:
+
+```bash
+flchain-node key insert \
+  --base-path /data \
+  --chain /spec/chain-raw.json \
+  --scheme sr25519 \
+  --key-type aura
+
+flchain-node key insert \
+  --base-path /data \
+  --chain /spec/chain-raw.json \
+  --scheme ed25519 \
+  --key-type gran
+```
+
+Use the paths mounted inside the node container (or the corresponding absolute
+host paths for a native node). The Aura and GRANDPA public keys must match the
+session keys associated with that validator account on chain.
 
 > **Bootnodes and telemetry wiring.** `FLCHAIN_BOOTNODES` is fully honored — the
 > network layer dials the spec's boot nodes at startup (and `--bootnodes` on the
@@ -328,12 +378,85 @@ A raw spec stores these as SCALE values at the `FlPow/AllowDemoParams`,
 `Aggregation/AllowUnattested`, and `FlPow/DpBudgetLimit` storage keys; the
 checker validates both the patch and raw layouts.
 
-The checker validates structure, not provenance: it cannot prove that PoTT
-epsilon or the two fingerprints came from representative fleet calibration.
-The checked-in patch contains a public-testnet seed policy. Replace it with
-the measured deployment policy described by the fleet-calibration launch
-blocker in `docs/PRODUCTION_READINESS.md` before treating the generated spec
-as production-ready.
+The default checker invocation validates structure, not provenance: it cannot
+prove that PoTT epsilon or the two fingerprints came from representative fleet
+calibration. The checked-in patch and an unconfigured `--chain testnet`
+builder contain an explicit public-testnet seed policy and produce a warning.
+They are not production evidence.
+
+After the campaign in `docs/FLEET_CALIBRATION.md` produces an eligible policy,
+inject it **before** generating the raw spec. This removes the previous wiring
+gap where updating the JSON patch did not change the Rust testnet builder:
+
+```bash
+export FLCHAIN_AUDIT_POLICY_PATH="$PWD/deploy/calibration/cpu-v1/audit-policy-candidate.json"
+flchain-node build-spec --chain testnet --raw > testnet-raw.json
+
+python scripts/check_prod_spec.py testnet-raw.json \
+  --require-calibration-provenance \
+  --calibration-manifest deploy/calibration/cpu-v1/calibration-manifest.json \
+  --epsilon-candidate deploy/calibration/cpu-v1/epsilon-candidate.json \
+  --audit-policy-candidate deploy/calibration/cpu-v1/audit-policy-candidate.json \
+  --calibration-reports \
+    deploy/calibration/cpu-v1/reports/calibration/*.report.json \
+    deploy/calibration/cpu-v1/reports/validation/*.report.json
+```
+
+`FLCHAIN_AUDIT_POLICY_PATH` accepts either the generated eligible candidate or
+a direct five-field policy object. A wrapped candidate must have
+`production_eligible: true`; malformed, zero, oversized or ineligible values
+make `build-spec` fail closed. The strict checker hashes the manifest again,
+matches the complete artifact chain, and compares its policy with the patch or decoded
+raw `AuditPolicies[0]` value. Freeze and distribute that one verified raw spec;
+do not hand-edit separate copies per node.
+
+The same evidence campaign also freezes the worker/verifier image digest. Set
+`FLCHAIN_CAL_IMAGE=registry/name@sha256:<digest>` on every approved host and
+add `docker/docker-compose.calibrated.yml` (or
+`docker/docker-compose.host.calibrated.yml` for the per-host stack). First run
+`docker compose ... pull --policy always`, then start those roles with
+`up --no-build --pull always`. This prevents a host-local rebuild from
+silently diverging from the runtime fingerprint recorded in the chain policy;
+the exact commands are in `docs/FLEET_CALIBRATION.md`.
+
+Production data-plane startup also requires the role-specific secret
+overlays. Add `docker/docker-compose.aggregator-production.yml` only on the
+aggregator host; it mounts the TLS certificate/private key and non-demo public
+parameters and requires the bonded aggregator signer. Add
+`docker/docker-compose.worker-production.yml` on worker hosts; it mounts only
+the aggregator CA certificate and passes the authentication token. A
+single-machine production-like stack adds both plus
+`docker/docker-compose.leader-production.yml`, and starts the `leader` and
+`operator` profiles along with worker/verifier. Those daemons drive proposal,
+crank, audit resolution, and settlement; omitting them leaves the FL state
+machine incomplete even if containers are healthy. Omitting a required
+overlay makes the documented TLS path incomplete, so it is not an accepted
+launch command.
+That single-host base stack must also add
+`docker/docker-compose.node-production.yml`; it replaces the base file's dev
+Alice default with explicit production node arguments and mounts the host's
+libp2p key. The generated per-host stack already has that node-key mount and
+does not add this overlay. In both cases, provision real Aura/GRANDPA session
+keys in the persistent node keystore—never restore `--alice` to make startup
+convenient.
+
+These overlays make a trusted one-host stack fail closed; they do not supply a
+production multi-host audit-reveal transport. The local POSIX mailbox is
+admitted only with `FLCHAIN_SINGLE_HOST_REHEARSAL=1`. A real multi-host release
+remains blocked on authenticated and confidential remote reveal DA with
+per-worker write ACLs, verifier read ACLs and terminal cleanup supervision.
+
+The digest alone is not a production environment. The private env must also
+enable both PoTT paths, pin matching worker/verifier model and batch settings,
+set all numerical thread variables, provide real signer/TLS/chain-spec and RSA
+ceremony configuration, set `FLCHAIN_CALIBRATION_MANIFEST` to the archived
+eligible manifest, and leave the development epsilon override unset. The gate
+re-hashes that finite JSON and requires its recorded container image to equal
+`FLCHAIN_CAL_IMAGE`; enabling either PoTT side also activates the gate, so
+omitting the image cannot bypass it.
+Run `python scripts/validate_deployment_env.py --mode production .env` before
+Compose; enabling the calibrated image or either PoTT side makes this check
+fail closed on a missing/mutable image or incomplete runtime settings.
 
 ## 2. Validator onboarding
 
@@ -396,11 +519,41 @@ provide failover (leader rotates on timeout/challenge). Per aggregator host:
 
 | Variable | Used by | Meaning |
 |---|---|---|
-| `CHAIN_RPC_URL` | all clients | node RPC (`ws://node:9944`) |
-| `CHAIN_SIGNER_URI` | worker/aggregator/verifier | account seed/URI; required, dev keys gated by `CHAIN_ALLOW_DEV_KEYS=1` |
+| `CHAIN_RPC_URL` | all Python clients | node RPC (`ws://node:9944` inside the trusted Compose network) |
+| `CHAIN_SIGNER_URI` | worker | bonded worker account; production requires a non-dev URI |
+| `AGGREGATOR_SIGNER_URI` | aggregator + leader | bonded aggregator account used for receipts and round-leader calls |
+| `VERIFIER_SIGNER_URI` | verifier | sidecar account; must be an active DPoS delegate to submit aggregation attestations, and separately bonded to participate in the PoTT verifier pool |
+| `OPERATOR_SIGNER_URI` | operator | funded non-Root account for permissionless cranks, vote close/prune and settlement |
+| `FLCHAIN_CHAIN_SPEC_HOST_PATH` / `FLCHAIN_CHAIN_SPEC` | node | absolute frozen raw-spec host path and exact container path `/spec/chain-raw.json` |
+| `FLCHAIN_NODE_KEY_HOST_PATH` / `FLCHAIN_NODE_EXTRA_ARGS` | node | mode-0600 libp2p node key and production validator/node-key arguments; never restore dev authority flags |
+| `FLCHAIN_RPC_CORS` | node | explicit trusted operator origin; production rejects empty or `all` |
 | `FLCHAIN_BOOTNODES` | chain spec / node | comma-separated `--bootnodes` multiaddrs |
 | `FLCHAIN_TELEMETRY_URL` / `FLCHAIN_TELEMETRY_VERBOSITY` | chain spec / node | telemetry submit endpoint + verbosity 0..=9 |
-| `FLCHAIN_PARAMS_FILE` | aggregator/worker | shared VSS public params (`scripts/gen_params.py`) |
+| `FLCHAIN_CAL_IMAGE` / `FLCHAIN_CALIBRATION_MANIFEST` | worker + verifier + leader + operator | immutable digest-qualified calibrated image and absolute eligible-manifest path |
+| `FLCHAIN_UID` / `FLCHAIN_GID` | image build | on native Linux, map only `FLCHAIN_UID` to the owner of mode-0600 binds when needed; keep service GID 10001 and never copy macOS GID 20 into the Linux image |
+| `USE_RUST_VSS=1` / `RSA_SETUP_TRANSCRIPT_PATH` | worker + aggregator | production Rust proof backend and absolute validated ceremony-transcript path |
+| `FLCHAIN_PARAMS_FILE` | aggregator/worker | in-container VSS public-parameter path (`scripts/gen_params.py`) |
+| `FLCHAIN_PARAMS_HOST_PATH` | aggregator production overlay | absolute host path mounted as the non-demo public-parameters JSON |
+| `FLCHAIN_AGGREGATOR_TLS_CERT_HOST_PATH`, `FLCHAIN_AGGREGATOR_TLS_KEY_HOST_PATH` | aggregator production overlay | absolute server certificate/key paths; the certificate SAN must match the service DNS name, and the key never goes to worker-only hosts |
+| `FLCHAIN_AGGREGATOR_CA_CERT_HOST_PATH` | worker + leader production overlays | absolute CA path used to verify aggregator TLS |
+| `AGGREGATOR_URL` / `LEADER_AGGREGATOR_URL` | worker / leader | TLS endpoint (base-stack service DNS is `aggregator:8080`) |
+| `AGGREGATOR_AUTH_TOKEN` | aggregator + worker + leader | private data-plane credential; production validation requires at least 32 characters |
+| `FLCHAIN_OBJECT_STORE=s3`, `FLCHAIN_S3_BUCKET`, `FLCHAIN_S3_ENDPOINT`, `FLCHAIN_S3_REGION`, `FLCHAIN_S3_PREFIX`, `FLCHAIN_S3_LABEL` | aggregator + leader | production checkpoint/round DA configuration; the leader fails closed without S3 |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | aggregator + leader | object-store credentials supplied only by the secret manager/environment |
+| `VERIFIER_DA_URL` or `VERIFIER_DA_DIR` | verifier | independently operated aggregate-checkpoint DA replica; absence makes production validation fail, but this does not implement remote PoTT reveal DA |
+| `FLCHAIN_DP_STATE_FILE`, `FLCHAIN_VRF_SEED_FILE` | worker | durable private accountant and immutable VRF-key state |
+| `FLCHAIN_AUDIT_REVEAL_STATE_FILE` | worker | optional explicit path for private pre-selection reveal plus write-ahead submission state; defaults to `audit-reveal-state/pending.json` beside `FLCHAIN_DP_STATE_FILE`. Production requires this derived or explicit durable path; directory/file are enforced as 0700/0600. Never delete it to clear `round_submission_recovery_parked` |
+| `FLCHAIN_AUDIT_VOTE_STATE` | verifier | mandatory production nonce/commit journal on the verifier-only `verifier-vote-data` volume (not the shared ops volume); directory/file are 0700/0600, corruption fails startup, and duplicate recovery verifies exact on-chain commitment bytes before reveal |
+| `FLCHAIN_DP_AUDIT_REVEAL_DIR` | worker + verifier + operator | selected-reveal mailbox path; POSIX form is single-host rehearsal only |
+| `OPERATOR_AUDIT_CLEANUP_STATE` | operator | durable bounded cleanup queue and call-18 retry watermark; retain reveals through the challenge window, use call 15 for unchallenged finalization/pruning and call 12 for challenge adjudication |
+| `AUDIT_COMMITTEE_RETRY_BLOCKS` | operator | minimum durable block interval between call-18 attempts for the same missing committee (default 50); provisional/challenged audits are never retried |
+| `OPERATOR_SETTLE_BATCHES_PER_TICK` | operator | fee-paying reward-settlement calls allowed before yielding back to audit close/retry work (default 2); task epochs with known unresolved audits submit none |
+| `OPERATOR_START_EPOCH` | operator recovery only | optional manual settlement frontier override; normally omit it because restart recovery reads `Rewards.TaskSettledEpochs` and resumes from the newest contiguous task marker |
+| `FLCHAIN_POTT=1` / `VERIFIER_POTT=1` | worker / verifier | enables transcript publication/re-execution; production uses chain policy, never a local epsilon override |
+| `WORKER_MODEL`, `VERIFIER_EVAL_MODEL`, `LOCAL_STEPS`, `BATCH_SIZE`, `VERIFIER_EVAL_BATCH_SIZE`, `MAX_GRADIENT_NORM` | worker + verifier | values must exactly match the eligible calibration manifest |
+| `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS` | worker + verifier | all `1` for the admitted CPU profile; extra numerical env keys must exactly match the manifest |
+| `FLCHAIN_SINGLE_HOST_REHEARSAL=1` | trusted one-host rehearsal only | explicit acknowledgement required while the implementation uses shared POSIX reveals; forbidden as evidence of multi-host readiness |
+| `COMPOSE_PROFILES` | Compose + preflight | exact enabled roles; an explicitly empty value is node-only |
 | `FAUCET_SIGNER_URI` | faucet | funded faucet account (falls back to `CHAIN_SIGNER_URI`) |
 | `FAUCET_AMOUNT_PLANCKS`, `FAUCET_COOLDOWN_SECONDS`, `FAUCET_GLOBAL_LIMIT`, `FAUCET_GLOBAL_WINDOW_SECONDS`, `FAUCET_STATE_PATH` | faucet | dispense amount + rate limits + persistence |
 | `FLCHAIN_OPS_REPORT_PATH` | aggregator/verifier/storage-health/monitor | Shared JSON ops report feeding the M8 Prometheus metrics |
@@ -495,8 +648,10 @@ still run their leader/committee phase calls and can `settle_round` /
 `prune_round`, so in-flight work drains cleanly. This is the first action of any
 incident response or runtime rollback: pause, let the chain quiesce, enact the
 WASM swap (`system.setCode` / `authorizeUpgrade`), confirm the head advances on
-the target `spec_version`, then unpause. Because M8 is purely additive, a
-17→16 rollback is layout-safe (see `docs/RELEASE.md` → "Per-milestone
-spec_version rollback"). Before mainnet, move Root behind a multisig+timelock
+the target `spec_version`, then unpause. This generic drain procedure does not
+make every version pair rollback-compatible. In particular, spec 33 / FL
+protocol 3 requires a testnet reset and coordinated sidecar restart; no mixed
+v2/v3 rolling upgrade or 33→32 rollback is supplied (see `docs/COMPAT.md` and
+ADR 0034). Before mainnet, move Root behind a multisig+timelock
 with `set_paused` on a fast emergency track (see `docs/RELEASE.md` → "Emergency
 governance").

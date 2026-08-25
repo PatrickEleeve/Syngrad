@@ -6,8 +6,10 @@ import pytest
 
 from flchain_fl import FLConfig, FLWorker, InMemoryChainClient, LocalTrainer, TrainerConfig
 from flchain_fl.worker import (
+    PendingCommitmentRecoveryError,
     _allow_insecure_grpc_target,
     _apply_privacy_env,
+    _build_chain_client,
     _env_flag,
     _int_to_bytes,
     _is_dh_cohort_stale_error,
@@ -161,6 +163,24 @@ def test_env_flag_only_accepts_explicit_truthy_values(monkeypatch):
         assert _env_flag("FLCHAIN_TEST_FLAG") is False
     monkeypatch.delenv("FLCHAIN_TEST_FLAG", raising=False)
     assert _env_flag("FLCHAIN_TEST_FLAG", default=True) is True
+
+
+def test_production_worker_does_not_require_or_inherit_root_signer(monkeypatch):
+    captured = {}
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("flchain_fl.worker.SubstrateRPCClient", _Client)
+    monkeypatch.setenv("CHAIN_SIGNER_URI", "worker-production-signer")
+    monkeypatch.delenv("CHAIN_SUDO_URI", raising=False)
+    monkeypatch.setenv("CHAIN_ALLOW_DEV_KEYS", "0")
+
+    _build_chain_client(FLConfig(), "substrate")
+
+    assert captured["signer_uri"] == "worker-production-signer"
+    assert captured["sudo_uri"] is None
 
 
 class _FailingSubstrate:
@@ -437,11 +457,12 @@ def test_resume_round_result_matches_only_same_epoch():
     assert _resume_round_result(None, 7) is None
 
 
-def test_in_memory_chain_rejects_duplicate_commitment():
+def test_worker_reconciles_exact_commitment_before_duplicate_submission():
     # Fidelity with fl-pow's SubmittedCommitments key (who, task, epoch,
     # shard): the second submission for the same key must fail with a
-    # DuplicateCommitment-marked error, as the live chain does (0x22) —
-    # this is the failure the daemon's round-resume cache exists to avoid.
+    # DuplicateCommitment-marked error, as the live chain does (0x22). The
+    # worker must now stop one layer earlier, before another DP spend or
+    # opening overwrite reaches that duplicate call.
     client = InMemoryChainClient()
     config = FLConfig()
     # Enough DP budget for four rounds — this test is about the chain check.
@@ -449,8 +470,14 @@ def test_in_memory_chain_rejects_duplicate_commitment():
     worker = FLWorker(config, client)
 
     worker.process_round(gradient_norm=1.2, shard_index=0, num_samples=32, epoch=1)
-    with pytest.raises(ValueError, match="DuplicateCommitment"):
+    key = ("worker-1", 1, 1, 0)
+    original = dict(worker.audit_reveals[key])
+    spent = worker.dp_accountant.steps
+    with pytest.raises(PendingCommitmentRecoveryError) as caught:
         worker.process_round(gradient_norm=1.2, shard_index=0, num_samples=32, epoch=1)
+    assert caught.value.status == "confirmed"
+    assert worker.dp_accountant.steps == spent
+    assert worker.audit_reveals[key] == original
 
     # A different epoch or shard is NOT a duplicate.
     worker.process_round(gradient_norm=1.2, shard_index=1, num_samples=32, epoch=1)

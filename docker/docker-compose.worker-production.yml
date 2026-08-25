@@ -1,0 +1,10 @@
+# Production-only worker credentials. Apply this overlay on each worker host.
+# Workers receive only the aggregator CA certificate, never its private key.
+
+services:
+  worker:
+    environment:
+      AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:?set the worker's aggregator authentication token}
+      AGGREGATOR_CA_CERT_PATH: /run/flchain-secrets/aggregator-ca.crt
+    volumes:
+      - ${FLCHAIN_AGGREGATOR_CA_CERT_HOST_PATH:?set an absolute host path to the aggregator CA certificate}:/run/flchain-secrets/aggregator-ca.crt:ro

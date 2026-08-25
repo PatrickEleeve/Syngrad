@@ -108,7 +108,10 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        # The general suite owns the authenticated Substrate reveal tests.
+        # Torch remains isolated in the calibration job below because its CPU
+        # wheel is large and only two runtime-fingerprint tests need it.
+        run: pip install -e ".[dev,substrate]"
 
       # F-class only (unused imports/variables, broken f-strings): E-class
       # module-level-import placement is intentionally violated by the
@@ -133,6 +136,37 @@ jobs:
           python -m pytest tests/ -v \
             --ignore=tests/test_e2e.py \
             --ignore=tests/test_ipfs_client.py
+
+  # The general Python job intentionally stays torch-free. Keep the fleet
+  # calibration harness from being silently import-skipped by exercising its
+  # real CPU re-execution path in a small, explicit job.
+  calibration:
+    name: PoTT calibration (CPU torch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install CPU calibration dependencies
+        run: |
+          pip install 'torch==2.7.1' --index-url https://download.pytorch.org/whl/cpu
+          pip install -e "fl[dev]"
+          python -c "import torch; print(torch.__version__)"
+
+      - name: Exercise calibration artifacts and finite-value audit gate
+        run: |
+          python -m pytest fl/tests/test_calibrate_audit_epsilon.py -v
+          python -m pytest \
+            fl/tests/test_transcript_audit.py::test_non_finite_reexecution_is_inconclusive_not_a_silent_pass \
+            fl/tests/test_transcript_audit.py::test_non_finite_policy_epsilon_abstains \
+            fl/tests/test_verifier_runtime_profile.py \
+            -v
 
   # ─── Privacy PyO3 wheel: production VSS path ─────────────────────────────────
   # The production deployment gate requires USE_RUST_VSS=1, i.e. the Rust-backed
@@ -249,6 +283,50 @@ jobs:
           docker compose \
             -f docker/docker-compose.yml \
             -f docker/docker-compose.lowmem.yml \
+            config > /dev/null
+
+      - name: Validate calibrated-image compose overlays
+        env:
+          FLCHAIN_CAL_IMAGE: registry.example/flchain-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          FLCHAIN_NODE_EXTRA_ARGS: --validator --node-key-file /keys/node.key
+          FLCHAIN_RPC_CORS: https://ci.invalid
+          FLCHAIN_NODE_KEY_HOST_PATH: ${{ github.workspace }}/README.md
+          FLCHAIN_CHAIN_SPEC_HOST_PATH: ${{ github.workspace }}/README.md
+          AGGREGATOR_AUTH_TOKEN: ci-placeholder
+          AGGREGATOR_SIGNER_URI: ci-aggregator-signer
+          OPERATOR_SIGNER_URI: ci-operator-signer
+          AGGREGATOR_URL: aggregator:8080
+          FLCHAIN_OBJECT_STORE: s3
+          FLCHAIN_S3_BUCKET: ci-flchain-da
+          FLCHAIN_AGGREGATOR_TLS_CERT_HOST_PATH: ${{ github.workspace }}/README.md
+          FLCHAIN_AGGREGATOR_TLS_KEY_HOST_PATH: ${{ github.workspace }}/README.md
+          FLCHAIN_AGGREGATOR_CA_CERT_HOST_PATH: ${{ github.workspace }}/README.md
+          FLCHAIN_PARAMS_HOST_PATH: ${{ github.workspace }}/README.md
+        run: |
+          docker compose \
+            -f docker/docker-compose.yml \
+            -f docker/docker-compose.node-production.yml \
+            -f docker/docker-compose.spec.yml \
+            -f docker/docker-compose.calibrated.yml \
+            -f docker/docker-compose.aggregator-production.yml \
+            -f docker/docker-compose.worker-production.yml \
+            -f docker/docker-compose.leader-production.yml \
+            --profile verifier \
+            --profile leader \
+            --profile operator \
+            config > /dev/null
+          docker compose \
+            -f docker/docker-compose.host.yml \
+            -f docker/docker-compose.spec.yml \
+            -f docker/docker-compose.host.calibrated.yml \
+            -f docker/docker-compose.worker-production.yml \
+            --profile worker \
+            config > /dev/null
+          docker compose \
+            -f docker/docker-compose.host.yml \
+            -f docker/docker-compose.spec.yml \
+            -f docker/docker-compose.aggregator-production.yml \
+            --profile aggregator \
             config > /dev/null
 
   # ─── Security audit ───────────────────────────────────────────────────────────

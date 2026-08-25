@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
 import math
 import os
+import stat
+import tempfile
+from dataclasses import dataclass
 
 # Width of the genuine random DP noise seed committed on-chain.
 DP_SEED_BYTES = 32
@@ -557,22 +559,122 @@ class RDPAccountant:
         # Absent on v1 files; the ledger reads a missing block as zero.
         self.audit_disclosure.load_state_dict(state.get("audit_disclosure"))
 
-    def save_state(self, path: str) -> None:
-        """Atomically persist the accountant state to ``path`` (JSON)."""
-        tmp_path = f"{path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(self.state_dict(), handle)
-        os.replace(tmp_path, path)
+    def save_state(self, path: str | os.PathLike[str]) -> None:
+        """Durably and atomically persist private accountant state.
+
+        A successful return means both the replacement file and its directory
+        entry have reached the filesystem.  This matters to callers that write
+        a second completion marker after this method: merely calling
+        ``os.replace`` could otherwise let the marker survive a power loss
+        while this accountant update disappears.
+        """
+        raw_path = os.fspath(path)
+        if not raw_path.strip():
+            raise ValueError("accountant state path must not be empty")
+        state_path = os.path.abspath(raw_path)
+        directory = os.path.dirname(state_path)
+        self._validate_state_directory(directory)
+        if os.path.lexists(state_path):
+            self._validate_state_file(state_path)
+
+        encoded = json.dumps(
+            self.state_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        descriptor, temporary_name = tempfile.mkstemp(
+            dir=directory,
+            prefix=".dp-accountant-",
+            suffix=".tmp",
+        )
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "wb") as handle:
+                descriptor = -1
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_name, state_path)
+            if os.name == "posix":
+                os.chmod(state_path, 0o600)
+            self._fsync_state_directory(directory)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            try:
+                os.unlink(temporary_name)
+            except FileNotFoundError:
+                pass
+
+    @staticmethod
+    def _validate_state_directory(directory: str) -> None:
+        if os.path.islink(directory):
+            raise RuntimeError("accountant state directory must not be a symlink")
+        try:
+            info = os.stat(directory)
+        except OSError as exc:
+            raise RuntimeError("accountant state directory is unavailable") from exc
+        if not stat.S_ISDIR(info.st_mode):
+            raise RuntimeError("accountant state parent must be a directory")
+        if os.name == "posix":
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                raise RuntimeError("accountant state directory must be owner-only (0700)")
+            if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                raise RuntimeError("accountant state directory must be owned by the worker")
+
+    @staticmethod
+    def _validate_state_file(state_path: str) -> None:
+        if os.path.islink(state_path):
+            raise RuntimeError("accountant state file must not be a symlink")
+        try:
+            info = os.stat(state_path)
+        except OSError as exc:
+            raise RuntimeError("accountant state file is unavailable") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("accountant state path must be a regular file")
+        if os.name == "posix":
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                raise RuntimeError("accountant state file must be private (0600)")
+            if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                raise RuntimeError("accountant state file must be owned by the worker")
+
+    @staticmethod
+    def _fsync_state_directory(directory: str) -> None:
+        if os.name != "posix":
+            return
+        flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            flags |= os.O_DIRECTORY
+        descriptor = os.open(directory, flags)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
     @classmethod
     def load_state(
-        cls, path: str, alphas: tuple[float, ...] | list[float] = DEFAULT_ALPHAS
+        cls,
+        path: str | os.PathLike[str],
+        alphas: tuple[float, ...] | list[float] = DEFAULT_ALPHAS,
     ) -> "RDPAccountant":
         """Load a persisted accountant; a missing file yields a fresh one."""
         accountant = cls(alphas)
-        if not os.path.exists(path):
+        raw_path = os.fspath(path)
+        if not raw_path.strip():
+            raise ValueError("accountant state path must not be empty")
+        state_path = os.path.abspath(raw_path)
+        if not os.path.lexists(state_path):
             return accountant
-        with open(path, "r", encoding="utf-8") as handle:
+        directory = os.path.dirname(state_path)
+        cls._validate_state_directory(directory)
+        cls._validate_state_file(state_path)
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(state_path, flags)
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
             accountant.load_state_dict(json.load(handle))
         return accountant
 
