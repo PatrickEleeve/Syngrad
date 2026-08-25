@@ -577,14 +577,11 @@ fn public_testnet_audit_policy() -> Result<serde_json::Value, String> {
 ///
 /// Public testnet builder: live genesis requires deployer-supplied keys, never
 /// the well-known dev seeds.
-pub fn public_testnet_config() -> Result<ChainSpec, String> {
-    let (sudo_seed, validator_seeds) = public_testnet_authorities()?;
-    // FL-002: an operator may inject a production-eligible calibration
-    // candidate before freezing the raw chain spec. With no override, retain
-    // the explicit public-testnet seed policy; it is structurally valid but
-    // is not evidence of fleet calibration.
-    let default_audit_policy = public_testnet_audit_policy()?;
-
+fn public_testnet_genesis_patch(
+    sudo_seed: &str,
+    validator_seeds: &[String],
+    default_audit_policy: serde_json::Value,
+) -> Result<serde_json::Value, String> {
     // Endow the sudo account and every validator; the DPoS candidate set is
     // the validator set itself (stake/reputation descend like the old dev
     // template, without hardcoding a fixed validator count).
@@ -592,7 +589,7 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
     const ENDOWMENT: u128 = 1_000_000_000_000_000u128;
     let mut endowed_accounts = std::collections::BTreeSet::new();
     let mut balances = Vec::new();
-    for seed in std::iter::once(&sudo_seed).chain(validator_seeds.iter()) {
+    for seed in std::iter::once(sudo_seed).chain(validator_seeds.iter().map(String::as_str)) {
         let account = account_id_from_uri(seed)?;
         if endowed_accounts.insert(account) {
             balances.push(endowed_account_uri(seed, ENDOWMENT)?);
@@ -612,7 +609,72 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
         .iter()
         .map(|seed| session_keys_from_uri(seed))
         .collect::<Result<Vec<_>, _>>()?;
-    let sudo_account = account_id_from_uri(&sudo_seed)?;
+    let sudo_account = account_id_from_uri(sudo_seed)?;
+
+    Ok(serde_json::json!({
+        "sudo": {
+            "key": sudo_account,
+        },
+        "balances": {
+            "balances": balances,
+        },
+        "dpos": {
+            "candidates": candidates,
+        },
+        "session": {
+            "keys": session_keys,
+        },
+        // Production security posture (must match production-genesis-patch.json):
+        // strict RSA params (no fast insecure demo group), an explicit
+        // nonzero on-chain DP budget ceiling.
+        "flPow": {
+            "allowInsecureDemoParams": false,
+            // Match the checked-in production patch: an explicit,
+            // conservative nonzero budget ceiling. Operators may choose
+            // a deployment-specific task policy below this chain limit.
+            "dpBudgetLimitMilli": 100_000,
+            // P2a (docs/FLPOW_SECURITY.md S1): commitments MUST carry the
+            // Proof of Training Transcript binding. Without it a
+            // commitment is unauditable — the chain cannot distinguish
+            // real training from a well-formed fabrication — so a
+            // production chain that leaves this false has no
+            // compute-integrity guarantee at all.
+            "requireTranscript": true,
+            // FL-002: a calibrated default audit-execution policy. The
+            // values here are the testnet calibration seed; a real
+            // deployment supplies FLCHAIN_AUDIT_POLICY_PATH before
+            // generating and freezing its raw spec.
+            "defaultAuditPolicy": default_audit_policy,
+        },
+        // Phase-2 unattested-finalize bridge disabled on production chains.
+        "aggregation": {
+            "allowUnattestedFinalize": false,
+        },
+        // A2 (docs/PRODUCTION_READINESS.md): a NONZERO unbonding delay is
+        // what keeps a cheater's bond slashable until the probabilistic
+        // audit resolves. The runtime default is 0 (instant unreserve),
+        // so omitting this re-opened the exact escape A2 closed — 14 days
+        // at 6s blocks, matching production-genesis-patch.json.
+        "taskRegistry": {
+            "unbondingDelayBlocks": 201_600,
+            // S8 (docs/FLPOW_SECURITY.md): every task must declare an
+            // expected_round_cost so the economic safety condition
+            // P_audit * f_slash * bond > lambda * C_round is checkable.
+            // An unpriced task is one the bond cannot be SHOWN to deter.
+            "allowUnpricedTasks": false,
+        },
+    }))
+}
+
+pub fn public_testnet_config() -> Result<ChainSpec, String> {
+    let (sudo_seed, validator_seeds) = public_testnet_authorities()?;
+    // FL-002: an operator may inject a production-eligible calibration
+    // candidate before freezing the raw chain spec. With no override, retain
+    // the explicit public-testnet seed policy; it is structurally valid but
+    // is not evidence of fleet calibration.
+    let default_audit_policy = public_testnet_audit_policy()?;
+    let genesis_patch =
+        public_testnet_genesis_patch(&sudo_seed, &validator_seeds, default_audit_policy)?;
 
     let mut builder = ChainSpec::builder(wasm_binary()?, Default::default())
         .with_name("FLChain Public Testnet")
@@ -620,59 +682,7 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
         .with_chain_type(ChainType::Live)
         .with_protocol_id("flchain")
         .with_properties(chain_properties())
-        .with_genesis_config_patch(serde_json::json!({
-            "sudo": {
-                "key": sudo_account,
-            },
-            "balances": {
-                "balances": balances,
-            },
-            "dpos": {
-                "candidates": candidates,
-            },
-            "session": {
-                "keys": session_keys,
-            },
-            // Production security posture (must match production-genesis-patch.json):
-            // strict RSA params (no fast insecure demo group), an explicit
-            // nonzero on-chain DP budget ceiling.
-            "flPow": {
-                "allowInsecureDemoParams": false,
-                // Match the checked-in production patch: an explicit,
-                // conservative nonzero budget ceiling. Operators may choose
-                // a deployment-specific task policy below this chain limit.
-                "dpBudgetLimitMilli": 100_000,
-                // P2a (docs/FLPOW_SECURITY.md S1): commitments MUST carry the
-                // Proof of Training Transcript binding. Without it a
-                // commitment is unauditable — the chain cannot distinguish
-                // real training from a well-formed fabrication — so a
-                // production chain that leaves this false has no
-                // compute-integrity guarantee at all.
-                "requireTranscript": true,
-                // FL-002: a calibrated default audit-execution policy. The
-                // values here are the testnet calibration seed; a real
-                // deployment supplies FLCHAIN_AUDIT_POLICY_PATH before
-                // generating and freezing its raw spec.
-                "defaultAuditPolicy": default_audit_policy,
-            },
-            // Phase-2 unattested-finalize bridge disabled on production chains.
-            "aggregation": {
-                "allowUnattestedFinalize": false,
-            },
-            // A2 (docs/PRODUCTION_READINESS.md): a NONZERO unbonding delay is
-            // what keeps a cheater's bond slashable until the probabilistic
-            // audit resolves. The runtime default is 0 (instant unreserve),
-            // so omitting this re-opened the exact escape A2 closed — 14 days
-            // at 6s blocks, matching production-genesis-patch.json.
-            "taskRegistry": {
-                "unbondingDelayBlocks": 201_600,
-                // S8 (docs/FLPOW_SECURITY.md): every task must declare an
-                // expected_round_cost so the economic safety condition
-                // P_audit * f_slash * bond > lambda * C_round is checkable.
-                // An unpriced task is one the bond cannot be SHOWN to deter.
-                "allowUnpricedTasks": false,
-            },
-        }));
+        .with_genesis_config_patch(genesis_patch);
 
     if let Some(boot_nodes) = public_testnet_boot_nodes()? {
         builder = builder.with_boot_nodes(boot_nodes);
@@ -686,7 +696,10 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_audit_policy_document, reject_duplicate_validator_accounts};
+    use super::{
+        parse_audit_policy_document, public_testnet_genesis_patch,
+        public_testnet_seed_audit_policy, reject_duplicate_validator_accounts,
+    };
 
     const MNEMONIC_A: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     const MNEMONIC_B: &str =
@@ -726,6 +739,62 @@ mod tests {
             err.contains("invalid testnet seed URI"),
             "unexpected diagnostic: {err}"
         );
+    }
+
+    /// Exercise the same RFC 7386 merge performed by `GenericChainSpec` so
+    /// this test asks the native runtime to deserialize and build the complete
+    /// public-testnet genesis patch, including nested custom pallet types.
+    fn merge_json(target: &mut serde_json::Value, patch: serde_json::Value) {
+        if let serde_json::Value::Object(patch) = patch {
+            if !target.is_object() {
+                *target = serde_json::json!({});
+            }
+            let target = target.as_object_mut().expect("target was made an object");
+            for (key, value) in patch {
+                if value.is_null() {
+                    target.remove(&key);
+                } else {
+                    merge_json(target.entry(key).or_insert(serde_json::Value::Null), value);
+                }
+            }
+        } else {
+            *target = patch;
+        }
+    }
+
+    #[test]
+    fn public_testnet_genesis_patch_decodes_and_builds_runtime_storage() {
+        use sp_runtime::BuildStorage;
+
+        // These deterministic keys are test-only inputs to the extracted
+        // patch builder; `public_testnet_config` still rejects public dev
+        // seeds and requires operator-supplied secrets.
+        let sudo = format!("0x{}", "11".repeat(32));
+        let validators = vec![
+            format!("0x{}", "22".repeat(32)),
+            format!("0x{}", "33".repeat(32)),
+            format!("0x{}", "44".repeat(32)),
+        ];
+        let patch =
+            public_testnet_genesis_patch(&sudo, &validators, public_testnet_seed_audit_policy())
+                .expect("valid public-testnet patch");
+
+        let mut full = serde_json::to_value(flchain_runtime::RuntimeGenesisConfig::default())
+            .expect("default runtime genesis serializes");
+        merge_json(&mut full, patch);
+        let genesis: flchain_runtime::RuntimeGenesisConfig =
+            serde_json::from_value(full).expect("public-testnet genesis decodes");
+        let policy = genesis
+            .fl_pow
+            .default_audit_policy
+            .expect("public-testnet default audit policy is present");
+        assert_eq!(policy.epsilon_quantized, 8_000_000);
+        assert_eq!(policy.epsilon_scale, 6);
+        assert_eq!(policy.min_reexecuted_steps, 3);
+
+        genesis
+            .build_storage()
+            .expect("public-testnet genesis builds runtime storage");
     }
 
     #[test]

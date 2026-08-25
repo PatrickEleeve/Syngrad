@@ -90,6 +90,18 @@ jobs:
       - name: runtime WASM build (real wbuild, no skip)
         run: cargo build -p flchain-runtime
 
+      # Keep the deployable Live-chain builder on the ordinary PR path. The
+      # runtime unit suite can pass with SKIP_WASM_BUILD while an embedded
+      # genesis JSON field is still undecodable by the real WASM runtime.
+      - name: Build and validate public-testnet raw chain spec
+        run: |
+          cargo build -p flchain-node
+          FLCHAIN_TESTNET_SUDO_SEED="0x$(printf '11%.0s' {1..32})" \
+          FLCHAIN_TESTNET_VALIDATOR_SEEDS="0x$(printf '22%.0s' {1..32}),0x$(printf '33%.0s' {1..32}),0x$(printf '44%.0s' {1..32})" \
+            ./target/debug/flchain-node build-spec --chain testnet --raw \
+            > /tmp/flchain-public-testnet-raw.json
+          python3 scripts/check_prod_spec.py /tmp/flchain-public-testnet-raw.json
+
   # ─── Python: lint, unit tests, operations tests ──────────────────────────────
   python:
     name: Python tests
