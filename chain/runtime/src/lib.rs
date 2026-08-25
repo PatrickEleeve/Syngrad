@@ -67,7 +67,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // mature into permissionlessly claimable free balances (Rewards calls
     // 10/11). Task completion became a two-phase, permissionlessly finalized
     // drain that refunds only undrawn escrow (TaskRegistry call 18 + call 4).
-    spec_version: 34,
+    // 35: production commitments must bind the exact ordered masked-payload
+    // chunk set through a non-zero V2.1 payload Merkle root. The stored
+    // optional metadata layout is unchanged; the new genesis policy rejects
+    // legacy absence on newly submitted production commitments.
+    spec_version: 35,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -88,7 +92,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// finite tagged codec and authenticates its canonical envelope with the
 /// worker's sr25519 account. Mixed v2/v3 sidecars must not roll through a live
 /// audit window: unsigned or legacy envelopes cause v3 verifiers to abstain.
-pub const FL_PROTOCOL_VERSION: u32 = 3;
+///
+/// v4: V2.1 commitments, chunk transport, and receipts bind the exact ordered
+/// masked-payload chunk set through a domain-separated Merkle root. Production
+/// genesis rejects commitments that omit that root.
+pub const FL_PROTOCOL_VERSION: u32 = 4;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before
@@ -450,7 +458,8 @@ impl pallet_task_registry::Config for Runtime {
 }
 
 /// M3 adapter: the aggregation pallet's view of fl-pow's verified V2
-/// commitments (worker, shard, committed update root, V2.1 vector length).
+/// commitments (worker, shard, committed update root, V2.1 vector length,
+/// protocol-v4 masked-payload root).
 /// Keeps the two pallet crates dependency-free of each other.
 pub struct FlPowV2Commitments;
 impl pallet_aggregation::V2CommitmentProvider<AccountId> for FlPowV2Commitments {
@@ -460,14 +469,17 @@ impl pallet_aggregation::V2CommitmentProvider<AccountId> for FlPowV2Commitments 
     ) -> Vec<pallet_aggregation::V2CommitmentInfo<AccountId>> {
         FlPow::v2_commitment_bindings(task_id, epoch)
             .into_iter()
-            .map(|(worker, shard_index, update_root, vector_len)| {
-                pallet_aggregation::V2CommitmentInfo {
-                    worker,
-                    shard_index,
-                    update_root,
-                    vector_len,
-                }
-            })
+            .map(
+                |(worker, shard_index, update_root, vector_len, payload_root)| {
+                    pallet_aggregation::V2CommitmentInfo {
+                        worker,
+                        shard_index,
+                        update_root,
+                        vector_len,
+                        payload_root,
+                    }
+                },
+            )
             .collect()
     }
 
@@ -961,6 +973,7 @@ pub fn new_test_ext() -> sp_io::TestExternalities {
     genesis.task_registry.allow_unpriced_tasks = true;
     genesis.task_registry.unbonding_delay_blocks = 0;
     genesis.aggregation.allow_unattested_finalize = true;
+    genesis.fl_pow.require_payload_root = false;
     let mut ext: sp_io::TestExternalities =
         genesis.build_storage().expect("runtime storage").into();
     ext.execute_with(|| System::set_block_number(1));
@@ -1386,6 +1399,7 @@ mod tests {
         // aggregation flag to be PRESENT and false. This test pins all three.
         genesis.fl_pow.allow_insecure_demo_params = false;
         genesis.fl_pow.dp_budget_limit_milli = 100_000;
+        genesis.fl_pow.require_payload_root = true;
         genesis.aggregation.allow_unattested_finalize = false;
         let mut ext: sp_io::TestExternalities =
             genesis.build_storage().expect("runtime storage").into();
@@ -1393,6 +1407,7 @@ mod tests {
         ext.execute_with(|| {
             System::set_block_number(1);
             assert!(!FlPow::allow_insecure_demo_params());
+            assert!(FlPow::require_payload_root());
             assert!(!Aggregation::allow_unattested_finalize());
             assert_eq!(FlPow::dp_budget_limit_milli(), 100_000);
             let default_round = flchain_fl_pow::round_epsilon_milli(800_000, 50);

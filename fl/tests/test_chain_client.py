@@ -149,6 +149,184 @@ def test_task_epoch_settlement_query_uses_task_scoped_marker():
     assert calls == [("Rewards", "TaskSettledEpochs", [7, 9])]
 
 
+def test_payload_v4_in_memory_lookup_is_exact_and_assignment_none_is_distinct():
+    client = InMemoryChainClient()
+    client.create_task(7, "0x" + "11" * 32)
+    worker = b"w" * 32
+    wanted = {
+        "worker": worker,
+        "epoch": 9,
+        "shard_index": 2,
+        "update_root": b"u" * 32,
+        "vector_meta": {"payload_root": b"p" * 32},
+    }
+    client.tasks[7].submissions.extend(
+        [
+            {**wanted, "epoch": 8},
+            {**wanted, "shard_index": 1},
+            wanted,
+        ]
+    )
+
+    assert client.get_vector_commitment(7, worker, 9, 2) == wanted
+    assert client.get_vector_commitment(7, b"x" * 32, 9, 2) is None
+    assert client.get_task_shard_workers(7, 2) is None
+
+    client.task_assignments[7] = []
+    assert client.get_task_shard_workers(7, 2) == set()
+    client.task_assignments[7] = [
+        {"worker_id": worker, "shard_index": 2},
+        {"worker_id": b"z" * 32, "shard_index": 1},
+    ]
+    assert client.get_task_shard_workers(7, 2) == {worker}
+
+
+def test_payload_v4_substrate_lookup_queries_verified_storage_and_assignments():
+    client = object.__new__(SubstrateRPCClient)
+    worker = b"w" * 32
+    finalized_hash = "0x" + "44" * 32
+    queries = []
+    snapshots = []
+
+    def finalized_head():
+        snapshots.append(finalized_hash)
+        return finalized_hash
+
+    def query(module, storage, params, *, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        if storage == "VerifiedCommitments":
+            return [
+                {
+                    "worker": "0x" + worker.hex(),
+                    "epoch": 9,
+                    "shard_index": 2,
+                    "update_root": "0x" + "aa" * 32,
+                }
+            ]
+        if storage == "TaskAssignments":
+            return [
+                {"worker_id": "0x" + worker.hex(), "shard_index": 2},
+                {"worker_id": "0x" + "bb" * 32, "shard_index": 1},
+            ]
+        raise AssertionError(storage)
+
+    client._get_finalized_head_hash = finalized_head
+    client._query_value = query
+    record = client.get_vector_commitment(7, worker, 9, 2)
+
+    assert record is not None
+    assert record["update_root"] == "0x" + "aa" * 32
+    assert client.get_task_shard_workers(7, 2) == {worker}
+    assert queries == [
+        ("FlPow", "VerifiedCommitments", [7], finalized_hash),
+        ("TaskRegistry", "TaskAssignments", [7], finalized_hash),
+    ]
+    assert snapshots == [finalized_hash, finalized_hash]
+
+
+def test_payload_v4_unfinalized_best_head_commitment_is_not_resolved():
+    client = object.__new__(SubstrateRPCClient)
+    worker = b"w" * 32
+    finalized_hash = "0x" + "55" * 32
+    best_only = {
+        "worker": "0x" + worker.hex(),
+        "epoch": 9,
+        "shard_index": 2,
+        "update_root": "0x" + "aa" * 32,
+    }
+    queries = []
+
+    client._get_finalized_head_hash = lambda: finalized_hash
+
+    def query(module, storage, params, *, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        # This record exists at best head only. An unpinned query would expose
+        # it, while the finalized snapshot correctly returns no authorization.
+        return [best_only] if block_hash is None else []
+
+    client._query_value = query
+
+    assert client.get_vector_commitment(7, worker, 9, 2) is None
+    assert queries == [
+        ("FlPow", "VerifiedCommitments", [7], finalized_hash),
+    ]
+
+
+def test_payload_v4_substrate_submit_waits_for_finalized_exact_key():
+    client = object.__new__(SubstrateRPCClient)
+    worker = b"w" * 32
+    events = []
+    composed = []
+
+    class _Substrate:
+        def compose_call(self, **kwargs):
+            composed.append(kwargs)
+            return "submit-call"
+
+    client._substrate = _Substrate()
+    client._signer = SimpleNamespace(public_key=worker)
+    client._commitment_payload = lambda task_id, payload: {
+        "task_id": task_id,
+        "epoch": payload["epoch"],
+    }
+    client._submit_call = lambda call, keypair=None: (
+        events.append(("included", call, keypair)) or "0xextrinsic"
+    )
+
+    def wait(task_id, *, worker_identity, epoch, shard_index):
+        events.append(
+            (
+                "finalized",
+                task_id,
+                worker_identity,
+                epoch,
+                shard_index,
+            )
+        )
+        return {"worker": worker, "epoch": epoch, "shard_index": shard_index}
+
+    client._wait_for_finalized_vector_commitment = wait
+
+    assert client.submit_commitment(7, {"epoch": 9, "shard_index": 2}) == "0xextrinsic"
+    assert composed == [
+        {
+            "call_module": "FlPow",
+            "call_function": "submit_commitment",
+            "call_params": {"commitment": {"task_id": 7, "epoch": 9}},
+        }
+    ]
+    assert events == [
+        ("included", "submit-call", client._signer),
+        ("finalized", 7, worker, 9, 2),
+    ]
+
+
+def test_payload_v4_finalization_timeout_is_temporarily_unverifiable():
+    client = object.__new__(SubstrateRPCClient)
+    client._sleep = lambda _seconds: None
+    client.get_vector_commitment = lambda *args: None
+
+    with pytest.raises(ConnectionError, match="not yet verifiable"):
+        client._wait_for_finalized_vector_commitment(
+            7,
+            worker_identity=b"w" * 32,
+            epoch=9,
+            shard_index=2,
+            timeout=0,
+            interval=0,
+        )
+
+
+def test_payload_v4_duplicate_verified_commitment_fails_closed():
+    client = InMemoryChainClient()
+    client.create_task(7, "0x" + "11" * 32)
+    record = {"worker": b"w" * 32, "epoch": 9, "shard_index": 2}
+    client.tasks[7].submissions.extend([record, dict(record)])
+
+    with pytest.raises(RuntimeError, match="multiple verified commitments"):
+        client.get_vector_commitment(7, b"w" * 32, 9, 2)
+
+
 def test_reward_maturity_and_claim_calls_use_bounded_public_interfaces():
     composed = []
     submitted = []

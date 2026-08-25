@@ -339,6 +339,7 @@ def _write_matching_chain_spec(path: Path, env: dict[str, str]) -> None:
                     "allowInsecureDemoParams": False,
                     "dpBudgetLimitMilli": 100_000,
                     "requireTranscript": True,
+                    "requirePayloadRoot": True,
                     "defaultAuditPolicy": policy,
                 },
                 "aggregation": {"allowUnattestedFinalize": False},

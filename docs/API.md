@@ -15,10 +15,50 @@ Defined in [worker.proto](../proto/worker.proto).
   target for the current epoch.
 - `ShareKey(KeyShareRequest) -> KeyShareResponse`
   Exchanges X25519 public keys for pairwise masking.
+- `PrepareVectorUpload(VectorPrepareRequest) -> VectorPrepareResponse`
+  Resolves the authoritative same-shard assignees and freezes their DH keys,
+  protocol version, vector length, and chunk count before a protocol-4 chain
+  commitment is built. `ready=false` means assigned peers/keys are still
+  missing; a ready cohort cannot later be changed.
 - `SubmitMaskedGradient(MaskedGradientRequest) -> MaskedGradientResponse`
-  Sends the masked scalar plus the full on-chain commitment bundle.
+  Sends the legacy masked scalar plus the full on-chain commitment bundle.
+- `SubmitGradientChunk(GradientChunkRequest) -> GradientChunkResponse`
+  Uploads one protocol-4 masked-vector chunk with its contextual Merkle proof,
+  chain `update_root` reference, `payload_root`, dimensions, and (on chunk 0)
+  exact frozen-peer unmask-stream commitments. A successful response may carry
+  a V3 signed omission receipt bound to the root, index, and chunk hash.
+- `SubmitSketchOpening(SketchOpeningRequest) -> SketchOpeningResponse`
+  Submits the V2 sketch opening used by the aggregation round.
 - `RevealUnmaskShares(UnmaskRequest) -> UnmaskResponse`
-  Reveals dropout recovery shares for peers that failed to finish the round.
+  Reveals legacy scalar dropout recovery shares.
+- `RevealVectorUnmask(VectorUnmaskRequest) -> VectorUnmaskResponse`
+  Reveals a previously committed per-coordinate mask stream for a dropped peer.
+
+### Streaming masked-vector data plane
+
+`WorkerDataPlaneV2` exposes the protocol-4 streaming equivalents:
+
+- `StreamGradientChunks(stream ChunkFrame) -> UploadAck`
+  Sends strictly increasing frame sequences under a session token bound to one
+  `payload_root` and protocol version. Exact retransmission is idempotent;
+  mutation, reordering, or token rebinding is rejected.
+- `QueryUpload(UploadQuery) -> UploadStatus`
+  Returns the live session's bound root/version, last contiguous sequence,
+  verified-chunk bitmap, and signed receipts so an interrupted RPC can resume.
+
+The aggregator verifies every chunk through the same unary validation path and
+requires the unique on-chain commitment for the worker/task/epoch/shard. The
+resolver obtains one GRANDPA-finalized head and pins the storage read to that
+exact hash; production `SubmitCommitment` waits until this finalized resolver
+can see the exact key before upload begins. Finality/RPC failure is temporarily
+unverifiable, not a worker failure. `QueryUpload` is not durable server-side
+recovery: upload/cohort state is currently in memory and is not restored after
+an aggregator process restart. The worker persists exact prepared payload bytes
+before chain submission, but automatic daemon-restart reload/re-drive is still
+incomplete.
+
+This data plane transports masked updates only. It does not publish PoTT audit
+reveals and does not provide authenticated/confidential remote audit-reveal DA.
 
 ## Chain Bridge gRPC
 

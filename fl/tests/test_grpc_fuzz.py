@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import os
 import random
 
 import pytest
@@ -33,6 +32,11 @@ import grpc  # noqa: E402
 from google.protobuf import descriptor as pb_descriptor  # noqa: E402
 
 from flchain_fl.aggregator import AggregatorGrpcServer  # noqa: E402
+from flchain_fl.chain_client import InMemoryChainClient  # noqa: E402
+from flchain_fl.payload_manifest import (  # noqa: E402
+    PAYLOAD_PROTOCOL_VERSION,
+    build_payload_manifest,
+)
 from flchain_fl.proto import flchain_pb2, worker_pb2, worker_pb2_grpc  # noqa: E402
 
 SEED = 0xF1C4A17  # fixed: failures must reproduce byte-for-byte
@@ -156,12 +160,13 @@ def _fill_random(message, rng: random.Random, depth: int = 0) -> None:
 
 @pytest.fixture(scope="module")
 def fuzz_target():
-    previous = os.environ.get("FLCHAIN_ALLOW_SIMPLE_AGG")
-    os.environ["FLCHAIN_ALLOW_SIMPLE_AGG"] = "1"
+    chain = InMemoryChainClient()
     server = AggregatorGrpcServer(
         port=0,
         min_steps=1,
-        secure_agg_protocol="simple",
+        secure_agg_protocol="dh",
+        chain_reader=chain,
+        require_payload_commitment=True,
         # Small budgets so RESOURCE_EXHAUSTED paths are actually reachable.
         max_chunk_bytes=1024,
         max_chunks_per_worker=8,
@@ -171,27 +176,25 @@ def fuzz_target():
     worker_stub = worker_pb2_grpc.WorkerServiceStub(channel)
     dataplane_stub = worker_pb2_grpc.WorkerDataPlaneV2Stub(channel)
     grpc.channel_ready_future(channel).result(timeout=10)
-    yield worker_stub, dataplane_stub, channel
+    yield worker_stub, dataplane_stub, channel, chain
     channel.close()
     server.stop(0)
-    if previous is None:
-        os.environ.pop("FLCHAIN_ALLOW_SIMPLE_AGG", None)
-    else:
-        os.environ["FLCHAIN_ALLOW_SIMPLE_AGG"] = previous
 
 
-def _health_check(worker_stub, tag: str) -> None:
+def _health_check(worker_stub, chain: InMemoryChainClient, tag: str) -> None:
     """The server must still serve a well-formed round trip after fuzzing.
 
     Uses the maximum epoch: fuzzed Register calls legitimately advance the
     server's retained session window, and MAX_EPOCH is inside the window no
     matter how far fuzzing pushed it."""
     max_epoch = 2**32 - 1
-    worker_id = f"healthy-{tag}"
+    worker_id = "healthy-canary"
+    chain_key = hashlib.sha256(worker_id.encode()).digest()
     register = worker_stub.Register(
         worker_pb2.WorkerRegisterRequest(
             worker_id=worker_id,
             epoch=max_epoch,
+            chain_pubkey=chain_key,
             capability=flchain_pb2.WorkerCapability(
                 worker_id=worker_id,
                 gpu_memory_gb=8,
@@ -203,20 +206,73 @@ def _health_check(worker_stub, tag: str) -> None:
         )
     )
     assert register.accepted is True
+    task_id = 999
+    shard_index = int(register.assignment.shard_index)
     chunk = b"post-fuzz-canary"
+    manifest = build_payload_manifest(
+        [chunk],
+        protocol_version=PAYLOAD_PROTOCOL_VERSION,
+        task_id=task_id,
+        epoch=max_epoch,
+        shard_index=shard_index,
+        vector_len=1,
+    )
+    update_root = hashlib.sha256(b"post-fuzz-update-root").digest()
+
+    chain.create_task(task_id, "0x" + "12" * 32)
+    chain.task_assignments[task_id] = [
+        {"worker_id": chain_key, "shard_index": shard_index}
+    ]
+    prepared = worker_stub.PrepareVectorUpload(
+        worker_pb2.VectorPrepareRequest(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=max_epoch,
+            shard_index=shard_index,
+            dh_public_key=hashlib.sha256(b"post-fuzz-dh-key").digest(),
+            vector_length=1,
+            total_chunks=1,
+            protocol_version=PAYLOAD_PROTOCOL_VERSION,
+        )
+    )
+    assert prepared.ready is True, f"{tag}: {prepared.message}"
+    if chain.get_vector_commitment(task_id, chain_key, max_epoch, shard_index) is None:
+        chain.submit_commitment(
+            task_id,
+            {
+                "worker_id": worker_id,
+                "worker": chain_key,
+                "epoch": max_epoch,
+                "shard_index": shard_index,
+                "update_root": update_root,
+                "masked_payload_hash": hashlib.sha256(chunk).digest(),
+                "vector_meta": {
+                    "vector_len": 1,
+                    "chunk_count": 1,
+                    "payload_root": manifest.root,
+                },
+            },
+        )
     response = worker_stub.SubmitGradientChunk(
         worker_pb2.GradientChunkRequest(
             worker_id=worker_id,
-            task_id=999,
+            task_id=task_id,
             epoch=max_epoch,
-            shard_index=register.assignment.shard_index,
+            shard_index=shard_index,
             chunk_index=0,
             masked_chunk=chunk,
             payload_hash=hashlib.sha256(chunk).digest(),
-            commitment_ref=b"canary-ref",
+            commitment_ref=update_root,
+            total_chunks=1,
+            vector_length=1,
+            payload_root=manifest.root,
+            payload_proof=manifest.proof(0),
+            protocol_version=PAYLOAD_PROTOCOL_VERSION,
         )
     )
     assert response.accepted is True
+    assert response.payload_root == manifest.root
+    assert response.protocol_version == PAYLOAD_PROTOCOL_VERSION
 
 
 # Unary surface: (stub attr, method name, request class). WorkerCapability
@@ -228,6 +284,7 @@ _UNARY_METHODS = (
     ("worker", "SubmitGradientChunk", worker_pb2.GradientChunkRequest),
     ("worker", "SubmitSketchOpening", worker_pb2.SketchOpeningRequest),
     ("worker", "ShareKey", worker_pb2.KeyShareRequest),
+    ("worker", "PrepareVectorUpload", worker_pb2.VectorPrepareRequest),
     ("worker", "RevealUnmaskShares", worker_pb2.UnmaskRequest),
     ("worker", "GetRoundSketchSeed", worker_pb2.SketchSeedRequest),
     ("worker", "GetGlobalModel", worker_pb2.GlobalModelRequest),
@@ -238,7 +295,7 @@ _UNARY_METHODS = (
 
 
 def test_fuzz_unary_surface_never_crashes(fuzz_target):
-    worker_stub, dataplane_stub, _channel = fuzz_target
+    worker_stub, dataplane_stub, _channel, chain = fuzz_target
     stubs = {"worker": worker_stub, "dataplane": dataplane_stub}
     rng = random.Random(SEED)
     for stub_name, method_name, request_cls in _UNARY_METHODS:
@@ -253,11 +310,11 @@ def test_fuzz_unary_surface_never_crashes(fuzz_target):
                     f"{method_name} iteration {iteration} (seed {SEED:#x}): "
                     f"unhandled server error {exc.code()}: {exc.details()}"
                 )
-    _health_check(worker_stub, "unary")
+    _health_check(worker_stub, chain, "unary")
 
 
 def test_fuzz_streaming_surface_never_crashes(fuzz_target):
-    worker_stub, dataplane_stub, _channel = fuzz_target
+    worker_stub, dataplane_stub, _channel, chain = fuzz_target
     rng = random.Random(SEED ^ 0x5EED)
     for iteration in range(STREAM_ITERATIONS):
         frames = []
@@ -274,7 +331,7 @@ def test_fuzz_streaming_surface_never_crashes(fuzz_target):
                 f"stream iteration {iteration} (seed {SEED:#x}): "
                 f"unhandled server error {exc.code()}: {exc.details()}"
             )
-    _health_check(worker_stub, "stream")
+    _health_check(worker_stub, chain, "stream")
 
 
 def test_fuzz_raw_garbage_bytes_on_the_wire(fuzz_target):
@@ -284,7 +341,7 @@ def test_fuzz_raw_garbage_bytes_on_the_wire(fuzz_target):
     status code is the framework's business — commonly INTERNAL from request
     deserialization); the invariant is that the process survives and keeps
     serving well-formed requests."""
-    worker_stub, _dataplane_stub, channel = fuzz_target
+    worker_stub, _dataplane_stub, channel, chain = fuzz_target
     rng = random.Random(SEED ^ 0xDEAD)
     raw = channel.unary_unary(
         "/flchain.v1.WorkerService/SubmitGradientChunk",
@@ -297,4 +354,4 @@ def test_fuzz_raw_garbage_bytes_on_the_wire(fuzz_target):
             raw(garbage, timeout=10)
         # UNAVAILABLE would mean the server process died.
         assert excinfo.value.code() != grpc.StatusCode.UNAVAILABLE
-    _health_check(worker_stub, "raw")
+    _health_check(worker_stub, chain, "raw")

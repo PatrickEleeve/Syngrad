@@ -20,6 +20,8 @@ Checks the genesis policies that MUST hold on any production FLChain network:
    ``P_audit · f_slash · bond > λ · C_round`` is actually checkable.
 7. ``FlPow.DefaultAuditPolicy == Some(id)`` and an ``AuditPolicies`` entry
    exists — PoTT epsilon/runtime policy is chain-owned and snapshottable.
+8. ``FlPow.RequirePayloadRoot == true`` — every accepted production
+   commitment binds the exact ordered masked-payload chunk set.
 
 Supports both spec styles:
 
@@ -169,6 +171,7 @@ ALLOW_UNATTESTED_KEY = ("Aggregation", "AllowUnattested")
 DP_BUDGET_KEY = ("FlPow", "DpBudgetLimit")
 UNBONDING_DELAY_KEY = ("TaskRegistry", "UnbondingDelay")
 REQUIRE_TRANSCRIPT_KEY = ("FlPow", "RequireTranscript")
+REQUIRE_PAYLOAD_ROOT_KEY = ("FlPow", "RequirePayloadRoot")
 ALLOW_UNPRICED_KEY = ("TaskRegistry", "AllowUnpriced")
 DEFAULT_AUDIT_POLICY_KEY = ("FlPow", "DefaultAuditPolicy")
 AUDIT_POLICY_COUNT_KEY = ("FlPow", "AuditPolicyCount")
@@ -534,6 +537,23 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
                 "transcript are unauditable)"
             )
 
+        # FL-005: the optional V2.1 field is retained for historical SCALE
+        # decoding, but a production chain must reject new commitments that
+        # do not bind the exact ordered masked-payload chunk set.
+        require_payload_root, require_payload_root_present = raw_bool(
+            *REQUIRE_PAYLOAD_ROOT_KEY
+        )
+        if not require_payload_root_present:
+            violations.append(
+                "raw spec is missing FlPow.RequirePayloadRoot "
+                "(genesis build always writes it)"
+            )
+        elif require_payload_root is False:
+            violations.append(
+                "FlPow.RequirePayloadRoot is false (commitments may omit the "
+                "masked-payload Merkle root)"
+            )
+
         # FL-002: a production chain must have a calibrated default PoTT
         # audit-execution policy. OptionQuery changes the query type for a
         # missing key; an inserted StorageValue still stores the bare SCALE
@@ -652,6 +672,11 @@ def check_spec(spec: dict[str, Any]) -> tuple[list[str], list[str]]:
         violations.append(
             "flPow.requireTranscript must be the JSON boolean true "
             "(commitments without a training transcript are unauditable)"
+        )
+    if fl_pow.get("requirePayloadRoot") is not True:
+        violations.append(
+            "flPow.requirePayloadRoot must be the JSON boolean true "
+            "(commitments must bind the exact masked-payload chunk set)"
         )
     # FL-002: ε and the reexecutor fingerprint must come from the chain.
     # A missing/degenerate default policy would let every verifier fall back

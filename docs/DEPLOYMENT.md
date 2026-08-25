@@ -542,6 +542,7 @@ provide failover (leader rotates on timeout/challenge). Per aggregator host:
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | aggregator + leader | object-store credentials supplied only by the secret manager/environment |
 | `VERIFIER_DA_URL` or `VERIFIER_DA_DIR` | verifier | independently operated aggregate-checkpoint DA replica; absence makes production validation fail, but this does not implement remote PoTT reveal DA |
 | `FLCHAIN_DP_STATE_FILE`, `FLCHAIN_VRF_SEED_FILE` | worker | durable private accountant and immutable VRF-key state |
+| `FLCHAIN_PREPARED_PAYLOAD_DIR` | worker | private fsync-backed protocol-4 masked-payload store; required in production (defaults beside `FLCHAIN_DP_STATE_FILE` when omitted). It must survive worker restarts and must not be shared with other roles |
 | `FLCHAIN_AUDIT_REVEAL_STATE_FILE` | worker | optional explicit path for private pre-selection reveal plus write-ahead submission state; defaults to `audit-reveal-state/pending.json` beside `FLCHAIN_DP_STATE_FILE`. Production requires this derived or explicit durable path; directory/file are enforced as 0700/0600. Never delete it to clear `round_submission_recovery_parked` |
 | `FLCHAIN_AUDIT_VOTE_STATE` | verifier | mandatory production nonce/commit journal on the verifier-only `verifier-vote-data` volume (not the shared ops volume); directory/file are 0700/0600, corruption fails startup, and duplicate recovery verifies exact on-chain commitment bytes before reveal |
 | `FLCHAIN_DP_AUDIT_REVEAL_DIR` | worker + verifier + operator | selected-reveal mailbox path; POSIX form is single-host rehearsal only |
@@ -632,7 +633,7 @@ Counters that require historical chain-event indexing (retries, failovers,
 slashing/reward totals, and DP-budget consumption) remain optional report keys
 until the production indexer is deployed.
 
-## 7. Spec-34 task shutdown and reset boundary
+## 7. Spec-34 task shutdown and spec-35 payload reset boundary
 
 Normal shutdown is a two-phase on-chain workflow, not an immediate creator
 refund:
@@ -693,6 +694,26 @@ reset/rollback; do not edit counters or bypass the guard. A
 value-preserving upgrade requires a separately reviewed, fully funded
 migration.
 
+Runtime spec 35 / FL protocol 4 is a second coordinated reset boundary. Before
+posting a V2 commitment, each worker now asks the aggregator to freeze the
+complete chain-assigned shard cohort, constructs the exact masked chunks and
+payload Merkle root, and fsyncs them under `FLCHAIN_PREPARED_PAYLOAD_DIR`.
+Production aggregators require `CHAIN_RPC_URL`: every chunk is matched to the
+exact finalized FlPow commitment before it is stored or signed. The production
+and public-testnet specs set `FlPow.RequirePayloadRoot=true`; disabling it is
+not an upgrade procedure.
+
+No migration can reconstruct the missing root/proofs for protocol-3
+commitments or in-memory upload sessions. After completing the spec-34 drain
+steps above, reset the testnet, discard only obsolete in-flight protocol-3
+prepared/upload state, and deploy the spec-35 runtime plus protocol-4 worker,
+aggregator, leader and verifier images together. Do not mix v3 and v4 data
+planes in a live round. Preserve the new prepared-payload directory across
+ordinary worker restarts: deleting it after the commitment lands removes the
+only exact bytes that can complete that round. On a mixed deployment or an
+existing chain that reads the new additive policy key as false, pause and
+reset/rollback; do not weaken the gate to regain liveness. See ADR 0036.
+
 ## 8. Emergency pause & rollback
 
 The aggregation pallet ships a governance kill-switch for the round cadence
@@ -711,9 +732,10 @@ incident response or runtime rollback: pause, let the chain quiesce, enact the
 WASM swap (`system.setCode` / `authorizeUpgrade`), confirm the head advances on
 the target `spec_version`, then unpause. This generic drain procedure does not
 make every version pair rollback-compatible. In particular, spec 34 / FL
-protocol 3 requires a testnet reset and coordinated sidecar restart; no mixed
-spec-33/spec-34 reward deployment or 34→33 rollback is supplied. The earlier
-v2/v3 reset boundary remains documented separately (see `docs/COMPAT.md`, ADR
-0034, and ADR 0035). Before mainnet, move Root behind a multisig+timelock
+protocol 3 and spec 35 / FL protocol 4 require testnet resets and coordinated
+sidecar restarts; no mixed spec-33/spec-34 reward deployment, v3/v4 live round,
+35→34 data-plane rollback, or 34→33 reward rollback is supplied. The
+boundaries are documented in `docs/COMPAT.md` and ADRs 0034–0036. Before
+mainnet, move Root behind a multisig+timelock
 with `set_paused` on a fast emergency track (see `docs/RELEASE.md` → "Emergency
 governance").

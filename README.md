@@ -10,8 +10,8 @@ fork choice or block finality.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `34` |
-| FL protocol version | `3` |
+| Runtime `spec_version` | `35` |
+| FL protocol version | `4` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -52,8 +52,9 @@ fork choice or block finality.
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
 | Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
 | Protobuf package | `flchain.v1` |
-| Python min supported runtime spec | `34` |
+| Python min supported runtime spec | `35` |
 | PoTT required in production | `True` |
+| Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
 | Unattested finalize allowed in production | `False` |
 | Per-shard aggregation rounds | `True` |
@@ -121,6 +122,11 @@ safer RPC defaults.
 - VSS Fiat-Shamir transcripts are bound to `(task_id, epoch, shard_index, worker account bytes, model_hash)`.
 - gRPC submissions carry `proof_worker` so aggregator verification uses the same worker identity as chain verification.
 - The aggregator rejects missing `proof_worker`, context replay, unregistered workers, unassigned shards, missing DH key shares, and invalid DP noise commitments.
+- Protocol-4 workers freeze the complete chain-assigned DH cohort before
+  commitment, fsync the exact masked chunks, and bind them with a canonical
+  payload Merkle root. The aggregator verifies every path against the exact
+  finalized commitment before storage or a root-bound V3 receipt; production
+  rejects rootless V1/legacy V2 submissions.
 - DH secure aggregation masks and unmasks per `(task_id, epoch)` round, recovering dropped-worker masks only after every survivor reveals the required signed pairwise mask contributions and `ceil(2n/3)` survivors remain.
 - The FL-PoW pallet rejects mismatched task epochs, unassigned shard submissions, missing DP attestations, malformed setup parameters, and forged VRF audit proofs.
 - VRF-selected commitments enter an on-chain pending-audit queue; audit resolutions are stored on-chain for later slashing/reputation workflows.

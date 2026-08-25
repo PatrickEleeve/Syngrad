@@ -3,13 +3,16 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The public-testnet genesis JSON now consistently spells nested
+The current interface boundary is runtime `spec_version` 35 and
+`FL_PROTOCOL_VERSION` 4. Spec 35 requires every newly admitted production
+V2.1 commitment and off-chain chunk receipt to bind the exact ordered masked
+payload root. The public-testnet genesis JSON also consistently spells nested
 `AuditExecutionPolicyData` members in camelCase, matching the FRAME genesis
-surface and `scripts/check_prod_spec.py`. This is a JSON/chain-spec decoding
-repair only: the SCALE layout, storage keys, runtime `spec_version` 34 and
-`FL_PROTOCOL_VERSION` 3 are unchanged. Ordinary pull-request CI now builds
-the real runtime WASM, emits the built-in public-testnet raw spec, and runs the
-production-spec validator; this gate no longer waits for the nightly smoke.
+surface and `scripts/check_prod_spec.py`. That earlier JSON/chain-spec repair
+did not change the then-current spec-34 SCALE/storage interface. Ordinary
+pull-request CI builds the real runtime WASM, emits the built-in
+public-testnet raw spec, and runs the production-spec validator; this gate no
+longer waits for the nightly smoke.
 
 Off-chain fleet-calibration artifacts use bundle schema 2 and
 report/candidate/manifest schema 1 (`scripts/calibrate_audit_epsilon.py`, ADR
@@ -24,7 +27,70 @@ The generated capability inventory adds `audited_steps_per_round`, sourced
 from the exported runtime constant; consumers should regenerate rather than
 copying that value into another manifest.
 
-- Runtime `spec_version`: **34** (`chain/runtime/src/lib.rs`). Spec 34 replaces
+- Runtime `spec_version`: **35** (`chain/runtime/src/lib.rs`).
+  `FL_PROTOCOL_VERSION` is **4**. FlPow appends the genesis-backed
+  `RequirePayloadRoot` storage flag; production and public-testnet genesis set
+  it true, while dev/local explicitly set it false for historical fixtures.
+  When enabled, V2.1 `vector_meta.payload_root` must be present and non-zero;
+  V1 and rootless legacy V2 cannot be newly submitted. The field remains
+  `Option<[u8; 32]>`, so historical `GradientCommitmentData` SCALE bytes and
+  every occupied/retired call index are unchanged.
+
+  Protocol 4 adds the `PrepareVectorUpload` RPC and appends protobuf fields for
+  `payload_root`, canonical Merkle proofs, protocol version and verified-chunk
+  resume bitmaps. The worker freezes all chain-assigned same-shard identities
+  and DH keys before masking, fsyncs the exact chunks/opening material before
+  chain submission, and reuses those bytes for every retry. The canonical
+  Merkle leaf is domain-separated by `FLCHAIN-PAYLOAD-CHUNK-V1` and binds
+  protocol/task/epoch/shard/vector length/total count/index plus
+  `SHA256(chunk)`; nodes use `SHA256(0x01 || left || right)` and duplicate an
+  odd final node. The checked-in Python vector locks leaves, paths and root.
+
+  The aggregator resolves the exact finalized FlPow commitment for
+  `(task, worker, epoch, shard)` before storage/signature, matching update
+  root, payload root, vector dimensions and whole-payload hash. Unary and
+  streaming frames use the same verifier. A stream token/query/ack is bound
+  to one root/version and the returned little-bit-order bitmap marks only
+  Merkle-verified indices. The aggregation transcript domain changes to
+  `FLCHAIN-AGGREGATION-TRANSCRIPT-V2` and includes protocol 4 plus each
+  participant payload root.
+
+  Chunk receipts change from `FLCHAIN-AGG-RECEIPT-V2` to the additive
+  `FLCHAIN-AGG-RECEIPT-V3` layout:
+
+  ```text
+  protocol_version:u32 LE || worker_pubkey:[u8;32] || task_id:u64 LE
+  || shard_index:u16 LE || round_id:u32 LE || attempt:u32 LE || scope:u8
+  || payload_root:[u8;32] || chunk_index:u32 LE || chunk_hash:[u8;32]
+  ```
+
+  Aggregation appends `RoundChallengeEvidence::SelectiveOmissionV3` at SCALE
+  discriminant 2. Historical `ConflictingProposal` and
+  `SelectiveOmission` remain 0 and 1; the enum is an extrinsic argument, not
+  stored state. Existing challenge calls 11/24 and the existing omission
+  double-jeopardy/slash path are reused. V3 additionally requires the signed
+  root to match that worker's unique verified commitment for the round's
+  task/epoch/shard. The V2 receipt/evidence path remains byte-for-byte valid.
+  Rust and Python lock the V3 golden digest
+  `b6bb003b0ee80ff389e1a836cc5a3e60cdd4612c4d871f86aec5590ef8addc8f`.
+
+  Python `MIN_SUPPORTED_SPEC_VERSION` is 35. Protobuf descriptors, domain
+  inventory, production `RequirePayloadRoot`, runtime/protocol versions and
+  the Python floor are generated/checked by the capability manifest.
+
+  **Spec-35 reset/rollout rule:** no live migration reconstructs roots for
+  pre-v4 commitments, prepared masked vectors, upload sessions, receipts or
+  in-flight round evidence. Stop admission and drain or explicitly abandon
+  active aggregation, audit/challenge and reward work, then start a replacement
+  testnet with empty pre-v4 commitment/round state. Discard old in-flight
+  worker payload/session state and deploy runtime, worker, aggregator, leader
+  and verifier protocol-4 components together. Protocol-3 and protocol-4
+  components must not overlap a live round. An existing live chain would read
+  the additive `RequirePayloadRoot` key as false; silently continuing in that
+  state is not an accepted production upgrade. Reset/rollback or ship a
+  separately reviewed migration rather than weakening the gate. See ADR 0036.
+
+  Spec 34 (historical boundary) replaces
   the pre-existing burn-and-IOU reward path with a currency-backed sovereign
   reward pot while keeping `FL_PROTOCOL_VERSION = 3`. Rewards owns the stable
   `PalletId(*b"fl/rewar")` account. When a verified contribution is admitted,

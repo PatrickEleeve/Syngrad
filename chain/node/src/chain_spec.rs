@@ -227,6 +227,9 @@ pub fn development_config() -> Result<ChainSpec, String> {
                 // 100000 milli-epsilon ceiling matching the checked-in
                 // production genesis patch.
                 "dpBudgetLimitMilli": 0,
+                // FL-005: legacy fixtures remain available only on explicit
+                // dev/local policy.
+                "requirePayloadRoot": false,
             },
         }))
         .build())
@@ -286,6 +289,7 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
                 // 100000 milli-epsilon policy, which admits ~1 default
                 // sigma=0.8 / 50-step round under the conservative bound.
                 "dpBudgetLimitMilli": 0,
+                "requirePayloadRoot": false,
             },
         }))
         // NOTE: do NOT call `.with_genesis_config_preset_name(...)` here. That
@@ -640,6 +644,9 @@ fn public_testnet_genesis_patch(
             // production chain that leaves this false has no
             // compute-integrity guarantee at all.
             "requireTranscript": true,
+            // FL-005: a chain commitment is not admissible until it binds
+            // the exact ordered set of masked transport chunks.
+            "requirePayloadRoot": true,
             // FL-002: a calibrated default audit-execution policy. The
             // values here are the testnet calibration seed; a real
             // deployment supplies FLCHAIN_AUDIT_POLICY_PATH before
@@ -791,6 +798,7 @@ mod tests {
         assert_eq!(policy.epsilon_quantized, 8_000_000);
         assert_eq!(policy.epsilon_scale, 6);
         assert_eq!(policy.min_reexecuted_steps, 3);
+        assert!(genesis.fl_pow.require_payload_root);
 
         genesis
             .build_storage()

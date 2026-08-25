@@ -5,6 +5,7 @@ import pytest
 from flchain_fl.receipts import (
     PROPOSAL_BINDING_DOMAIN,
     RECEIPT_DOMAIN,
+    RECEIPT_V3_DOMAIN,
     SCOPE_CHUNK,
     SCOPE_OPENING,
     Receipt,
@@ -12,6 +13,8 @@ from flchain_fl.receipts import (
     blake2_256,
     proposal_binding_hash,
     receipt_digest,
+    receipt_digest_v3,
+    receipt_preimage_v3,
 )
 
 
@@ -67,6 +70,135 @@ def test_receipt_digest_validates_inputs():
         proposal_binding_hash(b"\x01" * 31, b"\x02" * 32, b"\x03" * 32, b"\x04" * 32, b"", b"\x05" * 32)
 
 
+def test_receipt_v3_canonical_preimage_and_golden_digest():
+    worker = bytes(range(32))
+    payload_root = bytes(range(32, 64))
+    chunk_hash = bytes([0xA5]) * 32
+    preimage = receipt_preimage_v3(
+        4,
+        worker,
+        0x0102030405060708,
+        0x090A,
+        0x0B0C0D0E,
+        0x0F101112,
+        SCOPE_CHUNK,
+        payload_root,
+        0x13141516,
+        chunk_hash,
+    )
+    assert preimage == (
+        RECEIPT_V3_DOMAIN
+        + bytes.fromhex("04000000")
+        + worker
+        + bytes.fromhex("0807060504030201")
+        + bytes.fromhex("0a09")
+        + bytes.fromhex("0e0d0c0b")
+        + bytes.fromhex("1211100f")
+        + b"\x00"
+        + payload_root
+        + bytes.fromhex("16151413")
+        + chunk_hash
+    )
+    assert receipt_digest_v3(
+        4,
+        worker,
+        0x0102030405060708,
+        0x090A,
+        0x0B0C0D0E,
+        0x0F101112,
+        SCOPE_CHUNK,
+        payload_root,
+        0x13141516,
+        chunk_hash,
+    ).hex() == "b6bb003b0ee80ff389e1a836cc5a3e60cdd4612c4d871f86aec5590ef8addc8f"
+
+
+@pytest.mark.parametrize(
+    ("position", "value", "error"),
+    [
+        (0, True, TypeError),
+        (0, -1, ValueError),
+        (0, 1 << 32, ValueError),
+        (2, "1", TypeError),
+        (2, -1, ValueError),
+        (2, 1 << 64, ValueError),
+        (3, 1 << 16, ValueError),
+        (4, 1 << 32, ValueError),
+        (5, 1 << 32, ValueError),
+        (6, 7, ValueError),
+        (8, 1 << 32, ValueError),
+    ],
+)
+def test_receipt_v3_rejects_noncanonical_integers(position, value, error):
+    values = [
+        4,
+        b"\x01" * 32,
+        1,
+        2,
+        3,
+        4,
+        SCOPE_CHUNK,
+        b"\x02" * 32,
+        5,
+        b"\x03" * 32,
+    ]
+    values[position] = value
+    with pytest.raises(error):
+        receipt_preimage_v3(*values)
+
+
+@pytest.mark.parametrize("position", [1, 7, 9])
+def test_receipt_v3_rejects_wrong_length_and_mutable_crypto_fields(position):
+    values = [
+        4,
+        b"\x01" * 32,
+        1,
+        2,
+        3,
+        4,
+        SCOPE_CHUNK,
+        b"\x02" * 32,
+        5,
+        b"\x03" * 32,
+    ]
+    values[position] = b"\x00" * 31
+    with pytest.raises(ValueError):
+        receipt_preimage_v3(*values)
+    values[position] = bytearray(32)
+    with pytest.raises(TypeError):
+        receipt_preimage_v3(*values)
+
+
+def test_receipt_v3_is_field_sensitive_and_v2_stays_verifiable():
+    values = [
+        4,
+        b"\x01" * 32,
+        1,
+        2,
+        3,
+        4,
+        SCOPE_CHUNK,
+        b"\x02" * 32,
+        5,
+        b"\x03" * 32,
+    ]
+    base = receipt_digest_v3(*values)
+    for position in range(len(values)):
+        mutated = list(values)
+        if position in (1, 7, 9):
+            mutated[position] = bytes([mutated[position][0] ^ 1]) + mutated[position][1:]
+        elif position == 6:
+            mutated[position] = SCOPE_OPENING
+        else:
+            mutated[position] += 1
+        assert receipt_digest_v3(*mutated) != base
+    assert RECEIPT_DOMAIN == b"FLCHAIN-AGG-RECEIPT-V2"
+    assert RECEIPT_V3_DOMAIN != RECEIPT_DOMAIN
+    assert receipt_digest(
+        bytes(range(32)), 7, 3, 2, SCOPE_CHUNK, 5, bytes([0xAA]) * 32, shard_index=1
+    ).hex() == "bcc14ff18214924ec497fe7a22726e3020adfe353e6ed25d2560aaec91427bd6"
+
+
 def test_blake2_256_is_substrate_flavored():
     # 32-byte blake2b, not sha256.
     assert len(blake2_256(b"x")) == 32
@@ -101,6 +233,26 @@ def test_receipt_store_roundtrip_and_bound(tmp_path):
     assert receipts[0].payload_hash == "aa" * 32
     assert receipts[0].signature == "bb" * 64
     assert len(store) == 5
+
+
+def test_receipt_store_preserves_v3_binding_and_loads_v2_records(tmp_path):
+    store = ReceiptStore(str(tmp_path), max_records=5)
+    v3 = _receipt(1)
+    v3.protocol_version = 4
+    v3.payload_root = "dd" * 32
+    store.append(v3)
+    [loaded] = store.load()
+    assert loaded.protocol_version == 4
+    assert loaded.payload_root == "dd" * 32
+
+    # Historical JSON-lines do not contain the appended v3 fields. Dataclass
+    # defaults preserve their V2 interpretation instead of inventing a root.
+    historical = Receipt.from_json(
+        '{"worker_id":"old","task_id":1,"epoch":2,"round_id":3,'
+        '"attempt":4,"scope":0,"index":5,"payload_hash":"aa"}'
+    )
+    assert historical.protocol_version == 0
+    assert historical.payload_root == ""
 
 
 def test_receipt_store_tolerates_torn_writes(tmp_path):

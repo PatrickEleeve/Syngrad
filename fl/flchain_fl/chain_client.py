@@ -52,6 +52,69 @@ def _commitment_is_verified(
     return False
 
 
+def _account_identity_bytes(account: Any) -> bytes:
+    """Canonical public-key bytes for a runtime account identity.
+
+    Substrate storage may expose an ``AccountId32`` as raw bytes, a 0x-prefixed
+    hex string, or an SS58 address.  Data-plane registration carries the raw
+    public key, so payload commitments must join on bytes rather than on the
+    display form (whose SS58 prefix is not part of the identity).  Plain names
+    remain supported for the in-memory test backend.
+    """
+
+    if isinstance(account, (bytes, bytearray, memoryview)):
+        return bytes(account)
+    text = str(account or "")
+    if text.startswith("0x") and len(text) == 66:
+        try:
+            return bytes.fromhex(text[2:])
+        except ValueError:
+            pass
+    try:
+        from substrateinterface.utils.ss58 import ss58_decode
+
+        return bytes.fromhex(ss58_decode(text))
+    except Exception:  # noqa: BLE001 - plain in-memory identity / malformed input
+        return text.encode()
+
+
+def _find_vector_commitment(
+    commitments: list[Any],
+    *,
+    worker_identity: bytes,
+    epoch: int,
+    shard_index: int,
+) -> dict[str, Any] | None:
+    """Return one exact verified vector commitment, or ``None``.
+
+    ``VerifiedCommitments`` is already the pallet's post-verification storage;
+    this helper only performs the exact scope/identity join needed by the
+    aggregator before it accepts off-chain payload bytes.
+    """
+
+    expected = bytes(worker_identity)
+    if not expected:
+        return None
+    matched: dict[str, Any] | None = None
+    for raw in commitments or []:
+        record = dict(raw) if not isinstance(raw, dict) else dict(raw)
+        if int(record.get("epoch", -1)) != int(epoch):
+            continue
+        if int(record.get("shard_index", 0)) != int(shard_index):
+            continue
+        account = record.get("worker", record.get("worker_id", ""))
+        if _account_identity_bytes(account) != expected:
+            continue
+        # More than one matching entry would violate the pallet's uniqueness
+        # key.  Refuse ambiguity rather than selecting one by list order.
+        if matched is not None:
+            raise RuntimeError(
+                "multiple verified commitments exist for one worker/task/epoch/shard"
+            )
+        matched = record
+    return matched
+
+
 def _validate_signer_uri(label: str, value: str) -> None:
     if not value:
         raise RuntimeError(f"{label} is required for Substrate RPC signing")
@@ -154,6 +217,11 @@ class InMemoryChainClient:
         self.audit_policy_epsilons: dict[tuple[int, str, int, int], float] = {}
         self.audit_policy_fingerprints: dict[tuple[int, str, int, int], bytes] = {}
         self.audit_policy_ids: dict[tuple[int, str, int, int], int] = {}
+        # Optional authoritative assignment mirror used by the payload data
+        # plane.  ``None``/missing means a lightweight unit-test task did not
+        # model scheduler state; an explicit (possibly empty) list is a real
+        # verdict and must be enforced by callers.
+        self.task_assignments: dict[int, list[dict[str, Any]]] = {}
 
     def create_task(
         self,
@@ -359,6 +427,45 @@ class InMemoryChainClient:
         if task_id not in self.tasks:
             return []
         return list(self.tasks[task_id].submissions)
+
+    def get_vector_commitment(
+        self,
+        task_id: int,
+        worker_identity: bytes,
+        epoch: int,
+        shard_index: int = 0,
+    ) -> dict[str, Any] | None:
+        """Exact in-memory twin of the production payload-root lookup."""
+
+        return _find_vector_commitment(
+            self.list_commitments(int(task_id)),
+            worker_identity=bytes(worker_identity),
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+        )
+
+    def get_task_shard_workers(
+        self, task_id: int, shard_index: int
+    ) -> set[bytes] | None:
+        """Authoritative assignees for a shard when the test modeled them.
+
+        Returning ``None`` is deliberately distinct from an empty set: the
+        former lets small unit tests exercise the documented local fallback,
+        while the latter proves the scheduler assigned nobody and therefore
+        admits no payload preparation.
+        """
+
+        assignments = self.task_assignments.get(int(task_id))
+        if assignments is None:
+            return None
+        return {
+            _account_identity_bytes(entry.get("worker_id", entry.get("worker", "")))
+            for entry in assignments
+            if int(entry.get("shard_index", 0)) == int(shard_index)
+            and _account_identity_bytes(
+                entry.get("worker_id", entry.get("worker", ""))
+            )
+        }
 
     def is_commitment_verified(
         self,
@@ -1101,12 +1208,12 @@ class SubstrateRPCClient:
         # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
         self._check_runtime_capability()
 
-    #: Oldest runtime spec_version this client supports. Spec 34 replaces the
-    #: burned-escrow IOU ledger with a sovereign reward pot plus pending,
-    #: maturity and signed-claim calls. Reading the legacy RewardBalances key
-    #: against an older runtime would otherwise misreport an unbacked number as
-    #: spendable rewards.
-    MIN_SUPPORTED_SPEC_VERSION = 34
+    #: Oldest runtime spec_version this client supports. Spec 35 adds the
+    #: production ``RequirePayloadRoot`` policy and protocol-v4 data plane;
+    #: accepting an older runtime would let this client prepare a root-bound
+    #: upload for a chain that does not enforce that binding. It also inherits
+    #: spec 34's backed reward-pot requirement.
+    MIN_SUPPORTED_SPEC_VERSION = 35
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(
@@ -1557,11 +1664,120 @@ class SubstrateRPCClient:
                 "commitment": self._commitment_payload(task_id, payload),
             },
         )
-        return self._submit_call(call, keypair=self._signer)
+        extrinsic_hash = self._submit_call(call, keypair=self._signer)
+        # Inclusion is not authorization for the off-chain payload plane: a
+        # best-head commitment can still be reorged away. Do not let the worker
+        # start uploading until the exact uniqueness key is visible through the
+        # same GRANDPA-finalized resolver used by the aggregator. Failure here
+        # is infrastructure/ambiguity and leaves the worker submission journal
+        # in its retry/reconcile path; it is never evidence of worker failure.
+        self._wait_for_finalized_vector_commitment(
+            int(task_id),
+            worker_identity=bytes(self._signer.public_key),
+            epoch=int(payload["epoch"]),
+            shard_index=int(payload.get("shard_index", 0)),
+        )
+        return extrinsic_hash
 
-    def list_commitments(self, task_id: int) -> list[dict[str, Any]]:
-        result = self._query_value("FlPow", "VerifiedCommitments", [task_id])
+    def list_commitments(
+        self, task_id: int, *, block_hash: str | None = None
+    ) -> list[dict[str, Any]]:
+        result = self._query_value(
+            "FlPow",
+            "VerifiedCommitments",
+            [task_id],
+            block_hash=block_hash,
+        )
         return list(result or [])
+
+    def get_vector_commitment(
+        self,
+        task_id: int,
+        worker_identity: bytes,
+        epoch: int,
+        shard_index: int = 0,
+    ) -> dict[str, Any] | None:
+        """Read the exact finalized commitment that authorizes payload bytes.
+
+        One GRANDPA-finalized head is resolved first and passed to every storage
+        read for this lookup. The aggregator calls this before persisting or
+        signing a chunk. RPC/finality failures propagate as infrastructure
+        errors; callers must abstain/retry, never reinterpret an unavailable
+        lookup as a bad worker.
+        """
+
+        finalized_hash = self._get_finalized_head_hash()
+        return _find_vector_commitment(
+            self.list_commitments(int(task_id), block_hash=finalized_hash),
+            worker_identity=bytes(worker_identity),
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+        )
+
+    def _wait_for_finalized_vector_commitment(
+        self,
+        task_id: int,
+        *,
+        worker_identity: bytes,
+        epoch: int,
+        shard_index: int,
+        timeout: float = 30.0,
+        interval: float = 0.5,
+    ) -> dict[str, Any]:
+        """Wait until this submission is visible at a GRANDPA-finalized head.
+
+        Unknown/unreadable/ambiguous state is not a worker verdict. It remains
+        temporarily unverifiable until a later finalized snapshot can resolve
+        the exact pallet uniqueness key.
+        """
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        last_error: Exception | None = None
+        while True:
+            try:
+                record = self.get_vector_commitment(
+                    int(task_id),
+                    bytes(worker_identity),
+                    int(epoch),
+                    int(shard_index),
+                )
+                if record is not None:
+                    return record
+            except Exception as exc:  # noqa: BLE001 - ambiguity is infrastructure
+                last_error = exc
+
+            if time.monotonic() >= deadline:
+                detail = f": {last_error}" if last_error is not None else ""
+                raise ConnectionError(
+                    "submitted payload commitment is not yet verifiable at a "
+                    f"GRANDPA-finalized head{detail}"
+                ) from last_error
+            self._sleep(max(0.0, float(interval)))
+
+    def get_task_shard_workers(
+        self, task_id: int, shard_index: int
+    ) -> set[bytes]:
+        """Return scheduler assignees from one GRANDPA-finalized snapshot."""
+
+        finalized_hash = self._get_finalized_head_hash()
+        assignments = (
+            self._query_value(
+                "TaskRegistry",
+                "TaskAssignments",
+                [int(task_id)],
+                block_hash=finalized_hash,
+            )
+            or []
+        )
+        return {
+            _account_identity_bytes(record.get("worker_id", record.get("worker", "")))
+            for raw in assignments
+            for record in [dict(raw) if not isinstance(raw, dict) else raw]
+            if int(record.get("shard_index", 0)) == int(shard_index)
+            and _account_identity_bytes(
+                record.get("worker_id", record.get("worker", ""))
+            )
+        }
 
     def is_commitment_verified(
         self,

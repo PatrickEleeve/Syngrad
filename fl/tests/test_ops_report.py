@@ -29,6 +29,7 @@ def test_writers_merge_counters_gauges_and_mappings(tmp_path):
 
     aggregator.increment("round_timeouts")
     aggregator.increment("round_timeouts", 2)
+    aggregator.increment("rounds_abandoned_below_quorum")
     aggregator.set_gauge("chunk_throughput_bps", 4096.5)
     aggregator.set_mapping_value("round_phase_durations", "DataUpload", 1.25)
     verifier.increment("sketch_mismatches")
@@ -42,6 +43,7 @@ def test_writers_merge_counters_gauges_and_mappings(tmp_path):
         "chunk_throughput_bps": 4096.5,
         "object_store_available": {"s3": 1},
         "round_phase_durations": {"DataUpload": 1.25},
+        "rounds_abandoned_below_quorum": 1,
         "round_timeouts": 3,
         "sketch_mismatches": 1,
     }

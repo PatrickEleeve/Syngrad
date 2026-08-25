@@ -175,9 +175,10 @@ pub struct PublicParamsPayloadData<Bytes> {
 pub const V21_QUANTIZATION_VERSION: u16 = 1;
 
 /// V2.1 vector-commitment metadata (M3). New OPTIONAL surface appended to
-/// `GradientCommitmentData` — `None` preserves the legacy V2.0 semantics
-/// (no on-chain openings; bonded-aggregator sketch status path). V1Norm and
-/// the existing V2 fields are unchanged.
+/// `GradientCommitmentData` — `None` preserves the historical V2.0 SCALE
+/// semantics for decoding and explicitly permissive dev chains. Production
+/// enables `RequirePayloadRoot`, which rejects that legacy absence. V1Norm
+/// and the existing V2 fields are unchanged.
 #[derive(
     Clone,
     Copy,
@@ -202,10 +203,9 @@ pub struct VectorCommitmentMetaData {
     /// [`V21_QUANTIZATION_VERSION`].
     pub quantization_version: u16,
     /// Merkle root over the ordered masked-payload chunk hashes.
-    /// TODO(M3 follow-up): the off-chain aggregator currently only anchors
-    /// `masked_payload_hash` (whole-payload hash) — `payload_root` stays
-    /// optional until the chunked payload root lands off-chain; when
-    /// present it must be non-zero.
+    /// The `Option` is retained to decode historical commitments without a
+    /// stored-type migration. When present it must be non-zero; production
+    /// genesis additionally requires presence through `RequirePayloadRoot`.
     pub payload_root: Option<[u8; 32]>,
 }
 
@@ -504,6 +504,12 @@ pub struct VerificationContext {
     /// `false` keeps pre-PoTT commitments acceptable — at the cost of them
     /// being unauditable, which the audit path must score as a failure.
     pub require_transcript: bool,
+    /// Whether V2.1 transport metadata and a non-zero masked-payload Merkle
+    /// root are mandatory (`RequirePayloadRoot`). A production chain enables
+    /// this so the commitment cannot be confirmed before the exact chunk set
+    /// is fixed; dev chains may leave it disabled while exercising legacy
+    /// V1/V2 fixtures.
+    pub require_payload_root: bool,
 }
 
 impl Default for VerificationContext {
@@ -521,6 +527,7 @@ impl Default for VerificationContext {
             worker_record: None,
             task_id: 0,
             require_transcript: false,
+            require_payload_root: false,
         }
     }
 }

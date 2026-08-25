@@ -27,6 +27,13 @@ service WorkerService {
   // Worker shares DH public key for pairwise masking
   rpc ShareKey(KeyShareRequest) returns (KeyShareResponse);
 
+  // Before posting the on-chain commitment, freeze the authoritative
+  // same-shard masking cohort and obtain every peer key needed to construct
+  // the exact masked payload. The request is idempotent; ready=false means
+  // assigned peers or their keys are not all available yet and the worker
+  // must retry without committing or uploading.
+  rpc PrepareVectorUpload(VectorPrepareRequest) returns (VectorPrepareResponse);
+
   // Worker reveals unmask shares for dropped peers
   rpc RevealUnmaskShares(UnmaskRequest) returns (UnmaskResponse);
 
@@ -110,14 +117,23 @@ message UploadAck {
   // registered no chain pubkey. Same digest semantics as
   // GradientChunkResponse (scope byte = 0).
   repeated ChunkReceipt receipts = 5;
+  // FL protocol v4 payload commitment acknowledged by this upload session.
+  // Empty/zero only for historical pre-v4 sessions.
+  bytes payload_root = 6;
+  uint32 protocol_version = 7;
+  // Little-endian bitset: bit i is set only after chunk i's hash and Merkle
+  // proof have been verified against payload_root. Bits at/above total_chunks
+  // must be zero.
+  bytes verified_chunks_bitmap = 8;
 }
 
-// One signed chunk receipt on the streaming plane. Mirrors the receipt
-// fields of the unary GradientChunkResponse; the digest is the spec-21 V2
-// layout
-//   blake2_256("FLCHAIN-AGG-RECEIPT-V2" || worker_pubkey(32) ||
-//              task_id(u64 LE) || shard_index(u16 LE) || round_id(u32 LE) ||
-//              attempt(u32 LE) || scope(1B = 0 for chunks) ||
+// One signed chunk receipt on the streaming plane. Mirrors the receipt fields
+// of GradientChunkResponse. Historical pre-v4 entries use the spec-21 V2
+// digest. Protocol v4 entries carry payload_root/protocol_version and use:
+//   blake2_256("FLCHAIN-AGG-RECEIPT-V3" || protocol_version(u32 LE) ||
+//              worker_pubkey(32) || task_id(u64 LE) || shard_index(u16 LE) ||
+//              round_id(u32 LE) || attempt(u32 LE) ||
+//              scope(1B = 0 for chunks) || payload_root(32) ||
 //              chunk_index(u32 LE) || payload_hash(32))
 message ChunkReceipt {
   uint32 chunk_index = 1;
@@ -127,6 +143,10 @@ message ChunkReceipt {
   uint32 receipt_round_id = 5;      // on-chain aggregation round id signed
   uint32 receipt_attempt = 6;       // round attempt signed
   uint32 receipt_shard_index = 7;   // model shard whose round was signed
+  // Present for FL protocol v4 receipts. Together with protocol_version these
+  // select the V3 receipt digest without reinterpreting any V2 field.
+  bytes payload_root = 8;
+  uint32 protocol_version = 9;
 }
 
 message UploadQuery {
@@ -136,6 +156,10 @@ message UploadQuery {
   uint32 round_id = 4;
   uint32 attempt = 5;
   string idempotency_token = 6;
+  // Resume is scoped to the committed payload, not merely to the caller's
+  // idempotency token. Empty/zero query historical pre-v4 sessions only.
+  bytes payload_root = 7;
+  uint32 protocol_version = 8;
 }
 
 message UploadStatus {
@@ -150,6 +174,10 @@ message UploadStatus {
   // without re-streaming. Empty when the session is unknown or receipts
   // are not configured.
   repeated ChunkReceipt receipts = 4;
+  bytes payload_root = 5;
+  uint32 protocol_version = 6;
+  // Little-endian bitset with the same semantics as UploadAck.
+  bytes verified_chunks_bitmap = 7;
 }
 
 // --- Registration ---
@@ -214,6 +242,30 @@ message KeyShareResponse {
   map<string, bytes> peer_public_keys = 2; // peer_id → DH public key
 }
 
+// Pre-commit cohort freeze for FL protocol v4 vector uploads. The aggregator
+// derives the cohort from authoritative same-shard assignments; a request
+// cannot shrink that set by presenting only the peers currently online.
+message VectorPrepareRequest {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+  uint32 shard_index = 4;
+  bytes dh_public_key = 5;
+  uint32 vector_length = 6;
+  uint32 total_chunks = 7;
+  uint32 protocol_version = 8;
+}
+
+message VectorPrepareResponse {
+  // False until every authoritative assigned peer/key is present. Retrying
+  // the same request is idempotent and cannot change an already frozen cohort.
+  bool ready = 1;
+  map<string, bytes> peer_public_keys = 2;
+  // Domain-separated hash of the frozen cohort and its keys.
+  bytes cohort_hash = 3;
+  string message = 4;
+}
+
 // --- Secure Aggregation: Masked Input (Phase 2) ---
 
 message MaskedGradientRequest {
@@ -247,6 +299,13 @@ message GradientChunkRequest {
   // Sent with chunk 0; verified if the peer later drops and this worker
   // reveals the stream so the aggregator can subtract it.
   map<string, bytes> unmask_stream_hashes = 11;
+  // FL protocol v4 commitment to every exact masked chunk. The proof is the
+  // ordered list of sibling hashes from this chunk's leaf to payload_root.
+  // All values are required by production v4; their absence remains
+  // decodable solely for historical pre-v4 traffic.
+  bytes payload_root = 12;
+  repeated bytes payload_proof = 13;
+  uint32 protocol_version = 14;
 }
 
 message GradientChunkResponse {
@@ -254,11 +313,8 @@ message GradientChunkResponse {
   uint32 chunks_received = 2;
   // M4 signed receipt (optional; empty when the aggregator has no signing
   // key configured). sr25519 signature by the aggregator's bonded key over
-  // the domain-separated spec-21 V2 receipt digest
-  //   blake2_256("FLCHAIN-AGG-RECEIPT-V2" || worker_pubkey(32) ||
-  //              task_id(u64 LE) || shard_index(u16 LE) || round_id(u32 LE) ||
-  //              attempt(u32 LE) || scope(1B = 0 for chunks) ||
-  //              chunk_index(u32 LE) || payload_hash(32))
+  // the domain-separated V3 receipt digest shown on ChunkReceipt (historical
+  // pre-v4 responses retain the V2 layout and leave fields 8/9 empty/zero)
   // (see flchain_fl.receipts / chain/pallets/aggregation). A receipt for a
   // worker omitted from the frozen on-chain participant set is
   // selective-omission challenge evidence.
@@ -267,6 +323,10 @@ message GradientChunkResponse {
   uint32 receipt_round_id = 5;      // on-chain aggregation round id signed
   uint32 receipt_attempt = 6;       // round attempt signed
   uint32 receipt_shard_index = 7;   // model shard whose round was signed
+  // Echo of the root/version that were verified before acceptance and, for
+  // protocol v4, included in the V3 receipt digest.
+  bytes payload_root = 8;
+  uint32 protocol_version = 9;
 }
 
 message SketchOpeningRequest {

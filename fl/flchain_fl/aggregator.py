@@ -21,6 +21,7 @@ from ._encoding import (
 from .ipfs_client import IPFSClient, LocalFileStorage
 from .model_sharding import ModelShard, shard_for_index
 from .ops_report import OpsReportWriter
+from .payload_manifest import PAYLOAD_PROTOCOL_VERSION, verify_payload_chunk
 from .secure_agg import DHMaskingProtocol, reduce_centered
 from .sketch import (
     aggregate_sketches,
@@ -163,6 +164,72 @@ def _account_key(account: "str | bytes") -> bytes:
         return bytes.fromhex(ss58_decode(text))
     except Exception:  # noqa: BLE001 - not ss58 (in-memory worker names)
         return text.encode()
+
+
+def _cohort_commitment(
+    *,
+    protocol_version: int,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    vector_length: int,
+    total_chunks: int,
+    workers: set[str],
+    public_keys: dict[str, bytes],
+) -> bytes:
+    """Hash the exact pre-commit masking cohort returned to every worker."""
+
+    hasher = hashlib.sha256()
+    hasher.update(b"FLCHAIN-MASK-COHORT-V1")
+    hasher.update(int(protocol_version).to_bytes(4, "big"))
+    hasher.update(int(task_id).to_bytes(8, "big"))
+    hasher.update(int(epoch).to_bytes(4, "big"))
+    hasher.update(int(shard_index).to_bytes(2, "big"))
+    hasher.update(int(vector_length).to_bytes(4, "big"))
+    hasher.update(int(total_chunks).to_bytes(4, "big"))
+    hasher.update(len(workers).to_bytes(4, "big"))
+    for worker_id in sorted(workers):
+        encoded = worker_id.encode("ascii")
+        public_key = bytes(public_keys[worker_id])
+        if len(public_key) != 32:
+            raise ValueError("cohort DH public keys must be 32 bytes")
+        hasher.update(len(encoded).to_bytes(2, "big"))
+        hasher.update(encoded)
+        hasher.update(public_key)
+    return hasher.digest()
+
+
+def _runtime_hash32(value: Any, field: str) -> bytes:
+    """Decode one hash from substrate-interface/in-memory storage output."""
+
+    if isinstance(value, str):
+        try:
+            decoded = bytes.fromhex(value.removeprefix("0x"))
+        except ValueError as exc:
+            raise ValueError(f"on-chain {field} is not valid hex") from exc
+    else:
+        try:
+            decoded = bytes(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"on-chain {field} is not bytes") from exc
+    if len(decoded) != 32:
+        raise ValueError(f"on-chain {field} must be 32 bytes")
+    return decoded
+
+
+def _verified_chunks_bitmap(worker_chunks: dict[int, dict[str, Any]]) -> bytes:
+    """Little-bit-order bitmap of Merkle-verified chunk indices."""
+
+    if not worker_chunks:
+        return b""
+    total = int(next(iter(worker_chunks.values())).get("total_chunks", 0))
+    if total <= 0:
+        return b""
+    bitmap = bytearray((total + 7) // 8)
+    for index in worker_chunks:
+        if 0 <= int(index) < total:
+            bitmap[int(index) // 8] |= 1 << (int(index) % 8)
+    return bytes(bitmap)
 
 
 @dataclass(slots=True)
@@ -516,6 +583,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         max_chunks_per_worker: int = DEFAULT_MAX_CHUNKS_PER_WORKER,
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
         state_file: str | None = None,
+        chain_reader: Any | None = None,
+        require_payload_commitment: bool | None = None,
     ) -> None:
         self.public_params = public_params or PublicParams.demo((59, 61, 67, 71))
         # Fail at construction for every call path, not only the CLI path
@@ -593,6 +662,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._receipt_context_tasks: set[int] = set()
         self._max_chunks_per_worker = max(1, int(max_chunks_per_worker))
         self._max_chunk_bytes = max(1, int(max_chunk_bytes))
+        self._chain_reader = chain_reader
+        production = (
+            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+            == "production"
+        )
+        self._require_payload_commitment = (
+            production
+            if require_payload_commitment is None
+            else bool(require_payload_commitment)
+        )
         self._lock = Lock()
         self._max_seen_epoch = -1
         self._workers_by_epoch: dict[int, dict[str, RegisteredWorker]] = {}
@@ -604,6 +683,15 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # First accepted DH submission freezes the epoch's masking cohort so
         # a later registrant cannot expand pairwise masks (Codex P1).
         self._frozen_mask_cohort: dict[tuple[int, int], set[str]] = {}
+        # FL-005: vector masking must be frozen *before* the chain commitment
+        # is built.  Entries bind the exact task/epoch/shard, dimensions,
+        # protocol version and DH keys returned by PrepareVectorUpload.
+        self._prepared_vector_cohorts: dict[
+            tuple[int, int, int], dict[str, Any]
+        ] = {}
+        self._verified_payload_bindings: dict[
+            tuple[int, int, int, str], dict[str, Any]
+        ] = {}
         self._unmask_shares_by_round: dict[tuple[int, int], dict[str, dict[str, int]]] = {}
         # V2 closed loop: delayed shared sketch seed per round, and the running
         # global model state per task (accumulated mean delta over rounds).
@@ -753,6 +841,97 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         with self._lock:
             return {int(task_id) for task_id in self._receipt_context_tasks}
 
+    def set_chain_reader(self, chain_reader: Any) -> None:
+        """Attach the finalized chain reader used by payload admission.
+
+        This exists for embedded/in-memory drivers. Production passes the
+        reader at construction so no upload can race server startup.
+        """
+
+        if chain_reader is None:
+            raise ValueError("chain_reader must not be None")
+        with self._lock:
+            self._chain_reader = chain_reader
+
+    def _resolve_chain_payload_commitment(
+        self,
+        *,
+        task_id: int,
+        worker_identity: bytes,
+        epoch: int,
+        shard_index: int,
+        context,
+    ) -> dict[str, Any] | None:
+        reader = self._chain_reader
+        if reader is None:
+            if self._require_payload_commitment:
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "authoritative chain payload resolver is unavailable",
+                )
+            return None
+        resolver = getattr(reader, "get_vector_commitment", None)
+        if not callable(resolver):
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "chain reader has no exact vector commitment resolver",
+            )
+        try:
+            record = resolver(
+                int(task_id),
+                bytes(worker_identity),
+                int(epoch),
+                int(shard_index),
+            )
+        except Exception as exc:  # noqa: BLE001 - infrastructure => retry/abstain
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                f"authoritative chain commitment lookup failed: {str(exc)[:160]}",
+            )
+        if record is None:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "no finalized on-chain vector commitment exists for this upload",
+            )
+        if not isinstance(record, dict):
+            try:
+                record = dict(record)
+            except Exception:  # noqa: BLE001
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "chain commitment resolver returned malformed storage data",
+                )
+        return record
+
+    @staticmethod
+    def _validate_chain_payload_binding(request, record: dict[str, Any], context) -> bytes:
+        try:
+            vector_meta = record.get("vector_meta")
+            if vector_meta is None:
+                raise ValueError("vector_meta is absent")
+            if not isinstance(vector_meta, dict):
+                vector_meta = dict(vector_meta)
+            chain_root = _runtime_hash32(
+                vector_meta.get("payload_root"), "vector_meta.payload_root"
+            )
+            chain_update_root = _runtime_hash32(
+                record.get("update_root"), "update_root"
+            )
+            masked_payload_hash = _runtime_hash32(
+                record.get("masked_payload_hash"), "masked_payload_hash"
+            )
+            if chain_root != bytes(request.payload_root):
+                raise ValueError("payload_root differs from the on-chain commitment")
+            if chain_update_root != bytes(request.commitment_ref):
+                raise ValueError("commitment_ref differs from on-chain update_root")
+            if int(vector_meta.get("chunk_count", 0)) != int(request.total_chunks):
+                raise ValueError("total_chunks differs from the on-chain commitment")
+            if int(vector_meta.get("vector_len", 0)) != int(request.vector_length):
+                raise ValueError("vector_length differs from the on-chain commitment")
+        except (TypeError, ValueError, KeyError) as exc:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+        return masked_payload_hash
+
     # === S6b enforced exclusion ============================================
 
     def set_round_exclusion(
@@ -819,6 +998,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         scope: int,
         index: int,
         payload_hash: bytes,
+        payload_root: bytes | None = None,
+        protocol_version: int | None = None,
+        receipt_shard_index: int | None = None,
     ) -> dict[str, Any]:
         """Receipt response fields for one accepted submission (empty when
         no signing key is configured or the worker registered no chain
@@ -827,39 +1009,62 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         pubkey = bytes(worker_record.chain_pubkey or b"")
         if signer is None or len(pubkey) != 32:
             return {}
-        from .receipts import receipt_digest
+        from .receipts import receipt_digest, receipt_digest_v3
 
         # Per-shard rounds (phase 5): a shard-partitioned data plane binds
         # each worker's receipts to ITS shard's chain round; a task-scoped
         # data plane stays on the legacy shard-0 round for everyone.
         shard_index = (
-            self._expected_shard_for(worker_record) if self._shard_partitioned() else 0
+            int(receipt_shard_index)
+            if receipt_shard_index is not None
+            else (
+                self._expected_shard_for(worker_record)
+                if self._shard_partitioned()
+                else 0
+            )
         )
         round_id, attempt = self._receipt_context.get(
             (int(task_id), int(shard_index)), (0, 0)
         )
-        digest = receipt_digest(
-            pubkey,
-            int(task_id),
-            round_id,
-            attempt,
-            scope,
-            index,
-            bytes(payload_hash),
-            shard_index=int(shard_index),
-        )
+        if payload_root is not None or protocol_version is not None:
+            if payload_root is None or protocol_version is None:
+                return {}
+            digest = receipt_digest_v3(
+                int(protocol_version),
+                pubkey,
+                int(task_id),
+                int(shard_index),
+                round_id,
+                attempt,
+                scope,
+                bytes(payload_root),
+                int(index),
+                bytes(payload_hash),
+            )
+        else:
+            digest = receipt_digest(
+                pubkey,
+                int(task_id),
+                round_id,
+                attempt,
+                scope,
+                index,
+                bytes(payload_hash),
+                shard_index=int(shard_index),
+            )
         try:
             signature = bytes(signer.sign(digest))
             signer_pub = bytes(signer.public_key)
         except Exception:  # pragma: no cover - defensive: never fail a submit
             return {}
-        return {
+        fields = {
             "receipt_signature": signature,
             "receipt_signer": signer_pub,
             "receipt_round_id": round_id,
             "receipt_attempt": attempt,
             "receipt_shard_index": int(shard_index),
         }
+        return fields
 
     def chunk_receipts_for(
         self, *, worker_id: str, task_id: int, epoch: int
@@ -891,6 +1096,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     scope=0,  # receipts.SCOPE_CHUNK
                     index=int(index),
                     payload_hash=payload_hash,
+                    payload_root=bytes(worker_chunks[index]["payload_root"]),
+                    protocol_version=int(worker_chunks[index]["protocol_version"]),
+                    receipt_shard_index=int(worker_chunks[index]["shard_index"]),
                 )
                 if not fields:
                     return []
@@ -898,10 +1106,32 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     {
                         "chunk_index": int(index),
                         "payload_hash": payload_hash,
+                        "payload_root": bytes(worker_chunks[index]["payload_root"]),
+                        "protocol_version": int(
+                            worker_chunks[index]["protocol_version"]
+                        ),
                         **fields,
                     }
                 )
             return receipts
+
+    def chunk_upload_progress(
+        self, *, worker_id: str, task_id: int, epoch: int
+    ) -> tuple[bytes, int, bytes]:
+        """Root, protocol version and verified bitmap for resume responses."""
+
+        with self._lock:
+            worker_chunks = self._chunks_by_round.get(
+                (int(task_id), int(epoch)), {}
+            ).get(worker_id, {})
+            if not worker_chunks:
+                return b"", 0, b""
+            sample = next(iter(worker_chunks.values()))
+            return (
+                bytes(sample["payload_root"]),
+                int(sample["protocol_version"]),
+                _verified_chunks_bitmap(worker_chunks),
+            )
 
     def Register(self, request, context):  # noqa: N802
         self._authorize(context)
@@ -1229,6 +1459,32 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
         _validate_uint_range(request.shard_index, "shard_index", 0, 2**16 - 1, context)
         _validate_uint_range(request.chunk_index, "chunk_index", 0, 2**32 - 1, context)
+        _validate_uint_range(
+            request.total_chunks,
+            "total_chunks",
+            1,
+            self._max_chunks_per_worker,
+            context,
+        )
+        _validate_uint_range(
+            request.vector_length,
+            "vector_length",
+            1,
+            MAX_VECTOR_LENGTH,
+            context,
+        )
+        if int(request.chunk_index) >= int(request.total_chunks):
+            context.abort(
+                grpc.StatusCode.OUT_OF_RANGE,
+                f"chunk_index {int(request.chunk_index)} must be below "
+                f"total_chunks {int(request.total_chunks)}",
+            )
+        if int(request.protocol_version) != PAYLOAD_PROTOCOL_VERSION:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"payload protocol version {int(request.protocol_version)} is unsupported; "
+                f"expected {PAYLOAD_PROTOCOL_VERSION}",
+            )
         if not request.masked_chunk:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "masked_chunk is required")
         if len(request.masked_chunk) > self._max_chunk_bytes:
@@ -1238,14 +1494,69 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             )
         if len(request.payload_hash) != 32:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "payload_hash must be 32 bytes")
-        if not request.commitment_ref or len(request.commitment_ref) > 128:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "commitment_ref length is invalid")
+        actual_chunk_hash = hashlib.sha256(bytes(request.masked_chunk)).digest()
+        if not hmac.compare_digest(actual_chunk_hash, bytes(request.payload_hash)):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "payload_hash does not match masked_chunk bytes",
+            )
+        if len(request.commitment_ref) != 32:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "commitment_ref must be the 32-byte on-chain update_root",
+            )
+        if len(request.payload_root) != 32 or not any(request.payload_root):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "payload_root must be a non-zero 32-byte hash",
+            )
+        if len(request.payload_proof) > 32 or any(
+            len(sibling) != 32 for sibling in request.payload_proof
+        ):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "payload_proof must contain only 32-byte siblings",
+            )
+
+        if not verify_payload_chunk(
+            root=bytes(request.payload_root),
+            chunk=bytes(request.masked_chunk),
+            proof=[bytes(sibling) for sibling in request.payload_proof],
+            protocol_version=int(request.protocol_version),
+            task_id=int(request.task_id),
+            epoch=int(request.epoch),
+            shard_index=int(request.shard_index),
+            vector_len=int(request.vector_length),
+            total_chunks=int(request.total_chunks),
+            chunk_index=int(request.chunk_index),
+        ):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "masked chunk failed payload Merkle proof verification",
+            )
 
         key = (int(request.task_id), int(request.epoch))
+        cohort_key = (
+            int(request.task_id),
+            int(request.epoch),
+            int(request.shard_index),
+        )
+        binding_key = (
+            int(request.task_id),
+            int(request.epoch),
+            int(request.shard_index),
+            str(request.worker_id),
+        )
+        stream_hashes: dict[str, bytes] = {}
         with self._lock:
             self._prepare_epoch_locked(request.epoch, context)
             if key in self._v2_round_results:
-                return worker_pb2.GradientChunkResponse(accepted=True, chunks_received=0)
+                return worker_pb2.GradientChunkResponse(
+                    accepted=True,
+                    chunks_received=0,
+                    payload_root=bytes(request.payload_root),
+                    protocol_version=int(request.protocol_version),
+                )
             workers = self._workers_by_epoch.get(request.epoch, {})
             worker_record = workers.get(request.worker_id)
             if worker_record is None:
@@ -1256,27 +1567,26 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"chunk shard_index mismatch: expected {expected_shard}",
                 )
-
-            total_chunks = int(request.total_chunks)
-            vector_length = int(request.vector_length)
-            if total_chunks:
-                _validate_uint_range(
-                    total_chunks, "total_chunks", 1, self._max_chunks_per_worker, context
-                )
-                if int(request.chunk_index) >= total_chunks:
-                    context.abort(
-                        grpc.StatusCode.OUT_OF_RANGE,
-                        f"chunk_index {int(request.chunk_index)} is out of order: "
-                        f"total_chunks is {total_chunks}",
-                    )
-            elif int(request.chunk_index) >= self._max_chunks_per_worker:
+            cohort = self._prepared_vector_cohorts.get(cohort_key)
+            if cohort is None:
                 context.abort(
-                    grpc.StatusCode.OUT_OF_RANGE,
-                    f"chunk_index exceeds the {self._max_chunks_per_worker}-chunk "
-                    "per-worker limit",
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "PrepareVectorUpload must freeze the masking cohort before upload",
                 )
-            if vector_length:
-                _validate_uint_range(vector_length, "vector_length", 1, MAX_VECTOR_LENGTH, context)
+            if request.worker_id not in cohort["workers"]:
+                context.abort(
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "worker is not in the frozen vector masking cohort",
+                )
+            if (
+                int(cohort["protocol_version"]) != int(request.protocol_version)
+                or int(cohort["vector_length"]) != int(request.vector_length)
+                or int(cohort["total_chunks"]) != int(request.total_chunks)
+            ):
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "chunk dimensions/protocol differ from the prepared cohort",
+                )
 
             survivors = self._v2_survivors_by_round.get(key)
             if survivors is not None and request.worker_id not in survivors:
@@ -1285,7 +1595,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     "round survivor set is frozen; worker was dropped from this round",
                 )
 
-            stream_hashes: dict[str, bytes] = {}
             if request.unmask_stream_hashes:
                 if int(request.chunk_index) != 0:
                     context.abort(
@@ -1301,10 +1610,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                             grpc.StatusCode.INVALID_ARGUMENT,
                             "unmask stream hash cannot target the submitting worker",
                         )
-                    if peer_id not in workers:
+                    if peer_id not in cohort["workers"]:
                         context.abort(
                             grpc.StatusCode.INVALID_ARGUMENT,
-                            f"unmask stream hash targets unknown peer: {peer_id}",
+                            f"unmask stream hash targets a peer outside the frozen cohort: {peer_id}",
                         )
                     if len(digest) != 32:
                         context.abort(
@@ -1312,14 +1621,68 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                             "unmask stream hashes must be 32 bytes",
                         )
                     stream_hashes[peer_id] = bytes(digest)
+            expected_stream_peers = set(cohort["workers"]) - {request.worker_id}
+            if int(request.chunk_index) == 0 and set(stream_hashes) != expected_stream_peers:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "chunk 0 unmask_stream_hashes must exactly match the frozen peers",
+                )
 
+            chain_identity = bytes(worker_record.chain_pubkey or b"")
+            if not chain_identity:
+                chain_identity = request.worker_id.encode("ascii")
+            cached_record = self._verified_payload_bindings.get(binding_key)
+
+        chain_record = cached_record
+        if chain_record is None:
+            chain_record = self._resolve_chain_payload_commitment(
+                task_id=int(request.task_id),
+                worker_identity=chain_identity,
+                epoch=int(request.epoch),
+                shard_index=int(request.shard_index),
+                context=context,
+            )
+        expected_masked_payload_hash: bytes | None = None
+        if chain_record is not None:
+            expected_masked_payload_hash = self._validate_chain_payload_binding(
+                request, chain_record, context
+            )
+
+        with self._lock:
+            # Re-check the immutable preparation after the lock-free chain RPC.
+            cohort = self._prepared_vector_cohorts.get(cohort_key)
+            if cohort is None or request.worker_id not in cohort["workers"]:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "prepared vector cohort expired during commitment lookup",
+                )
+            if chain_record is not None:
+                previous_binding = self._verified_payload_bindings.setdefault(
+                    binding_key, chain_record
+                )
+                # A finalized runtime record is immutable for this uniqueness
+                # key. A changed resolver answer is equivocation/malformed RPC.
+                if previous_binding != chain_record:
+                    context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        "chain resolver returned inconsistent commitment data",
+                    )
+
+            total_chunks = int(request.total_chunks)
+            vector_length = int(request.vector_length)
             worker_chunks = self._chunks_by_round.setdefault(key, {}).setdefault(request.worker_id, {})
             if worker_chunks:
                 sample = next(iter(worker_chunks.values()))
-                if total_chunks != sample["total_chunks"] or vector_length != sample["vector_length"]:
+                if (
+                    total_chunks != sample["total_chunks"]
+                    or vector_length != sample["vector_length"]
+                    or bytes(request.payload_root) != sample["payload_root"]
+                    or int(request.protocol_version) != sample["protocol_version"]
+                    or bytes(request.commitment_ref) != sample["commitment_ref"]
+                ):
                     context.abort(
                         grpc.StatusCode.INVALID_ARGUMENT,
-                        "total_chunks/vector_length must be consistent across chunks",
+                        "root/context must be consistent across all worker chunks",
                     )
             if (
                 int(request.chunk_index) not in worker_chunks
@@ -1343,22 +1706,68 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 "total_chunks": total_chunks,
                 "vector_length": vector_length,
                 "unmask_stream_hashes": stream_hashes,
+                "payload_root": bytes(request.payload_root),
+                "payload_proof": tuple(bytes(item) for item in request.payload_proof),
+                "protocol_version": int(request.protocol_version),
+                "expected_masked_payload_hash": expected_masked_payload_hash,
             }
+            if existing is not None:
+                if existing == chunk_record:
+                    receipt = self._receipt_fields(
+                        worker_record=worker_record,
+                        task_id=int(request.task_id),
+                        scope=0,  # receipts.SCOPE_CHUNK
+                        index=int(request.chunk_index),
+                        payload_hash=bytes(request.payload_hash),
+                        payload_root=bytes(request.payload_root),
+                        protocol_version=int(request.protocol_version),
+                        receipt_shard_index=int(request.shard_index),
+                    )
+                    return worker_pb2.GradientChunkResponse(
+                        accepted=True,
+                        chunks_received=len(worker_chunks),
+                        payload_root=bytes(request.payload_root),
+                        protocol_version=int(request.protocol_version),
+                        **receipt,
+                    )
+                context.abort(grpc.StatusCode.ALREADY_EXISTS, "chunk already submitted")
+
+            candidate_chunks = dict(worker_chunks)
+            candidate_chunks[int(request.chunk_index)] = chunk_record
+            if self._worker_chunks_complete(candidate_chunks):
+                if expected_masked_payload_hash is None and self._require_payload_commitment:
+                    context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        "authoritative masked payload hash is unavailable",
+                    )
+                if expected_masked_payload_hash is not None:
+                    full_payload_hash = hashlib.sha256(
+                        b"".join(
+                            bytes(candidate_chunks[index]["masked_chunk"])
+                            for index in range(total_chunks)
+                        )
+                    ).digest()
+                    if not hmac.compare_digest(
+                        full_payload_hash, expected_masked_payload_hash
+                    ):
+                        context.abort(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            "concatenated masked payload differs from the on-chain hash",
+                        )
+            # Sign only after every chunk-, manifest-, cohort-, chain-, and
+            # complete-payload check has succeeded.  In particular, a final
+            # chunk that exposes a whole-payload mismatch must never acquire
+            # an omission-challenge receipt.
             receipt = self._receipt_fields(
                 worker_record=worker_record,
                 task_id=int(request.task_id),
                 scope=0,  # receipts.SCOPE_CHUNK
                 index=int(request.chunk_index),
                 payload_hash=bytes(request.payload_hash),
+                payload_root=bytes(request.payload_root),
+                protocol_version=int(request.protocol_version),
+                receipt_shard_index=int(request.shard_index),
             )
-            if existing is not None:
-                if existing == chunk_record:
-                    return worker_pb2.GradientChunkResponse(
-                        accepted=True,
-                        chunks_received=len(worker_chunks),
-                        **receipt,
-                    )
-                context.abort(grpc.StatusCode.ALREADY_EXISTS, "chunk already submitted")
             worker_chunks[int(request.chunk_index)] = chunk_record
             chunk_throughput_bps = self._observe_chunk_bytes_locked(
                 len(request.masked_chunk)
@@ -1374,6 +1783,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         return worker_pb2.GradientChunkResponse(
             accepted=True,
             chunks_received=chunks_received,
+            payload_root=bytes(request.payload_root),
+            protocol_version=int(request.protocol_version),
             **receipt,
         )
 
@@ -1401,29 +1812,174 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             return False
         return len(worker_chunks) == total and set(worker_chunks) == set(range(total))
 
+    def _prepared_round_cohorts_locked(
+        self,
+        key: tuple[int, int],
+        *,
+        active_workers: set[str] | None = None,
+    ) -> dict[int, set[str]]:
+        """Return the immutable Prepare cohorts for one task round.
+
+        ``_workers_by_epoch`` is a process-wide registration cache, not a
+        masking transcript. It may contain workers assigned to another shard
+        (or another task) that never exchanged a DH key with this worker. Once
+        ``PrepareVectorUpload`` succeeds, its ``(task, epoch, shard)`` entry is
+        the only authoritative peer set for every later dropout decision.
+
+        ``active_workers`` limits the result to cohorts that have actually
+        entered this data-plane round. An idle sibling shard therefore cannot
+        block the shard whose chunks are already flowing.
+        """
+
+        task_id, epoch = (int(key[0]), int(key[1]))
+        cohorts: dict[int, set[str]] = {}
+        for (entry_task, entry_epoch, shard), entry in sorted(
+            self._prepared_vector_cohorts.items()
+        ):
+            if entry_task != task_id or entry_epoch != epoch:
+                continue
+            cohort = set(entry["workers"])
+            if active_workers is not None and not cohort.intersection(active_workers):
+                continue
+            cohorts[int(shard)] = cohort
+        return cohorts
+
+    def _masking_groups_locked(
+        self,
+        key: tuple[int, int],
+        participants: set[str],
+        *,
+        workers: dict[str, RegisteredWorker] | None = None,
+    ) -> dict[int, set[str]]:
+        """Resolve the exact masking groups for entered participants.
+
+        V4 rounds always take this from Prepare. The final branch only keeps
+        hand-built legacy/unit-test state usable; production chunk admission
+        requires Prepare and therefore never falls back to an epoch peer set.
+        """
+
+        participants = set(participants)
+        prepared = self._prepared_round_cohorts_locked(key)
+        if prepared:
+            return {
+                shard: cohort
+                for shard, cohort in prepared.items()
+                if cohort.intersection(participants)
+            }
+
+        if not participants:
+            return {}
+        if self._shard_partitioned() and workers:
+            groups: dict[int, set[str]] = {}
+            for worker_id in participants:
+                record = workers.get(worker_id)
+                shard = self._expected_shard_for(record) if record is not None else 0
+                groups.setdefault(int(shard), set()).add(worker_id)
+            return groups
+        return {0: participants}
+
+    def _masking_group_for_worker_locked(
+        self,
+        key: tuple[int, int],
+        worker_id: str,
+    ) -> set[str] | None:
+        """Return one worker's unique frozen Prepare cohort, if present."""
+
+        matches = [
+            cohort
+            for cohort in self._prepared_round_cohorts_locked(key).values()
+            if worker_id in cohort
+        ]
+        if len(matches) != 1:
+            return None
+        return set(matches[0])
+
+    def _survivors_with_cohort_quorum_locked(
+        self,
+        key: tuple[int, int],
+        survivors: set[str],
+        participants: set[str],
+        *,
+        workers: dict[str, RegisteredWorker] | None = None,
+    ) -> tuple[set[str], bool]:
+        """Keep only masking cohorts that independently retain quorum.
+
+        A two-worker survivor set is quorum for its frozen three-worker shard,
+        even if unrelated workers registered in other shards. Conversely, a
+        below-quorum shard cannot borrow workers from another shard to pass.
+        The whole cohort is omitted when unrecoverable because its masks are
+        independent of every healthy cohort's masks.
+        """
+
+        survivors = set(survivors)
+        participants = set(participants)
+        prepared = self._prepared_round_cohorts_locked(key)
+        if not prepared:
+            # Compatibility for hand-built pre-Prepare state in unit tests.
+            total = len(workers or {})
+            below = (
+                survivors != participants
+                and len(survivors) < _minimum_survivors(total)
+            )
+            return survivors, below
+
+        groups = self._masking_groups_locked(key, participants, workers=workers)
+        mapped = set().union(*groups.values()) if groups else set()
+        if participants - mapped:
+            # An admitted V4 participant without a unique Prepare cohort is an
+            # internal/infrastructure inconsistency. Fail closed without
+            # attributing worker failure.
+            return set(), True
+
+        eligible: set[str] = set()
+        below = False
+        for cohort in groups.values():
+            cohort_survivors = survivors.intersection(cohort)
+            if len(cohort_survivors) < _minimum_survivors(len(cohort)):
+                below = True
+                continue
+            eligible.update(cohort_survivors)
+        return eligible, below
+
     def _maybe_fix_round_seed_locked(self, key: tuple[int, int]) -> None:
         """Fix the delayed shared sketch seed and freeze the survivor set.
 
-        The seed fixes when every registered worker's masked vector is fully
-        uploaded, or — if a round deadline is configured — when the deadline
-        (measured from the round's first chunk) passes with at least a
-        two-thirds survivor quorum. Workers cannot learn the seed (and hence
-        which coordinates will be opened) before their masked submission is
-        complete, which is what makes the sketch audit non-adaptive."""
+        The seed fixes when every worker in each active frozen Prepare cohort
+        is fully uploaded, or — if a round deadline is configured — when the
+        deadline (measured from the round's first chunk) passes with at least
+        a two-thirds survivor quorum in each included cohort. Workers cannot
+        learn the seed (and hence which coordinates will be opened) before
+        their masked submission is complete, which is what makes the sketch
+        audit non-adaptive."""
         if key in self._v2_round_results or key in self._round_seed_by_round:
             return
         _, epoch = key
-        workers = self._workers_by_epoch.get(epoch, {})
         chunks = self._chunks_by_round.get(key, {})
-        if not workers:
+        active_workers = set(chunks)
+        cohorts = self._prepared_round_cohorts_locked(
+            key, active_workers=active_workers
+        )
+        if not cohorts:
+            return
+        round_worker_ids = set().union(*cohorts.values())
+        epoch_workers = self._workers_by_epoch.get(epoch, {})
+        workers = {
+            worker_id: epoch_workers[worker_id]
+            for worker_id in round_worker_ids
+            if worker_id in epoch_workers
+        }
+        if set(workers) != round_worker_ids:
+            # Prepare membership without its registration record is unknown
+            # infrastructure state, never a worker failure. Keep the round
+            # pending rather than guessing a peer set.
             return
         complete = {
             worker_id
-            for worker_id in workers
+            for worker_id in round_worker_ids
             if self._worker_chunks_complete(chunks.get(worker_id, {}))
         }
         started = self._v2_first_chunk_at.get(key)
-        timed_out = complete != set(workers)
+        timed_out = complete != round_worker_ids
         if timed_out:
             deadline = self._v2_round_deadline_seconds
             if started is None:
@@ -1463,10 +2019,16 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 self._ops_report.increment("exclusion_verdict_missing")
                 excluded = set()
         complete = complete - excluded
-        survivors = self._demote_unrecoverable_survivors_locked(
-            key, complete, set(workers) - complete, workers=workers
+        candidate_survivors = self._demote_unrecoverable_survivors_locked(
+            key, complete, round_worker_ids - complete, workers=workers
         )
-        if survivors != set(workers) and len(survivors) < _minimum_survivors(len(workers)):
+        survivors, below_quorum = self._survivors_with_cohort_quorum_locked(
+            key,
+            candidate_survivors,
+            round_worker_ids,
+            workers=workers,
+        )
+        if below_quorum and not survivors:
             # Below the dropout threshold nothing can be recovered; keep
             # waiting for stragglers rather than fixing a doomed round.
             #
@@ -1491,7 +2053,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if excluded:
             self._ops_report.increment("workers_excluded", len(excluded))
         self._v2_survivors_by_round[key] = survivors
-        self._v2_dropped_by_round[key] = set(workers) - survivors
+        self._v2_dropped_by_round[key] = round_worker_ids - survivors
         self._round_seed_by_round[key] = os.urandom(32)
         self._v2_seed_fixed_at[key] = time.monotonic()
         if timed_out:
@@ -1625,31 +2187,31 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         peer cannot prove its later reveal, so its own vector is unusable too;
         demoting it may in turn strand other survivors — iterate to fixpoint.
 
-        Masking is SHARD-GROUP scoped when the data plane is partitioned
-        (`_group_peers_locked` / `ShareKey` only ever pair same-group peers),
-        so a survivor is only expected to hold hashes for dropped peers in
-        ITS OWN group. Comparing against the full cross-group dropped set
-        demoted every survivor of every other group — one straggler in one
-        group emptied the survivor set and stalled the whole round.
+        Masking peers come from the immutable Prepare cohort, independent of
+        the legacy ``FLCHAIN_SHARD_RANGES`` fold flag. A survivor is expected
+        to hold hashes only for dropped peers in that exact cohort.
         """
         hashes = self._v2_stream_hashes_by_round.get(key, {})
         survivors = set(survivors)
         dropped = set(dropped)
-        group_of: dict[str, int] = {}
-        if self._shard_partitioned() and workers:
-            for worker_id, record in workers.items():
-                group_of[worker_id] = int(self._expected_shard_for(record) or 0)
+        participants = survivors | dropped
+        groups = self._masking_groups_locked(key, participants, workers=workers)
+        group_by_worker = {
+            worker_id: cohort
+            for cohort in groups.values()
+            for worker_id in cohort
+        }
+        if self._prepared_round_cohorts_locked(key) and any(
+            worker_id not in group_by_worker for worker_id in participants
+        ):
+            return set()
         changed = True
         while changed:
             changed = False
             for worker_id in sorted(survivors):
                 own = hashes.get(worker_id, {})
-                group = group_of.get(worker_id, 0)
-                relevant = [
-                    peer_id
-                    for peer_id in dropped
-                    if group_of.get(peer_id, 0) == group
-                ]
+                cohort = group_by_worker.get(worker_id, participants)
+                relevant = dropped.intersection(cohort)
                 if any(peer_id not in own for peer_id in relevant):
                     survivors.discard(worker_id)
                     dropped.add(worker_id)
@@ -1668,18 +2230,33 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if deadline is None or fixed_at is None or not survivors:
             return
         openings = self._sketch_openings_by_round.get(key, {})
-        non_openers = {worker_id for worker_id in survivors if worker_id not in openings}
+        non_openers = {
+            worker_id for worker_id in survivors if worker_id not in openings
+        }
         if not non_openers or time.monotonic() - fixed_at < deadline:
             return
-        remaining = self._demote_unrecoverable_survivors_locked(
+        previous_dropped = set(self._v2_dropped_by_round.get(key, set()))
+        participants = set(survivors) | previous_dropped
+        candidate_remaining = self._demote_unrecoverable_survivors_locked(
             key,
             survivors - non_openers,
-            self._v2_dropped_by_round.get(key, set()) | non_openers,
+            previous_dropped | non_openers,
             workers=self._workers_by_epoch.get(key[1], {}),
         )
         _, epoch = key
-        workers = self._workers_by_epoch.get(epoch, {})
-        if len(remaining) < _minimum_survivors(len(workers)):
+        epoch_workers = self._workers_by_epoch.get(epoch, {})
+        workers = {
+            worker_id: epoch_workers[worker_id]
+            for worker_id in participants
+            if worker_id in epoch_workers
+        }
+        remaining, below_quorum = self._survivors_with_cohort_quorum_locked(
+            key,
+            candidate_remaining,
+            participants,
+            workers=workers,
+        )
+        if below_quorum and not remaining:
             if (
                 self._v2_round_abort_seconds > 0
                 and time.monotonic() - fixed_at >= self._v2_round_abort_seconds
@@ -1687,9 +2264,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 self._abandon_round_locked(key, epoch, workers)
                 self._ops_report.increment("rounds_abandoned_below_quorum")
             return
-        previous_dropped = set(self._v2_dropped_by_round.get(key, set()))
         self._v2_survivors_by_round[key] = remaining
-        self._v2_dropped_by_round[key] = previous_dropped | (survivors - remaining)
+        self._v2_dropped_by_round[key] = participants - remaining
         # New dropouts after survivors already opened: restart the reveal
         # window so they have time to submit the extra unmask streams
         # (Codex P1).
@@ -1775,7 +2351,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._liveness_thread = None
 
     def _missing_unmask_revealers_locked(self, key: tuple[int, int]) -> set[str]:
-        """Survivors that still owe a same-group unmask reveal."""
+        """Survivors that still owe a frozen-cohort unmask reveal."""
         _, epoch = key
         workers_by_epoch = self._workers_by_epoch.get(epoch, {})
         survivors = self._v2_survivors_by_round.get(key) or set()
@@ -1783,19 +2359,22 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         reveals = self._v2_unmask_streams_by_round.get(key, {})
         if not survivors or not dropped:
             return set()
-        group_of: dict[str, int] = {}
-        if self._shard_partitioned():
-            group_of = {
-                worker_id: self._expected_shard_for(workers_by_epoch[worker_id])
-                for worker_id in survivors | dropped
-                if worker_id in workers_by_epoch
-            }
+        participants = set(survivors) | set(dropped)
+        groups = self._masking_groups_locked(
+            key, participants, workers=workers_by_epoch
+        )
+        group_by_worker = {
+            worker_id: cohort
+            for cohort in groups.values()
+            for worker_id in cohort
+        }
         missing: set[str] = set()
         for survivor in survivors:
-            own_group = group_of.get(survivor, 0)
-            for dropped_id in dropped:
-                if group_of and group_of.get(dropped_id, 0) != own_group:
-                    continue
+            cohort = group_by_worker.get(survivor)
+            if cohort is None and self._prepared_round_cohorts_locked(key):
+                missing.add(survivor)
+                continue
+            for dropped_id in dropped.intersection(cohort or participants):
                 if (survivor, dropped_id) not in reveals:
                     missing.add(survivor)
                     break
@@ -1818,11 +2397,23 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         survivors = self._v2_survivors_by_round.get(key) or set()
         dropped = self._v2_dropped_by_round.get(key, set())
         _, epoch = key
-        workers = self._workers_by_epoch.get(epoch, {})
-        remaining = self._demote_unrecoverable_survivors_locked(
+        participants = set(survivors) | set(dropped)
+        epoch_workers = self._workers_by_epoch.get(epoch, {})
+        workers = {
+            worker_id: epoch_workers[worker_id]
+            for worker_id in participants
+            if worker_id in epoch_workers
+        }
+        candidate_remaining = self._demote_unrecoverable_survivors_locked(
             key, survivors - missing, dropped | missing, workers=workers
         )
-        if len(remaining) < _minimum_survivors(len(workers)):
+        remaining, below_quorum = self._survivors_with_cohort_quorum_locked(
+            key,
+            candidate_remaining,
+            participants,
+            workers=workers,
+        )
+        if below_quorum and not remaining:
             self._abandon_round_locked(key, epoch, workers)
             self._ops_report.increment("rounds_abandoned_below_quorum")
             return
@@ -1841,13 +2432,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         survivor's opening is in, and every required survivor × dropped
         mask-stream reveal has been verified.
 
-        Masking is SHARD-GROUP scoped when the data plane is partitioned
-        (`_group_peers_locked` only ever pairs same-group peers), so a
-        survivor is only expected to hold reveals for dropped peers in ITS OWN
-        group. Requiring every cross-group pair here (as the aggregation step
-        does) lets a round finalize — the per-group aggregation in
-        ``_finalize_v2_round_from_snapshot`` skips cross-group pairs, so the
-        gate must match it.
+        Masking is scoped by the frozen Prepare cohort, so a survivor is only
+        expected to hold reveals for dropped peers in that exact cohort. The
+        gate and lock-free aggregation snapshot share the same group mapping.
 
         Only the lightweight gate + snapshot collection run under
         ``self._lock``; the heavy aggregation runs lock-free via
@@ -1861,7 +2448,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         workers_by_epoch = self._workers_by_epoch.get(epoch, {})
         survivors = self._v2_survivors_by_round.get(key)
         if survivors is None:
-            survivors = set(workers_by_epoch)
+            return
         if not survivors:
             return
         openings = self._sketch_openings_by_round.get(key, {})
@@ -1869,24 +2456,24 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             return
         dropped = self._v2_dropped_by_round.get(key, set())
         reveals = self._v2_unmask_streams_by_round.get(key, {})
-        if self._shard_partitioned():
-            group_of = {
-                worker_id: self._expected_shard_for(workers_by_epoch[worker_id])
-                for worker_id in survivors | dropped
-                if worker_id in workers_by_epoch
-            }
-            for survivor in survivors:
-                own_group = group_of.get(survivor, 0)
-                for dropped_id in dropped:
-                    if group_of.get(dropped_id, 0) != own_group:
-                        continue  # never masked across groups: no reveal expected
-                    if (survivor, dropped_id) not in reveals:
-                        return
-        else:
-            for survivor in survivors:
-                for dropped_id in dropped:
-                    if (survivor, dropped_id) not in reveals:
-                        return
+        participants = set(survivors) | set(dropped)
+        groups = self._masking_groups_locked(
+            key, participants, workers=workers_by_epoch
+        )
+        group_of = {
+            worker_id: shard
+            for shard, cohort in groups.items()
+            for worker_id in cohort
+        }
+        if participants - set(group_of):
+            return
+        for survivor in survivors:
+            own_group = group_of[survivor]
+            for dropped_id in dropped:
+                if group_of[dropped_id] != own_group:
+                    continue  # never masked across frozen cohorts
+                if (survivor, dropped_id) not in reveals:
+                    return
         # Snapshot the round state for lock-free aggregation. The round is
         # complete at this point (all chunks in, all openings in, all reveals
         # in), so no further writes to these collections can occur.
@@ -1897,7 +2484,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             "reveals": reveals,
             "chunks_by_worker": self._chunks_by_round.get(key, {}),
             "openings": openings,
-            "workers_by_epoch": workers_by_epoch,
+            "masking_group_by_worker": group_of,
         }
 
     def _run_pending_finalize(self, key: tuple[int, int], context) -> None:
@@ -1947,11 +2534,22 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._run_ticked_finalizes(pending)
         with self._lock:
             seed = self._round_seed_by_round.get(key)
+            result = None
             if seed is None:
                 result = self._v2_round_results.get(key)
                 if result is not None:
                     seed = result.get("round_seed")
-            dropped = sorted(self._v2_dropped_by_round.get(key, set()))
+            cohort = self._masking_group_for_worker_locked(key, request.worker_id)
+            live_dropped = self._v2_dropped_by_round.get(key, set())
+            live_survivors = self._v2_survivors_by_round.get(key, set())
+            if not live_survivors and result is not None and not result.get("abandoned"):
+                live_dropped = set(result.get("dropped", []))
+                live_survivors = set(result.get("survivors", []))
+            if cohort is None or request.worker_id not in live_survivors:
+                seed = None
+                dropped = []
+            else:
+                dropped = sorted(live_dropped.intersection(cohort))
         if seed is None:
             return worker_pb2.SketchSeedResponse(ready=False)
         return worker_pb2.SketchSeedResponse(
@@ -1987,6 +2585,17 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 context.abort(
                     grpc.StatusCode.FAILED_PRECONDITION,
                     "only survivors may reveal dropout mask streams",
+                )
+            cohort = self._masking_group_for_worker_locked(key, request.worker_id)
+            if cohort is None:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "worker has no unique frozen Prepare cohort for this round",
+                )
+            if request.dropped_worker_id not in cohort:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "dropped peer is outside the worker's frozen Prepare cohort",
                 )
             dropped = self._v2_dropped_by_round.get(key, set())
             if request.dropped_worker_id not in dropped:
@@ -2175,7 +2784,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         reveals = snapshot["reveals"]
         chunks_by_worker = snapshot["chunks_by_worker"]
         openings = snapshot["openings"]
-        workers_by_epoch = snapshot["workers_by_epoch"]
+        group_of = snapshot["masking_group_by_worker"]
 
         # LOW-16: the quantization bits and per-coordinate byte width are a
         # cross-end contract (worker quantizes with 1<<bits, aggregator
@@ -2229,34 +2838,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # the hash it precommitted with chunk 0) before reducing. The whole
         # step runs on uint64 residues (numpy when available) — this is the
         # streaming path that keeps ~10M-coordinate rounds practical.
-        # Per-shard masking groups (phase 2): masks cancel WITHIN a shard
-        # group, so unmasking runs per group; workers never masked (and never
-        # reveal) across groups. Legacy single-group rounds keep one group.
-        if self._shard_partitioned():
-            # HIGH-2: group membership comes from the worker's REGISTERED
-            # shard, not its chunk payload — a worker that dropped before
-            # uploading any chunk has no chunk record, and defaulting it to
-            # group 0 left its masks uncancelled (and the sketch audit
-            # permanently failed) whenever it was registered to a different
-            # shard. Fall back to the chunk payload only when the worker
-            # record is unavailable (tests / restarted epochs).
-            group_of: dict[str, int] = {}
-            for worker_id in sorted(survivors) + sorted(dropped):
-                record = workers_by_epoch.get(worker_id)
-                if record is not None:
-                    group_of[worker_id] = self._expected_shard_for(record)
-                elif chunks_by_worker.get(worker_id):
-                    group_of[worker_id] = int(
-                        chunks_by_worker[worker_id][min(chunks_by_worker[worker_id])][
-                            "shard_index"
-                        ]
-                    )
-                else:
-                    group_of[worker_id] = 0
-        else:
-            group_of = {
-                worker_id: 0 for worker_id in sorted(survivors) + sorted(dropped)
-            }
+        # Prepare is the masking transcript: masks cancel WITHIN each frozen
+        # cohort and reveals are consumed only within that same cohort. This
+        # remains true even when the legacy shard-range fold flag is disabled.
         groups: dict[int, list[str]] = {}
         for worker_id in sorted(survivors):
             groups.setdefault(group_of.get(worker_id, 0), []).append(worker_id)
@@ -2512,7 +3096,14 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 # so before the first submission no mask can reference the old
                 # key. After that, replacing the key would silently break mask
                 # cancellation for peers that already submitted.
-                if self._epoch_has_masked_payloads_locked(request.epoch):
+                vector_key_frozen = any(
+                    key[1] == int(request.epoch)
+                    and request.worker_id in entry["workers"]
+                    for key, entry in self._prepared_vector_cohorts.items()
+                )
+                if vector_key_frozen or self._epoch_has_masked_payloads_locked(
+                    request.epoch
+                ):
                     context.abort(grpc.StatusCode.ALREADY_EXISTS, "worker DH key share already registered")
                 print(
                     json.dumps(
@@ -2543,6 +3134,219 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         return worker_pb2.KeyShareResponse(
             accepted=True,
             peer_public_keys=peer_keys,
+        )
+
+    def PrepareVectorUpload(self, request, context):  # noqa: N802
+        """Freeze and return the exact DH cohort before chain commitment.
+
+        A worker must build the Merkle root over the *masked* chunks, which in
+        turn requires an immutable peer-key set.  This RPC is idempotent for
+        the same context and returns ``ready=false`` while authoritative
+        assignees have not registered/shared keys.  Once ready, neither the
+        cohort nor any key/dimension can change for that task round.
+        """
+
+        self._authorize(context)
+        _validate_worker_id(request.worker_id, context)
+        _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
+        _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        _validate_uint_range(request.shard_index, "shard_index", 0, 2**16 - 1, context)
+        _validate_uint_range(request.vector_length, "vector_length", 1, MAX_VECTOR_LENGTH, context)
+        _validate_uint_range(
+            request.total_chunks,
+            "total_chunks",
+            1,
+            self._max_chunks_per_worker,
+            context,
+        )
+        if int(request.protocol_version) != PAYLOAD_PROTOCOL_VERSION:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"payload protocol version {int(request.protocol_version)} is unsupported; "
+                f"expected {PAYLOAD_PROTOCOL_VERSION}",
+            )
+        if self._secure_agg_protocol != "dh":
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "vector secure aggregation requires DH key exchange",
+            )
+        if len(request.dh_public_key) != 32:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "dh_public_key must be exactly 32 bytes",
+            )
+
+        # Scheduler storage is immutable after assignment. Query outside the
+        # service lock so a slow/unavailable node cannot stall all data-plane
+        # RPCs. ``None`` is allowed only for explicit local/in-memory tests.
+        expected_accounts: set[bytes] | None = None
+        reader = self._chain_reader
+        if reader is not None:
+            resolver = getattr(reader, "get_task_shard_workers", None)
+            if not callable(resolver):
+                if self._require_payload_commitment:
+                    context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        "chain reader has no shard-assignment resolver",
+                    )
+            else:
+                try:
+                    resolved = resolver(
+                        int(request.task_id), int(request.shard_index)
+                    )
+                    if resolved is not None:
+                        expected_accounts = {
+                            _account_key(account) for account in resolved
+                        }
+                except Exception as exc:  # noqa: BLE001 - infrastructure failure
+                    context.abort(
+                        grpc.StatusCode.UNAVAILABLE,
+                        f"authoritative shard assignment lookup failed: {str(exc)[:160]}",
+                    )
+        elif self._require_payload_commitment:
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "authoritative chain assignment resolver is unavailable",
+            )
+
+        with self._lock:
+            self._prepare_epoch_locked(request.epoch, context)
+            workers = self._workers_by_epoch.get(int(request.epoch), {})
+            worker_record = workers.get(request.worker_id)
+            if worker_record is None:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "worker is not registered for epoch",
+                )
+            expected_shard = self._expected_shard_for(worker_record)
+            if int(request.shard_index) != int(expected_shard):
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"prepare shard_index mismatch: expected {expected_shard}",
+                )
+
+            keys = self._public_keys_by_epoch.setdefault(int(request.epoch), {})
+            old_key = keys.get(request.worker_id)
+            if old_key is not None and old_key != bytes(request.dh_public_key):
+                if any(
+                    request.worker_id in entry["workers"]
+                    for key, entry in self._prepared_vector_cohorts.items()
+                    if key[1] == int(request.epoch)
+                ):
+                    context.abort(
+                        grpc.StatusCode.ALREADY_EXISTS,
+                        "worker DH key is already frozen by a prepared vector cohort",
+                    )
+            keys[request.worker_id] = bytes(request.dh_public_key)
+
+            group = {
+                worker_id
+                for worker_id, record in workers.items()
+                if self._expected_shard_for(record) == int(request.shard_index)
+            }
+            if expected_accounts is not None:
+                if not expected_accounts:
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        "the chain has no worker assigned to this task shard",
+                    )
+                account_to_workers: dict[bytes, list[str]] = {}
+                for worker_id in group:
+                    identity = bytes(workers[worker_id].chain_pubkey or b"")
+                    if identity:
+                        account_to_workers.setdefault(_account_key(identity), []).append(
+                            worker_id
+                        )
+                requester_identity = bytes(worker_record.chain_pubkey or b"")
+                if not requester_identity or _account_key(requester_identity) not in expected_accounts:
+                    context.abort(
+                        grpc.StatusCode.PERMISSION_DENIED,
+                        "worker registration is not an on-chain assignee for this shard",
+                    )
+                duplicate = [
+                    account
+                    for account, ids in account_to_workers.items()
+                    if account in expected_accounts and len(ids) != 1
+                ]
+                if duplicate:
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "multiple worker_ids registered the same assigned chain identity",
+                    )
+                missing_accounts = expected_accounts - set(account_to_workers)
+                if missing_accounts:
+                    return worker_pb2.VectorPrepareResponse(
+                        ready=False,
+                        message=(
+                            f"waiting for {len(missing_accounts)} assigned worker(s) "
+                            "to register"
+                        ),
+                    )
+                cohort = {
+                    account_to_workers[account][0] for account in expected_accounts
+                }
+            else:
+                cohort = set(group)
+
+            missing_keys = sorted(worker_id for worker_id in cohort if worker_id not in keys)
+            if missing_keys:
+                return worker_pb2.VectorPrepareResponse(
+                    ready=False,
+                    message=f"waiting for {len(missing_keys)} cohort DH key(s)",
+                )
+
+            cohort_hash = _cohort_commitment(
+                protocol_version=int(request.protocol_version),
+                task_id=int(request.task_id),
+                epoch=int(request.epoch),
+                shard_index=int(request.shard_index),
+                vector_length=int(request.vector_length),
+                total_chunks=int(request.total_chunks),
+                workers=cohort,
+                public_keys=keys,
+            )
+            cohort_key = (
+                int(request.task_id),
+                int(request.epoch),
+                int(request.shard_index),
+            )
+            candidate = {
+                "protocol_version": int(request.protocol_version),
+                "vector_length": int(request.vector_length),
+                "total_chunks": int(request.total_chunks),
+                "workers": set(cohort),
+                "public_keys": {
+                    worker_id: bytes(keys[worker_id]) for worker_id in cohort
+                },
+                "cohort_hash": cohort_hash,
+            }
+            existing = self._prepared_vector_cohorts.get(cohort_key)
+            if existing is not None and existing != candidate:
+                context.abort(
+                    grpc.StatusCode.ALREADY_EXISTS,
+                    "vector cohort is already frozen with different context or keys",
+                )
+            legacy_key = (int(request.epoch), int(request.shard_index))
+            legacy_frozen = self._frozen_mask_cohort.get(legacy_key)
+            if legacy_frozen is not None and legacy_frozen != cohort:
+                context.abort(
+                    grpc.StatusCode.ALREADY_EXISTS,
+                    "masking cohort is already frozen for this epoch/shard",
+                )
+            self._prepared_vector_cohorts[cohort_key] = candidate
+            self._frozen_mask_cohort[legacy_key] = set(cohort)
+            self._receipt_context_tasks.add(int(request.task_id))
+            peer_keys = {
+                worker_id: bytes(keys[worker_id])
+                for worker_id in cohort
+                if worker_id != request.worker_id
+            }
+
+        return worker_pb2.VectorPrepareResponse(
+            ready=True,
+            peer_public_keys=peer_keys,
+            cohort_hash=cohort_hash,
+            message="",
         )
 
     def RevealUnmaskShares(self, request, context):  # noqa: N802
@@ -2788,6 +3592,18 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._public_keys_by_epoch.pop(epoch, None)
         for key in [cohort_key for cohort_key in self._frozen_mask_cohort if cohort_key[0] <= cutoff]:
             self._frozen_mask_cohort.pop(key, None)
+        for key in [
+            cohort_key
+            for cohort_key in self._prepared_vector_cohorts
+            if cohort_key[1] <= cutoff
+        ]:
+            self._prepared_vector_cohorts.pop(key, None)
+        for key in [
+            binding_key
+            for binding_key in self._verified_payload_bindings
+            if binding_key[1] <= cutoff
+        ]:
+            self._verified_payload_bindings.pop(key, None)
         for round_key in [key for key in self._unmask_shares_by_round if key[1] <= cutoff]:
             self._unmask_shares_by_round.pop(round_key, None)
         for round_key in [key for key in self._unmask_commitments_by_round if key[1] <= cutoff]:
@@ -2990,15 +3806,21 @@ class WorkerDataPlaneV2Service(
         self._max_stream_frames = max(1, int(max_stream_frames))
         self._max_sessions = max(1, int(max_sessions))
         self._lock = Lock()
-        # (task_id, epoch, worker_id, token) -> {"last_seq", "chunks"}
-        self._sessions: dict[tuple[int, int, str, str], dict[str, int]] = {}
+        # (task_id, epoch, worker_id, token) -> sequence/count plus the exact
+        # V4 root/version. A token cannot be rebound to a different payload.
+        self._sessions: dict[tuple[int, int, str, str], dict[str, Any]] = {}
 
-    def _session(self, key: tuple[int, int, str, str]) -> dict[str, int]:
+    def _session(self, key: tuple[int, int, str, str]) -> dict[str, Any]:
         session = self._sessions.get(key)
         if session is None:
             while len(self._sessions) >= self._max_sessions:
                 self._sessions.pop(next(iter(self._sessions)))
-            session = {"last_seq": -1, "chunks": 0}
+            session = {
+                "last_seq": -1,
+                "chunks": 0,
+                "payload_root": b"",
+                "protocol_version": 0,
+            }
             self._sessions[key] = session
         return session
 
@@ -3037,6 +3859,18 @@ class WorkerDataPlaneV2Service(
                 )
             with self._lock:
                 session = self._session(frame_key)
+                session_root = bytes(session.get("payload_root", b""))
+                if session_root and session_root != bytes(chunk.payload_root):
+                    context.abort(
+                        grpc.StatusCode.ALREADY_EXISTS,
+                        "upload session token is already bound to another payload_root",
+                    )
+                session_version = int(session.get("protocol_version", 0))
+                if session_version and session_version != int(chunk.protocol_version):
+                    context.abort(
+                        grpc.StatusCode.ALREADY_EXISTS,
+                        "upload session token is already bound to another protocol version",
+                    )
                 expected = session["last_seq"] + 1
             if int(frame.sequence) != expected:
                 context.abort(
@@ -3050,6 +3884,8 @@ class WorkerDataPlaneV2Service(
             with self._lock:
                 session["last_seq"] = int(frame.sequence)
                 session["chunks"] = int(response.chunks_received)
+                session["payload_root"] = bytes(response.payload_root)
+                session["protocol_version"] = int(response.protocol_version)
                 last_seq = session["last_seq"]
                 chunks_received = session["chunks"]
         if key is None:
@@ -3062,12 +3898,20 @@ class WorkerDataPlaneV2Service(
         receipts = self._worker_service.chunk_receipts_for(
             worker_id=key[2], task_id=key[0], epoch=key[1]
         )
+        payload_root, protocol_version, bitmap = (
+            self._worker_service.chunk_upload_progress(
+                worker_id=key[2], task_id=key[0], epoch=key[1]
+            )
+        )
         return worker_pb2.UploadAck(
             accepted=True,
             last_sequence=max(0, last_seq),
             chunks_received=chunks_received,
             message="",
             receipts=[worker_pb2.ChunkReceipt(**fields) for fields in receipts],
+            payload_root=payload_root,
+            protocol_version=protocol_version,
+            verified_chunks_bitmap=bitmap,
         )
 
     def QueryUpload(self, request, context):  # noqa: N802
@@ -3075,12 +3919,31 @@ class WorkerDataPlaneV2Service(
         _validate_worker_id(request.worker_id, context)
         _validate_uint_range(request.task_id, "task_id", 0, MAX_TASK_ID, context)
         _validate_uint_range(request.epoch, "epoch", 0, MAX_EPOCH, context)
+        if len(request.payload_root) != 32 or not any(request.payload_root):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "payload_root must be a non-zero 32-byte hash",
+            )
+        if int(request.protocol_version) != PAYLOAD_PROTOCOL_VERSION:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"unsupported payload protocol version {int(request.protocol_version)}",
+            )
         token = self._validate_token(request.idempotency_token, context)
         key = (int(request.task_id), int(request.epoch), str(request.worker_id), token)
         with self._lock:
             session = self._sessions.get(key)
         if session is None or session["last_seq"] < 0:
             return worker_pb2.UploadStatus(known=False, last_sequence=0, chunks_received=0)
+        if (
+            bytes(session.get("payload_root", b"")) != bytes(request.payload_root)
+            or int(session.get("protocol_version", 0))
+            != int(request.protocol_version)
+        ):
+            context.abort(
+                grpc.StatusCode.ALREADY_EXISTS,
+                "upload session token is bound to another root or protocol version",
+            )
         # Receipt recovery for a completed upload: a restarted worker whose
         # vector is already fully stored streams nothing, so QueryUpload is
         # its only chance to (re)collect the signed receipts.
@@ -3089,11 +3952,21 @@ class WorkerDataPlaneV2Service(
             task_id=int(request.task_id),
             epoch=int(request.epoch),
         )
+        payload_root, protocol_version, bitmap = (
+            self._worker_service.chunk_upload_progress(
+                worker_id=str(request.worker_id),
+                task_id=int(request.task_id),
+                epoch=int(request.epoch),
+            )
+        )
         return worker_pb2.UploadStatus(
             known=True,
             last_sequence=session["last_seq"],
             chunks_received=session["chunks"],
             receipts=[worker_pb2.ChunkReceipt(**fields) for fields in receipts],
+            payload_root=payload_root,
+            protocol_version=protocol_version,
+            verified_chunks_bitmap=bitmap,
         )
 
 
@@ -3127,6 +4000,8 @@ class AggregatorGrpcServer:
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
         object_store: Any | None = None,
         state_file: str | None = None,
+        chain_reader: Any | None = None,
+        require_payload_commitment: bool | None = None,
     ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to start the aggregator server")
@@ -3168,6 +4043,8 @@ class AggregatorGrpcServer:
             max_chunks_per_worker=max_chunks_per_worker,
             max_chunk_bytes=max_chunk_bytes,
             state_file=state_file,
+            chain_reader=chain_reader,
+            require_payload_commitment=require_payload_commitment,
         )
         max_message_bytes = max(1024, int(max_message_bytes))
         self._server = grpc.server(
@@ -3264,14 +4141,19 @@ def _aggregation_transcript_hash(
     checkpoint_cid: str | None,
 ) -> bytes:
     hasher = hashlib.sha256()
-    hasher.update(b"flchain-v2-aggregation-transcript-v1")
+    hasher.update(b"FLCHAIN-AGGREGATION-TRANSCRIPT-V2")
+    hasher.update(int(PAYLOAD_PROTOCOL_VERSION).to_bytes(4, "big"))
     hasher.update(int(task_id).to_bytes(8, "big"))
     hasher.update(int(epoch).to_bytes(4, "big"))
     for worker_id in participant_ids:
         encoded = worker_id.encode()
         hasher.update(len(encoded).to_bytes(4, "big"))
         hasher.update(encoded)
-        for chunk_index, chunk in sorted(chunks.get(worker_id, {}).items()):
+        worker_chunks = chunks.get(worker_id, {})
+        if worker_chunks:
+            sample = next(iter(worker_chunks.values()))
+            hasher.update(bytes(sample["payload_root"]))
+        for chunk_index, chunk in sorted(worker_chunks.items()):
             hasher.update(int(chunk_index).to_bytes(4, "big"))
             for field in ("payload_hash", "commitment_ref"):
                 value = bytes(chunk[field])
@@ -3574,6 +4456,26 @@ def _is_valid_group_element(value: int, modulus: int) -> bool:
     return 0 < value < modulus and math.gcd(value, modulus) == 1
 
 def _verify_proto_commitment(commitment, params: PublicParams) -> tuple[bool, str]:
+    if int(commitment.verification_profile) == int(
+        flchain_pb2.VERIFICATION_PROFILE_V2_SKETCH
+    ):
+        if int(commitment.protocol_version) != PAYLOAD_PROTOCOL_VERSION:
+            return False, "V2 commitment protocol_version must be 4"
+        if any(
+            len(bytes(value)) != 32 or not any(bytes(value))
+            for value in (
+                commitment.update_root,
+                commitment.masked_payload_hash,
+                commitment.params_id,
+                commitment.vector_meta.payload_root,
+            )
+        ):
+            return False, "V2 commitment hash/root fields must be non-zero 32-byte values"
+        if (
+            int(commitment.vector_meta.vector_len) <= 0
+            or int(commitment.vector_meta.chunk_count) <= 0
+        ):
+            return False, "V2 commitment vector metadata is incomplete"
     if not commitment.proof_worker:
         return False, "proof_worker is required for context-bound VSS verification"
     try:
@@ -3962,7 +4864,40 @@ class ReceiptContextRefresher:
             self._stop.wait(self._interval)
 
 
-def _build_receipt_context_refresher(server: "AggregatorGrpcServer"):
+def _build_aggregator_chain_reader():
+    """Create the shared finalized-chain reader for production admission."""
+
+    rpc_url = os.getenv("CHAIN_RPC_URL", "").strip()
+    production = (
+        os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+        == "production"
+    )
+    if not rpc_url:
+        if production:
+            raise RuntimeError(
+                "production aggregator requires CHAIN_RPC_URL for payload-root admission"
+            )
+        return None
+    try:
+        from .chain_client import SubstrateRPCClient
+
+        return SubstrateRPCClient(
+            rpc_url,
+            signer_uri=os.getenv("CHAIN_SIGNER_URI", "").strip() or None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if production:
+            raise RuntimeError(
+                "production aggregator could not initialize the authoritative "
+                "chain reader for payload-root admission"
+            ) from exc
+        print(f"aggregator chain reader disabled ({exc})", flush=True)
+        return None
+
+
+def _build_receipt_context_refresher(
+    server: "AggregatorGrpcServer", chain=None
+):
     """Build the chain-backed refresher when the aggregator is configured
     with a chain endpoint; ``None`` (receipts stay unbound) otherwise."""
     rpc_url = os.getenv("CHAIN_RPC_URL", "").strip()
@@ -3974,15 +4909,10 @@ def _build_receipt_context_refresher(server: "AggregatorGrpcServer"):
         if part.strip() != ""
     ]
     try:
-        from .chain_client import SubstrateRPCClient
-
-        # Read-only client: the refresher never submits. The aggregator's own
-        # receipt-signing key doubles as its identity here (SubstrateRPCClient
-        # requires an explicit signer even for queries).
-        chain = SubstrateRPCClient(
-            rpc_url,
-            signer_uri=os.getenv("CHAIN_SIGNER_URI", "").strip() or None,
-        )
+        if chain is None:
+            chain = _build_aggregator_chain_reader()
+        if chain is None:
+            return None
     except Exception as exc:  # noqa: BLE001 - optional dependency / unreachable node
         message = (
             f"receipt context refresher disabled ({exc}); submission receipts "
@@ -4035,6 +4965,7 @@ def main() -> int:
         )
 
     checkpoint_store = _build_checkpoint_store()
+    chain_reader = _build_aggregator_chain_reader()
 
     # Accumulated-global-model persistence across restarts. Defaults into
     # the checkpoint volume; AGGREGATOR_STATE_FILE="" disables.
@@ -4074,10 +5005,11 @@ def main() -> int:
         v2_round_deadline_seconds=v2_round_deadline_seconds,
         object_store=object_store,
         state_file=state_file,
+        chain_reader=chain_reader,
     )
     bound_port = server.start()
     print(f"FLChain aggregator listening on {host}:{bound_port}", flush=True)
-    refresher = _build_receipt_context_refresher(server)
+    refresher = _build_receipt_context_refresher(server, chain_reader)
     if refresher is not None:
         refresher.start()
     try:

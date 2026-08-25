@@ -6,6 +6,56 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL-005 / runtime spec 35 / FL protocol 4: payload-root-bound uploads
+
+- Workers now freeze the authoritative task/shard DH cohort before posting a
+  commitment, mask the vector once, and derive a canonical Merkle root over
+  the exact upload chunks. Leaves bind protocol version, task, epoch, shard,
+  vector length, chunk count/index and `SHA256(chunk)` under
+  `FLCHAIN-PAYLOAD-CHUNK-V1`; odd nodes duplicate themselves. The checked-in
+  manifest vector locks generation and verification, including malformed
+  proof, reorder, substitution and cross-context rejection.
+- Added `PrepareVectorUpload`. It waits for every chain-assigned same-shard
+  worker and DH key, freezes that cohort and its dimensions, and returns the
+  exact peer keys plus a `FLCHAIN-MASK-COHORT-V1` hash. A late registration,
+  dimension change or DH re-key cannot mutate an already prepared cohort.
+- Prepared chunks, quantized opening values, salts and the manifest are stored
+  in a private immutable fsync-backed worker directory before DP/submission
+  state advances. Reload recomputes both the Merkle tree and concatenated
+  payload hash; an exact retry is idempotent and changed material fails closed.
+- `GradientChunkRequest`, unary responses, streaming frames, resume queries,
+  acknowledgements and persisted chunk receipts now carry protocol version 4
+  and `payload_root`; chunks additionally carry their Merkle path. Resume
+  sessions bind the token to that root/version and return a verified-chunk
+  bitmap. Unary and streaming transports call the same proof/chain admission
+  path and produce the same root.
+- The aggregator resolves the exact finalized `VerifiedCommitments` record for
+  `(task, worker account, epoch, shard)` before accepting bytes. It matches the
+  on-chain update root, payload root, whole-payload hash and dimensions,
+  verifies each chunk hash/path, and checks the ordered concatenated hash when
+  the final chunk arrives. A rejected final chunk is neither stored nor signed;
+  chain/RPC unavailability is retryable infrastructure failure.
+- Payload-bound receipts use `FLCHAIN-AGG-RECEIPT-V3` and sign protocol
+  version, payload root, chunk index/hash and the existing worker/task/shard/
+  round/attempt context. The Rust/Python golden digest is
+  `b6bb003b0ee80ff389e1a836cc5a3e60cdd4612c4d871f86aec5590ef8addc8f`;
+  historical receipt V2 remains independently verifiable. The aggregation
+  transcript moves to `FLCHAIN-AGGREGATION-TRANSCRIPT-V2` and binds every
+  participant payload root.
+- FlPow adds genesis-backed `RequirePayloadRoot`. Production and public
+  testnet specs set it true, rejecting V1/rootless V2 submissions; dev/local
+  specs explicitly leave it false for historical fixtures. The existing
+  `Option<[u8; 32]>` field and historical SCALE encodings remain unchanged.
+  Production-spec validation and the generated capability manifest cover the
+  new flag.
+- Runtime `spec_version` is 35, `FL_PROTOCOL_VERSION` is 4, and Python clients
+  require spec 35. This is a coordinated testnet-reset/sidecar boundary: no
+  migration reconstructs roots for pre-v4 commitments, prepared payloads,
+  upload sessions or receipts. Stop admission and drain/abandon live protocol-3
+  work, reset, then deploy runtime and every sidecar together; mixed protocol-3
+  and protocol-4 components must not share a live round. See ADR 0036 and
+  `docs/COMPAT.md`.
+
 ### Public-testnet genesis builder
 
 - Fixed the nested audit-policy serde names used by the built-in

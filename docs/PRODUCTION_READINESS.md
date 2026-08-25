@@ -128,8 +128,9 @@ honest bounds; in brief:
 
 ### A5. Multi-host audit-reveal DA (LAUNCH BLOCKER)
 
-Protocol 3 signs the finite tagged reveal envelope with the worker's sr25519
-account. Missing, malformed, unsigned or signature-invalid input is
+The signed v2 reveal envelope, introduced in protocol 3 and unchanged by the
+protocol-4 payload work, uses the worker's sr25519 account. Missing, malformed,
+unsigned or signature-invalid input is
 `INCONCLUSIVE`, so the verifier abstains; storage/auth failure is never worker
 FAIL. Signed input is still resource-untrusted: byte, JSON structure, mapping,
 tensor rank/element and dtype caps run before allocation, and excess is also
@@ -143,11 +144,15 @@ provisionally settled window. Retry cooldown and bounded-per-tick settlement
 keep an unavailable verifier pool from monopolizing the operator signer.
 
 That closes authenticity and lifecycle bugs, not remote publication. The POSIX
-mailbox is admitted only with an explicit single-host-rehearsal flag. Before any
-real multi-host launch, implement and validate an authenticated and confidential
-remote DA transport with per-worker write ACLs, verifier read ACLs, durable
-availability semantics and terminal cleanup. NFS/EFS or same-named Docker
-volumes are not an accepted production substitute.
+mailbox is admitted only with an explicit single-host-rehearsal flag. FL
+protocol 4's payload-root transport does not close this item: it carries masked
+worker-to-aggregator update chunks, not selected PoTT records, optimizer state
+or other committee reveal material, and it provides no verifier read ACL or
+remote-availability receipt. Before any real multi-host launch, implement and
+validate an authenticated and confidential remote audit-reveal transport with
+per-worker write ACLs, verifier read ACLs, durable availability semantics and
+terminal cleanup. NFS/EFS or same-named Docker volumes are not an accepted
+production substitute.
 
 ### A6. Currency-backed reward claims
 
@@ -206,8 +211,9 @@ aggregation, audit/challenge, epoch-pool, settlement, and maturity work. Start
 the replacement chain with empty legacy, creator-total/completion,
 epoch-pool/backing, pending, and claimable state. An accidental live upgrade
 fails closed on the first old non-zero epoch pool; pause and reset/rollback
-rather than weakening the equality guard. This runtime change does not alter
-wire encodings, so protocol version remains 3.
+rather than weakening the equality guard. At spec 34 this reward change did not
+alter wire encodings, so the protocol version remained 3; spec 35's separate
+payload-root interface is what advances the current protocol version to 4.
 
 For operation, alert on a negative reward solvency margin:
 
@@ -220,6 +226,68 @@ Settlement and maturity are both bounded cranks and must be kept live; a stale
 crank is a liveness incident, not permission to bypass audit finality or mint a
 payout. Claims, reward burns, task refunds, and both liabilities must be
 reconciled during deployment acceptance.
+
+### A7. Chain-bound masked-payload transport
+
+**Status: implementation landed in FL protocol 4 / runtime spec 35; rollout,
+restart recovery and real multi-host validation remain.** Production
+genesis sets `RequirePayloadRoot=true`, so every new vector commitment must
+contain valid vector metadata and a non-zero `payload_root`. Dev/test genesis may
+explicitly disable the flag. The on-chain metadata field remains
+`Option<Hash>` to preserve the historical SCALE layout; that compatibility is
+not a production fail-open path.
+
+The upload now has one fail-closed binding path:
+
+1. `PrepareVectorUpload` reads the authoritative same-shard assignees, waits
+   for all assigned DH public keys, and then freezes the cohort, keys, protocol
+   version, vector length and chunk count. A later attempt to shrink the cohort
+   or change a key/dimension is rejected. Chunk 0 must supply unmask-stream
+   commitments for exactly the frozen peers. The returned `cohort_hash`
+   identifies the frozen response for worker-side persistence, but it is not
+   carried on each chunk or stored as a separate chain field; the aggregator's
+   frozen prepare state remains part of this boundary.
+2. `fl-pow` permits only one commitment for `(worker, task, epoch, shard)`.
+   Each payload-Merkle leaf commits protocol/task/epoch/shard, vector length,
+   total chunks, chunk index and `SHA256(chunk)`. The aggregator verifies the
+   proof and requires the unique commitment's `payload_root`, `update_root`,
+   dimensions and final `masked_payload_hash` to match before it accepts the
+   completed vector. The resolver first obtains one GRANDPA-finalized head and
+   pins the storage read to that exact hash. Missing, multiple or unreadable
+   chain state never selects an arbitrary candidate.
+3. Exact duplicate chunks are idempotent; changed bytes at an occupied index,
+   a root/version change under an existing stream token, and out-of-order
+   sequence numbers are rejected. `QueryUpload` exposes the bound root/version,
+   verified-chunk bitmap and signed receipts so an interrupted RPC can resume
+   while the aggregator process remains live.
+4. Protocol-4 chunk receipts use the V3 receipt digest, binding the worker,
+   task/epoch/shard, round/attempt, scope, `payload_root`, chunk index and chunk
+   hash. On-chain `SelectiveOmissionV3` verifies that exact root against the
+   worker's commitment before omission evidence can slash; historical receipt
+   and evidence layouts remain decodable without reinterpretation.
+
+The retry promise is deliberately narrower than "restart anywhere." A
+production worker persists the exact prepared masked chunks, quantized
+values/salts, Merkle data and root before chain submission and rejects a
+different retry. Ambiguous chain inclusion is parked for reconciliation rather
+than retraining, remasking or
+spending again. However, aggregator upload/cohort sessions are currently
+memory-only, and the durable worker payload store is not yet connected to a
+complete automatic daemon-restart reload/re-drive loop. Process-restart
+recovery must be completed and tested before this is treated as a production
+availability guarantee.
+
+Production `submit_commitment` does not return after best-head inclusion alone.
+It waits until the exact `(worker, task, epoch, shard)` key is visible through
+the finalized resolver, preventing an immediate upload from authorizing bytes
+against an unfinalized fork. Finality/RPC timeout remains an ambiguous
+infrastructure outcome that is parked for reconciliation, never scored as
+worker failure.
+
+This item protects the masked worker-to-aggregator payload. It is not A5's
+authenticated/confidential remote audit-reveal DA and does not remove that
+launch blocker. Current evidence is unit/integration and local single-host
+smoke coverage; no real multi-machine result is claimed.
 
 ### A4-followup / B4. Fleet ε calibration (LAUNCH BLOCKER)
 The audit's tolerance ε is what separates "floating-point reassociation
@@ -312,15 +380,18 @@ testing an NFS bridge cannot close that release gate. Once A5 lands, this is a
 deployment/validation campaign rather than another consensus-code slice.
 
 ### B3. Test-coverage closure
-**Code side DONE**: the nightly live-smoke workflow now runs a
-three-variant matrix — default, `SMOKE_STREAMING=1` (WorkerDataPlaneV2
-streaming upload live-verified end-to-end: the worker's `v2_streamed`
-event gates the variant and every persisted per-chunk receipt's sr25519
-signature is re-verified over the locally recomputed spec-21 digest) and
-`SMOKE_SHARD_RANGES=1` (concurrent per-shard rounds + epoch barrier) —
+The existing nightly live-smoke workflow has a three-variant matrix — default,
+`SMOKE_STREAMING=1` (WorkerDataPlaneV2 streaming upload plus persisted receipt
+verification) and `SMOKE_SHARD_RANGES=1` (concurrent per-shard rounds + epoch
+barrier) —
 plus the in-memory 3-worker `test_e2e.py` suite (excluded from per-push
-CI, wired into the nightly). Remaining: CI/nightly re-enabled once the
-Actions billing block is lifted (see below) — the workflows are ready.
+CI, wired into the nightly). Protocol-4 Merkle, chain-binding, V3 receipt and
+resume behavior have targeted unit/integration coverage. **Remaining:** the
+live-smoke verifier still recomputes the historical spec-21/V2 receipt digest;
+it must be changed to require the V3 digest and root/version fields, then run
+successfully after Actions billing is restored. Durable upload recovery across
+an aggregator/worker process restart and the B2 real multi-host campaign also
+remain. The existing smoke is single-host evidence, not fleet evidence.
 
 ## C. Launch-shape dependent
 
@@ -371,12 +442,21 @@ finalizations + loss reports + the all-shards epoch barrier).
   `UnsettledRewardEpochsByTask`, and reward/backing ledgers. Verify
   the per-epoch backing equality, reward-pot solvency margin, and
   settlement/maturity/completion crank alerts before reopening admission.
+* Treat spec 35 / FL protocol 4 as the next coordinated reset boundary: do not
+  carry pre-v4 sidecars, prepared uploads, stream sessions or receipt evidence
+  into a production-required `RequirePayloadRoot=true` chain. Restart chain,
+  worker and aggregator components on one manifest/version, verify the
+  production spec flag, and discard or explicitly archive pre-v4 in-flight
+  payload work rather than translating it into V4 evidence.
 
 ## Execution order
 
-1. A2 (clearest scope: pallet-local, testable) →
-2. A1 (runtime consensus wiring) →
-3. A3 (ceremony path; scope decided after a capability audit of
-   `flchain_fl/ceremony.py` + `docs/CRYPTO_SETUP.md`) →
-4. B1/B3 as they unblock; B2 scheduled with the operator; C1 upon the
-   launch-shape decision.
+Historical A1/A2/A3/A4/A6/C1 implementation work is landed. The current release
+order is:
+
+1. complete A7 durable process-restart recovery and re-enable its CI/nightly
+   evidence →
+2. implement A5 authenticated/confidential remote audit-reveal DA →
+3. run B1 target-hardware weights and B4 held-out fleet ε calibration →
+4. run B2 real multi-machine acceptance, then finish external review,
+   governance/key-management and public-testnet operational gates.
