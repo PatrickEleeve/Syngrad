@@ -72,6 +72,7 @@ def test_production_audit_voter_requires_durable_nonce_state():
 
 
 def test_runtime_fingerprint_is_derived_not_read_from_operator_env(monkeypatch):
+    pytest.importorskip("torch", reason="exercised by the CPU calibration CI job")
     claimed = "ab" * 32
     monkeypatch.setenv("VERIFIER_MODEL_RUNTIME_FINGERPRINT", claimed)
     verifier_loop._derive_local_runtime_fingerprint.cache_clear()
@@ -130,6 +131,7 @@ def test_runtime_source_inventory_covers_local_import_closure():
 
 
 def test_runtime_fingerprint_binds_digest_qualified_container_image(monkeypatch):
+    pytest.importorskip("torch", reason="exercised by the CPU calibration CI job")
     monkeypatch.setenv(
         "FLCHAIN_CAL_IMAGE", "registry.example/flchain@sha256:" + "a" * 64
     )

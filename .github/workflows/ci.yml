@@ -108,7 +108,10 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        # The general suite owns the authenticated Substrate reveal tests.
+        # Torch remains isolated in the calibration job below because its CPU
+        # wheel is large and only two runtime-fingerprint tests need it.
+        run: pip install -e ".[dev,substrate]"
 
       # F-class only (unused imports/variables, broken f-strings): E-class
       # module-level-import placement is intentionally violated by the
