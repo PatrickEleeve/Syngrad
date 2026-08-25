@@ -314,6 +314,7 @@ pub struct TrainingTranscriptMetaData {
     serde::Serialize,
     serde::Deserialize,
 )]
+#[serde(rename_all = "camelCase")]
 pub struct AuditExecutionPolicyData {
     pub epsilon_quantized: u64,
     pub epsilon_scale: u32,

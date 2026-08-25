@@ -6,6 +6,17 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Public-testnet genesis builder
+
+- Fixed the nested audit-policy serde names used by the built-in
+  public-testnet chain spec. `AuditExecutionPolicyData` now decodes the
+  camelCase JSON emitted by `chain_spec.rs`; SCALE/storage interfaces and
+  runtime spec 34 are unchanged.
+- Added a Rust regression test that merges the actual public-testnet genesis
+  patch into the runtime defaults, deserializes `RuntimeGenesisConfig`, and
+  builds storage. Ordinary PR CI now also builds the embedded WASM/node,
+  emits `--chain testnet --raw`, and applies `check_prod_spec.py` to it.
+
 ### FL-003 / runtime spec 34: backed reward pot, maturity and claims
 
 - Replaced the burn-and-unredeemable-IOU reward path with a stable Rewards

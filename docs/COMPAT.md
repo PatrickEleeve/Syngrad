@@ -3,6 +3,14 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
+The public-testnet genesis JSON now consistently spells nested
+`AuditExecutionPolicyData` members in camelCase, matching the FRAME genesis
+surface and `scripts/check_prod_spec.py`. This is a JSON/chain-spec decoding
+repair only: the SCALE layout, storage keys, runtime `spec_version` 34 and
+`FL_PROTOCOL_VERSION` 3 are unchanged. Ordinary pull-request CI now builds
+the real runtime WASM, emits the built-in public-testnet raw spec, and runs the
+production-spec validator; this gate no longer waits for the nightly smoke.
+
 Off-chain fleet-calibration artifacts use bundle schema 2 and
 report/candidate/manifest schema 1 (`scripts/calibrate_audit_epsilon.py`, ADR
 0033). That calibration-artifact change does not itself alter a chain or wire
