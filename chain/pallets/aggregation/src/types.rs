@@ -211,12 +211,16 @@ pub struct RoundOutcomeData<AccountId, BlockNumber, Cid> {
     pub finalized_at: Option<BlockNumber>,
     pub settled_at: Option<BlockNumber>,
     pub ended_at: BlockNumber,
-    /// The task training epoch this round aggregated: `task.epoch` as
-    /// observed at finalize time (the finalize advanced the task into
-    /// `task_epoch + 1`). `None` for `Closed` rounds — they never advanced
-    /// an epoch. Mirrors the `FinalizedEpochRounds` index entry so pruning
-    /// can drop this shard from the list (the key itself is kept so the
-    /// rewards settlement gate still sees the epoch as finalized).
+    /// The task training epoch this round attempted to aggregate:
+    /// `task.epoch` observed when either finalization or terminal closure was
+    /// recorded. A `Finalized` barrier may then advance the task into
+    /// `task_epoch + 1`; a `Closed` outcome retains the unchanged epoch so
+    /// completion/reward guards can distinguish a strictly bound terminal
+    /// infrastructure failure from missing work. `None` remains possible for
+    /// legacy/unattributable records. Mirrors the `FinalizedEpochRounds`
+    /// index entry for successful rounds so pruning can drop this shard from
+    /// the list (the key itself is kept so the rewards settlement gate still
+    /// sees the epoch as finalized).
     pub task_epoch: Option<u32>,
     /// Committee-median loss-delta report for this round (spec 14):
     /// `(loss_delta_milli, validation_set_hash)` where positive delta =

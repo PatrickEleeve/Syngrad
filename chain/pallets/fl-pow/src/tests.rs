@@ -68,6 +68,8 @@ impl flchain_task_registry::Config for Test {
     type MaxActiveTasks = ConstU32<64>;
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
+    type TaskCompletionGuard = ();
+    type TaskCompletionObserver = ();
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
@@ -79,6 +81,7 @@ impl flchain_task_registry::Config for Test {
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = frame_support::traits::ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
+    type TaskCompletionCooldownBlocks = frame_support::traits::ConstU64<0>;
     type MaxCheckpointCidLen = frame_support::traits::ConstU32<96>;
     type MinTaskRewardBudget = frame_support::traits::ConstU128<10_000>;
     type MaxAggregators = ConstU32<8>;
@@ -554,13 +557,45 @@ fn delayed_selection_counter_is_released_exactly_at_resolution() {
                 num_leaves: 50,
             }
         ));
+        assert_ok!(FlPow::queue_audit_selection(
+            6,
+            AuditSelectionData {
+                worker: 78,
+                task_id: 0,
+                epoch: 10,
+                shard_index: 1,
+                vrf_pre_output: [4u8; 32],
+                submitted_at: 1,
+                num_leaves: 50,
+            }
+        ));
         assert_eq!(FlPow::pending_selections_by_epoch_worker(9, 77), 1);
+        assert_eq!(FlPow::pending_selections_by_epoch_worker(10, 78), 1);
+        assert_eq!(FlPow::pending_selections_by_task(0), 2);
+        assert!(crate::PendingSelectionsByTask::<Test>::contains_key(0));
         assert!(FlPow::has_unresolved_audit_work(9, &77));
+        assert!(FlPow::has_unresolved_task_work(0));
+        assert!(!FlPow::has_unresolved_task_work(1));
 
         System::set_block_number(5);
         let _ = <FlPow as Hooks<u64>>::on_initialize(5);
         assert_eq!(FlPow::pending_selections_by_epoch_worker(9, 77), 0);
+        assert_eq!(FlPow::pending_selections_by_epoch_worker(10, 78), 1);
+        assert_eq!(FlPow::pending_selections_by_task(0), 1);
+        assert!(crate::PendingSelectionsByTask::<Test>::contains_key(0));
         assert!(FlPow::pending_audit_selections(5).is_empty());
+        assert!(FlPow::has_unresolved_task_work(0));
+
+        System::set_block_number(6);
+        let _ = <FlPow as Hooks<u64>>::on_initialize(6);
+        assert_eq!(FlPow::pending_selections_by_epoch_worker(10, 78), 0);
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        assert!(
+            !crate::PendingSelectionsByTask::<Test>::contains_key(0),
+            "the zero counter must remove its storage key"
+        );
+        assert!(FlPow::pending_audit_selections(6).is_empty());
+        assert!(!FlPow::has_unresolved_task_work(0));
     });
 }
 
@@ -1164,8 +1199,35 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
         commitment.masked_payload_hash = [9u8; 32];
         assert_ok!(FlPow::submit_commitment(
             RuntimeOrigin::signed(1),
-            commitment,
+            commitment.clone(),
         ));
+        assert_eq!(FlPow::v2_commitment_shards(0, 1), vec![0]);
+        assert!(crate::VerifiedV2CommitmentShards::<Test>::contains_key(
+            0, 1
+        ));
+
+        // Another commitment for the same worker/task/epoch/shard is
+        // rejected and cannot duplicate the presence entry.
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
+            crate::Error::<Test>::DuplicateCommitment,
+        );
+        assert_eq!(FlPow::v2_commitment_shards(0, 1), vec![0]);
+
+        // Pruning rebuilds the index and stores an explicit empty key when
+        // the last V2 commitment disappears; future guard reads therefore do
+        // not fall back to decoding the proof-bearing vector.
+        crate::PendingAudits::<Test>::remove(0);
+        assert_ok!(FlPow::prune_verified_commitments(
+            RuntimeOrigin::root(),
+            0,
+            2
+        ));
+        assert!(FlPow::verified_commitments(0).is_empty());
+        assert!(crate::VerifiedV2CommitmentShards::<Test>::contains_key(
+            0, 1
+        ));
+        assert!(FlPow::v2_commitment_shards(0, 1).is_empty());
     });
 }
 
@@ -2182,6 +2244,34 @@ fn worker1_shard0_commitment(
         accountant_id: crate::DP_ACCOUNTANT_ID_RDP,
     });
     commitment
+}
+
+#[test]
+fn completion_request_rejects_new_commitment_without_side_effects() {
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&params, &vrf_pair);
+        let commitment = worker1_shard0_commitment(&params, &vrf_pair);
+
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(1),
+            0
+        ));
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
+            crate::Error::<Test>::TaskCompletionPending,
+        );
+
+        assert!(!crate::SubmittedCommitments::<Test>::get((
+            1u64, 0u64, 1u32, 0u16
+        )));
+        assert!(FlPow::verified_commitments(0).is_empty());
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        assert!(!FlPow::has_unresolved_task_work(0));
+        assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), 0);
+    });
 }
 
 #[test]
@@ -3760,6 +3850,7 @@ fn an_overturned_verdict_slashes_the_majority_that_backed_it_but_not_dissenters(
             true,
             &[(wrong, true), (also_wrong, true), (dissenter, false)],
         );
+        assert!(FlPow::has_unresolved_task_work(0));
 
         assert_ok!(FlPow::challenge_audit_verdict(
             RuntimeOrigin::signed(challenger),
@@ -3769,6 +3860,7 @@ fn an_overturned_verdict_slashes_the_majority_that_backed_it_but_not_dissenters(
             0
         ));
         assert_eq!(FlPow::open_audit_challenges(0).len(), 1);
+        assert!(FlPow::has_unresolved_task_work(0));
 
         // The challenge committee reaches the OPPOSITE verdict.
         let key = crate::audit_key(0, &WORKER, 1, 0);
@@ -3811,6 +3903,7 @@ fn an_overturned_verdict_slashes_the_majority_that_backed_it_but_not_dissenters(
         assert!(FlPow::audit_beacon(key).is_none());
         assert!(FlPow::audit_policy_snapshot(key).is_none());
         assert!(FlPow::pending_audits(0).is_empty());
+        assert!(!FlPow::has_unresolved_task_work(0));
         assert_eq!(FlPow::audit_results(0).len(), 1);
         assert!(!FlPow::audit_results(0)[0].passed);
         assert_eq!(
@@ -3882,6 +3975,7 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
         let second_challenger = verifiers[1];
         let original = verifiers[6];
         let key = settle_verdict(WORKER, true, &[(original, true)]);
+        assert!(FlPow::has_unresolved_task_work(0));
 
         assert_ok!(FlPow::challenge_audit_verdict(
             RuntimeOrigin::signed(first_challenger),
@@ -3923,6 +4017,7 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
         assert!(FlPow::audit_beacon(key).is_some());
         assert!(FlPow::audit_policy_snapshot(key).is_some());
         assert_eq!(FlPow::pending_audits(0).len(), 1);
+        assert!(FlPow::has_unresolved_task_work(0));
         assert!(FlPow::audit_results(0).is_empty());
         assert!(FlPow::open_audit_challenges(0).is_empty());
 
@@ -3936,6 +4031,7 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
             1,
             0
         ));
+        assert!(FlPow::has_unresolved_task_work(0));
         let second_committee = FlPow::audit_committee_members(challenge)
             .expect("retry challenge committee")
             .into_inner();
@@ -3965,6 +4061,7 @@ fn inconclusive_challenges_rotate_once_then_finalize_the_base_verdict() {
         // The bounded retry budget guarantees termination by applying the
         // retained base provisional result exactly once.
         assert!(FlPow::pending_audits(0).is_empty());
+        assert!(!FlPow::has_unresolved_task_work(0));
         assert_eq!(FlPow::audit_results(0).len(), 1);
         assert!(FlPow::audit_results(0)[0].passed);
         assert_eq!(FlPow::audit_results(0)[0].audit_score_bps, 9_000);

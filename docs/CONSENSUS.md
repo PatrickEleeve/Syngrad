@@ -8,7 +8,7 @@ fork choice. This document specifies both tracks and their interaction.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `33` |
+| Runtime `spec_version` | `34` |
 | FL protocol version | `3` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -21,10 +21,36 @@ fork choice. This document specifies both tracks and their interaction.
 | Audit outcomes | `PASS, FAIL, INCONCLUSIVE` |
 | `INCONCLUSIVE` reward policy | `withhold-task-no-slash` |
 | `retry_audit_committee` call index | `18` |
+| Reward funding model | `task-reserve-to-sovereign-pot` |
+| Reward sovereign `PalletId` | `fl/rewar` |
+| Reward claimable on chain | `True` |
+| Reward maturity policy | `audit-finality-then-delay` |
+| Reward maturity delay (blocks) | `1` |
+| Reward maturity batch cap | `64` |
+| `mature_rewards` / `claim_rewards` call indices | `10` / `11` |
+| Legacy Root reward funding | `False` |
+| Undrawn task escrow policy | `refund-creator` |
+| Reward slash/residue sink | `burn` |
+| Per-epoch reward backing | `strict-per-epoch-pool-equality` |
+| Legacy epoch-pool rollout | `fail-closed-reset-required` |
+| Task completion policy | `creator-request-permissionless-drained-finalize` |
+| Task completion request/finalize call indices | `18` / `4` |
+| Task completion cooldown (blocks) | `1400` |
+| Task completion drain scope | `aggregation-audit-reward` |
+| Rejects new commitments after completion request | `True` |
+| Completion escrow recipient | `stored-task-creator` |
+| Completion snapshot policy | `transactional-bounded-shard-snapshot` |
+| Missing completion snapshot | `fail-closed-reset-required` |
+| Completion request weight bound | `MaxAssignmentsPerTask` |
+| Completion carry policy | `preserve-barrier-carry-drain-admitted-only` |
+| Completion guard storage | `TaskRegistry.TaskCompletionRequests, Aggregation.CompletionDrainStatus, Aggregation.CompletionDrainPendingShards, FlPow.PendingSelectionsByTask, FlPow.VerifiedV2CommitmentShards, Rewards.UnsettledRewardEpochsByTask` |
+| Closing-epoch terminal failure | `closing-epoch-withhold-no-worker-fault` |
+| Creator reward escrow accounting | `aggregate-named-reserve-equality` |
+| Creator reward escrow storage | `TaskRegistry.CreatorRewardEscrowTotal` |
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
 | Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
 | Protobuf package | `flchain.v1` |
-| Python min supported runtime spec | `33` |
+| Python min supported runtime spec | `34` |
 | PoTT required in production | `True` |
 | Default audit policy configured in production | `True` |
 | Unattested finalize allowed in production | `False` |
@@ -105,14 +131,16 @@ Session epoch N / task training epoch E
 │
 └─ [Rewards] Distribution
       Rewards::settle_epoch_rewards_batch() (permissionless crank) splits the
-      task-escrow-funded epoch reward pool by ContributionWeights
+      sovereign-pot-backed epoch reward pool by ContributionWeights
       (Shapley-style approximation × audit pass rate × reliability ×
       clipped committee-median loss delta — spec 14).
       A worker is deferred while its delayed audit draw or any
       scheduled/provisional audit remains unresolved; other ready workers in
       the bounded batch may settle.
       R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
-      Slashing applied for any verified violations.
+      Awards enter a one-block-delayed pending queue; a bounded permissionless
+      maturity crank makes them claimable, then only the beneficiary can claim
+      a real transfer from the reward pot. Slashing burns matching pot backing.
       The task advances to E+1 only after every active shard finalizes.
 ```
 
@@ -360,9 +388,14 @@ pub enum SlashReason {
 }
 ```
 
-Slashing is capped at 80% after escalation. Slashed reward balance is removed
-from the worker's accounting balance, providing a deflationary pressure that
-disincentivises negligent or malicious behaviour.
+Slashing is capped at 80% after escalation. The fraction is computed once over
+the worker's effective pending plus claimable backed rewards, debited from
+pending first and then claimable. The same actual amount is burned from the
+`fl/rewar` sovereign pot and removed from total reward liability. A lazy
+pending-slash debt prevents a previously slashed gross queue entry from
+reappearing when it matures. The frozen pre-spec-34 `RewardBalances` ledger may
+still be reduced for historical telemetry, but it has no claim path and causes
+no pot burn.
 
 ---
 
@@ -384,6 +417,53 @@ R_i = α · ΔL_i + β · Rep_i + γ · Stake_i
 **ContributionWeight (Shapley-style approximation)**: random permutation samples, each measuring the marginal
 decrease in validation loss when worker `i` is added.  Computationally tractable at
 O(20 · n) forward passes.
+
+### Custody, maturity, and claim
+
+Task creation reserves the creator's reward budget under the task reserve ID.
+When a verified commitment is admitted, task-registry moves only the amount
+actually available from that reserve into the rewards pallet's stable
+`PalletId(*b"fl/rewar")` account. Rewards records the epoch-pool liability only
+after that currency movement succeeds. Because a creator's tasks share one
+named reserve, `CreatorRewardEscrowTotal` must match its aggregate currency
+reserve; a corrupt task ledger cannot draw or refund a sibling's backing.
+
+Task shutdown is two-phase. Creator/Root call 18 snapshots `drain_epoch`,
+closes new commitment admission, and starts a 1,400-block cooldown. Afterward
+call 4 is permissionless but remains blocked until aggregation, delayed/open
+audit/challenge, and reward state drains. The refund is transactionally sent
+to the stored creator, never the finalizer; already-drawn funds remain in the
+shared epoch pool.
+
+Settlement remains gated on audit finality: delayed selection, provisional
+verdicts, and open challenges cannot be bypassed by the maturity delay. A
+settled award is queued with an `unlock_at` block (one block in spec 34).
+`mature_rewards(max_items)` is permissionless, bounded by the runtime cap, and
+advances a persistent FIFO cursor. `claim_rewards(amount)` is signed by the
+beneficiary, supports partial claims, and transactionally transfers ordinary
+free balance from the pot. Zero, over-, repeat, and transfer-failed claims do
+not create value.
+
+The solvency invariant is:
+
+```text
+reward_pot_free_balance
+  >= TotalEpochPoolLiability + TotalRewardLiability
+
+for every epoch e:
+  EpochRewardPool[e] == BackedEpochRewardPool[e]
+```
+
+where total reward liability covers effective pending plus claimable rewards.
+Unallocated epoch residue is explicitly burned from both pot balance and pool
+liability. Legacy Root call 0 retains its public index but is a tombstone:
+authorized Root receives `LegacyRewardFundingRetired`; signed callers remain
+`BadOrigin`. Pre-spec-34 `RewardBalances` is deliberately unbacked and
+unclaimable. There is no storage migration: spec 34 requires a testnet reset.
+On an accidental live upgrade, any historical non-zero epoch pool has zero
+local backing and settlement fails closed even if another epoch funds the pot;
+operators must reset/rollback rather than bypass the guard. `FL_PROTOCOL_VERSION`
+stays 3 because wire bytes and proof/signature domains did not change.
 
 ---
 

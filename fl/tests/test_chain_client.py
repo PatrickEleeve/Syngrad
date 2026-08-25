@@ -6,6 +6,7 @@ import pytest
 from flchain_fl.chain_client import (
     AuditPruneSnapshot,
     InMemoryChainClient,
+    REWARD_POT_ACCOUNT_ID_HEX,
     SubstrateRPCClient,
     _blob,
     _bounded_vec,
@@ -146,6 +147,194 @@ def test_task_epoch_settlement_query_uses_task_scoped_marker():
 
     assert client.is_task_epoch_settled(7, 9) is True
     assert calls == [("Rewards", "TaskSettledEpochs", [7, 9])]
+
+
+def test_reward_maturity_and_claim_calls_use_bounded_public_interfaces():
+    composed = []
+    submitted = []
+
+    class _Substrate:
+        def compose_call(self, **kwargs):
+            composed.append(kwargs)
+            return kwargs["call_function"]
+
+    client = object.__new__(SubstrateRPCClient)
+    client._substrate = _Substrate()
+    client._signer = object()
+    client._submit_call = lambda call, keypair=None: (
+        submitted.append((call, keypair)) or f"submitted:{call}"
+    )
+
+    assert client.mature_rewards(max_items=17) == "submitted:mature_rewards"
+    assert client.claim_rewards(250) == "submitted:claim_rewards"
+    assert composed == [
+        {
+            "call_module": "Rewards",
+            "call_function": "mature_rewards",
+            "call_params": {"max_items": 17},
+        },
+        {
+            "call_module": "Rewards",
+            "call_function": "claim_rewards",
+            "call_params": {"amount": 250},
+        },
+    ]
+    assert submitted == [
+        ("mature_rewards", client._signer),
+        ("claim_rewards", client._signer),
+    ]
+
+    for invalid in (0, -1, 1 << 32):
+        with pytest.raises(ValueError, match="max_items"):
+            client.mature_rewards(invalid)
+    for invalid in (0, -1, 1 << 128):
+        with pytest.raises(ValueError, match="amount"):
+            client.claim_rewards(invalid)
+
+
+def test_task_completion_calls_and_request_query_use_spec34_interfaces():
+    composed = []
+    submitted = []
+    queries = []
+
+    class _Substrate:
+        def compose_call(self, **kwargs):
+            composed.append(kwargs)
+            return kwargs["call_function"]
+
+    client = object.__new__(SubstrateRPCClient)
+    client._substrate = _Substrate()
+    client._signer = object()
+    client._submit_call = lambda call, keypair=None: (
+        submitted.append((call, keypair)) or f"submitted:{call}"
+    )
+
+    def query(module, storage, params=None):
+        queries.append((module, storage, params))
+        return {"requested_at": 100, "complete_after": 1_500, "drain_epoch": 7}
+
+    client._query_value = query
+
+    assert (
+        client.request_task_completion(9)
+        == "submitted:request_task_completion"
+    )
+    assert client.complete_task(9) == "submitted:complete_task"
+    assert client.get_task_completion_request(9) == {
+        "requested_at": 100,
+        "complete_after": 1_500,
+        "drain_epoch": 7,
+    }
+    assert composed == [
+        {
+            "call_module": "TaskRegistry",
+            "call_function": "request_task_completion",
+            "call_params": {"task_id": 9},
+        },
+        {
+            "call_module": "TaskRegistry",
+            "call_function": "complete_task",
+            "call_params": {"task_id": 9},
+        },
+    ]
+    assert submitted == [
+        ("request_task_completion", client._signer),
+        ("complete_task", client._signer),
+    ]
+    assert queries == [("TaskRegistry", "TaskCompletionRequests", [9])]
+
+
+def test_task_completion_request_query_handles_absent_and_malformed_values():
+    client = object.__new__(SubstrateRPCClient)
+    client._query_value = lambda *_args, **_kwargs: None
+    assert client.get_task_completion_request(1) is None
+
+    client._query_value = lambda *_args, **_kwargs: ["not", "a", "struct"]
+    with pytest.raises(ConnectionError, match="unexpected non-object"):
+        client.get_task_completion_request(1)
+
+    client._query_value = lambda *_args, **_kwargs: {"requested_at": 1}
+    with pytest.raises(ConnectionError, match="malformed data"):
+        client.get_task_completion_request(1)
+
+
+def test_reward_queries_split_claimable_pending_and_keep_compatibility_alias():
+    queries = []
+    values = {
+        "ClaimableRewards": 125,
+        "PendingRewardBalances": 75,
+        "MaturityCursor": 9,
+        "NextRewardId": 12,
+        "PendingRewards": {
+            "account": "resolved:alice",
+            "amount": 25,
+            "unlock_at": 101,
+            "epoch": 4,
+        },
+    }
+    client = object.__new__(SubstrateRPCClient)
+    client._resolve_account_id = lambda account: f"resolved:{account}"
+
+    def query(module, storage, params=None):
+        queries.append((module, storage, params))
+        return values[storage]
+
+    client._query_value = query
+
+    assert client.get_claimable_reward_balance("alice") == 125
+    assert client.get_pending_reward_balance("alice") == 75
+    assert client.get_reward_balance("alice") == 125
+    assert client.get_reward_maturity_cursor() == 9
+    assert client.get_next_reward_id() == 12
+    assert client.get_pending_reward(9) == values["PendingRewards"]
+    assert queries == [
+        ("Rewards", "ClaimableRewards", ["resolved:alice"]),
+        ("Rewards", "PendingRewardBalances", ["resolved:alice"]),
+        ("Rewards", "ClaimableRewards", ["resolved:alice"]),
+        ("Rewards", "MaturityCursor", None),
+        ("Rewards", "NextRewardId", None),
+        ("Rewards", "PendingRewards", [9]),
+    ]
+
+
+def test_pending_reward_query_rejects_malformed_scale_value():
+    client = object.__new__(SubstrateRPCClient)
+    client._query_value = lambda *_args, **_kwargs: ["not", "a", "struct"]
+
+    with pytest.raises(ConnectionError, match="unexpected non-object"):
+        client.get_pending_reward(0)
+    with pytest.raises(ValueError, match="reward_id"):
+        client.get_pending_reward(-1)
+
+
+def test_reward_solvency_queries_use_global_liabilities_and_sovereign_account():
+    queries = []
+    values = {
+        ("Rewards", "TotalEpochPoolLiability"): 40,
+        ("Rewards", "TotalRewardLiability"): 60,
+        ("Rewards", "TotalRewardsClaimed"): 70,
+        ("Rewards", "TotalRewardsBurned"): 30,
+        ("System", "Account"): {"data": {"free": 125}},
+    }
+    client = object.__new__(SubstrateRPCClient)
+
+    def query(module, storage, params=None):
+        queries.append((module, storage, params))
+        return values[(module, storage)]
+
+    client._query_value = query
+
+    assert client.get_reward_liabilities() == {
+        "epoch_pool": 40,
+        "pending_and_claimable": 60,
+        "total": 100,
+    }
+    assert client.get_reward_pot_balance() == 125
+    assert client.get_reward_accounting_totals() == {"claimed": 70, "burned": 30}
+    assert ("System", "Account", [REWARD_POT_ACCOUNT_ID_HEX]) in queries
+    assert bytes.fromhex(REWARD_POT_ACCOUNT_ID_HEX.removeprefix("0x")) == (
+        b"modl" + b"fl/rewar" + bytes(20)
+    )
 
 
 def _make_rust_bundle():

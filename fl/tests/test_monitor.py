@@ -7,7 +7,12 @@ import json
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from scripts.monitor import format_status, query_chain_status, render_prometheus_metrics  # noqa: E402
+from scripts.monitor import (  # noqa: E402
+    REWARD_POT_ACCOUNT_ID_HEX,
+    format_status,
+    query_chain_status,
+    render_prometheus_metrics,
+)
 
 
 class _FakeValue:
@@ -16,6 +21,9 @@ class _FakeValue:
 
 
 class _FakeSubstrate:
+    def __init__(self):
+        self.query_calls = []
+
     def get_chain_head(self):
         return "0xabc"
 
@@ -23,9 +31,17 @@ class _FakeSubstrate:
         return {"header": {"number": "0x2a"}}
 
     def query(self, *, module, storage_function, params):
+        self.query_calls.append((module, storage_function, params))
+        if (module, storage_function) == ("System", "Account"):
+            assert params == [REWARD_POT_ACCOUNT_ID_HEX]
+            return _FakeValue({"data": {"free": 1000}})
         data = {
             ("Dpos", "ActiveDelegates"): _FakeValue(["alice", "bob", "charlie"]),
             ("Dpos", "CurrentEpoch"): _FakeValue(7),
+            ("Rewards", "TotalEpochPoolLiability"): _FakeValue(400),
+            ("Rewards", "TotalRewardLiability"): _FakeValue(450),
+            ("Rewards", "TotalRewardsClaimed"): _FakeValue(750),
+            ("Rewards", "TotalRewardsBurned"): _FakeValue(25),
             # M8: on-chain DP budget cap.
             ("FlPow", "DpBudgetLimit"): _FakeValue(100000),
         }
@@ -43,12 +59,19 @@ class _FakeSubstrate:
                 (_FakeValue("worker-c"), _FakeValue({"active": True})),
             ],
             ("FlPow", "VerifiedCommitments"): [
-                (_FakeValue(0), _FakeValue([{"worker": "worker-a"}, {"worker": "worker-b"}])),
+                (
+                    _FakeValue(0),
+                    _FakeValue([{"worker": "worker-a"}, {"worker": "worker-b"}]),
+                ),
                 (_FakeValue(1), _FakeValue([{"worker": "worker-c"}])),
             ],
-            ("Rewards", "RewardBalances"): [
+            ("Rewards", "ClaimableRewards"): [
                 (_FakeValue("worker-a"), _FakeValue(100)),
                 (_FakeValue("worker-b"), _FakeValue(250)),
+            ],
+            ("Rewards", "PendingRewardBalances"): [
+                (_FakeValue("worker-a"), _FakeValue(75)),
+                (_FakeValue("worker-c"), _FakeValue(25)),
             ],
             # M8: two live aggregation rounds.
             ("Aggregation", "Rounds"): [
@@ -60,7 +83,10 @@ class _FakeSubstrate:
 
 
 def test_query_chain_status_reads_real_storage_snapshot(monkeypatch):
-    monkeypatch.setattr("scripts.monitor.probe_aggregator", lambda target, timeout=2.0: target == "127.0.0.1:8080")
+    monkeypatch.setattr(
+        "scripts.monitor.probe_aggregator",
+        lambda target, timeout=2.0: target == "127.0.0.1:8080",
+    )
 
     status = query_chain_status(
         "ws://127.0.0.1:9944",
@@ -74,6 +100,14 @@ def test_query_chain_status_reads_real_storage_snapshot(monkeypatch):
     assert status.registered_workers == 2
     assert status.verified_commitments == 3
     assert status.total_rewards_distributed == 350
+    assert status.total_rewards_claimable == 350
+    assert status.total_rewards_pending == 100
+    assert status.reward_epoch_pool_liability == 400
+    assert status.reward_pending_claimable_liability == 450
+    assert status.reward_pot_balance == 1000
+    assert status.reward_solvency_margin == 150
+    assert status.total_rewards_claimed == 750
+    assert status.total_rewards_burned == 25
     assert status.active_delegates == 3
     assert status.current_epoch == 7
     assert status.aggregator_reachable is True
@@ -82,15 +116,25 @@ def test_query_chain_status_reads_real_storage_snapshot(monkeypatch):
     assert status.dp_budget_limit_milli == 100000
 
 
-def test_format_status_includes_aggregator_health():
-    status = query_chain_status(None, substrate=None)
+def test_format_status_includes_aggregator_health_and_reward_solvency():
+    status = query_chain_status("ws://127.0.0.1:9944", substrate=_FakeSubstrate())
     rendered = format_status(status)
     assert "Aggregator:" in rendered
     assert "Chain Status:" in rendered
+    assert "Reward Pot:            1000 CMP" in rendered
+    assert "Epoch Pool Liability:  400 CMP" in rendered
+    assert "Reward Liability:      450 CMP" in rendered
+    assert "Total Liability:       850 CMP" in rendered
+    assert "Reward Solvency:       +150 CMP" in rendered
+    assert "Rewards Claimed:       750 CMP" in rendered
+    assert "Rewards Burned:        25 CMP" in rendered
 
 
 def test_render_prometheus_metrics_exports_snapshot_values(monkeypatch):
-    monkeypatch.setattr("scripts.monitor.probe_aggregator", lambda target, timeout=2.0: target == "127.0.0.1:8080")
+    monkeypatch.setattr(
+        "scripts.monitor.probe_aggregator",
+        lambda target, timeout=2.0: target == "127.0.0.1:8080",
+    )
 
     status = query_chain_status(
         "ws://127.0.0.1:9944",
@@ -105,6 +149,16 @@ def test_render_prometheus_metrics_exports_snapshot_values(monkeypatch):
     assert "flchain_aggregator_reachable 1" in rendered
     assert "flchain_fl_pow_registered_workers 2" in rendered
     assert "flchain_verified_commitments_total 3" in rendered
+    assert "flchain_rewards_claimable 350" in rendered
+    assert "flchain_rewards_pending 100" in rendered
+    assert "flchain_reward_epoch_pool_liability 400" in rendered
+    assert "flchain_reward_pending_claimable_liability 450" in rendered
+    assert "flchain_reward_total_liability 850" in rendered
+    assert "flchain_reward_pot_balance 1000" in rendered
+    assert "flchain_reward_solvency_margin 150" in rendered
+    assert "flchain_rewards_claimed_total 750" in rendered
+    assert "flchain_rewards_burned_total 25" in rendered
+    assert "flchain_rewards_distributed_total 350" in rendered
     assert "flchain_dpos_active_validators 3" in rendered
     assert "flchain_current_epoch 7" in rendered
     assert "flchain_epoch_blocks_remaining 158" in rendered

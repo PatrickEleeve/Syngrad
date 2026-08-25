@@ -58,7 +58,10 @@ def _reexec_into_venv_if_needed() -> None:
 
 _reexec_into_venv_if_needed()
 
-from monitor import probe_aggregator  # noqa: E402  (sibling script)
+from monitor import (  # noqa: E402  (sibling script)
+    REWARD_POT_ACCOUNT_ID_HEX,
+    probe_aggregator,
+)
 
 _HTML_PATH = Path(__file__).with_name("dashboard.html")
 
@@ -203,9 +206,13 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
         str(k): _value_of(v) or {}
         for k, v in _query_map(substrate, "FlPow", "WorkerRecords")
     }
-    reward_balances = {
+    claimable_rewards = {
         str(k): _as_int(v)
-        for k, v in _query_map(substrate, "Rewards", "RewardBalances")
+        for k, v in _query_map(substrate, "Rewards", "ClaimableRewards")
+    }
+    pending_rewards = {
+        str(k): _as_int(v)
+        for k, v in _query_map(substrate, "Rewards", "PendingRewardBalances")
     }
     reputations = {
         str(k): _as_int(v)
@@ -214,6 +221,43 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
     slash_counts = {
         str(k): _as_int(v) for k, v in _query_map(substrate, "Rewards", "SlashCount")
     }
+
+    reward_epoch_pool_liability = _as_int(
+        _query_value(substrate, "Rewards", "TotalEpochPoolLiability")
+    )
+    reward_pending_claimable_liability = _as_int(
+        _query_value(substrate, "Rewards", "TotalRewardLiability")
+    )
+    reward_total_liability = (
+        reward_epoch_pool_liability + reward_pending_claimable_liability
+    )
+    reward_pot_account = (
+        _value_of(
+            _query_value(
+                substrate,
+                "System",
+                "Account",
+                [REWARD_POT_ACCOUNT_ID_HEX],
+            )
+        )
+        or {}
+    )
+    reward_pot_data = (
+        _value_of(reward_pot_account.get("data", reward_pot_account.get("Data", {})))
+        if isinstance(reward_pot_account, dict)
+        else {}
+    ) or {}
+    reward_pot_balance = (
+        _as_int(reward_pot_data.get("free", reward_pot_data.get("Free", 0)))
+        if isinstance(reward_pot_data, dict)
+        else 0
+    )
+    total_rewards_claimed = _as_int(
+        _query_value(substrate, "Rewards", "TotalRewardsClaimed")
+    )
+    total_rewards_burned = _as_int(
+        _query_value(substrate, "Rewards", "TotalRewardsBurned")
+    )
 
     submissions_by_worker: dict[str, int] = {}
     for commitment in commitments:
@@ -236,7 +280,11 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
                 "submissions": submissions_by_worker.get(account, 0),
                 "avg_norm_quantized": _as_int(record.get("avg_norm_quantized")),
                 "has_vrf_key": _value_of(record.get("vrf_public_key")) is not None,
-                "reward_balance": reward_balances.get(account, 0),
+                # ``reward_balance`` remains the compatibility field consumed
+                # by older dashboard clients; it now means claimable only.
+                "reward_balance": claimable_rewards.get(account, 0),
+                "claimable_reward": claimable_rewards.get(account, 0),
+                "pending_reward": pending_rewards.get(account, 0),
                 "reputation": reputations.get(account, 0),
                 "slash_count": slash_counts.get(account, 0),
             }
@@ -267,7 +315,17 @@ def collect_status(substrate: Any, aggregator_target: str | None) -> dict[str, A
         "workers": workers,
         "commitments": commitments,
         "audits": audits,
-        "total_rewards": sum(reward_balances.values()),
+        # Preserve the old JSON field as a claimable-only compatibility alias.
+        "total_rewards": sum(claimable_rewards.values()),
+        "total_claimable_rewards": sum(claimable_rewards.values()),
+        "total_pending_rewards": sum(pending_rewards.values()),
+        "reward_epoch_pool_liability": reward_epoch_pool_liability,
+        "reward_pending_claimable_liability": reward_pending_claimable_liability,
+        "reward_total_liability": reward_total_liability,
+        "reward_pot_balance": reward_pot_balance,
+        "reward_solvency_margin": reward_pot_balance - reward_total_liability,
+        "total_rewards_claimed": total_rewards_claimed,
+        "total_rewards_burned": total_rewards_burned,
         "aggregator_reachable": probe_aggregator(aggregator_target),
         "aggregator_target": aggregator_target,
     }

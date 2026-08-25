@@ -1,5 +1,7 @@
 use crate as flchain_task_registry;
 
+use std::cell::RefCell;
+
 use frame_support::{
     BoundedVec, assert_noop, assert_ok, construct_runtime, derive_impl,
     traits::{ConstU16, ConstU32, ConstU128},
@@ -12,6 +14,44 @@ use crate::{
 };
 
 type Block = frame_system::mocking::MockBlock<Test>;
+
+thread_local! {
+    static COMPLETION_DRAINED: RefCell<bool> = const { RefCell::new(true) };
+    static COMPLETION_OBSERVER_REJECTS: RefCell<bool> = const { RefCell::new(false) };
+    static COMPLETION_REQUESTS_OBSERVED: RefCell<Vec<(crate::TaskId, u32)>> = const { RefCell::new(Vec::new()) };
+    static COMPLETIONS_OBSERVED: RefCell<Vec<(crate::TaskId, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub struct MockCompletionGuard;
+
+impl crate::TaskCompletionGuard for MockCompletionGuard {
+    fn is_drained(_task_id: crate::TaskId, _drain_epoch: u32) -> bool {
+        COMPLETION_DRAINED.with(|value| *value.borrow())
+    }
+}
+
+pub struct MockCompletionObserver;
+
+impl crate::TaskCompletionObserver for MockCompletionObserver {
+    fn on_requested(
+        task_id: crate::TaskId,
+        drain_epoch: u32,
+    ) -> frame_support::dispatch::DispatchResult {
+        if COMPLETION_OBSERVER_REJECTS.with(|value| *value.borrow()) {
+            return Err(crate::Error::<Test>::TaskCompletionInFlight.into());
+        }
+        COMPLETION_REQUESTS_OBSERVED.with(|values| {
+            values.borrow_mut().push((task_id, drain_epoch));
+        });
+        Ok(())
+    }
+
+    fn on_completed(task_id: crate::TaskId, drain_epoch: u32) {
+        COMPLETIONS_OBSERVED.with(|values| {
+            values.borrow_mut().push((task_id, drain_epoch));
+        });
+    }
+}
 
 construct_runtime!(
     pub enum Test {
@@ -47,6 +87,8 @@ impl crate::Config for Test {
     // Test mocks seed CurrentEpoch via on_new_epoch, so a constant provider is fine.
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
+    type TaskCompletionGuard = MockCompletionGuard;
+    type TaskCompletionObserver = MockCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = frame_support::traits::ConstBool<true>;
     type Currency = Balances;
@@ -58,6 +100,7 @@ impl crate::Config for Test {
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
+    type TaskCompletionCooldownBlocks = frame_support::traits::ConstU64<5>;
     type MaxCheckpointCidLen = ConstU32<96>;
     type MinTaskRewardBudget = ConstU128<10_000>;
     type MaxAggregators = ConstU32<8>;
@@ -68,6 +111,8 @@ impl crate::Config for Test {
 const CREATOR: u64 = 50;
 /// Default reward escrow used by the tests.
 const BUDGET: u128 = 10_000;
+/// Dead-at-genesis account used as the mock rewards pallet sovereign pot.
+const REWARD_POT: u64 = 101;
 
 fn v2_sketch_config() -> SketchConfig {
     SketchConfig {
@@ -81,6 +126,10 @@ fn v2_sketch_config() -> SketchConfig {
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
+    COMPLETION_DRAINED.with(|value| *value.borrow_mut() = true);
+    COMPLETION_OBSERVER_REJECTS.with(|value| *value.borrow_mut() = false);
+    COMPLETION_REQUESTS_OBSERVED.with(|values| values.borrow_mut().clear());
+    COMPLETIONS_OBSERVED.with(|values| values.borrow_mut().clear());
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .expect("mock storage");
@@ -93,6 +142,18 @@ fn new_test_ext() -> sp_io::TestExternalities {
     .assimilate_storage(&mut storage)
     .expect("balances genesis");
     storage.into()
+}
+
+fn request_and_complete_task(origin: RuntimeOrigin, task_id: crate::TaskId) {
+    assert_ok!(TaskRegistry::request_task_completion(
+        origin.clone(),
+        task_id
+    ));
+    let ready = TaskRegistry::task_completion_request(task_id)
+        .expect("completion request")
+        .complete_after;
+    System::set_block_number(ready);
+    assert_ok!(TaskRegistry::complete_task(origin, task_id));
 }
 
 #[test]
@@ -363,7 +424,7 @@ fn pallet_completes_task() {
         ));
 
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::root(), 0));
+        request_and_complete_task(RuntimeOrigin::root(), 0);
         assert_eq!(
             TaskRegistry::tasks(0).expect("task exists").status,
             TaskStatus::Completed
@@ -421,7 +482,7 @@ fn complete_task_requires_assigned_state() {
         );
 
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::root(), 0));
+        request_and_complete_task(RuntimeOrigin::root(), 0);
 
         // Completed -> TaskAlreadyCompleted (and per-task index storage is
         // released by HIGH-2).
@@ -468,7 +529,7 @@ fn complete_task_releases_per_task_storage_and_frees_a_slot() {
 
         // Completing frees a slot.
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
-        assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::root(), 0));
+        request_and_complete_task(RuntimeOrigin::root(), 0);
         assert_eq!(TaskRegistry::active_task_count(), 7);
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
@@ -476,6 +537,200 @@ fn complete_task_releases_per_task_storage_and_frees_a_slot() {
             BUDGET,
         ));
         assert_eq!(TaskRegistry::active_task_count(), 8);
+    });
+}
+
+#[test]
+fn complete_task_refunds_only_the_undrawn_reward_escrow() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+        let creator_free_before = pallet_balances::Pallet::<Test>::free_balance(CREATOR);
+        let issuance_before = pallet_balances::Pallet::<Test>::total_issuance();
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::signed(CREATOR), 0,));
+
+        // Already-drawn funding belongs to the reward pot and must survive
+        // task completion; only the named-reserve remainder is refundable.
+        assert_eq!(TaskRegistry::draw_task_reward(0, &REWARD_POT, 400), 400);
+        request_and_complete_task(RuntimeOrigin::signed(CREATOR), 0);
+
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::free_balance(REWARD_POT),
+            400
+        );
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::free_balance(CREATOR),
+            creator_free_before - 400,
+        );
+        assert_eq!(
+            <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+                u64,
+            >>::reserved_balance_named(&crate::TASK_RESERVE_ID, &CREATOR),
+            0,
+        );
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::total_issuance(),
+            issuance_before
+        );
+        assert_eq!(TaskRegistry::task_reward_escrow(0), 0);
+        System::assert_has_event(RuntimeEvent::TaskRegistry(
+            crate::Event::TaskRewardRefunded {
+                task_id: 0,
+                creator: CREATOR,
+                amount: BUDGET - 400,
+            },
+        ));
+    });
+}
+
+#[test]
+fn completing_one_task_does_not_refund_a_sibling_tasks_reserve() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            9_900,
+            2,
+        ));
+        let creator_free_before = pallet_balances::Pallet::<Test>::free_balance(CREATOR);
+        for _ in 0..2 {
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(CREATOR),
+                default_task_params(1),
+                BUDGET,
+            ));
+        }
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 1));
+        assert_eq!(
+            TaskRegistry::creator_reward_escrow_total(CREATOR),
+            BUDGET * 2
+        );
+        assert_eq!(TaskRegistry::draw_task_reward(0, &REWARD_POT, 400), 400);
+        assert_eq!(
+            TaskRegistry::creator_reward_escrow_total(CREATOR),
+            BUDGET * 2 - 400
+        );
+
+        request_and_complete_task(RuntimeOrigin::root(), 0);
+        assert_eq!(TaskRegistry::task_reward_escrow(0), 0);
+        assert_eq!(TaskRegistry::task_reward_escrow(1), BUDGET);
+        assert_eq!(TaskRegistry::task_creators(1), Some(CREATOR));
+        assert_eq!(TaskRegistry::creator_reward_escrow_total(CREATOR), BUDGET);
+        assert_eq!(
+            <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+                u64,
+            >>::reserved_balance_named(&crate::TASK_RESERVE_ID, &CREATOR),
+            BUDGET,
+        );
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::free_balance(CREATOR),
+            creator_free_before - BUDGET - 400,
+        );
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::free_balance(REWARD_POT),
+            400,
+        );
+
+        request_and_complete_task(RuntimeOrigin::root(), 1);
+        assert_eq!(
+            <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+                u64,
+            >>::reserved_balance_named(&crate::TASK_RESERVE_ID, &CREATOR),
+            0,
+        );
+        assert_eq!(TaskRegistry::creator_reward_escrow_total(CREATOR), 0);
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::free_balance(CREATOR),
+            creator_free_before - 400,
+        );
+    });
+}
+
+#[test]
+fn complete_task_cannot_consume_a_sibling_tasks_reserve_after_ledger_drift() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 1));
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::root(),
+            0,
+        ));
+        let ready = TaskRegistry::task_completion_request(0)
+            .expect("completion request")
+            .complete_after;
+        System::set_block_number(ready);
+
+        // Simulate corrupt/legacy state: the aggregate named reserve is one
+        // unit below the two authoritative task ledgers. It still exceeds
+        // task 0's individual escrow, so checking only `unreserve_named`'s
+        // remainder would silently take that unit from task 1.
+        let (imbalance, remainder) =
+            <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+                u64,
+            >>::slash_reserved_named(&crate::TASK_RESERVE_ID, &CREATOR, 1);
+        assert_eq!(remainder, 0);
+        drop(imbalance);
+        let free_before = pallet_balances::Pallet::<Test>::free_balance(CREATOR);
+
+        assert_noop!(
+            TaskRegistry::complete_task(RuntimeOrigin::root(), 0),
+            crate::Error::<Test>::EscrowInvariantViolated,
+        );
+
+        assert_eq!(
+            TaskRegistry::tasks(0).expect("task remains").status,
+            TaskStatus::Assigned,
+        );
+        assert!(!TaskRegistry::task_assignments(0).is_empty());
+        assert_eq!(TaskRegistry::task_creators(0), Some(CREATOR));
+        assert_eq!(TaskRegistry::task_reward_escrow(0), BUDGET);
+        assert_eq!(TaskRegistry::task_creators(1), Some(CREATOR));
+        assert_eq!(TaskRegistry::task_reward_escrow(1), BUDGET);
+        assert_eq!(
+            TaskRegistry::creator_reward_escrow_total(CREATOR),
+            BUDGET * 2
+        );
+        assert_eq!(TaskRegistry::active_task_count(), 2);
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::free_balance(CREATOR),
+            free_before
+        );
+        assert_eq!(
+            <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+                u64,
+            >>::reserved_balance_named(&crate::TASK_RESERVE_ID, &CREATOR),
+            BUDGET * 2 - 1,
+        );
     });
 }
 
@@ -1026,7 +1281,7 @@ fn advance_task_epoch_unchecked_requires_assigned_state() {
         assert_eq!(TaskRegistry::advance_task_epoch_unchecked(0).unwrap(), 2);
         assert_eq!(TaskRegistry::tasks(0).unwrap().epoch, 2);
 
-        assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::root(), 0));
+        request_and_complete_task(RuntimeOrigin::root(), 0);
         assert_noop!(
             TaskRegistry::advance_task_epoch_unchecked(0),
             crate::Error::<Test>::TaskNotAssignable,
@@ -1193,6 +1448,7 @@ fn create_task_escrows_reward_budget_from_creator() {
         );
         assert_eq!(TaskRegistry::task_reward_escrow(0), BUDGET);
         assert_eq!(TaskRegistry::task_creators(0), Some(CREATOR));
+        assert_eq!(TaskRegistry::creator_reward_escrow_total(CREATOR), BUDGET);
 
         // Root can no longer create tasks: task creation is a funded,
         // permissionless operation.
@@ -1304,7 +1560,60 @@ fn create_and_complete_are_gated_during_active_task_migration() {
 }
 
 #[test]
-fn draw_task_reward_burns_escrowed_reserve() {
+fn draw_task_reward_moves_escrow_into_beneficiary_without_changing_issuance() {
+    new_test_ext().execute_with(|| {
+        let issuance_before = pallet_balances::Pallet::<Test>::total_issuance();
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(1),
+            BUDGET,
+        ));
+
+        // The beneficiary starts dead. Resolving the negative imbalance both
+        // creates it and preserves issuance; this is a transfer, not a burn.
+        assert_eq!(pallet_balances::Pallet::<Test>::free_balance(REWARD_POT), 0);
+        assert_eq!(TaskRegistry::draw_task_reward(0, &REWARD_POT, 400), 400);
+        assert_eq!(TaskRegistry::task_reward_escrow(0), BUDGET - 400);
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::reserved_balance(CREATOR),
+            BUDGET - 400
+        );
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::free_balance(REWARD_POT),
+            400
+        );
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::total_issuance(),
+            issuance_before
+        );
+
+        // Draw more than remains: clamped to the remaining escrow.
+        assert_eq!(
+            TaskRegistry::draw_task_reward(0, &REWARD_POT, BUDGET),
+            BUDGET - 400,
+        );
+        assert_eq!(TaskRegistry::task_reward_escrow(0), 0);
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::reserved_balance(CREATOR),
+            0
+        );
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::free_balance(REWARD_POT),
+            BUDGET,
+        );
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::total_issuance(),
+            issuance_before
+        );
+
+        // Exhausted escrow / unknown tasks draw nothing.
+        assert_eq!(TaskRegistry::draw_task_reward(0, &REWARD_POT, 1), 0);
+        assert_eq!(TaskRegistry::draw_task_reward(99, &REWARD_POT, 1), 0);
+    });
+}
+
+#[test]
+fn draw_task_reward_fails_closed_when_creator_reserve_and_ledgers_diverge() {
     new_test_ext().execute_with(|| {
         assert_ok!(TaskRegistry::create_task(
             RuntimeOrigin::signed(CREATOR),
@@ -1312,30 +1621,31 @@ fn draw_task_reward_burns_escrowed_reserve() {
             BUDGET,
         ));
 
-        // Draw part of the escrow: reserve shrinks by the same amount (burn).
-        assert_eq!(TaskRegistry::draw_task_reward(0, 400), 400);
-        assert_eq!(TaskRegistry::task_reward_escrow(0), BUDGET - 400);
-        assert_eq!(
-            pallet_balances::Pallet::<Test>::reserved_balance(CREATOR),
-            BUDGET - 400
-        );
+        // Simulate a pre-existing slash/corrupt legacy ledger. The aggregate
+        // creator invariant must stop the draw entirely; accepting a partial
+        // slash could consume reserve backing owned by a sibling task.
+        let (imbalance, remainder) =
+            <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+                u64,
+            >>::slash_reserved_named(&crate::TASK_RESERVE_ID, &CREATOR, 1);
+        assert_eq!(remainder, 0);
+        drop(imbalance);
 
-        // Draw more than remains: clamped to the remaining escrow.
-        assert_eq!(TaskRegistry::draw_task_reward(0, BUDGET), BUDGET - 400);
-        assert_eq!(TaskRegistry::task_reward_escrow(0), 0);
+        assert_eq!(TaskRegistry::draw_task_reward(0, &REWARD_POT, BUDGET), 0);
+        assert_eq!(TaskRegistry::task_reward_escrow(0), BUDGET);
+        assert_eq!(TaskRegistry::creator_reward_escrow_total(CREATOR), BUDGET);
+        assert_eq!(pallet_balances::Pallet::<Test>::free_balance(REWARD_POT), 0,);
         assert_eq!(
-            pallet_balances::Pallet::<Test>::reserved_balance(CREATOR),
-            0
+            <pallet_balances::Pallet<Test> as frame_support::traits::NamedReservableCurrency<
+                u64,
+            >>::reserved_balance_named(&crate::TASK_RESERVE_ID, &CREATOR),
+            BUDGET - 1,
         );
-
-        // Exhausted escrow / unknown tasks draw nothing.
-        assert_eq!(TaskRegistry::draw_task_reward(0, 1), 0);
-        assert_eq!(TaskRegistry::draw_task_reward(99, 1), 0);
     });
 }
 
 #[test]
-fn task_lifecycle_calls_accept_creator_or_root_only() {
+fn creator_requests_completion_and_any_signer_can_finalize_only_after_drain() {
     new_test_ext().execute_with(|| {
         assert_ok!(TaskRegistry::register_worker(
             RuntimeOrigin::signed(1),
@@ -1350,17 +1660,85 @@ fn task_lifecycle_calls_accept_creator_or_root_only() {
             BUDGET,
         ));
 
-        // A third party can neither assign nor complete the task.
+        // Only the creator (or Root) may assign or announce completion.
         assert_noop!(
             TaskRegistry::assign_task(RuntimeOrigin::signed(7), 0),
             crate::Error::<Test>::NotTaskOwner,
         );
         assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::signed(CREATOR), 0));
         assert_noop!(
-            TaskRegistry::complete_task(RuntimeOrigin::signed(7), 0),
+            TaskRegistry::complete_task(RuntimeOrigin::root(), 0),
+            crate::Error::<Test>::TaskCompletionNotRequested,
+        );
+        assert_noop!(
+            TaskRegistry::request_task_completion(RuntimeOrigin::signed(7), 0),
             crate::Error::<Test>::NotTaskOwner,
         );
-        assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::root(), 0));
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(CREATOR),
+            0,
+        ));
+        assert_noop!(
+            TaskRegistry::request_task_completion(RuntimeOrigin::signed(CREATOR), 0),
+            crate::Error::<Test>::TaskCompletionAlreadyRequested,
+        );
+        COMPLETION_REQUESTS_OBSERVED.with(|values| {
+            assert_eq!(values.borrow().as_slice(), &[(0, 1)]);
+        });
+        assert!(!TaskRegistry::task_accepts_new_work(0));
+
+        // Finalization is a permissionless crank but cannot bypass time or
+        // cross-pallet drain state; the refund beneficiary remains CREATOR.
+        assert_noop!(
+            TaskRegistry::complete_task(RuntimeOrigin::signed(7), 0),
+            crate::Error::<Test>::TaskCompletionDelayActive,
+        );
+        let ready = TaskRegistry::task_completion_request(0)
+            .expect("completion request")
+            .complete_after;
+        System::set_block_number(ready);
+        COMPLETION_DRAINED.with(|value| *value.borrow_mut() = false);
+        assert_noop!(
+            TaskRegistry::complete_task(RuntimeOrigin::signed(7), 0),
+            crate::Error::<Test>::TaskCompletionInFlight,
+        );
+        COMPLETION_DRAINED.with(|value| *value.borrow_mut() = true);
+        assert_ok!(TaskRegistry::complete_task(RuntimeOrigin::signed(7), 0));
+        COMPLETIONS_OBSERVED.with(|values| {
+            assert_eq!(values.borrow().as_slice(), &[(0, 1)]);
+        });
+        assert_eq!(
+            pallet_balances::Pallet::<Test>::reserved_balance(CREATOR),
+            0
+        );
+    });
+}
+
+#[test]
+fn completion_request_rolls_back_when_the_drain_snapshot_cannot_be_created() {
+    new_test_ext().execute_with(|| {
+        assert_ok!(TaskRegistry::register_worker(
+            RuntimeOrigin::signed(1),
+            16,
+            1_000,
+            9_900,
+            1,
+        ));
+        assert_ok!(TaskRegistry::create_task(
+            RuntimeOrigin::signed(CREATOR),
+            default_task_params(3),
+            BUDGET,
+        ));
+        assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
+
+        COMPLETION_OBSERVER_REJECTS.with(|value| *value.borrow_mut() = true);
+        assert_noop!(
+            TaskRegistry::request_task_completion(RuntimeOrigin::signed(CREATOR), 0),
+            crate::Error::<Test>::TaskCompletionInFlight,
+        );
+        assert!(TaskRegistry::task_completion_request(0).is_none());
+        assert!(TaskRegistry::task_accepts_new_work(0));
+        COMPLETION_REQUESTS_OBSERVED.with(|values| assert!(values.borrow().is_empty()));
     });
 }
 

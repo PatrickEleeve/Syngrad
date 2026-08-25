@@ -10,7 +10,7 @@ fork choice or block finality.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `33` |
+| Runtime `spec_version` | `34` |
 | FL protocol version | `3` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -23,10 +23,36 @@ fork choice or block finality.
 | Audit outcomes | `PASS, FAIL, INCONCLUSIVE` |
 | `INCONCLUSIVE` reward policy | `withhold-task-no-slash` |
 | `retry_audit_committee` call index | `18` |
+| Reward funding model | `task-reserve-to-sovereign-pot` |
+| Reward sovereign `PalletId` | `fl/rewar` |
+| Reward claimable on chain | `True` |
+| Reward maturity policy | `audit-finality-then-delay` |
+| Reward maturity delay (blocks) | `1` |
+| Reward maturity batch cap | `64` |
+| `mature_rewards` / `claim_rewards` call indices | `10` / `11` |
+| Legacy Root reward funding | `False` |
+| Undrawn task escrow policy | `refund-creator` |
+| Reward slash/residue sink | `burn` |
+| Per-epoch reward backing | `strict-per-epoch-pool-equality` |
+| Legacy epoch-pool rollout | `fail-closed-reset-required` |
+| Task completion policy | `creator-request-permissionless-drained-finalize` |
+| Task completion request/finalize call indices | `18` / `4` |
+| Task completion cooldown (blocks) | `1400` |
+| Task completion drain scope | `aggregation-audit-reward` |
+| Rejects new commitments after completion request | `True` |
+| Completion escrow recipient | `stored-task-creator` |
+| Completion snapshot policy | `transactional-bounded-shard-snapshot` |
+| Missing completion snapshot | `fail-closed-reset-required` |
+| Completion request weight bound | `MaxAssignmentsPerTask` |
+| Completion carry policy | `preserve-barrier-carry-drain-admitted-only` |
+| Completion guard storage | `TaskRegistry.TaskCompletionRequests, Aggregation.CompletionDrainStatus, Aggregation.CompletionDrainPendingShards, FlPow.PendingSelectionsByTask, FlPow.VerifiedV2CommitmentShards, Rewards.UnsettledRewardEpochsByTask` |
+| Closing-epoch terminal failure | `closing-epoch-withhold-no-worker-fault` |
+| Creator reward escrow accounting | `aggregate-named-reserve-equality` |
+| Creator reward escrow storage | `TaskRegistry.CreatorRewardEscrowTotal` |
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
 | Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
 | Protobuf package | `flchain.v1` |
-| Python min supported runtime spec | `33` |
+| Python min supported runtime spec | `34` |
 | PoTT required in production | `True` |
 | Default audit policy configured in production | `True` |
 | Unattested finalize allowed in production | `False` |

@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts.auditor_settle_loop import (
+    RewardMaturityCrank,
     close_elapsed_audit_challenges,
     close_elapsed_audit_votes,
     discover_settlement_frontier,
@@ -654,6 +655,85 @@ def test_settlement_frontier_resumes_from_task_markers_without_history_replay():
         settle_lag=1,
         configured_start=12,
     ) == 12
+
+
+class _RewardMaturityChain:
+    def __init__(
+        self,
+        *,
+        cursor=0,
+        next_reward_id=10,
+        block=20,
+        unlock_at=10,
+        advances=True,
+    ):
+        self.cursor = cursor
+        self.next_reward_id = next_reward_id
+        self.block = block
+        self.unlock_at = unlock_at
+        self.advances = advances
+        self.calls = []
+
+    def get_reward_maturity_cursor(self):
+        return self.cursor
+
+    def get_next_reward_id(self):
+        return self.next_reward_id
+
+    def get_pending_reward(self, reward_id):
+        assert reward_id == self.cursor
+        return {
+            "account": "alice",
+            "amount": 25,
+            "unlock_at": self.unlock_at,
+            "epoch": 3,
+        }
+
+    def get_block_number(self):
+        return self.block
+
+    def mature_rewards(self, *, max_items):
+        self.calls.append(max_items)
+        if self.advances:
+            self.cursor = min(self.next_reward_id, self.cursor + max_items)
+        return "0xreward"
+
+
+def test_reward_maturity_crank_is_due_aware_and_batch_bounded():
+    future = _RewardMaturityChain(block=9, unlock_at=10)
+    assert RewardMaturityCrank(future, max_batches=2, max_items=3).run_once() == 0
+    assert future.calls == []
+
+    due = _RewardMaturityChain(block=10, unlock_at=10)
+    crank = RewardMaturityCrank(due, max_batches=2, max_items=3)
+    assert crank.run_once() == 2
+    assert due.calls == [3, 3]
+    assert due.cursor == 6
+
+
+def test_reward_maturity_crank_quarantines_unchanged_no_progress_frontier():
+    chain = _RewardMaturityChain(advances=False)
+    crank = RewardMaturityCrank(chain, max_batches=4, max_items=3)
+
+    # At most one paid no-op reaches the chain. Subsequent loop ticks see the
+    # same cursor/next/pending fingerprint and do not spin fees forever.
+    assert crank.run_once() == 1
+    assert crank.run_once() == 0
+    assert chain.calls == [3]
+
+    # A real frontier mutation permits one fresh attempt.
+    chain.next_reward_id += 1
+    assert crank.run_once() == 1
+    assert chain.calls == [3, 3]
+
+
+def test_reward_maturity_crank_advances_cursor_holes_without_block_probe():
+    chain = _RewardMaturityChain(cursor=4, next_reward_id=5)
+    chain.get_pending_reward = lambda reward_id: None
+    chain.get_block_number = lambda: pytest.fail("holes do not need a due-block read")
+
+    assert RewardMaturityCrank(chain, max_batches=1, max_items=2).run_once() == 1
+    assert chain.cursor == 5
 
 
 def test_operator_retains_reveal_through_challenge_window_then_prunes(tmp_path):

@@ -149,6 +149,78 @@ remote DA transport with per-worker write ACLs, verifier read ACLs, durable
 availability semantics and terminal cleanup. NFS/EFS or same-named Docker
 volumes are not an accepted production substitute.
 
+### A6. Currency-backed reward claims
+
+**Status: landed (spec 34); testnet reset and operational monitoring are part
+of rollout.** Creator task escrow now moves into the stable `fl/rewar`
+sovereign reward pot before an epoch-pool liability is recorded. Settlement
+still waits for terminal audit/challenge state, then creates a delayed pending
+reward; a bounded permissionless maturity crank makes it claimable, and only
+the signed beneficiary can transfer real pot currency out. Slashing burns the
+same actual pot backing removed from pending/claimable liability, epoch residue
+is explicitly burned, and task completion refunds undrawn creator escrow.
+`BackedEpochRewardPool` additionally proves each epoch's local funding; exact
+pool/backing equality is required before settlement, preventing a solvent new
+epoch from subsidizing historical state. `CreatorRewardEscrowTotal` similarly
+ties every creator's shared named reserve to the sum of its task ledgers, so a
+corrupt task cannot take a sibling task's escrow.
+
+Completion is not an owner-triggered immediate refund. Creator/Root call 18
+announces shutdown, rejects new commitments immediately, snapshots the drain
+epoch, and starts the runtime's 1,400-block cooldown. The request and
+Aggregation's bounded committed/live-shard snapshot are one transaction; a
+snapshot failure cannot leave admission closed with an incomplete barrier.
+The snapshot is sourced from FlPow `VerifiedV2CommitmentShards` and stored in
+Aggregation `CompletionDrainPendingShards` / `CompletionDrainStatus`;
+`PendingSelectionsByTask` and Rewards `UnsettledRewardEpochsByTask` supply the
+other task-local guards. Call 18 charges the observer scan with a
+`MaxAssignmentsPerTask` bound. A live request missing its Aggregation snapshot
+is conservatively undrained, and missing terminal status cannot become worker
+failure.
+The snapshot preserves every carry-forward `EpochActiveShards` member, but a
+carry-only sibling is not added to the actionable pending frontier and cannot
+open a shutdown round. If the admitted shards drain without satisfying that
+preserved multi-shard barrier, the cached terminal state makes Rewards abstain
+and permits the remaining guards to quiesce instead of fabricating a worker
+failure or an endless round cadence.
+Afterward any signer may drive call 4, but the runtime refuses finalization
+until aggregation rounds, delayed/open audits and challenges, and reward
+contributions/epoch-pool state are all empty. Task-local FlPow/Rewards counters
+and Aggregation's pending-shard plus terminal-failure cache make this hot path
+O(1) without repeatedly decoding proof-bearing commitments. The stored creator
+is the fixed refund recipient, and successful completion cleans the snapshot.
+A stalled committee or aggregator therefore delays completion without being
+scored as worker failure.
+
+The historical `RewardBalances` prefix remains frozen and unclaimable. Root
+call 0 is an ABI tombstone: an authorized Root call returns
+`LegacyRewardFundingRetired`, while a signed call remains `BadOrigin`. There is
+no storage migration that invents backing for old entries or reconstructs
+creator totals or the spec-34 `TaskCompletionRequests`,
+`CompletionDrainStatus`, `CompletionDrainPendingShards`,
+`VerifiedV2CommitmentShards`, `PendingSelectionsByTask`, and
+`UnsettledRewardEpochsByTask` state. Spec 34 is therefore a
+testnet-reset boundary: before reset,
+request task completion, stop admission, and drain or explicitly abandon active
+aggregation, audit/challenge, epoch-pool, settlement, and maturity work. Start
+the replacement chain with empty legacy, creator-total/completion,
+epoch-pool/backing, pending, and claimable state. An accidental live upgrade
+fails closed on the first old non-zero epoch pool; pause and reset/rollback
+rather than weakening the equality guard. This runtime change does not alter
+wire encodings, so protocol version remains 3.
+
+For operation, alert on a negative reward solvency margin:
+
+```text
+reward_pot_free_balance
+  - (TotalEpochPoolLiability + TotalRewardLiability)
+```
+
+Settlement and maturity are both bounded cranks and must be kept live; a stale
+crank is a liveness incident, not permission to bypass audit finality or mint a
+payout. Claims, reward burns, task refunds, and both liabilities must be
+reconciled during deployment acceptance.
+
 ### A4-followup / B4. Fleet ε calibration (LAUNCH BLOCKER)
 The audit's tolerance ε is what separates "floating-point reassociation
 across different hardware" from "this worker fabricated its update". It has
@@ -291,6 +363,14 @@ finalizations + loss reports + the all-shards epoch barrier).
   execution block — 3-second no-runner no-log failures — not code).
 * Public testnet genesis + bootnode infrastructure, external security
   review, key-management runbooks (`docs/RELEASE.md` checklist).
+* For the spec-34 testnet reset, issue completion requests, stop admission,
+  resolve or explicitly abandon in-flight aggregation/audit/reward state, and
+  start with empty `CreatorRewardEscrowTotal`, `TaskCompletionRequests`,
+  `CompletionDrainStatus`, `CompletionDrainPendingShards`,
+  `VerifiedV2CommitmentShards`, `PendingSelectionsByTask`,
+  `UnsettledRewardEpochsByTask`, and reward/backing ledgers. Verify
+  the per-epoch backing equality, reward-pot solvency margin, and
+  settlement/maturity/completion crank alerts before reopening admission.
 
 ## Execution order
 

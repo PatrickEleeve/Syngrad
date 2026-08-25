@@ -37,6 +37,20 @@ impl pallet_balances::Config for Test {
     type MaxReserves = ConstU32<8>;
 }
 
+pub struct MockTaskCompletionObserver;
+impl pallet_task_registry::TaskCompletionObserver for MockTaskCompletionObserver {
+    fn on_requested(
+        task_id: pallet_task_registry::TaskId,
+        drain_epoch: u32,
+    ) -> frame_support::dispatch::DispatchResult {
+        Aggregation::begin_completion_drain(task_id, drain_epoch)
+    }
+
+    fn on_completed(task_id: pallet_task_registry::TaskId, drain_epoch: u32) {
+        Aggregation::finish_completion_drain(task_id, drain_epoch);
+    }
+}
+
 impl pallet_task_registry::Config for Test {
     type MinVerifierBond = ConstU128<1_000>;
     type MaxVerifiers = ConstU32<64>;
@@ -46,6 +60,8 @@ impl pallet_task_registry::Config for Test {
     type MaxActiveTasks = ConstU32<8>;
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
+    type TaskCompletionGuard = ();
+    type TaskCompletionObserver = MockTaskCompletionObserver;
     type InitialWorkerReliabilityBps = ConstU16<5_000>;
     type AllowV1Tasks = ConstBool<true>;
     type Currency = Balances;
@@ -57,6 +73,7 @@ impl pallet_task_registry::Config for Test {
     type AllowUnpricedTasks = frame_support::traits::ConstBool<true>;
     type MinAggregatorBond = ConstU128<5_000>;
     type DefaultUnbondingDelayBlocks = frame_support::traits::ConstU64<0>;
+    type TaskCompletionCooldownBlocks = frame_support::traits::ConstU64<0>;
     type MaxCheckpointCidLen = ConstU32<96>;
     type MinTaskRewardBudget = ConstU128<10_000>;
     type MaxAggregators = ConstU32<8>;
@@ -146,17 +163,37 @@ std::thread_local! {
     > = const { std::cell::RefCell::new(Vec::new()) };
     static SKETCH_VERIFIED: std::cell::RefCell<Vec<(u64, u32, u64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static FULL_COMMITMENT_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SHARD_PRESENCE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub struct MockCommitments;
 impl crate::V2CommitmentProvider<u64> for MockCommitments {
     fn verified_v2_commitments(task_id: u64, epoch: u32) -> Vec<crate::V2CommitmentInfo<u64>> {
+        FULL_COMMITMENT_READS.with(|count| count.set(count.get() + 1));
         V2_COMMITMENTS.with(|cell| {
             cell.borrow()
                 .iter()
                 .filter(|(task, ep, _)| *task == task_id && *ep == epoch)
                 .map(|(_, _, info)| info.clone())
                 .collect()
+        })
+    }
+
+    fn verified_v2_commitment_shards(task_id: u64, epoch: u32) -> Vec<u16> {
+        SHARD_PRESENCE_READS.with(|count| count.set(count.get() + 1));
+        V2_COMMITMENTS.with(|cell| {
+            let mut shards = Vec::new();
+            for (_, _, info) in cell
+                .borrow()
+                .iter()
+                .filter(|(task, ep, _)| *task == task_id && *ep == epoch)
+            {
+                if !shards.contains(&info.shard_index) {
+                    shards.push(info.shard_index);
+                }
+            }
+            shards
         })
     }
 }
@@ -175,6 +212,20 @@ fn register_v2_commitment(task_id: u64, epoch: u32, info: crate::V2CommitmentInf
 fn clear_mock_commitments() {
     V2_COMMITMENTS.with(|cell| cell.borrow_mut().clear());
     SKETCH_VERIFIED.with(|cell| cell.borrow_mut().clear());
+    FULL_COMMITMENT_READS.with(|count| count.set(0));
+    SHARD_PRESENCE_READS.with(|count| count.set(0));
+}
+
+fn reset_commitment_read_counts() {
+    FULL_COMMITMENT_READS.with(|count| count.set(0));
+    SHARD_PRESENCE_READS.with(|count| count.set(0));
+}
+
+fn commitment_read_counts() -> (u32, u32) {
+    (
+        FULL_COMMITMENT_READS.with(std::cell::Cell::get),
+        SHARD_PRESENCE_READS.with(std::cell::Cell::get),
+    )
 }
 
 /// Ensure a synthetic legacy V2.0 commitment (no vector metadata) exists for
@@ -936,6 +987,7 @@ fn timeout_archives_attempt_and_rotates_leader_mid_round() {
 fn exhausted_attempts_close_the_round_and_cadence_continues() {
     new_test_ext().execute_with(|| {
         let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
         assert_ok!(Aggregation::crank_round(
             RuntimeOrigin::signed(ANYONE),
             task
@@ -964,12 +1016,18 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
         assert_eq!(outcome.phase, RoundPhase::Closed);
         assert!(outcome.proposal.is_none());
 
-        // A Closed round never touches the checkpoint, the epoch, or the
-        // epoch->round settlement index.
+        // A Closed round never touches the checkpoint, advances the task
+        // epoch, or writes the epoch->round settlement index. It retains the
+        // epoch it attempted so completion/reward logic can recognize a
+        // terminal aggregation failure instead of treating it as pending.
         assert!(Aggregation::canonical_checkpoint(task, 0).is_none());
         assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, 1);
-        assert!(outcome.task_epoch.is_none());
+        assert_eq!(outcome.task_epoch, Some(1));
         assert!(!Aggregation::is_epoch_round_finalized(task, 1));
+        assert!(
+            !Aggregation::is_epoch_round_terminal_failure(task, 1),
+            "without a completion request, Closed is only an attempt-cycle terminal and cadence may recover"
+        );
 
         // Cadence continues: round 2 opens after the interval.
         System::set_block_number(now + 5);
@@ -981,6 +1039,315 @@ fn exhausted_attempts_close_the_round_and_cadence_continues() {
         assert_eq!(state.round_id, 2);
         assert_eq!(state.attempt, 1);
         assert_eq!(state.phase, RoundPhase::Open);
+    });
+}
+
+#[test]
+fn closing_task_without_verified_work_cannot_open_a_drain_round() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        crate::EpochActiveShards::<Test>::insert(
+            task,
+            1,
+            BoundedVec::try_from(vec![0]).expect("one shard fits"),
+        );
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(CREATOR),
+            task
+        ));
+
+        assert!(!Aggregation::has_completion_work(task, 1));
+        assert!(!Aggregation::is_epoch_round_terminal_failure(task, 1));
+        assert_noop!(
+            Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task),
+            crate::Error::<Test>::TaskCompletionPending,
+        );
+        assert!(Aggregation::rounds(task, 0).is_none());
+        assert_eq!(Aggregation::epoch_active_shards(task, 1).to_vec(), vec![0]);
+    });
+}
+
+#[test]
+fn completion_queries_use_the_request_snapshot_without_commitment_blob_reads() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
+        reset_commitment_read_counts();
+
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(CREATOR),
+            task
+        ));
+        assert_eq!(commitment_read_counts(), (0, 1));
+        assert_eq!(
+            Aggregation::completion_drain_status(task),
+            Some((1, true, false))
+        );
+        assert_eq!(
+            Aggregation::completion_drain_pending_shards(task).to_vec(),
+            vec![0]
+        );
+
+        assert!(Aggregation::has_completion_work(task, 1));
+        assert!(!Aggregation::is_epoch_round_terminal_failure(task, 1));
+        assert_eq!(
+            commitment_read_counts(),
+            (0, 1),
+            "cached guards must not query either the full commitment provider or the shard index"
+        );
+    });
+}
+
+#[test]
+fn carried_sibling_prevents_partial_barrier_but_does_not_wedge_completion_drain() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task_with_shards(2);
+        ensure_legacy_commitment(task, 0);
+        crate::EpochActiveShards::<Test>::insert(
+            task,
+            1,
+            BoundedVec::try_from(vec![0, 1]).expect("two shards fit"),
+        );
+
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(CREATOR),
+            task
+        ));
+
+        // Shard 1 is only a carry-forward expectation, but it remains part of
+        // the epoch barrier. Removing it here would let the creator turn a
+        // two-shard epoch into a one-shard epoch by requesting shutdown.
+        assert_eq!(
+            Aggregation::epoch_active_shards(task, 1).to_vec(),
+            vec![0, 1]
+        );
+        assert_eq!(
+            Aggregation::completion_drain_pending_shards(task).to_vec(),
+            vec![0]
+        );
+
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        run_shard_round_to_attesting(task, 0);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+
+        // The carried sibling prevents partial epoch finality, while the
+        // finite admitted frontier is drained. Rewards can now abstain on the
+        // terminal infrastructure failure instead of waiting forever or
+        // blaming the committed worker.
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, 1);
+        assert!(!Aggregation::is_epoch_round_finalized(task, 1));
+        assert!(Aggregation::completion_drain_pending_shards(task).is_empty());
+        assert!(!Aggregation::has_completion_work(task, 1));
+        assert!(Aggregation::is_epoch_round_terminal_failure(task, 1));
+        assert_noop!(
+            Aggregation::crank_round_shard(RuntimeOrigin::signed(ANYONE), task, 1),
+            crate::Error::<Test>::TaskCompletionPending,
+        );
+    });
+}
+
+#[test]
+fn closing_task_drains_one_verified_round_then_stops_cadence() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(CREATOR),
+            task
+        ));
+
+        // A contribution accepted before the request remains actionable even
+        // though the task no longer admits new training work.
+        assert!(Aggregation::has_completion_work(task, 1));
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+
+        // The same drain round retains its ordinary bounded retry path.
+        for expected_attempt in 1..=3u32 {
+            let state = Aggregation::rounds(task, 0).expect("drain round");
+            assert_eq!(state.round_id, 1);
+            assert_eq!(state.attempt, expected_attempt);
+            System::set_block_number(state.phase_deadline + 1);
+            assert_ok!(Aggregation::crank_round(
+                RuntimeOrigin::signed(ANYONE),
+                task
+            ));
+        }
+
+        let closed = Aggregation::rounds(task, 0).expect("closed drain round");
+        assert_eq!(closed.round_id, 1);
+        assert_eq!(closed.phase, RoundPhase::Closed);
+        let outcome = Aggregation::round_outcomes((task, 0, 1)).expect("closed outcome");
+        assert_eq!(outcome.task_epoch, Some(1));
+        assert!(!Aggregation::has_completion_work(task, 1));
+        assert!(Aggregation::is_epoch_round_terminal_failure(task, 1));
+
+        // Closed is terminal for the snapshotted epoch. The normal cadence
+        // cannot manufacture round 2 and keep completion pending forever.
+        System::set_block_number(closed.ended_at.expect("ended") + 5);
+        assert_noop!(
+            Aggregation::crank_round(RuntimeOrigin::signed(ANYONE), task),
+            crate::Error::<Test>::TaskCompletionPending,
+        );
+        assert_eq!(Aggregation::rounds(task, 0).expect("unchanged").round_id, 1);
+
+        // A request without its transactionally-created snapshot is unknown,
+        // never drained and never a terminal-failure proof. This fail-closed
+        // rule covers corrupt/pre-upgrade state until migration or reset.
+        crate::CompletionDrainStatus::<Test>::remove(task);
+        crate::CompletionDrainPendingShards::<Test>::remove(task);
+        assert!(Aggregation::has_completion_work(task, 1));
+        assert!(!Aggregation::is_epoch_round_terminal_failure(task, 1));
+    });
+}
+
+#[test]
+fn completion_request_keeps_an_existing_live_round_retryable() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task();
+        ensure_legacy_commitment(task, 0);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(CREATOR),
+            task
+        ));
+
+        let first = Aggregation::rounds(task, 0).expect("live round");
+        System::set_block_number(first.phase_deadline + 1);
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let retry = Aggregation::rounds(task, 0).expect("retry");
+        assert_eq!(retry.round_id, first.round_id);
+        assert_eq!(retry.attempt, first.attempt + 1);
+        assert_eq!(retry.phase, RoundPhase::Open);
+        assert!(Aggregation::has_completion_work(task, 1));
+    });
+}
+
+#[test]
+fn completion_drain_freezes_every_committed_shard_before_barrier() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task_with_shards(2);
+        ensure_legacy_commitment(task, 0);
+        ensure_legacy_commitment(task, 1);
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(CREATOR),
+            task
+        ));
+
+        // The completion-request observer snapshots both already-committed
+        // shards before the request extrinsic returns, so neither can
+        // finalize against a stale one-shard barrier.
+        let mut active = Aggregation::epoch_active_shards(task, 1).to_vec();
+        active.sort_unstable();
+        assert_eq!(active, vec![0, 1]);
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+
+        run_shard_round_to_attesting(task, 0);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, 1);
+        assert!(!Aggregation::is_epoch_round_finalized(task, 1));
+        assert!(Aggregation::has_completion_work(task, 1));
+        assert!(!Aggregation::is_epoch_round_terminal_failure(task, 1));
+
+        // The sibling contribution remains drainable. Only its finalization
+        // completes the frozen two-shard barrier and advances the task.
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        run_shard_round_to_attesting(task, 1);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, 2);
+        assert!(Aggregation::is_epoch_round_finalized(task, 1));
+        assert!(!Aggregation::has_completion_work(task, 1));
+        assert!(!Aggregation::is_epoch_round_terminal_failure(task, 1));
+    });
+}
+
+#[test]
+fn completion_request_after_live_round_freezes_unopened_committed_sibling() {
+    new_test_ext().execute_with(|| {
+        let task = setup_v2_task_with_shards(2);
+        ensure_legacy_commitment(task, 0);
+        ensure_legacy_commitment(task, 1);
+
+        // Shard 0 was already live while normal cadence still admitted work;
+        // shard 1 had a verified contribution but no round yet.
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_eq!(Aggregation::epoch_active_shards(task, 1).to_vec(), vec![0]);
+
+        assert_ok!(TaskRegistry::request_task_completion(
+            RuntimeOrigin::signed(CREATOR),
+            task
+        ));
+        let mut active = Aggregation::epoch_active_shards(task, 1).to_vec();
+        active.sort_unstable();
+        assert_eq!(active, vec![0, 1]);
+
+        run_shard_round_to_attesting(task, 0);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            0
+        ));
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, 1);
+        assert!(!Aggregation::is_epoch_round_finalized(task, 1));
+        assert_eq!(
+            Aggregation::completion_drain_pending_shards(task).to_vec(),
+            vec![1]
+        );
+        assert!(Aggregation::has_completion_work(task, 1));
+
+        // The unopened sibling remains permissionlessly drainable and alone
+        // completes the frozen barrier.
+        assert_ok!(Aggregation::crank_round_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        run_shard_round_to_attesting(task, 1);
+        assert_ok!(Aggregation::finalize_unattested_shard(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            1
+        ));
+        assert_eq!(TaskRegistry::tasks(task).expect("task").epoch, 2);
+        assert!(Aggregation::is_epoch_round_finalized(task, 1));
+        assert!(!Aggregation::has_completion_work(task, 1));
+        assert!(!Aggregation::is_epoch_round_terminal_failure(task, 1));
     });
 }
 

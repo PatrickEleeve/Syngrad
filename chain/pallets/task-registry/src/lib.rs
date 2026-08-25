@@ -19,8 +19,8 @@ pub use scheduler::{assign_shards, worker_score};
 pub use types::{
     DatasetCommitmentData, MAX_V2_OPENED_COORDS, MAX_V2_SKETCH_DIM, MIN_V2_SKETCH_DIM, ModelHash,
     ModelSpec, ModelSpecData, PrivacyTier, ShardAssignment, ShardAssignmentData, SketchConfig,
-    SupersededDatasetCommitment, TaskId, TaskProfile, TaskStatus, TrainingTask, TrainingTaskData,
-    VerificationProfile, WorkerCapability, WorkerCapabilityData, is_prime_u64,
+    SupersededDatasetCommitment, TaskCompletionData, TaskId, TaskProfile, TaskStatus, TrainingTask,
+    TrainingTaskData, VerificationProfile, WorkerCapability, WorkerCapabilityData, is_prime_u64,
 };
 
 pub type ModelNameOf<T> = BoundedVec<u8, <T as pallet::Config>::MaxModelNameLen>;
@@ -30,6 +30,7 @@ pub type WorkerCapabilityOf<T> = WorkerCapabilityData<<T as frame_system::Config
 pub type ShardAssignmentOf<T> = ShardAssignmentData<<T as frame_system::Config>::AccountId>;
 pub type DatasetCommitmentOf<T> =
     DatasetCommitmentData<frame_system::pallet_prelude::BlockNumberFor<T>>;
+pub type TaskCompletionOf<T> = TaskCompletionData<frame_system::pallet_prelude::BlockNumberFor<T>>;
 
 /// Named-reserve identifier for the worker registration bond. The rewards pallet
 /// slashes this same named reserve, so a caught worker actually loses stake.
@@ -53,16 +54,48 @@ pub const VERIFIER_RESERVE_ID: [u8; 8] = *b"flverify";
 pub const MAX_AGGREGATOR_ENDPOINT_LEN: u32 = 128;
 
 /// Named-reserve identifier for the task creator's reward escrow. The rewards
-/// pallet draws the per-commitment reward from this reserve (burning the
-/// creator's reserved funds as internal reward ledger entries are minted), so
-/// protocol rewards are always backed by task funding instead of being minted
-/// from nothing by a Root call.
+/// pallet draws each per-commitment reward from this reserve and resolves the
+/// resulting imbalance into its sovereign pot, so protocol rewards remain
+/// backed by task funding instead of becoming an unbacked internal IOU.
 pub const TASK_RESERVE_ID: [u8; 8] = *b"fltaskrw";
 
 /// Balance type of the pallet's staking currency.
 pub type BalanceOf<T> = <<T as pallet::Config>::Currency as frame_support::traits::Currency<
     <T as frame_system::Config>::AccountId,
 >>::Balance;
+
+/// Runtime-owned view over the other FL pallets' drain state. Keeping this
+/// trait in task-registry avoids a crate cycle while still making task escrow
+/// refunds conditional on aggregation/audit/reward work actually finishing.
+pub trait TaskCompletionGuard {
+    fn is_drained(task_id: TaskId, drain_epoch: u32) -> bool;
+}
+
+impl TaskCompletionGuard for () {
+    fn is_drained(_task_id: TaskId, _drain_epoch: u32) -> bool {
+        true
+    }
+}
+
+/// Runtime-owned lifecycle hook for pallets that must snapshot bounded drain
+/// state when completion starts and reclaim that snapshot after completion.
+/// The request hook is fallible and runs transactionally with the request, so
+/// a task never enters closing state without a complete aggregation snapshot.
+pub trait TaskCompletionObserver {
+    fn on_requested(task_id: TaskId, drain_epoch: u32) -> frame_support::dispatch::DispatchResult;
+    fn on_completed(task_id: TaskId, drain_epoch: u32);
+}
+
+impl TaskCompletionObserver for () {
+    fn on_requested(
+        _task_id: TaskId,
+        _drain_epoch: u32,
+    ) -> frame_support::dispatch::DispatchResult {
+        Ok(())
+    }
+
+    fn on_completed(_task_id: TaskId, _drain_epoch: u32) {}
+}
 
 #[derive(Clone, Eq, PartialEq, Encode, Decode, DecodeWithMemTracking, TypeInfo, RuntimeDebug)]
 pub struct CreateTaskParams<Name, Primes> {
@@ -144,6 +177,13 @@ pub mod pallet {
         /// Observes a task training-epoch advance (finished_epoch -> new epoch).
         type TaskEpochObserver: TaskEpochObserver;
 
+        /// Cross-pallet proof that an announced task shutdown has no live
+        /// aggregation, audit-selection/audit, or pre-settlement reward work.
+        type TaskCompletionGuard: super::TaskCompletionGuard;
+
+        /// Snapshots and later removes cross-pallet completion-drain state.
+        type TaskCompletionObserver: super::TaskCompletionObserver;
+
         /// Initial scheduler reliability assigned to newly registered workers.
         ///
         /// Workers may report hardware capacity, but reliability must come from
@@ -215,6 +255,12 @@ pub mod pallet {
         /// instant-unreserve behaviour.
         #[pallet::constant]
         type DefaultUnbondingDelayBlocks: Get<BlockNumberFor<Self>>;
+
+        /// Minimum on-chain cooldown between announcing completion and the
+        /// first permissionless finalize attempt. This is independent of bond
+        /// unbonding policy; actual cross-pallet drain state is checked too.
+        #[pallet::constant]
+        type TaskCompletionCooldownBlocks: Get<BlockNumberFor<Self>>;
 
         /// Maximum length of a checkpoint content id. Consumed by the
         /// flchain-aggregation pallet (its `Config` supertraits this one)
@@ -525,17 +571,33 @@ pub mod pallet {
     pub type TaskCreators<T: Config> = StorageMap<_, Blake2_128Concat, TaskId, T::AccountId>;
 
     /// Remaining reward escrow per task, backed 1:1 by the creator's
-    /// [`TASK_RESERVE_ID`] named reserve. Drawn down by the rewards pallet as
-    /// verified commitments accrue.
-    ///
-    /// NOTE(MED-6): escrow is deliberately NOT refunded — rewards are drawn
-    /// by burning the reserve (see `draw_task_reward`), so a creator funds the
-    /// rewards its task emits and nothing is returned on completion. Leftover
-    /// escrow is forfeited when `complete_task` drops this record (HIGH-2).
+    /// [`TASK_RESERVE_ID`] named reserve. Drawn down into the reward sovereign
+    /// pot as verified commitments accrue. Any undrawn remainder is returned to
+    /// the creator when the task completes.
     #[pallet::storage]
     #[pallet::getter(fn task_reward_escrow)]
     pub type TaskRewardEscrow<T: Config> =
         StorageMap<_, Blake2_128Concat, TaskId, super::BalanceOf<T>, ValueQuery>;
+
+    /// Aggregate of every live [`TaskRewardEscrow`] owned by one creator.
+    ///
+    /// All tasks use the same named-reserve identifier, so the currency API
+    /// exposes only a creator-level reserve balance. This O(1) companion lets
+    /// draw/completion paths prove that one corrupt task ledger cannot consume
+    /// reserve backing that belongs to a sibling task.
+    #[pallet::storage]
+    #[pallet::getter(fn creator_reward_escrow_total)]
+    pub type CreatorRewardEscrowTotal<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, super::BalanceOf<T>, ValueQuery>;
+
+    /// Two-phase completion request for an assigned task. New commitments stop
+    /// when this record is created; the later completion boundary combines a
+    /// fixed cooldown with a runtime proof that all previously admitted work
+    /// has finished its aggregation, audit, and reward lifecycle.
+    #[pallet::storage]
+    #[pallet::getter(fn task_completion_request)]
+    pub type TaskCompletionRequests<T: Config> =
+        StorageMap<_, Blake2_128Concat, TaskId, super::TaskCompletionOf<T>, OptionQuery>;
 
     // NOTE(M2): `RoundLeaderRotation`, `TaskEpochStartedAt` and
     // `RoundRecords` migrated to the flchain-aggregation pallet (testnet
@@ -670,6 +732,22 @@ pub mod pallet {
             /// are immutable and therefore always emit `false` here.
             replaced: bool,
         },
+        /// Spec 34: undrawn task funding returned to its creator on
+        /// completion. Appended to preserve every pre-spec-34 event index.
+        TaskRewardRefunded {
+            task_id: TaskId,
+            creator: T::AccountId,
+            amount: super::BalanceOf<T>,
+        },
+        /// Spec 34: creator announced task shutdown. New commitments stop at
+        /// `requested_at`; escrow refund also requires cooldown and a positive
+        /// cross-pallet drain proof.
+        TaskCompletionRequested {
+            task_id: TaskId,
+            requested_at: BlockNumberFor<T>,
+            complete_after: BlockNumberFor<T>,
+            drain_epoch: u32,
+        },
     }
 
     #[pallet::error]
@@ -773,6 +851,15 @@ pub mod pallet {
         /// task lifetime. Updating it could evict the root needed by an open
         /// audit or fraud challenge; changed data must use a new task.
         DatasetCommitmentImmutable,
+        /// Spec 34: the creator's named reserve no longer matches the sum of
+        /// its per-task escrow ledgers. Appended to preserve every pre-spec-34
+        /// error index; refuse draw/refund rather than consuming a sibling
+        /// task's backing or deleting the only recovery metadata.
+        EscrowInvariantViolated,
+        TaskCompletionAlreadyRequested,
+        TaskCompletionNotRequested,
+        TaskCompletionDelayActive,
+        TaskCompletionInFlight,
     }
 
     #[pallet::call]
@@ -981,6 +1068,9 @@ pub mod pallet {
             .map_err(|_| Error::<T>::InsufficientRewardBudget)?;
             TaskCreators::<T>::insert(task_id, &creator);
             TaskRewardEscrow::<T>::insert(task_id, reward_budget);
+            CreatorRewardEscrowTotal::<T>::mutate(&creator, |total| {
+                *total = total.saturating_add(reward_budget);
+            });
             NextTaskId::<T>::put(next_id);
 
             let task = super::TrainingTaskData {
@@ -1062,11 +1152,80 @@ pub mod pallet {
             Ok(())
         }
 
-        #[pallet::call_index(4)]
-        #[pallet::weight(T::WeightInfo::complete_task())]
-        pub fn complete_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
+        /// Start a two-phase task shutdown without invalidating work already
+        /// admitted on chain. New commitments stop immediately; previously
+        /// admitted aggregation, audit, and reward work remains executable and
+        /// must drain before the undrawn escrow can be refunded.
+        #[pallet::call_index(18)]
+        #[pallet::weight(T::WeightInfo::request_task_completion(T::MaxAssignmentsPerTask::get()))]
+        #[frame_support::transactional]
+        pub fn request_task_completion(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::ensure_storage_migrated()?;
             Self::ensure_root_or_task_creator(origin, task_id)?;
+            let task = Tasks::<T>::get(task_id).ok_or(Error::<T>::TaskNotFound)?;
+            ensure!(
+                task.status == TaskStatus::Assigned,
+                Error::<T>::TaskNotAssignable
+            );
+            ensure!(
+                !TaskCompletionRequests::<T>::contains_key(task_id),
+                Error::<T>::TaskCompletionAlreadyRequested
+            );
+
+            let now = frame_system::Pallet::<T>::block_number();
+            let complete_after = now.saturating_add(T::TaskCompletionCooldownBlocks::get());
+            TaskCompletionRequests::<T>::insert(
+                task_id,
+                super::TaskCompletionData {
+                    requested_at: now,
+                    complete_after,
+                    drain_epoch: task.epoch,
+                },
+            );
+            <T::TaskCompletionObserver as super::TaskCompletionObserver>::on_requested(
+                task_id, task.epoch,
+            )?;
+            Self::deposit_event(Event::TaskCompletionRequested {
+                task_id,
+                requested_at: now,
+                complete_after,
+                drain_epoch: task.epoch,
+            });
+            Ok(())
+        }
+
+        #[pallet::call_index(4)]
+        #[pallet::weight(T::WeightInfo::complete_task(T::MaxAssignmentsPerTask::get()))]
+        #[frame_support::transactional]
+        pub fn complete_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
+            Self::ensure_storage_migrated()?;
+            if ensure_root(origin.clone()).is_err() {
+                ensure_signed(origin)?;
+            }
+            let status = Tasks::<T>::get(task_id)
+                .ok_or(Error::<T>::TaskNotFound)?
+                .status;
+            ensure!(
+                status != TaskStatus::Completed,
+                Error::<T>::TaskAlreadyCompleted
+            );
+            ensure!(
+                status == TaskStatus::Assigned,
+                Error::<T>::TaskNotAssignable
+            );
+            let completion = TaskCompletionRequests::<T>::get(task_id)
+                .ok_or(Error::<T>::TaskCompletionNotRequested)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() >= completion.complete_after,
+                Error::<T>::TaskCompletionDelayActive
+            );
+            ensure!(
+                <T::TaskCompletionGuard as super::TaskCompletionGuard>::is_drained(
+                    task_id,
+                    completion.drain_epoch,
+                ),
+                Error::<T>::TaskCompletionInFlight
+            );
 
             Tasks::<T>::try_mutate(task_id, |task| -> DispatchResult {
                 let task = task.as_mut().ok_or(Error::<T>::TaskNotFound)?;
@@ -1086,21 +1245,53 @@ pub mod pallet {
             })?;
 
             // HIGH-2: release the per-task index storage so completed tasks
-            // cannot accumulate unbounded records. Leftover reward escrow is
-            // forfeited by design (this pallet has no refund path — see
-            // `draw_task_reward` / MED-6). It must be BURNED here: deleting
-            // the ledger without unreserving/slashing would leave the
-            // creator's reserved balance stranded forever with no way to
-            // release it (Codex P1).
+            // cannot accumulate unbounded records. Only the UNDRAWN remainder
+            // is returned: funding already moved into the reward pot remains
+            // available to unsettled/claimable workers after task completion.
+            //
+            // This call is transactional because `unreserve_named` is
+            // best-effort. If the named reserve and per-task ledger ever drift,
+            // roll the task status and every cleanup write back instead of
+            // deleting the only metadata that can recover the stranded funds.
             TaskAssignments::<T>::remove(task_id);
-            let creator = TaskCreators::<T>::take(task_id);
-            let leftover = TaskRewardEscrow::<T>::take(task_id);
-            if let Some(creator) = creator {
-                let _ = <T::Currency as frame_support::traits::NamedReservableCurrency<
-                    T::AccountId,
-                >>::slash_reserved_named(
-                    &TASK_RESERVE_ID, &creator, leftover
-                );
+            let creator =
+                TaskCreators::<T>::get(task_id).ok_or(Error::<T>::EscrowInvariantViolated)?;
+            ensure!(
+                TaskRewardEscrow::<T>::contains_key(task_id),
+                Error::<T>::EscrowInvariantViolated
+            );
+            let leftover = TaskRewardEscrow::<T>::get(task_id);
+            let creator_total = CreatorRewardEscrowTotal::<T>::get(&creator);
+            let named_reserve = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&TASK_RESERVE_ID, &creator);
+            ensure!(
+                creator_total >= leftover && named_reserve == creator_total,
+                Error::<T>::EscrowInvariantViolated
+            );
+            let remainder = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::unreserve_named(&TASK_RESERVE_ID, &creator, leftover);
+            ensure!(remainder.is_zero(), Error::<T>::EscrowInvariantViolated);
+            let remaining_creator_total = creator_total.saturating_sub(leftover);
+            if remaining_creator_total.is_zero() {
+                CreatorRewardEscrowTotal::<T>::remove(&creator);
+            } else {
+                CreatorRewardEscrowTotal::<T>::insert(&creator, remaining_creator_total);
+            }
+            <T::TaskCompletionObserver as super::TaskCompletionObserver>::on_completed(
+                task_id,
+                completion.drain_epoch,
+            );
+            TaskCreators::<T>::remove(task_id);
+            TaskRewardEscrow::<T>::remove(task_id);
+            TaskCompletionRequests::<T>::remove(task_id);
+            if !leftover.is_zero() {
+                Self::deposit_event(Event::TaskRewardRefunded {
+                    task_id,
+                    creator,
+                    amount: leftover,
+                });
             }
             ActiveTaskCount::<T>::mutate(|count| *count = count.saturating_sub(1));
 
@@ -1657,6 +1848,13 @@ pub mod pallet {
             TaskAssignments::<T>::get(task_id)
         }
 
+        /// Whether the task still accepts new commitments. Existing
+        /// aggregation/audit state-machine transitions remain available so
+        /// work admitted before the completion request can drain.
+        pub fn task_accepts_new_work(task_id: TaskId) -> bool {
+            !TaskCompletionRequests::<T>::contains_key(task_id)
+        }
+
         /// S8: reject a task whose declared round cost the configured bond
         /// cannot deter (docs/FLPOW_SECURITY.md S8).
         ///
@@ -1727,13 +1925,16 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Draw up to `amount` from the task's reward escrow, burning the
-        /// creator's reserved funds. Returns the amount actually drawn.
+        /// Draw up to `amount` from the task's reward escrow and resolve the
+        /// creator's reserved funds into `beneficiary` (the rewards pallet's
+        /// sovereign pot). Returns the amount actually transferred.
         ///
-        /// Called by the rewards pallet when a verified commitment accrues, so
-        /// every internally-minted reward unit is backed by burned escrow
-        /// (reward conservation).
-        pub fn draw_task_reward(task_id: TaskId, amount: u128) -> u128 {
+        /// `slash_reserved_named` yields a negative imbalance; resolving that
+        /// exact imbalance into the beneficiary preserves total issuance. Only
+        /// the amount the currency actually removed is deducted from the task
+        /// ledger, so a partial reserve operation cannot create an unbacked
+        /// reward claim.
+        pub fn draw_task_reward(task_id: TaskId, beneficiary: &T::AccountId, amount: u128) -> u128 {
             let Some(creator) = TaskCreators::<T>::get(task_id) else {
                 return 0;
             };
@@ -1743,11 +1944,28 @@ pub mod pallet {
             if draw.is_zero() {
                 return 0;
             }
-            let (_imbalance, remainder) = <T::Currency as frame_support::traits::NamedReservableCurrency<
+            let creator_total = CreatorRewardEscrowTotal::<T>::get(&creator);
+            let named_reserve = <T::Currency as frame_support::traits::NamedReservableCurrency<
+                T::AccountId,
+            >>::reserved_balance_named(&TASK_RESERVE_ID, &creator);
+            if creator_total < draw || named_reserve != creator_total {
+                return 0;
+            }
+            let (imbalance, remainder) = <T::Currency as frame_support::traits::NamedReservableCurrency<
                 T::AccountId,
             >>::slash_reserved_named(&TASK_RESERVE_ID, &creator, draw);
             let actual = draw.saturating_sub(remainder);
+            <T::Currency as frame_support::traits::Currency<T::AccountId>>::resolve_creating(
+                beneficiary,
+                imbalance,
+            );
             TaskRewardEscrow::<T>::insert(task_id, escrow.saturating_sub(actual));
+            let remaining_creator_total = creator_total.saturating_sub(actual);
+            if remaining_creator_total.is_zero() {
+                CreatorRewardEscrowTotal::<T>::remove(&creator);
+            } else {
+                CreatorRewardEscrowTotal::<T>::insert(&creator, remaining_creator_total);
+            }
             if !actual.is_zero() {
                 Self::deposit_event(Event::TaskRewardDrawn {
                     task_id,

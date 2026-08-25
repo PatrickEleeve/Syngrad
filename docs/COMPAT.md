@@ -16,7 +16,114 @@ The generated capability inventory adds `audited_steps_per_round`, sourced
 from the exported runtime constant; consumers should regenerate rather than
 copying that value into another manifest.
 
-- Runtime `spec_version`: **33** (`chain/runtime/src/lib.rs`). Spec 33 adds the
+- Runtime `spec_version`: **34** (`chain/runtime/src/lib.rs`). Spec 34 replaces
+  the pre-existing burn-and-IOU reward path with a currency-backed sovereign
+  reward pot while keeping `FL_PROTOCOL_VERSION = 3`. Rewards owns the stable
+  `PalletId(*b"fl/rewar")` account. When a verified contribution is admitted,
+  task-registry removes only the actually available amount from the creator's
+  `TASK_RESERVE_ID` reserve and resolves the returned negative imbalance into
+  that account; the same amount reduces `TaskRewardEscrow` and credits
+  `EpochRewardPool`. This preserves issuance and creates no reward liability
+  without matching free balance in the pot. Because all of one creator's tasks
+  share that named reserve id, additive `CreatorRewardEscrowTotal` records the
+  sum of their live per-task ledgers; create/draw/complete preserve or require
+  exact equality with the currency named reserve. A corrupt task ledger cannot
+  consume or refund a sibling task's backing.
+
+  Completion is now a two-phase public interface. The creator or Root calls
+  new TaskRegistry call 18 `request_task_completion(task_id)`, which snapshots
+  `drain_epoch`, records a 1,400-block `complete_after`, and immediately makes
+  FlPow reject new commitments. Existing aggregation and audit transitions
+  remain executable. Call 18 is transactional with `TaskCompletionObserver`:
+  Aggregation snapshots every pre-request committed or already-live shard into
+  the epoch barrier and writes bounded `CompletionDrainPendingShards` plus
+  O(1) `CompletionDrainStatus`; a snapshot failure rolls the request back. Its
+  declared weight is bounded by the runtime shard/assignment cap. After the
+  snapshot, candidates are unioned into the existing `EpochActiveShards`; the
+  observer never deletes carry-forward siblings, because doing so could let a
+  single shard complete a multi-shard barrier. A carry-only sibling with no
+  commitment/live round is not drain work and cannot open a shutdown round;
+  only shards in `CompletionDrainPendingShards` may open/retry. Once that
+  admitted frontier empties, an incomplete barrier is cached as terminal
+  aggregation failure so Rewards withholds without worker fault rather than
+  wedging task completion forever. After the cooldown, existing call 4
+  `complete_task` is a permissionless signed/Root
+  finalizer and succeeds only when the runtime guard proves aggregation,
+  delayed/open audit/challenge, and reward contribution / epoch-pool work
+  drained. The guard uses task-local counters/caches rather than repeatedly
+  decoding proof-bearing commitments per reward recipient. The refund
+  recipient is always the stored creator, never the finalizer. Completion
+  invokes observer cleanup, transactionally unreserves the undrawn escrow, and
+  emits `TaskRewardRefunded`; an escrow/reserve mismatch returns appended
+  `EscrowInvariantViolated` without deleting recovery metadata.
+
+  Deterministic settlement now appends each non-zero award to
+  `PendingRewards` with a unique `RewardId` and an `unlock_at` one block after
+  settlement. Additive `PendingRewardBalances`, `PendingSlashDebt`,
+  `ClaimableRewards`, `NextRewardId`, `MaturityCursor`,
+  `LastRewardUnlockAt`, `TotalEpochPoolLiability`, `TotalRewardLiability`,
+  `TotalRewardsClaimed` and `TotalRewardsBurned` make maturity, slashing and
+  pot solvency observable and bounded. Additive `BackedEpochRewardPool`
+  attributes only spec-34 pot deposits to each epoch. Settlement requires
+  exact equality with `EpochRewardPool`, decrements both during allocation,
+  and clears both during residue burn; a mismatch returns appended
+  `EpochRewardPoolBackingMismatch`. Thus old pool state cannot borrow backing
+  deposited for another epoch or mixed into the same epoch. New call 10
+  `mature_rewards(max_items)` permissionlessly advances at most the runtime
+  cap through the FIFO queue; new call 11 `claim_rewards(amount)` transfers
+  real pot currency only to the signed beneficiary and supports partial
+  claims transactionally. The old `RewardBalances` prefix remains as a frozen,
+  unbacked legacy ledger and is not a source for `ClaimableRewards`. Call 0
+  `fund_account` retains its ABI/index as a tombstone: an authorized Root call
+  returns the appended `LegacyRewardFundingRetired` error, while signed calls
+  remain `BadOrigin`, so nobody can create a payable reward. Appended reward
+  events are `RewardPending`, `RewardMatured`,
+  `RewardsClaimed`, `BackedRewardsSlashed` and
+  `EpochRewardResidueBurned`; appended reward errors are
+  `LegacyRewardFundingRetired`, `InvalidMaturityBatch`, `ZeroClaimAmount`,
+  `InsufficientClaimableRewards`, `RewardIdOverflow`, `RewardPotInsolvent` and
+  `EpochRewardPoolBackingMismatch`. TaskRegistry appends
+  `CreatorRewardEscrowTotal`, `TaskCompletionRequests`,
+  `TaskCompletionRequested`, and `TaskCompletionAlreadyRequested`,
+  `TaskCompletionNotRequested`, `TaskCompletionDelayActive`, and
+  `TaskCompletionInFlight`. `TaskRewardDrawn` and `TaskRewardRefunded` expose
+  the task-registry side of the same currency flow. Reward slashes and
+  unallocated epoch-pool residue explicitly burn the matching pot currency and
+  liability. Spec 34 appends Aggregation `CompletionDrainStatus` and
+  `CompletionDrainPendingShards`, FlPow `VerifiedV2CommitmentShards` and
+  `PendingSelectionsByTask`, and Rewards `UnsettledRewardEpochsByTask`.
+  `VerifiedV2CommitmentShards` is the compact task/epoch shard source used to
+  construct the request-time snapshot; the other task-local counters/caches
+  make the completion guard and closing-epoch terminal marker O(1) without
+  decoding proof-bearing commitments per reward recipient.
+
+  **Spec-34 reset/rollout rule:** no migration is supplied for pre-spec-34
+  `RewardBalances`, `CreatorRewardEscrowTotal`, `TaskCompletionRequests`,
+  Aggregation `CompletionDrainStatus` / `CompletionDrainPendingShards`, FlPow
+  `VerifiedV2CommitmentShards` / `PendingSelectionsByTask`, Rewards
+  `UnsettledRewardEpochsByTask`, epoch pools/backing or in-flight settlement.
+  Testnets reset. Before reset,
+  request completion, stop admission, and drain or explicitly abandon active
+  aggregation rounds, delayed/open audits and challenges, epoch pools, reward
+  settlement and maturity queues. The new genesis starts with empty legacy,
+  creator-total/completion/drain-cache, epoch-pool/backing, pending and
+  claimable state.
+  An accidental live upgrade is fail-closed: historical non-zero epoch pools
+  have zero `BackedEpochRewardPool` and cannot settle even if another epoch
+  funds the pot. A live `TaskCompletionRequests` entry without its
+  transactional `CompletionDrainStatus` snapshot is treated as still having
+  aggregation work; it is not inferred drained, and missing terminal status
+  is not converted into worker failure. A missing FlPow compact shard index
+  falls back to authoritative verified commitments instead of treating them
+  as absent. Pause and reset/rollback; do not bypass the guards. A
+  value-preserving live-chain upgrade would require a separately reviewed
+  migration that reconstructs creator totals, first funds the reward pot, and
+  never converts more legacy liability than that backing; it is not part of
+  this release. Runtime 33 and 34 reward operators/clients must not be mixed
+  across the reset. See
+  `docs/adr/0035-backed-reward-pot-maturity-and-claims.md`.
+
+  Spec 33 (historical boundary) added the
   permissionless FlPow `prune_settled_audit_votes` call at index 15, challenge
   committee commit/reveal calls at indices 16–17, the permissionless bounded
   `retry_audit_committee` call at index 18, and the bounded enumerable
@@ -348,7 +455,10 @@ copying that value into another manifest.
   scheduling — testnet reset, no migration; **32** = protocol-manifest,
   tri-state chain-owned audit-policy and dataset-bound sample-count hardening
   described above; **33** = authenticated audit-reveal
-  lifecycle and FlPow calls 15–18 described at the start of this inventory.
+  lifecycle and FlPow calls 15–18 described above; **34** = backed reward-pot
+  custody, one-block pending maturity, signed claims, explicit reward/residue
+  burns and undrawn task-escrow refunds described at the start of this
+  inventory. Spec 34 keeps FL protocol 3 but is a testnet-reset boundary.
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 3` (`chain/runtime/src/lib.rs`).
   Protocol 3 requires the worker-authenticated audit-reveal v2 envelope and
@@ -361,12 +471,12 @@ copying that value into another manifest.
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).
 - Python client minimum supported runtime:
-  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 33`
+  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 34`
   (`fl/flchain_fl/chain_client.py`; the `CHAIN_MIN_SPEC_VERSION` override is
-  for controlled development only). Protocol-3 workers and verifiers require
-  the authenticated reveal lifecycle, separate vote phases, provisional audit
-  finality and calls 15–18; running them against an older runtime is rejected
-  at startup. The client also queries the spec-21 shard-keyed round storage
+  for controlled development only). The current client requires both the
+  protocol-3 authenticated audit lifecycle and spec-34 backed reward calls
+  10/11; running it against an older runtime is rejected at startup. The
+  client also queries the spec-21 shard-keyed round storage
   (`Rounds`/`CanonicalCheckpoint`/`RoundParticipants`/`RoundOpenings` take
   `[task_id, shard_index]`) and computes the RECEIPT-V2 digest, so it
   cannot read pre-21 round state; round-scoped methods take
@@ -388,7 +498,7 @@ copying that value into another manifest.
 | 1 | `set_worker_active(active)` | signed |
 | 2 | `create_task(params, reward_budget)` | signed (reserves budget under `TASK_RESERVE_ID = b"fltaskrw"`, min `MinTaskRewardBudget`). **Spec 15**: `CreateTaskParams` (and the stored `TrainingTaskData`) gained a trailing `task_profile: TaskProfile { HorizontalAdapterFL (default), ModelParallelExperimental }` field (SCALE layout change — pre-spec-15 encoders must append `0x00`). `ModelParallelExperimental` tasks are flagged with the new `ExperimentalTaskProfile` event: activations cross node boundaries, a SEPARATE (weaker) privacy claim — see docs/THREAT_MODEL.md |
 | 3 | `assign_task(task_id)` | task creator or Root |
-| 4 | `complete_task(task_id)` | task creator or Root |
+| 4 | `complete_task(task_id)` | **Spec 34:** any signed / Root, but only after call 18's 1,400-block cooldown and the runtime aggregation+audit+reward drain proof. Transactionally refunds still-undrawn escrow to stored `TaskCreators[task_id]` (never the finalizer), updates `CreatorRewardEscrowTotal`, emits `TaskRewardRefunded`, and fails with `EscrowInvariantViolated` rather than deleting metadata if the named reserve and creator-total ledger disagree; funding already drawn into the reward pot is unaffected |
 | 5 | `auto_assign_epoch_tasks(epoch, max_tasks)` | any signed / Root (bounded crank) |
 | 6 | `deregister_worker()` | signed. **Spec 20**: with a non-zero `UnbondingDelay` the bond stays reserved (slashable) until `claim_unbonded_worker`; delay 0 keeps the legacy instant unreserve |
 | 7 | `bond_aggregator(endpoint: Option<Vec<u8>>)` | signed (reserves `MinAggregatorBond` under `AGGREGATOR_RESERVE_ID = b"flaggreg"`, joins ordered `AggregatorList`). **Spec 13**: gained the optional advertised endpoint (≤ `MAX_AGGREGATOR_ENDPOINT_LEN = 128` bytes; SCALE layout change — old encoders must append `0x00`) |
@@ -397,6 +507,11 @@ copying that value into another manifest.
 | 11 | `claim_unbonded_worker()` | **new in spec 20** — releases a matured worker unbond (whatever slashing left of the reserve) |
 | 12 | `unbond_aggregator()` | **new in spec 20** — leaves `AggregatorList` + endpoint discovery immediately; bond parks (slashable) for the delay, or releases instantly at delay 0 |
 | 13 | `claim_unbonded_aggregator()` | **new in spec 20** — releases a matured aggregator unbond and removes the bond record |
+| 14 | `bond_verifier()` | **new in spec 24** — signed; reserves the independent audit-verifier bond |
+| 15 | `unbond_verifier()` | **new in spec 24** — signed; leaves verifier eligibility immediately while retaining slashable reserve until claim |
+| 16 | `claim_unbonded_verifier()` | **new in spec 24** — signed; releases the matured verifier reserve |
+| 17 | `commit_task_dataset(task_id, data_root, n_records)` | **new in spec 24; immutable since spec 33** — assigned signed worker; changed data requires a new task |
+| 18 | `request_task_completion(task_id)` | **new in spec 34** — task creator or Root; transactionally snapshots `requested_at`, `complete_after = requested_at + 1,400`, `drain_epoch`, and the bounded committed/live shard frontier through `TaskCompletionObserver`; immediately rejects new commitments and leaves admitted work executable for guarded call-4 finalization. Snapshot failure rolls back the request; weight is bounded by the runtime shard/assignment cap |
 
 Spec 13 storage/helpers: `AggregatorEndpoints: AccountId -> BoundedVec<u8, 128>`;
 `Pallet::slash_aggregator_bond(who, bps)` (slashes the `AGGREGATOR_RESERVE_ID`
@@ -529,11 +644,33 @@ reimplementations must match byte-for-byte.
 ### Rewards (index 7)
 | idx | call | origin |
 |---|---|---|
-| 0 | `fund_account(who, amount)` | Root (testnet faucet tooling) |
+| 0 | `fund_account(who, amount)` | **retired in spec 34** — ABI/index retained as a tombstone; an authorized Root call returns `LegacyRewardFundingRetired`, while signed callers remain `BadOrigin`. It cannot fund the frozen legacy ledger or create a claim |
 | 3 | `slash_account(who, reason, epoch)` | Root (governance emergency) |
-| 7 | `settle_epoch_rewards_batch(epoch, max_recipients)` | any signed / Root |
+| 7 | `settle_epoch_rewards_batch(epoch, max_recipients)` | any signed / Root; after audit finality, converts funded `EpochRewardPool` amounts into one-block-delayed `PendingRewards`, never directly into a spendable balance |
 | 9 | `record_epoch_sketch_status(task_id, epoch, worker, status)` | bonded aggregator. **DEPRECATED since spec 12 for V2.1 rounds**: the chain verifies openings + aggregate sketch directly and writes `Verified` itself (`Rewards::note_epoch_sketch_verified` via the `SketchStatusNotifier` runtime adapter). Kept ONLY for legacy V2.0 tasks (commitments without `vector_meta`); removed together with V2.0 support |
+| 10 | `mature_rewards(max_items)` | **new in spec 34** — any signed / Root; bounded FIFO crank, rejects zero, stops at the first unripe entry, and moves only the post-slash remainder into `ClaimableRewards` |
+| 11 | `claim_rewards(amount)` | **new in spec 34** — signed beneficiary only; atomically transfers real free balance from the `fl/rewar` sovereign account, supports partial claims, and rejects zero or over-claiming |
 | — | indices 1, 2, 4, 5, 6, 8 removed in spec 9 (Root reward/contribution injection paths) |
+
+Spec 34 adds `PendingRewards`, `PendingRewardBalances`, `PendingSlashDebt`,
+`ClaimableRewards`, `NextRewardId`, `MaturityCursor`,
+`LastRewardUnlockAt`, `TotalEpochPoolLiability`, `TotalRewardLiability`,
+`TotalRewardsClaimed`, `TotalRewardsBurned` and `BackedEpochRewardPool`.
+`RewardBalances` keeps its
+existing storage prefix but is renamed conceptually to the frozen legacy IOU
+ledger: it is deliberately not claimable. New events are `RewardPending`,
+`RewardMatured`, `RewardsClaimed`, `BackedRewardsSlashed` and
+`EpochRewardResidueBurned`; new errors are `LegacyRewardFundingRetired`,
+`InvalidMaturityBatch`, `ZeroClaimAmount`,
+`InsufficientClaimableRewards`, `RewardIdOverflow`, `RewardPotInsolvent` and
+`EpochRewardPoolBackingMismatch`. `RewardMaturityDelay = 1` block and
+`MaxMatureRewardsPerCall = 64` in the current runtime. The solvency check is
+`reward_pot_free_balance >= TotalEpochPoolLiability + TotalRewardLiability`;
+an insolvent pot rejects settlement, maturity and claim before their ledger
+work, while the claim's ledger mutation and currency transfer are explicitly
+transactional. Settlement additionally requires
+`EpochRewardPool[epoch] == BackedEpochRewardPool[epoch]`; global pot solvency
+cannot let one epoch subsidize an unbacked sibling.
 
 Round-finalized settlement gate (spec 11 follow-up, no extrinsic change):
 V2 (sketch-profile) contributions for epoch E settle only if every
@@ -591,7 +728,11 @@ election with `pallet_session::SessionManager`.
 - `flchain_aggregation::AttestationCommitteeProvider` — **new in spec 13**; wired in the runtime (`DposAttestationCommittee`) to the active DPoS delegate set for aggregation-round attestations. This is distinct from FlPow PoTT audits: those use active delegates only during the pre-7-verifier bootstrap fallback and use 7/7 bonded-verifier committees after the one-way latch closes.
 - `flchain_aggregation::LeaderSignatureVerifier` — **new in spec 13**; wired in the runtime (`Sr25519LeaderSignature`) to `sp_io::crypto::sr25519_verify` against the `AccountId32` bytes (mocks inject deterministic verifiers).
 - Task-registry admission constants (spec 12): `MIN_V2_SKETCH_DIM = 64`, `MAX_V2_SKETCH_DIM = 256` (≤ aggregation `MaxOpenedCoords`), `MAX_V2_OPENED_COORDS = 4096`, and `opened_coords_per_round >= sketch_dim` (see docs/V2_DESIGN.md "Sketch parameter admission"). Existing weaker configs are rejected at `create_task` (`InvalidSketchConfig`) — the Python client default `opened_coords_per_round` moved 32 → 128.
-- `flchain_task_registry::Pallet::draw_task_reward(task, amount)` — called by Rewards to burn escrow into `EpochRewardPool`.
+- `flchain_task_registry::Pallet::draw_task_reward(task, beneficiary, amount)`
+  — called only by Rewards. It slashes at most the requested named reserve,
+  resolves the returned imbalance into the Rewards sovereign account, reduces
+  `TaskRewardEscrow` by the amount actually moved, and credits that same amount
+  to `EpochRewardPool`; it no longer drops/burns the imbalance.
 - `flchain_task_registry::Pallet::selected_aggregator` — **removed in spec 11**; use `flchain_aggregation::Pallet::round_leader(task, shard, round, attempt)` (**spec 21**: gained the shard parameter) / the `Rounds` storage (leader snapshot).
 - `flchain-aggregation` `Config` supertraits `flchain_task_registry::Config` (reads `AggregatorBonds`/`AggregatorList`/`Tasks`, reuses `MaxCheckpointCidLen`); bond custody stays in task-registry because Rewards also gates on `AggregatorBonds`. On `Finalized` it calls `advance_task_epoch_unchecked` (V2 epoch driver).
 - `flchain_task_registry::Config::RoundLeaderTimeoutBlocks` — deprecated no-op since spec 11 (kept for source compatibility).
@@ -605,6 +746,7 @@ stubs return `None`). **All three are replaced by standard pallets in M1
 
 ## Python RPC client surface (fl/flchain_fl/chain_client.py)
 Signed: `create_task(reward_budget=…)`, `assign_task` (via auto-assign crank),
+`request_task_completion`, permissionless guarded `complete_task`,
 `register_worker`, `submit_commitment`, `register_vrf_key`,
 `advance_task_epoch`, `bond_aggregator`,
 `resolve_audit(committee_uris=…)` (drives the chain-phased calls 8–10; never
@@ -617,10 +759,14 @@ reveal deadlines, enumerable pending/challenge work, committee snapshots, and
 `is_commitment_verified` for exact `(worker, task, epoch, shard)` recovery after
 an ambiguous submission response. The worker passes the signer-backed audit
 identity rather than its friendly deployment label to that lookup.
-`settle_epoch_rewards_batch`, `prune_verified_commitments`,
+`settle_epoch_rewards_batch`, `mature_rewards`, `claim_rewards`,
+`prune_verified_commitments`,
 `prune_audit_results`. Root/sudo: `set_public_params`, `update_worker_record`,
-`fund_account`-class tooling. Removed in spec 9: `record_epoch_contribution`,
-`record_epoch_audit_failure`.
+and other explicitly governed calls. Rewards `fund_account` is a spec-34
+retired tombstone and must not be used as faucet or funding tooling. Removed
+in spec 9: `record_epoch_contribution`, `record_epoch_audit_failure`. Read
+helper `get_task_completion_request` returns the snapshotted request/cooldown
+boundary used by operators before attempting finalization.
 
 Aggregation round flow (spec 11 migration DONE): `crank_round(task_id)`,
 `close_commits(task_id)`, `finalize_seed(task_id)`,

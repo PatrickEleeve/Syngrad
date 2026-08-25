@@ -27,6 +27,12 @@ MANIFEST_PATH = ROOT / "protocol" / "current-capabilities.json"
 RUNTIME_PATH = ROOT / "chain" / "runtime" / "src" / "lib.rs"
 FL_POW_PATH = ROOT / "chain" / "pallets" / "fl-pow" / "src" / "lib.rs"
 REWARDS_PATH = ROOT / "chain" / "pallets" / "rewards" / "src" / "lib.rs"
+AGGREGATION_PATH = (
+    ROOT / "chain" / "pallets" / "aggregation" / "src" / "lib.rs"
+)
+TASK_REGISTRY_PATH = (
+    ROOT / "chain" / "pallets" / "task-registry" / "src" / "lib.rs"
+)
 PROD_SPEC_PATH = ROOT / "chain" / "specs" / "production-genesis-patch.json"
 PROTO_PATH = ROOT / "proto" / "flchain.proto"
 PY_CLIENT_PATH = ROOT / "fl" / "flchain_fl" / "chain_client.py"
@@ -280,6 +286,433 @@ def extract_audit_contract() -> dict[str, Any]:
     }
 
 
+def _pallet_call_index(text: str, function_name: str, path: Path) -> int:
+    """Extract the call index immediately governing one pallet dispatchable."""
+
+    return int(
+        _regex_one(
+            rf"(?s)#\[pallet::call_index\((\d+)\)\]"
+            rf"(?:(?!#\[pallet::call_index).)*?"
+            rf"\bpub fn {re.escape(function_name)}\s*\(",
+            text,
+            path,
+        )
+    )
+
+
+def extract_reward_contract() -> dict[str, Any]:
+    """Derive the spec-34 backed reward lifecycle from executable sources."""
+
+    runtime = RUNTIME_PATH.read_text(encoding="utf-8")
+    rewards = REWARDS_PATH.read_text(encoding="utf-8")
+    task_registry = TASK_REGISTRY_PATH.read_text(encoding="utf-8")
+
+    maturity_delay = int(
+        _regex_one(
+            r"pub const REWARD_MATURITY_DELAY_BLOCKS:\s*u64\s*=\s*(\d+);",
+            runtime,
+            RUNTIME_PATH,
+        )
+    )
+    maturity_limit = int(
+        _regex_one(
+            r"pub const MAX_MATURE_REWARDS_PER_CALL:\s*u32\s*=\s*(\d+);",
+            runtime,
+            RUNTIME_PATH,
+        )
+    )
+    if maturity_delay <= 0 or maturity_limit <= 0:
+        raise ValueError("reward maturity delay and batch cap must both be positive")
+
+    pallet_id = _regex_one(
+        r'RewardPotPalletId:\s*PalletId\s*=\s*PalletId\(\*b"([^"]+)"\);',
+        runtime,
+        RUNTIME_PATH,
+    )
+    if len(pallet_id.encode("ascii")) != 8:
+        raise ValueError("RewardPotPalletId must be exactly eight ASCII bytes")
+
+    mature_index = _pallet_call_index(rewards, "mature_rewards", REWARDS_PATH)
+    claim_index = _pallet_call_index(rewards, "claim_rewards", REWARDS_PATH)
+
+    fund_body = _rust_function_body(rewards, "fund_account", REWARDS_PATH)
+    if "ensure_root" not in fund_body or "LegacyRewardFundingRetired" not in fund_body:
+        raise ValueError(
+            "Rewards::fund_account must preserve Root authorization and return its "
+            "retired-call error"
+        )
+
+    mature_body = _rust_function_body(rewards, "mature_rewards", REWARDS_PATH)
+    if not all(
+        marker in mature_body
+        for marker in ("MaturityCursor", "PendingRewards", "ClaimableRewards")
+    ):
+        raise ValueError("mature_rewards no longer moves the bounded pending FIFO")
+
+    claim_body = _rust_function_body(rewards, "claim_rewards", REWARDS_PATH)
+    if not all(
+        marker in claim_body
+        for marker in ("ensure_signed", "ClaimableRewards", "Currency::transfer")
+    ):
+        raise ValueError("claim_rewards is no longer a signed pot-backed transfer")
+
+    draw_body = _rust_function_body(
+        task_registry, "draw_task_reward", TASK_REGISTRY_PATH
+    )
+    if not all(
+        marker in draw_body
+        for marker in ("slash_reserved_named", "resolve_creating", "TaskRewardEscrow")
+    ):
+        raise ValueError("task rewards no longer move creator reserve into a real pot")
+
+    complete_body = _rust_function_body(
+        task_registry, "complete_task", TASK_REGISTRY_PATH
+    )
+    if "unreserve_named" not in complete_body or "TaskRewardRefunded" not in complete_body:
+        raise ValueError("complete_task no longer refunds undrawn creator escrow")
+
+    burn_body = _rust_function_body(rewards, "burn_reward_pot", REWARDS_PATH)
+    if "Currency::slash" not in burn_body or "TotalRewardsBurned" not in burn_body:
+        raise ValueError("reward slashes/residue no longer have an explicit burn sink")
+
+    epoch_backing_body = _rust_function_body(
+        rewards, "ensure_epoch_reward_pool_backed", REWARDS_PATH
+    )
+    if not all(
+        marker in epoch_backing_body
+        for marker in (
+            "EpochRewardPool::<T>::get(epoch)",
+            "BackedEpochRewardPool::<T>::get(epoch)",
+            "EpochRewardPoolBackingMismatch",
+        )
+    ) or "pub type BackedEpochRewardPool" not in rewards:
+        raise ValueError("epoch settlement no longer requires exact local backing")
+    enqueue_body = _rust_function_body(
+        rewards, "enqueue_pending_reward", REWARDS_PATH
+    )
+    residue_body = _rust_function_body(
+        rewards, "burn_epoch_pool_residue", REWARDS_PATH
+    )
+    observer_accounting = re.search(
+        r"EpochRewardPool::<T>::mutate\(epoch.*?"
+        r"BackedEpochRewardPool::<T>::mutate\(epoch.*?"
+        r"TotalEpochPoolLiability::<T>::mutate",
+        rewards,
+        re.DOTALL,
+    )
+    if (
+        "BackedEpochRewardPool::<T>::insert" not in enqueue_body
+        or "BackedEpochRewardPool::<T>::remove" not in residue_body
+        or observer_accounting is None
+    ):
+        raise ValueError(
+            "per-epoch backing no longer follows draw, settlement, and residue cleanup"
+        )
+
+    return {
+        "reward_funding_model": "task-reserve-to-sovereign-pot",
+        "reward_claimable_on_chain": True,
+        "reward_pallet_id": pallet_id,
+        "reward_maturity_delay_blocks": maturity_delay,
+        "reward_maturity_batch_limit": maturity_limit,
+        "reward_maturity_finality_policy": "audit-finality-then-delay",
+        "mature_rewards_call_index": mature_index,
+        "claim_rewards_call_index": claim_index,
+        "legacy_root_reward_funding_enabled": False,
+        "leftover_task_escrow_policy": "refund-creator",
+        "reward_slash_sink": "burn",
+        "reward_epoch_backing_policy": "strict-per-epoch-pool-equality",
+        "reward_legacy_epoch_pool_policy": "fail-closed-reset-required",
+    }
+
+
+def extract_task_completion_contract() -> dict[str, Any]:
+    """Derive the spec-34 two-phase, cross-pallet task shutdown policy."""
+
+    runtime = RUNTIME_PATH.read_text(encoding="utf-8")
+    task_registry = TASK_REGISTRY_PATH.read_text(encoding="utf-8")
+    fl_pow = FL_POW_PATH.read_text(encoding="utf-8")
+    rewards = REWARDS_PATH.read_text(encoding="utf-8")
+    aggregation = AGGREGATION_PATH.read_text(encoding="utf-8")
+
+    cooldown = int(
+        _regex_one(
+            r"pub const TASK_COMPLETION_COOLDOWN_BLOCKS:\s*u64\s*=\s*([\d_]+);",
+            runtime,
+            RUNTIME_PATH,
+        ).replace("_", "")
+    )
+    if cooldown <= 0:
+        raise ValueError("task completion cooldown must be positive")
+    if (
+        "type TaskCompletionCooldownBlocks = "
+        "ConstU64<TASK_COMPLETION_COOLDOWN_BLOCKS>;"
+        not in runtime
+    ):
+        raise ValueError("runtime no longer wires the exported completion cooldown")
+
+    request_index = _pallet_call_index(
+        task_registry, "request_task_completion", TASK_REGISTRY_PATH
+    )
+    finalize_index = _pallet_call_index(
+        task_registry, "complete_task", TASK_REGISTRY_PATH
+    )
+    request_body = _rust_function_body(
+        task_registry, "request_task_completion", TASK_REGISTRY_PATH
+    )
+    if not all(
+        marker in request_body
+        for marker in (
+            "ensure_root_or_task_creator",
+            "TaskCompletionRequests::<T>::insert",
+            "TaskCompletionCooldownBlocks::get",
+            "drain_epoch: task.epoch",
+            "TaskCompletionObserver",
+            "on_requested",
+        )
+    ):
+        raise ValueError(
+            "completion request no longer snapshots the guarded cooldown and drain state"
+        )
+    if not re.search(
+        r"#\[pallet::weight\(T::WeightInfo::request_task_completion\("
+        r"T::MaxAssignmentsPerTask::get\(\)\)\)\]\s*"
+        r"#\[frame_support::transactional\]\s*"
+        r"pub fn request_task_completion",
+        task_registry,
+    ):
+        raise ValueError(
+            "completion request must transactionally charge its bounded observer snapshot"
+        )
+
+    finalize_body = _rust_function_body(task_registry, "complete_task", TASK_REGISTRY_PATH)
+    if not all(
+        marker in finalize_body
+        for marker in (
+            "ensure_signed",
+            "completion.complete_after",
+            "TaskCompletionGuard",
+            "TaskCreators::<T>::get",
+            "unreserve_named",
+            "CreatorRewardEscrowTotal",
+            "named_reserve == creator_total",
+            "TaskCompletionObserver",
+            "on_completed",
+        )
+    ):
+        raise ValueError(
+            "complete_task is no longer permissionless, drain-guarded, and creator-refunded"
+        )
+
+    accepts_body = _rust_function_body(
+        task_registry, "task_accepts_new_work", TASK_REGISTRY_PATH
+    )
+    submit_body = _rust_function_body(fl_pow, "submit_commitment", FL_POW_PATH)
+    if (
+        "!TaskCompletionRequests::<T>::contains_key(task_id)" not in accepts_body
+        or "task_accepts_new_work" not in submit_body
+        or "TaskCompletionPending" not in submit_body
+    ):
+        raise ValueError("completion requests no longer reject new commitments")
+
+    runtime_guard = _rust_function_body(runtime, "is_drained", RUNTIME_PATH)
+    required_runtime_guards = (
+        "FlPow::has_unresolved_task_work",
+        "Rewards::has_unsettled_task_rewards",
+        "Aggregation::has_completion_work",
+    )
+    if not all(marker in runtime_guard for marker in required_runtime_guards):
+        raise ValueError("runtime completion guard no longer drains all FL state machines")
+
+    if "type TaskCompletionObserver = RuntimeTaskCompletionObserver;" not in runtime:
+        raise ValueError("runtime no longer wires the task completion lifecycle observer")
+    runtime_request_observer = _rust_function_body(
+        runtime, "on_requested", RUNTIME_PATH
+    )
+    runtime_complete_observer = _rust_function_body(
+        runtime, "on_completed", RUNTIME_PATH
+    )
+    if "Aggregation::begin_completion_drain(task_id, drain_epoch)" not in (
+        runtime_request_observer
+    ) or "Aggregation::finish_completion_drain(task_id, drain_epoch)" not in (
+        runtime_complete_observer
+    ):
+        raise ValueError(
+            "runtime observer no longer begins and reclaims the aggregation drain snapshot"
+        )
+
+    fl_pow_guard = _rust_function_body(
+        fl_pow, "has_unresolved_task_work", FL_POW_PATH
+    )
+    reward_guard = _rust_function_body(
+        rewards, "has_unsettled_task_rewards", REWARDS_PATH
+    )
+    aggregation_guard = _rust_function_body(
+        aggregation, "has_completion_work", AGGREGATION_PATH
+    )
+    if not all(
+        marker in fl_pow_guard
+        for marker in ("PendingSelectionsByTask", "PendingAudits")
+    ):
+        raise ValueError("task completion no longer covers delayed and live audit work")
+    if "UnsettledRewardEpochsByTask" not in reward_guard:
+        raise ValueError("task completion no longer covers unsettled reward work")
+
+    aggregation_begin = _rust_function_body(
+        aggregation, "begin_completion_drain", AGGREGATION_PATH
+    )
+    aggregation_finish = _rust_function_body(
+        aggregation, "finish_completion_drain", AGGREGATION_PATH
+    )
+    aggregation_terminal = _rust_function_body(
+        aggregation, "is_epoch_round_terminal_failure", AGGREGATION_PATH
+    )
+    aggregation_completion_admission = _rust_function_body(
+        aggregation, "ensure_completion_round_may_open", AGGREGATION_PATH
+    )
+    if not all(
+        marker in aggregation_begin
+        for marker in (
+            "verified_v2_commitment_shards",
+            "Rounds::<T>",
+            "EpochActiveShards::<T>::try_mutate",
+            "CompletionDrainPendingShards::<T>::insert",
+            "CompletionDrainStatus::<T>::insert",
+        )
+    ):
+        raise ValueError(
+            "completion observer no longer freezes the bounded committed/live shard frontier"
+        )
+    if (
+        "active.retain" in aggregation_begin
+        or "for shard_index in candidates.iter().copied()" not in aggregation_begin
+        or not all(
+            marker in aggregation_completion_admission
+            for marker in (
+                "CompletionDrainStatus::<T>::get",
+                "CompletionDrainPendingShards::<T>::get(task_id).contains",
+                "TaskCompletionPending",
+            )
+        )
+    ):
+        raise ValueError(
+            "completion no longer preserves barrier carry while limiting rounds to admitted shards"
+        )
+    if not all(
+        marker in aggregation_finish
+        for marker in (
+            "CompletionDrainStatus::<T>::remove",
+            "CompletionDrainPendingShards::<T>::remove",
+            "EpochActiveShards::<T>::remove",
+            "EpochShardProgress::<T>::remove",
+        )
+    ):
+        raise ValueError("completion observer no longer reclaims its drain snapshot")
+    if not all(
+        marker in aggregation_guard
+        for marker in (
+            "CompletionDrainStatus::<T>::get",
+            "CompletionDrainPendingShards::<T>::decode_len",
+        )
+    ) or not aggregation_guard.rstrip().endswith("true"):
+        raise ValueError(
+            "aggregation completion guard no longer uses the cache or fails closed when missing"
+        )
+    if not all(
+        marker in aggregation_terminal
+        for marker in ("CompletionDrainStatus::<T>::get", "terminal_failure")
+    ) or not aggregation_terminal.rstrip().endswith("false"):
+        raise ValueError(
+            "aggregation terminal marker no longer abstains on a missing snapshot"
+        )
+
+    v2_shards = _rust_function_body(fl_pow, "v2_commitment_shards", FL_POW_PATH)
+    prune_commitments = _rust_function_body(
+        fl_pow, "prune_verified_commitments", FL_POW_PATH
+    )
+    if not all(
+        marker in fl_pow
+        for marker in (
+            "pub type VerifiedV2CommitmentShards",
+            "pub type PendingSelectionsByTask",
+        )
+    ) or not all(
+        marker in v2_shards
+        for marker in (
+            "VerifiedV2CommitmentShards::<T>::contains_key",
+            "VerifiedV2CommitmentShards::<T>::get",
+            "VerifiedCommitments::<T>::get",
+        )
+    ):
+        raise ValueError(
+            "fl-pow no longer provides a compact V2 shard index with a safe legacy fallback"
+        )
+    if (
+        "VerifiedV2CommitmentShards::<T>::insert" not in submit_body
+        or "VerifiedV2CommitmentShards::<T>::insert" not in prune_commitments
+    ):
+        raise ValueError("fl-pow no longer maintains its V2 shard index")
+
+    rewards_terminal = _rust_function_body(
+        runtime, "is_terminal_failure", RUNTIME_PATH
+    )
+    if "Aggregation::is_epoch_round_terminal_failure" not in rewards_terminal:
+        raise ValueError(
+            "rewards no longer consumes aggregation's closing-epoch terminal marker"
+        )
+
+    create_body = _rust_function_body(task_registry, "create_task", TASK_REGISTRY_PATH)
+    draw_body = _rust_function_body(task_registry, "draw_task_reward", TASK_REGISTRY_PATH)
+    if (
+        not all(
+            marker in task_registry
+            for marker in (
+                "pub type CreatorRewardEscrowTotal",
+                "pub type TaskCompletionRequests",
+            )
+        )
+        or "CreatorRewardEscrowTotal::<T>::mutate" not in create_body
+        or not all(
+            marker in draw_body
+            for marker in (
+                "CreatorRewardEscrowTotal::<T>::get",
+                "named_reserve != creator_total",
+                "CreatorRewardEscrowTotal::<T>::insert",
+            )
+        )
+    ):
+        raise ValueError("creator aggregate escrow no longer guards sibling task reserves")
+
+    return {
+        "task_completion_policy": "creator-request-permissionless-drained-finalize",
+        "task_completion_request_call_index": request_index,
+        "task_completion_finalize_call_index": finalize_index,
+        "task_completion_cooldown_blocks": cooldown,
+        "task_completion_drain_scope": "aggregation-audit-reward",
+        "task_completion_rejects_new_commitments": True,
+        "task_completion_refund_recipient": "stored-task-creator",
+        "task_completion_snapshot_policy": "transactional-bounded-shard-snapshot",
+        "task_completion_missing_snapshot_policy": "fail-closed-reset-required",
+        "task_completion_request_weight_bound": "MaxAssignmentsPerTask",
+        "task_completion_carry_policy": (
+            "preserve-barrier-carry-drain-admitted-only"
+        ),
+        "task_completion_guard_storage": [
+            "TaskRegistry.TaskCompletionRequests",
+            "Aggregation.CompletionDrainStatus",
+            "Aggregation.CompletionDrainPendingShards",
+            "FlPow.PendingSelectionsByTask",
+            "FlPow.VerifiedV2CommitmentShards",
+            "Rewards.UnsettledRewardEpochsByTask",
+        ],
+        "task_completion_terminal_failure_policy": (
+            "closing-epoch-withhold-no-worker-fault"
+        ),
+        "creator_reward_escrow_policy": "aggregate-named-reserve-equality",
+        "creator_reward_escrow_storage": "TaskRegistry.CreatorRewardEscrowTotal",
+    }
+
+
 def extract_production_flags() -> dict[str, Any]:
     spec = json.loads(PROD_SPEC_PATH.read_text(encoding="utf-8"))
     fl_pow = spec.get("flPow") or {}
@@ -401,6 +834,8 @@ def build_manifest() -> dict[str, Any]:
     }
     manifest.update(extract_runtime())
     manifest.update(extract_audit_contract())
+    manifest.update(extract_reward_contract())
+    manifest.update(extract_task_completion_contract())
     manifest.update(extract_production_flags())
     manifest.update(extract_protobuf())
     manifest.update(extract_python_floor())

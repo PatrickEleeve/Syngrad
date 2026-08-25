@@ -66,6 +66,40 @@ def table(manifest: dict) -> str:
         "| `INCONCLUSIVE` reward policy | `{inconclusive_reward_policy}` |\n"
         "| `retry_audit_committee` call index | "
         "`{retry_audit_committee_call_index}` |\n"
+        "| Reward funding model | `{reward_funding_model}` |\n"
+        "| Reward sovereign `PalletId` | `{reward_pallet_id}` |\n"
+        "| Reward claimable on chain | `{reward_claimable_on_chain}` |\n"
+        "| Reward maturity policy | `{reward_maturity_finality_policy}` |\n"
+        "| Reward maturity delay (blocks) | `{reward_maturity_delay_blocks}` |\n"
+        "| Reward maturity batch cap | `{reward_maturity_batch_limit}` |\n"
+        "| `mature_rewards` / `claim_rewards` call indices | "
+        "`{mature_rewards_call_index}` / `{claim_rewards_call_index}` |\n"
+        "| Legacy Root reward funding | `{legacy_root_reward_funding_enabled}` |\n"
+        "| Undrawn task escrow policy | `{leftover_task_escrow_policy}` |\n"
+        "| Reward slash/residue sink | `{reward_slash_sink}` |\n"
+        "| Per-epoch reward backing | `{reward_epoch_backing_policy}` |\n"
+        "| Legacy epoch-pool rollout | `{reward_legacy_epoch_pool_policy}` |\n"
+        "| Task completion policy | `{task_completion_policy}` |\n"
+        "| Task completion request/finalize call indices | "
+        "`{task_completion_request_call_index}` / "
+        "`{task_completion_finalize_call_index}` |\n"
+        "| Task completion cooldown (blocks) | "
+        "`{task_completion_cooldown_blocks}` |\n"
+        "| Task completion drain scope | `{task_completion_drain_scope}` |\n"
+        "| Rejects new commitments after completion request | "
+        "`{task_completion_rejects_new_commitments}` |\n"
+        "| Completion escrow recipient | `{task_completion_refund_recipient}` |\n"
+        "| Completion snapshot policy | `{task_completion_snapshot_policy}` |\n"
+        "| Missing completion snapshot | "
+        "`{task_completion_missing_snapshot_policy}` |\n"
+        "| Completion request weight bound | "
+        "`{task_completion_request_weight_bound}` |\n"
+        "| Completion carry policy | `{task_completion_carry_policy}` |\n"
+        "| Completion guard storage | `{task_completion_guard_storage}` |\n"
+        "| Closing-epoch terminal failure | "
+        "`{task_completion_terminal_failure_policy}` |\n"
+        "| Creator reward escrow accounting | `{creator_reward_escrow_policy}` |\n"
+        "| Creator reward escrow storage | `{creator_reward_escrow_storage}` |\n"
         "| Commitment profiles | `{commitment_profiles}` |\n"
         "| Runtime pallets | `{runtime_pallets}` |\n"
         "| Protobuf package | `{protobuf_package}` |\n"
@@ -76,6 +110,9 @@ def table(manifest: dict) -> str:
         consensus=", ".join(manifest["consensus"]),
         audit_outcomes=", ".join(manifest["audit_outcomes"]),
         commitment_profiles=", ".join(manifest["commitment_profiles"]),
+        task_completion_guard_storage=", ".join(
+            manifest["task_completion_guard_storage"]
+        ),
         runtime_pallets=", ".join(manifest["runtime_pallets"]),
         flags=flags,
         **{
@@ -86,6 +123,7 @@ def table(manifest: dict) -> str:
                 "consensus",
                 "audit_outcomes",
                 "commitment_profiles",
+                "task_completion_guard_storage",
                 "runtime_pallets",
             }
         },

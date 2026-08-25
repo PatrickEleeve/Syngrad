@@ -20,7 +20,8 @@ pub trait WeightInfo {
     fn set_worker_active() -> Weight;
     fn create_task() -> Weight;
     fn assign_task() -> Weight;
-    fn complete_task() -> Weight;
+    fn request_task_completion(max_shards: u32) -> Weight;
+    fn complete_task(max_shards: u32) -> Weight;
     fn auto_assign_epoch_tasks(max_tasks: u32, max_assignments: u32) -> Weight;
     fn deregister_worker() -> Weight;
     fn claim_unbonded_worker() -> Weight;
@@ -51,7 +52,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 
     fn create_task() -> Weight {
         T::DbWeight::get()
-            .reads_writes(4, 6)
+            .reads_writes(5, 7)
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
     }
 
@@ -61,10 +62,34 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
             .saturating_add(Weight::from_parts(BASE_REF_TIME, 0))
     }
 
-    fn complete_task() -> Weight {
+    fn request_task_completion(max_shards: u32) -> Weight {
+        let shards = u64::from(max_shards);
         T::DbWeight::get()
-            .reads_writes(4, 5)
-            .saturating_add(Weight::from_parts(BASE_REF_TIME.saturating_mul(2), 0))
+            // Includes the runtime observer's bounded aggregation snapshot.
+            .reads_writes(
+                10u64.saturating_add(shards.saturating_mul(2)),
+                4u64.saturating_add(shards),
+            )
+            .saturating_add(Weight::from_parts(
+                BASE_REF_TIME
+                    .saturating_mul(2)
+                    .saturating_add(shards.saturating_mul(2_000_000)),
+                128 * 1024,
+            ))
+    }
+
+    fn complete_task(max_shards: u32) -> Weight {
+        let shards = u64::from(max_shards);
+        T::DbWeight::get()
+            // Includes task/creator/escrow reads, the named-reserve refund and
+            // its account/reserve writes, transactional status/index cleanup,
+            // and the active-task counter. Keep explicit headroom until this
+            // path has target-hardware benchmark output.
+            .reads_writes(13u64.saturating_add(shards), 13)
+            .saturating_add(Weight::from_parts(
+                BASE_REF_TIME.saturating_mul(3),
+                64 * 1024,
+            ))
     }
 
     fn auto_assign_epoch_tasks(max_tasks: u32, max_assignments: u32) -> Weight {
@@ -160,8 +185,17 @@ impl WeightInfo for () {
     fn assign_task() -> Weight {
         Weight::from_parts(30_000_000, 0)
     }
-    fn complete_task() -> Weight {
-        Weight::from_parts(50_000_000, 0)
+    fn request_task_completion(max_shards: u32) -> Weight {
+        Weight::from_parts(
+            100_000_000u64.saturating_add(u64::from(max_shards).saturating_mul(2_000_000)),
+            128 * 1024,
+        )
+    }
+    fn complete_task(max_shards: u32) -> Weight {
+        Weight::from_parts(
+            150_000_000u64.saturating_add(u64::from(max_shards).saturating_mul(1_000_000)),
+            64 * 1024,
+        )
     }
     fn auto_assign_epoch_tasks(max_tasks: u32, max_assignments: u32) -> Weight {
         let tasks = u64::from(max_tasks.min(max_assignments).max(1));
