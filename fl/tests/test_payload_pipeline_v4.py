@@ -24,6 +24,7 @@ from flchain_fl.payload_manifest import (  # noqa: E402
 )
 from flchain_fl.prepared_payload import PreparedPayloadStore  # noqa: E402
 from flchain_fl.proto import flchain_pb2, worker_pb2  # noqa: E402
+from flchain_fl.secure_agg import DHMaskingProtocol  # noqa: E402
 from flchain_fl.sketch import chunk_vector  # noqa: E402
 from flchain_fl.worker import (  # noqa: E402
     AggregatorClient,
@@ -229,6 +230,41 @@ def _prepared_payload(chunks: tuple[bytes, ...]):
 
 def test_prepare_payload_and_chain_metadata_bind_exact_masked_chunks(monkeypatch):
     monkeypatch.delenv("AGGREGATOR_AUTH_TOKEN", raising=False)
+    mask_calls = []
+
+    def _identity_mask(
+        values,
+        worker_id,
+        private_key,
+        own_public_key,
+        peer_public_keys,
+        round_id,
+        **kwargs,
+    ):
+        # The general Python CI job intentionally does not install the Rust
+        # privacy wheel.  Inject only the crypto boundary here so this test can
+        # exercise the complete prepare -> chunk -> manifest -> commitment
+        # binding path there; the privacy-wheel job exercises the real Rust
+        # mask stream with multi-worker cohorts in test_v2_closed_loop.py.
+        mask_calls.append(
+            (
+                list(values),
+                worker_id,
+                bytes(private_key),
+                bytes(own_public_key),
+                dict(peer_public_keys),
+                round_id,
+                dict(kwargs),
+            )
+        )
+        assert peer_public_keys == {}
+        return list(values)
+
+    monkeypatch.setattr(
+        DHMaskingProtocol,
+        "mask_vector",
+        staticmethod(_identity_mask),
+    )
     server = AggregatorGrpcServer(
         port=0,
         min_steps=1,
@@ -264,7 +300,12 @@ def test_prepare_payload_and_chain_metadata_bind_exact_masked_chunks(monkeypatch
         server.stop(0)
 
     # A real one-member DH cohort has no pairwise mask, but still runs the
-    # production masking/chunking/manifest path rather than a metadata fake.
+    # production orchestration/chunking/manifest path rather than a metadata
+    # fake.  The injected crypto boundary must have been invoked exactly once.
+    assert len(mask_calls) == 1
+    assert mask_calls[0][0] == VALUES
+    assert mask_calls[0][1] == WORKER_ID
+    assert mask_calls[0][4] == {}
     assert prepared["chunks"] == tuple(chunk_vector(VALUES, chunk_size=2))
     assert prepared["masked_payload_hash"] == hashlib.sha256(
         b"".join(prepared["chunks"])
