@@ -6,6 +6,155 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Runtime spec 37 / FL protocol 6: dual-secret threshold unmasking
+
+- Added the append-only `PrepareThresholdUnmask`, `ExchangeThresholdShares`,
+  `GetThresholdUnmaskPlan`, and `RevealThresholdShares` RPC lifecycle. One
+  frozen same-shard cohort/context is scoped to the committed
+  `(task, epoch, shard)` contribution and is reused across aggregation retries.
+  Append-only `PrepareThresholdUnmaskResponse.setup_chain_round_id` field 8 and
+  `setup_attempt` field 9 return the original setup attempt while every later
+  request still authenticates the current finalized receipt and assignment;
+  a committed payload cannot silently re-key. The cohort binds each worker's
+  chain account, masking X25519 key,
+  Ed25519 share-signing key, independent relay X25519 key, chain round/attempt,
+  threshold and canonical non-zero holder ID. The GF(2^8) Shamir backend caps a
+  cohort at 255 holders. Append-only
+  `ParticipantKeyBundle.key_binding_signature` field 7 carries the original
+  chain-account binding so every holder verifies the full roster and rejects
+  relay key substitution. The setup request's append-only
+  `self_mask_commitment` field 13, roster field 8, setup signature and cohort
+  hash bind the same domain-separated commitment to the dealer's independent
+  self-mask seed. Setup retries compare semantic bundle fields rather than raw
+  sr25519 signature bytes: another valid signature over the unchanged tuple is
+  idempotent, the first accepted-and-persisted signature remains frozen, and
+  any signed-field change is rejected.
+- Each dealer independently shares its pairwise masking X25519 secret and
+  self-mask seed. Dealer signatures bind protocol, genesis, task, epoch, shard,
+  chain round, attempt, cohort, threshold, secret kind, dealer and intended
+  holder. Rust/Python cross-language vectors lock the v2 transcript and reject
+  wrong context, kind, attribution, signature, duplicate ID and insufficient
+  threshold.
+- Fixed cross-language pairwise-mask derivation for Python `cryptography`
+  X25519 objects. Its HKDF info now matches Rust `expand_mask` exactly by using
+  Rust `put_part` framing for round, mask width and context; previously the
+  object-key path could disagree with the recovered raw-key path. A fixed
+  Rust/Python golden vector locks object, raw and threshold-recovered key
+  equivalence.
+- Dealer-to-holder distribution is end-to-end encrypted using a relay X25519
+  key that is distinct from the masking key, domain-separated HKDF, and
+  ChaCha20-Poly1305 with immutable attribution/context as associated data. The
+  aggregator sees only opaque envelopes. Each holder decrypts and fsyncs its
+  share before ACKing the canonical envelope hash; masked input cannot cross
+  the frozen cohort's durable ACK barrier early. Append-only
+  `ExchangeThresholdSharesRequest.request_signature` field 10 binds each exact
+  upload/fetch/ACK request and full frozen cohort hash to the caller's frozen
+  `AccountId32`, so a shared bearer token cannot impersonate another dealer or
+  holder and a truncated context-id collision cannot replay across cohorts.
+- Reveal authorization now comes from one chain-backed GRANDPA-finalized,
+  immutable survivor/dropped plan. Append-only
+  `GetThresholdUnmaskPlanResponse.release_chain_round_id` field 9 and
+  `release_attempt` field 10 bind the actual release attempt together with its
+  exact finalized block hash; workers resolve that historical canonical state
+  instead of racing the latest head. Pairwise-DH recovery
+  is legal only for a dropped dealer. Plan admission requires
+  `max(ceil(2n/3), share_threshold + 1)` survivors, retaining enough other
+  holders to reconstruct after one post-plan survivor outage. A survivor releases only its independent
+  self-mask seed, directly when available or through threshold fallback after
+  post-plan unavailability. The coordinator permanently rejects releasing both
+  secret classes for the same dealer/plan and verifies that a reconstructed DH
+  secret reproduces the frozen public key. Direct and threshold-reconstructed
+  self seeds must both open the dealer's frozen self-mask commitment. Scalar
+  self masks use the independent `FLCHAIN-SELF-MASK-SCALAR-V1` transcript
+  instead of vector coordinate zero, closing a dropped-worker coordinate leak
+  through the public norm path.
+- A worker now submits and receives a durable ACK for its exact seed-bound
+  sketch opening before polling or revealing the immutable threshold plan. The
+  aggregator independently refuses to freeze that plan until every proposed
+  survivor in the frozen cohort has a durable opening. A process that dies
+  before its opening can therefore still be excluded; it cannot become an
+  unrecoverable plan survivor in the upload/opening gap.
+- Protocol 6 makes omission evidence completion-scoped. Per-chunk V3 signatures
+  retain payload-protocol-5 transport/recovery semantics and are not slashable
+  under the current runtime. Only after every ordered chunk is durable, their
+  SHA-256 matches the finalized commitment's `masked_payload_hash`, and the
+  same worker's opening is durable does `SubmitSketchOpening` return a V3
+  completion receipt (`scope=chunk`, `chunk_index=u32::MAX`, full payload hash,
+  exact `payload_root`, protocol 6). The worker persists that explicit receipt
+  before proceeding. `SelectiveOmissionV3` at protocol 6 accepts only this
+  sentinel form, joins the unique commitment and exact current-attempt on-chain
+  `RoundOpening`, and rejects the unversioned legacy omission variant. A worker
+  can therefore neither frame a leader with one accepted chunk nor by
+  withholding its own opening. This completion evidence is currently a
+  defensive consistency path: legal `close_openings` transitions already put a
+  worker with that opening into `RoundParticipants`, while the omission
+  challenge requires participant absence. Direct proof that every accepted
+  payload influenced the off-chain aggregate, plus one explicit post-settlement
+  challenge/receipt-retention cutoff, remains follow-up work.
+- Production recovery fails closed when cohort, envelope, holder ACK, plan or
+  reveal state is unavailable or contradictory. Production setup also requires
+  the current chain-refreshed finalized receipt `(round, attempt)` context;
+  absence returns gRPC `UNAVAILABLE`, while mismatch is rejected. Production
+  authoritative admission also requires a usable `CHAIN_SIGNER_URI`; missing
+  signer material or a runtime signing failure aborts before any scalar,
+  chunk, opening, or finalization mutation is acknowledged. The
+  historical value-based `RevealUnmaskShares` and vector-stream
+  `RevealVectorUnmask` messages remain separately decodable but are not
+  protocol-6 fallbacks.
+- Worker durable state records exact contribution metadata and uses
+  contribution-scoped mask/relay keys and self seeds. Worker and aggregator
+  threshold state are both pruned only after GRANDPA-finalized
+  `is_task_epoch_settled(task, epoch)` returns exactly true; process-wide epoch
+  high-water marks and `SESSION_RETENTION_EPOCHS` are not threshold deletion
+  authority. False, malformed or failed reads retain state. The long-lived
+  identity key remains, and the aggregator persists the complete retained
+  journal before removing memory/secrets; persistence failure faults the relay
+  closed. Raw prepared vectors, chunks, salts and replay metadata are likewise
+  retired only after exact finalized settlement through a crash-convergent
+  rename/fsync tombstone. The aggregator deletes large settled inputs and
+  secret-bearing relay state but retains a compact, integrity-checked
+  `(task, epoch)` tombstone so restart cannot admit or fold that contribution
+  again.
+- Restart recovery now covers the irreversible commitment and admitted data
+  plane. Workers persist `threshold_context_id`, atomically seal a complete
+  prepared-payload replay envelope before chain submission, reload it at daemon
+  startup, and re-drive only after current finalized assignment/context checks.
+  Each dealer atomically stores the complete two-secret encrypted envelope
+  batch before uploading any member, so a crash cannot combine shares from two
+  Shamir polynomials. Aggregators journal validated scalar submissions, vector
+  chunks, sketch openings, seed and survivor/drop phase before acknowledging
+  them. Two-phase finalization records an applied-round marker in the model
+  checkpoint before active inputs are retired, preventing both lost survivor
+  payloads and duplicate model application after a crash.
+- Runtime `spec_version` is 37, `FL_PROTOCOL_VERSION` is 6, and Python clients
+  require spec 37. No SCALE storage layout, pallet call index,
+  aggregation-receipt byte layout/domain, audit-reveal schema or audit
+  signature-domain change occurs; the existing V3 receipt fields gain the
+  protocol-6 completion-only interpretation above. The still-V5 audit envelope
+  family now binds FL protocol field
+  6 instead of 5, so its pinned exact digest rolls from
+  `393deaec61476a5dc3e4b4791bc83dbaaaab3d49855ed70c8df1d0a82ecc0694`
+  to
+  `4eb4c97dfd0d6677f7cdc98ac01853b4280c4c492a59160c4848dbb76cace850`.
+  No migration can synthesize encrypted envelopes, durable ACKs, a finalized v6
+  plan or rewritten audit object for a live v5 round: drain, reset the testnet,
+  and upgrade all runtime/worker/aggregator components together. The calibrated
+  runtime source closure now includes `fl/flchain_fl/threshold_unmask.py`, so
+  regenerate runtime fingerprints/manifests. Do not mix v5/v6 participants in a
+  live round. See ADR 0038.
+- The protocol manifest now parses every real `protocol_version` field across
+  all `proto/*.proto` files, records message/field/type/default inventory, and
+  rejects comment-based or otherwise unparsed occurrences. Freshness tests
+  compare that source inventory with the checked-in Python descriptors and pin
+  the setup/roster self-mask commitments, exchange request signature, and
+  setup/release attempt field numbers. Shared golden vectors compare worker,
+  aggregator and relay cohort/plan encodings plus exchange and self-mask
+  digests, so a one-sided transcript or generated-stub drift cannot silently
+  pass.
+- Repository tests cover protocol and restart/fail-closed behavior; no real
+  multi-machine holder-independence, partition, availability or soak result is
+  claimed.
+
 ### FL-006 / runtime spec 36 / FL protocol 5: chain-anchored remote audit reveals
 
 - FlPow adds `AuditRevealDigests`, event `AuditRevealCommitted` and signed call
@@ -76,6 +225,10 @@ Version tags use the `vX.Y.Z` format.
   digest/object for an in-flight V4 audit. Drain or abandon pending audits,
   reset the testnet and deploy runtime, workers, verifiers and janitor together;
   do not mix protocol-4 and protocol-5 readers in one live audit. See ADR 0037.
+  The masked-payload transport's `protocol_version` also moved from 4 to 5 at
+  this coordinated boundary while retaining the `FLCHAIN-PAYLOAD-CHUNK-V1`
+  tree/domain; exact prepared payloads and per-chunk V3 receipts therefore do
+  not cross the v4/v5 reset.
 
 ### FL-005 / runtime spec 35 / FL protocol 4: payload-root-bound uploads
 

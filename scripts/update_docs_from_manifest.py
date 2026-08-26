@@ -105,6 +105,10 @@ def table(manifest: dict) -> str:
         "| Commitment profiles | `{commitment_profiles}` |\n"
         "| Runtime pallets | `{runtime_pallets}` |\n"
         "| Protobuf package | `{protobuf_package}` |\n"
+        "| Protobuf `protocol_version` fields | "
+        "`{protobuf_protocol_version_fields}` |\n"
+        "| Protobuf `protocol_version` read defaults | "
+        "`{protobuf_protocol_version_default_values}` |\n"
         "| Python min supported runtime spec | "
         "`{python_min_supported_runtime_spec}` |\n"
         "{flags}"
@@ -114,6 +118,10 @@ def table(manifest: dict) -> str:
         commitment_profiles=", ".join(manifest["commitment_profiles"]),
         task_completion_guard_storage=", ".join(
             manifest["task_completion_guard_storage"]
+        ),
+        protobuf_protocol_version_default_values=", ".join(
+            str(value)
+            for value in manifest["protobuf_protocol_version_default_values"]
         ),
         runtime_pallets=", ".join(manifest["runtime_pallets"]),
         flags=flags,
@@ -126,6 +134,7 @@ def table(manifest: dict) -> str:
                 "audit_outcomes",
                 "commitment_profiles",
                 "task_completion_guard_storage",
+                "protobuf_protocol_version_default_values",
                 "runtime_pallets",
             }
         },

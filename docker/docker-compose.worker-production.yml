@@ -6,5 +6,8 @@ services:
     environment:
       AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:?set the worker's aggregator authentication token}
       AGGREGATOR_CA_CERT_PATH: /run/flchain-secrets/aggregator-ca.crt
+      FLCHAIN_THRESHOLD_UNMASK: "1"
+      FLCHAIN_THRESHOLD_UNMASK_STATE_DIR: ${FLCHAIN_THRESHOLD_UNMASK_STATE_DIR:?set the absolute private worker threshold-state directory}
+      FLCHAIN_RECEIPT_DIR: ${FLCHAIN_RECEIPT_DIR:?set the absolute private worker completion-receipt directory}
     volumes:
       - ${FLCHAIN_AGGREGATOR_CA_CERT_HOST_PATH:?set an absolute host path to the aggregator CA certificate}:/run/flchain-secrets/aggregator-ca.crt:ro

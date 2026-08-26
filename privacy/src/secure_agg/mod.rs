@@ -1,4 +1,5 @@
 mod identity;
+mod identity_v2;
 mod masking;
 mod protocol;
 mod recovery;
@@ -8,6 +9,11 @@ mod threshold;
 pub use identity::{
     DealerInfo, IdentityKeypair, SignedKeyShare, generate_identity_keypair, identity_public_key,
     sign_key_shares, verify_key_share,
+};
+pub use identity_v2::{
+    DealerInfoV2, HolderInfoV2, KEY_SHARE_DOMAIN_V2, KeyShareContextV2, SecretKindV2,
+    SignedKeyShareV2, key_share_transcript_v2, reconstruct_threshold_secret_v2, sign_key_share_v2,
+    verify_key_share_v2,
 };
 pub use masking::{
     DEFAULT_MASK_BYTES, DEFAULT_MASK_MODULUS_BITS, DhKeypair, SecureAggError, center_lift,

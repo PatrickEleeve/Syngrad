@@ -156,27 +156,87 @@ training example beyond what follows from (ε, δ)-DP.
 Implemented in `fl/flchain_fl/secure_agg.py`, following
 [Bonawitz et al., CCS 2017](https://dl.acm.org/doi/10.1145/3133956.3133982).
 
-Protocol phases per `(task_id, epoch)` aggregation round:
+Protocol-6 phases per chain-bound `(task_id, epoch, shard, round, attempt)`:
 
-1. **Advertise** — workers register and exchange Curve25519 public keys
-2. **MaskedInput** — each worker sends `(g_i + Σ_j ±PRG(DH(sk_i, pk_j))) mod 2^k`,
-   i.e. full-width pairwise masks drawn over the output group `Z_{2^k}` (default
-   `k = 64`, configurable via `SecureAggConfig.mask_modulus_bits`) and combined
-   **modulo `2^k`**. The pairwise masks cancel mod `2^k`, and because each mask
-   is a full `k`-bit uniform value, any single masked value is uniformly random
-   over the group — the aggregator learns nothing about `g_i` from it.
-3. **Unmasking** — surviving workers reveal signed pairwise mask contributions for dropped peers
-4. **Aggregate** — aggregator sums the masked values mod `2^k` and center-lifts
-   the result to recover `Σ g_i` without seeing any individual `g_i`
+1. **Advertise and freeze** — workers bind their chain identity, masking X25519
+   key, Ed25519 share-signing key, a separate relay X25519 key, and the
+   domain-separated SHA-256 commitment to their independent self-mask seed.
+   The setup signature, full roster and cohort hash all bind that commitment.
+   The same-shard cohort, threshold, canonical `1..255` holder IDs, and context
+   hash then become immutable. A byte-different valid sr25519 retry is accepted
+   only when those semantic bundle fields are unchanged; the first
+   accepted-and-persisted signature remains frozen. Production refuses setup
+   with gRPC `UNAVAILABLE` until the current chain-refreshed finalized receipt
+   round/attempt exists.
+2. **Distribute** — each dealer Shamir-splits both its pairwise masking secret
+   and an independent self-mask seed. Every dealer-signed share is encrypted
+   end to end for its intended holder with the separate relay key, X25519 +
+   domain-separated HKDF, and ChaCha20-Poly1305. The holder must decrypt and
+   fsync the envelope before acknowledging its hash; masked input waits for the
+   frozen cohort's complete durable ACK barrier. Every upload, inbox fetch and
+   ACK request is separately signed by the caller's frozen `AccountId32` over
+   both the exact request and full frozen cohort hash. The derived 64-bit
+   `context_id` is not the only cross-cohort replay boundary, and a shared
+   bearer token cannot act as another participant.
+3. **Masked input** — each worker sends
+   `(g_i + self_i + Σ_j ±PRG(DH(sk_i, pk_j))) mod 2^k`. Pairwise masks and
+   self masks are full-width values in `Z_{2^k}` (default `k = 64`, configurable
+   via `SecureAggConfig.mask_modulus_bits`).
+4. **Authorize** — one chain-backed GRANDPA-finalized decision freezes the
+   survivor and dropped sets. Its immutable plan hash authorizes exactly one
+   secret class per dealer.
+5. **Unmask** — the pairwise-DH secret may be threshold-reconstructed only for
+   a plan-authorized dropped dealer. A survivor releases only its independent
+   self-mask seed, directly when available or by threshold fallback if it
+   becomes unavailable after plan finalization. The coordinator rejects any
+   attempt to release both secret classes for one dealer/plan. Either form of
+   the self seed must open the commitment frozen during setup.
+6. **Aggregate** — after signatures, attribution, duplicates, threshold and
+   recovered-public-key checks pass, the aggregator removes only the
+   plan-authorized masks, sums modulo `2^k`, and center-lifts `Σ g_i`.
 
-Dropout resilience: protocol completes as long as `≥ ⌈2n/3⌉` workers survive Phase 2.
-The gRPC service enforces this rule directly: masks are derived for the specific
-`(task_id, epoch)` round, and a DH-masked round with missing registered
-submissions is aggregated only after every survivor reveals the mask contribution
-it derived with each dropped peer for that same round. The aggregator subtracts
-those residual dropout masks before computing the weighted aggregate; if any
-required share is absent, or if the survivor threshold is not met, the round is
-refused.
+Plan admission requires
+`max(⌈2n/3⌉, reconstruction_threshold + 1)` survivors. This preserves a
+full reconstruction threshold after any one authorized survivor becomes
+unavailable post-plan. Every proposed survivor must first durably submit its
+exact seed-bound sketch opening; both worker ordering and aggregator admission
+enforce this boundary so a pre-opening outage remains excludable. Missing
+current finalized receipt context,
+plan finality, durable state, holder ACKs, or sufficient valid shares refuses
+the round. It is an availability failure, not permission to downgrade to value
+reveals and not worker `FAIL`.
+Durable threshold state is contribution-scoped rather than keyed by a global
+epoch high-water mark. Each worker records `(task, epoch, shard)` for its
+mask/relay keys, self seed, encrypted/decrypted shares and ACK/reveal journal;
+the long-lived identity key remains. The worker and aggregator each prune one
+exact contribution only after a GRANDPA-finalized
+`is_task_epoch_settled(task, epoch)` result is exactly true. False, malformed,
+unavailable or exceptional reads preserve it. `SESSION_RETENTION_EPOCHS` and a
+different task's higher epoch are not deletion authority for protocol-6
+material.
+
+The public scalar-norm path and private vector path never reuse the same
+self-mask coordinate. Scalar masks are derived with
+`FLCHAIN-SELF-MASK-SCALAR-V1`, while vector masks use the random-access
+`FLCHAIN-SELF-MASK-PRG-V1` stream. Otherwise a legitimately reconstructed
+dropped-worker pairwise key plus its public raw norm and masked scalar could
+reveal vector coordinate zero.
+
+Restart also preserves the committed data plane. Before chain submission the
+worker atomically seals its exact masked payload and replay envelope, and a
+dealer stores the complete two-secret envelope batch before uploading any
+member so a crash cannot mix random Shamir polynomials. The aggregator journals
+validated scalar submissions, chunks, openings, seed and plan phase before
+acknowledgement, then uses an applied-round checkpoint marker before retiring
+inputs. Its relay journal and active-round database are fsynced before the
+corresponding memory/secrets disappear; any persistence error puts threshold
+RPCs into their fail-closed fault state. Raw quantized prepared payloads,
+chunks, salts and replay metadata are retired only after exact finalized
+settlement, using a rename/fsync tombstone so restart completes an interrupted
+deletion instead of resurrecting ambiguous state. The aggregator keeps a
+compact integrity-checked settled-round tombstone after retiring the large
+records, preventing the same contribution from being re-admitted or folded
+again after restart.
 
 **V1 limitation**: the current VSS layer proves that the submitted scalar norm is
 committed, bounded, and CRT-consistent. It does not prove that the masked vector
@@ -185,8 +245,11 @@ privacy assumption for the aggregator, not a complete malicious-worker defense.
 The V2 design in `docs/V2_DESIGN.md` adds vector payload roots and delayed random
 sketch openings to bind aggregated payloads to committed updates.
 
-**Threat**: the aggregator (and any single worker) learns nothing about individual gradient
-vectors beyond what follows from the aggregate.
+**Threat**: the aggregator and fewer than the reconstruction threshold of
+colluding holders learn nothing about individual gradient vectors beyond what
+follows from the aggregate. A malicious threshold of holders remains outside
+this guarantee; real multi-host availability and holder independence require
+deployment evidence.
 
 ### Layer 3: Verifiable Secret Sharing (VSS)
 
@@ -284,9 +347,9 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 | Party | Sees | Trust assumption |
 |---|---|---|
 | Worker | Own data, own gradient | Untrusted; scalar VSS/policy checks + probabilistic/economic audit |
-| Aggregator | Sum of masked gradients only | Semi-honest for masking; V2 openings/committee attest aggregate consistency |
+| Aggregator | Sum of masked gradients; encrypted share envelopes and authorized reveal material | May be malicious for relay/unmask scheduling; confidentiality relies on AEAD, immutable finalized plans, one-secret-class enforcement and fewer than threshold colluding holders. V2 openings/committee attest aggregate consistency |
 | Blockchain | Commitments + NIZK transcripts | Trustless (Σ-protocol verification on-chain) |
-| Other workers | Nothing about peer data | No trust required |
+| Other workers | Their encrypted dealer-to-holder shares; plan-authorized plaintext only at reveal | Fewer than the reconstruction threshold may collude with the aggregator; holder state must be private and durable |
 
 ---
 
@@ -303,10 +366,16 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 - Full VSS protocol state machine (`Share → Verify → Reconst`)
 - PyO3 bindings exposing context-bound proving/verification and `PublicParams` to Python
 - Pairwise DH secure aggregation with strict registration/key-share/submission gates
-- DH dropout recovery after task-bound survivor unmask-share reveal, gated by `ceil(2n/3)` survivors
-- Precommitted DH unmask-share openings: survivors commit to every peer's
-  recovery share with a nonce during masked submission, then reveal
-  `share + nonce` only for dropped peers; malformed late shares are rejected
+- Protocol-6 dual-secret threshold unmasking, gated by the configured
+  threshold (normally `ceil(2n/3)`): dealer/holder signatures bind the full
+  chain/cohort/secret-kind context and duplicate, replayed or re-attributed
+  shares are rejected
+- End-to-end encrypted dealer-to-holder relay using independent X25519 relay
+  keys, HKDF and ChaCha20-Poly1305, with holder fsync ACKs before masked input
+- Chain-finalized immutable unmask plans: a dropped dealer authorizes only
+  pairwise-DH recovery, while a survivor discloses only its independent
+  self-mask seed directly or through threshold fallback; both kinds for one
+  dealer/plan are forbidden
 - RDP accountant and DP noise commitment admission checks
 - M7 (spec 16): policy-bound DP attestation preimage, immutable-key VRF over
   a delayed finalized beacon, selected-only audit reveal, conservative on-chain
@@ -353,22 +422,21 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
    If the model architecture changes mid-training, the CRT parameters (`crt_primes`,
    `P_min`) must be recomputed.  This is handled by storing them per-task on-chain.
 
-5. **Dropout Unmasking**
-   Dropped-peer mask recovery is implemented by having every survivor reveal the
-   signed pairwise mask contribution it derived with each dropped peer for the
-   same `(task_id, epoch)` aggregation round. Survivors now precommit to each
-   future reveal during masked submission, binding the later share to
-   `(task_id, epoch, revealer, dropped peer, DH public keys, nonce)`. The service
-   refuses to aggregate if any required contribution is missing, malformed, not
-   precommitted, or if fewer than `ceil(2n/3)` workers survive. Full
-   threshold-share commitments and blame attribution remain future hardening
-   work.
+5. **Threshold-unmask residual assumptions**
+   Protocol 6 closes the coordinator-trusted value-reveal gap, but does not
+   make a malicious threshold of holders safe or guarantee WAN availability.
+   A cohort is limited to 255 workers by the non-zero GF(2^8) Shamir
+   coordinates. Production requires private durable worker/holder and
+   aggregator state; missing or inconsistent state fails closed. Holder
+   independence, restart behavior, partitions and long-running availability
+   still need real multi-machine acceptance evidence.
 
 6. **Malicious Worker Inputs**
-   The current secure aggregation assumes a semi-honest aggregator and does not
-   by itself stop malicious workers from sending bounded but directionally wrong
-   updates. V2 combines random sketch consistency, probabilistic audits, robust
-   scoring, and stake slashing to make those attacks detectable and negative EV.
+   Threshold unmasking protects confidentiality and recovery authorization; it
+   does not by itself stop malicious workers from sending bounded but
+   directionally wrong updates. V2 combines random sketch consistency,
+   probabilistic audits, robust scoring, and stake slashing to make those
+   attacks detectable and negative EV.
 
 ---
 

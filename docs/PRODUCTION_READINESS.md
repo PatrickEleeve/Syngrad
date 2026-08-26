@@ -301,22 +301,33 @@ The upload now has one fail-closed binding path:
    sequence numbers are rejected. `QueryUpload` exposes the bound root/version,
    verified-chunk bitmap and signed receipts so an interrupted RPC can resume
    while the aggregator process remains live.
-4. Protocol-4 chunk receipts use the V3 receipt digest, binding the worker,
-   task/epoch/shard, round/attempt, scope, `payload_root`, chunk index and chunk
-   hash. On-chain `SelectiveOmissionV3` verifies that exact root against the
-   worker's commitment before omission evidence can slash; historical receipt
-   and evidence layouts remain decodable without reinterpretation.
+4. Payload-protocol-5 per-chunk V3 receipts are transport/recovery
+   acknowledgements.
+   Protocol 6 creates slashable evidence only after the complete ordered upload
+   matches the finalized commitment and the worker opening is durable. That V3
+   receipt uses chunk scope, `chunk_index=u32::MAX`, the exact `payload_root`
+   and full `masked_payload_hash`. On-chain `SelectiveOmissionV3` additionally
+   requires the unique commitment and exact current-attempt `RoundOpening`;
+   legacy evidence remains decodable but cannot be reinterpreted to slash.
+   This is currently defensive evidence rather than a reachable live omission
+   slash: `close_openings` forces a worker with that opening into the participant
+   set, while the challenge also requires participant absence. It does not
+   prove that the off-chain aggregate consumed every accepted payload. The
+   challenge remains callable after `Settled`, but worker receipt cleanup uses
+   finalized reward settlement; define one common challenge/evidence-retention
+   cutoff before claiming operational omission accountability.
 
-The retry promise is deliberately narrower than "restart anywhere." A
-production worker persists the exact prepared masked chunks, quantized
-values/salts, Merkle data and root before chain submission and rejects a
-different retry. Ambiguous chain inclusion is parked for reconciliation rather
-than retraining, remasking or
-spending again. However, aggregator upload/cohort sessions are currently
-memory-only, and the durable worker payload store is not yet connected to a
-complete automatic daemon-restart reload/re-drive loop. Process-restart
-recovery must be completed and tested before this is treated as a production
-availability guarantee.
+The retry boundary is crash-consistent but remains fail closed. A production
+worker persists the exact prepared masked chunks, quantized values/salts,
+Merkle data and root, then atomically seals the commitment/result replay
+envelope before chain submission. Daemon restart reloads and re-drives only
+that payload after current finalized assignment and frozen contribution-context
+checks; ambiguous chain inclusion is reconciled rather than retrained,
+remasked or spent again. The aggregator persists admitted inputs and round
+phase before acknowledgement, and its global-model checkpoint records an
+applied-round marker before the active journal retires the inputs. Unit and
+single-host restart/fault-injection tests cover both crash windows; real
+multi-host partition/restart acceptance remains unmeasured.
 
 Production `submit_commitment` does not return after best-head inclusion alone.
 It waits until the exact `(worker, task, epoch, shard)` key is visible through
@@ -326,8 +337,8 @@ infrastructure outcome that is parked for reconciliation, never scored as
 worker failure.
 
 This item protects the masked worker-to-aggregator payload. Protocol 5's A5
-path separately transports selected audit material; it does not repair A7's
-process-local upload recovery. Current evidence is unit/integration and local
+path separately transports selected audit material; it does not replace A7's
+masked-payload recovery. Current evidence is unit/integration and local
 single-host smoke coverage; no real multi-machine result is claimed.
 
 ### A4-followup / B4. Fleet ε calibration (LAUNCH BLOCKER)
@@ -427,13 +438,16 @@ The existing nightly live-smoke workflow has a three-variant matrix — default,
 verification) and `SMOKE_SHARD_RANGES=1` (concurrent per-shard rounds + epoch
 barrier) —
 plus the in-memory 3-worker `test_e2e.py` suite (excluded from per-push
-CI, wired into the nightly). Protocol-4 Merkle, chain-binding, V3 receipt and
-resume behavior have targeted unit/integration coverage. **Remaining:** the
-live-smoke verifier still recomputes the historical spec-21/V2 receipt digest;
-it must be changed to require the V3 digest and root/version fields, then run
-successfully after Actions billing is restored. Durable upload recovery across
-an aggregator/worker process restart and the B2 real multi-host campaign also
-remain. The existing smoke is single-host evidence, not fleet evidence.
+CI, wired into the nightly). Payload-root Merkle, chain binding, V3 receipt and
+resume behavior have targeted unit/integration coverage. The live-smoke
+verifier now selects the declared V2/V3 digest strictly, verifies the exact
+root/version/shard fields and requires at least one current
+payload-protocol-5 receipt per worker; a future protocol-6 receipt must use the
+completion sentinel. Worker prepared-payload replay and aggregator admitted
+input/two-phase-fold recovery have targeted process-restart tests. **Remaining:**
+run the updated nightly successfully after Actions billing is available, and
+complete the B2 real multi-host campaign. The existing smoke remains
+single-host evidence, not fleet evidence.
 
 ## C. Launch-shape dependent
 

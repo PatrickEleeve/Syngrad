@@ -80,8 +80,12 @@ impl pallet_task_registry::Config for Test {
     type RoundLeaderTimeoutBlocks = ConstU32<10>;
 }
 
+frame_support::parameter_types! {
+    pub static FlProtocolVersionForTest: u32 = 1;
+}
+
 impl crate::Config for Test {
-    type FlProtocolVersion = ConstU32<1>;
+    type FlProtocolVersion = FlProtocolVersionForTest;
     type MaxAttemptsPerRound = ConstU32<3>;
     type PhaseTimeoutBlocks = ConstU32<10>;
     type DefaultRoundIntervalBlocks = ConstU32<5>;
@@ -251,6 +255,7 @@ fn ensure_legacy_commitment(task_id: u64, shard: u16) {
                 update_root: [1u8; 32],
                 vector_len: None,
                 payload_root: None,
+                masked_payload_hash: [0u8; 32],
             },
         );
     }
@@ -302,6 +307,7 @@ fn task_params(
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
+    FlProtocolVersionForTest::set(1);
     clear_mock_commitments();
     set_committee(&COMMITTEE_MEMBERS);
     let mut storage = frame_system::GenesisConfig::<Test>::default()
@@ -1890,6 +1896,7 @@ fn info_for(worker: u64, wv: &WorkerVector) -> V2CommitmentInfo<u64> {
         update_root: wv.root,
         vector_len: Some(wv.values.len() as u32),
         payload_root: None,
+        masked_payload_hash: [0u8; 32],
     }
 }
 
@@ -2261,6 +2268,7 @@ fn v21_submit_openings_rejects_tampering() {
                 update_root: [0xAB; 32], // not `other.root`
                 vector_len: Some(other.values.len() as u32),
                 payload_root: None,
+                masked_payload_hash: [0u8; 32],
             },
         );
         assert_noop!(
@@ -2436,6 +2444,7 @@ fn v21_legacy_v20_round_skips_openings() {
                 update_root: [0xCD; 32],
                 vector_len: None,
                 payload_root: None,
+                masked_payload_hash: [0u8; 32],
             },
         );
         let leader = run_to_seed_finalized(task);
@@ -3023,6 +3032,7 @@ fn omission_v3_challenge_binds_root_chunk_version_and_round_context() {
                 update_root: [0x11; 32],
                 vector_len: None,
                 payload_root: Some(payload_root),
+                masked_payload_hash: [0x33; 32],
             },
         );
         assert_ok!(Aggregation::crank_round(
@@ -3297,6 +3307,7 @@ fn omission_v3_rejects_missing_legacy_payload_root() {
                 update_root: [0x11; 32],
                 vector_len: None,
                 payload_root: None,
+                masked_payload_hash: [0x33; 32],
             },
         );
         assert_ok!(Aggregation::crank_round(
@@ -3359,6 +3370,7 @@ fn omission_v3_finalized_round_uses_archived_task_epoch() {
                 update_root: [0x11; 32],
                 vector_len: None,
                 payload_root: Some(payload_root),
+                masked_payload_hash: [0x33; 32],
             },
         );
         assert_ok!(Aggregation::crank_round(
@@ -3431,6 +3443,7 @@ fn omission_v3_rejects_ambiguous_commitment_bindings() {
                     update_root,
                     vector_len: None,
                     payload_root: Some(payload_root),
+                    masked_payload_hash: [0x33; 32],
                 },
             );
         }
@@ -3475,6 +3488,318 @@ fn omission_v3_rejects_ambiguous_commitment_bindings() {
             crate::Error::<Test>::ChallengeInvalid,
         );
         assert_eq!(aggregator_bond(leader), 5_000);
+    });
+}
+
+#[test]
+fn protocol_6_omission_requires_complete_payload_sentinel_and_exact_opening() {
+    new_test_ext().execute_with(|| {
+        FlProtocolVersionForTest::set(6);
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let payload_root = [0x22u8; 32];
+        let masked_payload_hash = [0x33u8; 32];
+        register_v2_commitment(
+            task,
+            epoch,
+            crate::V2CommitmentInfo {
+                worker: 2,
+                shard_index: 0,
+                update_root: [0x11; 32],
+                vector_len: Some(FIXTURE_SKETCH_DIM as u32),
+                payload_root: Some(payload_root),
+                masked_payload_hash,
+            },
+        );
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let state = Aggregation::rounds(task, 0).unwrap();
+        let leader = state.leader;
+        crate::pallet::RoundParticipants::<Test>::insert(
+            task,
+            0,
+            BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64]).unwrap(),
+        );
+
+        // Protocol 6 never accepts the historical unversioned receipt, even
+        // when its signature and omitted-worker predicate are otherwise valid.
+        let legacy_digest = Aggregation::receipt_digest(
+            &2u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_OPENING,
+            0,
+            &masked_payload_hash,
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::SelectiveOmission {
+                    worker: 2,
+                    scope: crate::RECEIPT_SCOPE_OPENING,
+                    index: 0,
+                    payload_hash: masked_payload_hash,
+                    signature: mock_signature(leader, &legacy_digest),
+                },
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
+        let evidence = |index: u32, hash: [u8; 32], signature: [u8; 64]| {
+            crate::RoundChallengeEvidence::SelectiveOmissionV3 {
+                worker: 2,
+                protocol_version: 6,
+                payload_root,
+                chunk_index: index,
+                chunk_hash: hash,
+                signature,
+            }
+        };
+        let completion_digest = Aggregation::receipt_digest_v3(
+            6,
+            &2u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            crate::RECEIPT_V6_COMPLETION_INDEX,
+            &masked_payload_hash,
+        );
+
+        // A correctly signed individual chunk is not completion evidence.
+        let chunk_index = 0;
+        let chunk_digest = Aggregation::receipt_digest_v3(
+            6,
+            &2u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            chunk_index,
+            &masked_payload_hash,
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                evidence(
+                    chunk_index,
+                    masked_payload_hash,
+                    mock_signature(leader, &chunk_digest),
+                ),
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
+        // The sentinel must carry the commitment's full ordered payload hash.
+        let wrong_full_hash = [0x44u8; 32];
+        let wrong_hash_digest = Aggregation::receipt_digest_v3(
+            6,
+            &2u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            crate::RECEIPT_V6_COMPLETION_INDEX,
+            &wrong_full_hash,
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                evidence(
+                    crate::RECEIPT_V6_COMPLETION_INDEX,
+                    wrong_full_hash,
+                    mock_signature(leader, &wrong_hash_digest),
+                ),
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
+        // Even exact off-chain completion evidence cannot slash when the
+        // worker withheld its worker-signed on-chain opening.
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                evidence(
+                    crate::RECEIPT_V6_COMPLETION_INDEX,
+                    masked_payload_hash,
+                    mock_signature(leader, &completion_digest),
+                ),
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
+        // A stale opening from another attempt is not authorization for the
+        // current receipt either.
+        crate::pallet::RoundOpenings::<Test>::insert(
+            (task, 0, 2),
+            crate::OpeningRecordOf::<Test> {
+                round_id: state.round_id,
+                attempt: state.attempt + 1,
+                shard_index: 0,
+                vector_len: FIXTURE_SKETCH_DIM as u32,
+                sketch: Default::default(),
+            },
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                evidence(
+                    crate::RECEIPT_V6_COMPLETION_INDEX,
+                    masked_payload_hash,
+                    mock_signature(leader, &completion_digest),
+                ),
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
+        // The on-chain opening must also describe the same complete vector
+        // whose hash was committed; merely matching the attempt is not
+        // sufficient evidence that the full committed payload was opened.
+        crate::pallet::RoundOpenings::<Test>::insert(
+            (task, 0, 2),
+            crate::OpeningRecordOf::<Test> {
+                round_id: state.round_id,
+                attempt: state.attempt,
+                shard_index: 0,
+                vector_len: FIXTURE_SKETCH_DIM as u32 - 1,
+                sketch: Default::default(),
+            },
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                evidence(
+                    crate::RECEIPT_V6_COMPLETION_INDEX,
+                    masked_payload_hash,
+                    mock_signature(leader, &completion_digest),
+                ),
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
+        crate::pallet::RoundOpenings::<Test>::insert(
+            (task, 0, 2),
+            crate::OpeningRecordOf::<Test> {
+                round_id: state.round_id,
+                attempt: state.attempt,
+                shard_index: 0,
+                vector_len: FIXTURE_SKETCH_DIM as u32,
+                sketch: Default::default(),
+            },
+        );
+        // An included opener cannot claim omission.
+        crate::pallet::RoundParticipants::<Test>::insert(
+            task,
+            0,
+            BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64, 2u64]).unwrap(),
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                evidence(
+                    crate::RECEIPT_V6_COMPLETION_INDEX,
+                    masked_payload_hash,
+                    mock_signature(leader, &completion_digest),
+                ),
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
+
+        // The positive case deliberately constructs the inconsistent state
+        // that the public close_openings path prevents: an exact opener absent
+        // from the frozen participant set. Only that state can slash.
+        crate::pallet::RoundParticipants::<Test>::insert(
+            task,
+            0,
+            BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64]).unwrap(),
+        );
+        assert_ok!(Aggregation::submit_round_challenge(
+            RuntimeOrigin::signed(ANYONE),
+            task,
+            evidence(
+                crate::RECEIPT_V6_COMPLETION_INDEX,
+                masked_payload_hash,
+                mock_signature(leader, &completion_digest),
+            ),
+        ));
+        assert_eq!(aggregator_bond(leader), 4_000);
+    });
+}
+
+#[test]
+fn future_protocol_cannot_inherit_protocol_6_completion_semantics() {
+    new_test_ext().execute_with(|| {
+        FlProtocolVersionForTest::set(7);
+        let task = setup_v2_task();
+        let epoch = TaskRegistry::tasks(task).unwrap().epoch;
+        let payload_root = [0x22u8; 32];
+        let masked_payload_hash = [0x33u8; 32];
+        register_v2_commitment(
+            task,
+            epoch,
+            crate::V2CommitmentInfo {
+                worker: 2,
+                shard_index: 0,
+                update_root: [0x11; 32],
+                vector_len: Some(FIXTURE_SKETCH_DIM as u32),
+                payload_root: Some(payload_root),
+                masked_payload_hash,
+            },
+        );
+        assert_ok!(Aggregation::crank_round(
+            RuntimeOrigin::signed(ANYONE),
+            task
+        ));
+        let state = Aggregation::rounds(task, 0).unwrap();
+        crate::pallet::RoundParticipants::<Test>::insert(
+            task,
+            0,
+            BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64]).unwrap(),
+        );
+        let digest = Aggregation::receipt_digest_v3(
+            7,
+            &2u64,
+            task,
+            0,
+            state.round_id,
+            state.attempt,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            crate::RECEIPT_V6_COMPLETION_INDEX,
+            &masked_payload_hash,
+        );
+        assert_noop!(
+            Aggregation::submit_round_challenge(
+                RuntimeOrigin::signed(ANYONE),
+                task,
+                crate::RoundChallengeEvidence::SelectiveOmissionV3 {
+                    worker: 2,
+                    protocol_version: 7,
+                    payload_root,
+                    chunk_index: crate::RECEIPT_V6_COMPLETION_INDEX,
+                    chunk_hash: masked_payload_hash,
+                    signature: mock_signature(state.leader, &digest),
+                },
+            ),
+            crate::Error::<Test>::ChallengeInvalid,
+        );
     });
 }
 
@@ -3638,6 +3963,27 @@ fn m4_digest_layouts_match_python_golden_vectors() {
             &chunk_hash,
         )),
         "b6bb003b0ee80ff389e1a836cc5a3e60cdd4612c4d871f86aec5590ef8addc8f",
+    );
+
+    // Protocol-6 completion receipt: the append-only V3 layout is unchanged,
+    // but u32::MAX selects the complete-vector meaning and `chunk_hash` is the
+    // full ordered masked-payload hash. Python twin:
+    // `flchain_fl.receipts.receipt_digest_v3` with the same fixed inputs.
+    let full_masked_payload_hash = [0x5Au8; 32];
+    assert_eq!(
+        hex_string(&crate::receipt_digest_v3(
+            6,
+            &worker32,
+            0x0102030405060708,
+            0x090A,
+            0x0B0C0D0E,
+            0x0F101112,
+            crate::RECEIPT_SCOPE_CHUNK,
+            &payload_root,
+            crate::RECEIPT_V6_COMPLETION_INDEX,
+            &full_masked_payload_hash,
+        )),
+        "fa1744e74ccf1a28734a24536ff1a1e5de6d8a7dabf31b073fecadbdf8577224",
     );
 
     // Tie the pallet helper itself to the same layout for the mock u64
@@ -4290,6 +4636,7 @@ fn shard_rounds_scope_participants_to_their_shard() {
                 update_root: [9u8; 32],
                 vector_len: Some(4),
                 payload_root: None,
+                masked_payload_hash: [0u8; 32],
             },
         );
         assert_ok!(Aggregation::crank_round_shard(

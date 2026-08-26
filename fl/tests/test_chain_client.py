@@ -147,12 +147,169 @@ def test_audit_vote_commit_reads_this_signers_exact_storage_value():
 def test_task_epoch_settlement_query_uses_task_scoped_marker():
     calls = []
     client = object.__new__(SubstrateRPCClient)
-    client._query_value = lambda module, storage, keys: (
-        calls.append((module, storage, keys)) or True
+    client._get_finalized_head_hash = lambda: "0x" + ("ab" * 32)
+    client._query_value = lambda module, storage, keys, **kwargs: (
+        calls.append((module, storage, keys, kwargs)) or True
     )
 
     assert client.is_task_epoch_settled(7, 9) is True
-    assert calls == [("Rewards", "TaskSettledEpochs", [7, 9])]
+    assert calls == [
+        (
+            "Rewards",
+            "TaskSettledEpochs",
+            [7, 9],
+            {"block_hash": "0x" + ("ab" * 32)},
+        )
+    ]
+
+
+def test_submit_round_challenge_encodes_protocol_6_completion_evidence():
+    calls = []
+
+    class _Substrate:
+        def compose_call(self, **kwargs):
+            calls.append(kwargs)
+            return "completion-challenge"
+
+    client = object.__new__(SubstrateRPCClient)
+    client._substrate = _Substrate()
+    client._signer = object()
+    client._resolve_account_id = lambda worker: f"resolved:{worker}"
+    client._submit_call = lambda call, keypair=None: f"submitted:{call}"
+    payload_root = bytes(range(32))
+    masked_payload_hash = b"m" * 32
+    signature = b"s" * 64
+
+    result = client.submit_round_challenge(
+        7,
+        {
+            "SelectiveOmissionV3": {
+                "worker": "5Worker",
+                "protocol_version": 6,
+                "payload_root": payload_root,
+                "chunk_index": (1 << 32) - 1,
+                "chunk_hash": masked_payload_hash,
+                "signature": signature,
+            }
+        },
+        shard_index=2,
+    )
+
+    assert result == "submitted:completion-challenge"
+    assert calls == [
+        {
+            "call_module": "Aggregation",
+            "call_function": "submit_round_challenge_shard",
+            "call_params": {
+                "task_id": 7,
+                "evidence": {
+                    "SelectiveOmissionV3": {
+                        "worker": "resolved:5Worker",
+                        "protocol_version": 6,
+                        "payload_root": list(payload_root),
+                        "chunk_index": (1 << 32) - 1,
+                        "chunk_hash": list(masked_payload_hash),
+                        "signature": list(signature),
+                    }
+                },
+                "shard_index": 2,
+            },
+        }
+    ]
+
+
+def _protocol_6_completion_evidence():
+    return {
+        "SelectiveOmissionV3": {
+            "worker": "5WorkerAddressThatIsLongEnoughForResolution",
+            "protocol_version": 6,
+            "payload_root": b"p" * 32,
+            "chunk_index": (1 << 32) - 1,
+            "chunk_hash": b"h" * 32,
+            "signature": b"s" * 64,
+        }
+    }
+
+
+def _validation_only_challenge_client():
+    client = object.__new__(SubstrateRPCClient)
+    client._resolve_account_id = lambda worker: worker
+    return client
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("protocol_version", True),
+        ("protocol_version", 6.0),
+        ("protocol_version", "6"),
+        ("protocol_version", 5),
+        ("chunk_index", True),
+        ("chunk_index", float((1 << 32) - 1)),
+        ("chunk_index", str((1 << 32) - 1)),
+        ("chunk_index", 0),
+    ],
+)
+def test_protocol_6_completion_evidence_rejects_noncanonical_numbers(field, invalid):
+    evidence = _protocol_6_completion_evidence()
+    evidence["SelectiveOmissionV3"][field] = invalid
+
+    with pytest.raises((TypeError, ValueError)):
+        _validation_only_challenge_client().submit_round_challenge(7, evidence)
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("payload_root", "0x" + "70" * 32),
+        ("payload_root", b"p" * 31),
+        ("chunk_hash", [0x68] * 32),
+        ("chunk_hash", b"h" * 33),
+        ("signature", "0x" + "73" * 64),
+        ("signature", b"s" * 63),
+        ("signature", b"s" * 65),
+    ],
+)
+def test_protocol_6_completion_evidence_rejects_noncanonical_bytes(field, invalid):
+    evidence = _protocol_6_completion_evidence()
+    evidence["SelectiveOmissionV3"][field] = invalid
+
+    with pytest.raises((TypeError, ValueError)):
+        _validation_only_challenge_client().submit_round_challenge(7, evidence)
+
+
+def test_protocol_6_completion_evidence_requires_exact_payload_fields():
+    missing = _protocol_6_completion_evidence()
+    del missing["SelectiveOmissionV3"]["signature"]
+    with pytest.raises(ValueError, match="missing=.*signature"):
+        _validation_only_challenge_client().submit_round_challenge(7, missing)
+
+    extra = _protocol_6_completion_evidence()
+    extra["SelectiveOmissionV3"]["scope"] = 0
+    with pytest.raises(ValueError, match="extra=.*scope"):
+        _validation_only_challenge_client().submit_round_challenge(7, extra)
+
+    extra_variant = _protocol_6_completion_evidence()
+    extra_variant["SelectiveOmission"] = {}
+    with pytest.raises(ValueError, match="exactly one enum variant"):
+        _validation_only_challenge_client().submit_round_challenge(7, extra_variant)
+
+
+def test_protocol_6_completion_receipt_digest_matches_rust_golden():
+    from flchain_fl.receipts import SCOPE_CHUNK, receipt_digest_v3
+
+    assert receipt_digest_v3(
+        6,
+        bytes(range(32)),
+        0x0102030405060708,
+        0x090A,
+        0x0B0C0D0E,
+        0x0F101112,
+        SCOPE_CHUNK,
+        bytes(range(32, 64)),
+        (1 << 32) - 1,
+        b"\x5a" * 32,
+    ).hex() == "fa1744e74ccf1a28734a24536ff1a1e5de6d8a7dabf31b073fecadbdf8577224"
 
 
 def test_payload_v4_in_memory_lookup_is_exact_and_assignment_none_is_distinct():
@@ -256,6 +413,419 @@ def test_payload_v4_unfinalized_best_head_commitment_is_not_resolved():
     assert queries == [
         ("FlPow", "VerifiedCommitments", [7], finalized_hash),
     ]
+
+
+def test_threshold_unmask_plan_is_read_from_one_finalized_snapshot():
+    client = object.__new__(SubstrateRPCClient)
+    finalized_hash = "0x" + "66" * 32
+    queries = []
+    client._get_finalized_head_hash = lambda: finalized_hash
+
+    def query(module, storage, params, *, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        if storage == "Rounds":
+            return {
+                "round_id": 12,
+                "attempt": 3,
+                "phase": "OpeningsVerified",
+            }
+        if storage == "RoundParticipants":
+            return ["5Bob", "5Alice"]
+        raise AssertionError(storage)
+
+    client._query_value = query
+    plan = client.get_finalized_threshold_unmask_plan(
+        7,
+        shard_index=2,
+        round_id=12,
+        attempt=3,
+    )
+
+    assert plan is not None
+    assert plan["survivors"] == ["5Alice", "5Bob"]
+    assert plan["finality_reference"] == bytes.fromhex("66" * 32)
+    assert queries == [
+        ("Aggregation", "Rounds", [7, 2], finalized_hash),
+        ("Aggregation", "RoundParticipants", [7, 2], finalized_hash),
+    ]
+
+
+def test_threshold_unmask_plan_historical_reference_is_verified_and_pinned():
+    client = object.__new__(SubstrateRPCClient)
+    current_hash = "0x" + "99" * 32
+    historical_hash = "0x" + "66" * 32
+    queries = []
+    block_number_reads = []
+    canonical_reads = []
+
+    class _Substrate:
+        def get_block_number(self, block_hash):
+            block_number_reads.append(block_hash)
+            return {current_hash: 20, historical_hash: 12}[block_hash]
+
+        def get_block_hash(self, block_number):
+            canonical_reads.append(block_number)
+            assert block_number == 12
+            return historical_hash
+
+    client._substrate = _Substrate()
+    client._retry_rpc = lambda _label, operation: operation()
+    client._get_finalized_head_hash = lambda: current_hash
+
+    def query(module, storage, params, *, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        assert block_hash == historical_hash
+        if storage == "Rounds":
+            return {"round_id": 12, "attempt": 3, "phase": "Finalized"}
+        if storage == "RoundParticipants":
+            return ["5Bob", "5Alice"]
+        raise AssertionError(storage)
+
+    client._query_value = query
+    plan = client.get_finalized_threshold_unmask_plan(
+        7,
+        shard_index=2,
+        round_id=12,
+        attempt=3,
+        finality_reference=bytes.fromhex("66" * 32),
+    )
+
+    assert plan == {
+        "survivors": ["5Alice", "5Bob"],
+        "finality_reference": bytes.fromhex("66" * 32),
+    }
+    assert block_number_reads == [current_hash, historical_hash]
+    assert canonical_reads == [12]
+    assert queries == [
+        ("Aggregation", "Rounds", [7, 2], historical_hash),
+        ("Aggregation", "RoundParticipants", [7, 2], historical_hash),
+    ]
+
+
+def test_threshold_unmask_plan_rejects_noncanonical_historical_reference():
+    client = object.__new__(SubstrateRPCClient)
+    current_hash = "0x" + "99" * 32
+
+    class _Substrate:
+        def get_block_number(self, block_hash):
+            return 20 if block_hash == current_hash else 12
+
+        def get_block_hash(self, block_number):
+            assert block_number == 12
+            return "0x" + "77" * 32
+
+    client._substrate = _Substrate()
+    client._retry_rpc = lambda _label, operation: operation()
+    client._get_finalized_head_hash = lambda: current_hash
+    client._query_value = lambda *_args, **_kwargs: pytest.fail(
+        "an unverified historical state must never be queried"
+    )
+
+    with pytest.raises(ConnectionError, match="not a canonical ancestor"):
+        client.get_finalized_threshold_unmask_plan(
+            7,
+            shard_index=2,
+            round_id=12,
+            attempt=3,
+            finality_reference=bytes.fromhex("66" * 32),
+        )
+
+
+@pytest.mark.parametrize("historical_number", [None, 21])
+def test_threshold_unmask_plan_rejects_unverifiable_or_unfinalized_reference(
+    historical_number,
+):
+    client = object.__new__(SubstrateRPCClient)
+    current_hash = "0x" + "99" * 32
+
+    class _Substrate:
+        def get_block_number(self, block_hash):
+            return 20 if block_hash == current_hash else historical_number
+
+        def get_block_hash(self, _block_number):
+            pytest.fail("an unknown or unfinalized reference has no canonical read")
+
+    client._substrate = _Substrate()
+    client._retry_rpc = lambda _label, operation: operation()
+    client._get_finalized_head_hash = lambda: current_hash
+
+    with pytest.raises(ConnectionError, match="could not be verified"):
+        client.get_finalized_threshold_unmask_plan(
+            7,
+            shard_index=2,
+            round_id=12,
+            attempt=3,
+            finality_reference=bytes.fromhex("66" * 32),
+        )
+
+
+def test_in_memory_threshold_unmask_plan_reference_is_deterministic_and_strict():
+    client = InMemoryChainClient()
+    client.rounds[(7, 2)] = {
+        "round_id": 12,
+        "attempt": 3,
+        "phase": "OpeningsVerified",
+        "participants": ["5Bob", "5Alice"],
+    }
+
+    plan = client.get_finalized_threshold_unmask_plan(
+        7, shard_index=2, round_id=12, attempt=3
+    )
+    assert plan is not None
+    assert client.get_finalized_threshold_unmask_plan(
+        7,
+        shard_index=2,
+        round_id=12,
+        attempt=3,
+        finality_reference=plan["finality_reference"],
+    ) == plan
+
+    with pytest.raises(ConnectionError, match="not available"):
+        client.get_finalized_threshold_unmask_plan(
+            7,
+            shard_index=2,
+            round_id=12,
+            attempt=3,
+            finality_reference=b"x" * 32,
+        )
+
+
+def test_finalized_round_is_pinned_to_one_grandpa_head():
+    client = object.__new__(SubstrateRPCClient)
+    finalized_hash = "0x" + "67" * 32
+    client._get_finalized_head_hash = lambda: finalized_hash
+    queries = []
+
+    def query(module, storage, params, *, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        return {"round_id": 4, "attempt": 2, "phase": "SeedFinalized"}
+
+    client._query_value = query
+    state = client.get_finalized_round(7, shard_index=3)
+
+    assert state == {
+        "round_id": 4,
+        "attempt": 2,
+        "phase": "SeedFinalized",
+        "finalized_head": finalized_hash,
+    }
+    assert queries == [
+        ("Aggregation", "Rounds", [7, 3], finalized_hash),
+    ]
+
+
+def test_finalized_round_outcome_is_pinned_to_one_grandpa_head():
+    client = object.__new__(SubstrateRPCClient)
+    finalized_hash = "0x" + "68" * 32
+    client._get_finalized_head_hash = lambda: finalized_hash
+    queries = []
+
+    def query(module, storage, params, *, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        return {
+            "round_id": 4,
+            "shard_index": 3,
+            "attempt": 2,
+            "phase": "Settled",
+            "leader": "5Alice",
+            "task_epoch": 9,
+        }
+
+    client._query_value = query
+    outcome = client.get_finalized_round_outcome(7, 4, shard_index=3)
+
+    assert outcome == {
+        "round_id": 4,
+        "shard_index": 3,
+        "attempt": 2,
+        "phase": "Settled",
+        "leader": "5Alice",
+        "task_epoch": 9,
+        "finalized_head": finalized_hash,
+    }
+    assert queries == [
+        ("Aggregation", "RoundOutcomes", [7, 3, 4], finalized_hash),
+    ]
+
+
+def test_finalized_task_epoch_is_pinned_and_strict():
+    client = object.__new__(SubstrateRPCClient)
+    finalized_hash = "0x" + "69" * 32
+    client._get_finalized_head_hash = lambda: finalized_hash
+    queries = []
+
+    def query(module, storage, params, *, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        return {"epoch": 9}
+
+    client._query_value = query
+    assert client.get_finalized_task_epoch(7) == 9
+    assert queries == [
+        ("TaskRegistry", "Tasks", [7], finalized_hash),
+    ]
+
+    client._query_value = lambda *_args, **_kwargs: {"epoch": "9"}
+    with pytest.raises(ConnectionError, match="epoch is malformed"):
+        client.get_finalized_task_epoch(7)
+
+
+def test_receipt_authority_uses_one_head_and_archived_terminal_epoch():
+    client = object.__new__(SubstrateRPCClient)
+    finalized_hash = "0x" + "70" * 32
+    client._get_finalized_head_hash = lambda: finalized_hash
+    queries = []
+
+    def query(module, storage, params, *, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        if storage == "Rounds":
+            return {
+                "round_id": 4,
+                "attempt": 2,
+                "phase": "Finalized",
+                "leader": "leader-a",
+            }
+        if storage == "RoundOutcomes":
+            return {
+                "round_id": 4,
+                "shard_index": 3,
+                "attempt": 2,
+                "task_epoch": 9,
+                "phase": "Finalized",
+                "leader": "leader-a",
+            }
+        raise AssertionError("terminal authority must not read Tasks.epoch")
+
+    client._query_value = query
+    authority = client.get_finalized_receipt_authority(7, shard_index=3)
+    assert authority["task_epoch"] == 9
+    assert authority["finalized_head"] == finalized_hash
+    assert all(item[3] == finalized_hash for item in queries)
+    assert [item[1] for item in queries] == ["Rounds", "RoundOutcomes"]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        None,
+        {
+            "round_id": 4,
+            "shard_index": 3,
+            "attempt": 1,
+            "task_epoch": 9,
+            "phase": "Settled",
+            "leader": "leader-a",
+        },
+    ],
+)
+def test_terminal_receipt_authority_without_matching_outcome_fails_closed(outcome):
+    client = object.__new__(SubstrateRPCClient)
+    client._get_finalized_head_hash = lambda: "0x" + "71" * 32
+
+    def query(_module, storage, _params, *, block_hash=None):
+        if storage == "Rounds":
+            return {
+                "round_id": 4,
+                "attempt": 2,
+                "phase": "Settled",
+                "leader": "leader-a",
+            }
+        if storage == "RoundOutcomes":
+            return outcome
+        raise AssertionError("terminal authority must not fall back to Tasks.epoch")
+
+    client._query_value = query
+    with pytest.raises(ConnectionError, match="outcome|contradicts"):
+        client.get_finalized_receipt_authority(7, shard_index=3)
+
+
+def test_live_receipt_authority_uses_same_head_task_epoch():
+    client = object.__new__(SubstrateRPCClient)
+    finalized_hash = "0x" + "72" * 32
+    client._get_finalized_head_hash = lambda: finalized_hash
+    queries = []
+
+    def query(module, storage, params, *, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        if storage == "Rounds":
+            return {
+                "round_id": 5,
+                "attempt": 3,
+                "phase": "SeedFinalized",
+                "leader": "leader-b",
+            }
+        if storage == "Tasks":
+            return {"epoch": 10}
+        raise AssertionError(storage)
+
+    client._query_value = query
+    authority = client.get_finalized_receipt_authority(7, shard_index=3)
+    assert authority["task_epoch"] == 10
+    assert all(item[3] == finalized_hash for item in queries)
+    assert [item[1] for item in queries] == ["Rounds", "Tasks"]
+
+
+def test_archived_receipt_authority_uses_requested_outcome_at_same_head():
+    client = object.__new__(SubstrateRPCClient)
+    finalized_hash = "0x" + "73" * 32
+    client._get_finalized_head_hash = lambda: finalized_hash
+    queries = []
+
+    def query(module, storage, params, *, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        if storage == "Rounds":
+            return {
+                "round_id": 6,
+                "attempt": 1,
+                "phase": "Open",
+                "leader": "leader-new",
+            }
+        if storage == "RoundOutcomes":
+            assert params == [7, 3, 5]
+            return {
+                "round_id": 5,
+                "shard_index": 3,
+                "attempt": 4,
+                "phase": "Settled",
+                "leader": "leader-old",
+                "task_epoch": 9,
+            }
+        raise AssertionError(storage)
+
+    client._query_value = query
+    authority = client.get_finalized_receipt_authority(
+        7, shard_index=3, round_id=5
+    )
+    assert authority["round_id"] == 5
+    assert authority["attempt"] == 4
+    assert authority["task_epoch"] == 9
+    assert authority["authority_source"] == "archived"
+    assert all(item[3] == finalized_hash for item in queries)
+
+
+def test_threshold_unmask_plan_rejects_unfinalized_or_wrong_attempt_state():
+    client = object.__new__(SubstrateRPCClient)
+    finalized_hash = "0x" + "77" * 32
+    client._get_finalized_head_hash = lambda: finalized_hash
+    participant_reads = []
+
+    def query(module, storage, params, *, block_hash=None):
+        assert block_hash == finalized_hash
+        if storage == "Rounds":
+            return {"round_id": 12, "attempt": 4, "phase": "SeedFinalized"}
+        participant_reads.append((module, storage, params))
+        return ["5Alice"]
+
+    client._query_value = query
+    assert (
+        client.get_finalized_threshold_unmask_plan(
+            7,
+            shard_index=2,
+            round_id=12,
+            attempt=3,
+        )
+        is None
+    )
+    assert participant_reads == []
 
 
 def test_payload_v4_substrate_submit_waits_for_finalized_exact_key():
@@ -1098,8 +1668,8 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_protocol_v5_chain_client_requires_runtime_spec_36():
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 36
+def test_protocol_v6_chain_client_requires_runtime_spec_37():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 37
 
 
 def test_submit_call_retries_same_extrinsic_after_transport_failure():

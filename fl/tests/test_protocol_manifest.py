@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import importlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-from flchain_fl.chain_client import REWARD_POT_ACCOUNT_ID_HEX
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from flchain_fl.chain_client import REWARD_POT_ACCOUNT_ID_HEX
+
+import scripts.check_protocol_manifest as protocol_manifest
+from scripts.check_protocol_manifest import _extract_protocol_version_fields
+
 MANIFEST = ROOT / "protocol" / "current-capabilities.json"
 
 
@@ -119,6 +128,260 @@ def test_manifest_declares_the_live_runtime_capabilities():
     assert "FLCHAIN-CURRENT-IMPLEMENTATION" not in manifest[
         "receipt_domain_separators"
     ]
+    assert {
+        "FLCHAIN-SECURE-AGG-KEYSHARE-V2",
+        "FLCHAIN-SELF-MASK-COMMITMENT-V1",
+        "FLCHAIN-THRESHOLD-EXCHANGE-V1",
+        "FLCHAIN-THRESHOLD-UNMASK-CONTEXT-V1",
+        "FLCHAIN-THRESHOLD-UNMASK-RELAY-STATE-V1",
+    } <= set(manifest["receipt_domain_separators"])
+
+
+def test_v6_runtime_protocol_and_python_floor_advance_together():
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    assert (
+        manifest["runtime_spec_version"],
+        manifest["fl_protocol_version"],
+        manifest["python_min_supported_runtime_spec"],
+    ) == (37, 6, 37)
+
+
+def _descriptor_protocol_version_fields() -> list[dict[str, object]]:
+    inventory: list[dict[str, object]] = []
+
+    def visit(message) -> None:
+        for field in message.fields:
+            if field.name != "protocol_version":
+                continue
+            descriptor_path = message.file.name
+            if not descriptor_path.startswith("proto/"):
+                descriptor_path = f"proto/{descriptor_path}"
+            inventory.append(
+                {
+                    "path": descriptor_path,
+                    "message": message.full_name,
+                    "field_number": field.number,
+                    "scalar_type": "uint32",
+                    "label": "repeated" if field.is_repeated else "singular",
+                    "default_value": int(field.default_value),
+                    "default_source": "implicit-proto3",
+                }
+            )
+        for nested in message.nested_types:
+            visit(nested)
+
+    for stem in ("chain", "flchain", "task", "worker"):
+        module = importlib.import_module(f"flchain_fl.proto.{stem}_pb2")
+        for message in module.DESCRIPTOR.message_types_by_name.values():
+            visit(message)
+    return sorted(
+        inventory,
+        key=lambda item: (item["path"], item["message"], item["field_number"]),
+    )
+
+
+def test_protocol_version_inventory_matches_all_generated_descriptors():
+    """Source schemas, generated stubs, field defaults and manifest stay fresh."""
+
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    descriptor_inventory = _descriptor_protocol_version_fields()
+    assert manifest["protobuf_protocol_version_inventory"] == descriptor_inventory
+    assert manifest["protobuf_protocol_version_fields"] == len(descriptor_inventory)
+    assert manifest["protobuf_protocol_version_default_values"] == sorted(
+        {item["default_value"] for item in descriptor_inventory}
+    )
+    assert manifest["protobuf_protocol_version_default_values"] == [0]
+    v6_messages = {
+        "flchain.v1.PrepareThresholdUnmaskRequest",
+        "flchain.v1.PrepareThresholdUnmaskResponse",
+        "flchain.v1.ExchangeThresholdSharesRequest",
+        "flchain.v1.ExchangeThresholdSharesResponse",
+        "flchain.v1.GetThresholdUnmaskPlanRequest",
+        "flchain.v1.GetThresholdUnmaskPlanResponse",
+        "flchain.v1.RevealThresholdSharesRequest",
+        "flchain.v1.RevealThresholdSharesResponse",
+    }
+    assert v6_messages <= {item["message"] for item in descriptor_inventory}
+
+
+def test_threshold_setup_commitments_and_exchange_signature_stubs_are_fresh():
+    """Security-binding fields must stay aligned in source and generated stubs."""
+
+    source = (ROOT / "proto" / "worker.proto").read_text(encoding="utf-8")
+    worker_pb2 = importlib.import_module("flchain_fl.proto.worker_pb2")
+    expected = {
+        "ParticipantKeyBundle": {
+            "key_binding_signature": 7,
+            "self_mask_commitment": 8,
+        },
+        "PrepareThresholdUnmaskRequest": {"self_mask_commitment": 13},
+        "ExchangeThresholdSharesRequest": {"request_signature": 10},
+    }
+    for message_name, fields in expected.items():
+        message = re.search(
+            rf"message\s+{re.escape(message_name)}\s*\{{(?P<body>.*?)\n\}}",
+            source,
+            flags=re.DOTALL,
+        )
+        assert message is not None
+        descriptor = getattr(worker_pb2, message_name).DESCRIPTOR
+        for field_name, field_number in fields.items():
+            assert re.search(
+                rf"\bbytes\s+{re.escape(field_name)}\s*=\s*{field_number}\s*;",
+                message.group("body"),
+            )
+            field = descriptor.fields_by_name[field_name]
+            assert field.number == field_number
+            assert field.type == field.TYPE_BYTES
+
+
+def test_threshold_attempt_binding_fields_are_pinned_in_generated_stubs():
+    """Setup and release attempts are public wire fields, not annotations."""
+
+    source = (ROOT / "proto" / "worker.proto").read_text(encoding="utf-8")
+    worker_pb2 = importlib.import_module("flchain_fl.proto.worker_pb2")
+    expected = {
+        "PrepareThresholdUnmaskResponse": {
+            "setup_chain_round_id": 8,
+            "setup_attempt": 9,
+        },
+        "GetThresholdUnmaskPlanResponse": {
+            "release_chain_round_id": 9,
+            "release_attempt": 10,
+        },
+    }
+    for message_name, fields in expected.items():
+        message = re.search(
+            rf"message\s+{re.escape(message_name)}\s*\{{(?P<body>.*?)\n\}}",
+            source,
+            flags=re.DOTALL,
+        )
+        assert message is not None
+        descriptor = getattr(worker_pb2, message_name).DESCRIPTOR
+        for field_name, field_number in fields.items():
+            assert re.search(
+                rf"\buint32\s+{re.escape(field_name)}\s*=\s*{field_number}\s*;",
+                message.group("body"),
+            )
+            field = descriptor.fields_by_name[field_name]
+            assert field.number == field_number
+            assert field.type == field.TYPE_UINT32
+
+
+def test_protocol_version_source_parser_ignores_comments_and_strings(tmp_path):
+    schema = tmp_path / "fixture.proto"
+    schema.write_text(
+        '''syntax = "proto3";
+package fixture.v1;
+// uint32 protocol_version = 99;
+message Outer {
+  string note = 1 [json_name = "protocol_version"];
+  /* uint32 protocol_version = 98; */
+  message Inner {
+    uint32 protocol_version = 7;
+  }
+}
+''',
+        encoding="utf-8",
+    )
+
+    package, fields = _extract_protocol_version_fields(schema)
+
+    assert package == "fixture.v1"
+    assert fields == [
+        {
+            "path": schema.as_posix(),
+            "message": "fixture.v1.Outer.Inner",
+            "field_number": 7,
+            "scalar_type": "uint32",
+            "label": "singular",
+            "default_value": 0,
+            "default_source": "implicit-proto3",
+        }
+    ]
+
+
+def test_protocol_version_source_parser_records_explicit_default(tmp_path):
+    schema = tmp_path / "legacy.proto"
+    schema.write_text(
+        '''syntax = "proto2";
+package fixture.v1;
+message Legacy {
+  optional uint32 protocol_version = 1 [default = 6];
+}
+''',
+        encoding="utf-8",
+    )
+
+    _package, fields = _extract_protocol_version_fields(schema)
+
+    assert fields[0]["label"] == "optional"
+    assert fields[0]["default_value"] == 6
+    assert fields[0]["default_source"] == "explicit"
+
+
+def test_protocol_version_source_parser_rejects_unknown_occurrence(tmp_path):
+    schema = tmp_path / "unknown.proto"
+    schema.write_text(
+        '''syntax = "proto3";
+package fixture.v1;
+message Unknown {
+  option (protocol_version) = 6;
+}
+''',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="refusing to omit an unknown form"):
+        _extract_protocol_version_fields(schema)
+
+
+def test_domain_inventory_sees_untracked_protocol_sources_only(
+    tmp_path, monkeypatch
+):
+    """First manifest generation must not require staging a new source file."""
+
+    def test_domain(suffix: str) -> str:
+        # Build fixture values at runtime so this tracked test does not itself
+        # become part of the production domain inventory it is exercising.
+        return "FLCHAIN-" + suffix
+
+    tracked_domain = test_domain("TRACKED-V1")
+    untracked_domain = test_domain("UNTRACKED-PROTOCOL-V1")
+    ignored_domain = test_domain("IGNORED-V1")
+    unrelated_domain = test_domain("UNRELATED-V1")
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "fl" / "flchain_fl").mkdir(parents=True)
+    (repo / "privacy").mkdir()
+    (repo / "web-minecraft").mkdir()
+    (repo / ".gitignore").write_text("privacy/ignored.rs\n", encoding="utf-8")
+    (repo / "scripts" / "tracked.py").write_text(
+        f'DOMAIN = b"{tracked_domain}\\x00"\n', encoding="utf-8"
+    )
+    (repo / "fl" / "flchain_fl" / "new_protocol.py").write_text(
+        f'DOMAIN = b"{untracked_domain}\\x00"\n', encoding="utf-8"
+    )
+    (repo / "privacy" / "ignored.rs").write_text(
+        f'const DOMAIN: &[u8] = b"{ignored_domain}\\0";\n', encoding="utf-8"
+    )
+    (repo / "web-minecraft" / "unrelated.py").write_text(
+        f'DOMAIN = b"{unrelated_domain}\\x00"\n', encoding="utf-8"
+    )
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "add", ".gitignore", "scripts/tracked.py"],
+        cwd=repo,
+        check=True,
+    )
+
+    monkeypatch.setattr(protocol_manifest, "ROOT", repo)
+    domains = protocol_manifest.extract_domain_separators()
+
+    assert tracked_domain in domains
+    assert untracked_domain in domains
+    assert ignored_domain not in domains
+    assert unrelated_domain not in domains
 
 
 def test_generated_doc_blocks_are_current():
@@ -210,6 +473,14 @@ def test_generated_doc_blocks_publish_audit_contract():
         (
             "| Creator reward escrow storage | "
             f"`{manifest['creator_reward_escrow_storage']}` |"
+        ),
+        (
+            "| Protobuf `protocol_version` fields | "
+            f"`{manifest['protobuf_protocol_version_fields']}` |"
+        ),
+        (
+            "| Protobuf `protocol_version` read defaults | "
+            f"`{', '.join(str(value) for value in manifest['protobuf_protocol_version_default_values'])}` |"
         ),
     )
     for relative in ("README.md", "docs/ARCHITECTURE.md", "docs/CONSENSUS.md"):

@@ -79,6 +79,35 @@ def test_liveness_abort_preserves_grpc_status_and_is_not_requeued():
     assert exc_info.value.code() == grpc.StatusCode.FAILED_PRECONDITION
     assert _is_transient_finalize_error(exc_info.value) is False
 
+
+def test_liveness_finalize_requeues_when_receipt_authority_is_invalidated():
+    class _Signer:
+        public_key = b"s" * 32
+
+        @staticmethod
+        def sign(digest):
+            return bytes(digest) * 2
+
+    service = AggregatorWorkerService(
+        require_payload_commitment=True, receipt_signer=_Signer()
+    )
+    key = (17, 3)
+    snapshot = {"epoch": key[1], "masking_group_by_worker": {"worker-a": 0}}
+    service._pending_finalize[key] = snapshot
+
+    def authority_gate(task_key, pending, context):
+        with service._lock:
+            service._require_finalize_authority_locked(
+                task_key[0], pending, context
+            )
+
+    service._finalize_v2_round_from_snapshot = authority_gate
+    with pytest.raises(Exception) as exc_info:
+        service._run_pending_finalize(key, _LivenessContext())
+    assert exc_info.value.code() == grpc.StatusCode.UNAVAILABLE
+    assert service._pending_finalize[key] is snapshot
+    assert service._global_model is None
+
     class _Stub:
         def __init__(self):
             self._finalize_lock = threading.Lock()
@@ -801,29 +830,124 @@ def test_receipt_context_refresher_binds_receipts_to_the_live_round():
 
     service = AggregatorWorkerService()
     _register(service, "w-1", 1, shard=0)
+    service._receipt_context_tasks.add(0)
 
     class _Chain:
         def __init__(self):
             self.calls = []
 
-        def get_round(self, task_id, *, shard_index=0):
+        def get_finalized_receipt_authority(self, task_id, *, shard_index=0):
             self.calls.append((task_id, shard_index))
-            return {"round_id": 7, "attempt": 3, "phase": "SeedFinalized"}
+            return {
+                "round_id": 7,
+                "attempt": 3,
+                "task_epoch": 1,
+                "phase": "SeedFinalized",
+            }
 
     chain = _Chain()
     refresher = ReceiptContextRefresher(service, chain, shards=[0])
     assert refresher.refresh_once() == 1
     assert chain.calls == [(0, 0)]
-    assert service._receipt_context[(0, 0)] == (7, 3)
+    assert service._receipt_context[(0, 0)] == (7, 3, 1)
 
-    # A chain that has no round yet leaves the table alone (no bogus 0,0).
+    # A chain that has no finalized round invalidates any old authority.
     class _NoRound:
-        def get_round(self, task_id, *, shard_index=0):
+        def get_finalized_receipt_authority(self, task_id, *, shard_index=0):
             return None
 
-    service._receipt_context.clear()
+    service.set_receipt_context(0, 7, 3, shard_index=0)
     assert ReceiptContextRefresher(service, _NoRound(), shards=[0]).refresh_once() == 0
     assert service._receipt_context == {}
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"attempt": 0, "phase": "SeedFinalized"},
+        {"round_id": "0", "attempt": 0, "phase": "SeedFinalized"},
+        {"round_id": 0, "attempt": True, "phase": "SeedFinalized"},
+        {"round_id": 2**32, "attempt": 0, "phase": "SeedFinalized"},
+    ],
+)
+def test_receipt_context_refresher_rejects_malformed_authority(state):
+    from flchain_fl.aggregator import ReceiptContextRefresher
+
+    service = AggregatorWorkerService()
+    service._receipt_context_tasks.add(5)
+    service.set_receipt_context(5, 7, 3, shard_index=0)
+    service.set_round_exclusion(5, [b"x" * 32], shard_index=0, known=True)
+
+    class _Chain:
+        def get_finalized_receipt_authority(self, task_id, *, shard_index=0):
+            return {**state, "task_epoch": 1}
+
+    assert ReceiptContextRefresher(service, _Chain(), shards=[0]).refresh_once() == 0
+    assert service._receipt_context == {}
+    assert service._round_exclusion[(5, 0)] == (False, set())
+
+
+def test_exclusion_poll_failure_marks_verdict_unknown():
+    from flchain_fl.aggregator import ReceiptContextRefresher
+
+    service = AggregatorWorkerService()
+    service._receipt_context_tasks.add(5)
+    service.set_round_exclusion(5, [b"x" * 32], shard_index=0, known=True)
+
+    class _Chain:
+        def get_finalized_receipt_authority(self, task_id, *, shard_index=0):
+            return {
+                "round_id": 0,
+                "attempt": 0,
+                "task_epoch": 1,
+                "phase": "Finalized",
+            }
+
+        def get_round_excluded(self, task_id, *, shard_index=0):
+            raise OSError("finalized read unavailable")
+
+    assert ReceiptContextRefresher(service, _Chain(), shards=[0]).refresh_once() == 1
+    # A real first round may be 0/0; field presence and canonical integer
+    # typing distinguish it from malformed fallback authority.
+    assert service._receipt_context[(5, 0)] == (0, 0, 1)
+    assert service._round_exclusion[(5, 0)] == (False, set())
+
+
+def test_threshold_setup_bootstraps_nonzero_task_receipt_polling(monkeypatch):
+    from flchain_fl.proto import worker_pb2
+
+    class _Signer:
+        public_key = b"s" * 32
+
+        @staticmethod
+        def sign(digest):
+            return bytes(digest) * 2
+
+    monkeypatch.setenv("FLCHAIN_THRESHOLD_UNMASK", "1")
+    service = AggregatorWorkerService(
+        secure_agg_protocol="dh",
+        require_payload_commitment=True,
+        receipt_signer=_Signer(),
+    )
+    request = worker_pb2.PrepareThresholdUnmaskRequest(
+        worker_id="worker-a",
+        task_id=77,
+        epoch=1,
+        shard_index=0,
+        protocol_version=6,
+        dh_public_key=b"d" * 32,
+        identity_public_key=b"i" * 32,
+        relay_public_key=b"r" * 32,
+        self_mask_commitment=b"s" * 32,
+        genesis_hash=b"g" * 32,
+        chain_round_id=4,
+        attempt=2,
+    )
+
+    with pytest.raises(_ShareKeyAbort) as exc_info:
+        service.PrepareThresholdUnmask(request, _FakeContext())
+    assert exc_info.value.code == grpc.StatusCode.UNAVAILABLE
+    assert service.receipt_context_tasks() == {77}
 
 
 def test_masking_peers_scoped_to_shard_group(monkeypatch):

@@ -106,6 +106,7 @@ def test_ss58_and_raw_pubkeys_compare_equal():
     from substrateinterface.utils.ss58 import ss58_encode
 
     assert _account_key(ss58_encode(ALICE)) == _account_key(ALICE)
+    assert _account_key("0x" + ALICE.hex()) == _account_key(ALICE)
 
 
 def test_enforcement_is_off_by_default(monkeypatch):

@@ -142,7 +142,7 @@ class _V5RevealChain(InMemoryChainClient):
 
     def _context(self):
         return SimpleNamespace(
-            protocol_version=5,
+            protocol_version=6,
             finalized_block_hash="0x" + "44" * 32,
             genesis_hash=self.get_genesis_hash(),
             worker_account=b"w" * 32,

@@ -98,6 +98,26 @@ class WorkerServiceStub(object):
                 request_serializer=worker__pb2.RoundAnchorRequest.SerializeToString,
                 response_deserializer=worker__pb2.RoundAnchorResponse.FromString,
                 _registered_method=True)
+        self.PrepareThresholdUnmask = channel.unary_unary(
+                '/flchain.v1.WorkerService/PrepareThresholdUnmask',
+                request_serializer=worker__pb2.PrepareThresholdUnmaskRequest.SerializeToString,
+                response_deserializer=worker__pb2.PrepareThresholdUnmaskResponse.FromString,
+                _registered_method=True)
+        self.ExchangeThresholdShares = channel.unary_unary(
+                '/flchain.v1.WorkerService/ExchangeThresholdShares',
+                request_serializer=worker__pb2.ExchangeThresholdSharesRequest.SerializeToString,
+                response_deserializer=worker__pb2.ExchangeThresholdSharesResponse.FromString,
+                _registered_method=True)
+        self.GetThresholdUnmaskPlan = channel.unary_unary(
+                '/flchain.v1.WorkerService/GetThresholdUnmaskPlan',
+                request_serializer=worker__pb2.GetThresholdUnmaskPlanRequest.SerializeToString,
+                response_deserializer=worker__pb2.GetThresholdUnmaskPlanResponse.FromString,
+                _registered_method=True)
+        self.RevealThresholdShares = channel.unary_unary(
+                '/flchain.v1.WorkerService/RevealThresholdShares',
+                request_serializer=worker__pb2.RevealThresholdSharesRequest.SerializeToString,
+                response_deserializer=worker__pb2.RevealThresholdSharesResponse.FromString,
+                _registered_method=True)
 
 
 class WorkerServiceServicer(object):
@@ -205,6 +225,42 @@ class WorkerServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def PrepareThresholdUnmask(self, request, context):
+        """FL protocol v6 threshold-unmask control plane. These methods are
+        append-only: the legacy value reveal above and the vector stream reveal
+        remain independently decodable and are never reinterpreted as shares.
+        Freeze the authoritative same-shard cohort and bind every public key to
+        the worker's registered chain identity before any threshold shares move.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ExchangeThresholdShares(self, request, context):
+        """Relay end-to-end encrypted dealer shares to their assigned holders. A
+        holder reports durable persistence by envelope hash; barrier_ready does
+        not become true until the frozen cohort's delivery barrier is complete.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetThresholdUnmaskPlan(self, request, context):
+        """Fetch the immutable, finalized dropout decision that authorizes which
+        dealer secrets may be reconstructed for this round attempt.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RevealThresholdShares(self, request, context):
+        """Reveal holder-authenticated threshold shares only for dealers authorized
+        by the immutable plan (or a live dealer's direct self-mask seed).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_WorkerServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -267,6 +323,26 @@ def add_WorkerServiceServicer_to_server(servicer, server):
                     servicer.GetRoundAnchor,
                     request_deserializer=worker__pb2.RoundAnchorRequest.FromString,
                     response_serializer=worker__pb2.RoundAnchorResponse.SerializeToString,
+            ),
+            'PrepareThresholdUnmask': grpc.unary_unary_rpc_method_handler(
+                    servicer.PrepareThresholdUnmask,
+                    request_deserializer=worker__pb2.PrepareThresholdUnmaskRequest.FromString,
+                    response_serializer=worker__pb2.PrepareThresholdUnmaskResponse.SerializeToString,
+            ),
+            'ExchangeThresholdShares': grpc.unary_unary_rpc_method_handler(
+                    servicer.ExchangeThresholdShares,
+                    request_deserializer=worker__pb2.ExchangeThresholdSharesRequest.FromString,
+                    response_serializer=worker__pb2.ExchangeThresholdSharesResponse.SerializeToString,
+            ),
+            'GetThresholdUnmaskPlan': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetThresholdUnmaskPlan,
+                    request_deserializer=worker__pb2.GetThresholdUnmaskPlanRequest.FromString,
+                    response_serializer=worker__pb2.GetThresholdUnmaskPlanResponse.SerializeToString,
+            ),
+            'RevealThresholdShares': grpc.unary_unary_rpc_method_handler(
+                    servicer.RevealThresholdShares,
+                    request_deserializer=worker__pb2.RevealThresholdSharesRequest.FromString,
+                    response_serializer=worker__pb2.RevealThresholdSharesResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -597,6 +673,114 @@ class WorkerService(object):
             '/flchain.v1.WorkerService/GetRoundAnchor',
             worker__pb2.RoundAnchorRequest.SerializeToString,
             worker__pb2.RoundAnchorResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PrepareThresholdUnmask(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/flchain.v1.WorkerService/PrepareThresholdUnmask',
+            worker__pb2.PrepareThresholdUnmaskRequest.SerializeToString,
+            worker__pb2.PrepareThresholdUnmaskResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ExchangeThresholdShares(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/flchain.v1.WorkerService/ExchangeThresholdShares',
+            worker__pb2.ExchangeThresholdSharesRequest.SerializeToString,
+            worker__pb2.ExchangeThresholdSharesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetThresholdUnmaskPlan(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/flchain.v1.WorkerService/GetThresholdUnmaskPlan',
+            worker__pb2.GetThresholdUnmaskPlanRequest.SerializeToString,
+            worker__pb2.GetThresholdUnmaskPlanResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RevealThresholdShares(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/flchain.v1.WorkerService/RevealThresholdShares',
+            worker__pb2.RevealThresholdSharesRequest.SerializeToString,
+            worker__pb2.RevealThresholdSharesResponse.FromString,
             options,
             channel_credentials,
             insecure,

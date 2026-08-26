@@ -83,6 +83,7 @@ class AggregatorAnchor:
             url,
             tls_ca_cert_path=os.getenv("AGGREGATOR_CA_CERT_PATH"),
             auth_token=os.getenv("AGGREGATOR_AUTH_TOKEN"),
+            worker_protocol_state=False,
         )
         self._client.wait_until_ready(timeout=30)
 

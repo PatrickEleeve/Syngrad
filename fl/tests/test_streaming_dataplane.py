@@ -323,7 +323,7 @@ def test_stream_ack_carries_receipts_for_all_stored_chunks():
     signer = _FakeReceiptSigner()
     chain_pubkey = b"\x21" * 32
     server, channel, stub, client = _start(receipt_signer=signer)
-    server.service.set_receipt_context(21, 7, 1)
+    server.service.set_receipt_context(21, 7, 1, task_epoch=4)
     try:
         client.register_worker("worker-rc", 4, chain_pubkey=chain_pubkey)
         batch = _v4_batch(
@@ -428,7 +428,7 @@ def test_client_stream_helper_persists_receipts(tmp_path, monkeypatch):
         port=0, min_steps=1, secure_agg_protocol="dh", receipt_signer=signer
     )
     bound_port = server.start()
-    server.service.set_receipt_context(23, 9, 2)
+    server.service.set_receipt_context(23, 9, 2, task_epoch=8)
     monkeypatch.setenv("FLCHAIN_RECEIPT_DIR", str(tmp_path))
     client = AggregatorClient(
         f"127.0.0.1:{bound_port}", secure_agg_protocol="dh"

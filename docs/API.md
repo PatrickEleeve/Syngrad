@@ -17,26 +17,52 @@ Defined in [worker.proto](../proto/worker.proto).
   Exchanges X25519 public keys for pairwise masking.
 - `PrepareVectorUpload(VectorPrepareRequest) -> VectorPrepareResponse`
   Resolves the authoritative same-shard assignees and freezes their DH keys,
-  protocol version, vector length, and chunk count before a protocol-4 chain
-  commitment is built. `ready=false` means assigned peers/keys are still
-  missing; a ready cohort cannot later be changed.
+  protocol version, vector length, and chunk count before a payload-root-bound
+  chain commitment is built. The current transport version is 5 and retains
+  the V4 tree format. `ready=false` means assigned peers/keys are still missing;
+  a ready cohort cannot later be changed.
 - `SubmitMaskedGradient(MaskedGradientRequest) -> MaskedGradientResponse`
   Sends the legacy masked scalar plus the full on-chain commitment bundle.
 - `SubmitGradientChunk(GradientChunkRequest) -> GradientChunkResponse`
-  Uploads one protocol-4 masked-vector chunk with its contextual Merkle proof,
+  Uploads one payload-protocol-5 masked-vector chunk with its contextual Merkle proof,
   chain `update_root` reference, `payload_root`, dimensions, and (on chunk 0)
   exact frozen-peer unmask-stream commitments. A successful response may carry
-  a V3 signed omission receipt bound to the root, index, and chunk hash.
+  a protocol-5 V3 transport receipt bound to the root, index, and chunk hash;
+  protocol 6 never treats one chunk receipt as slashable omission evidence.
 - `SubmitSketchOpening(SketchOpeningRequest) -> SketchOpeningResponse`
-  Submits the V2 sketch opening used by the aggregation round.
+  Submits the V2 sketch opening used by the aggregation round. For protocol 6,
+  `completion_receipt=true` is returned only after the opening is durable, all
+  ordered chunks are durable, and the full SHA-256 matches the finalized chain
+  commitment. The returned V3 signature uses `scope=chunk`,
+  `chunk_index=u32::MAX`, the exact `payload_root`, and the full
+  `masked_payload_hash`; the worker durably stores it before continuing.
 - `RevealUnmaskShares(UnmaskRequest) -> UnmaskResponse`
-  Reveals legacy scalar dropout recovery shares.
+  Historical value-based scalar dropout reveal. It remains wire-decodable but
+  is not accepted as a fallback for a protocol-6 round.
 - `RevealVectorUnmask(VectorUnmaskRequest) -> VectorUnmaskResponse`
-  Reveals a previously committed per-coordinate mask stream for a dropped peer.
+  Historical per-coordinate mask-stream reveal. It is not a protocol-6
+  threshold-share message.
+- `PrepareThresholdUnmask(PrepareThresholdUnmaskRequest) -> PrepareThresholdUnmaskResponse`
+  Binds chain, masking, share-signing and independent relay public keys plus the
+  dealer's self-mask commitment, then freezes the canonical same-shard cohort
+  and its `1..255` holder IDs against the current finalized receipt context.
+- `ExchangeThresholdShares(ExchangeThresholdSharesRequest) -> ExchangeThresholdSharesResponse`
+  Relays opaque dealer-to-holder encrypted shares, fetches the caller's
+  envelopes, and records envelope hashes only after the holder durably
+  persists them. Upload, fetch and ACK are signed by the caller's frozen chain
+  account. `barrier_ready` is false until the frozen cohort's holder ACK barrier
+  is complete.
+- `GetThresholdUnmaskPlan(GetThresholdUnmaskPlanRequest) -> GetThresholdUnmaskPlanResponse`
+  Returns the immutable chain-finalized survivor/dropped decision, plan hash,
+  and finality reference that authorize reveals.
+- `RevealThresholdShares(RevealThresholdSharesRequest) -> RevealThresholdSharesResponse`
+  Reveals plan-bound, holder-authenticated threshold shares or a survivor's
+  direct self-mask seed. It never authorizes both secret classes for one
+  dealer and plan.
 
 ### Streaming masked-vector data plane
 
-`WorkerDataPlaneV2` exposes the protocol-4 streaming equivalents:
+`WorkerDataPlaneV2` exposes the payload-protocol-5 streaming equivalents:
 
 - `StreamGradientChunks(stream ChunkFrame) -> UploadAck`
   Sends strictly increasing frame sequences under a session token bound to one
@@ -44,21 +70,123 @@ Defined in [worker.proto](../proto/worker.proto).
   mutation, reordering, or token rebinding is rejected.
 - `QueryUpload(UploadQuery) -> UploadStatus`
   Returns the live session's bound root/version, last contiguous sequence,
-  verified-chunk bitmap, and signed receipts so an interrupted RPC can resume.
+  verified-chunk bitmap, and protocol-5 transport receipts so an interrupted
+  RPC can resume. These per-chunk acknowledgements are not protocol-6 slashing
+  evidence.
 
 The aggregator verifies every chunk through the same unary validation path and
 requires the unique on-chain commitment for the worker/task/epoch/shard. The
 resolver obtains one GRANDPA-finalized head and pins the storage read to that
 exact hash; production `SubmitCommitment` waits until this finalized resolver
 can see the exact key before upload begins. Finality/RPC failure is temporarily
-unverifiable, not a worker failure. `QueryUpload` is not durable server-side
-recovery: upload/cohort state is currently in memory and is not restored after
-an aggregator process restart. The worker persists exact prepared payload bytes
-before chain submission, but automatic daemon-restart reload/re-drive is still
-incomplete.
+unverifiable, not a worker failure. A streaming session's token and sequence
+cursor remain process-local, so `QueryUpload` can report that cursor only while
+the same aggregator process is live. Validated chunks, frozen cohorts and
+openings are durable: after restart the worker opens a new session and exact
+payload replay is idempotent. The worker atomically seals the exact prepared
+payload and its commitment/result replay envelope before chain submission;
+daemon startup reloads and re-drives only that immutable payload after current
+finalized assignment and contribution-context validation. The aggregator
+journals admitted round inputs before acknowledgement and uses a two-phase
+applied-round marker so restart neither loses a survivor payload nor applies an
+aggregate twice.
 
-This data plane transports masked updates only. Protocol 5 uses the separate
-audit-reveal interface below; a payload upload is never a reveal publication.
+This data plane transports masked updates only. The V5 audit-envelope family
+uses the separate audit-reveal interface below; a payload upload is never a
+reveal publication.
+
+## Protocol-6 Threshold Unmasking
+
+Protocol 6 uses two independent 32-byte secrets per dealer. `PAIRWISE_DH_SK`
+is the X25519 masking secret and may be reconstructed only for a dealer in the
+immutable plan's dropped set. `SELF_MASK_SEED` removes a survivor's independent
+self mask: the survivor normally sends it directly, while holder shares may
+reconstruct that same seed if the survivor becomes unavailable after the plan
+freezes. Revealing or reconstructing both kinds for the same dealer/plan is a
+hard error.
+
+The lifecycle is:
+
+1. `PrepareThresholdUnmask` verifies the worker's chain-key binding and freezes
+   one `(genesis, task, epoch, shard, setup_chain_round_id, setup_attempt,
+   cohort_hash, threshold)` context for the committed contribution. Canonical
+   worker order assigns the non-zero Shamir x-coordinate;
+   the GF(2^8) backend rejects cohorts larger than 255. The original chain-key
+   signature is returned as `ParticipantKeyBundle.key_binding_signature` field
+   7, and every holder verifies every bundle before accepting the full roster;
+   the relay cannot substitute a peer's masking, identity, relay key, or
+   self-mask commitment. The setup request's
+   `PrepareThresholdUnmaskRequest.self_mask_commitment` field 13, roster
+   `ParticipantKeyBundle.self_mask_commitment` field 8, setup signature and
+   cohort hash all bind the same
+   `SHA256("FLCHAIN-SELF-MASK-COMMITMENT-V1\0" || seed)` value. In production,
+   the requested round/attempt must match the current chain-refreshed finalized
+   receipt context; an absent context returns gRPC `UNAVAILABLE` and fails
+   closed rather than using best-head/local state. Retrying the same semantic
+   setup tuple with another valid sr25519 signature is idempotent; the first
+   accepted-and-persisted signature remains in the frozen durable roster. A
+   retry that changes any signed bundle field is rejected. A later aggregation
+   attempt must still match the current finalized receipt and assignment, but
+   reuses the same contribution keys/context and receives the original
+   `PrepareThresholdUnmaskResponse.setup_chain_round_id` field 8 and
+   `setup_attempt` field 9.
+2. Each dealer signs shares of both secret kinds and encrypts each share for
+   its intended holder using a dedicated relay X25519 key, domain-separated
+   HKDF, and ChaCha20-Poly1305. Immutable context/attribution is AEAD associated
+   data. The aggregator can route the envelope but cannot decrypt it.
+3. `ExchangeThresholdShares` remains idempotent by canonical envelope hash.
+   `ExchangeThresholdSharesRequest.request_signature` field 10 signs the exact
+   request with that field cleared, including the caller, full frozen cohort
+   hash, context, upload batch, fetch flag and persisted hashes. The server
+   verifies it with the caller's frozen `AccountId32`, so a shared bearer
+   credential cannot upload, fetch or ACK as another worker. A holder decrypts
+   and fsyncs its assigned envelope before returning that hash in
+   `persisted_envelope_hashes`. The full 32-byte cohort hash, not only the
+   derived 64-bit `context_id`, is the cross-cohort replay boundary. Masked
+   input cannot proceed until the complete frozen distribution reports
+   `barrier_ready=true`.
+4. `GetThresholdUnmaskPlan` is ready only for a chain-backed
+   GRANDPA-finalized decision. `immutable=true`, `plan_hash`,
+   `release_chain_round_id` field 9, `release_attempt` field 10, and the exact
+   finalized block hash bind the survivor and dropped sets. The worker resolves
+   that historical canonical state at the supplied reference; a best-head,
+   latest-head race or coordinator-local classification is not authorization.
+   Every plan path requires at least
+   `max(ceil(2 * cohort_size / 3), share_threshold + 1)` survivors, reserving
+   one post-plan outage without dropping below the reconstruction threshold.
+   Before polling this RPC, a worker must submit its exact seed-bound sketch
+   opening and receive an explicit durable acceptance. The aggregator also
+   requires durable openings from every proposed survivor before freezing the
+   plan; a pre-opening outage remains excludable instead of becoming a
+   permanently missing plan survivor.
+5. `RevealThresholdShares` binds every reveal to `context_id` and `plan_hash`.
+   Threshold shares retain the dealer signature and add a holder signature;
+   duplicate, reattributed, stale, wrong-kind, or insufficient shares are
+   rejected. A recovered pairwise secret must reproduce the dealer's frozen
+   masking public key. A survivor's direct seed and a threshold-reconstructed
+   self seed must each open that dealer's frozen self-mask commitment before
+   either is accepted. The scalar norm derives its self mask with the
+   `FLCHAIN-SELF-MASK-SCALAR-V1` transcript, independently of the
+   `FLCHAIN-SELF-MASK-PRG-V1` vector stream; observing the public norm path
+   therefore reveals no vector coordinate.
+
+Production workers and aggregators must restore private durable cohort,
+contribution-scoped keys, prepared payload, admitted data-plane, ACK, plan and
+reveal state after restart. A dealer stores the complete two-secret encrypted
+envelope batch atomically before uploading any member; partial random Shamir
+splits are never mixed across a restart. Missing or contradictory durable state
+fails closed; it cannot enable a legacy RPC or turn infrastructure failure into
+worker `FAIL`. Both roles remove one exact contribution only after a
+GRANDPA-finalized `is_task_epoch_settled(task, epoch)` result is exactly true.
+`SESSION_RETENTION_EPOCHS`, another task's epoch and false/malformed/failed
+settlement reads are not deletion authority. The complete retained aggregator
+journal is atomically persisted before memory/secrets are deleted, and
+persistence failure faults the relay closed. The worker's raw quantized
+prepared payload and replay journal are also contribution-scoped and removed
+through a crash-convergent tombstone only after that same positive settlement.
+The active-round store retains a compact integrity-checked settled-round
+tombstone after large inputs are retired, preventing restart replay or a second
+model fold for the same `(task, epoch)`.
 
 ## Protocol-5 Audit Reveal
 
@@ -72,6 +200,14 @@ idempotent before the first-write committee/deadline validation; a different
 digest is always `AuditRevealDigestConflict`.
 `FlPow.AuditRevealDigests[audit_key]` is retained
 with the audit bindings until terminal base/challenge cleanup.
+
+At runtime spec 37 the envelope still uses schema
+`flchain-dp-audit-reveal-v3` and signature domain
+`FLCHAIN-AUDIT-REVEAL-ENVELOPE-V2`, but both the outer envelope and canonical
+context bind current `protocol_version=6`. Therefore its exact signed bytes and
+digest are not protocol-5-compatible: the pinned digest changes from
+`393deaec61476a5dc3e4b4791bc83dbaaaab3d49855ed70c8df1d0a82ecc0694` to
+`4eb4c97dfd0d6677f7cdc98ac01853b4280c4c492a59160c4848dbb76cace850`.
 
 The Python chain clients expose:
 

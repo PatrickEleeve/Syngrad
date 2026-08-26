@@ -223,3 +223,43 @@ def test_dh_protocol_uses_rust_backend_when_cryptography_is_unavailable(monkeypa
     assert len(sk_a) == 32
     assert len(pk_a) == 32
     assert recover_masked_sum([masked_a, masked_b]) == 579
+
+
+def test_raw_private_key_uses_the_same_context_bound_mask():
+    """Recovered raw keys must reproduce the original pairwise contribution."""
+    pytest.importorskip("flchain_privacy")
+
+    sk_a, pk_a = DHMaskingProtocol.generate_keypair()
+    _, pk_b = DHMaskingProtocol.generate_keypair()
+    raw_a = DHMaskingProtocol.raw_private_bytes(sk_a)
+
+    object_key_contribution = DHMaskingProtocol.mask_contribution(
+        "alice", sk_a, "bob", pk_b, 17
+    )
+    recovered_key_contribution = DHMaskingProtocol.mask_contribution(
+        "alice", raw_a, "bob", pk_b, 17
+    )
+
+    assert DHMaskingProtocol.public_key_bytes(raw_a) == pk_a
+    assert recovered_key_contribution == object_key_contribution
+
+
+def test_context_bound_mask_matches_rust_golden_vector():
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+    alice_raw = bytes(range(1, 33))
+    bob_raw = bytes(range(33, 65))
+    alice = X25519PrivateKey.from_private_bytes(alice_raw)
+    bob = X25519PrivateKey.from_private_bytes(bob_raw)
+    alice_public = DHMaskingProtocol.public_key_bytes(alice)
+    bob_public = DHMaskingProtocol.public_key_bytes(bob)
+
+    assert DHMaskingProtocol.derive_shared_mask(
+        alice,
+        bob_public,
+        17,
+        mask_bytes=8,
+        own_worker_id="alice",
+        own_public_key=alice_public,
+        peer_worker_id="bob",
+    ) == 0x4594_E97D_2E32_E3B7

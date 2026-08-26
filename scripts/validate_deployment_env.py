@@ -20,6 +20,7 @@ from flchain_fl.runtime_profile import (  # noqa: E402
     validate_runtime_profile,
 )
 from flchain_fl.transcript_audit import MAX_AUDIT_RECORDS_PER_ROUND  # noqa: E402
+
 try:
     from scripts.check_prod_spec import (  # noqa: E402
         AUDIT_POLICY_FIELDS,
@@ -42,20 +43,32 @@ except ImportError:  # pragma: no cover - direct script execution
 
 try:
     from scripts.calibrate_audit_epsilon import (
+        CURRENT_AUDITED_STEPS_PER_ROUND,
         MANIFEST_ARTIFACT,
         MANIFEST_SCHEMA_VERSION,
-        CURRENT_AUDITED_STEPS_PER_ROUND,
+    )
+    from scripts.calibrate_audit_epsilon import (
         ArtifactError as CalibrationArtifactError,
+    )
+    from scripts.calibrate_audit_epsilon import (
         canonical_json_bytes as calibration_canonical_json_bytes,
+    )
+    from scripts.calibrate_audit_epsilon import (
         read_json_artifact as read_calibration_artifact,
     )
 except ImportError:  # pragma: no cover - direct script execution
     from calibrate_audit_epsilon import (
+        CURRENT_AUDITED_STEPS_PER_ROUND,
         MANIFEST_ARTIFACT,
         MANIFEST_SCHEMA_VERSION,
-        CURRENT_AUDITED_STEPS_PER_ROUND,
+    )
+    from calibrate_audit_epsilon import (
         ArtifactError as CalibrationArtifactError,
+    )
+    from calibrate_audit_epsilon import (
         canonical_json_bytes as calibration_canonical_json_bytes,
+    )
+    from calibrate_audit_epsilon import (
         read_json_artifact as read_calibration_artifact,
     )
 
@@ -107,6 +120,84 @@ KMS_KEY_ARN_RE = re.compile(
     r"(?P<account>[0-9]{12}):key/(?P<key>[A-Za-z0-9-]+)$"
 )
 AUDIT_REVEAL_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+THRESHOLD_UNMASK_ROLES = {"aggregator", "worker"}
+
+
+def threshold_unmask_state_findings(
+    env: dict[str, str],
+    *,
+    mode: str,
+    enabled_roles: set[str] | None = None,
+) -> list[str]:
+    """Validate protocol-v6 activation and its distinct durable stores."""
+
+    roles = (enabled_roles or set()) & THRESHOLD_UNMASK_ROLES
+    if mode != "production" or not roles:
+        return []
+
+    findings: list[str] = []
+    if env.get("FLCHAIN_THRESHOLD_UNMASK", "").strip() != "1":
+        findings.append(
+            "production aggregator/worker roles require "
+            "FLCHAIN_THRESHOLD_UNMASK=1"
+        )
+
+    def require_absolute_private_path(key: str, *, directory: bool) -> str:
+        raw = env.get(key, "").strip()
+        if not raw:
+            findings.append(f"production threshold unmasking requires {key}")
+            return ""
+        path = Path(raw)
+        if not path.is_absolute() or path == Path("/") or ".." in path.parts:
+            kind = "directory" if directory else "file"
+            findings.append(
+                f"production threshold unmasking requires {key} to be an "
+                f"absolute private state {kind} path"
+            )
+        elif not directory and not path.name:
+            findings.append(
+                f"production threshold unmasking requires {key} to name a state file"
+            )
+        return raw
+
+    if "worker" in roles:
+        threshold_state = require_absolute_private_path(
+            "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR", directory=True
+        )
+        receipt_state = require_absolute_private_path(
+            "FLCHAIN_RECEIPT_DIR", directory=True
+        )
+        if threshold_state and receipt_state and threshold_state == receipt_state:
+            findings.append(
+                "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR and FLCHAIN_RECEIPT_DIR "
+                "must name distinct durable directories"
+            )
+    if "aggregator" in roles:
+        relay_state = require_absolute_private_path(
+            "FLCHAIN_UNMASK_RELAY_STATE_FILE", directory=False
+        )
+        round_state = require_absolute_private_path(
+            "FLCHAIN_AGGREGATOR_ROUND_STATE_FILE", directory=False
+        )
+        model_state = require_absolute_private_path(
+            "AGGREGATOR_STATE_FILE", directory=False
+        )
+        configured = {
+            key: value
+            for key, value in (
+                ("FLCHAIN_UNMASK_RELAY_STATE_FILE", relay_state),
+                ("FLCHAIN_AGGREGATOR_ROUND_STATE_FILE", round_state),
+                ("AGGREGATOR_STATE_FILE", model_state),
+            )
+            if value
+        }
+        if len(set(configured.values())) != len(configured):
+            findings.append(
+                "FLCHAIN_UNMASK_RELAY_STATE_FILE, "
+                "FLCHAIN_AGGREGATOR_ROUND_STATE_FILE, and AGGREGATOR_STATE_FILE "
+                "must name distinct durable files"
+            )
+    return findings
 
 
 def calibrated_profile_findings(
@@ -771,6 +862,13 @@ def main() -> int:
         )
         findings.extend(
             audit_reveal_store_findings(
+                env,
+                mode=mode,
+                enabled_roles=enabled_roles,
+            )
+        )
+        findings.extend(
+            threshold_unmask_state_findings(
                 env,
                 mode=mode,
                 enabled_roles=enabled_roles,

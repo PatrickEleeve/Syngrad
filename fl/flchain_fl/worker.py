@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -52,6 +53,7 @@ from .audit_reveal_state import (
 from .chain_client import (
     InMemoryChainClient,
     SubstrateRPCClient,
+    _account_identity_bytes,
     _params_id_from_public_params,
 )
 from .config import FLConfig
@@ -60,6 +62,10 @@ from .dp import DifferentialPrivacy, RDPAccountant, derive_dp_noise_seed
 from .gradient_quantizer import quantize_vector
 from .model_vector import flatten_state
 from .payload_manifest import PAYLOAD_PROTOCOL_VERSION, build_payload_manifest
+from .prepared_payload import (
+    PreparedPayloadRecoveryError,
+    PreparedPayloadStore,
+)
 from .round_watchdog import RoundWatchdog
 from .secure_agg import (
     DHMaskingProtocol,
@@ -75,12 +81,28 @@ from .sketch import (
     derive_signed_coordinates,
     encode_int_vector,
 )
+from .threshold_unmask import (
+    RelayKeyPair,
+    SecretKind,
+    ThresholdUnmaskStateError,
+    ThresholdUnmaskStateStore,
+    UnmaskRoundContext,
+    apply_self_mask_scalar,
+    decrypt_share,
+    encrypt_share,
+    envelope_from_relay_bytes,
+    envelope_hash_bytes,
+    iter_self_mask_stream_batches,
+    minimum_release_survivors,
+)
 from .trainer import LocalTrainer, TrainerConfig
 from .vss_prover import (
     CommitmentBundle,
     DpPolicy,
+    ModProof,
     ProofContext,
     PublicParams,
+    RangeProof,
     VSSConfig,
     VSSProver,
 )
@@ -103,6 +125,14 @@ else:  # pragma: no cover - import guard for environments without grpcio
 # clamp ``limit=0`` to this bounded page size and page explicitly.
 DEFAULT_GLOBAL_MODEL_PAGE_SIZE = int(
     os.getenv("AGGREGATOR_GLOBAL_MODEL_PAGE_SIZE", "65536")
+)
+THRESHOLD_UNMASK_PROTOCOL_VERSION = 6
+_THRESHOLD_KEY_BINDING_DOMAIN = b"FLCHAIN-THRESHOLD-KEY-BINDING-V1\x00"
+_THRESHOLD_EXCHANGE_DOMAIN = b"FLCHAIN-THRESHOLD-EXCHANGE-V1\x00"
+_THRESHOLD_PLAN_DOMAIN = b"FLCHAIN-THRESHOLD-UNMASK-PLAN-V1\x00"
+_THRESHOLD_REVEAL_DOMAIN = b"FLCHAIN-THRESHOLD-SHARE-REVEAL-V1\x00"
+_THRESHOLD_SELF_MASK_COMMITMENT_DOMAIN = (
+    b"FLCHAIN-SELF-MASK-COMMITMENT-V1\x00"
 )
 
 
@@ -160,9 +190,14 @@ class AggregatorClient:
         session_retention_epochs: int = 2,
         auth_token: str | None = None,
         max_message_bytes: int | None = None,
+        threshold_state_dir: str | None = None,
+        chain_client: Any | None = None,
+        worker_protocol_state: bool = True,
     ) -> None:
         if grpc is None:
             raise ImportError("grpcio is required to use AggregatorClient")
+        if type(worker_protocol_state) is not bool:
+            raise TypeError("worker_protocol_state must be a boolean")
 
         self.target = _normalize_grpc_target(target)
         self._secure_agg_protocol = _select_secure_agg_protocol(secure_agg_protocol)
@@ -173,16 +208,100 @@ class AggregatorClient:
         self._max_backoff_seconds = max(0.0, max_backoff_seconds)
         self._session_retention_epochs = max(1, session_retention_epochs)
         self._sleep = time.sleep
-        self._dh_keypairs_by_epoch: dict[int, tuple[object, bytes]] = {}
-        self._peer_public_keys_by_epoch: dict[int, dict[str, bytes]] = {}
+        self._chain_client = chain_client
+        production = (
+            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+            == "production"
+        )
+        self._production_mode = production
+        self._worker_protocol_state = worker_protocol_state
+        production_worker = production and worker_protocol_state
+        self._threshold_unmask_enabled = worker_protocol_state and (
+            production
+            or os.getenv("FLCHAIN_THRESHOLD_UNMASK", "0").strip() == "1"
+        )
+        configured_threshold_root = (
+            str(threshold_state_dir)
+            if threshold_state_dir
+            else (os.getenv("FLCHAIN_THRESHOLD_UNMASK_STATE_DIR", "").strip() or None)
+        )
+        self._threshold_state_root = (
+            configured_threshold_root if worker_protocol_state else None
+        )
+        if production_worker and not self._threshold_state_root:
+            raise RuntimeError(
+                "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR is required in production"
+            )
+        if (
+            production_worker
+            and self._threshold_state_root
+            and not os.path.isabs(self._threshold_state_root)
+        ):
+            raise RuntimeError(
+                "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR must be absolute in production"
+            )
+        receipt_dir = os.getenv("FLCHAIN_RECEIPT_DIR", "").strip()
+        if production_worker and not receipt_dir:
+            raise RuntimeError("FLCHAIN_RECEIPT_DIR is required in production")
+        if production_worker and not os.path.isabs(receipt_dir):
+            raise RuntimeError("FLCHAIN_RECEIPT_DIR must be absolute in production")
+        if (
+            production_worker
+            and self._threshold_state_root
+            and os.path.realpath(os.path.abspath(receipt_dir))
+            == os.path.realpath(os.path.abspath(self._threshold_state_root))
+        ):
+            raise RuntimeError(
+                "FLCHAIN_RECEIPT_DIR and FLCHAIN_THRESHOLD_UNMASK_STATE_DIR "
+                "must be distinct private directories"
+            )
+        if production_worker:
+            for reader_name, description in (
+                (
+                    "get_finalized_threshold_unmask_plan",
+                    "GRANDPA-finalized plan reader",
+                ),
+                ("get_task_shard_workers", "finalized shard-assignment reader"),
+                ("get_finalized_round", "GRANDPA-finalized round reader"),
+                (
+                    "get_finalized_receipt_authority",
+                    "atomic GRANDPA-finalized completion authority reader",
+                ),
+                ("proof_worker_bytes", "worker account identity reader"),
+                ("account_pubkey", "aggregator account identity reader"),
+                (
+                    "is_task_epoch_settled",
+                    "GRANDPA-finalized task settlement reader",
+                ),
+            ):
+                if not callable(getattr(chain_client, reader_name, None)):
+                    raise RuntimeError(
+                        "production threshold unmasking requires an independent "
+                        + description
+                    )
+        self._threshold_stores: dict[str, ThresholdUnmaskStateStore] = {}
+        self._threshold_identity_keys: dict[str, tuple[bytes, bytes]] = {}
+        self._threshold_mask_keys: dict[
+            tuple[str, int, int, int], tuple[object, bytes]
+        ] = {}
+        self._threshold_relay_keys: dict[
+            tuple[str, int, int, int], RelayKeyPair
+        ] = {}
+        self._threshold_rounds: dict[
+            tuple[str, int, int, int], dict[str, Any]
+        ] = {}
+        self._dh_keypairs_by_epoch: dict[
+            tuple[str, int], tuple[object, bytes]
+        ] = {}
+        self._peer_public_keys_by_epoch: dict[
+            tuple[str, int], dict[str, bytes]
+        ] = {}
         self._unmask_openings_by_round: dict[tuple[int, int], dict[str, bytes]] = {}
-        # M4 signed receipts: persist aggregator submission receipts to a
-        # bounded local JSONL store when FLCHAIN_RECEIPT_DIR is set (a
-        # receipt for a worker omitted from the on-chain participant set is
-        # selective-omission challenge evidence).
+        # Signed receipts: ordinary protocol-5 chunk ACKs occupy a bounded
+        # transport FIFO; protocol-6 full-payload completion evidence is
+        # settlement-gated and never evicted by that FIFO bound.
         self._receipt_store = None
-        receipt_dir = os.getenv("FLCHAIN_RECEIPT_DIR", "")
-        if receipt_dir:
+        if receipt_dir and worker_protocol_state:
             from .receipts import ReceiptStore
 
             self._receipt_store = ReceiptStore(
@@ -259,7 +378,7 @@ class AggregatorClient:
                 **self._rpc_call_kwargs(),
             ),
         )
-        if self._secure_agg_protocol == "dh":
+        if self._secure_agg_protocol == "dh" and not self._threshold_unmask_enabled:
             self.share_key(worker_id, epoch)
         return response
 
@@ -281,11 +400,167 @@ class AggregatorClient:
     def secure_agg_protocol(self) -> str:
         return self._secure_agg_protocol
 
-    def _ensure_dh_keypair(self, epoch: int) -> tuple[object, bytes]:
-        keypair = self._dh_keypairs_by_epoch.get(epoch)
+    @property
+    def threshold_unmask_enabled(self) -> bool:
+        return self._threshold_unmask_enabled
+
+    def _threshold_store(self, worker_id: str) -> ThresholdUnmaskStateStore | None:
+        if not self._threshold_state_root:
+            return None
+        store = self._threshold_stores.get(worker_id)
+        if store is not None:
+            return store
+        safe_id = hashlib.sha256(worker_id.encode("utf-8")).hexdigest()[:32]
+        store = ThresholdUnmaskStateStore(
+            os.path.join(self._threshold_state_root, safe_id)
+        )
+        try:
+            store.load()
+        except ThresholdUnmaskStateError as exc:
+            if "missing" not in str(exc).lower():
+                raise
+            store.initialize()
+        self._threshold_stores[worker_id] = store
+        return store
+
+    def _threshold_identity_keypair(self, worker_id: str) -> tuple[bytes, bytes]:
+        cached = self._threshold_identity_keys.get(worker_id)
+        if cached is not None:
+            return cached
+        if _rust_privacy is None or not hasattr(
+            _rust_privacy, "generate_identity_keypair"
+        ):
+            raise RuntimeError(
+                "threshold unmasking requires the flchain_privacy identity backend"
+            )
+        store = self._threshold_store(worker_id)
+        if store is not None:
+            keys = store.load().keys
+            signing = keys.get("identity-signing-key")
+            public = keys.get("identity-public-key")
+            if signing is not None or public is not None:
+                if signing is None or public is None:
+                    raise ThresholdUnmaskStateError(
+                        "threshold identity keypair is incomplete"
+                    )
+                if bytes(_rust_privacy.identity_public_key(signing)) != public:
+                    raise ThresholdUnmaskStateError(
+                        "threshold identity keypair does not match"
+                    )
+                cached = (bytes(signing), bytes(public))
+                self._threshold_identity_keys[worker_id] = cached
+                return cached
+        signing, public = _rust_privacy.generate_identity_keypair()
+        cached = (bytes(signing), bytes(public))
+        if store is not None:
+            store.put_keys(
+                {
+                    "identity-signing-key": cached[0],
+                    "identity-public-key": cached[1],
+                }
+            )
+        self._threshold_identity_keys[worker_id] = cached
+        return cached
+
+    def _ensure_dh_keypair(
+        self, epoch: int, worker_id: str | None = None
+    ) -> tuple[object, bytes]:
+        worker_key = str(worker_id or "")
+        if self._threshold_unmask_enabled and not worker_key:
+            raise ValueError("worker_id is required for threshold DH state")
+        cache_key = (worker_key, int(epoch))
+        keypair = self._dh_keypairs_by_epoch.get(cache_key)
+        if keypair is None:
+            store = self._threshold_store(worker_key) if worker_key else None
+            private_name = f"mask-private-{int(epoch)}"
+            public_name = f"mask-public-{int(epoch)}"
+            if self._threshold_unmask_enabled and store is not None:
+                keys = store.load().keys
+                private_raw = keys.get(private_name)
+                public_raw = keys.get(public_name)
+                if private_raw is not None or public_raw is not None:
+                    if private_raw is None or public_raw is None:
+                        raise ThresholdUnmaskStateError(
+                            "persisted threshold mask keypair is incomplete"
+                        )
+                    from cryptography.hazmat.primitives.asymmetric.x25519 import (
+                        X25519PrivateKey,
+                    )
+
+                    private = X25519PrivateKey.from_private_bytes(private_raw)
+                    if DHMaskingProtocol.public_key_bytes(private) != public_raw:
+                        raise ThresholdUnmaskStateError(
+                            "persisted threshold mask keypair does not match"
+                        )
+                    keypair = (private, bytes(public_raw))
+            if keypair is None:
+                keypair = DHMaskingProtocol.generate_keypair()
+                if self._threshold_unmask_enabled and store is not None:
+                    store.put_keys(
+                        {
+                            private_name: DHMaskingProtocol.raw_private_bytes(
+                                keypair[0]
+                            ),
+                            public_name: bytes(keypair[1]),
+                        }
+                    )
+            self._dh_keypairs_by_epoch[cache_key] = keypair
+        return keypair
+
+    def _threshold_mask_keypair(
+        self,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+    ) -> tuple[object, bytes]:
+        """Return the masking key isolated to one committed contribution."""
+
+        cache_key = (
+            str(worker_id),
+            int(task_id),
+            int(epoch),
+            int(shard_index),
+        )
+        cached = self._threshold_mask_keys.get(cache_key)
+        if cached is not None:
+            return cached
+        store = self._threshold_store(worker_id)
+        suffix = f"{int(task_id)}-{int(epoch)}-{int(shard_index)}"
+        private_name = f"mask-private-context-{suffix}"
+        public_name = f"mask-public-context-{suffix}"
+        keypair = None
+        if store is not None:
+            keys = store.load().keys
+            private_raw = keys.get(private_name)
+            public_raw = keys.get(public_name)
+            if private_raw is not None or public_raw is not None:
+                if private_raw is None or public_raw is None:
+                    raise ThresholdUnmaskStateError(
+                        "persisted contribution masking keypair is incomplete"
+                    )
+                from cryptography.hazmat.primitives.asymmetric.x25519 import (
+                    X25519PrivateKey,
+                )
+
+                private = X25519PrivateKey.from_private_bytes(private_raw)
+                if DHMaskingProtocol.public_key_bytes(private) != public_raw:
+                    raise ThresholdUnmaskStateError(
+                        "persisted contribution masking keypair does not match"
+                    )
+                keypair = (private, bytes(public_raw))
         if keypair is None:
             keypair = DHMaskingProtocol.generate_keypair()
-            self._dh_keypairs_by_epoch[epoch] = keypair
+            if store is not None:
+                store.put_keys(
+                    {
+                        private_name: DHMaskingProtocol.raw_private_bytes(
+                            keypair[0]
+                        ),
+                        public_name: bytes(keypair[1]),
+                    }
+                )
+        self._threshold_mask_keys[cache_key] = keypair
         return keypair
 
     def share_key(self, worker_id: str, epoch: int) -> dict[str, bytes]:
@@ -293,7 +568,7 @@ class AggregatorClient:
             return {}
 
         self._cleanup_session_state(epoch)
-        _, public_key = self._ensure_dh_keypair(epoch)
+        _, public_key = self._ensure_dh_keypair(epoch, worker_id)
         request = worker_pb2.KeyShareRequest(
             worker_id=worker_id,
             epoch=epoch,
@@ -307,8 +582,715 @@ class AggregatorClient:
             ),
         )
         peer_keys = dict(response.peer_public_keys)
-        self._peer_public_keys_by_epoch[epoch] = peer_keys
+        self._peer_public_keys_by_epoch[(worker_id, int(epoch))] = peer_keys
         return peer_keys
+
+    def _threshold_relay_keypair(
+        self,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        mask_private_key: object,
+    ) -> RelayKeyPair:
+        cache_key = (
+            worker_id,
+            int(task_id),
+            int(epoch),
+            int(shard_index),
+        )
+        cached = self._threshold_relay_keys.get(cache_key)
+        if cached is not None:
+            return cached
+        mask_raw = DHMaskingProtocol.raw_private_bytes(mask_private_key)
+        store = self._threshold_store(worker_id)
+        suffix = f"{int(task_id)}-{int(epoch)}-{int(shard_index)}"
+        private_name = f"relay-private-context-{suffix}"
+        public_name = f"relay-public-context-{suffix}"
+        if store is not None:
+            keys = store.load().keys
+            private_raw = keys.get(private_name)
+            public_raw = keys.get(public_name)
+            if private_raw is not None or public_raw is not None:
+                if private_raw is None or public_raw is None:
+                    raise ThresholdUnmaskStateError(
+                        "persisted threshold relay keypair is incomplete"
+                    )
+                relay = RelayKeyPair.from_private(
+                    private_raw, mask_private_key=mask_raw
+                )
+                if relay.public_key != public_raw:
+                    raise ThresholdUnmaskStateError(
+                        "persisted threshold relay keypair does not match"
+                    )
+                self._threshold_relay_keys[cache_key] = relay
+                return relay
+        relay = RelayKeyPair.generate(mask_private_key=mask_raw)
+        if store is not None:
+            store.put_keys(
+                {
+                    private_name: relay.private_key,
+                    public_name: relay.public_key,
+                }
+            )
+        self._threshold_relay_keys[cache_key] = relay
+        return relay
+
+    def _threshold_chain_fields(
+        self, task_id: int, shard_index: int
+    ) -> tuple[bytes, int, int]:
+        chain = self._chain_client
+        if chain is None:
+            return (
+                hashlib.sha256(b"FLCHAIN-LOCAL-GENESIS\x00").digest(),
+                0,
+                0,
+            )
+        genesis_reader = getattr(chain, "get_genesis_hash", None)
+        if not callable(genesis_reader):
+            raise RuntimeError("chain client cannot resolve the genesis hash")
+        genesis_hash = bytes(genesis_reader())
+        if len(genesis_hash) != 32:
+            raise RuntimeError("chain client returned a malformed genesis hash")
+        round_reader = getattr(chain, "get_finalized_round", None)
+        if not callable(round_reader) and not self._production_mode:
+            round_reader = getattr(chain, "get_round", None)
+        if not callable(round_reader):
+            raise RuntimeError(
+                "chain client cannot resolve a GRANDPA-finalized aggregation round"
+            )
+        try:
+            round_state = round_reader(int(task_id), shard_index=int(shard_index))
+        except TypeError:
+            round_state = round_reader(int(task_id))
+        if not round_state:
+            raise RuntimeError("chain has not opened the aggregation round")
+        return (
+            genesis_hash,
+            int(round_state.get("round_id", 0)),
+            int(round_state.get("attempt", 0)),
+        )
+
+    def _threshold_plan_matches_finalized_chain(
+        self, round_state: dict[str, Any], plan: Any
+    ) -> bool:
+        """Independently authorize a release plan from finalized chain state.
+
+        The aggregator is only an opaque share relay and must not be the trust
+        root for deciding which of a dealer's two secrets holders disclose.
+        ``False`` means the worker's finalized view has not reached the plan
+        yet; malformed or contradictory finalized state fails closed.
+        """
+
+        resolver = getattr(
+            self._chain_client, "get_finalized_threshold_unmask_plan", None
+        )
+        if not callable(resolver):
+            if self._production_mode:
+                raise RuntimeError(
+                    "production worker has no finalized threshold-plan reader"
+                )
+            return True
+
+        context = round_state["context"]
+        release_chain_round_id = int(plan.release_chain_round_id)
+        release_attempt = int(plan.release_attempt)
+        if not (0 <= release_chain_round_id < 2**32) or not (
+            0 <= release_attempt < 2**32
+        ):
+            raise RuntimeError("aggregator threshold plan release attempt is malformed")
+        aggregator_finality_reference = bytes(plan.finality_reference)
+        if len(aggregator_finality_reference) != 32:
+            raise RuntimeError(
+                "aggregator threshold plan has a malformed finality reference"
+            )
+        raw = resolver(
+            int(context.task_id),
+            shard_index=int(context.shard_id),
+            round_id=release_chain_round_id,
+            attempt=release_attempt,
+            finality_reference=aggregator_finality_reference,
+        )
+        if raw is None:
+            return False
+        if not isinstance(raw, dict):
+            raise RuntimeError("finalized threshold plan has an invalid shape")
+        finality_reference = bytes(raw.get("finality_reference", b""))
+        if len(finality_reference) != 32:
+            raise RuntimeError(
+                "finalized threshold plan has a malformed finality reference"
+            )
+        if (
+            int(raw.get("round_id", release_chain_round_id)),
+            int(raw.get("attempt", release_attempt)),
+        ) != (release_chain_round_id, release_attempt):
+            raise RuntimeError(
+                "finalized threshold plan resolved a different release attempt"
+            )
+
+        participants = round_state["participants_by_id"]
+        account_to_worker: dict[bytes, str] = {}
+        for worker_id, participant in participants.items():
+            chain_key = bytes(participant["chain_pubkey"])
+            if len(chain_key) != 32:
+                raise RuntimeError(
+                    "frozen threshold participant has no AccountId32 binding"
+                )
+            if chain_key in account_to_worker:
+                raise RuntimeError(
+                    "frozen threshold cohort contains a duplicate chain identity"
+                )
+            account_to_worker[chain_key] = str(worker_id)
+
+        raw_survivors = raw.get("survivors")
+        if not isinstance(raw_survivors, (list, tuple, set)):
+            raise RuntimeError("finalized threshold participant set is malformed")
+        try:
+            finalized_account_list = [
+                _account_identity_bytes(account) for account in raw_survivors
+            ]
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "finalized threshold participant set is malformed"
+            ) from exc
+        if (
+            not finalized_account_list
+            or len(finalized_account_list) != len(set(finalized_account_list))
+        ):
+            raise RuntimeError(
+                "finalized threshold participant set is empty or duplicated"
+            )
+        finalized_accounts = set(finalized_account_list)
+        unknown = finalized_accounts - set(account_to_worker)
+        if unknown:
+            raise RuntimeError(
+                "finalized threshold plan contains an account outside the frozen cohort"
+            )
+        expected_survivors = {
+            account_to_worker[account] for account in finalized_accounts
+        }
+        cohort = set(participants)
+        expected_dropped = cohort - expected_survivors
+        min_survivors = minimum_release_survivors(
+            len(cohort), int(round_state["threshold"])
+        )
+        if len(expected_survivors) < min_survivors:
+            raise RuntimeError("finalized threshold plan is below the survivor quorum")
+
+        returned_survivor_list = [str(value) for value in plan.survivor_worker_ids]
+        returned_dropped_list = [str(value) for value in plan.dropped_worker_ids]
+        if len(returned_survivor_list) != len(set(returned_survivor_list)) or len(
+            returned_dropped_list
+        ) != len(set(returned_dropped_list)):
+            raise RuntimeError("aggregator threshold plan contains duplicate workers")
+        returned_survivors = set(returned_survivor_list)
+        returned_dropped = set(returned_dropped_list)
+        if (
+            returned_survivors != expected_survivors
+            or returned_dropped != expected_dropped
+        ):
+            raise RuntimeError(
+                "aggregator threshold plan contradicts the finalized participant set"
+            )
+        if not hmac.compare_digest(
+            bytes(plan.finality_reference), finality_reference
+        ):
+            raise RuntimeError(
+                "aggregator threshold plan uses a different finality reference"
+            )
+        expected_hash = _threshold_plan_hash(
+            round_state,
+            expected_survivors,
+            expected_dropped,
+            finality_reference,
+            release_chain_round_id,
+            release_attempt,
+        )
+        if not hmac.compare_digest(bytes(plan.plan_hash), expected_hash):
+            raise RuntimeError("aggregator threshold plan hash is invalid")
+        return True
+
+    def prepare_threshold_unmask(
+        self,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        timeout: float = 60.0,
+        poll_interval: float = 0.2,
+    ) -> dict[str, Any]:
+        """Complete the v6 key/share ACK barrier for one frozen cohort."""
+
+        if not self._threshold_unmask_enabled:
+            raise RuntimeError("threshold unmasking is not enabled")
+        if _rust_privacy is None or not all(
+            hasattr(_rust_privacy, name)
+            for name in (
+                "shamir_split_key",
+                "sign_key_share_v2",
+                "verify_key_share_v2",
+            )
+        ):
+            raise RuntimeError(
+                "threshold unmasking requires the protocol-v6 Rust privacy backend"
+            )
+        self._cleanup_session_state(epoch)
+        genesis_hash, chain_round_id, attempt = self._threshold_chain_fields(
+            task_id, shard_index
+        )
+        mask_private, mask_public = self._threshold_mask_keypair(
+            worker_id, task_id, epoch, shard_index
+        )
+        mask_private_raw = DHMaskingProtocol.raw_private_bytes(mask_private)
+        identity_signing, identity_public = self._threshold_identity_keypair(worker_id)
+        relay = self._threshold_relay_keypair(
+            worker_id, task_id, epoch, shard_index, mask_private
+        )
+        cache_key = (
+            worker_id,
+            int(task_id),
+            int(epoch),
+            int(shard_index),
+        )
+
+        store = self._threshold_store(worker_id)
+        setup_seed_name = (
+            "self-mask-seed-setup-"
+            f"{int(epoch)}-{int(task_id)}-{int(shard_index)}"
+        )
+        self_seed = (
+            store.load().keys.get(setup_seed_name) if store is not None else None
+        )
+        if self_seed is None:
+            self_seed = secrets.token_bytes(32)
+            if store is not None:
+                store.put_key(setup_seed_name, self_seed)
+        if len(self_seed) != 32:
+            raise ThresholdUnmaskStateError("persisted self-mask seed is malformed")
+        self_seed = bytes(self_seed)
+        self_mask_commitment = _threshold_self_mask_commitment(self_seed)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        response = None
+        while True:
+            request = worker_pb2.PrepareThresholdUnmaskRequest(
+                worker_id=worker_id,
+                task_id=int(task_id),
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+                protocol_version=THRESHOLD_UNMASK_PROTOCOL_VERSION,
+                dh_public_key=bytes(mask_public),
+                identity_public_key=bytes(identity_public),
+                relay_public_key=bytes(relay.public_key),
+                genesis_hash=bytes(genesis_hash),
+                chain_round_id=int(chain_round_id),
+                attempt=int(attempt),
+                self_mask_commitment=self_mask_commitment,
+            )
+            signer = getattr(self._chain_client, "sign_audit_reveal", None)
+            if callable(signer):
+                request.key_binding_signature = bytes(
+                    signer(_threshold_key_binding_digest(request))
+                )
+            response = self._call_with_retry(
+                "prepare_threshold_unmask",
+                lambda request=request: self._stub.PrepareThresholdUnmask(
+                    request, **self._rpc_call_kwargs()
+                ),
+            )
+            if response.ready:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "timed out waiting for threshold key roster: "
+                    f"{response.message}"
+                )
+            self._sleep(max(0.01, float(poll_interval)))
+
+        if int(response.protocol_version) != THRESHOLD_UNMASK_PROTOCOL_VERSION:
+            raise RuntimeError("aggregator returned an unsupported threshold protocol")
+        setup_chain_round_id = int(response.setup_chain_round_id)
+        setup_attempt = int(response.setup_attempt)
+        participants = [
+            {
+                "worker_id": str(entry.worker_id),
+                "holder_id": int(entry.holder_id),
+                "dh_public_key": bytes(entry.dh_public_key),
+                "identity_public_key": bytes(entry.identity_public_key),
+                "relay_public_key": bytes(entry.relay_public_key),
+                "chain_pubkey": bytes(entry.chain_pubkey),
+                "key_binding_signature": bytes(entry.key_binding_signature),
+                "self_mask_commitment": bytes(entry.self_mask_commitment),
+            }
+            for entry in response.participants
+        ]
+        if len(participants) < 3 or len(participants) > 255:
+            raise RuntimeError("aggregator returned an invalid threshold cohort size")
+        if [item["worker_id"] for item in participants] != sorted(
+            item["worker_id"] for item in participants
+        ):
+            raise RuntimeError("threshold participant roster is not canonical")
+        if [item["holder_id"] for item in participants] != list(
+            range(1, len(participants) + 1)
+        ):
+            raise RuntimeError("threshold holder identifiers are not canonical")
+        for participant in participants:
+            for field in (
+                "dh_public_key",
+                "identity_public_key",
+                "relay_public_key",
+                "self_mask_commitment",
+            ):
+                if len(participant[field]) != 32:
+                    raise RuntimeError(f"threshold participant {field} is malformed")
+            chain_pubkey = bytes(participant["chain_pubkey"])
+            signature = bytes(participant["key_binding_signature"])
+            if len(chain_pubkey) == 32:
+                if len(signature) != 64:
+                    raise RuntimeError(
+                        "threshold participant key-binding signature is malformed"
+                    )
+                signed_setup = worker_pb2.PrepareThresholdUnmaskRequest(
+                    worker_id=participant["worker_id"],
+                    task_id=int(task_id),
+                    epoch=int(epoch),
+                    shard_index=int(shard_index),
+                    protocol_version=THRESHOLD_UNMASK_PROTOCOL_VERSION,
+                    dh_public_key=participant["dh_public_key"],
+                    identity_public_key=participant["identity_public_key"],
+                    relay_public_key=participant["relay_public_key"],
+                    genesis_hash=bytes(genesis_hash),
+                    chain_round_id=setup_chain_round_id,
+                    attempt=setup_attempt,
+                    self_mask_commitment=participant["self_mask_commitment"],
+                )
+                if not _verify_threshold_chain_signature(
+                    chain_pubkey,
+                    _threshold_key_binding_digest(signed_setup),
+                    signature,
+                ):
+                    raise RuntimeError(
+                        "threshold participant key bundle has an invalid chain signature"
+                    )
+            elif self._production_mode:
+                raise RuntimeError(
+                    "threshold participant has no AccountId32 key binding"
+                )
+
+        if self._production_mode:
+            assignment_reader = getattr(
+                self._chain_client, "get_task_shard_workers", None
+            )
+            assigned = assignment_reader(int(task_id), int(shard_index))
+            if assigned is None:
+                raise RuntimeError(
+                    "finalized shard assignment is unavailable for threshold setup"
+                )
+            expected_accounts = {
+                _account_identity_bytes(account) for account in assigned
+            }
+            roster_accounts = {
+                bytes(participant["chain_pubkey"]) for participant in participants
+            }
+            if roster_accounts != expected_accounts:
+                raise RuntimeError(
+                    "aggregator threshold roster contradicts the finalized shard assignment"
+                )
+        participants_by_id = {
+            item["worker_id"]: item for item in participants
+        }
+        own = participants_by_id.get(worker_id)
+        if own is None:
+            raise RuntimeError("worker is missing from the frozen threshold roster")
+        if (
+            own["dh_public_key"] != bytes(mask_public)
+            or own["identity_public_key"] != bytes(identity_public)
+            or own["relay_public_key"] != bytes(relay.public_key)
+            or own["self_mask_commitment"] != self_mask_commitment
+        ):
+            raise RuntimeError(
+                "aggregator changed the worker's signed threshold key/seed commitment"
+            )
+        threshold = int(response.threshold)
+        if threshold < 2 or threshold > len(participants) - 1:
+            raise RuntimeError("aggregator returned an invalid threshold")
+        expected_cohort_hash = _threshold_cohort_hash(
+            task_id=int(task_id),
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+            chain_round_id=setup_chain_round_id,
+            attempt=setup_attempt,
+            genesis_hash=genesis_hash,
+            participants=participants,
+            threshold=threshold,
+        )
+        if not hmac.compare_digest(expected_cohort_hash, bytes(response.cohort_hash)):
+            raise RuntimeError("aggregator returned a forged threshold cohort hash")
+        expected_context_id = int.from_bytes(expected_cohort_hash[:8], "big") or int.from_bytes(
+            expected_cohort_hash[8:16], "big"
+        ) or 1
+        if int(response.context_id) != expected_context_id:
+            raise RuntimeError("aggregator returned a malformed threshold context id")
+        transport_context = UnmaskRoundContext(
+            protocol_version=THRESHOLD_UNMASK_PROTOCOL_VERSION,
+            genesis_hash=genesis_hash,
+            task_id=int(task_id),
+            epoch=int(epoch),
+            shard_id=int(shard_index),
+            chain_round=setup_chain_round_id,
+            attempt=setup_attempt,
+            cohort=tuple(item["worker_id"] for item in participants),
+        )
+        existing_round = self._threshold_rounds.get(cache_key)
+        if existing_round is not None and (
+            int(existing_round["context_id"]) != int(response.context_id)
+            or not hmac.compare_digest(
+                bytes(existing_round["cohort_hash"]), expected_cohort_hash
+            )
+            or int(existing_round["context"].chain_round) != setup_chain_round_id
+            or int(existing_round["context"].attempt) != setup_attempt
+        ):
+            raise ThresholdUnmaskStateError(
+                "threshold contribution is already bound to another unmask context"
+            )
+        if store is not None:
+            # This uniqueness guard is durable before any Shamir split or
+            # envelope persistence. A later leader/attempt cannot authorize an
+            # opposite secret class under a second context for this same
+            # committed contribution.
+            store.bind_contribution(
+                task_id=int(task_id),
+                epoch=int(epoch),
+                shard_id=int(shard_index),
+                context_id=int(response.context_id),
+                cohort_hash=expected_cohort_hash,
+                setup_chain_round_id=setup_chain_round_id,
+                setup_attempt=setup_attempt,
+            )
+        round_state: dict[str, Any] = {
+            "context": transport_context,
+            "context_id": int(response.context_id),
+            "cohort_hash": expected_cohort_hash,
+            "threshold": threshold,
+            "participants": participants,
+            "participants_by_id": participants_by_id,
+            "mask_private": mask_private_raw,
+            "mask_public": bytes(mask_public),
+            "identity_signing": bytes(identity_signing),
+            "identity_public": bytes(identity_public),
+            "relay": relay,
+            "self_seed": self_seed,
+            "received": {},
+            "barrier_ready": False,
+        }
+        self._threshold_rounds[cache_key] = round_state
+
+        if store is not None:
+            store.put_keys(
+                {
+                    f"round-epoch-{int(response.context_id)}": int(epoch).to_bytes(
+                        4, "big"
+                    ),
+                    f"round-contribution-{int(response.context_id)}": int(
+                        task_id
+                    ).to_bytes(8, "big")
+                    + int(epoch).to_bytes(4, "big")
+                    + int(shard_index).to_bytes(4, "big"),
+                    f"self-mask-seed-{int(response.context_id)}": self_seed,
+                }
+            )
+
+        holder_ids = [
+            item["holder_id"] for item in participants if item["worker_id"] != worker_id
+        ]
+        secret_material = (
+            (int(worker_pb2.PAIRWISE_DH_SK), SecretKind.PAIRWISE_MASK_KEY, mask_private_raw),
+            (int(worker_pb2.SELF_MASK_SEED), SecretKind.SELF_MASK_SEED, bytes(self_seed)),
+        )
+        stored_envelopes = store.load().envelopes if store is not None else {}
+        expected_envelope_ids = {
+            f"out-{int(response.context_id)}-{holder_worker_id}-{proto_kind}"
+            for proto_kind, _transport_kind, _secret in secret_material
+            for holder_worker_id in participants_by_id
+            if holder_worker_id != worker_id
+        }
+        retained_batch = {
+            entry_id: stored_envelopes[entry_id]
+            for entry_id in expected_envelope_ids
+            if entry_id in stored_envelopes
+        }
+        if retained_batch and set(retained_batch) != expected_envelope_ids:
+            # Pre-fix journals could contain a prefix from one random Shamir
+            # polynomial. Generating the missing suffix after restart would
+            # mix polynomials and make threshold reconstruction impossible.
+            raise ThresholdUnmaskStateError(
+                "persisted outgoing threshold envelope batch is incomplete"
+            )
+        if not retained_batch:
+            generated_batch: dict[str, Any] = {}
+            for proto_kind, transport_kind, secret in secret_material:
+                unsigned = _rust_privacy.shamir_split_key(
+                    secret, threshold, holder_ids
+                )
+                by_holder = {int(entry["holder_id"]): entry for entry in unsigned}
+                share_context = _threshold_share_context(
+                    round_state, worker_id, proto_kind
+                )
+                for holder_worker_id, holder in participants_by_id.items():
+                    if holder_worker_id == worker_id:
+                        continue
+                    share = bytes(by_holder[int(holder["holder_id"])]["share"])
+                    share_payload = _threshold_share_payload(
+                        round_state, holder_worker_id, share
+                    )
+                    signature = bytes(
+                        _rust_privacy.sign_key_share_v2(
+                            identity_signing, share_context, share_payload
+                        )
+                    )
+                    plaintext = share + signature
+                    envelope_entry_id = (
+                        f"out-{int(response.context_id)}-"
+                        f"{holder_worker_id}-{proto_kind}"
+                    )
+                    generated_batch[envelope_entry_id] = encrypt_share(
+                        plaintext,
+                        context=transport_context,
+                        plan_hash=expected_cohort_hash,
+                        dealer_id=worker_id,
+                        holder_id=holder_worker_id,
+                        holder_share_id=int(holder["holder_id"]),
+                        secret_kind=transport_kind,
+                        threshold=threshold,
+                        dealer_relay_private_key=relay.private_key,
+                        holder_relay_public_key=holder["relay_public_key"],
+                    )
+            if set(generated_batch) != expected_envelope_ids:
+                raise RuntimeError("generated threshold envelope batch is incomplete")
+            if store is not None:
+                # Both secret classes and every holder become durable in one
+                # state-file replacement before the first relay RPC.
+                store.put_envelopes(generated_batch)
+            retained_batch = generated_batch
+
+        uploads = []
+        for proto_kind, _transport_kind, _secret in secret_material:
+            for holder_worker_id, holder in participants_by_id.items():
+                if holder_worker_id == worker_id:
+                    continue
+                envelope_entry_id = (
+                    f"out-{int(response.context_id)}-{holder_worker_id}-{proto_kind}"
+                )
+                envelope = retained_batch[envelope_entry_id]
+                uploads.append(
+                    worker_pb2.EncryptedThresholdShare(
+                        dealer_worker_id=worker_id,
+                        holder_worker_id=holder_worker_id,
+                        holder_id=int(holder["holder_id"]),
+                        secret_kind=proto_kind,
+                        nonce=envelope.nonce,
+                        ciphertext=envelope.to_bytes(),
+                        envelope_hash=envelope_hash_bytes(envelope),
+                    )
+                )
+        round_state["uploads"] = uploads
+
+        acknowledged: set[bytes] = set()
+        sent_uploads = False
+        while True:
+            exchange_request = worker_pb2.ExchangeThresholdSharesRequest(
+                worker_id=worker_id,
+                task_id=int(task_id),
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+                protocol_version=THRESHOLD_UNMASK_PROTOCOL_VERSION,
+                context_id=int(response.context_id),
+                uploads=[] if sent_uploads else uploads,
+                fetch_pending=True,
+                persisted_envelope_hashes=sorted(acknowledged),
+            )
+            if callable(signer):
+                exchange_request.request_signature = bytes(
+                    signer(
+                        _threshold_exchange_digest(
+                            exchange_request, expected_cohort_hash
+                        )
+                    )
+                )
+            elif self._production_mode:
+                raise RuntimeError(
+                    "production threshold exchange requires a chain identity signer"
+                )
+            exchange = self._call_with_retry(
+                "exchange_threshold_shares",
+                lambda exchange_request=exchange_request: self._stub.ExchangeThresholdShares(
+                    exchange_request, **self._rpc_call_kwargs()
+                ),
+            )
+            sent_uploads = True
+            for relayed in exchange.shares_for_holder:
+                envelope = envelope_from_relay_bytes(
+                    bytes(relayed.ciphertext),
+                    expected_hash=bytes(relayed.envelope_hash),
+                    expected_nonce=bytes(relayed.nonce),
+                )
+                dealer_id = str(relayed.dealer_worker_id)
+                proto_kind = int(relayed.secret_kind)
+                transport_kind = (
+                    SecretKind.PAIRWISE_MASK_KEY
+                    if proto_kind == int(worker_pb2.PAIRWISE_DH_SK)
+                    else SecretKind.SELF_MASK_SEED
+                )
+                dealer = participants_by_id.get(dealer_id)
+                if dealer is None:
+                    raise RuntimeError("relay returned a dealer outside the cohort")
+                plaintext = decrypt_share(
+                    envelope,
+                    context=transport_context,
+                    plan_hash=expected_cohort_hash,
+                    expected_dealer_id=dealer_id,
+                    expected_holder_id=worker_id,
+                    expected_holder_share_id=int(own["holder_id"]),
+                    expected_secret_kind=transport_kind,
+                    expected_threshold=threshold,
+                    holder_relay_private_key=relay.private_key,
+                    dealer_relay_public_key=dealer["relay_public_key"],
+                )
+                if len(plaintext) != 96:
+                    raise RuntimeError("decrypted threshold share package is malformed")
+                share, signature = plaintext[:32], plaintext[32:]
+                share_context = _threshold_share_context(
+                    round_state, dealer_id, proto_kind
+                )
+                share_payload = _threshold_share_payload(
+                    round_state, worker_id, share
+                )
+                if not _rust_privacy.verify_key_share_v2(
+                    share_context, share_payload, signature
+                ):
+                    raise RuntimeError("dealer signature on relayed share is invalid")
+                entry_id = f"in-{int(response.context_id)}-{dealer_id}-{proto_kind}"
+                if store is not None:
+                    store.put_envelope(entry_id, envelope)
+                    store.put_received_share(entry_id, plaintext)
+                    store.record_ack(entry_id, bytes(relayed.envelope_hash))
+                round_state["received"][(dealer_id, proto_kind)] = {
+                    "share": share,
+                    "signature": signature,
+                    "envelope_hash": bytes(relayed.envelope_hash),
+                }
+                acknowledged.add(bytes(relayed.envelope_hash))
+            if exchange.barrier_ready:
+                expected_received = 2 * (len(participants) - 1)
+                if len(round_state["received"]) != expected_received:
+                    raise RuntimeError(
+                        "threshold barrier completed before this holder persisted its inbox"
+                    )
+                round_state["barrier_ready"] = True
+                return round_state
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timed out waiting for threshold share ACK barrier")
+            self._sleep(max(0.01, float(poll_interval)))
 
     def prepare_v2_payload(
         self,
@@ -336,7 +1318,29 @@ class AggregatorClient:
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
         self._cleanup_session_state(epoch)
-        private_key, public_key = self._ensure_dh_keypair(epoch)
+        threshold_state = None
+        if self._threshold_unmask_enabled:
+            threshold_state = self.prepare_threshold_unmask(
+                worker_id=worker_id,
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=shard_index,
+                timeout=timeout,
+                poll_interval=poll_interval,
+            )
+            private_bytes = bytes(threshold_state["mask_private"])
+            public_key = bytes(threshold_state["mask_public"])
+            expected_peer_keys = {
+                str(peer_id): bytes(participant["dh_public_key"])
+                for peer_id, participant in threshold_state[
+                    "participants_by_id"
+                ].items()
+                if str(peer_id) != worker_id
+            }
+        else:
+            private_key, public_key = self._ensure_dh_keypair(epoch, worker_id)
+            private_bytes = DHMaskingProtocol.raw_private_bytes(private_key)
+            expected_peer_keys = None
         total_chunks = max(1, -(-len(quantized_values) // int(chunk_size)))
         deadline = time.monotonic() + max(0.0, float(timeout))
         response = None
@@ -375,10 +1379,18 @@ class AggregatorClient:
         }
         if any(len(key) != 32 for key in peer_keys.values()):
             raise RuntimeError("aggregator returned a malformed peer DH key")
-        self._peer_public_keys_by_epoch[int(epoch)] = dict(peer_keys)
+        if expected_peer_keys is not None and peer_keys != expected_peer_keys:
+            raise RuntimeError(
+                "vector masking keys disagree with the frozen contribution context"
+            )
+        if threshold_state is None:
+            self._peer_public_keys_by_epoch[(worker_id, int(epoch))] = dict(peer_keys)
 
-        private_bytes = DHMaskingProtocol.raw_private_bytes(private_key)
-        secure_round_id = _secure_agg_round_id(task_id, epoch)
+        secure_round_id = (
+            int(threshold_state["context_id"])
+            if threshold_state is not None
+            else _secure_agg_round_id(task_id, epoch)
+        )
         masked = DHMaskingProtocol.mask_vector(
             [int(value) for value in quantized_values],
             worker_id,
@@ -387,6 +1399,25 @@ class AggregatorClient:
             peer_keys,
             secure_round_id,
         )
+        if threshold_state is not None:
+            offset = 0
+            for self_masks in iter_self_mask_stream_batches(
+                threshold_state["self_seed"],
+                context=threshold_state["context"],
+                worker_id=worker_id,
+                start_index=0,
+                count=len(masked),
+            ):
+                end = offset + len(self_masks)
+                masked[offset:end] = [
+                    reduce_centered(int(value) + int(self_mask))
+                    for value, self_mask in zip(
+                        masked[offset:end], self_masks, strict=True
+                    )
+                ]
+                offset = end
+            if offset != len(masked):
+                raise RuntimeError("self-mask stream ended before the vector")
         chunks = chunk_vector(masked, chunk_size=int(chunk_size))
         if len(chunks) != total_chunks:
             raise RuntimeError(
@@ -433,6 +1464,11 @@ class AggregatorClient:
             "stream_hashes": stream_hashes,
             "vector_length": len(quantized_values),
             "total_chunks": len(chunks),
+            "threshold_context_id": (
+                int(threshold_state["context_id"])
+                if threshold_state is not None
+                else 0
+            ),
         }
 
     def heartbeat(self, worker_id: str, epoch: int, current_step: int):
@@ -472,6 +1508,17 @@ class AggregatorClient:
         # Fail loudly if this value could overflow the secure-aggregation
         # transport group and silently corrupt the aggregate (rather than wrap).
         assert_weighted_norm_fits(weighted_norm)
+        commitment_message = _aggregator_commitment_for_submit(
+            worker_id=worker_id,
+            task_id=int(task_id),
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+            bundle=bundle,
+            num_samples=int(num_samples),
+            num_steps=int(num_steps),
+            model_hash=model_hash,
+            v2_update=v2_update,
+        )
         # MED-11: ``share_key`` snapshots the aggregator's peer-key set for the
         # epoch, and the snapshot can go stale mid-round — a peer that registers
         # its DH key after our snapshot is still in the aggregator's expected
@@ -482,12 +1529,41 @@ class AggregatorClient:
         for _attempt in range(3):
             unmask_commitments: dict[str, bytes] = {}
             if self._secure_agg_protocol == "dh":
-                # Refresh keys until the first accepted submission. After
-                # that the aggregator has frozen the cohort, so ShareKey
-                # only returns that set (Codex P1).
-                peer_keys = self.share_key(worker_id, epoch)
-                private_key, public_key = self._ensure_dh_keypair(epoch)
-                round_id = _secure_agg_round_id(task_id, epoch)
+                threshold_state = None
+                if self._threshold_unmask_enabled:
+                    threshold_state = self.prepare_threshold_unmask(
+                        worker_id=worker_id,
+                        task_id=task_id,
+                        epoch=epoch,
+                        shard_index=shard_index,
+                    )
+                    from cryptography.hazmat.primitives.asymmetric.x25519 import (
+                        X25519PrivateKey,
+                    )
+
+                    private_key = X25519PrivateKey.from_private_bytes(
+                        bytes(threshold_state["mask_private"])
+                    )
+                    public_key = bytes(threshold_state["mask_public"])
+                    peer_keys = {
+                        str(peer_id): bytes(participant["dh_public_key"])
+                        for peer_id, participant in threshold_state[
+                            "participants_by_id"
+                        ].items()
+                        if str(peer_id) != worker_id
+                    }
+                else:
+                    # Legacy dropout recovery refreshes epoch-scoped peer keys
+                    # until the first accepted submission.
+                    peer_keys = self.share_key(worker_id, epoch)
+                    private_key, public_key = self._ensure_dh_keypair(
+                        epoch, worker_id
+                    )
+                round_id = (
+                    int(threshold_state["context_id"])
+                    if threshold_state is not None
+                    else _secure_agg_round_id(task_id, epoch)
+                )
                 masked_norm = weighted_norm
                 openings: dict[str, bytes] = {}
                 for peer_id, peer_public_key in peer_keys.items():
@@ -499,25 +1575,36 @@ class AggregatorClient:
                         round_id,
                     )
                     masked_norm += contribution
-                    nonce = secrets.token_bytes(32)
-                    opening = DHMaskingProtocol.encode_unmask_share(contribution, nonce)
-                    openings[peer_id] = opening
-                    unmask_commitments[peer_id] = (
-                        DHMaskingProtocol.unmask_share_commitment(
-                            task_id=task_id,
-                            epoch=epoch,
-                            revealer_id=worker_id,
-                            dropped_peer_id=peer_id,
-                            revealer_public_key=public_key,
-                            dropped_peer_public_key=peer_public_key,
-                            contribution=contribution,
-                            nonce=nonce,
+                    if threshold_state is None:
+                        nonce = secrets.token_bytes(32)
+                        opening = DHMaskingProtocol.encode_unmask_share(
+                            contribution, nonce
                         )
-                    )
+                        openings[peer_id] = opening
+                        unmask_commitments[peer_id] = (
+                            DHMaskingProtocol.unmask_share_commitment(
+                                task_id=task_id,
+                                epoch=epoch,
+                                revealer_id=worker_id,
+                                dropped_peer_id=peer_id,
+                                revealer_public_key=public_key,
+                                dropped_peer_public_key=peer_public_key,
+                                contribution=contribution,
+                                nonce=nonce,
+                            )
+                        )
                 # Center the masked value into the signed output group so masks
                 # cancel modulo 2^k when the aggregator sums all submissions.
                 masked_norm = reduce_centered(masked_norm)
-                self._unmask_openings_by_round[(task_id, epoch)] = openings
+                if threshold_state is not None:
+                    masked_norm = apply_self_mask_scalar(
+                        masked_norm,
+                        threshold_state["self_seed"],
+                        context=threshold_state["context"],
+                        worker_id=worker_id,
+                    )
+                if threshold_state is None:
+                    self._unmask_openings_by_round[(task_id, epoch)] = openings
             else:
                 # Center into the same signed output group as the DH path so the
                 # value always fits the sint64 transport and the aggregator's
@@ -536,17 +1623,7 @@ class AggregatorClient:
                 epoch=epoch,
                 masked_norm=masked_norm,
                 num_samples=num_samples,
-                commitment=_bundle_to_proto_commitment(
-                    worker_id=worker_id,
-                    task_id=task_id,
-                    epoch=epoch,
-                    shard_index=shard_index,
-                    bundle=bundle,
-                    num_samples=num_samples,
-                    num_steps=num_steps,
-                    model_hash=model_hash,
-                    v2_update=v2_update,
-                ),
+                commitment=commitment_message,
                 unmask_commitments=unmask_commitments,
             )
             try:
@@ -672,6 +1749,192 @@ class AggregatorClient:
         except Exception:  # noqa: BLE001 - receipts must never fail a submit
             pass
 
+    def _persist_completion_receipt(
+        self,
+        response,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        payload_root: bytes,
+        masked_payload_hash: bytes,
+    ) -> None:
+        """Durably store an explicitly accepted protocol-6 completion receipt.
+
+        Unlike transport receipts, losing this reserved receipt can remove the
+        worker's objective proof that the full committed payload and opening
+        completed. Production therefore fails the round leg on any missing or
+        failed persistence so the same opening is replayed idempotently.
+        """
+        from .receipts import (
+            COMPLETION_RECEIPT_INDEX,
+            COMPLETION_RECEIPT_PROTOCOL_VERSION,
+            SCOPE_CHUNK,
+            Receipt,
+        )
+
+        signature = bytes(getattr(response, "receipt_signature", b"") or b"")
+        signer = bytes(getattr(response, "receipt_signer", b"") or b"")
+        if len(signature) != 64 or len(signer) != 32:
+            raise RuntimeError("aggregator returned a malformed completion receipt")
+        round_id = getattr(response, "receipt_round_id", None)
+        attempt = getattr(response, "receipt_attempt", None)
+        receipt_shard = getattr(response, "receipt_shard_index", None)
+        for name, value, maximum in (
+            ("round id", round_id, (1 << 32) - 1),
+            ("attempt", attempt, (1 << 32) - 1),
+            ("shard", receipt_shard, (1 << 16) - 1),
+        ):
+            if type(value) is not int or value < 0 or value > maximum:
+                raise RuntimeError(
+                    f"aggregator returned a malformed completion receipt {name}"
+                )
+        if receipt_shard != int(shard_index):
+            raise RuntimeError(
+                "aggregator completion receipt is bound to a different shard"
+            )
+        self._verify_production_completion_receipt(
+            response,
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            shard_index=shard_index,
+            payload_root=payload_root,
+            masked_payload_hash=masked_payload_hash,
+        )
+
+        receipt = Receipt(
+            worker_id=worker_id,
+            task_id=int(task_id),
+            epoch=int(epoch),
+            round_id=round_id,
+            attempt=attempt,
+            shard_index=int(shard_index),
+            scope=SCOPE_CHUNK,
+            index=COMPLETION_RECEIPT_INDEX,
+            payload_hash=bytes(masked_payload_hash).hex(),
+            payload_root=bytes(payload_root).hex(),
+            protocol_version=COMPLETION_RECEIPT_PROTOCOL_VERSION,
+            signature=signature.hex(),
+            signer=signer.hex(),
+        )
+        if self._receipt_store is None:
+            if getattr(self, "_production_mode", False):
+                raise RuntimeError(
+                    "production completion receipt persistence is not configured"
+                )
+            return
+        try:
+            self._receipt_store.append(receipt)
+        except Exception as exc:
+            raise RuntimeError(
+                "failed to durably persist the completion receipt; "
+                "the sketch opening must be replayed"
+            ) from exc
+
+    def _verify_production_completion_receipt(
+        self,
+        response,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        payload_root: bytes,
+        masked_payload_hash: bytes,
+    ) -> None:
+        """Verify completion authority against one atomic finalized snapshot."""
+        if not getattr(self, "_production_mode", False):
+            return
+        chain = getattr(self, "_chain_client", None)
+        authority_reader = getattr(chain, "get_finalized_receipt_authority", None)
+        worker_reader = getattr(chain, "proof_worker_bytes", None)
+        leader_reader = getattr(chain, "account_pubkey", None)
+        if not all(
+            callable(reader)
+            for reader in (
+                authority_reader,
+                worker_reader,
+                leader_reader,
+            )
+        ):
+            raise RuntimeError(
+                "production completion receipt authority is unavailable"
+            )
+        try:
+            response_round = int(response.receipt_round_id)
+            response_attempt = int(response.receipt_attempt)
+            authority = authority_reader(
+                int(task_id),
+                shard_index=int(shard_index),
+                round_id=response_round,
+            )
+            if not isinstance(authority, dict):
+                raise ValueError("completion receipt authority is unavailable")
+            authority_round = authority.get("round_id")
+            authority_attempt = authority.get("attempt")
+            authority_shard = authority.get("shard_index")
+            authority_epoch = authority.get("task_epoch")
+            authority_phase = authority.get("phase")
+            if (
+                type(authority_round) is not int
+                or authority_round != response_round
+                or type(authority_attempt) is not int
+                or authority_attempt != response_attempt
+                or type(authority_shard) is not int
+                or authority_shard != int(shard_index)
+                or type(authority_epoch) is not int
+                or authority_epoch != int(epoch)
+                or authority_phase
+                not in {
+                    "Open",
+                    "CommitClosed",
+                    "SeedFinalized",
+                    "OpeningsVerified",
+                    "AggregateProposed",
+                    "Attesting",
+                    "Finalized",
+                    "Settled",
+                }
+            ):
+                raise ValueError(
+                    "completion receipt authority is malformed, stale, or "
+                    "belongs to another task epoch"
+                )
+            leader = authority.get("leader")
+            if leader is None:
+                raise ValueError("finalized aggregation round has no leader")
+            leader_pubkey = bytes(leader_reader(leader))
+            worker_pubkey = bytes(worker_reader(worker_id))
+            if len(leader_pubkey) != 32 or len(worker_pubkey) != 32:
+                raise ValueError("finalized receipt identity is malformed")
+            signer = bytes(response.receipt_signer)
+            if not hmac.compare_digest(signer, leader_pubkey):
+                raise ValueError(
+                    "completion receipt signer is not the finalized round leader"
+                )
+            from .receipts import completion_receipt_digest
+
+            digest = completion_receipt_digest(
+                worker_pubkey,
+                int(task_id),
+                int(shard_index),
+                response_round,
+                response_attempt,
+                bytes(payload_root),
+                bytes(masked_payload_hash),
+            )
+            if not _verify_threshold_chain_signature(
+                leader_pubkey, digest, bytes(response.receipt_signature)
+            ):
+                raise ValueError("completion receipt signature is invalid")
+        except Exception as exc:
+            raise RuntimeError(
+                "completion receipt could not be verified against one atomic "
+                "GRANDPA-finalized authority snapshot"
+            ) from exc
+
     def _persist_chunk_receipts(
         self,
         response,
@@ -775,6 +2038,62 @@ class AggregatorClient:
             or vector_length != len(quantized_values)
         ):
             raise RuntimeError("prepared payload metadata is inconsistent")
+        if self._threshold_unmask_enabled:
+            threshold_state = self.prepare_threshold_unmask(
+                worker_id=worker_id,
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=shard_index,
+            )
+            if int(prepared_payload.get("threshold_context_id", 0)) != int(
+                threshold_state["context_id"]
+            ):
+                raise RuntimeError(
+                    "prepared payload belongs to another threshold contribution context"
+                )
+            prepare_response = self._call_with_retry(
+                "prepare_vector_upload",
+                lambda: self._stub.PrepareVectorUpload(
+                    worker_pb2.VectorPrepareRequest(
+                        worker_id=worker_id,
+                        task_id=int(task_id),
+                        epoch=int(epoch),
+                        shard_index=int(shard_index),
+                        dh_public_key=bytes(threshold_state["mask_public"]),
+                        vector_length=vector_length,
+                        total_chunks=len(chunks),
+                        protocol_version=protocol_version,
+                    ),
+                    **self._rpc_call_kwargs(),
+                ),
+            )
+            if not prepare_response.ready:
+                raise RuntimeError(
+                    "frozen contribution cohort is not ready after restart: "
+                    f"{prepare_response.message}"
+                )
+            if not hmac.compare_digest(
+                bytes(prepare_response.cohort_hash),
+                bytes(prepared_payload.get("cohort_hash", b"")),
+            ):
+                raise RuntimeError(
+                    "prepared payload cohort changed before replay"
+                )
+            expected_peer_keys = {
+                str(peer_id): bytes(participant["dh_public_key"])
+                for peer_id, participant in threshold_state[
+                    "participants_by_id"
+                ].items()
+                if str(peer_id) != worker_id
+            }
+            returned_peer_keys = {
+                str(peer_id): bytes(public_key)
+                for peer_id, public_key in prepare_response.peer_public_keys.items()
+            }
+            if returned_peer_keys != expected_peer_keys:
+                raise RuntimeError(
+                    "prepared payload peer keys changed before replay"
+                )
         if _env_flag("FLCHAIN_STREAMING"):
             return self._stream_v2_chunks(
                 worker_id=worker_id,
@@ -1007,7 +2326,7 @@ class AggregatorClient:
         if self._secure_agg_protocol != "dh":
             raise RuntimeError("vector dropout recovery requires the DH protocol")
         peer_keys = self.share_key(worker_id, epoch)
-        private_key, public_key = self._ensure_dh_keypair(epoch)
+        private_key, public_key = self._ensure_dh_keypair(epoch, worker_id)
         private_bytes = DHMaskingProtocol.raw_private_bytes(private_key)
         round_id = _secure_agg_round_id(task_id, epoch)
         responses: dict[str, Any] = {}
@@ -1115,6 +2434,8 @@ class AggregatorClient:
         task_id: int,
         epoch: int,
         opening,
+        payload_root: bytes | None = None,
+        masked_payload_hash: bytes | None = None,
     ):
         self._cleanup_session_state(epoch)
         request = worker_pb2.SketchOpeningRequest(
@@ -1130,19 +2451,80 @@ class AggregatorClient:
                 **self._rpc_call_kwargs(),
             ),
         )
-        self._persist_receipt(
-            response,
-            worker_id=worker_id,
-            task_id=task_id,
-            epoch=epoch,
-            scope=1,
-            index=0,
-            payload_hash=hashlib.sha256(
-                opening.SerializeToString(deterministic=True)
-                if hasattr(opening, "SerializeToString")
-                else bytes(opening)
-            ).digest(),
+        if getattr(response, "accepted", False) is not True:
+            raise RuntimeError("aggregator did not durably accept the sketch opening")
+        completion_receipt = bool(
+            getattr(response, "completion_receipt", False)
         )
+        response_protocol = int(
+            getattr(response, "receipt_protocol_version", 0) or 0
+        )
+        response_root = bytes(getattr(response, "payload_root", b"") or b"")
+        response_masked_hash = bytes(
+            getattr(response, "masked_payload_hash", b"") or b""
+        )
+        has_v6_binding = payload_root is not None or masked_payload_hash is not None
+        if (payload_root is None) != (masked_payload_hash is None):
+            raise RuntimeError(
+                "both prepared payload bindings are required for a completion receipt"
+            )
+        if completion_receipt:
+            from .receipts import COMPLETION_RECEIPT_PROTOCOL_VERSION
+
+            if payload_root is None or masked_payload_hash is None:
+                raise RuntimeError(
+                    "completion receipt cannot be verified without the prepared "
+                    "payload binding"
+                )
+            expected_root = bytes(payload_root)
+            expected_masked_hash = bytes(masked_payload_hash)
+            if len(expected_root) != 32 or len(expected_masked_hash) != 32:
+                raise RuntimeError("prepared completion receipt binding is malformed")
+            if (
+                response_protocol != COMPLETION_RECEIPT_PROTOCOL_VERSION
+                or len(response_root) != 32
+                or len(response_masked_hash) != 32
+                or not hmac.compare_digest(response_root, expected_root)
+                or not hmac.compare_digest(
+                    response_masked_hash, expected_masked_hash
+                )
+            ):
+                raise RuntimeError(
+                    "aggregator completion receipt is bound to a different "
+                    "protocol or masked payload"
+                )
+            self._persist_completion_receipt(
+                response,
+                worker_id=worker_id,
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=int(getattr(opening, "shard_index", 0)),
+                payload_root=expected_root,
+                masked_payload_hash=expected_masked_hash,
+            )
+        else:
+            if has_v6_binding:
+                raise RuntimeError(
+                    "aggregator did not return the required protocol-6 completion "
+                    "receipt; replay the exact sketch opening"
+                )
+            if response_protocol != 0 or response_root or response_masked_hash:
+                raise RuntimeError(
+                    "aggregator returned ambiguous completion receipt metadata"
+                )
+            self._persist_receipt(
+                response,
+                worker_id=worker_id,
+                task_id=task_id,
+                epoch=epoch,
+                scope=1,
+                index=0,
+                payload_hash=hashlib.sha256(
+                    opening.SerializeToString(deterministic=True)
+                    if hasattr(opening, "SerializeToString")
+                    else bytes(opening)
+                ).digest(),
+            )
         return response
 
     def get_round_sketch_seed(self, *, worker_id: str, task_id: int, epoch: int):
@@ -1283,6 +2665,176 @@ class AggregatorClient:
             ),
         )
 
+    def reveal_threshold_shares(
+        self,
+        *,
+        worker_id: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        timeout: float = 120.0,
+        poll_interval: float = 0.2,
+        on_wait: Any = None,
+    ):
+        """Reveal exactly the secret class authorized by the finalized plan."""
+
+        if not self._threshold_unmask_enabled:
+            raise RuntimeError("threshold unmasking is not enabled")
+        round_state = self.prepare_threshold_unmask(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            shard_index=shard_index,
+        )
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        plan = None
+        while True:
+            plan_request = worker_pb2.GetThresholdUnmaskPlanRequest(
+                worker_id=worker_id,
+                task_id=int(task_id),
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+                protocol_version=THRESHOLD_UNMASK_PROTOCOL_VERSION,
+                context_id=int(round_state["context_id"]),
+            )
+            plan = self._call_with_retry(
+                "get_threshold_unmask_plan",
+                lambda plan_request=plan_request: self._stub.GetThresholdUnmaskPlan(
+                    plan_request, **self._rpc_call_kwargs()
+                ),
+            )
+            if plan.ready and plan.immutable:
+                if int(plan.protocol_version) != THRESHOLD_UNMASK_PROTOCOL_VERSION:
+                    raise RuntimeError(
+                        "aggregator returned an unsupported threshold plan version"
+                    )
+                if self._threshold_plan_matches_finalized_chain(round_state, plan):
+                    break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "timed out waiting for immutable threshold unmask plan: "
+                    f"{plan.message}"
+                )
+            if on_wait is not None:
+                try:
+                    on_wait()
+                except Exception:  # noqa: BLE001 - retried on the next poll
+                    pass
+            self._sleep(max(0.01, float(poll_interval)))
+
+        survivors = {str(value) for value in plan.survivor_worker_ids}
+        dropped = {str(value) for value in plan.dropped_worker_ids}
+        cohort = set(round_state["participants_by_id"])
+        if survivors & dropped or survivors | dropped != cohort:
+            raise RuntimeError("threshold plan does not partition the frozen cohort")
+        if worker_id not in survivors:
+            raise RuntimeError("only finalized survivors may reveal threshold material")
+        if len(bytes(plan.plan_hash)) != 32:
+            raise RuntimeError("threshold plan hash is malformed")
+        round_state["plan_hash"] = bytes(plan.plan_hash)
+        round_state["survivors"] = survivors
+        round_state["dropped"] = dropped
+
+        store = self._threshold_store(worker_id)
+        reveal_entry_id = f"reveal-{int(round_state['context_id'])}"
+        if store is not None:
+            journaled = store.load().reveal_journal.get(reveal_entry_id)
+            if journaled is not None:
+                try:
+                    request = worker_pb2.RevealThresholdSharesRequest.FromString(
+                        bytes(journaled)
+                    )
+                except Exception as exc:
+                    raise ThresholdUnmaskStateError(
+                        "persisted threshold reveal request is malformed"
+                    ) from exc
+                if (
+                    request.worker_id != worker_id
+                    or int(request.task_id) != int(task_id)
+                    or int(request.epoch) != int(epoch)
+                    or int(request.shard_index) != int(shard_index)
+                    or int(request.protocol_version)
+                    != THRESHOLD_UNMASK_PROTOCOL_VERSION
+                    or int(request.context_id) != int(round_state["context_id"])
+                    or not hmac.compare_digest(
+                        bytes(request.plan_hash), bytes(plan.plan_hash)
+                    )
+                ):
+                    raise ThresholdUnmaskStateError(
+                        "persisted threshold reveal request conflicts with the finalized plan"
+                    )
+                return self._call_with_retry(
+                    "reveal_threshold_shares",
+                    lambda request=request: self._stub.RevealThresholdShares(
+                        request, **self._rpc_call_kwargs()
+                    ),
+                )
+
+        own = round_state["participants_by_id"][worker_id]
+        reveals = [
+            worker_pb2.ThresholdShareReveal(
+                dealer_worker_id=worker_id,
+                holder_worker_id=worker_id,
+                holder_id=int(own["holder_id"]),
+                secret_kind=int(worker_pb2.SELF_MASK_SEED),
+                direct_self_seed=bytes(round_state["self_seed"]),
+            )
+        ]
+        for (dealer_id, proto_kind), package in sorted(
+            round_state["received"].items()
+        ):
+            authorized_kind = (
+                int(worker_pb2.PAIRWISE_DH_SK)
+                if dealer_id in dropped
+                else int(worker_pb2.SELF_MASK_SEED)
+            )
+            if int(proto_kind) != authorized_kind:
+                continue
+            reveals.append(
+                worker_pb2.ThresholdShareReveal(
+                    dealer_worker_id=dealer_id,
+                    holder_worker_id=worker_id,
+                    holder_id=int(own["holder_id"]),
+                    secret_kind=int(proto_kind),
+                    share=bytes(package["share"]),
+                    dealer_signature=bytes(package["signature"]),
+                    envelope_hash=bytes(package["envelope_hash"]),
+                )
+            )
+        signer = getattr(self._chain_client, "sign_audit_reveal", None)
+        for reveal in reveals:
+            if callable(signer):
+                reveal.holder_signature = bytes(
+                    signer(
+                        _threshold_reveal_digest(
+                            context_id=int(round_state["context_id"]),
+                            plan_hash=bytes(plan.plan_hash),
+                            reveal=reveal,
+                        )
+                    )
+                )
+        request = worker_pb2.RevealThresholdSharesRequest(
+            worker_id=worker_id,
+            task_id=int(task_id),
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+            protocol_version=THRESHOLD_UNMASK_PROTOCOL_VERSION,
+            context_id=int(round_state["context_id"]),
+            plan_hash=bytes(plan.plan_hash),
+            reveals=reveals,
+        )
+        if store is not None:
+            store.record_reveal(
+                reveal_entry_id,
+                request.SerializeToString(deterministic=True),
+            )
+        return self._call_with_retry(
+            "reveal_threshold_shares",
+            lambda: self._stub.RevealThresholdShares(
+                request, **self._rpc_call_kwargs()
+            ),
+        )
+
     def close(self) -> None:
         self._channel.close()
 
@@ -1326,22 +2878,110 @@ class AggregatorClient:
         return kwargs
 
     def _cleanup_session_state(self, current_epoch: int) -> None:
+        if self._threshold_unmask_enabled:
+            self._prune_settled_threshold_state()
+            return
         cutoff = current_epoch - self._session_retention_epochs
         if cutoff < 0:
             return
 
-        for epoch in [epoch for epoch in self._dh_keypairs_by_epoch if epoch <= cutoff]:
-            self._dh_keypairs_by_epoch.pop(epoch, None)
-        for epoch in [
-            epoch for epoch in self._peer_public_keys_by_epoch if epoch <= cutoff
+        for store in self._threshold_stores.values():
+            store.prune_rounds_through_epoch(cutoff)
+
+        for key in [
+            key for key in self._dh_keypairs_by_epoch if key[1] <= cutoff
         ]:
-            self._peer_public_keys_by_epoch.pop(epoch, None)
+            self._dh_keypairs_by_epoch.pop(key, None)
+        for key in [
+            key for key in self._peer_public_keys_by_epoch if key[1] <= cutoff
+        ]:
+            self._peer_public_keys_by_epoch.pop(key, None)
         for round_key in [
             round_key
             for round_key in self._unmask_openings_by_round
             if round_key[1] <= cutoff
         ]:
             self._unmask_openings_by_round.pop(round_key, None)
+        for round_key in [
+            round_key
+            for round_key in self._threshold_rounds
+            if round_key[2] <= cutoff
+        ]:
+            self._threshold_rounds.pop(round_key, None)
+        for context_key in [
+            context_key
+            for context_key in self._threshold_mask_keys
+            if context_key[2] <= cutoff
+        ]:
+            self._threshold_mask_keys.pop(context_key, None)
+        for context_key in [
+            context_key
+            for context_key in self._threshold_relay_keys
+            if context_key[2] <= cutoff
+        ]:
+            self._threshold_relay_keys.pop(context_key, None)
+
+    def _prune_settled_threshold_state(self) -> None:
+        """Retire secrets only from a positive finalized settlement result."""
+
+        resolver = getattr(self._chain_client, "is_task_epoch_settled", None)
+        if not callable(resolver) or not self._threshold_stores:
+            return
+        contributions_by_store: dict[
+            str, tuple[ThresholdUnmaskStateStore, set[tuple[int, int, int]]]
+        ] = {}
+        all_contributions: set[tuple[int, int, int]] = set()
+        for worker_id, store in self._threshold_stores.items():
+            contributions = store.contribution_contexts()
+            contributions_by_store[worker_id] = (store, contributions)
+            all_contributions.update(contributions)
+
+        settled_task_epochs: set[tuple[int, int]] = set()
+        for task_id, epoch in sorted(
+            {(task_id, epoch) for task_id, epoch, _shard in all_contributions}
+        ):
+            try:
+                if resolver(int(task_id), int(epoch)) is True:
+                    settled_task_epochs.add((int(task_id), int(epoch)))
+            except Exception:  # noqa: BLE001 - unknown/error always retains secrets
+                continue
+        if not settled_task_epochs:
+            return
+
+        settled_contributions = {
+            contribution
+            for contribution in all_contributions
+            if (int(contribution[0]), int(contribution[1])) in settled_task_epochs
+        }
+        for _worker_id, (store, contributions) in contributions_by_store.items():
+            store.prune_contributions(contributions & settled_contributions)
+
+        for cache in (
+            self._threshold_rounds,
+            self._threshold_mask_keys,
+            self._threshold_relay_keys,
+        ):
+            for cache_key in list(cache):
+                contribution = (
+                    int(cache_key[1]),
+                    int(cache_key[2]),
+                    int(cache_key[3]),
+                )
+                if contribution in settled_contributions:
+                    cache.pop(cache_key, None)
+
+    def prune_settled_completion_receipts(self) -> int:
+        """Retire completion evidence only after finalized task settlement.
+
+        The chain reader is intentionally passed through to ``ReceiptStore``:
+        that store caches exact task/epoch answers for one atomic pruning pass
+        and treats every non-``True`` value or reader error as unknown/retain.
+        """
+        store = self._receipt_store
+        resolver = getattr(self._chain_client, "is_task_epoch_settled", None)
+        if store is None or not callable(resolver):
+            return 0
+        return int(store.prune_settled_completion_receipts(resolver))
 
 
 class FLWorker:
@@ -1470,8 +3110,6 @@ class FLWorker:
                 "durable FLCHAIN_PREPARED_PAYLOAD_DIR is required in production"
             )
         if payload_dir:
-            from .prepared_payload import PreparedPayloadStore
-
             self._prepared_payload_store = PreparedPayloadStore(payload_dir)
         else:
             self._prepared_payload_store = None
@@ -1504,6 +3142,393 @@ class FLWorker:
             prepared_payload=prepared,
         )
         v2_update["prepared_payload_path"] = path
+
+    def _seal_prepared_v2_replay(
+        self,
+        v2_update: dict[str, Any],
+        *,
+        epoch: int,
+        shard_index: int,
+        bundle: CommitmentBundle,
+        num_samples: int,
+        num_steps: int,
+        loss: float,
+    ) -> None:
+        """Fsync the exact daemon replay result before chain submission."""
+
+        store = self._prepared_payload_store
+        if store is None:
+            if self._deployment_mode == "production":
+                raise RuntimeError("production prepared payload store is unavailable")
+            return
+        path = v2_update.get("prepared_payload_path")
+        prepared = v2_update.get("prepared_payload")
+        if not isinstance(path, str) or not isinstance(prepared, dict):
+            raise ValueError("V2 update was not durably prepared before replay seal")
+        if flchain_pb2 is None:
+            raise RuntimeError("protobuf support is required to seal V2 replay state")
+        commitment = _bundle_to_proto_commitment(
+            worker_id=self.config.worker.worker_id,
+            task_id=int(self.config.chain.task_id),
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+            bundle=bundle,
+            num_samples=int(num_samples),
+            num_steps=int(num_steps),
+            model_hash=self.config.chain.model_hash,
+            v2_update=v2_update,
+        )
+        serialized = commitment.SerializeToString(deterministic=True)
+        store.seal_replay(
+            path,
+            worker_id=self.config.worker.worker_id,
+            task_id=int(self.config.chain.task_id),
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+            threshold_context_id=int(prepared.get("threshold_context_id", 0)),
+            commitment_proto=serialized,
+            num_samples=int(num_samples),
+            num_steps=int(num_steps),
+            quantized_norm=int(bundle.quantized_norm),
+            loss=float(loss),
+            model_hash=self.config.chain.model_hash,
+            sketch_seed=bytes(v2_update["sketch_seed"]),
+        )
+        # Keep this exact protobuf in the in-process retry too. The recovered
+        # path uses the same field, so normal retries and daemon restarts drive
+        # byte-identical aggregator commitments.
+        v2_update["replay_commitment_proto"] = serialized
+
+    def _transition_prepared_v2_replay(
+        self,
+        v2_update: dict[str, Any] | None,
+        state: str,
+        *,
+        submission_index: int | str | None = None,
+        delivered_round_id: int | None = None,
+        delivered_attempt: int | None = None,
+    ) -> None:
+        if v2_update is None or self._prepared_payload_store is None:
+            return
+        path = v2_update.get("prepared_payload_path")
+        if not isinstance(path, str):
+            if self._deployment_mode == "production":
+                raise RuntimeError("production V2 replay state has no durable path")
+            return
+        self._prepared_payload_store.transition_replay(
+            path,
+            state,
+            submission_index=submission_index,
+            delivered_round_id=delivered_round_id,
+            delivered_attempt=delivered_attempt,
+        )
+
+    def _current_prepared_v2_receipt_authority(
+        self, *, epoch: int, shard_index: int
+    ) -> dict[str, Any]:
+        """Return one strict same-head authority for delivery rollover checks."""
+
+        reader = getattr(self.chain_client, "get_finalized_receipt_authority", None)
+        if not callable(reader):
+            raise PreparedPayloadRecoveryError(
+                "chain client lacks the atomic finalized receipt authority reader"
+            )
+        try:
+            authority = reader(
+                int(self.config.chain.task_id), shard_index=int(shard_index)
+            )
+        except Exception as exc:
+            raise PreparedPayloadRecoveryError(
+                "could not resolve the current finalized receipt authority"
+            ) from exc
+        if not isinstance(authority, dict):
+            raise PreparedPayloadRecoveryError(
+                "current finalized receipt authority is unavailable"
+            )
+        round_id = authority.get("round_id")
+        attempt = authority.get("attempt")
+        authority_shard = authority.get("shard_index")
+        task_epoch = authority.get("task_epoch")
+        phase = authority.get("phase")
+        if (
+            type(round_id) is not int
+            or not 0 <= round_id < 2**32
+            or type(attempt) is not int
+            or not 0 <= attempt < 2**32
+            or type(authority_shard) is not int
+            or authority_shard != int(shard_index)
+            or type(task_epoch) is not int
+            or task_epoch != int(epoch)
+            or authority.get("leader") is None
+            or phase
+            not in {
+                "Open",
+                "CommitClosed",
+                "SeedFinalized",
+                "OpeningsVerified",
+                "AggregateProposed",
+                "Attesting",
+                "Finalized",
+                "Settled",
+            }
+        ):
+            raise PreparedPayloadRecoveryError(
+                "current finalized receipt authority is malformed or stale"
+            )
+        return authority
+
+    def recover_prepared_v2_round(
+        self,
+        *,
+        epoch: int,
+        shard_index: int,
+    ) -> WorkerResult | None:
+        """Recover one finalized, still-unsettled V2 contribution.
+
+        Recovery is intentionally stricter than an in-process retry. It reads
+        the exact finalized chain commitment and current shard assignment
+        before rebuilding a ``WorkerResult``. Missing, malformed or ambiguous
+        state raises ``PreparedPayloadRecoveryError`` so the daemon parks; it
+        never treats unknown state as permission to retrain or upload.
+        """
+
+        store = self._prepared_payload_store
+        if store is None:
+            return None
+        try:
+            loaded = store.load_replay(
+                worker_id=self.config.worker.worker_id,
+                task_id=int(self.config.chain.task_id),
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+            )
+        except PreparedPayloadRecoveryError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - durable ambiguity parks
+            raise PreparedPayloadRecoveryError(
+                "could not read durable prepared V2 replay state"
+            ) from exc
+        if loaded is None:
+            return None
+        replay = loaded["replay"]
+        delivery_rollover: dict[str, Any] | None = None
+        if replay["state"] == "delivered":
+            authority = self._current_prepared_v2_receipt_authority(
+                epoch=int(epoch), shard_index=int(shard_index)
+            )
+            delivered_round = replay.get("delivered_round_id")
+            delivered_attempt = replay.get("delivered_attempt")
+            if (
+                type(delivered_round) is int
+                and type(delivered_attempt) is int
+                and delivered_round == authority["round_id"]
+                and delivered_attempt == authority["attempt"]
+            ):
+                # Production completion is marked only after a finalized
+                # threshold plan, which requires the worker's RoundOpening to
+                # be finalized already. Exact-attempt completion therefore has
+                # no chain opening left to restore and remains idempotent.
+                return None
+            # A timeout/leader rollover keeps the contribution commitment and
+            # privacy charge fixed while opening a new receipt authority. The
+            # immutable payload must therefore replay even though the prior
+            # attempt reached its local delivered marker. Legacy unscoped
+            # delivered journals take this conservative replay path once.
+            delivery_rollover = {
+                "round_id": int(authority["round_id"]),
+                "attempt": int(authority["attempt"]),
+                "leader": authority["leader"],
+            }
+        if flchain_pb2 is None:
+            raise PreparedPayloadRecoveryError(
+                "protobuf support is unavailable for prepared V2 recovery"
+            )
+        commitment = flchain_pb2.GradientCommitment()
+        try:
+            commitment.ParseFromString(bytes(replay["commitment_proto"]))
+            _validate_replay_commitment(
+                commitment,
+                worker_id=self.config.worker.worker_id,
+                task_id=int(self.config.chain.task_id),
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+                loaded=loaded,
+            )
+        except Exception as exc:  # noqa: BLE001 - malformed protobuf parks
+            raise PreparedPayloadRecoveryError(
+                "prepared V2 commitment envelope is malformed or inconsistent"
+            ) from exc
+
+        identity_reader = getattr(self.chain_client, "proof_worker_bytes", None)
+        receipt_reader = getattr(self.chain_client, "get_vector_commitment", None)
+        if not callable(identity_reader) or not callable(receipt_reader):
+            raise PreparedPayloadRecoveryError(
+                "chain client lacks the finalized V2 commitment receipt reader"
+            )
+        try:
+            worker_identity = bytes(identity_reader(self.config.worker.worker_id))
+            chain_record = receipt_reader(
+                int(self.config.chain.task_id),
+                worker_identity,
+                int(epoch),
+                int(shard_index),
+            )
+        except Exception as exc:  # noqa: BLE001 - infrastructure is unknown
+            raise PreparedPayloadRecoveryError(
+                "could not verify the prepared V2 commitment at a finalized head"
+            ) from exc
+        if chain_record is None:
+            raise PreparedPayloadRecoveryError(
+                "prepared V2 state has no matching finalized chain commitment"
+            )
+        try:
+            _validate_recovered_chain_commitment(chain_record, commitment, loaded)
+        except Exception as exc:  # noqa: BLE001 - mismatch is never replayable
+            raise PreparedPayloadRecoveryError(
+                "finalized chain commitment does not match prepared replay bytes"
+            ) from exc
+
+        context_id = int(replay["threshold_context_id"])
+        if context_id:
+            assignment_reader = getattr(
+                self.chain_client, "get_task_shard_workers", None
+            )
+            if not callable(assignment_reader):
+                raise PreparedPayloadRecoveryError(
+                    "chain client lacks the finalized shard-assignment reader"
+                )
+            try:
+                assigned = assignment_reader(
+                    int(self.config.chain.task_id), int(shard_index)
+                )
+                if assigned is None:
+                    raise ValueError("finalized shard assignment is unavailable")
+                normalized = {_account_identity_bytes(item) for item in assigned}
+            except Exception as exc:  # noqa: BLE001 - unknown assignment parks
+                raise PreparedPayloadRecoveryError(
+                    "could not verify the current finalized shard assignment"
+                ) from exc
+            if worker_identity not in normalized:
+                raise PreparedPayloadRecoveryError(
+                    "prepared contribution worker is no longer in its shard assignment"
+                )
+
+        # Finalized receipt authority resolves a crash that happened before
+        # either local lifecycle transition reached disk. Advance only after
+        # every current receipt/assignment check above has succeeded, one step
+        # at a time so the journal's monotone transition checks remain useful.
+        replay_state = str(replay["state"])
+        if replay_state == "prepared":
+            store.transition_replay(str(loaded["prepared_payload_path"]), "submitting")
+            replay_state = "submitting"
+        if replay_state == "submitting":
+            store.transition_replay(
+                str(loaded["prepared_payload_path"]),
+                "committed",
+                submission_index=replay.get(
+                    "submission_index", "recovered-finalized"
+                ),
+            )
+            replay_state = "committed"
+        replay["state"] = replay_state
+
+        try:
+            bundle = _bundle_from_proto_commitment(commitment)
+            prepared_payload = {
+                "protocol_version": int(loaded["protocol_version"]),
+                "cohort_hash": bytes(loaded["cohort_hash"]),
+                "payload_root": bytes(loaded["payload_root"]),
+                "masked_payload_hash": bytes(loaded["masked_payload_hash"]),
+                "chunks": tuple(bytes(chunk) for chunk in loaded["chunks"]),
+                "payload_hashes": tuple(
+                    bytes(digest) for digest in loaded["payload_hashes"]
+                ),
+                "payload_proofs": tuple(
+                    tuple(bytes(digest) for digest in proof)
+                    for proof in loaded["payload_proofs"]
+                ),
+                "stream_hashes": {
+                    str(peer): bytes(digest)
+                    for peer, digest in loaded["stream_hashes"].items()
+                },
+                "vector_length": int(loaded["vector_length"]),
+                "total_chunks": int(loaded["total_chunks"]),
+                "threshold_context_id": context_id,
+            }
+            v2_update = _build_v2_update_metadata(
+                worker_id=self.config.worker.worker_id,
+                task_id=int(self.config.chain.task_id),
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+                quantized_values=[int(value) for value in loaded["quantized_values"]],
+                params_id=bytes(commitment.params_id),
+                salts=[bytes(salt) for salt in loaded["salts"]],
+                sketch_seed=bytes(replay["sketch_seed"]),
+                sketch_dim=int(self.config.verification.sketch_dim),
+                prepared_payload=prepared_payload,
+            )
+        except Exception as exc:  # noqa: BLE001 - reconstruction must be exact
+            raise PreparedPayloadRecoveryError(
+                "prepared V2 replay result could not be reconstructed exactly"
+            ) from exc
+        v2_update["prepared_payload_path"] = str(loaded["prepared_payload_path"])
+        v2_update["replay_commitment_proto"] = bytes(replay["commitment_proto"])
+        if delivery_rollover is not None:
+            v2_update["replay_delivery_rollover"] = delivery_rollover
+        return WorkerResult(
+            submission_index=str(
+                replay.get("submission_index", "recovered-finalized")
+            ),
+            bundle=bundle,
+            quantized_norm=int(replay["quantized_norm"]),
+            epoch=int(epoch),
+            num_samples=int(replay["num_samples"]),
+            num_steps=int(replay["num_steps"]),
+            loss=float(replay["loss"]),
+            v2_update=v2_update,
+        )
+
+    def mark_prepared_v2_delivered(
+        self, result: WorkerResult, *, round_id: int, attempt: int
+    ) -> None:
+        """Bind delivery to the exact receipt authority that accepted it."""
+
+        self._transition_prepared_v2_replay(
+            result.v2_update,
+            "delivered",
+            submission_index=result.submission_index,
+            delivered_round_id=round_id,
+            delivered_attempt=attempt,
+        )
+
+    def prune_settled_prepared_payloads(self) -> int:
+        """Delete private vectors only after positive finalized settlement."""
+
+        store = self._prepared_payload_store
+        resolver = getattr(self.chain_client, "is_task_epoch_settled", None)
+        if store is None or not callable(resolver):
+            return 0
+        contexts = store.contribution_contexts()
+        settled_task_epochs: set[tuple[int, int]] = set()
+        for task_id, epoch in sorted(
+            {(task_id, epoch) for task_id, epoch, _shard in contexts}
+        ):
+            try:
+                result = resolver(int(task_id), int(epoch))
+            except Exception:  # noqa: BLE001 - unknown retains private payload
+                continue
+            if result is True:
+                settled_task_epochs.add((int(task_id), int(epoch)))
+        if not settled_task_epochs:
+            return 0
+        return store.prune_contributions(
+            {
+                contribution
+                for contribution in contexts
+                if (int(contribution[0]), int(contribution[1]))
+                in settled_task_epochs
+            }
+        )
 
     def enable_pott(self, shard_index: int, *, state_dir: str | None = None) -> Any:
         """Turn on Proof of Training Transcript for this worker.
@@ -2541,6 +4566,20 @@ class FLWorker:
             "transcript_meta": transcript_meta,
             **(v2_update.get("commitment_metadata", {}) if v2_update else {}),
         }
+        if v2_update is not None:
+            # Seal the complete aggregator-side result while every byte is
+            # still local. A crash after entering submit_commitment can then
+            # recover this exact proof/vector instead of parking forever with
+            # only chunks and no CommitmentBundle.
+            self._seal_prepared_v2_replay(
+                v2_update,
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+                bundle=bundle,
+                num_samples=int(num_samples),
+                num_steps=int(effective_num_steps),
+                loss=float(loss),
+            )
         # The VRF is signed over the predicted inclusion block's context; if the
         # extrinsic slips to a later block the chain rejects it with
         # VrfProofInvalid. Re-sign against the new head and retry rather than
@@ -2560,12 +4599,18 @@ class FLWorker:
             # The fsynced state transition is the write-ahead submission intent.
             # After this point a lost response is ambiguous even if a later
             # storage query currently returns false.
+            self._transition_prepared_v2_replay(v2_update, "submitting")
             self._set_audit_submission_state(reveal_key, SUBMISSION_SUBMITTING)
             try:
                 submission_index = self.chain_client.submit_commitment(
                     self.config.chain.task_id, payload
                 )
                 self._set_audit_submission_state(reveal_key, SUBMISSION_CONFIRMED)
+                self._transition_prepared_v2_replay(
+                    v2_update,
+                    "committed",
+                    submission_index=submission_index,
+                )
                 last_error = None
                 break
             except ConnectionError as exc:
@@ -3061,6 +5106,266 @@ def _sign_vrf(
     }
 
 
+def _proto_integer(value: bytes) -> int:
+    raw = bytes(value)
+    return _bytes_to_int(raw) if raw else 0
+
+
+def _square_proof_from_proto(proof: Any) -> dict[str, int]:
+    return {
+        "root_commitment": _proto_integer(proof.root_commitment),
+        "t_root": _proto_integer(proof.t_root),
+        "t_consistency": _proto_integer(proof.t_consistency),
+        "z_w": _proto_integer(proof.z_w),
+        "z_r": _proto_integer(proof.z_r),
+    }
+
+
+def _auxiliary_from_proto(commitment: Any) -> dict[str, Any]:
+    return {
+        "value": _proto_integer(commitment.value),
+        "invert_blinding": bool(commitment.invert_blinding),
+        "square_proof": _square_proof_from_proto(commitment.square_proof),
+    }
+
+
+def _mod_proof_from_proto(proof: Any) -> ModProof:
+    return ModProof(
+        claimed_value=int(proof.claimed_value),
+        shard_prime=int(proof.shard_prime),
+        shard_residue=int(proof.shard_residue),
+        commitment_t=_proto_integer(proof.commitment_t),
+        response_zk=_proto_integer(proof.response_zk),
+        response_zr=_proto_integer(proof.response_zr),
+    )
+
+
+def _bundle_from_proto_commitment(commitment: Any) -> CommitmentBundle:
+    """Rebuild the transport-relevant bundle from its exact protobuf.
+
+    Randomness and the Rust-only convenience ``vss_bundle`` are intentionally
+    absent from the public wire commitment and are not needed for an
+    aggregator replay. Every proof element that the aggregator verifies is
+    retained in the protobuf and reconstructed here.
+    """
+
+    quantized_norm = int(commitment.gradient_norm_quantized)
+    range_kind = commitment.range_proof.WhichOneof("proof")
+    if range_kind == "legacy":
+        proof = commitment.range_proof.legacy
+        range_proof: RangeProof | dict[str, Any] = RangeProof(
+            claimed_value=int(proof.claimed_value),
+            commitment_t=_proto_integer(proof.commitment_t),
+            response_z=_proto_integer(proof.response_z),
+        )
+    elif range_kind == "boudot":
+        proof = commitment.range_proof.boudot
+        range_proof = {
+            "claimed_value": int(proof.claimed_value),
+            "lower": [_auxiliary_from_proto(item) for item in proof.lower],
+            "upper": [_auxiliary_from_proto(item) for item in proof.upper],
+        }
+    else:
+        raise ValueError("commitment range proof is missing")
+    public_mod = (
+        _mod_proof_from_proto(commitment.public_mod_proof)
+        if commitment.HasField("public_mod_proof")
+        else None
+    )
+    if not commitment.HasField("mod_proof"):
+        raise ValueError("commitment mod proof is missing")
+    context = ProofContext(
+        task_id=int(commitment.task_id),
+        epoch=int(commitment.epoch),
+        shard_index=int(commitment.shard_index),
+        worker=bytes(commitment.proof_worker),
+        model_hash=_model_hash_bytes(commitment.model_hash),
+    )
+    return CommitmentBundle(
+        quantized_norm=quantized_norm,
+        commitment=_proto_integer(commitment.gradient_commitment.value),
+        randomness=0,
+        range_proof=range_proof,
+        public_mod_proof=public_mod,
+        mod_proof=_mod_proof_from_proto(commitment.mod_proof),
+        dp_noise_commitment=bytes(commitment.dp_noise_commitment).hex(),
+        shard_index=int(commitment.shard_index),
+        dp_sigma_quantized=int(commitment.dp_sigma_quantized),
+        backend="recovered-protobuf",
+        proof_context=context,
+    )
+
+
+def _validate_replay_commitment(
+    commitment: Any,
+    *,
+    worker_id: str,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    loaded: dict[str, Any],
+) -> None:
+    replay = loaded["replay"]
+    if (
+        str(commitment.worker_id) != str(worker_id)
+        or int(commitment.task_id) != int(task_id)
+        or int(commitment.epoch) != int(epoch)
+        or int(commitment.shard_index) != int(shard_index)
+        or int(commitment.num_samples) != int(replay["num_samples"])
+        or int(commitment.num_steps) != int(replay["num_steps"])
+        or int(commitment.gradient_norm_quantized)
+        != int(replay["quantized_norm"])
+        or str(commitment.model_hash) != str(replay["model_hash"])
+        or int(commitment.verification_profile)
+        != int(flchain_pb2.VERIFICATION_PROFILE_V2_SKETCH)
+        or int(commitment.protocol_version) != PAYLOAD_PROTOCOL_VERSION
+        or bytes(commitment.update_root) != bytes(loaded["update_root"])
+        or bytes(commitment.masked_payload_hash)
+        != bytes(loaded["masked_payload_hash"])
+        or bytes(commitment.vector_meta.payload_root)
+        != bytes(loaded["payload_root"])
+        or int(commitment.vector_meta.vector_len) != int(loaded["vector_length"])
+        or int(commitment.vector_meta.chunk_count) != int(loaded["total_chunks"])
+        or len(bytes(commitment.params_id)) != 32
+        or not bytes(commitment.proof_worker)
+    ):
+        raise ValueError("replay commitment does not match its durable round context")
+    bundle = _bundle_from_proto_commitment(commitment)
+    if int(bundle.quantized_norm) != int(replay["quantized_norm"]):
+        raise ValueError("recovered commitment bundle norm is inconsistent")
+
+
+def _chain_field_bytes(value: Any) -> bytes:
+    if isinstance(value, dict):
+        if "value" not in value:
+            raise ValueError("chain byte field mapping has no value")
+        value = value["value"]
+    if isinstance(value, str):
+        return bytes.fromhex(value.removeprefix("0x"))
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, (list, tuple)):
+        return bytes(int(item) for item in value)
+    raise TypeError("unsupported chain byte field")
+
+
+def _validate_recovered_chain_commitment(
+    record: Any,
+    commitment: Any,
+    loaded: dict[str, Any],
+) -> None:
+    if not isinstance(record, dict):
+        record = dict(record)
+    vector_meta = record.get("vector_meta")
+    if not isinstance(vector_meta, dict):
+        vector_meta = dict(vector_meta or {})
+    required_hashes = {
+        "update_root": (record.get("update_root"), bytes(loaded["update_root"])),
+        "masked_payload_hash": (
+            record.get("masked_payload_hash"),
+            bytes(loaded["masked_payload_hash"]),
+        ),
+        "payload_root": (
+            vector_meta.get("payload_root"),
+            bytes(loaded["payload_root"]),
+        ),
+        "params_id": (record.get("params_id"), bytes(commitment.params_id)),
+    }
+    for name, (actual, expected) in required_hashes.items():
+        if actual is None or _chain_field_bytes(actual) != expected:
+            raise ValueError(f"finalized {name} does not match prepared replay")
+    expected_scalars = {
+        "epoch": (record.get("epoch"), int(commitment.epoch)),
+        "shard_index": (
+            record.get("shard_index", 0),
+            int(commitment.shard_index),
+        ),
+        "num_samples": (record.get("num_samples"), int(commitment.num_samples)),
+        "num_steps": (record.get("num_steps"), int(commitment.num_steps)),
+        "vector_len": (
+            vector_meta.get("vector_len"),
+            int(commitment.vector_meta.vector_len),
+        ),
+        "chunk_count": (
+            vector_meta.get("chunk_count"),
+            int(commitment.vector_meta.chunk_count),
+        ),
+    }
+    norm = record.get("gradient_norm_quantized", record.get("quantized_norm"))
+    expected_scalars["gradient_norm_quantized"] = (
+        norm,
+        int(commitment.gradient_norm_quantized),
+    )
+    for name, (actual, expected) in expected_scalars.items():
+        if actual is None or int(actual) != int(expected):
+            raise ValueError(f"finalized {name} does not match prepared replay")
+    if "protocol_version" in record and int(record["protocol_version"]) != int(
+        commitment.protocol_version
+    ):
+        raise ValueError("finalized protocol_version does not match prepared replay")
+    if "gradient_commitment" in record:
+        if _chain_field_bytes(record["gradient_commitment"]) != bytes(
+            commitment.gradient_commitment.value
+        ):
+            raise ValueError("finalized VSS commitment does not match replay")
+
+
+def _aggregator_commitment_for_submit(
+    *,
+    worker_id: str,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    bundle: CommitmentBundle,
+    num_samples: int,
+    num_steps: int,
+    model_hash: str,
+    v2_update: dict[str, Any] | None,
+) -> Any:
+    serialized = (
+        v2_update.get("replay_commitment_proto")
+        if isinstance(v2_update, dict)
+        else None
+    )
+    if serialized is None:
+        return _bundle_to_proto_commitment(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            shard_index=shard_index,
+            bundle=bundle,
+            num_samples=num_samples,
+            num_steps=num_steps,
+            model_hash=model_hash,
+            v2_update=v2_update,
+        )
+    commitment = flchain_pb2.GradientCommitment()
+    commitment.ParseFromString(bytes(serialized))
+    prepared = v2_update.get("prepared_payload") or {}
+    loaded = {
+        "update_root": bytes(v2_update.get("update_root", b"")),
+        "masked_payload_hash": bytes(v2_update.get("masked_payload_hash", b"")),
+        "payload_root": bytes(prepared.get("payload_root", b"")),
+        "vector_length": int(v2_update.get("vector_length", 0)),
+        "total_chunks": int(prepared.get("total_chunks", 0)),
+        "replay": {
+            "num_samples": int(num_samples),
+            "num_steps": int(num_steps),
+            "quantized_norm": int(bundle.quantized_norm),
+            "model_hash": str(model_hash),
+        },
+    }
+    _validate_replay_commitment(
+        commitment,
+        worker_id=worker_id,
+        task_id=task_id,
+        epoch=epoch,
+        shard_index=shard_index,
+        loaded=loaded,
+    )
+    return commitment
+
+
 def _bundle_to_proto_commitment(
     *,
     worker_id: str,
@@ -3324,6 +5629,208 @@ def _secure_agg_round_id(task_id: int, epoch: int) -> int:
     return int.from_bytes(digest[:8], "big")
 
 
+def _threshold_put_part(out: bytearray, value: bytes) -> None:
+    value = bytes(value)
+    out.extend(len(value).to_bytes(8, "big"))
+    out.extend(value)
+
+
+def _threshold_key_binding_digest(request) -> bytes:
+    out = bytearray(_THRESHOLD_KEY_BINDING_DOMAIN)
+    out.extend(int(request.protocol_version).to_bytes(4, "big"))
+    _threshold_put_part(out, bytes(request.genesis_hash))
+    out.extend(int(request.task_id).to_bytes(8, "big"))
+    out.extend(int(request.epoch).to_bytes(4, "big"))
+    out.extend(int(request.shard_index).to_bytes(2, "big"))
+    out.extend(int(request.chain_round_id).to_bytes(4, "big"))
+    out.extend(int(request.attempt).to_bytes(4, "big"))
+    _threshold_put_part(out, request.worker_id.encode("utf-8"))
+    _threshold_put_part(out, bytes(request.dh_public_key))
+    _threshold_put_part(out, bytes(request.identity_public_key))
+    _threshold_put_part(out, bytes(request.relay_public_key))
+    _threshold_put_part(out, bytes(request.self_mask_commitment))
+    return hashlib.sha256(out).digest()
+
+
+def _threshold_self_mask_commitment(seed: bytes) -> bytes:
+    seed = bytes(seed)
+    if len(seed) != 32:
+        raise ValueError("self-mask seed must be exactly 32 bytes")
+    return hashlib.sha256(_THRESHOLD_SELF_MASK_COMMITMENT_DOMAIN + seed).digest()
+
+
+def _threshold_exchange_digest(request, cohort_hash: bytes) -> bytes:
+    out = bytearray(_THRESHOLD_EXCHANGE_DOMAIN)
+    out.extend(int(request.protocol_version).to_bytes(4, "big"))
+    out.extend(int(request.context_id).to_bytes(8, "big"))
+    _threshold_put_part(out, bytes(cohort_hash))
+    out.extend(int(request.task_id).to_bytes(8, "big"))
+    out.extend(int(request.epoch).to_bytes(4, "big"))
+    out.extend(int(request.shard_index).to_bytes(2, "big"))
+    _threshold_put_part(out, request.worker_id.encode("utf-8"))
+    out.extend(b"\x01" if request.fetch_pending else b"\x00")
+    out.extend(len(request.uploads).to_bytes(2, "big"))
+    for envelope in request.uploads:
+        _threshold_put_part(out, envelope.dealer_worker_id.encode("utf-8"))
+        _threshold_put_part(out, envelope.holder_worker_id.encode("utf-8"))
+        out.extend(int(envelope.holder_id).to_bytes(1, "big"))
+        out.extend(int(envelope.secret_kind).to_bytes(1, "big"))
+        _threshold_put_part(out, bytes(envelope.nonce))
+        _threshold_put_part(out, bytes(envelope.ciphertext))
+        _threshold_put_part(out, bytes(envelope.envelope_hash))
+    out.extend(len(request.persisted_envelope_hashes).to_bytes(2, "big"))
+    for envelope_hash in request.persisted_envelope_hashes:
+        _threshold_put_part(out, bytes(envelope_hash))
+    return hashlib.sha256(out).digest()
+
+
+def _threshold_account32(value: bytes) -> bytes:
+    raw = bytes(value)
+    if len(raw) == 32:
+        return raw
+    return hashlib.sha256(b"FLCHAIN-LOCAL-ACCOUNT32\x00" + raw).digest()
+
+
+def _threshold_cohort_hash(
+    *,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    chain_round_id: int,
+    attempt: int,
+    genesis_hash: bytes,
+    participants: list[dict[str, Any]],
+    threshold: int,
+) -> bytes:
+    out = bytearray(b"FLCHAIN-THRESHOLD-UNMASK-COHORT-V1\x00")
+    out.extend(THRESHOLD_UNMASK_PROTOCOL_VERSION.to_bytes(4, "big"))
+    _threshold_put_part(out, bytes(genesis_hash))
+    out.extend(int(task_id).to_bytes(8, "big"))
+    out.extend(int(epoch).to_bytes(4, "big"))
+    out.extend(int(shard_index).to_bytes(2, "big"))
+    out.extend(int(chain_round_id).to_bytes(4, "big"))
+    out.extend(int(attempt).to_bytes(4, "big"))
+    out.extend(int(threshold).to_bytes(1, "big"))
+    out.extend(len(participants).to_bytes(2, "big"))
+    for participant in participants:
+        _threshold_put_part(out, participant["worker_id"].encode("utf-8"))
+        out.extend(int(participant["holder_id"]).to_bytes(1, "big"))
+        for field in (
+            "dh_public_key",
+            "identity_public_key",
+            "relay_public_key",
+            "chain_pubkey",
+            "self_mask_commitment",
+        ):
+            _threshold_put_part(out, bytes(participant[field]))
+    return hashlib.sha256(out).digest()
+
+
+def _threshold_share_context(
+    round_state: dict[str, Any], dealer_worker_id: str, secret_kind: int
+) -> dict[str, Any]:
+    dealer = round_state["participants_by_id"][dealer_worker_id]
+    return {
+        "protocol_version": THRESHOLD_UNMASK_PROTOCOL_VERSION,
+        "genesis_hash": bytes(round_state["context"].genesis_hash),
+        "task_id": int(round_state["context"].task_id),
+        "epoch": int(round_state["context"].epoch),
+        "shard_index": int(round_state["context"].shard_id),
+        "chain_round_id": int(round_state["context"].chain_round),
+        "attempt": int(round_state["context"].attempt),
+        "cohort_hash": bytes(round_state["cohort_hash"]),
+        "threshold": int(round_state["threshold"]),
+        "secret_kind": (
+            "pairwise_dh_sk"
+            if int(secret_kind) == int(worker_pb2.PAIRWISE_DH_SK)
+            else "self_mask_seed"
+        ),
+        "dealer": {
+            "worker_id": dealer_worker_id,
+            "account": _threshold_account32(dealer["chain_pubkey"]),
+            "mask_public_key": bytes(dealer["dh_public_key"]),
+            "identity_public_key": bytes(dealer["identity_public_key"]),
+        },
+    }
+
+
+def _threshold_share_payload(
+    round_state: dict[str, Any], holder_worker_id: str, share: bytes
+) -> dict[str, Any]:
+    holder = round_state["participants_by_id"][holder_worker_id]
+    return {
+        "holder": {
+            "worker_id": holder_worker_id,
+            "account": _threshold_account32(holder["chain_pubkey"]),
+            "holder_id": int(holder["holder_id"]),
+        },
+        "share": bytes(share),
+    }
+
+
+def _threshold_plan_hash(
+    round_state: dict[str, Any],
+    survivors: set[str],
+    dropped: set[str],
+    finality_reference: bytes,
+    release_chain_round_id: int,
+    release_attempt: int,
+) -> bytes:
+    out = bytearray(_THRESHOLD_PLAN_DOMAIN)
+    out.extend(THRESHOLD_UNMASK_PROTOCOL_VERSION.to_bytes(4, "big"))
+    out.extend(int(round_state["context_id"]).to_bytes(8, "big"))
+    _threshold_put_part(out, bytes(round_state["cohort_hash"]))
+    for label, members in ((b"survivors", survivors), (b"dropped", dropped)):
+        _threshold_put_part(out, label)
+        out.extend(len(members).to_bytes(2, "big"))
+        for worker_id in sorted(members):
+            _threshold_put_part(out, worker_id.encode("utf-8"))
+    out.extend(int(release_chain_round_id).to_bytes(4, "big"))
+    out.extend(int(release_attempt).to_bytes(4, "big"))
+    _threshold_put_part(out, bytes(finality_reference))
+    return hashlib.sha256(out).digest()
+
+
+def _threshold_reveal_digest(
+    *, context_id: int, plan_hash: bytes, reveal
+) -> bytes:
+    out = bytearray(_THRESHOLD_REVEAL_DOMAIN)
+    out.extend(THRESHOLD_UNMASK_PROTOCOL_VERSION.to_bytes(4, "big"))
+    out.extend(int(context_id).to_bytes(8, "big"))
+    _threshold_put_part(out, bytes(plan_hash))
+    _threshold_put_part(out, str(reveal.dealer_worker_id).encode("utf-8"))
+    _threshold_put_part(out, str(reveal.holder_worker_id).encode("utf-8"))
+    out.extend(int(reveal.holder_id).to_bytes(1, "big"))
+    out.extend(int(reveal.secret_kind).to_bytes(1, "big"))
+    _threshold_put_part(out, bytes(reveal.share))
+    _threshold_put_part(out, bytes(reveal.dealer_signature))
+    _threshold_put_part(out, bytes(reveal.envelope_hash))
+    _threshold_put_part(out, bytes(reveal.direct_self_seed))
+    return hashlib.sha256(out).digest()
+
+
+def _verify_threshold_chain_signature(
+    public_key: bytes, digest: bytes, signature: bytes
+) -> bool:
+    if len(public_key) != 32 or len(signature) != 64:
+        return False
+    try:
+        from substrateinterface import (  # type: ignore[import-untyped]
+            Keypair,
+            KeypairType,
+        )
+
+        return bool(
+            Keypair(
+                public_key=bytes(public_key),
+                crypto_type=KeypairType.SR25519,
+                ss58_format=42,
+            ).verify(bytes(digest), bytes(signature))
+        )
+    except (ImportError, TypeError, ValueError):
+        return False
+
+
 def _proto_int(value: Any) -> int:
     if isinstance(value, int):
         return value
@@ -3574,6 +6081,22 @@ def _resume_round_result(
     return None
 
 
+def _retain_chain_openings_for_result(
+    chain_openings: Any | None, epoch: int, result: Any
+) -> None:
+    """Refill the in-memory opening submitter from every replayable result.
+
+    A daemon restart creates an empty ``ChainOpeningsSubmitter``. Recovered
+    prepared payloads must repopulate it before any aggregator wait can
+    depend on the matching on-chain opening. Repeating this for an
+    in-process retry is idempotent.
+    """
+
+    v2_update = getattr(result, "v2_update", None)
+    if chain_openings is not None and isinstance(v2_update, dict):
+        chain_openings.retain(int(epoch), v2_update)
+
+
 def _resolve_round_epoch(chain_client, task_id: int, fallback_epoch: int) -> int:
     """The on-chain task epoch when the backend exposes it, else the local counter.
 
@@ -3604,7 +6127,7 @@ def _submit_v2_data_plane(
     sketch_dim: int,
     seed_timeout: float = 60.0,
     on_wait: Any = None,
-) -> None:
+) -> Any:
     """Complete the aggregator-side V2 vector data plane for one round.
 
     ``submit_masked_gradient`` only carries the masked NORM + commitment;
@@ -3635,19 +6158,6 @@ def _submit_v2_data_plane(
         timeout=seed_timeout,
         on_wait=on_wait,
     )
-    # HIGH-4: survivors must reveal their signed mask streams vs every
-    # same-group dropped peer or the round can never finalize (the aggregator's
-    # finalize gate waits on these reveals). ``reveal_vector_unmask`` skips
-    # dropped peers outside this worker's masking group (no peer key -> never
-    # masked against them -> nothing was precommitted).
-    if dropped_worker_ids:
-        aggregator_client.reveal_vector_unmask(
-            worker_id=worker_id,
-            task_id=task_id,
-            epoch=epoch,
-            dropped_worker_ids=dropped_worker_ids,
-            vector_length=len(v2_update["quantized_values"]),
-        )
     opening = build_sketch_opening(
         worker_id=worker_id,
         task_id=task_id,
@@ -3659,9 +6169,40 @@ def _submit_v2_data_plane(
         sketch_seed=seed,
         sketch_dim=sketch_dim,
     )
-    aggregator_client.submit_sketch_opening(
-        worker_id=worker_id, task_id=task_id, epoch=epoch, opening=opening
+    opening_response = aggregator_client.submit_sketch_opening(
+        worker_id=worker_id,
+        task_id=task_id,
+        epoch=epoch,
+        opening=opening,
+        payload_root=bytes(v2_update["prepared_payload"]["payload_root"]),
+        masked_payload_hash=bytes(
+            v2_update["prepared_payload"]["masked_payload_hash"]
+        ),
     )
+    if getattr(opening_response, "accepted", False) is not True:
+        raise RuntimeError("aggregator did not durably accept the sketch opening")
+
+    # Freeze/reveal a threshold plan only after this survivor's exact opening
+    # is durably ACKed. If the process dies before this point, the aggregator
+    # remains free to exclude it; if the ACK is lost, replay resubmits the same
+    # seed-bound opening idempotently before polling GetPlan again.
+    if aggregator_client.threshold_unmask_enabled:
+        aggregator_client.reveal_threshold_shares(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            shard_index=shard_index,
+            timeout=_v2_post_opening_watch_seconds(seed_timeout),
+            on_wait=on_wait,
+        )
+    elif dropped_worker_ids:
+        aggregator_client.reveal_vector_unmask(
+            worker_id=worker_id,
+            task_id=task_id,
+            epoch=epoch,
+            dropped_worker_ids=dropped_worker_ids,
+            vector_length=len(v2_update["quantized_values"]),
+        )
     # A peer may upload chunks then vanish before opening. After the
     # opening deadline the aggregator adds them to `dropped`, and
     # survivors must reveal extra unmask streams. Keep polling until the
@@ -3685,7 +6226,7 @@ def _submit_v2_data_plane(
         if seed_resp is not None and getattr(seed_resp, "ready", False):
             current_dropped = {str(worker) for worker in seed_resp.dropped_worker_ids}
             extra = current_dropped - known_dropped
-            if extra:
+            if extra and not aggregator_client.threshold_unmask_enabled:
                 aggregator_client.reveal_vector_unmask(
                     worker_id=worker_id,
                     task_id=task_id,
@@ -3703,11 +6244,11 @@ def _submit_v2_data_plane(
                 worker_id=worker_id, task_id=task_id, epoch=epoch
             )
             if getattr(anchor, "ready", False):
-                return
+                return opening_response
         except Exception:  # noqa: BLE001
             pass
         if time.monotonic() >= watch_deadline and not saw_new_dropouts:
-            return
+            return opening_response
         time.sleep(0.2)
 
 
@@ -4280,6 +6821,14 @@ def main() -> int:
             )
 
     def _build_aggregator_client(url: str) -> AggregatorClient:
+        threshold_state_dir = os.getenv(
+            "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR", ""
+        ).strip()
+        if not threshold_state_dir and getattr(worker, "_dp_state_file", None):
+            threshold_state_dir = os.path.join(
+                os.path.dirname(os.path.abspath(worker._dp_state_file)),
+                "threshold-unmask",
+            )
         return AggregatorClient(
             url,
             tls_ca_cert_path=os.getenv("AGGREGATOR_CA_CERT_PATH"),
@@ -4300,6 +6849,9 @@ def main() -> int:
             max_message_bytes=int(
                 os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(4 * 1024 * 1024))
             ),
+            threshold_state_dir=threshold_state_dir or None,
+            chain_client=chain_client,
+            worker_protocol_state=True,
         )
 
     if aggregator_url:
@@ -4353,6 +6905,53 @@ def main() -> int:
 
     try:
         while max_rounds <= 0 or round_index < max_rounds:
+            try:
+                pruned_payloads = worker.prune_settled_prepared_payloads()
+                if pruned_payloads:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "settled_prepared_payloads_pruned",
+                                "count": int(pruned_payloads),
+                            }
+                        ),
+                        flush=True,
+                    )
+            except PreparedPayloadRecoveryError as exc:
+                print(
+                    json.dumps(
+                        {
+                            "event": "prepared_payload_prune_error",
+                            "error": str(exc)[:200],
+                        }
+                    ),
+                    flush=True,
+                )
+            if aggregator_client is not None:
+                try:
+                    pruned_receipts = (
+                        aggregator_client.prune_settled_completion_receipts()
+                    )
+                    if pruned_receipts:
+                        print(
+                            json.dumps(
+                                {
+                                    "event": "settled_completion_receipts_pruned",
+                                    "count": int(pruned_receipts),
+                                }
+                            ),
+                            flush=True,
+                        )
+                except Exception as exc:  # noqa: BLE001 - retain and retry
+                    print(
+                        json.dumps(
+                            {
+                                "event": "completion_receipt_prune_error",
+                                "error": str(exc)[:200],
+                            }
+                        ),
+                        flush=True,
+                    )
             if audit_reveal_store is not None:
                 try:
                     published = worker.publish_selected_audit_reveals(
@@ -4384,15 +6983,92 @@ def main() -> int:
                 chain_client, config.chain.task_id, initial_epoch + round_index
             )
 
-            if last_processed_epoch is not None and epoch == last_processed_epoch:
-                # Chain epoch has not advanced yet; re-poll instead of
-                # double-submitting for the same (task, epoch). The round
-                # watchdog is not armed yet, so this park is never charged
-                # against the round budget.
+            resumed = _resume_round_result(pending_round, epoch)
+            if resumed is None and task_profile == "V2Sketch":
+                try:
+                    resumed = worker.recover_prepared_v2_round(
+                        epoch=int(epoch), shard_index=int(shard_index)
+                    )
+                except PreparedPayloadRecoveryError as exc:
+                    # Durable bytes exist but finality, assignment, context or
+                    # integrity could not be proven. Park this exact logical
+                    # round; never fall through to re-training/DP spend.
+                    print(
+                        json.dumps(
+                            {
+                                "event": "prepared_v2_recovery_parked",
+                                "epoch": int(epoch),
+                                "shard_index": int(shard_index),
+                                "error": str(exc)[:200],
+                            }
+                        ),
+                        flush=True,
+                    )
+                    time.sleep(max(round_interval_seconds, 3.0))
+                    continue
+                if resumed is not None:
+                    pending_round = (int(epoch), resumed)
+                    print(
+                        json.dumps(
+                            {
+                                "event": "prepared_v2_recovered",
+                                "epoch": int(epoch),
+                                "shard_index": int(shard_index),
+                            }
+                        ),
+                        flush=True,
+                    )
+            if resumed is not None:
+                # Do this immediately after recovery, before registration or
+                # any aggregator wait can retry/continue. In particular, a
+                # restarted submitter begins empty and must retain the exact
+                # durable vector before the next opening pump runs.
+                _retain_chain_openings_for_result(chain_openings, epoch, resumed)
+            if (
+                last_processed_epoch is not None
+                and epoch == last_processed_epoch
+                and resumed is None
+            ):
+                # V2 delivered payloads are checked above before parking: a
+                # same-epoch attempt/leader rollover replays the exact durable
+                # vector. Exact-attempt delivery already followed a finalized
+                # threshold plan (and thus a finalized RoundOpening), so it
+                # waits here for epoch advancement without aggregator replay.
                 time.sleep(max(round_interval_seconds, 3.0))
                 continue
-
-            resumed = _resume_round_result(pending_round, epoch)
+            rollover = (
+                resumed.v2_update.get("replay_delivery_rollover")
+                if resumed is not None and isinstance(resumed.v2_update, dict)
+                else None
+            )
+            if rollover is not None:
+                # Registration and endpoint selection are authority-scoped too.
+                # A new attempt may rotate the bonded leader while keeping the
+                # task epoch fixed, so do not reuse the prior attempt's cached
+                # registration or endpoint merely because ``epoch`` matches.
+                registered_epoch = None
+                peer_worker_ids = []
+                if aggregator_client is not None and endpoint_from_chain:
+                    rollover_url = _resolve_chain_leader_endpoint(
+                        chain_client,
+                        config.chain.task_id,
+                        int(shard_index),
+                    )
+                    if rollover_url and rollover_url != aggregator_url:
+                        aggregator_client.close()
+                        aggregator_client = _build_aggregator_client(rollover_url)
+                        aggregator_url = rollover_url
+                print(
+                    json.dumps(
+                        {
+                            "event": "prepared_v2_attempt_rollover",
+                            "epoch": int(epoch),
+                            "round_id": int(rollover["round_id"]),
+                            "attempt": int(rollover["attempt"]),
+                        }
+                    ),
+                    flush=True,
+                )
             if resumed is None:
                 try:
                     worker.require_round_submission_safe(epoch, shard_index)
@@ -4489,7 +7165,10 @@ def main() -> int:
                     # ceremony binding. Preserve the authoritative id fetched
                     # from the chain when replacing the local params object.
                     worker.update_public_params(reg_params, params_id=worker.params_id)
-                if aggregator_client.secure_agg_protocol == "dh":
+                if (
+                    aggregator_client.secure_agg_protocol == "dh"
+                    and not aggregator_client.threshold_unmask_enabled
+                ):
                     try:
                         aggregator_client.share_key(config.worker.worker_id, epoch)
                     except Exception as exc:  # noqa: BLE001
@@ -4591,17 +7270,15 @@ def main() -> int:
                             epoch=epoch,
                         )
 
-                    # Retain the committed vector BEFORE the aggregator
-                    # upload: the on-chain commitment already landed inside
-                    # the round processor, so the openings must be
-                    # submittable even when the gRPC leg fails and this
-                    # iteration aborts.
-                    if chain_openings is not None and result.v2_update is not None:
-                        chain_openings.retain(epoch, result.v2_update)
+                    # Fresh commits need the same opening registration as
+                    # recovered ones above, before any aggregator data-plane
+                    # leg can wait on the on-chain exclusion set.
+                    _retain_chain_openings_for_result(chain_openings, epoch, result)
                     # From here on, retries of this epoch replay the
                     # aggregator legs instead of re-processing the round.
                     pending_round = (epoch, result)
 
+                completion_response = None
                 if aggregator_client is not None:
                     aggregator_client.heartbeat(
                         config.worker.worker_id,
@@ -4621,7 +7298,7 @@ def main() -> int:
                         v2_update=result.v2_update,
                     )
                     if task_profile == "V2Sketch" and result.v2_update is not None:
-                        _submit_v2_data_plane(
+                        completion_response = _submit_v2_data_plane(
                             aggregator_client,
                             worker_id=config.worker.worker_id,
                             task_id=config.chain.task_id,
@@ -4631,6 +7308,15 @@ def main() -> int:
                             sketch_dim=config.verification.sketch_dim,
                             on_wait=_pump_chain_openings,
                         )
+                if result.v2_update is not None and completion_response is not None:
+                    # The terminal marker is part of delivery: a failed fsync
+                    # keeps the round pending and drives the idempotent legs
+                    # again rather than forgetting an irreversible commit.
+                    worker.mark_prepared_v2_delivered(
+                        result,
+                        round_id=int(completion_response.receipt_round_id),
+                        attempt=int(completion_response.receipt_attempt),
+                    )
                 # Every leg delivered — nothing left to resume for this epoch.
                 pending_round = None
             except Exception as exc:  # noqa: BLE001

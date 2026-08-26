@@ -160,6 +160,13 @@ def _fill_random(message, rng: random.Random, depth: int = 0) -> None:
 
 @pytest.fixture(scope="module")
 def fuzz_target():
+    class _Signer:
+        public_key = b"s" * 32
+
+        @staticmethod
+        def sign(digest):
+            return hashlib.sha256(bytes(digest)).digest() * 2
+
     chain = InMemoryChainClient()
     server = AggregatorGrpcServer(
         port=0,
@@ -167,10 +174,15 @@ def fuzz_target():
         secure_agg_protocol="dh",
         chain_reader=chain,
         require_payload_commitment=True,
+        receipt_signer=_Signer(),
         # Small budgets so RESOURCE_EXHAUSTED paths are actually reachable.
         max_chunk_bytes=1024,
         max_chunks_per_worker=8,
     )
+    for shard in range(4):
+        server.service.set_receipt_context(
+            999, 1, 0, shard_index=shard, task_epoch=2**32 - 1
+        )
     bound_port = server.start()
     channel = grpc.insecure_channel(f"127.0.0.1:{bound_port}")
     worker_stub = worker_pb2_grpc.WorkerServiceStub(channel)

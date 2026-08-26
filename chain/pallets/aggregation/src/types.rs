@@ -338,6 +338,17 @@ pub const RECEIPT_V3_DOMAIN: &[u8; 22] = b"FLCHAIN-AGG-RECEIPT-V3";
 pub const RECEIPT_SCOPE_CHUNK: u8 = 0;
 pub const RECEIPT_SCOPE_OPENING: u8 = 1;
 
+/// Protocol-6 discriminator for a V3 completion receipt.
+///
+/// Historical V3 receipts attest one accepted chunk and carry its real chunk
+/// index.  Protocol 6 reuses the append-only V3 evidence variant without
+/// changing its SCALE layout: `u32::MAX` means that `chunk_hash` is the
+/// commitment's full, ordered `masked_payload_hash`, signed only after the
+/// complete vector and sketch opening were accepted.  No real chunk can use
+/// this index because `chunk_count` is a `u32` and valid indices are strictly
+/// smaller than it.
+pub const RECEIPT_V6_COMPLETION_INDEX: u32 = u32::MAX;
+
 /// Reason for an on-chain aggregator-bond slash (M4). The basis-point
 /// fractions are runtime constants (`Config::*SlashBps`, defaults 30/30/20/2
 /// per docs/AGGREGATOR_DECENTRALIZATION.md §3.3).
@@ -408,6 +419,9 @@ pub enum RoundChallengeEvidence<AccountId> {
     /// leader signature binds both the exact masked-payload Merkle root and
     /// the protocol version, so a valid receipt cannot be transplanted onto
     /// a different committed payload or reinterpreted across versions.
+    /// Protocol 6 reserves [`RECEIPT_V6_COMPLETION_INDEX`] and interprets
+    /// `chunk_hash` as the complete ordered `masked_payload_hash`; individual
+    /// chunk receipts are no longer slashable evidence in that protocol.
     ///
     /// This variant is intentionally appended (SCALE discriminant 2). The
     /// two historical variants retain discriminants 0 and 1 and therefore

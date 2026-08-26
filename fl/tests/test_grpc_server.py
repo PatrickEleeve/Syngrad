@@ -1177,7 +1177,7 @@ def test_aggregator_signs_receipts_and_worker_persists_them(tmp_path, monkeypatc
     signer = _FakeReceiptSigner()
     chain_pubkey = b"\x21" * 32
     server = _hardening_server(receipt_signer=signer)
-    server.service.set_receipt_context(11, 4, 2)
+    server.service.set_receipt_context(11, 4, 2, task_epoch=7)
     bound_port = server.start()
     monkeypatch.setenv("FLCHAIN_RECEIPT_DIR", str(tmp_path))
     client = AggregatorClient(f"127.0.0.1:{bound_port}", secure_agg_protocol="dh")

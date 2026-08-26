@@ -58,6 +58,30 @@ service WorkerService {
   // round's anchor material, for the bonded aggregator operator to post
   // on-chain via TaskRegistry.record_round.
   rpc GetRoundAnchor(RoundAnchorRequest) returns (RoundAnchorResponse);
+
+  // FL protocol v6 threshold-unmask control plane. These methods are
+  // append-only: the legacy value reveal above and the vector stream reveal
+  // remain independently decodable and are never reinterpreted as shares.
+  // Freeze the authoritative same-shard cohort and bind every public key to
+  // the worker's registered chain identity before any threshold shares move.
+  rpc PrepareThresholdUnmask(PrepareThresholdUnmaskRequest)
+      returns (PrepareThresholdUnmaskResponse);
+
+  // Relay end-to-end encrypted dealer shares to their assigned holders. A
+  // holder reports durable persistence by envelope hash; barrier_ready does
+  // not become true until the frozen cohort's delivery barrier is complete.
+  rpc ExchangeThresholdShares(ExchangeThresholdSharesRequest)
+      returns (ExchangeThresholdSharesResponse);
+
+  // Fetch the immutable, finalized dropout decision that authorizes which
+  // dealer secrets may be reconstructed for this round attempt.
+  rpc GetThresholdUnmaskPlan(GetThresholdUnmaskPlanRequest)
+      returns (GetThresholdUnmaskPlanResponse);
+
+  // Reveal holder-authenticated threshold shares only for dealers authorized
+  // by the immutable plan (or a live dealer's direct self-mask seed).
+  rpc RevealThresholdShares(RevealThresholdSharesRequest)
+      returns (RevealThresholdSharesResponse);
 }
 
 // ============================================================================
@@ -68,20 +92,24 @@ service WorkerService {
 // V2 streaming upload plane for large (7B-LoRA-scale) update vectors.
 // Workers opt in with FLCHAIN_STREAMING=1; every frame carries the same
 // GradientChunkRequest the unary path validates, so server-side chunk
-// validation, receipt bookkeeping and round state are shared.
+// validation, protocol-5 transport-receipt bookkeeping and round state are
+// shared. Per-chunk receipts do not prove completion and are not slashable
+// omission evidence.
 service WorkerDataPlaneV2 {
   // Client-streaming upload of one worker's masked vector chunks for one
   // round attempt. Frames must arrive with strictly increasing `sequence`
   // (resume by re-sending from the sequence after QueryUpload's
-  // last_sequence; identical duplicate chunks are idempotently accepted).
+  // last_sequence while the same aggregator process retains the session;
+  // identical duplicate chunks are idempotently accepted).
   // Backpressure: the server processes frames serially off a bounded queue
   // and aborts the stream with RESOURCE_EXHAUSTED past the per-stream frame
   // budget (AGGREGATOR_MAX_STREAM_FRAMES).
   rpc StreamGradientChunks(stream ChunkFrame) returns (UploadAck);
 
   // Resume support: the last contiguously received sequence for a
-  // (task, epoch, worker, idempotency_token) upload session, so a restarted
-  // worker continues instead of re-uploading everything.
+  // (task, epoch, worker, idempotency_token) upload session. This can recover
+  // a restarted worker against the same live aggregator process; the token is
+  // not a durable session journal across an aggregator restart.
   rpc QueryUpload(UploadQuery) returns (UploadStatus);
 }
 
@@ -108,14 +136,16 @@ message UploadAck {
   // Distinct chunk_indices stored for this worker's round vector.
   uint32 chunks_received = 3;
   string message = 4;
-  // M4 signed receipts for EVERY chunk currently stored for this worker's
+  // Signed protocol-5 transport receipts for EVERY chunk currently stored for
+  // this worker's
   // (task, epoch) round vector — not just the frames of this stream. An
   // aborted stream never returns its UploadAck, so receipts for chunks that
   // landed before the abort must be recoverable from the resume stream's
   // ack (they are re-signed against the aggregator's current receipt
   // context). Empty when the aggregator has no signing key or the worker
   // registered no chain pubkey. Same digest semantics as
-  // GradientChunkResponse (scope byte = 0).
+  // GradientChunkResponse (scope byte = 0). These receipts acknowledge
+  // individual chunks only; they are never completion/slashing evidence.
   repeated ChunkReceipt receipts = 5;
   // FL protocol v4 payload commitment acknowledged by this upload session.
   // Empty/zero only for historical pre-v4 sessions.
@@ -127,9 +157,10 @@ message UploadAck {
   bytes verified_chunks_bitmap = 8;
 }
 
-// One signed chunk receipt on the streaming plane. Mirrors the receipt fields
-// of GradientChunkResponse. Historical pre-v4 entries use the spec-21 V2
-// digest. Protocol v4 entries carry payload_root/protocol_version and use:
+// One signed, non-slashing transport receipt on the streaming plane. Mirrors
+// the receipt fields of GradientChunkResponse. Historical pre-v4 entries use
+// the spec-21 V2 digest. Payload protocols v4/v5 carry
+// payload_root/protocol_version and use:
 //   blake2_256("FLCHAIN-AGG-RECEIPT-V3" || protocol_version(u32 LE) ||
 //              worker_pubkey(32) || task_id(u64 LE) || shard_index(u16 LE) ||
 //              round_id(u32 LE) || attempt(u32 LE) ||
@@ -168,11 +199,11 @@ message UploadStatus {
   // Last contiguous sequence received; resume from last_sequence + 1.
   uint64 last_sequence = 2;
   uint32 chunks_received = 3;
-  // Signed receipts for every stored chunk of the session's round vector
-  // (see UploadAck.receipts): a worker whose upload already completed in a
-  // previous process recovers its receipts idempotently from QueryUpload
-  // without re-streaming. Empty when the session is unknown or receipts
-  // are not configured.
+  // Signed, non-slashing transport receipts for every stored chunk of the
+  // session's round vector (see UploadAck.receipts). A restarted worker can
+  // recover them idempotently only while the same aggregator process retains
+  // the session. Empty after an aggregator restart, when the session is
+  // otherwise unknown, or when receipts are not configured.
   repeated ChunkReceipt receipts = 4;
   bytes payload_root = 5;
   uint32 protocol_version = 6;
@@ -311,13 +342,12 @@ message GradientChunkRequest {
 message GradientChunkResponse {
   bool accepted = 1;
   uint32 chunks_received = 2;
-  // M4 signed receipt (optional; empty when the aggregator has no signing
-  // key configured). sr25519 signature by the aggregator's bonded key over
-  // the domain-separated V3 receipt digest shown on ChunkReceipt (historical
-  // pre-v4 responses retain the V2 layout and leave fields 8/9 empty/zero)
-  // (see flchain_fl.receipts / chain/pallets/aggregation). A receipt for a
-  // worker omitted from the frozen on-chain participant set is
-  // selective-omission challenge evidence.
+  // Optional signed transport receipt (empty when the aggregator has no
+  // signing key configured). sr25519 signature by the aggregator's bonded
+  // key over the domain-separated V3 digest shown on ChunkReceipt (historical
+  // pre-v4 responses retain the V2 layout and leave fields 8/9 empty/zero).
+  // A single chunk receipt is never completion/slashing evidence; protocol 6
+  // reserves SketchOpeningResponse.completion_receipt for that purpose.
   bytes receipt_signature = 3;      // 64-byte sr25519 signature
   bytes receipt_signer = 4;         // aggregator sr25519 public key (32B)
   uint32 receipt_round_id = 5;      // on-chain aggregation round id signed
@@ -338,14 +368,24 @@ message SketchOpeningRequest {
 
 message SketchOpeningResponse {
   bool accepted = 1;
-  // M4 signed receipt over the opening submission (scope byte = 1,
-  // index = 0, payload_hash = sha256 of the serialized opening). Same
-  // spec-21 V2 digest layout and semantics as GradientChunkResponse.
+  // When completion_receipt is false, these retain the historical M4 opening
+  // receipt semantics (V2 digest, scope=opening, index=0). When it is true,
+  // the same signature fields carry the protocol-v6 V3 completion receipt:
+  // scope=chunk, index=u32::MAX, payload_root below, and chunk_hash equal to
+  // masked_payload_hash below. Only an accepted, durable opening whose full
+  // vector exactly matches the finalized chain commitment may receive it. A
+  // protocol-6 worker presenting that payload binding must treat false as an
+  // incomplete attempt and replay; false remains compatible only for legacy
+  // callers that did not request completion binding.
   bytes receipt_signature = 2;
   bytes receipt_signer = 3;
   uint32 receipt_round_id = 4;
   uint32 receipt_attempt = 5;
   uint32 receipt_shard_index = 6;
+  bool completion_receipt = 7;
+  uint32 receipt_protocol_version = 8;
+  bytes payload_root = 9;
+  bytes masked_payload_hash = 10;
 }
 
 // --- Secure Aggregation: Unmask (Phase 3) ---
@@ -435,4 +475,183 @@ message RoundAnchorResponse {
   // aggregators: leaders then publish unwindowed checkpoints.
   uint32 vector_length = 6;
   bool shard_ranges = 7;
+}
+
+// ============================================================================
+// FL protocol v6 threshold-unmask control plane (append-only)
+// ============================================================================
+
+// Secret classes protected by the threshold relay. Value zero is invalid on
+// the v6 path so an omitted kind cannot accidentally authorize recovery.
+enum ThresholdSecretKind {
+  THRESHOLD_SECRET_KIND_UNSPECIFIED = 0;
+  PAIRWISE_DH_SK = 1;
+  SELF_MASK_SEED = 2;
+}
+
+// Canonical public-key record for one member of a frozen same-shard cohort.
+// `holder_id` is the deterministic Shamir x-coordinate (1..255), assigned by
+// ascending worker_id and immutable for the context.
+message ParticipantKeyBundle {
+  string worker_id = 1;
+  uint32 holder_id = 2;
+  bytes dh_public_key = 3;        // X25519 key used by pairwise masking.
+  bytes identity_public_key = 4;  // Ed25519 key that signs dealer shares.
+  bytes relay_public_key = 5;     // X25519 key used only for share encryption.
+  bytes chain_pubkey = 6;         // Registered on-chain worker identity.
+  // Original chain-account signature over the full setup tuple. Every holder
+  // verifies every bundle, so a malicious relay cannot substitute peer keys.
+  bytes key_binding_signature = 7;
+  // Domain-separated SHA-256 commitment to this dealer's independent
+  // self-mask seed. Direct and threshold-reconstructed reveals must match it.
+  bytes self_mask_commitment = 8;
+}
+
+// Idempotently joins the v6 key-binding barrier for one chain round attempt.
+message PrepareThresholdUnmaskRequest {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+  uint32 shard_index = 4;
+  uint32 protocol_version = 5;  // Must be FL protocol v6.
+  bytes dh_public_key = 6;
+  bytes identity_public_key = 7;
+  bytes relay_public_key = 8;
+  bytes genesis_hash = 9;       // 32-byte chain genesis hash.
+  uint32 chain_round_id = 10;
+  uint32 attempt = 11;
+  // Signature by chain_pubkey over the domain-separated v6 tuple containing
+  // every field above. The server obtains chain_pubkey from registration.
+  bytes key_binding_signature = 12;
+  bytes self_mask_commitment = 13;
+}
+
+message PrepareThresholdUnmaskResponse {
+  bool ready = 1;
+  // Canonically ordered by holder_id once ready. Empty while the cohort is
+  // incomplete so a caller cannot mask against a partial participant set.
+  repeated ParticipantKeyBundle participants = 2;
+  uint32 threshold = 3;
+  bytes cohort_hash = 4;
+  uint64 context_id = 5;        // Stable ID for this frozen contribution.
+  string message = 6;
+  uint32 protocol_version = 7;
+  // Attempt at which this contribution context was first frozen. Later chain
+  // attempts reuse the same committed payload/context and return these values
+  // so a restarted worker can verify the original roster signatures.
+  uint32 setup_chain_round_id = 8;
+  uint32 setup_attempt = 9;
+}
+
+// One opaque, end-to-end encrypted dealer-to-holder share. The relay cannot
+// decrypt `ciphertext`; its plaintext includes the dealer-signed share and is
+// bound by AEAD associated data to the immutable v6 context and this metadata.
+message EncryptedThresholdShare {
+  string dealer_worker_id = 1;
+  string holder_worker_id = 2;
+  uint32 holder_id = 3;
+  ThresholdSecretKind secret_kind = 4;
+  bytes nonce = 5;
+  bytes ciphertext = 6;
+  // Domain-separated hash of the canonical envelope, used for idempotency,
+  // durable-holder acknowledgements, and later reveal attribution.
+  bytes envelope_hash = 7;
+}
+
+// A call may atomically upload a dealer batch, fetch envelopes addressed to
+// the caller, and acknowledge envelopes durably persisted by the caller.
+message ExchangeThresholdSharesRequest {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+  uint32 shard_index = 4;
+  uint32 protocol_version = 5;
+  uint64 context_id = 6;
+  repeated EncryptedThresholdShare uploads = 7;
+  bool fetch_pending = 8;
+  repeated bytes persisted_envelope_hashes = 9;
+  // Chain-account signature over the exact domain-separated exchange request
+  // with this field cleared. Prevents a shared bearer token from impersonating
+  // another dealer or falsely acknowledging another holder's inbox.
+  bytes request_signature = 10;
+}
+
+message ExchangeThresholdSharesResponse {
+  bool accepted = 1;
+  // Pending envelopes addressed to the caller. Fetch is idempotent until the
+  // holder reports each envelope hash as durably persisted.
+  repeated EncryptedThresholdShare shares_for_holder = 2;
+  repeated bytes accepted_envelope_hashes = 3;
+  repeated bytes acknowledged_persisted_envelope_hashes = 4;
+  bool barrier_ready = 5;
+  string message = 6;
+  uint32 protocol_version = 7;
+}
+
+message GetThresholdUnmaskPlanRequest {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+  uint32 shard_index = 4;
+  uint32 protocol_version = 5;
+  uint64 context_id = 6;
+}
+
+message GetThresholdUnmaskPlanResponse {
+  bool ready = 1;
+  repeated string survivor_worker_ids = 2;
+  repeated string dropped_worker_ids = 3;
+  // Hash of the canonical context, survivor set, dropped set, and finality
+  // reference. Holder signatures on reveals bind to this exact plan.
+  bytes plan_hash = 4;
+  // Opaque chain/backend reference proving the dropout decision is finalized.
+  bytes finality_reference = 5;
+  // True only after the plan can no longer add or remove a participant.
+  bool immutable = 6;
+  string message = 7;
+  uint32 protocol_version = 8;
+  // Finalized aggregation attempt whose participant set authorized this
+  // immutable release. It may be later than the setup attempt because one
+  // committed contribution context is reused across aggregation retries.
+  uint32 release_chain_round_id = 9;
+  uint32 release_attempt = 10;
+}
+
+// One plaintext reveal authorized by the immutable plan. For threshold
+// recovery, `share` and `dealer_signature` carry the dealer-signed Shamir
+// share and `direct_self_seed` is empty. A live dealer may instead reveal its
+// own SELF_MASK_SEED directly; then dealer == holder, `direct_self_seed` is
+// populated, and `share` is empty. The holder signature binds either form to
+// context_id, plan_hash, envelope_hash, and every attribution field.
+message ThresholdShareReveal {
+  string dealer_worker_id = 1;
+  string holder_worker_id = 2;
+  uint32 holder_id = 3;
+  ThresholdSecretKind secret_kind = 4;
+  bytes share = 5;
+  bytes dealer_signature = 6;
+  bytes envelope_hash = 7;
+  bytes holder_signature = 8;
+  bytes direct_self_seed = 9;
+}
+
+message RevealThresholdSharesRequest {
+  string worker_id = 1;
+  uint64 task_id = 2;
+  uint32 epoch = 3;
+  uint32 shard_index = 4;
+  uint32 protocol_version = 5;
+  uint64 context_id = 6;
+  bytes plan_hash = 7;
+  repeated ThresholdShareReveal reveals = 8;
+}
+
+message RevealThresholdSharesResponse {
+  bool accepted = 1;
+  uint32 reveals_accepted = 2;
+  // True only when every secret required by the immutable plan has enough
+  // verified material to complete unmasking; false is not worker failure.
+  bool complete = 3;
+  string message = 4;
+  uint32 protocol_version = 5;
 }
