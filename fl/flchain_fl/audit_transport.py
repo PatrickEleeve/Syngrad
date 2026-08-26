@@ -27,6 +27,26 @@ from typing import Any
 
 from .settlement import AuditReveal
 
+AuditRevealKey = tuple[str, int, int, int]
+AuditRevealSigner = Callable[[bytes], bytes]
+AuditRevealVerifier = Callable[[str, bytes, bytes], bool]
+
+__all__ = [
+    "MAX_AUDIT_REVEAL_BYTES",
+    "AuditRevealConflictError",
+    "AuditRevealKey",
+    "AuditRevealSigner",
+    "AuditRevealStore",
+    "AuditRevealStoreError",
+    "AuditRevealVerifier",
+    "audit_reveal_entry_name",
+    "canonical_json_bytes",
+    "decode_audit_reveal_envelope",
+    "encode_audit_reveal_envelope",
+    "load_bounded_audit_reveal_payload",
+    "normalize_audit_reveal_key",
+]
+
 _SCHEMA = "flchain-dp-audit-reveal-v2"
 _LEGACY_SCHEMA = "flchain-dp-audit-reveal-v1"
 _SIGNATURE_DOMAIN = b"FLCHAIN-AUDIT-REVEAL-ENVELOPE-V1\x00"
@@ -40,22 +60,23 @@ _BYTES_VALUE = "bytes"
 #: few scalars). A P2b transcript opening is structurally larger: `m` audited
 #: steps, each carrying `θ_{i-1}`, `optimizer_{i-1}` and `θ_i` plus the batch
 #: records and their Merkle paths — `O(m · |θ|)`. At the old cap every PoTT
-#: reveal beyond the toy model would have been rejected at publish time, and
-#: a reveal that cannot be published is an audit the worker fails.
+#: reveal beyond the toy model would have been rejected at publish time. An
+#: unavailable reveal makes the committee abstain and the audit inconclusive;
+#: it is never converted into an infrastructure-induced worker FAIL.
 #:
 #: A cap still exists, because the mailbox is written by the party under
 #: audit: without one a worker could fill the auditor's disk instead of
 #: answering. Override with `FLCHAIN_AUDIT_REVEAL_MAX_BYTES` when the model
 #: family needs more — this is a resource bound, not a security boundary.
 #:
-#: Structural limitation, stated plainly: this transport is a shared
-#: FILESYSTEM. It works when worker and auditor share a volume, which is the
-#: local/compose topology. A multi-machine deployment needs the reveal to go
-#: through the DA layer with only its hash on chain — the shape
-#: docs/FLPOW_SECURITY.md S1 calls "preferred for size". Not built here.
-_MAX_REVEAL_BYTES = int(
+#: ``AuditRevealStore`` below is the shared-filesystem rehearsal adapter. The
+#: production remote adapter in ``audit_object_store`` applies this same bound
+#: to chain-anchored exact bytes in a role-scoped S3 namespace.
+MAX_AUDIT_REVEAL_BYTES = int(
     os.getenv("FLCHAIN_AUDIT_REVEAL_MAX_BYTES", str(64 * 1024 * 1024))
 )
+# Private compatibility name retained for tests and resource-limit monkeypatches.
+_MAX_REVEAL_BYTES = MAX_AUDIT_REVEAL_BYTES
 # A signed worker is still an untrusted input producer. Byte size alone is
 # not a memory bound for JSON: a compact list of small numbers expands into
 # millions of Python objects before torch copies it. These structural caps
@@ -96,6 +117,164 @@ class AuditRevealStoreError(ValueError):
     """A reveal mailbox entry is malformed or the mailbox is unsafe."""
 
 
+class AuditRevealConflictError(AuditRevealStoreError):
+    """A write-once entry already contains different encoded bytes."""
+
+
+def canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
+    """Serialize a mapping with the audit transport's bounded JSON contract."""
+    if not isinstance(payload, Mapping):
+        raise AuditRevealStoreError("audit reveal payload must be a mapping")
+    try:
+        _validate_transport_tree(payload)
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (MemoryError, RecursionError, TypeError, ValueError) as exc:
+        raise AuditRevealStoreError(
+            "audit reveal exceeds transport resource limits"
+        ) from exc
+    if len(encoded) > _MAX_REVEAL_BYTES:
+        raise AuditRevealStoreError("audit reveal entry exceeds size limit")
+    return encoded
+
+
+def load_bounded_audit_reveal_payload(
+    encoded: bytes | bytearray | memoryview,
+) -> dict[str, Any]:
+    """Load one schema-neutral JSON object under all reveal resource caps."""
+    if not isinstance(encoded, (bytes, bytearray, memoryview)):
+        raise AuditRevealStoreError("audit reveal entry must be bytes")
+    size = encoded.nbytes if isinstance(encoded, memoryview) else len(encoded)
+    if size > _MAX_REVEAL_BYTES:
+        raise AuditRevealStoreError("audit reveal entry exceeds size limit")
+    raw = bytes(encoded)
+    try:
+        _validate_json_resource_shape(raw)
+        # The pre-scan above accounts UTF-8 bytes. Decode explicitly so
+        # json.loads cannot auto-detect UTF-16/32 and bypass that budget.
+        payload = json.loads(raw.decode("utf-8"))
+        _validate_transport_tree(payload)
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        MemoryError,
+        RecursionError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        raise AuditRevealStoreError("audit reveal entry is not valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise AuditRevealStoreError("audit reveal payload must be a JSON object")
+    return payload
+
+
+def encode_audit_reveal_envelope(
+    worker: str,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    reveal: AuditReveal | Mapping[str, Any],
+    *,
+    signer: AuditRevealSigner | None = None,
+    require_auth: bool = False,
+) -> bytes:
+    """Encode the existing canonical v2 reveal envelope.
+
+    This is the one transport codec shared by filesystem and remote stores.
+    Keeping it here preserves the protocol-3/v2 JSON and signature preimage;
+    storage adapters must not grow their own subtly different encoding.
+    """
+    key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
+    material = _normalize_reveal(reveal)
+    payload = {
+        "schema": _SCHEMA,
+        "key": {
+            "worker": key[0],
+            "task_id": key[1],
+            "epoch": key[2],
+            "shard_index": key[3],
+        },
+        "reveal": {
+            "dp_noise_seed": material.dp_noise_seed.hex(),
+            "dp_sigma": material.dp_sigma,
+            "local_entropy": material.local_entropy.hex(),
+            "chain_beacon": material.chain_beacon.hex(),
+            "beacon_block": material.beacon_block,
+            "dp_vrf_pre_output": material.dp_vrf_pre_output.hex(),
+            "dp_vrf_proof": material.dp_vrf_proof.hex(),
+        },
+    }
+    if material.transcript is not None:
+        payload["reveal"]["transcript"] = _encode_transport_value(
+            material.transcript
+        )
+    try:
+        _validate_transport_tree(payload)
+    except (MemoryError, RecursionError, TypeError, ValueError) as exc:
+        raise AuditRevealStoreError(
+            "audit reveal exceeds transport resource limits"
+        ) from exc
+    if signer is not None:
+        signature = bytes(signer(_signature_message(payload)))
+        if len(signature) != 64:
+            raise AuditRevealStoreError(
+                "audit reveal signer must return a 64-byte signature"
+            )
+        payload["auth"] = {
+            "scheme": "substrate-sr25519",
+            "signature": signature.hex(),
+        }
+    elif require_auth:
+        raise AuditRevealStoreError(
+            "authenticated audit reveal publication requires a signer"
+        )
+    return canonical_json_bytes(payload)
+
+
+def decode_audit_reveal_envelope(
+    encoded: bytes | bytearray | memoryview,
+    worker: str,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    *,
+    verifier: AuditRevealVerifier | None = None,
+    require_auth: bool = False,
+) -> AuditReveal:
+    """Decode one bounded envelope and bind it to the requested entry key."""
+    key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
+    payload = _load_audit_reveal_payload(encoded)
+    return _decode_audit_reveal_payload(
+        payload,
+        key,
+        verifier=verifier,
+        require_auth=require_auth,
+    )
+
+
+def audit_reveal_entry_name(
+    worker: str,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+) -> str:
+    """Return the stable v1 mailbox filename for one normalized audit key."""
+    key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
+    digest = hashlib.sha256(
+        b"FLCHAIN-DP-AUDIT-REVEAL-PATH-V1\x00"
+        + key[0].encode("utf-8")
+        + b"\x00"
+        + key[1].to_bytes(8, "big")
+        + key[2].to_bytes(8, "big")
+        + key[3].to_bytes(4, "big")
+    ).hexdigest()
+    return f"reveal-{digest}.json"
+
+
 class AuditRevealStore:
     """Private, atomic file mailbox keyed by one selected commitment."""
 
@@ -128,65 +307,32 @@ class AuditRevealStore:
         reveal: AuditReveal | Mapping[str, Any],
     ) -> Path:
         """Atomically publish reveal material for an already-selected audit."""
-        key = _normalize_key(worker, task_id, epoch, shard_index)
-        material = _normalize_reveal(reveal)
-        payload = {
-            "schema": _SCHEMA,
-            "key": {
-                "worker": key[0],
-                "task_id": key[1],
-                "epoch": key[2],
-                "shard_index": key[3],
-            },
-            "reveal": {
-                "dp_noise_seed": material.dp_noise_seed.hex(),
-                "dp_sigma": material.dp_sigma,
-                "local_entropy": material.local_entropy.hex(),
-                "chain_beacon": material.chain_beacon.hex(),
-                "beacon_block": material.beacon_block,
-                "dp_vrf_pre_output": material.dp_vrf_pre_output.hex(),
-                "dp_vrf_proof": material.dp_vrf_proof.hex(),
-            },
-        }
-        if material.transcript is not None:
-            payload["reveal"]["transcript"] = _encode_transport_value(
-                material.transcript
-            )
-        try:
-            _validate_transport_tree(payload)
-        except (MemoryError, RecursionError, TypeError, ValueError) as exc:
-            raise AuditRevealStoreError(
-                "audit reveal exceeds transport resource limits"
-            ) from exc
-        if self._signer is not None:
-            signature = bytes(self._signer(_signature_message(payload)))
-            if len(signature) != 64:
-                raise AuditRevealStoreError(
-                    "audit reveal signer must return a 64-byte signature"
-                )
-            payload["auth"] = {
-                "scheme": "substrate-sr25519",
-                "signature": signature.hex(),
-            }
-        elif self._require_auth:
-            raise AuditRevealStoreError(
-                "authenticated audit reveal publication requires a signer"
-            )
-        try:
-            _validate_transport_tree(payload)
-            encoded = json.dumps(
-                payload,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            ).encode("utf-8")
-        except (MemoryError, RecursionError, TypeError, ValueError) as exc:
-            raise AuditRevealStoreError(
-                "audit reveal exceeds transport resource limits"
-            ) from exc
-        if len(encoded) > _MAX_REVEAL_BYTES:
-            raise AuditRevealStoreError("audit reveal entry exceeds size limit")
+        key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
+        encoded = encode_audit_reveal_envelope(
+            *key,
+            reveal,
+            signer=self._signer,
+            require_auth=self._require_auth,
+        )
+        return self.publish_encoded(*key, encoded)
 
+    def publish_encoded(
+        self,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        encoded: bytes | bytearray | memoryview,
+    ) -> Path:
+        """Atomically create one bounded JSON entry without overwriting it.
+
+        The method is schema-neutral so a versioned outer codec can share the
+        same local and S3 repository interface. Exact-byte retries succeed;
+        different bytes at the occupied audit key are an explicit conflict.
+        """
+        key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
+        raw = bytes(encoded)
+        load_bounded_audit_reveal_payload(raw)
         destination = self._entry_path(*key)
         descriptor, temporary_name = tempfile.mkstemp(
             dir=self.directory,
@@ -198,13 +344,29 @@ class AuditRevealStore:
                 os.fchmod(descriptor, 0o600)
             with os.fdopen(descriptor, "wb") as handle:
                 descriptor = -1
-                handle.write(encoded)
+                handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary_name, destination)
-            if os.name == "posix":
-                os.chmod(destination, 0o600)
-            self._fsync_directory()
+            for _attempt in range(2):
+                try:
+                    os.link(temporary_name, destination)
+                except FileExistsError:
+                    existing = self._read_encoded(*key, delete=False)
+                    if existing is None:
+                        continue
+                    if existing == raw:
+                        return destination
+                    raise AuditRevealConflictError(
+                        "immutable audit reveal key already contains different bytes"
+                    )
+                else:
+                    if os.name == "posix":
+                        os.chmod(destination, 0o600)
+                    self._fsync_directory()
+                    return destination
+            raise AuditRevealStoreError(
+                "audit reveal entry changed during write-once publication"
+            )
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
@@ -212,8 +374,6 @@ class AuditRevealStore:
                 os.unlink(temporary_name)
             except FileNotFoundError:
                 pass
-        return destination
-
     def peek(
         self,
         worker: str,
@@ -230,7 +390,27 @@ class AuditRevealStore:
         an HONEST worker. The per-verifier daemon must use this; `consume`
         remains for the legacy single-operator loop, which owns the mailbox.
         """
-        return self._read_entry(worker, task_id, epoch, shard_index, delete=False)
+        key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
+        encoded = self.peek_encoded(*key)
+        if encoded is None:
+            return None
+        return decode_audit_reveal_envelope(
+            encoded,
+            *key,
+            verifier=self._verifier,
+            require_auth=self._require_auth,
+        )
+
+    def peek_encoded(
+        self,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+    ) -> bytes | None:
+        """Read exact bounded JSON bytes without decoding a versioned codec."""
+        key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
+        return self._read_encoded(*key, delete=False)
 
     def consume(
         self,
@@ -262,7 +442,7 @@ class AuditRevealStore:
         Committee readers must never call this. The operator janitor calls it
         only after the chain proves the vote/challenge lifecycle is terminal.
         """
-        key = _normalize_key(worker, task_id, epoch, shard_index)
+        key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
         path = self._entry_path(*key)
         try:
             path.unlink()
@@ -280,7 +460,27 @@ class AuditRevealStore:
         *,
         delete: bool,
     ) -> AuditReveal | None:
-        key = _normalize_key(worker, task_id, epoch, shard_index)
+        key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
+        encoded = self._read_encoded(*key, delete=delete)
+        if encoded is None:
+            return None
+        return decode_audit_reveal_envelope(
+            encoded,
+            *key,
+            verifier=self._verifier,
+            require_auth=self._require_auth,
+        )
+
+    def _read_encoded(
+        self,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        *,
+        delete: bool,
+    ) -> bytes | None:
+        key = normalize_audit_reveal_key(worker, task_id, epoch, shard_index)
         path = self._entry_path(*key)
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
@@ -300,119 +500,15 @@ class AuditRevealStore:
                     self._fsync_directory()
                 except FileNotFoundError:
                     pass
-
-        if len(encoded) > _MAX_REVEAL_BYTES:
-            raise AuditRevealStoreError("audit reveal entry exceeds size limit")
-        try:
-            _validate_json_resource_shape(encoded)
-            # The pre-scan above accounts UTF-8 bytes.  Decode explicitly so
-            # json.loads cannot auto-detect UTF-16/32 and bypass that budget.
-            payload = json.loads(encoded.decode("utf-8"))
-            _validate_transport_tree(payload)
-        except (
-            UnicodeDecodeError,
-            json.JSONDecodeError,
-            MemoryError,
-            RecursionError,
-            TypeError,
-            ValueError,
-        ) as exc:
-            raise AuditRevealStoreError("audit reveal entry is not valid JSON") from exc
-        if not isinstance(payload, dict) or payload.get("schema") not in {
-            _SCHEMA,
-            _LEGACY_SCHEMA,
-        }:
-            raise AuditRevealStoreError("unsupported audit reveal schema")
-        if self._require_auth and payload.get("schema") != _SCHEMA:
-            raise AuditRevealStoreError(
-                "authenticated production audit reveals require the v2 schema"
-            )
-        stored_key = payload.get("key")
-        if not isinstance(stored_key, dict):
-            raise AuditRevealStoreError("audit reveal key is missing")
-        try:
-            decoded_key = _normalize_key(
-                stored_key["worker"],
-                stored_key["task_id"],
-                stored_key["epoch"],
-                stored_key["shard_index"],
-            )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise AuditRevealStoreError("audit reveal key is malformed") from exc
-        if decoded_key != key:
-            raise AuditRevealStoreError("audit reveal key does not match mailbox path")
-        auth = payload.get("auth")
-        if auth is None:
-            if self._require_auth:
-                raise AuditRevealStoreError(
-                    "audit reveal is missing worker authentication"
-                )
-        else:
-            if (
-                not isinstance(auth, dict)
-                or auth.get("scheme") != "substrate-sr25519"
-                or not isinstance(auth.get("signature"), str)
-            ):
-                raise AuditRevealStoreError("audit reveal authentication is malformed")
-            if self._verifier is None:
-                if self._require_auth:
-                    raise AuditRevealStoreError(
-                        "audit reveal authentication has no verifier"
-                    )
-            else:
-                unsigned = dict(payload)
-                unsigned.pop("auth", None)
-                try:
-                    signature = _bytes_exact(
-                        auth["signature"], "audit reveal signature", 64
-                    )
-                    authentic = self._verifier(
-                        key[0], _signature_message(unsigned), signature
-                    )
-                except (TypeError, ValueError) as exc:
-                    raise AuditRevealStoreError(
-                        "audit reveal authentication is malformed"
-                    ) from exc
-                if not authentic:
-                    raise AuditRevealStoreError(
-                        "audit reveal worker signature is invalid"
-                    )
-        material = payload.get("reveal")
-        if not isinstance(material, dict):
-            raise AuditRevealStoreError("audit reveal material is missing")
-        if "transcript" in material:
-            material = dict(material)
-            try:
-                material["transcript"] = _decode_transport_value(material["transcript"])
-            except (
-                TypeError,
-                ValueError,
-                ImportError,
-                MemoryError,
-                RecursionError,
-            ) as exc:
-                raise AuditRevealStoreError(
-                    "audit reveal transcript encoding is malformed"
-                ) from exc
-        try:
-            return _normalize_reveal(material, transcript_is_normalized=True)
-        except AuditRevealStoreError:
-            raise
-        except (MemoryError, RecursionError, TypeError, ValueError) as exc:
-            raise AuditRevealStoreError("audit reveal material is malformed") from exc
+        load_bounded_audit_reveal_payload(encoded)
+        return encoded
 
     def _entry_path(
         self, worker: str, task_id: int, epoch: int, shard_index: int
     ) -> Path:
-        digest = hashlib.sha256(
-            b"FLCHAIN-DP-AUDIT-REVEAL-PATH-V1\x00"
-            + worker.encode("utf-8")
-            + b"\x00"
-            + task_id.to_bytes(8, "big")
-            + epoch.to_bytes(8, "big")
-            + shard_index.to_bytes(4, "big")
-        ).hexdigest()
-        return self.directory / f"reveal-{digest}.json"
+        return self.directory / audit_reveal_entry_name(
+            worker, task_id, epoch, shard_index
+        )
 
     def _validate_directory(self) -> None:
         info = self.directory.lstat()
@@ -437,6 +533,104 @@ class AuditRevealStore:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+
+
+def _load_audit_reveal_payload(
+    encoded: bytes | bytearray | memoryview,
+) -> dict[str, Any]:
+    payload = load_bounded_audit_reveal_payload(encoded)
+    if payload.get("schema") not in {
+        _SCHEMA,
+        _LEGACY_SCHEMA,
+    }:
+        raise AuditRevealStoreError("unsupported audit reveal schema")
+    return payload
+
+
+def _decode_audit_reveal_payload(
+    payload: dict[str, Any],
+    key: AuditRevealKey,
+    *,
+    verifier: AuditRevealVerifier | None,
+    require_auth: bool,
+) -> AuditReveal:
+    if require_auth and payload.get("schema") != _SCHEMA:
+        raise AuditRevealStoreError(
+            "authenticated production audit reveals require the v2 schema"
+        )
+    stored_key = payload.get("key")
+    if not isinstance(stored_key, dict):
+        raise AuditRevealStoreError("audit reveal key is missing")
+    try:
+        decoded_key = normalize_audit_reveal_key(
+            stored_key["worker"],
+            stored_key["task_id"],
+            stored_key["epoch"],
+            stored_key["shard_index"],
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AuditRevealStoreError("audit reveal key is malformed") from exc
+    if decoded_key != key:
+        raise AuditRevealStoreError("audit reveal key does not match mailbox path")
+    auth = payload.get("auth")
+    if auth is None:
+        if require_auth:
+            raise AuditRevealStoreError(
+                "audit reveal is missing worker authentication"
+            )
+    else:
+        if (
+            not isinstance(auth, dict)
+            or auth.get("scheme") != "substrate-sr25519"
+            or not isinstance(auth.get("signature"), str)
+        ):
+            raise AuditRevealStoreError("audit reveal authentication is malformed")
+        if verifier is None:
+            if require_auth:
+                raise AuditRevealStoreError(
+                    "audit reveal authentication has no verifier"
+                )
+        else:
+            unsigned = dict(payload)
+            unsigned.pop("auth", None)
+            try:
+                signature = _bytes_exact(
+                    auth["signature"], "audit reveal signature", 64
+                )
+                authentic = verifier(
+                    key[0], _signature_message(unsigned), signature
+                )
+            except (TypeError, ValueError) as exc:
+                raise AuditRevealStoreError(
+                    "audit reveal authentication is malformed"
+                ) from exc
+            if not authentic:
+                raise AuditRevealStoreError(
+                    "audit reveal worker signature is invalid"
+                )
+    material = payload.get("reveal")
+    if not isinstance(material, dict):
+        raise AuditRevealStoreError("audit reveal material is missing")
+    if "transcript" in material:
+        material = dict(material)
+        try:
+            material["transcript"] = _decode_transport_value(material["transcript"])
+        except (
+            TypeError,
+            ValueError,
+            ImportError,
+            MemoryError,
+            RecursionError,
+        ) as exc:
+            raise AuditRevealStoreError(
+                "audit reveal transcript encoding is malformed"
+            ) from exc
+    try:
+        return _normalize_reveal(material, transcript_is_normalized=True)
+    except AuditRevealStoreError:
+        raise
+    except (MemoryError, RecursionError, TypeError, ValueError) as exc:
+        raise AuditRevealStoreError("audit reveal material is malformed") from exc
 
 
 def _signature_message(payload: Mapping[str, Any]) -> bytes:
@@ -694,12 +888,12 @@ def _validate_transport_tree(root: Any) -> None:
     visit(root, 0)
 
 
-def _normalize_key(
+def normalize_audit_reveal_key(
     worker: Any,
     task_id: Any,
     epoch: Any,
     shard_index: Any,
-) -> tuple[str, int, int, int]:
+) -> AuditRevealKey:
     worker_value = str(worker)
     try:
         worker_size = _utf8_size(worker_value)

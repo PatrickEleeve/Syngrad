@@ -28,7 +28,7 @@ privacy = ["opacus>=1.0"]
 # M6 LoRA/adapter training path (WORKER_MODEL=lora)
 lora = ["torch>=2.0", "transformers>=4.40", "peft>=0.10"]
 # M6 S3-compatible DA object store (FLCHAIN_OBJECT_STORE=s3)
-s3 = ["boto3>=1.28"]
+s3 = ["boto3>=1.35.99"]
 dev = [
     "cffi>=1.15",
     "cryptography>=40.0",
@@ -37,7 +37,7 @@ dev = [
     "pytest>=8.3",
 ]
 all = [
-    "boto3>=1.28",
+    "boto3>=1.35.99",
     "cffi>=1.15",
     "cryptography>=40.0",
     "flwr>=1.0",

@@ -14,17 +14,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from scripts.auditor_settle_loop import (
-    RewardMaturityCrank,
-    close_elapsed_audit_challenges,
-    close_elapsed_audit_votes,
-    discover_settlement_frontier,
-    drain_pending_audits,
-    prune_terminal_audit_reveals,
-    validate_audit_transport_config,
-)
-
 from flchain_fl import audit_transport
+from flchain_fl.audit_object_store import AuditRevealStoreRole
 from flchain_fl.audit_transport import AuditRevealStore, AuditRevealStoreError
 from flchain_fl.chain_client import (
     AuditPruneSnapshot,
@@ -35,6 +26,17 @@ from flchain_fl.dp import derive_dp_noise_seed
 from flchain_fl.settlement import AuditReveal
 from flchain_fl.vss_prover import DpPolicy, _dp_noise_commitment, quantize_dp_sigma
 from flchain_fl.worker import FLWorker
+
+from scripts.auditor_settle_loop import (
+    RewardMaturityCrank,
+    _build_operator_audit_reveal_store,
+    close_elapsed_audit_challenges,
+    close_elapsed_audit_votes,
+    discover_settlement_frontier,
+    drain_pending_audits,
+    prune_terminal_audit_reveals,
+    validate_audit_transport_config,
+)
 
 TASK_ID = 7
 LOCAL_ENTROPY = b"l" * 32
@@ -462,7 +464,7 @@ def test_unverified_bypass_is_explicit_and_forbidden_in_production():
     # The production operator never reads verdict material, but it does own
     # the terminal janitor. Omitting the mailbox/queue would retain raw
     # batches and optimizer state forever.
-    with pytest.raises(RuntimeError, match="required for production cleanup"):
+    with pytest.raises(RuntimeError, match="requires FLCHAIN_AUDIT_REVEAL_STORE=s3"):
         validate_audit_transport_config(
             deployment_mode="production",
             reveal_directory=None,
@@ -471,7 +473,8 @@ def test_unverified_bypass_is_explicit_and_forbidden_in_production():
         )
     validate_audit_transport_config(
         deployment_mode="production",
-        reveal_directory=str(Path("private-reveals")),
+        reveal_directory=None,
+        reveal_backend="s3",
         allow_unverified_audits=False,
         resolve_audits=False,
         cleanup_state_path=str(Path("audit-cleanup.json")),
@@ -483,6 +486,57 @@ def test_unverified_bypass_is_explicit_and_forbidden_in_production():
             allow_unverified_audits=False,
             resolve_audits=True,
         )
+
+    with pytest.raises(RuntimeError, match="allowed only"):
+        validate_audit_transport_config(
+            deployment_mode="production",
+            reveal_directory=str(Path("private-reveals")),
+            reveal_backend="local",
+            allow_unverified_audits=False,
+            cleanup_state_path=str(Path("audit-cleanup.json")),
+        )
+    validate_audit_transport_config(
+        deployment_mode="production",
+        reveal_directory=str(Path("private-reveals")),
+        reveal_backend="local",
+        single_host_rehearsal=True,
+        allow_unverified_audits=False,
+        cleanup_state_path=str(Path("audit-cleanup.json")),
+    )
+
+
+def test_operator_reveal_store_roles_are_pinned_to_connected_genesis(monkeypatch):
+    calls = []
+
+    class _Chain:
+        def get_genesis_hash(self):
+            return b"o" * 32
+
+    def fake_builder(env, **kwargs):
+        calls.append((dict(env), dict(kwargs)))
+        return object()
+
+    monkeypatch.setattr(
+        "scripts.auditor_settle_loop.build_audit_reveal_store",
+        fake_builder,
+    )
+    base_env = {"FLCHAIN_AUDIT_REVEAL_STORE": "s3"}
+    reader = _build_operator_audit_reveal_store(
+        _Chain(),
+        role=AuditRevealStoreRole.READER,
+        deployment_mode="production",
+        environ=base_env,
+    )
+    janitor = _build_operator_audit_reveal_store(
+        _Chain(),
+        role=AuditRevealStoreRole.JANITOR,
+        deployment_mode="production",
+        environ=base_env,
+    )
+
+    assert reader is not None and janitor is not None
+    assert [call[1]["role"].value for call in calls] == ["reader", "janitor"]
+    assert all(call[1]["genesis_hash"] == b"o" * 32 for call in calls)
 
 
 def test_production_operator_closes_without_consuming_verifier_reveal(tmp_path):
@@ -627,34 +681,43 @@ def test_settlement_frontier_resumes_from_task_markers_without_history_replay():
             return epoch <= self.settled_through
 
     caught_up = _Chain(settled_through=98)
-    assert discover_settlement_frontier(
-        caught_up,
-        task_id=TASK_ID,
-        current_epoch=100,
-        settle_lag=1,
-    ) == 98
+    assert (
+        discover_settlement_frontier(
+            caught_up,
+            task_id=TASK_ID,
+            current_epoch=100,
+            settle_lag=1,
+        )
+        == 98
+    )
     assert caught_up.reads == [(TASK_ID, 98)]
 
     backlog = _Chain(settled_through=95)
-    assert discover_settlement_frontier(
-        backlog,
-        task_id=TASK_ID,
-        current_epoch=100,
-        settle_lag=1,
-    ) == 95
+    assert (
+        discover_settlement_frontier(
+            backlog,
+            task_id=TASK_ID,
+            current_epoch=100,
+            settle_lag=1,
+        )
+        == 95
+    )
     assert backlog.reads == [
         (TASK_ID, 98),
         (TASK_ID, 97),
         (TASK_ID, 96),
         (TASK_ID, 95),
     ]
-    assert discover_settlement_frontier(
-        backlog,
-        task_id=TASK_ID,
-        current_epoch=100,
-        settle_lag=1,
-        configured_start=12,
-    ) == 12
+    assert (
+        discover_settlement_frontier(
+            backlog,
+            task_id=TASK_ID,
+            current_epoch=100,
+            settle_lag=1,
+            configured_start=12,
+        )
+        == 12
+    )
 
 
 class _RewardMaturityChain:
@@ -808,6 +871,16 @@ def test_operator_retains_reveal_through_challenge_window_then_prunes(tmp_path):
         chain, reveal_store=store, cleanup_state_path=str(state)
     ) == (0, 1)
     chain.challenge = False
+
+    class _MissingVersionStore:
+        def delete(self, *_identity):
+            raise AuditRevealStoreError("S3 object version is unavailable")
+
+    assert prune_terminal_audit_reveals(
+        chain,
+        reveal_store=_MissingVersionStore(),
+        cleanup_state_path=str(state),
+    ) == (0, 1)
     assert prune_terminal_audit_reveals(
         chain, reveal_store=store, cleanup_state_path=str(state)
     ) == (1, 0)

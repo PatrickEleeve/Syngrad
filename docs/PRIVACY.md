@@ -80,25 +80,35 @@ cannot substitute arbitrary entropy or choose among a window of recent
 beacons. Validator collusion over the delayed beacon remains the same
 chain-randomness trust boundary as probabilistic audit selection.
 
-The worker keeps reveal material in memory until its exact
-`(worker, task, epoch, shard)` appears in `PendingAudits`. It then writes the
-private, finite tagged `flchain-dp-audit-reveal-v2` envelope
-(`FLCHAIN_DP_AUDIT_REVEAL_DIR`) and sr25519-signs its canonical unsigned payload
-with the worker account. Committee members authenticate and read it
-non-destructively. Missing, unreadable, malformed or authentication-invalid
-material is `INCONCLUSIVE`, so the verifier abstains; it never auto-passes and
-is not evidence for worker FAIL. The operator persists terminal cleanup state,
-retains the reveal through any fraud-challenge window, and deletes it only once
-no reader can still need it. This is selected-round disclosure, not a
-zero-knowledge proof: the selected committee can remove the scalar norm noise
-for audited rounds, so committee confidentiality is still assumed. Unselected
-rounds never publish their seed.
+The worker keeps reveal material private until its exact
+`(worker, task, epoch, shard)` appears in `PendingAudits`. Protocol 5 then
+constructs and fsyncs one finite `flchain-dp-audit-reveal-v3` envelope, signed
+by the worker over a canonical context containing chain genesis, raw worker
+account, frozen beacon/policy/selected steps and all commitment roots. It
+commits `SHA256(exact signed bytes)` through FlPow call 19, waits until that
+digest is visible in one GRANDPA-finalized context, and only then publishes the
+same bytes. Verifiers fetch non-destructively and require chain digest, context
+and signature equality before replay. Missing, unreadable, malformed,
+digest-conflicting or authentication-invalid material is `INCONCLUSIVE`, so a
+verifier abstains; it never auto-passes and is not evidence for worker FAIL.
+The operator retains the object through any fraud-challenge window. After
+terminal chain state the janitor requests deletion of the observed version;
+COMPLIANCE retention can defer that request with 403, so cleanup stays queued
+and retries after expiry. An unversioned delete marker is not early erasure of
+the locked version. Unselected rounds never publish their seed.
 
-The shared POSIX mailbox is a trusted single-host/co-located rehearsal only.
-The signature authenticates content but provides neither remote availability
-nor confidentiality/role ACLs. Real multi-host production remains blocked on
-authenticated and confidential remote DA with per-worker write ACLs and
-verifier read ACLs.
+Production uses the role-scoped S3-compatible store. Its names are scoped by
+genesis and an opaque worker prefix; the client requires HTTPS verification,
+the expected bucket owner, conditional create, provider checksum plus exact
+digest metadata, bounded reads and one configured SSE-KMS key. The worker,
+verifier and janitor use distinct writer/reader/delete roles, which bucket and
+IAM policies must independently enforce. This is selected-round disclosure,
+not zero knowledge or end-to-end encryption: SSE-KMS protects provider storage
+but every authorized reader and the trusted storage/KMS control plane can see
+the raw records. Nor does S3 prove which party caused an object to be missing.
+Local POSIX is a trusted single-host rehearsal only; production acceptance
+still requires reviewed IAM/KMS/retention controls and multi-host failure
+evidence.
 
 **On-chain DP budget (conservative ceiling).** Each verified commitment
 charges the `(worker, task)` pair `FlPow::DpBudgetSpentMilli` with a
@@ -412,7 +422,7 @@ they do different jobs —
 **It is now counted — and deliberately kept out of ε.**
 `dp.AuditDisclosureLedger` tracks, per worker and across restarts, how many
 raw records have actually been revealed and in how many audits. Immediately
-before mailbox publication, the worker durably journals the exact payload
+before remote publication, the worker durably journals the exact payload
 count plus the ledger's baseline and target. If publication succeeds, or if a
 crash/transport error leaves its outcome ambiguous, restart reconciliation
 conservatively advances that keyed target exactly once. It cannot safely claim

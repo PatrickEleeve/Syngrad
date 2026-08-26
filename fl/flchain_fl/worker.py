@@ -40,12 +40,14 @@ from .audit_reveal_state import (
     DISCLOSURE_RECORDS_FIELD,
     MAX_PENDING_AUDIT_REVEALS,
     OPENING_PUBLISHED_FIELD,
+    PREPARED_ENVELOPE_DIGEST_FIELD,
     SUBMISSION_CONFIRMED,
     SUBMISSION_PREPARED,
     SUBMISSION_STATE_FIELD,
     SUBMISSION_STATES,
     SUBMISSION_SUBMITTING,
     PendingAuditRevealState,
+    PreparedAuditRevealEnvelopeStore,
 )
 from .chain_client import (
     InMemoryChainClient,
@@ -99,7 +101,9 @@ else:  # pragma: no cover - import guard for environments without grpcio
 # MED-12: ``get_global_model`` historically served the WHOLE vector for
 # ``limit=0``, which exceeds the gRPC message limit for large models. Clients
 # clamp ``limit=0`` to this bounded page size and page explicitly.
-DEFAULT_GLOBAL_MODEL_PAGE_SIZE = int(os.getenv("AGGREGATOR_GLOBAL_MODEL_PAGE_SIZE", "65536"))
+DEFAULT_GLOBAL_MODEL_PAGE_SIZE = int(
+    os.getenv("AGGREGATOR_GLOBAL_MODEL_PAGE_SIZE", "65536")
+)
 
 
 @dataclass(slots=True)
@@ -130,13 +134,17 @@ class PendingCommitmentRecoveryError(RuntimeError):
 
 
 class AggregatorClient:
-    _RETRYABLE_GRPC_CODES = frozenset(
-        {
-            grpc.StatusCode.UNAVAILABLE,
-            grpc.StatusCode.DEADLINE_EXCEEDED,
-            grpc.StatusCode.RESOURCE_EXHAUSTED,
-        }
-    ) if grpc is not None else frozenset()
+    _RETRYABLE_GRPC_CODES = (
+        frozenset(
+            {
+                grpc.StatusCode.UNAVAILABLE,
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+            }
+        )
+        if grpc is not None
+        else frozenset()
+    )
 
     def __init__(
         self,
@@ -198,7 +206,9 @@ class AggregatorClient:
             with open(tls_ca_cert_path, "rb") as f:
                 ca_cert = f.read()
             credentials = grpc.ssl_channel_credentials(root_certificates=ca_cert)
-            self._channel = grpc.secure_channel(self.target, credentials, options=channel_options)
+            self._channel = grpc.secure_channel(
+                self.target, credentials, options=channel_options
+            )
         else:
             if not _allow_insecure_grpc_target(self.target):
                 raise RuntimeError(
@@ -379,7 +389,9 @@ class AggregatorClient:
         )
         chunks = chunk_vector(masked, chunk_size=int(chunk_size))
         if len(chunks) != total_chunks:
-            raise RuntimeError("masked vector chunk count changed after cohort preparation")
+            raise RuntimeError(
+                "masked vector chunk count changed after cohort preparation"
+            )
 
         stream_hashes: dict[str, bytes] = {}
         for peer_id, peer_public_key in peer_keys.items():
@@ -490,15 +502,17 @@ class AggregatorClient:
                     nonce = secrets.token_bytes(32)
                     opening = DHMaskingProtocol.encode_unmask_share(contribution, nonce)
                     openings[peer_id] = opening
-                    unmask_commitments[peer_id] = DHMaskingProtocol.unmask_share_commitment(
-                        task_id=task_id,
-                        epoch=epoch,
-                        revealer_id=worker_id,
-                        dropped_peer_id=peer_id,
-                        revealer_public_key=public_key,
-                        dropped_peer_public_key=peer_public_key,
-                        contribution=contribution,
-                        nonce=nonce,
+                    unmask_commitments[peer_id] = (
+                        DHMaskingProtocol.unmask_share_commitment(
+                            task_id=task_id,
+                            epoch=epoch,
+                            revealer_id=worker_id,
+                            dropped_peer_id=peer_id,
+                            revealer_public_key=public_key,
+                            dropped_peer_public_key=peer_public_key,
+                            contribution=contribution,
+                            nonce=nonce,
+                        )
                     )
                 # Center the masked value into the signed output group so masks
                 # cancel modulo 2^k when the aggregator sums all submissions.
@@ -594,10 +608,9 @@ class AggregatorClient:
                 **self._rpc_call_kwargs(),
             ),
         )
-        if (
-            bytes(response.payload_root) != bytes(payload_root)
-            or int(response.protocol_version) != int(protocol_version)
-        ):
+        if bytes(response.payload_root) != bytes(payload_root) or int(
+            response.protocol_version
+        ) != int(protocol_version):
             raise RuntimeError(
                 "aggregator chunk acknowledgement is bound to a different "
                 "payload root or protocol version"
@@ -723,7 +736,10 @@ class AggregatorClient:
         if self._secure_agg_protocol != "dh":
             raise RuntimeError("vector secure aggregation requires the DH protocol")
         if prepared_payload is None:
-            if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+            if (
+                os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+                == "production"
+            ):
                 raise RuntimeError(
                     "production upload requires payload prepared before the chain commitment"
                 )
@@ -906,11 +922,12 @@ class AggregatorClient:
             ack = self._call_with_retry("stream_gradient_chunks", _stream_attempt)
             if not ack.accepted:
                 raise RuntimeError(f"streaming upload rejected: {ack.message}")
-            if (
-                bytes(ack.payload_root) != bytes(payload_root)
-                or int(ack.protocol_version) != int(protocol_version)
-            ):
-                raise RuntimeError("stream acknowledgement is bound to another payload root")
+            if bytes(ack.payload_root) != bytes(payload_root) or int(
+                ack.protocol_version
+            ) != int(protocol_version):
+                raise RuntimeError(
+                    "stream acknowledgement is bound to another payload root"
+                )
             # The ack carries receipts for the FULL stored vector (including
             # chunks from an earlier aborted stream), so persisting from the
             # ack alone covers everything without double-writing the status
@@ -1083,9 +1100,7 @@ class AggregatorClient:
                     str(worker) for worker in response.dropped_worker_ids
                 ]
             if time.monotonic() >= deadline:
-                raise SeedNotReadyTimeout(
-                    "timed out waiting for the round sketch seed"
-                )
+                raise SeedNotReadyTimeout("timed out waiting for the round sketch seed")
             if on_wait is not None:
                 try:
                     on_wait()
@@ -1142,14 +1157,18 @@ class AggregatorClient:
             lambda: self._stub.GetRoundSketchSeed(request, **self._rpc_call_kwargs()),
         )
 
-    def get_global_model(self, *, worker_id: str, task_id: int, offset: int = 0, limit: int = 0):
+    def get_global_model(
+        self, *, worker_id: str, task_id: int, offset: int = 0, limit: int = 0
+    ):
         """Fetch the accumulated global mean-delta vector (one page).
 
         MED-12: ``limit=0`` is clamped to a bounded page size instead of
         returning the whole vector, so a single call can never exceed the gRPC
         message limit. Use :meth:`fetch_global_model` to page the full vector."""
         requested = (
-            DEFAULT_GLOBAL_MODEL_PAGE_SIZE if limit is None or int(limit) <= 0 else int(limit)
+            DEFAULT_GLOBAL_MODEL_PAGE_SIZE
+            if limit is None or int(limit) <= 0
+            else int(limit)
         )
         page_limit = min(requested, DEFAULT_GLOBAL_MODEL_PAGE_SIZE)
         request = worker_pb2.GlobalModelRequest(
@@ -1196,7 +1215,10 @@ class AggregatorClient:
                     offset=len(delta),
                     limit=page_size,
                 )
-                if int(page.rounds_aggregated) != rounds or int(page.vector_length) != total:
+                if (
+                    int(page.rounds_aggregated) != rounds
+                    or int(page.vector_length) != total
+                ):
                     # A round finalized mid-fetch; restart for a consistent view.
                     break
                 if not page.accumulated_delta:
@@ -1236,7 +1258,9 @@ class AggregatorClient:
         for dropped_peer_id in dropped_peer_ids:
             peer_key = peer_keys.get(dropped_peer_id)
             if peer_key is None:
-                raise ValueError(f"missing DH public key for dropped peer {dropped_peer_id}")
+                raise ValueError(
+                    f"missing DH public key for dropped peer {dropped_peer_id}"
+                )
             opening = openings.get(dropped_peer_id)
             if opening is None:
                 raise RuntimeError(
@@ -1269,7 +1293,10 @@ class AggregatorClient:
             try:
                 return invoke()
             except grpc.RpcError as exc:
-                if not self._should_retry_rpc_error(exc) or attempt >= self._max_retries:
+                if (
+                    not self._should_retry_rpc_error(exc)
+                    or attempt >= self._max_retries
+                ):
                     raise
             except OSError:
                 if attempt >= self._max_retries:
@@ -1280,7 +1307,9 @@ class AggregatorClient:
                 self._sleep(delay)
             delay = min(
                 self._max_backoff_seconds,
-                delay * self._backoff_multiplier if delay > 0 else self._initial_backoff_seconds,
+                delay * self._backoff_multiplier
+                if delay > 0
+                else self._initial_backoff_seconds,
             )
 
     def _should_retry_rpc_error(self, exc: grpc.RpcError) -> bool:
@@ -1303,9 +1332,15 @@ class AggregatorClient:
 
         for epoch in [epoch for epoch in self._dh_keypairs_by_epoch if epoch <= cutoff]:
             self._dh_keypairs_by_epoch.pop(epoch, None)
-        for epoch in [epoch for epoch in self._peer_public_keys_by_epoch if epoch <= cutoff]:
+        for epoch in [
+            epoch for epoch in self._peer_public_keys_by_epoch if epoch <= cutoff
+        ]:
             self._peer_public_keys_by_epoch.pop(epoch, None)
-        for round_key in [round_key for round_key in self._unmask_openings_by_round if round_key[1] <= cutoff]:
+        for round_key in [
+            round_key
+            for round_key in self._unmask_openings_by_round
+            if round_key[1] <= cutoff
+        ]:
             self._unmask_openings_by_round.pop(round_key, None)
 
 
@@ -1322,6 +1357,7 @@ class FLWorker:
         # via the conservative elementwise-max merge in load_state_dict).
         self._dp_state_file = os.getenv("FLCHAIN_DP_STATE_FILE") or None
         deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+        self._deployment_mode = deployment_mode
         if deployment_mode == "production" and not self._dp_state_file:
             raise RuntimeError(
                 "FLCHAIN_DP_STATE_FILE is required in production so the tight "
@@ -1396,6 +1432,25 @@ class FLWorker:
             if self._audit_reveal_state_file
             else None
         )
+        explicit_envelope_dir = os.getenv(
+            "FLCHAIN_PREPARED_AUDIT_REVEAL_DIR", ""
+        ).strip()
+        if explicit_envelope_dir:
+            envelope_dir = explicit_envelope_dir
+        elif self._audit_reveal_state_file:
+            envelope_dir = os.path.join(
+                os.path.dirname(os.path.abspath(self._audit_reveal_state_file)),
+                "prepared-envelopes",
+            )
+        else:
+            envelope_dir = ""
+        if deployment_mode == "production" and not envelope_dir:
+            raise RuntimeError(
+                "durable prepared audit reveal storage is required in production"
+            )
+        self._prepared_audit_reveal_store = (
+            PreparedAuditRevealEnvelopeStore(envelope_dir) if envelope_dir else None
+        )
         self.audit_reveals: dict[tuple[str, int, int, int], dict[str, Any]] = (
             self._audit_reveal_state.load() if self._audit_reveal_state else {}
         )
@@ -1429,7 +1484,10 @@ class FLWorker:
     ) -> None:
         store = self._prepared_payload_store
         if store is None:
-            if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+            if (
+                os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+                == "production"
+            ):
                 raise RuntimeError("production prepared payload store is unavailable")
             return
         prepared = v2_update.get("prepared_payload")
@@ -1593,6 +1651,16 @@ class FLWorker:
         if not removable:
             return 0
         snapshot = dict(self.audit_reveals)
+        prepared_store = getattr(self, "_prepared_audit_reveal_store", None)
+        if prepared_store is not None:
+            for key in removable:
+                digest = self.audit_reveals[key].get(PREPARED_ENVELOPE_DIGEST_FIELD)
+                if digest is not None:
+                    # The finalized snapshot already proved this audit and
+                    # every delayed selection terminal. Delete only the exact
+                    # content-addressed private spool entry; the remote
+                    # janitor has its own chain-gated lifecycle.
+                    prepared_store.delete(key, bytes(digest))
         for key in removable:
             self.audit_reveals.pop(key, None)
         try:
@@ -1637,10 +1705,11 @@ class FLWorker:
             selection.add((epoch, str(worker)))
         return task_epoch, pending, frozenset(selection)
 
-    def _ensure_audit_reveal_capacity(
-        self, key: tuple[str, int, int, int]
-    ) -> None:
-        if key in self.audit_reveals or len(self.audit_reveals) < self._max_audit_reveals:
+    def _ensure_audit_reveal_capacity(self, key: tuple[str, int, int, int]) -> None:
+        if (
+            key in self.audit_reveals
+            or len(self.audit_reveals) < self._max_audit_reveals
+        ):
             return
         self._prune_finished_audit_reveals()
         if len(self.audit_reveals) >= self._max_audit_reveals:
@@ -1687,6 +1756,7 @@ class FLWorker:
             not in {
                 SUBMISSION_STATE_FIELD,
                 OPENING_PUBLISHED_FIELD,
+                PREPARED_ENVELOPE_DIGEST_FIELD,
                 *DISCLOSURE_JOURNAL_FIELDS,
             }
         }
@@ -1697,7 +1767,9 @@ class FLWorker:
         submission_state: str,
     ) -> None:
         if submission_state not in SUBMISSION_STATES:
-            raise ValueError(f"invalid audit reveal submission state {submission_state!r}")
+            raise ValueError(
+                f"invalid audit reveal submission state {submission_state!r}"
+            )
         reveal = self.audit_reveals.get(key)
         if reveal is None:
             raise RuntimeError("pending audit reveal disappeared during submission")
@@ -1708,9 +1780,7 @@ class FLWorker:
             {**reveal, SUBMISSION_STATE_FIELD: submission_state},
         )
 
-    def _set_audit_opening_published(
-        self, key: tuple[str, int, int, int]
-    ) -> None:
+    def _set_audit_opening_published(self, key: tuple[str, int, int, int]) -> None:
         reveal = self.audit_reveals.get(key)
         if reveal is None:
             raise RuntimeError("pending audit reveal disappeared during publication")
@@ -1801,6 +1871,114 @@ class FLWorker:
             "worker refuses to overwrite it",
         )
 
+    def _load_or_prepare_audit_reveal_envelope(
+        self,
+        key: tuple[str, int, int, int],
+        material: dict[str, Any],
+        context: Any,
+    ) -> tuple[bytes, bytes]:
+        """Persist one exact signed V5 envelope before any chain/network I/O."""
+        prepared_store = getattr(self, "_prepared_audit_reveal_store", None)
+        if prepared_store is None:
+            raise RuntimeError("prepared audit reveal envelope store is unavailable")
+        reveal = self.audit_reveals.get(key)
+        if reveal is None:
+            raise RuntimeError("pending audit reveal disappeared before encoding")
+        existing = reveal.get(PREPARED_ENVELOPE_DIGEST_FIELD)
+        if existing is not None:
+            digest = bytes(existing)
+            return prepared_store.load(key, digest), digest
+
+        signer = getattr(self.chain_client, "sign_audit_reveal", None)
+        if not callable(signer):
+            raise RuntimeError("chain client has no audit reveal signer")
+        from .audit_reveal_v5 import (
+            audit_reveal_v5_digest,
+            encode_audit_reveal_envelope_v5,
+        )
+
+        encoded = encode_audit_reveal_envelope_v5(
+            *key,
+            material,
+            context=context,
+            signer=signer,
+        )
+        digest = prepared_store.save(key, encoded)
+        if digest != audit_reveal_v5_digest(encoded):
+            raise RuntimeError("prepared audit reveal digest is inconsistent")
+        # This fsync happens before call 19. A process can therefore never
+        # commit bytes that it cannot reload after losing the RPC response.
+        self._store_audit_reveal(
+            key,
+            {
+                **self.audit_reveals[key],
+                PREPARED_ENVELOPE_DIGEST_FIELD: digest,
+            },
+        )
+        return encoded, digest
+
+    def _publish_chain_anchored_audit_reveal(
+        self,
+        store: Any,
+        key: tuple[str, int, int, int],
+        material: dict[str, Any],
+        context: Any,
+    ) -> bool:
+        """Commit, reconcile and publish one exact V5 envelope.
+
+        Returns ``False`` when call 19 has been submitted but its digest is
+        not yet visible at a GRANDPA-finalized head. The next polling pass
+        reloads the same signed bytes and continues; it never re-signs.
+        """
+        encoded, digest = self._load_or_prepare_audit_reveal_envelope(
+            key, material, context
+        )
+        context_reader = getattr(self.chain_client, "get_audit_reveal_context", None)
+        committer = getattr(self.chain_client, "commit_audit_reveal_digest", None)
+        verifier = getattr(self.chain_client, "verify_audit_reveal_signature", None)
+        raw_publisher = getattr(store, "publish_encoded", None)
+        if not all(
+            callable(item)
+            for item in (context_reader, committer, verifier, raw_publisher)
+        ):
+            raise RuntimeError("protocol-V5 audit reveal interfaces are incomplete")
+
+        chain_digest = getattr(context, "reveal_digest", None)
+        if chain_digest is None:
+            committer(key[1], key[0], key[2], key[3], digest)
+            # Inclusion is not finality. Re-read the entire immutable context
+            # at one finalized head and publish only if the exact digest is
+            # already visible there. Otherwise the next loop retries safely.
+            context = context_reader(key[1], key[0], key[2], key[3])
+            chain_digest = getattr(context, "reveal_digest", None)
+            if context is None or chain_digest is None:
+                return False
+        if bytes(chain_digest) != digest:
+            raise RuntimeError(
+                "on-chain audit reveal digest conflicts with private prepared bytes"
+            )
+
+        from .audit_reveal_v5 import decode_audit_reveal_envelope_v5
+
+        prepared = decode_audit_reveal_envelope_v5(
+            encoded,
+            *key,
+            context=context,
+            expected_digest=digest,
+            verifier=verifier,
+        )
+        # Journal immediately before the first operation that can disclose
+        # records outside the worker. A crash after this point conservatively
+        # charges once even if the publish response is lost.
+        self._prepare_audit_disclosure(key, prepared.transcript)
+        reference = raw_publisher(*key, encoded)
+        remote_digest = getattr(reference, "sha256", digest.hex())
+        if str(remote_digest).removeprefix("0x").lower() != digest.hex():
+            raise RuntimeError("remote audit reveal store returned another digest")
+        self._set_audit_opening_published(key)
+        self._reconcile_audit_disclosure(key)
+        return True
+
     def publish_selected_audit_reveals(self, store: Any) -> int:
         """Publish only reveals that the chain has selected for audit.
 
@@ -1842,9 +2020,51 @@ class FLWorker:
                 continue
             # P2b: attach the transcript opening for the steps the CHAIN
             # selected. Without it the committee has nothing to re-execute
-            # and scores the round as unauditable — which is a failure, so a
-            # PoTT worker that skips this is slashing itself.
+            # and must abstain: unavailable material is INCONCLUSIVE, never a
+            # fabricated PASS or an infrastructure-induced worker FAIL.
             transcript = self._pott_audit_reveal(key[2], key[3])
+            reveal = self.audit_reveals[key]
+            material = self._audit_reveal_material(reveal)
+            if transcript is not None:
+                material["transcript"] = transcript
+
+            context_reader = getattr(
+                self.chain_client, "get_audit_reveal_context", None
+            )
+            v5 = (
+                callable(context_reader)
+                and self._prepared_audit_reveal_store is not None
+                and callable(getattr(store, "publish_encoded", None))
+            )
+            if v5:
+                context = context_reader(task_id, worker, key[2], key[3])
+                if context is None:
+                    # Missing finalized beacon/policy/commitment state is
+                    # unknown, never permission to publish unbound bytes.
+                    if getattr(self, "_deployment_mode", "local") == "production":
+                        continue
+                    # Explicitly permissive dev/in-memory clients retain the
+                    # historical mailbox path until their fixture models the
+                    # full spec-36 context. This fallback is unreachable in
+                    # production and is not advertised as remotely anchored.
+                    v5 = False
+                else:
+                    if self._publish_chain_anchored_audit_reveal(
+                        store, key, material, context
+                    ):
+                        published += 1
+                    continue
+
+            if getattr(self, "_deployment_mode", "local") == "production":
+                raise RuntimeError(
+                    "production audit reveal publication requires protocol-V5 "
+                    "finalized context, durable spool and raw write-once store"
+                )
+
+            # Legacy/local protocol-3 mailbox path. Production spec 36 always
+            # has the V5 chain/spool/raw-store interfaces above; retaining the
+            # old path keeps dependency-light unit and development clients
+            # usable without pretending their reveal is remotely anchored.
             self._prepare_audit_disclosure(key, transcript)
             # Preparing the disclosure journal replaces the in-memory mapping,
             # so build the public material from the refreshed entry.
@@ -1920,9 +2140,7 @@ class FLWorker:
             },
         )
 
-    def _reconcile_audit_disclosure(
-        self, key: tuple[str, int, int, int]
-    ) -> bool:
+    def _reconcile_audit_disclosure(self, key: tuple[str, int, int, int]) -> bool:
         """Charge one publication-intent journal exactly once when needed."""
         reveal = self.audit_reveals.get(key)
         if (
@@ -1999,10 +2217,9 @@ class FLWorker:
         same indices, and deriving them locally from moving entropy would
         produce an opening for steps nobody asked about.
 
-        Failures are reported, not raised: the DP reveal must still be
-        published, and a worker that cannot open its transcript is going to
-        fail the audit — which is the correct outcome, arrived at on-chain
-        rather than by dropping the whole publish.
+        Failures are reported, not raised: the DP reveal can still be
+        published, but a verifier that cannot re-execute every selected step
+        must abstain and leave the audit INCONCLUSIVE.
         """
         session = getattr(self, "pott_session", None)
         if session is None:
@@ -2076,7 +2293,10 @@ class FLWorker:
             "p_min": p_min,
             "max_safe_clip": (p_min - 1) / (1 << bits),
         }
-        if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+        if (
+            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+            == "production"
+        ):
             raise RuntimeError(
                 "DP/VSS range incoherent: MAX_GRADIENT_NORM * 2^quantization_bits "
                 f"= {ceiling} >= p_min {p_min}; noisy norm commits can overflow "
@@ -2133,7 +2353,10 @@ class FLWorker:
                 raise ValueError("chain beacon must be a non-zero 32-byte hash")
             return int(block_number), beacon
         except Exception as exc:
-            if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+            if (
+                os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+                == "production"
+            ):
                 raise RuntimeError(
                     "could not obtain a finalized chain beacon for DP noise; "
                     "refusing production commitment"
@@ -2154,9 +2377,7 @@ class FLWorker:
         therefore verify both the proof and that the worker had no alternate
         key/beacon pair to grind.
         """
-        if _rust_privacy is not None and hasattr(
-            _rust_privacy, "sign_sr25519_vrf"
-        ):
+        if _rust_privacy is not None and hasattr(_rust_privacy, "sign_sr25519_vrf"):
             result = _rust_privacy.sign_sr25519_vrf(
                 self._vrf_keypair[1],
                 int(self.config.chain.task_id),
@@ -2171,7 +2392,10 @@ class FLWorker:
                 raise RuntimeError("Rust DP VRF returned malformed output")
             return output, pre_output, proof
 
-        if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+        if (
+            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+            == "production"
+        ):
             raise RuntimeError(
                 "production DP entropy requires the flchain_privacy sr25519 VRF"
             )
@@ -2218,7 +2442,9 @@ class FLWorker:
                 "without spending DP budget"
             )
         effective_num_steps = (
-            int(num_steps) if num_steps is not None else int(self.config.worker.local_steps)
+            int(num_steps)
+            if num_steps is not None
+            else int(self.config.worker.local_steps)
         )
         # The real charge stays after the durable ``prepared`` guard, but a
         # read-only budget preflight belongs before all round preparation. A
@@ -2638,11 +2864,15 @@ def _generate_vrf_keypair(seed: bytes | None = None) -> tuple[bytes, bytes]:
     """Generate an sr25519 VRF keypair as `(public_key, 32-byte seed)`."""
     if seed is not None and len(seed) != 32:
         raise ValueError("VRF seed must be exactly 32 bytes")
-    if _rust_privacy is not None and hasattr(_rust_privacy, "generate_sr25519_vrf_keypair"):
+    if _rust_privacy is not None and hasattr(
+        _rust_privacy, "generate_sr25519_vrf_keypair"
+    ):
         if seed is None:
             public_key, generated_seed = _rust_privacy.generate_sr25519_vrf_keypair()
         else:
-            public_key, generated_seed = _rust_privacy.generate_sr25519_vrf_keypair(seed)
+            public_key, generated_seed = _rust_privacy.generate_sr25519_vrf_keypair(
+                seed
+            )
         return bytes(public_key), bytes(generated_seed)
 
     if sr25519 is not None:
@@ -2652,6 +2882,7 @@ def _generate_vrf_keypair(seed: bytes | None = None) -> tuple[bytes, bytes]:
 
     # Fallback: return dummy keypair for in-memory-only mode
     import secrets as _secrets
+
     dummy = seed or _secrets.token_bytes(32)
     return (dummy, dummy)
 
@@ -2676,7 +2907,9 @@ def _load_or_create_vrf_keypair(path: str) -> tuple[bytes, bytes]:
         if len(seed) != 32:
             raise RuntimeError("FLCHAIN_VRF_SEED_FILE must contain exactly 32 bytes")
         if os.name == "posix" and os.stat(seed_path).st_mode & 0o077:
-            raise RuntimeError("FLCHAIN_VRF_SEED_FILE permissions must be 0600 or stricter")
+            raise RuntimeError(
+                "FLCHAIN_VRF_SEED_FILE permissions must be 0600 or stricter"
+            )
         return seed
 
     try:
@@ -2768,7 +3001,11 @@ def _sign_vrf(
             header = chain_client._substrate.get_block_header(head)
             head_hash = bytes.fromhex(str(head).removeprefix("0x"))
             raw_number = header.get("header", {}).get("number", 0)
-            head_number = int(str(raw_number), 0) if isinstance(raw_number, str) else int(raw_number)
+            head_number = (
+                int(str(raw_number), 0)
+                if isinstance(raw_number, str)
+                else int(raw_number)
+            )
         except Exception as exc:
             # Do NOT silently fall back to an all-zero context on the real
             # chain: signing the audit VRF over a known constant input destroys
@@ -2814,6 +3051,7 @@ def _sign_vrf(
 
     # Fallback for in-memory mode only: HMAC-based placeholder.
     import hmac as _hmac
+
     sig = _hmac.new(keypair[1], vrf_input, hashlib.sha256).digest()
     output = hashlib.sha256(sig).digest()
     return {
@@ -2845,7 +3083,9 @@ def _bundle_to_proto_commitment(
             value=_int_to_bytes(bundle.commitment)
         ),
         range_proof=_serialize_range_proof(bundle.range_proof, bundle.quantized_norm),
-        public_mod_proof=_serialize_mod_proof(bundle.public_mod_proof, bundle.quantized_norm),
+        public_mod_proof=_serialize_mod_proof(
+            bundle.public_mod_proof, bundle.quantized_norm
+        ),
         mod_proof=_serialize_mod_proof(bundle.mod_proof, bundle.quantized_norm),
         gradient_norm_quantized=bundle.quantized_norm,
         num_samples=num_samples,
@@ -2863,7 +3103,9 @@ def _bundle_to_proto_commitment(
         masked_payload_hash=metadata.get("masked_payload_hash", b""),
         params_id=metadata.get("params_id", b""),
         protocol_version=(
-            PAYLOAD_PROTOCOL_VERSION if metadata.get("verification_profile") == "V2Sketch" else 0
+            PAYLOAD_PROTOCOL_VERSION
+            if metadata.get("verification_profile") == "V2Sketch"
+            else 0
         ),
         vector_meta=(
             flchain_pb2.VectorCommitmentMetaData(
@@ -2938,14 +3180,11 @@ def _build_v2_update_metadata(
             "protocol_version": PAYLOAD_PROTOCOL_VERSION,
             "cohort_hash": b"\x00" * 32,
             "payload_root": local_manifest.root,
-            "masked_payload_hash": hashlib.sha256(
-                b"".join(local_chunks)
-            ).digest(),
+            "masked_payload_hash": hashlib.sha256(b"".join(local_chunks)).digest(),
             "chunks": tuple(local_chunks),
             "payload_hashes": tuple(local_manifest.chunk_hashes),
             "payload_proofs": tuple(
-                tuple(local_manifest.proof(index))
-                for index in range(len(local_chunks))
+                tuple(local_manifest.proof(index)) for index in range(len(local_chunks))
             ),
             "stream_hashes": {},
             "vector_length": len(quantized_values),
@@ -2963,13 +3202,10 @@ def _build_v2_update_metadata(
         vector_len=len(quantized_values),
     )
     if (
-        int(prepared_payload.get("protocol_version", -1))
-        != PAYLOAD_PROTOCOL_VERSION
-        or int(prepared_payload.get("vector_length", -1))
-        != len(quantized_values)
+        int(prepared_payload.get("protocol_version", -1)) != PAYLOAD_PROTOCOL_VERSION
+        or int(prepared_payload.get("vector_length", -1)) != len(quantized_values)
         or int(prepared_payload.get("total_chunks", -1)) != len(chunks)
-        or bytes(prepared_payload.get("payload_root", b""))
-        != prepared_manifest.root
+        or bytes(prepared_payload.get("payload_root", b"")) != prepared_manifest.root
     ):
         raise ValueError("prepared payload context/root is inconsistent")
     payload_hashes = tuple(
@@ -3053,7 +3289,9 @@ def build_sketch_opening(
         return None
     count = min(int(sketch_dim), len(quantized_values))
     coords = derive_signed_coordinates(sketch_seed, len(quantized_values), count)
-    sketch_values = [coord.sign * int(quantized_values[coord.index]) for coord in coords]
+    sketch_values = [
+        coord.sign * int(quantized_values[coord.index]) for coord in coords
+    ]
     openings = [
         flchain_pb2.SketchCoordinateOpening(
             coordinate_index=coord.index,
@@ -3191,7 +3429,9 @@ def _select_secure_agg_protocol(protocol: str | None) -> str:
         raise ValueError(f"unsupported secure aggregation protocol: {requested}")
     if requested == "simple":
         if os.getenv("FLCHAIN_ALLOW_SIMPLE_AGG", "0") != "1":
-            raise ValueError("simple secure aggregation is disabled unless FLCHAIN_ALLOW_SIMPLE_AGG=1")
+            raise ValueError(
+                "simple secure aggregation is disabled unless FLCHAIN_ALLOW_SIMPLE_AGG=1"
+            )
         return "simple"
 
     try:
@@ -3443,9 +3683,7 @@ def _submit_v2_data_plane(
         except Exception:  # noqa: BLE001
             seed_resp = None
         if seed_resp is not None and getattr(seed_resp, "ready", False):
-            current_dropped = {
-                str(worker) for worker in seed_resp.dropped_worker_ids
-            }
+            current_dropped = {str(worker) for worker in seed_resp.dropped_worker_ids}
             extra = current_dropped - known_dropped
             if extra:
                 aggregator_client.reveal_vector_unmask(
@@ -3546,7 +3784,9 @@ def _is_dh_cohort_stale_error(exc: BaseException) -> bool:
 
 def _public_params_from_proto(proto_params) -> PublicParams:
     crt_primes = tuple(int(prime) for prime in proto_params.crt_primes)
-    threshold = int(proto_params.threshold) if proto_params.threshold else len(crt_primes)
+    threshold = (
+        int(proto_params.threshold) if proto_params.threshold else len(crt_primes)
+    )
     # p_min travels as big-endian bytes on the wire (the product of T CRT
     # primes overflows uint64); tolerate int for older peers/tests.
     raw_p_min = proto_params.p_min
@@ -3639,15 +3879,11 @@ def _apply_privacy_env(config: FLConfig) -> None:
     config.privacy.max_gradient_norm = float(
         os.getenv("MAX_GRADIENT_NORM", str(config.privacy.max_gradient_norm))
     )
-    config.privacy.dp_sigma = float(
-        os.getenv("DP_SIGMA", str(config.privacy.dp_sigma))
-    )
+    config.privacy.dp_sigma = float(os.getenv("DP_SIGMA", str(config.privacy.dp_sigma)))
     config.privacy.dp_target_epsilon = float(
         os.getenv("DP_TARGET_EPSILON", str(config.privacy.dp_target_epsilon))
     )
-    config.privacy.dp_delta = float(
-        os.getenv("DP_DELTA", str(config.privacy.dp_delta))
-    )
+    config.privacy.dp_delta = float(os.getenv("DP_DELTA", str(config.privacy.dp_delta)))
     config.privacy.dp_sampling_rate = float(
         os.getenv("DP_SAMPLING_RATE", str(config.privacy.dp_sampling_rate))
     )
@@ -3675,19 +3911,100 @@ def _build_chain_client(config: FLConfig, chain_backend: str):
                 "CHAIN_SIGNER_URI": signer_uri,
                 "CHAIN_SUDO_URI": sudo_uri,
             }.items():
-                if value in {"//Alice", "//Bob", "//Charlie", "//Dave", "//Eve", "//Ferdie"}:
-                    raise RuntimeError(f"{label} uses a public dev key; set CHAIN_ALLOW_DEV_KEYS=1 only for local tests")
+                if value in {
+                    "//Alice",
+                    "//Bob",
+                    "//Charlie",
+                    "//Dave",
+                    "//Eve",
+                    "//Ferdie",
+                }:
+                    raise RuntimeError(
+                        f"{label} uses a public dev key; set CHAIN_ALLOW_DEV_KEYS=1 only for local tests"
+                    )
         return SubstrateRPCClient(
             config.chain.rpc_url,
             signer_uri=signer_uri,
             sudo_uri=sudo_uri,
             auto_seal=auto_seal,
             max_retries=int(os.getenv("CHAIN_MAX_RETRIES", "3")),
-            initial_backoff_seconds=float(os.getenv("CHAIN_INITIAL_BACKOFF_SECONDS", "0.25")),
+            initial_backoff_seconds=float(
+                os.getenv("CHAIN_INITIAL_BACKOFF_SECONDS", "0.25")
+            ),
             backoff_multiplier=float(os.getenv("CHAIN_BACKOFF_MULTIPLIER", "2.0")),
             max_backoff_seconds=float(os.getenv("CHAIN_MAX_BACKOFF_SECONDS", "2.0")),
         )
     return InMemoryChainClient()
+
+
+def _build_worker_audit_reveal_store(
+    chain_client,
+    *,
+    deployment_mode: str,
+    environ: dict[str, str] | None = None,
+):
+    """Build the worker-owned reveal writer against the connected chain.
+
+    Development keeps the historical directory-only shorthand. Production
+    requires an explicit remote S3 backend unless the operator has also
+    acknowledged that this is a single-host rehearsal.
+    """
+    from .audit_object_store import AuditRevealStoreRole, build_audit_reveal_store
+
+    store_env = dict(os.environ if environ is None else environ)
+    mode = deployment_mode.strip().lower()
+    configured_mode = store_env.get("FLCHAIN_DEPLOYMENT_MODE", "").strip().lower()
+    if configured_mode and configured_mode != mode:
+        raise RuntimeError(
+            "audit reveal deployment mode differs from FLCHAIN_DEPLOYMENT_MODE"
+        )
+    store_env["FLCHAIN_DEPLOYMENT_MODE"] = mode
+    production = mode == "production"
+    backend = store_env.get("FLCHAIN_AUDIT_REVEAL_STORE", "").strip().lower()
+    directory = store_env.get("FLCHAIN_DP_AUDIT_REVEAL_DIR", "").strip()
+    rehearsal = store_env.get("FLCHAIN_SINGLE_HOST_REHEARSAL", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+    if not backend:
+        if production:
+            raise RuntimeError(
+                "production workers require FLCHAIN_AUDIT_REVEAL_STORE=s3; "
+                "local storage requires both FLCHAIN_AUDIT_REVEAL_STORE=local "
+                "and FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+            )
+        if not directory:
+            return None
+        # Backward-compatible local/dev shorthand. Do not mutate os.environ.
+        store_env["FLCHAIN_AUDIT_REVEAL_STORE"] = "local"
+        backend = "local"
+
+    if production and backend != "s3" and not (backend == "local" and rehearsal):
+        raise RuntimeError(
+            "production workers require the remote S3 audit reveal store; "
+            "FLCHAIN_AUDIT_REVEAL_STORE=local is allowed only with "
+            "FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+        )
+
+    genesis_reader = getattr(chain_client, "get_genesis_hash", None)
+    if not callable(genesis_reader):
+        raise RuntimeError(  # noqa: TRY004 - capability/configuration error
+            "chain client cannot pin the audit reveal genesis hash"
+        )
+    try:
+        genesis_hash = genesis_reader()
+    except Exception as exc:
+        raise RuntimeError("could not read the connected chain genesis hash") from exc
+
+    return build_audit_reveal_store(
+        store_env,
+        role=AuditRevealStoreRole.WRITER,
+        genesis_hash=genesis_hash,
+        signer=getattr(chain_client, "sign_audit_reveal", None),
+    )
 
 
 def main() -> int:
@@ -3705,8 +4022,12 @@ def main() -> int:
     if chain_backend == "substrate":
         config.privacy.use_rust_vss = True
     config.worker.worker_id = os.getenv("WORKER_ID", config.worker.worker_id)
-    config.worker.local_steps = int(os.getenv("LOCAL_STEPS", str(config.worker.local_steps)))
-    config.worker.batch_size = int(os.getenv("BATCH_SIZE", str(config.worker.batch_size)))
+    config.worker.local_steps = int(
+        os.getenv("LOCAL_STEPS", str(config.worker.local_steps))
+    )
+    config.worker.batch_size = int(
+        os.getenv("BATCH_SIZE", str(config.worker.batch_size))
+    )
     if chain_backend == "substrate":
         config.worker.local_steps = max(50, config.worker.local_steps)
 
@@ -3735,16 +4056,10 @@ def main() -> int:
     if hasattr(chain_client, "wait_until_ready"):
         chain_client.wait_until_ready(timeout=chain_ready_timeout)
     worker = FLWorker(config=config, chain_client=chain_client)
-    audit_reveal_store = None
-    audit_reveal_directory = os.getenv("FLCHAIN_DP_AUDIT_REVEAL_DIR")
-    if audit_reveal_directory:
-        from .audit_transport import AuditRevealStore
-
-        audit_reveal_store = AuditRevealStore(
-            audit_reveal_directory,
-            signer=getattr(chain_client, "sign_audit_reveal", None),
-            require_auth=(deployment_mode == "production"),
-        )
+    audit_reveal_store = _build_worker_audit_reveal_store(
+        chain_client,
+        deployment_mode=deployment_mode,
+    )
 
     # Prefer the on-chain public parameters when available so the worker proves
     # against exactly what validators verify. Falls back to whatever the worker
@@ -3764,7 +4079,9 @@ def main() -> int:
             if hasattr(chain_client, "get_task_params_id"):
                 chain_params_id = chain_client.get_task_params_id(config.chain.task_id)
             if deployment_mode == "production" and chain_params_id is None:
-                raise RuntimeError("production task is missing ceremony-bound params_id")
+                raise RuntimeError(
+                    "production task is missing ceremony-bound params_id"
+                )
             worker.update_public_params(chain_params, params_id=chain_params_id)
         elif deployment_mode == "production":
             raise RuntimeError("production task public parameters are not configured")
@@ -3872,7 +4189,9 @@ def main() -> int:
         session = worker.enable_pott(int(shard_index))
         try:
             print(
-                json.dumps(session.ensure_dataset_committed(chain_client, trainer.data_loader)),
+                json.dumps(
+                    session.ensure_dataset_committed(chain_client, trainer.data_loader)
+                ),
                 flush=True,
             )
         except Exception as exc:  # noqa: BLE001 - see _pott_begin: policy is on-chain
@@ -3928,9 +4247,7 @@ def main() -> int:
                 print(json.dumps(openings_event), flush=True)
         except Exception as exc:  # noqa: BLE001 - never fail the caller
             print(
-                json.dumps(
-                    {"event": "chain_openings_error", "error": str(exc)[:200]}
-                ),
+                json.dumps({"event": "chain_openings_error", "error": str(exc)[:200]}),
                 flush=True,
             )
 
@@ -3967,16 +4284,22 @@ def main() -> int:
             url,
             tls_ca_cert_path=os.getenv("AGGREGATOR_CA_CERT_PATH"),
             secure_agg_protocol=os.getenv("SECURE_AGG_PROTOCOL"),
-            rpc_timeout_seconds=float(os.getenv("AGGREGATOR_RPC_TIMEOUT_SECONDS", "10")),
+            rpc_timeout_seconds=float(
+                os.getenv("AGGREGATOR_RPC_TIMEOUT_SECONDS", "10")
+            ),
             max_retries=int(os.getenv("AGGREGATOR_MAX_RETRIES", "3")),
             initial_backoff_seconds=float(
                 os.getenv("AGGREGATOR_INITIAL_BACKOFF_SECONDS", "0.25")
             ),
             backoff_multiplier=float(os.getenv("AGGREGATOR_BACKOFF_MULTIPLIER", "2.0")),
-            max_backoff_seconds=float(os.getenv("AGGREGATOR_MAX_BACKOFF_SECONDS", "2.0")),
+            max_backoff_seconds=float(
+                os.getenv("AGGREGATOR_MAX_BACKOFF_SECONDS", "2.0")
+            ),
             session_retention_epochs=int(os.getenv("SESSION_RETENTION_EPOCHS", "2")),
             auth_token=os.getenv("AGGREGATOR_AUTH_TOKEN"),
-            max_message_bytes=int(os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(4 * 1024 * 1024))),
+            max_message_bytes=int(
+                os.getenv("AGGREGATOR_MAX_GRPC_MESSAGE_BYTES", str(4 * 1024 * 1024))
+            ),
         )
 
     if aggregator_url:
@@ -4032,7 +4355,9 @@ def main() -> int:
         while max_rounds <= 0 or round_index < max_rounds:
             if audit_reveal_store is not None:
                 try:
-                    published = worker.publish_selected_audit_reveals(audit_reveal_store)
+                    published = worker.publish_selected_audit_reveals(
+                        audit_reveal_store
+                    )
                     if published:
                         print(
                             json.dumps(
@@ -4125,7 +4450,9 @@ def main() -> int:
                         # Bind the aggregator's expected proof_worker to the same
                         # identity the on-chain commitment uses (sr25519 pubkey for
                         # the substrate backend, ascii worker_id for in-memory).
-                        chain_pubkey=chain_client.proof_worker_bytes(config.worker.worker_id),
+                        chain_pubkey=chain_client.proof_worker_bytes(
+                            config.worker.worker_id
+                        ),
                         # Declare the shard this daemon resolved (on-chain
                         # assignment or SHARD_INDEX override) — the
                         # aggregator's registration-order assignment can
@@ -4188,8 +4515,7 @@ def main() -> int:
                             from .model_vector import unflatten
 
                             updated = [
-                                base[i] + float(delta[i])
-                                for i in range(manifest.total)
+                                base[i] + float(delta[i]) for i in range(manifest.total)
                             ]
                             state = unflatten(updated, manifest)
                             trainer.model.load_state_dict(
@@ -4409,7 +4735,9 @@ def main() -> int:
             # the round strands in Open. (Found live by the three-daemon
             # smoke; the fl-pow pallet has no verification-profile gate on
             # advance_task_epoch yet, so the client must not call it.)
-            if task_profile != "V2Sketch" and hasattr(chain_client, "advance_task_epoch"):
+            if task_profile != "V2Sketch" and hasattr(
+                chain_client, "advance_task_epoch"
+            ):
                 try:
                     chain_client.advance_task_epoch(config.chain.task_id)
                 except Exception:  # noqa: BLE001

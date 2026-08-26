@@ -37,7 +37,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 PAYLOAD_CHUNK_DOMAIN = b"FLCHAIN-PAYLOAD-CHUNK-V1"
-PAYLOAD_PROTOCOL_VERSION = 4
+PAYLOAD_PROTOCOL_VERSION = 5
 
 _HASH_SIZE = hashlib.sha256().digest_size
 _U16_MAX = (1 << 16) - 1

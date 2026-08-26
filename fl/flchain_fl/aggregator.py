@@ -4460,7 +4460,10 @@ def _verify_proto_commitment(commitment, params: PublicParams) -> tuple[bool, st
         flchain_pb2.VERIFICATION_PROFILE_V2_SKETCH
     ):
         if int(commitment.protocol_version) != PAYLOAD_PROTOCOL_VERSION:
-            return False, "V2 commitment protocol_version must be 4"
+            return (
+                False,
+                f"V2 commitment protocol_version must be {PAYLOAD_PROTOCOL_VERSION}",
+            )
         if any(
             len(bytes(value)) != 32 or not any(bytes(value))
             for value in (

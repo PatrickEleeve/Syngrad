@@ -6,6 +6,77 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### FL-006 / runtime spec 36 / FL protocol 5: chain-anchored remote audit reveals
+
+- FlPow adds `AuditRevealDigests`, event `AuditRevealCommitted` and signed call
+  19 `commit_audit_reveal`. A first non-zero digest may be written only by the
+  audited worker for a fully bound pending audit before
+  `AuditVoteCommitDeadlines`, while verifiers can still commit a verdict. An
+  existing identical digest is an idempotent reconciliation after the
+  first-write committee/deadline checks; a different digest is always
+  `AuditRevealDigestConflict`. Terminal base/challenge cleanup removes the
+  digest with the other immutable audit bindings.
+- Protocol 5 replaces the production reveal boundary with the finite
+  `flchain-dp-audit-reveal-v3` envelope signed under
+  `FLCHAIN-AUDIT-REVEAL-ENVELOPE-V2`. The canonical context binds chain genesis,
+  raw worker `AccountId32`, audit key, stored beacon/leaf count and selected
+  steps, exact integer audit policy, and update, masked-payload, transcript,
+  training and optional vector-payload roots. The chain stores
+  `SHA256(exact signed envelope bytes)`; re-encoding equivalent-looking JSON is
+  not an interchangeable retry.
+- Python chain clients expose strict 32-byte `get_genesis_hash`, immutable
+  `AuditRevealContext`, digest lookup and digest commit APIs. Substrate obtains
+  one GRANDPA-finalized head and pins every context read to that exact hash;
+  missing state returns no context and malformed/contradictory state raises a
+  typed error. Neither outcome can become PASS or worker FAIL.
+- Workers fsync the exact signed envelope before call 19, wait until its digest
+  is visible at a finalized head and only then publish those same bytes.
+  Verifiers fetch non-destructively and require chain digest, context and
+  signature equality before re-execution. Disclosure accounting is journaled
+  before a possibly visible remote write, and exact retries never re-sign.
+- Added a role-scoped S3-compatible reveal store. Objects are namespaced by the
+  connected genesis hash and a domain-separated opaque worker prefix, created
+  conditionally and checked for expected bucket owner, HTTPS/TLS, bounded
+  length, provider checksum, independent digest metadata and one exact SSE-KMS
+  key. Worker, verifier and janitor operations are separate roles. S3/IAM/KMS
+  remain trusted control planes; SSE-KMS is not committee-only client-side
+  encryption, and absence has no cryptographic fault attribution. Store/RPC/KMS
+  failure remains `INCONCLUSIVE`/abstention.
+- The production bucket policy enforces conditional creation with both
+  `s3:if-none-match` and `s3:ObjectCreationOperation`. COMPLIANCE Object Lock
+  intentionally makes a version-specific janitor delete return 403 until
+  retention expires; cleanup remains queued and retries later. An unversioned
+  delete marker is not accepted as early deletion because it only hides the
+  retained version from ordinary GET.
+- Split the AWS reference deployment into one shared base stack per
+  chain/region and one uniquely named writer stack per worker. The base attaches
+  policies to distinct `ReaderRoleName` and `JanitorRoleName` values and rejects
+  equality; each writer stack uses only `BaseStackName`, `WriterRoleName` and
+  one `WorkerPrefix` to import the same bucket, owner, KMS key, genesis and
+  audit-reveal prefix. Writer roles cannot be reused by readers, janitors or
+  other workers; deployment acceptance must audit cross-stack policy
+  attachments. CloudFormation exports are same-account/same-region only;
+  cross-account roles need a separately reviewed KMS key policy and are not
+  supported by the reference templates. The janitor policy has no
+  `s3:DeleteObject` permission.
+- Production worker/verifier/operator environments now require
+  `FLCHAIN_AUDIT_REVEAL_STORE=s3`, a DNS-compatible bucket, 12-digit expected
+  owner, explicit region, customer-managed KMS key ARN and a canonical
+  1..3650-day minimum retention target. Custom endpoints require HTTPS and an
+  explicit CA bundle. The read-only S3/KMS preflight and checked-in
+  base/writer CloudFormation templates validate the intended control shape;
+  offline checks do not claim cloud permissions, durability, multi-host
+  acceptance or soak. HTTPS/CA and fake-S3/MinIO compatibility also do not
+  certify a custom endpoint's `If-None-Match`, current-version or policy-key
+  semantics; those require independent acceptance, which the current
+  production gate does not provide.
+- Runtime `spec_version` is 36, `FL_PROTOCOL_VERSION` is 5 and Python clients
+  require spec 36. Storage/call changes are additive and do not alter any
+  historical stored value's SCALE layout, but no migration can invent a V5
+  digest/object for an in-flight V4 audit. Drain or abandon pending audits,
+  reset the testnet and deploy runtime, workers, verifiers and janitor together;
+  do not mix protocol-4 and protocol-5 readers in one live audit. See ADR 0037.
+
 ### FL-005 / runtime spec 35 / FL protocol 4: payload-root-bound uploads
 
 - Workers now freeze the authoritative task/shard DH cohort before posting a

@@ -1,0 +1,416 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Shared same-account FLChain V5 audit-reveal S3/KMS base stack. Deploy exactly once per chain and region; deploy the separate writer stack once per worker. COMPLIANCE retention makes version-specific janitor deletion return 403 until expiry, so cleanup is deferred and retried after retention. Cross-account roles require a separately reviewed KMS key policy and are not supported by this reference template.",
+  "Parameters": {
+    "BucketName": {
+      "Type": "String",
+      "AllowedPattern": "[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]"
+    },
+    "AuditRevealPrefix": {
+      "Type": "String",
+      "Default": "audit-reveals",
+      "AllowedPattern": "[A-Za-z0-9][A-Za-z0-9._/-]*"
+    },
+    "GenesisHash": {
+      "Type": "String",
+      "AllowedPattern": "[0-9a-f]{64}"
+    },
+    "ReaderRoleName": {
+      "Type": "String",
+      "AllowedPattern": "[A-Za-z0-9_+=,.@-]{1,64}",
+      "Description": "Existing same-account IAM role used by selected verifier readers."
+    },
+    "JanitorRoleName": {
+      "Type": "String",
+      "AllowedPattern": "[A-Za-z0-9_+=,.@-]{1,64}",
+      "Description": "Existing same-account IAM role used by the terminal-state janitor."
+    },
+    "RetentionDays": {
+      "Type": "Number",
+      "Default": 30,
+      "MinValue": 1,
+      "MaxValue": 3650
+    }
+  },
+  "Rules": {
+    "SeparateReaderAndJanitorRoles": {
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Not": [
+              {
+                "Fn::Equals": [
+                  {
+                    "Ref": "ReaderRoleName"
+                  },
+                  {
+                    "Ref": "JanitorRoleName"
+                  }
+                ]
+              }
+            ]
+          },
+          "AssertDescription": "ReaderRoleName and JanitorRoleName must be distinct least-privilege roles."
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "AuditRevealKey": {
+      "Type": "AWS::KMS::Key",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "Description": "Customer-managed key for FLChain V5 audit reveals",
+        "EnableKeyRotation": true,
+        "KeySpec": "SYMMETRIC_DEFAULT",
+        "KeyUsage": "ENCRYPT_DECRYPT",
+        "PendingWindowInDays": 30,
+        "KeyPolicy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "EnableSameAccountIamDelegation",
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": {
+                  "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+                }
+              },
+              "Action": "kms:*",
+              "Resource": "*"
+            }
+          ]
+        }
+      }
+    },
+    "AuditRevealKeyAlias": {
+      "Type": "AWS::KMS::Alias",
+      "Properties": {
+        "AliasName": {
+          "Fn::Sub": "alias/flchain-audit-reveal-${AWS::StackName}"
+        },
+        "TargetKeyId": {
+          "Ref": "AuditRevealKey"
+        }
+      }
+    },
+    "AuditRevealBucket": {
+      "Type": "AWS::S3::Bucket",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "BucketName": {
+          "Ref": "BucketName"
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "BucketKeyEnabled": false,
+              "ServerSideEncryptionByDefault": {
+                "KMSMasterKeyID": {
+                  "Fn::GetAtt": [
+                    "AuditRevealKey",
+                    "Arn"
+                  ]
+                },
+                "SSEAlgorithm": "aws:kms"
+              }
+            }
+          ]
+        },
+        "ObjectLockEnabled": true,
+        "ObjectLockConfiguration": {
+          "ObjectLockEnabled": "Enabled",
+          "Rule": {
+            "DefaultRetention": {
+              "Days": {
+                "Ref": "RetentionDays"
+              },
+              "Mode": "COMPLIANCE"
+            }
+          }
+        },
+        "OwnershipControls": {
+          "Rules": [
+            {
+              "ObjectOwnership": "BucketOwnerEnforced"
+            }
+          ]
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        },
+        "VersioningConfiguration": {
+          "Status": "Enabled"
+        }
+      }
+    },
+    "AuditRevealBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "AuditRevealBucket"
+        },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "DenyInsecureTransport",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                {
+                  "Fn::GetAtt": [
+                    "AuditRevealBucket",
+                    "Arn"
+                  ]
+                },
+                {
+                  "Fn::Sub": "${AuditRevealBucket.Arn}/*"
+                }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            },
+            {
+              "Sid": "DenyMissingKmsKeyHeader",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:PutObject",
+              "Resource": {
+                "Fn::Sub": "${AuditRevealBucket.Arn}/${AuditRevealPrefix}/*"
+              },
+              "Condition": {
+                "Null": {
+                  "s3:x-amz-server-side-encryption-aws-kms-key-id": "true"
+                }
+              }
+            },
+            {
+              "Sid": "DenyNonConditionalObjectCreation",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:PutObject",
+              "Resource": {
+                "Fn::Sub": "${AuditRevealBucket.Arn}/${AuditRevealPrefix}/*"
+              },
+              "Condition": {
+                "Bool": {
+                  "s3:ObjectCreationOperation": "true"
+                },
+                "Null": {
+                  "s3:if-none-match": "true"
+                }
+              }
+            },
+            {
+              "Sid": "DenyWrongEncryptionAlgorithm",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:PutObject",
+              "Resource": {
+                "Fn::Sub": "${AuditRevealBucket.Arn}/${AuditRevealPrefix}/*"
+              },
+              "Condition": {
+                "StringNotEquals": {
+                  "s3:x-amz-server-side-encryption": "aws:kms"
+                }
+              }
+            },
+            {
+              "Sid": "DenyWrongKmsKey",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:PutObject",
+              "Resource": {
+                "Fn::Sub": "${AuditRevealBucket.Arn}/${AuditRevealPrefix}/*"
+              },
+              "Condition": {
+                "StringNotEquals": {
+                  "s3:x-amz-server-side-encryption-aws-kms-key-id": {
+                    "Fn::GetAtt": [
+                      "AuditRevealKey",
+                      "Arn"
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "ReaderPolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "Description": "Attach only to selected verifier fleet readers; no write, list or delete permission.",
+        "Roles": [
+          {
+            "Ref": "ReaderRoleName"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "ReadWorkerReveals",
+              "Effect": "Allow",
+              "Action": "s3:GetObject",
+              "Resource": {
+                "Fn::Sub": "${AuditRevealBucket.Arn}/${AuditRevealPrefix}/${GenesisHash}/workers/*"
+              }
+            },
+            {
+              "Sid": "DecryptWorkerReveals",
+              "Effect": "Allow",
+              "Action": [
+                "kms:Decrypt"
+              ],
+              "Resource": {
+                "Fn::GetAtt": [
+                  "AuditRevealKey",
+                  "Arn"
+                ]
+              },
+              "Condition": {
+                "StringEquals": {
+                  "kms:ViaService": {
+                    "Fn::Sub": "s3.${AWS::Region}.${AWS::URLSuffix}"
+                  }
+                },
+                "StringLike": {
+                  "kms:EncryptionContext:aws:s3:arn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:s3:::${BucketName}/${AuditRevealPrefix}/${GenesisHash}/workers/*"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "JanitorPolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "Description": "Attach only to the terminal-state janitor. Version-specific delete returns 403 during COMPLIANCE retention; retry after expiry rather than adding a delete marker.",
+        "Roles": [
+          {
+            "Ref": "JanitorRoleName"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "HeadAndDeleteTerminalWorkerReveals",
+              "Effect": "Allow",
+              "Action": [
+                "s3:DeleteObjectVersion",
+                "s3:GetObject"
+              ],
+              "Resource": {
+                "Fn::Sub": "${AuditRevealBucket.Arn}/${AuditRevealPrefix}/${GenesisHash}/workers/*"
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "BucketName": {
+      "Value": {
+        "Ref": "AuditRevealBucket"
+      },
+      "Export": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-BucketName"
+        }
+      }
+    },
+    "BucketArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "AuditRevealBucket",
+          "Arn"
+        ]
+      },
+      "Export": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-BucketArn"
+        }
+      }
+    },
+    "BucketOwnerAccountId": {
+      "Value": {
+        "Ref": "AWS::AccountId"
+      },
+      "Export": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-BucketOwnerAccountId"
+        }
+      }
+    },
+    "KmsKeyArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "AuditRevealKey",
+          "Arn"
+        ]
+      },
+      "Export": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-KmsKeyArn"
+        }
+      }
+    },
+    "AuditRevealPrefix": {
+      "Value": {
+        "Ref": "AuditRevealPrefix"
+      },
+      "Export": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-AuditRevealPrefix"
+        }
+      }
+    },
+    "GenesisHash": {
+      "Value": {
+        "Ref": "GenesisHash"
+      },
+      "Export": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-GenesisHash"
+        }
+      }
+    },
+    "ReaderPolicyArn": {
+      "Value": {
+        "Ref": "ReaderPolicy"
+      },
+      "Export": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-ReaderPolicyArn"
+        }
+      }
+    },
+    "JanitorPolicyArn": {
+      "Value": {
+        "Ref": "JanitorPolicy"
+      },
+      "Export": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-JanitorPolicyArn"
+        }
+      }
+    }
+  }
+}

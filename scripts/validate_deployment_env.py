@@ -10,6 +10,7 @@ import math
 import re
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fl"))
 
@@ -86,6 +87,26 @@ CALIBRATED_THREAD_VARS = (
     "MKL_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
 )
+AUDIT_REVEAL_ROLES = {"worker", "verifier", "operator"}
+AUDIT_REVEAL_S3_REQUIRED = (
+    "FLCHAIN_AUDIT_REVEAL_S3_BUCKET",
+    "FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER",
+    "FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID",
+    "FLCHAIN_AUDIT_REVEAL_S3_REGION",
+    "FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS",
+)
+AWS_ACCOUNT_ID_RE = re.compile(r"^[0-9]{12}$")
+AWS_REGION_RE = re.compile(r"^[a-z]{2}(?:-gov)?-[a-z0-9-]+-[0-9]+$")
+S3_BUCKET_RE = re.compile(
+    r"^(?![0-9]+(?:\.[0-9]+){3}$)(?!.*\.\.)(?!.*\.-)(?!.*-\.)"
+    r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+)
+KMS_KEY_ARN_RE = re.compile(
+    r"^arn:(?P<partition>aws(?:-[a-z0-9-]+)?):kms:"
+    r"(?P<region>[a-z]{2}(?:-gov)?-[a-z0-9-]+-[0-9]+):"
+    r"(?P<account>[0-9]{12}):key/(?P<key>[A-Za-z0-9-]+)$"
+)
+AUDIT_REVEAL_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 
 
 def calibrated_profile_findings(
@@ -500,6 +521,193 @@ def production_chain_spec_findings(env: dict[str, str]) -> list[str]:
     return [f"production chain spec violation: {item}" for item in violations]
 
 
+def audit_reveal_store_findings(
+    env: dict[str, str],
+    *,
+    mode: str,
+    enabled_roles: set[str] | None = None,
+) -> list[str]:
+    """Validate the remote audit-reveal trust boundary.
+
+    A POSIX mailbox is only a single-host rehearsal. Production worker,
+    verifier and janitor roles must instead select the authenticated S3
+    adapter explicitly and pin its account, region and customer-managed KMS
+    key. Live bucket controls are checked separately by
+    ``scripts/check_audit_reveal_s3.py``; this preflight rejects incomplete or
+    internally inconsistent configuration before a process starts.
+    """
+
+    findings: list[str] = []
+    backend = env.get("FLCHAIN_AUDIT_REVEAL_STORE", "").strip().lower()
+    local_directory = env.get("FLCHAIN_DP_AUDIT_REVEAL_DIR", "").strip()
+    local_selected = backend == "local" or (not backend and bool(local_directory))
+
+    if backend and backend not in {"local", "s3"}:
+        findings.append(
+            "FLCHAIN_AUDIT_REVEAL_STORE must be exactly local or s3"
+        )
+
+    if local_selected:
+        if env.get("FLCHAIN_SINGLE_HOST_REHEARSAL") != "1":
+            findings.append(
+                "local audit reveals require FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+            )
+        if not local_directory:
+            findings.append(
+                "FLCHAIN_AUDIT_REVEAL_STORE=local requires "
+                "FLCHAIN_DP_AUDIT_REVEAL_DIR"
+            )
+
+    production_reveal_roles = bool(
+        mode == "production" and (enabled_roles or set()) & AUDIT_REVEAL_ROLES
+    )
+    if not production_reveal_roles:
+        return findings
+
+    if backend != "s3":
+        findings.append(
+            "production worker/verifier/operator roles require "
+            "FLCHAIN_AUDIT_REVEAL_STORE=s3; a local mailbox is rehearsal-only "
+            "and cannot be claimed as production"
+        )
+        return findings
+    if env.get("FLCHAIN_SINGLE_HOST_REHEARSAL") == "1":
+        findings.append(
+            "production S3 audit reveals must not set "
+            "FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+        )
+
+    for key in AUDIT_REVEAL_S3_REQUIRED:
+        if not env.get(key, "").strip():
+            findings.append(f"production S3 audit reveals require {key}")
+
+    bucket = env.get("FLCHAIN_AUDIT_REVEAL_S3_BUCKET", "").strip()
+    if bucket and not S3_BUCKET_RE.fullmatch(bucket):
+        findings.append(
+            "FLCHAIN_AUDIT_REVEAL_S3_BUCKET must be a lowercase DNS-compatible "
+            "S3 bucket name"
+        )
+
+    owner = env.get(
+        "FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER", ""
+    ).strip()
+    if owner and not AWS_ACCOUNT_ID_RE.fullmatch(owner):
+        findings.append(
+            "FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER must be a 12-digit "
+            "AWS account ID"
+        )
+
+    region = env.get("FLCHAIN_AUDIT_REVEAL_S3_REGION", "").strip()
+    if region and not AWS_REGION_RE.fullmatch(region):
+        findings.append(
+            "FLCHAIN_AUDIT_REVEAL_S3_REGION must be an explicit AWS region"
+        )
+
+    kms_key_id = env.get("FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID", "").strip()
+    kms_match = KMS_KEY_ARN_RE.fullmatch(kms_key_id) if kms_key_id else None
+    if kms_key_id and kms_match is None:
+        findings.append(
+            "FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID must be a customer-managed "
+            "KMS key ARN"
+        )
+    elif kms_match is not None:
+        if owner and kms_match.group("account") != owner:
+            findings.append(
+                "audit reveal KMS key account must equal the expected bucket owner"
+            )
+        if region and kms_match.group("region") != region:
+            findings.append(
+                "audit reveal KMS key region must equal "
+                "FLCHAIN_AUDIT_REVEAL_S3_REGION"
+            )
+
+    raw_retention = env.get(
+        "FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS", ""
+    ).strip()
+    if raw_retention:
+        try:
+            retention_days = int(raw_retention)
+        except ValueError:
+            retention_days = 0
+        if (
+            retention_days < 1
+            or retention_days > 3650
+            or str(retention_days) != raw_retention
+        ):
+            findings.append(
+                "FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS must be a canonical "
+                "integer in 1..3650"
+            )
+
+    prefix = env.get(
+        "FLCHAIN_AUDIT_REVEAL_S3_PREFIX", "audit-reveals"
+    ).strip().strip("/")
+    if (
+        not prefix
+        or not AUDIT_REVEAL_PREFIX_RE.fullmatch(prefix)
+        or "//" in prefix
+        or any(part in {"", ".", ".."} for part in prefix.split("/"))
+    ):
+        findings.append("FLCHAIN_AUDIT_REVEAL_S3_PREFIX is unsafe")
+
+    endpoint = env.get("FLCHAIN_AUDIT_REVEAL_S3_ENDPOINT", "").strip()
+    if endpoint:
+        parsed = urlsplit(endpoint)
+        if (
+            parsed.scheme.lower() != "https"
+            or not parsed.hostname
+            or parsed.path not in {"", "/"}
+            or any((parsed.username, parsed.password, parsed.query, parsed.fragment))
+        ):
+            findings.append(
+                "FLCHAIN_AUDIT_REVEAL_S3_ENDPOINT must be an HTTPS origin "
+                "without credentials, query or fragment"
+            )
+        ca_bundle = env.get(
+            "FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE", ""
+        ).strip()
+        if not ca_bundle:
+            findings.append(
+                "a custom audit reveal S3 endpoint requires "
+                "FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE"
+            )
+        else:
+            ca_path = Path(ca_bundle)
+            if not ca_path.is_absolute():
+                findings.append(
+                    "FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE must be an absolute path"
+                )
+            elif not ca_path.is_file():
+                findings.append(
+                    "FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE file does not exist"
+                )
+        findings.append(
+            "production validation does not certify custom S3-compatible "
+            "endpoint conditional-write/current-version policy semantics; "
+            "independent acceptance is required and fake/MinIO tests are not "
+            "production equivalence evidence"
+        )
+
+    require_auth = env.get("FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH", "").strip()
+    if require_auth and require_auth != "1":
+        findings.append(
+            "production S3 audit reveals require "
+            "FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH=1 when explicitly configured"
+        )
+
+    configured_genesis = env.get(
+        "FLCHAIN_AUDIT_REVEAL_GENESIS_HASH", ""
+    ).strip().removeprefix("0x")
+    if configured_genesis and not re.fullmatch(
+        r"[0-9a-fA-F]{64}", configured_genesis
+    ):
+        findings.append(
+            "FLCHAIN_AUDIT_REVEAL_GENESIS_HASH must be 32-byte hex when set"
+        )
+
+    return findings
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate FLChain deployment env files")
     parser.add_argument("env_file", type=Path)
@@ -542,6 +750,11 @@ def main() -> int:
     if env.get("DEBIAN_SECURITY_MIRROR", "").startswith("http://"):
         findings.append("DEBIAN_SECURITY_MIRROR must use HTTPS")
 
+    if mode != "production":
+        findings.extend(
+            audit_reveal_store_findings(env, mode=mode, enabled_roles=None)
+        )
+
     if mode == "production":
         profiles_declared = "COMPOSE_PROFILES" in env
         compose_profiles = {
@@ -555,6 +768,13 @@ def main() -> int:
             compose_profiles
             if profiles_declared
             else {"aggregator", "worker", "verifier", "leader", "operator"}
+        )
+        findings.extend(
+            audit_reveal_store_findings(
+                env,
+                mode=mode,
+                enabled_roles=enabled_roles,
+            )
         )
         node_args = set(env.get("FLCHAIN_NODE_EXTRA_ARGS", "").split())
         bad_flags = sorted(node_args & DEV_NODE_FLAGS)
@@ -591,14 +811,6 @@ def main() -> int:
             worker_state_keys.extend(
                 ("FLCHAIN_DP_STATE_FILE", "FLCHAIN_VRF_SEED_FILE")
             )
-        if enabled_roles & {"worker", "verifier", "operator"}:
-            worker_state_keys.append("FLCHAIN_DP_AUDIT_REVEAL_DIR")
-            if env.get("FLCHAIN_SINGLE_HOST_REHEARSAL") != "1":
-                findings.append(
-                    "production shared POSIX audit reveals require "
-                    "FLCHAIN_SINGLE_HOST_REHEARSAL=1; this transport is only "
-                    "admitted for an explicitly acknowledged single-host rehearsal"
-                )
         if "operator" in enabled_roles:
             worker_state_keys.append("OPERATOR_AUDIT_CLEANUP_STATE")
         for key in worker_state_keys:

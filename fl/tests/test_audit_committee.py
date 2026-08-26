@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from flchain_fl.audit_committee import (
@@ -16,6 +18,11 @@ from flchain_fl.audit_committee import (
     challenge_key,
     vote_commitment,
 )
+from flchain_fl.audit_reveal_v5 import (
+    audit_reveal_v5_digest,
+    encode_audit_reveal_envelope_v5,
+)
+from flchain_fl.settlement import AuditReveal
 from flchain_fl.transcript_audit import AuditVerdict
 
 
@@ -83,6 +90,77 @@ class _Store:
 
 
 ME = b"verifier-1".ljust(32, b"\x00")
+
+
+def test_v5_reader_requires_finalized_chain_digest_and_context():
+    context = SimpleNamespace(
+        protocol_version=5,
+        finalized_block_hash="0x" + "99" * 32,
+        genesis_hash=b"g" * 32,
+        worker_account=b"w" * 32,
+        audit_key=b"a" * 32,
+        beacon=b"b" * 32,
+        num_leaves=10,
+        selected_steps=(1, 4, 8),
+        audit_policy_id=0,
+        audit_policy={
+            "policy_id": 0,
+            "epsilon": 8.0,
+            "epsilon_quantized": 8_000_000,
+            "epsilon_scale": 6,
+            "min_reexecuted_steps": 3,
+            "model_runtime_fingerprint": b"m" * 32,
+            "calibration_manifest_hash": b"c" * 32,
+        },
+        update_root=b"u" * 32,
+        masked_payload_hash=b"h" * 32,
+        transcript_root=b"t" * 32,
+        training_commitment=b"r" * 32,
+        payload_root=b"p" * 32,
+        reveal_digest=None,
+    )
+    reveal = AuditReveal(
+        dp_noise_seed=b"n" * 32,
+        dp_sigma=0.3,
+        local_entropy=b"l" * 32,
+        chain_beacon=b"b" * 32,
+        beacon_block=10,
+        dp_vrf_pre_output=b"o" * 32,
+        dp_vrf_proof=b"v" * 64,
+    )
+
+    def sign(message):
+        return hashlib.sha512(message).digest()
+
+    encoded = encode_audit_reveal_envelope_v5(
+        "w1", 0, 1, 0, reveal, context=context, signer=sign
+    )
+    context.reveal_digest = audit_reveal_v5_digest(encoded)
+
+    class _V5Chain:
+        def get_audit_reveal_context(self, *_args):
+            return context
+
+        @staticmethod
+        def verify_audit_reveal_signature(_worker, message, signature):
+            return signature == sign(message)
+
+    class _RawStore:
+        @staticmethod
+        def peek_encoded(*_args):
+            return encoded
+
+        @staticmethod
+        def peek(*_args):
+            raise AssertionError("V5 must not use the decoded legacy path")
+
+    voter = AuditCommitteeVoter(
+        _V5Chain(), account_pubkey=ME, reveal_store=_RawStore()
+    )
+    assert voter._peek_reveal("w1", 0, 1, 0) == reveal
+
+    context.reveal_digest = b"x" * 32
+    assert voter._peek_reveal("w1", 0, 1, 0) is None
 
 
 def test_required_vote_state_is_private_durable_and_corruption_fails_closed(

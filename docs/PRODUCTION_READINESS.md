@@ -76,8 +76,9 @@ verifies and the chain binds via the spec-16 `params_id`. **Class
 Groups remain NOT required** (research upgrade).
 
 ### A4. FL-PoW training-correctness verification
-**Status: core verification mechanism CLOSED in code (spec 24–33); fleet
-measurement and remote publication remain launch blockers — see B4 and A5.**
+**Status: core verification mechanism CLOSED in code (spec 24–36); fleet
+measurement and remote-publication acceptance remain launch blockers — see B4
+and A5.**
 When this plan was written the chain could not distinguish real training
 from a well-formed fabrication: `num_steps` was self-reported, there was no
 dataset commitment, the audit verdict was a committee boolean with no
@@ -121,38 +122,77 @@ honest bounds; in brief:
    λ = 3, neither derived from a measured attacker model.
 4. **P6 (T2 enclave / T3 ZK verifiers)** remains unimplemented — the reason
    `create_task` rejects those tiers.
-5. **Production multi-host reveal DA remains unimplemented.** The signed v2
-   envelope authenticates worker content, but shared POSIX is only a trusted
-   single-host rehearsal and does not provide accountable remote availability,
-   confidentiality or per-role ACLs. See A5.
+5. **Production multi-host reveal acceptance remains incomplete.** Protocol 5
+   implements a chain-anchored, role-scoped S3-compatible path; reviewed
+   bucket/IAM/KMS policy, retention/versioning and real multi-host failure/soak
+   evidence are still missing. The store cannot cryptographically attribute an
+   absent object to the worker. See A5.
 
 ### A5. Multi-host audit-reveal DA (LAUNCH BLOCKER)
 
-The signed v2 reveal envelope, introduced in protocol 3 and unchanged by the
-protocol-4 payload work, uses the worker's sr25519 account. Missing, malformed,
-unsigned or signature-invalid input is
-`INCONCLUSIVE`, so the verifier abstains; storage/auth failure is never worker
-FAIL. Signed input is still resource-untrusted: byte, JSON structure, mapping,
-tensor rank/element and dtype caps run before allocation, and excess is also
-`INCONCLUSIVE` rather than a 512 MiB verifier OOM. Committee reads are
-non-destructive. A persistent operator cleanup queue
-retains evidence through the challenge window and open challenges. FlPow call
-15 finalizes/prunes an unchallenged base verdict, call 12 adjudicates an
-elapsed challenge, calls 16/17 carry challenge votes, and call 18 retries a
-missing base committee from its frozen beacon without re-rolling an opened or
-provisionally settled window. Retry cooldown and bounded-per-tick settlement
-keep an unavailable verifier pool from monopolizing the operator signer.
+**Status: transport and chain anchoring landed in FL protocol 5 / runtime spec
+36; production control review and multi-host acceptance evidence remain.**
 
-That closes authenticity and lifecycle bugs, not remote publication. The POSIX
-mailbox is admitted only with an explicit single-host-rehearsal flag. FL
-protocol 4's payload-root transport does not close this item: it carries masked
-worker-to-aggregator update chunks, not selected PoTT records, optimizer state
-or other committee reveal material, and it provides no verifier read ACL or
-remote-availability receipt. Before any real multi-host launch, implement and
-validate an authenticated and confidential remote audit-reveal transport with
-per-worker write ACLs, verifier read ACLs, durable availability semantics and
-terminal cleanup. NFS/EFS or same-named Docker volumes are not an accepted
-production substitute.
+The worker now fsyncs one exact sr25519-signed
+`flchain-dp-audit-reveal-v3` envelope whose canonical context includes the
+genesis hash, raw worker account, audit key, frozen beacon/policy/selected
+steps and every commitment root used by replay. FlPow call 19 stores the
+non-zero SHA-256 of those exact bytes. A first write must precede
+`AuditVoteCommitDeadlines`, so verifiers still have time to submit a verdict;
+an already stored identical digest remains an idempotent reconciliation after
+the first-write committee/deadline checks no longer pass, while a different
+digest is always rejected. The worker waits until the exact digest is visible
+in one GRANDPA-finalized context before remote publication.
+
+The S3-compatible store conditionally creates a genesis-scoped,
+opaque-worker-keyed object and verifies the expected bucket owner, HTTPS/TLS,
+provider checksum, independent digest metadata, exact SSE-KMS key and bounded
+readback. Writer, reader and janitor operations are separated in the client;
+bucket/IAM policy must enforce the same separation against credentials used
+outside it. Verifiers fetch non-destructively and require chain digest,
+finality-pinned context and worker signature equality before replay. The
+operator retains evidence through the challenge window/open challenge, and
+only the janitor path requests version-specific deletion after terminal state.
+Its reference IAM policy has only `s3:GetObject` and
+`s3:DeleteObjectVersion`, never `s3:DeleteObject` or a delete-marker path.
+COMPLIANCE retention is expected to return 403 until expiry; cleanup must stay
+queued and retry rather than add an unversioned delete marker, which hides GET
+but retains the locked version. Missing, malformed, wrong-digest, unsigned or
+unavailable material is `INCONCLUSIVE`; storage, network, RPC or KMS failure is
+never PASS or worker FAIL.
+
+This closes the missing implementation, not the launch gate. SSE-KMS is
+server-side encryption rather than committee-only client encryption, so the
+S3/KMS control plane and every authorized reader remain trusted with raw
+records. There is no cryptographic availability receipt or fault attribution
+for absence. Before real launch, review and test bucket-owner/KMS policy,
+conditional-write enforcement using both `s3:if-none-match` and
+`s3:ObjectCreationOperation`, credential separation, versioning/retention,
+backup/restore, terminal cleanup and WAN/failure behavior on the intended
+provider. Fake-S3 unit tests and a local single-host run do not provide that
+evidence. Production worker/verifier/operator environments must select `s3`,
+pin a 12-digit expected owner, region, customer-managed KMS key ARN and a
+1..3650-day minimum retention target; custom endpoints require HTTPS plus an
+explicit CA bundle. Even then, S3-compatible API shape or fake-S3/MinIO tests
+do not prove AWS-compatible `If-None-Match`, current-version or policy-key
+behavior; the endpoint needs independent acceptance for those semantics, and
+the current production gate does not certify it.
+
+The AWS reference deploys
+`scripts/audit-reveal-s3-cloudformation.json` once per chain/region with actual
+and distinct `ReaderRoleName` and `JanitorRoleName` (the base stack rejects
+equality), then a uniquely named
+`scripts/audit-reveal-s3-writer-cloudformation.json` stack per worker using
+only `BaseStackName`, `WriterRoleName` and `WorkerPrefix`. The writer imports
+bucket, owner, KMS key, genesis and audit-reveal prefix from the base and is
+scoped to one prefix. The writer role cannot be reused as the reader, janitor
+or another worker role; acceptance must audit actual policy attachments because
+the separate stacks cannot compare role names. CloudFormation exports are
+same-account/same-region only; cross-account roles require a separately
+reviewed KMS key policy and are not supported by these templates.
+`scripts/check_audit_reveal_s3.py` provides a read-only preflight, but offline
+template validation is not cloud, IAM, endpoint-semantic or multi-machine
+evidence. POSIX/NFS and same-named Docker volumes remain rehearsal-only.
 
 ### A6. Currency-backed reward claims
 
@@ -212,8 +252,9 @@ the replacement chain with empty legacy, creator-total/completion,
 epoch-pool/backing, pending, and claimable state. An accidental live upgrade
 fails closed on the first old non-zero epoch pool; pause and reset/rollback
 rather than weakening the equality guard. At spec 34 this reward change did not
-alter wire encodings, so the protocol version remained 3; spec 35's separate
-payload-root interface is what advances the current protocol version to 4.
+alter wire encodings, so the protocol version remained 3. Spec 35's separate
+payload-root interface advanced it to 4; spec 36's chain-anchored exact audit
+envelope is the current protocol version 5 boundary.
 
 For operation, alert on a negative reward solvency margin:
 
@@ -284,10 +325,10 @@ against an unfinalized fork. Finality/RPC timeout remains an ambiguous
 infrastructure outcome that is parked for reconciliation, never scored as
 worker failure.
 
-This item protects the masked worker-to-aggregator payload. It is not A5's
-authenticated/confidential remote audit-reveal DA and does not remove that
-launch blocker. Current evidence is unit/integration and local single-host
-smoke coverage; no real multi-machine result is claimed.
+This item protects the masked worker-to-aggregator payload. Protocol 5's A5
+path separately transports selected audit material; it does not repair A7's
+process-local upload recovery. Current evidence is unit/integration and local
+single-host smoke coverage; no real multi-machine result is claimed.
 
 ### A4-followup / B4. Fleet ε calibration (LAUNCH BLOCKER)
 The audit's tolerance ε is what separates "floating-point reassociation
@@ -342,12 +383,12 @@ worker slash or reliability penalty; it is not paid with the neutral
 never-audited multiplier. The initial profile nevertheless requires a
 permissioned worker/task allowlist because repeated off-profile submissions can
 still waste audit capacity; open admission is blocked on a chain-level profile
-binding. Likewise, the worker-signed v2 envelope proves content
-authenticity but the temporary shared-filesystem transport has no accountable
-availability receipt. Missing/unreadable/authentication-invalid data therefore
-remains INCONCLUSIVE rather than being attributed to the worker. Shared POSIX
-is a trusted single-host rehearsal only; A5's remote confidentiality and ACL
-requirements remain unsatisfied.
+binding. Likewise, the worker-signed protocol-5 envelope plus chain digest
+proves exact content authenticity, but the S3-compatible transport has no
+accountable availability receipt. Missing/unreadable/authentication-invalid
+data therefore remains INCONCLUSIVE rather than being attributed to the
+worker. A5's production IAM/KMS/retention review and multi-host evidence remain
+unsatisfied.
 
 See `docs/FLEET_CALIBRATION.md` for sharding, privacy handling, candidate
 freeze, held-out validation, chain-spec injection and provenance verification.
@@ -360,9 +401,9 @@ false positives on the deployed fleet.
 ### B0. Audit remediation (DONE)
 A nine-dimension review of the chain, privacy crate, Python stack, scripts
 and docs produced 45 findings (11 high). Its spec-23 remediation list was fixed
-and regression-tested. A5 and B4 are later release gates and are not erased by
+and regression-tested. A5 acceptance and B4 are later release gates and are not erased by
 that historical closure. The B-section work below needs target hardware and
-real machines; B2 can start only after A5's remote transport exists.
+real machines; B2 now exercises the landed A5 transport as part of acceptance.
 
 ### B1. On-hardware weight benchmarks
 fl-pow and aggregation dispatch weights are hand-tuned conservative
@@ -375,9 +416,10 @@ already benchmark-generated). See `docs/BENCHMARKING.md`.
 Every smoke PASS so far is single-host loopback. Production needs the
 same round pipeline validated across real machines: WAN latency, NAT,
 TLS on every gRPC/RPC hop, clock skew, node restarts mid-round.
-This campaign begins only after A5 supplies the remote audit-reveal transport;
-testing an NFS bridge cannot close that release gate. Once A5 lands, this is a
-deployment/validation campaign rather than another consensus-code slice.
+This campaign must use the protocol-5 S3-compatible audit-reveal path with the
+intended production IAM/KMS/bucket policy; testing an NFS bridge cannot close
+that release gate. The remaining work is deployment/validation rather than
+another consensus-code slice.
 
 ### B3. Test-coverage closure
 The existing nightly live-smoke workflow has a three-variant matrix — default,
@@ -448,6 +490,12 @@ finalizations + loss reports + the all-shards epoch barrier).
   worker and aggregator components on one manifest/version, verify the
   production spec flag, and discard or explicitly archive pre-v4 in-flight
   payload work rather than translating it into V4 evidence.
+* Treat spec 36 / FL protocol 5 as a subsequent coordinated audit boundary.
+  `AuditRevealDigests` and call 19 are additive and change no historical value's
+  SCALE layout, but no migration can invent a canonical digest/object for an
+  in-flight protocol-4 audit. Drain or explicitly abandon pending audits and
+  challenge retention, reset the testnet, and deploy runtime, workers,
+  verifiers and janitor together. Do not mix v4/v5 readers in one live audit.
 
 ## Execution order
 
@@ -456,7 +504,7 @@ order is:
 
 1. complete A7 durable process-restart recovery and re-enable its CI/nightly
    evidence →
-2. implement A5 authenticated/confidential remote audit-reveal DA →
+2. complete A5 IAM/KMS/retention review and protocol-5 multi-host acceptance →
 3. run B1 target-hardware weights and B4 held-out fleet ε calibration →
 4. run B2 real multi-machine acceptance, then finish external review,
    governance/key-management and public-testnet operational gates.

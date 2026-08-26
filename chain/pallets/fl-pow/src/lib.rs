@@ -1019,6 +1019,19 @@ pub mod pallet {
     pub type AuditPolicySnapshots<T: Config> =
         StorageMap<_, Blake2_128Concat, [u8; 32], u32, OptionQuery>;
 
+    /// SHA-256 digest of the exact signed remote audit-reveal envelope.
+    ///
+    /// The worker commits this immutable, content-addressed binding only
+    /// after the audit's beacon, execution policy and non-empty committee are
+    /// frozen. Verifiers and any later challenge committee therefore fetch
+    /// and re-execute the same bytes. The digest is retained through the
+    /// challenge window and removed only when the audit reaches a terminal
+    /// PASS, FAIL or INCONCLUSIVE outcome.
+    #[pallet::storage]
+    #[pallet::getter(fn audit_reveal_digest)]
+    pub type AuditRevealDigests<T: Config> =
+        StorageMap<_, Blake2_128Concat, [u8; 32], [u8; 32], OptionQuery>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -1192,6 +1205,15 @@ pub mod pallet {
             passed: bool,
             audit_score_bps: u16,
         },
+        /// FL protocol V5: the audited worker pinned the exact signed reveal
+        /// bytes that the base and challenge committees must re-execute.
+        AuditRevealCommitted {
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            reveal_digest: [u8; 32],
+        },
     }
 
     #[pallet::error]
@@ -1348,6 +1370,11 @@ pub mod pallet {
         /// The task creator requested completion. Work admitted before the
         /// request may drain, but no new commitment can enter afterwards.
         TaskCompletionPending,
+        /// FL protocol V5: an all-zero digest cannot identify reveal bytes.
+        InvalidAuditRevealDigest,
+        /// FL protocol V5: this audit already committed different immutable
+        /// reveal bytes. Exact retries are accepted; replacement is not.
+        AuditRevealDigestConflict,
     }
 
     #[pallet::genesis_config]
@@ -2502,6 +2529,7 @@ pub mod pallet {
                     // under the exact same chain-owned policy.
                     AuditBeacons::<T>::remove(key);
                     AuditPolicySnapshots::<T>::remove(key);
+                    AuditRevealDigests::<T>::remove(key);
                     InconclusiveAudits::<T>::mutate(|count| *count = count.saturating_add(1));
                     // An inconclusive audit is terminal, not retryable: the
                     // deadline and committee are already gone and no path
@@ -2826,6 +2854,80 @@ pub mod pallet {
             let _ = Self::draw_audit_committee(task_id, &worker, epoch, shard_index);
             Ok(())
         }
+
+        /// Commit the digest of one exact, signed remote audit-reveal
+        /// envelope.
+        ///
+        /// The audited worker is the only writer. The immutable replay
+        /// context must already exist and a non-empty base committee must be
+        /// inside its live vote window. Exact retries are idempotent so a
+        /// worker can safely reconcile a finalized transaction after a
+        /// crash; a different digest is rejected rather than replacing the
+        /// evidence a committee may already have fetched.
+        #[pallet::call_index(19)]
+        #[pallet::weight(<T as Config>::WeightInfo::commit_audit_reveal())]
+        pub fn commit_audit_reveal(
+            origin: OriginFor<T>,
+            task_id: flchain_task_registry::TaskId,
+            worker: T::AccountId,
+            epoch: u32,
+            shard_index: u16,
+            reveal_digest: [u8; 32],
+        ) -> DispatchResult {
+            let submitter = ensure_signed(origin)?;
+            ensure!(submitter == worker, Error::<T>::WorkerMismatch);
+            ensure!(
+                reveal_digest != [0u8; 32],
+                Error::<T>::InvalidAuditRevealDigest
+            );
+
+            let pending = PendingAudits::<T>::get(task_id).iter().any(|entry| {
+                entry.worker == worker && entry.epoch == epoch && entry.shard_index == shard_index
+            });
+            ensure!(pending, Error::<T>::AuditNotFound);
+
+            let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            if let Some(existing) = AuditRevealDigests::<T>::get(key) {
+                ensure!(
+                    existing == reveal_digest,
+                    Error::<T>::AuditRevealDigestConflict
+                );
+                return Ok(());
+            }
+
+            ensure!(
+                AuditBeacons::<T>::contains_key(key),
+                Error::<T>::AuditNotFound
+            );
+            ensure!(
+                AuditPolicySnapshots::<T>::contains_key(key),
+                Error::<T>::AuditPolicyNotFound
+            );
+            let committee = AuditCommittees::<T>::get(key).ok_or(Error::<T>::AuditNotFound)?;
+            ensure!(!committee.is_empty(), Error::<T>::AuditNotFound);
+            // A first publication must be available while committee members
+            // can still commit their verdicts. Allowing the worker to anchor
+            // bytes only in the reveal phase would make an honest verifier
+            // unable to vote on them and would turn deliberate withholding
+            // into a guaranteed inconclusive audit. Exact retries above stay
+            // idempotent after this boundary for transaction reconciliation.
+            let commit_deadline =
+                AuditVoteCommitDeadlines::<T>::get(key).ok_or(Error::<T>::AuditNotFound)?;
+            ensure!(
+                frame_system::Pallet::<T>::block_number() < commit_deadline,
+                Error::<T>::AuditVoteClosed
+            );
+
+            AuditRevealDigests::<T>::insert(key, reveal_digest);
+            Self::deposit_event(Event::AuditRevealCommitted {
+                task_id,
+                worker,
+                epoch,
+                shard_index,
+                reveal_digest,
+            });
+            Ok(())
+        }
     }
 
     impl<T: Config> Pallet<T> {
@@ -2977,6 +3079,8 @@ pub mod pallet {
                     .map_err(|_| Error::<T>::TooManyAuditResults)
             })?;
             T::CommitmentObserver::on_audit_resolved(task_id, epoch, &worker, passed);
+            let key = super::audit_key(task_id, &worker, epoch, shard_index);
+            AuditRevealDigests::<T>::remove(key);
             Self::deposit_event(Event::AuditResolved {
                 task_id,
                 worker,

@@ -3,13 +3,20 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
-from flchain_fl import FLConfig, FLWorker, InMemoryChainClient, LocalTrainer, TrainerConfig
+from flchain_fl import (
+    FLConfig,
+    FLWorker,
+    InMemoryChainClient,
+    LocalTrainer,
+    TrainerConfig,
+)
+from flchain_fl.vss_prover import PublicParams
 from flchain_fl.worker import (
     PendingCommitmentRecoveryError,
     _allow_insecure_grpc_target,
     _apply_privacy_env,
     _build_chain_client,
+    _build_worker_audit_reveal_store,
     _env_flag,
     _int_to_bytes,
     _is_dh_cohort_stale_error,
@@ -20,7 +27,6 @@ from flchain_fl.worker import (
     _resolve_round_epoch,
     _sign_vrf,
 )
-from flchain_fl.vss_prover import PublicParams
 
 
 def _fake_params_proto(params: PublicParams) -> SimpleNamespace:
@@ -142,15 +148,25 @@ def test_resolve_min_local_steps_keeps_configured_steps_without_chain_support():
 
 
 def test_is_dh_rekey_rejection_matches_aggregator_error():
-    assert _is_dh_rekey_rejection(RuntimeError("worker DH key share already registered"))
+    assert _is_dh_rekey_rejection(
+        RuntimeError("worker DH key share already registered")
+    )
     assert _is_dh_rekey_rejection(RuntimeError("ALREADY REGISTERED for epoch"))
-    assert not _is_dh_rekey_rejection(RuntimeError("epoch is outside retained session window"))
+    assert not _is_dh_rekey_rejection(
+        RuntimeError("epoch is outside retained session window")
+    )
 
 
 def test_is_dh_cohort_stale_error_matches_aggregator_retry_reasons():
-    assert _is_dh_cohort_stale_error(RuntimeError("missing DH unmask commitments for peers: b"))
-    assert _is_dh_cohort_stale_error(RuntimeError("unexpected DH unmask commitments for peers: c"))
-    assert _is_dh_cohort_stale_error(RuntimeError("masking cohort changed during verification; retry"))
+    assert _is_dh_cohort_stale_error(
+        RuntimeError("missing DH unmask commitments for peers: b")
+    )
+    assert _is_dh_cohort_stale_error(
+        RuntimeError("unexpected DH unmask commitments for peers: c")
+    )
+    assert _is_dh_cohort_stale_error(
+        RuntimeError("masking cohort changed during verification; retry")
+    )
     assert not _is_dh_cohort_stale_error(RuntimeError("worker is not in this round"))
 
 
@@ -183,6 +199,94 @@ def test_production_worker_does_not_require_or_inherit_root_signer(monkeypatch):
     assert captured["sudo_uri"] is None
 
 
+def test_worker_audit_store_is_writer_pinned_to_connected_genesis(monkeypatch):
+    captured = {}
+
+    class _Chain:
+        def get_genesis_hash(self):
+            return b"g" * 32
+
+        def sign_audit_reveal(self, payload):
+            return b"signature"
+
+    def fake_builder(env, **kwargs):
+        captured["env"] = dict(env)
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(
+        "flchain_fl.audit_object_store.build_audit_reveal_store",
+        fake_builder,
+    )
+    repository = _build_worker_audit_reveal_store(
+        _Chain(),
+        deployment_mode="production",
+        environ={"FLCHAIN_AUDIT_REVEAL_STORE": "s3"},
+    )
+
+    assert repository is not None
+    assert captured["role"].value == "writer"
+    assert captured["genesis_hash"] == b"g" * 32
+    assert callable(captured["signer"])
+
+
+def test_worker_audit_store_keeps_directory_shorthand_dev_only(monkeypatch, tmp_path):
+    captured = {}
+
+    class _Chain:
+        def get_genesis_hash(self):
+            return b"g" * 32
+
+    def fake_builder(env, **kwargs):
+        captured["env"] = dict(env)
+        return object()
+
+    monkeypatch.setattr(
+        "flchain_fl.audit_object_store.build_audit_reveal_store",
+        fake_builder,
+    )
+    assert (
+        _build_worker_audit_reveal_store(
+            _Chain(),
+            deployment_mode="local",
+            environ={},
+        )
+        is None
+    )
+    _build_worker_audit_reveal_store(
+        _Chain(),
+        deployment_mode="local",
+        environ={"FLCHAIN_DP_AUDIT_REVEAL_DIR": str(tmp_path)},
+    )
+    assert captured["env"]["FLCHAIN_AUDIT_REVEAL_STORE"] == "local"
+
+    with pytest.raises(RuntimeError, match="require FLCHAIN_AUDIT_REVEAL_STORE=s3"):
+        _build_worker_audit_reveal_store(
+            _Chain(),
+            deployment_mode="production",
+            environ={"FLCHAIN_DP_AUDIT_REVEAL_DIR": str(tmp_path)},
+        )
+    with pytest.raises(RuntimeError, match="allowed only"):
+        _build_worker_audit_reveal_store(
+            _Chain(),
+            deployment_mode="production",
+            environ={
+                "FLCHAIN_AUDIT_REVEAL_STORE": "local",
+                "FLCHAIN_DP_AUDIT_REVEAL_DIR": str(tmp_path),
+            },
+        )
+    _build_worker_audit_reveal_store(
+        _Chain(),
+        deployment_mode="production",
+        environ={
+            "FLCHAIN_AUDIT_REVEAL_STORE": "local",
+            "FLCHAIN_DP_AUDIT_REVEAL_DIR": str(tmp_path),
+            "FLCHAIN_SINGLE_HOST_REHEARSAL": "1",
+        },
+    )
+    assert captured["env"]["FLCHAIN_DEPLOYMENT_MODE"] == "production"
+
+
 class _FailingSubstrate:
     """A substrate-backed client whose chain-head fetch always fails."""
 
@@ -201,14 +305,22 @@ def test_sign_vrf_refuses_zero_block_hash_on_real_chain():
     # must raise instead.
     client = _FailingSubstrate()
     with pytest.raises(RuntimeError, match="chain head"):
-        _sign_vrf((b"\x01" * 32, b"\x02" * 32), task_id=1, epoch=1, shard_index=0, chain_client=client)
+        _sign_vrf(
+            (b"\x01" * 32, b"\x02" * 32),
+            task_id=1,
+            epoch=1,
+            shard_index=0,
+            chain_client=client,
+        )
 
 
 def test_worker_submits_commitment():
     client = InMemoryChainClient()
     worker = FLWorker(FLConfig(), client)
 
-    result = worker.process_round(gradient_norm=1.2, shard_index=0, num_samples=32, epoch=1)
+    result = worker.process_round(
+        gradient_norm=1.2, shard_index=0, num_samples=32, epoch=1
+    )
 
     assert result.submission_index == 0
     assert result.bundle.verify(worker.params)
@@ -284,8 +396,7 @@ def test_worker_trains_then_submits_commitment():
     x = torch.randn(32, 4)
     y = x @ torch.randn(4, 1) + 0.01 * torch.randn(32, 1)
     batches = [
-        {"input": x[i : i + 8], "target": y[i : i + 8]}
-        for i in range(0, len(x), 8)
+        {"input": x[i : i + 8], "target": y[i : i + 8]} for i in range(0, len(x), 8)
     ]
 
     class DemoModel(nn.Module):
@@ -607,9 +718,16 @@ def test_next_aggregator_url_rotates_static_list():
 
     chain = _EndpointChain()
     urls = ["a:1", "b:2", "c:3"]
-    assert _next_aggregator_url("b:2", urls, chain, 0, endpoint_from_chain=False) == "c:3"
+    assert (
+        _next_aggregator_url("b:2", urls, chain, 0, endpoint_from_chain=False) == "c:3"
+    )
     # Wraps around past the end.
-    assert _next_aggregator_url("c:3", urls, chain, 0, endpoint_from_chain=False) == "a:1"
+    assert (
+        _next_aggregator_url("c:3", urls, chain, 0, endpoint_from_chain=False) == "a:1"
+    )
     # Single-endpoint deployments have nowhere to go.
-    assert _next_aggregator_url("a:1", ["a:1"], chain, 0, endpoint_from_chain=False) is None
+    assert (
+        _next_aggregator_url("a:1", ["a:1"], chain, 0, endpoint_from_chain=False)
+        is None
+    )
     assert _next_aggregator_url("a:1", [], chain, 0, endpoint_from_chain=False) is None

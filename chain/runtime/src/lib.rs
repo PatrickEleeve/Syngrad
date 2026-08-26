@@ -71,7 +71,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // chunk set through a non-zero V2.1 payload Merkle root. The stored
     // optional metadata layout is unchanged; the new genesis policy rejects
     // legacy absence on newly submitted production commitments.
-    spec_version: 35,
+    // 36: FL protocol V5 pins each signed remote audit-reveal envelope by an
+    // immutable SHA-256 digest (FlPow storage + call 19). The additive map is
+    // retained through fraud challenges and pruned only at terminal audit
+    // resolution; no historical stored SCALE value changes layout.
+    spec_version: 36,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -96,7 +100,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// v4: V2.1 commitments, chunk transport, and receipts bind the exact ordered
 /// masked-payload chunk set through a domain-separated Merkle root. Production
 /// genesis rejects commitments that omit that root.
-pub const FL_PROTOCOL_VERSION: u32 = 4;
+///
+/// v5: remote audit reveals use a genesis- and audit-context-bound signed
+/// envelope whose exact bytes are SHA-256 anchored on chain before publication.
+/// Base and challenge committees must fetch and re-execute that same digest.
+pub const FL_PROTOCOL_VERSION: u32 = 5;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before

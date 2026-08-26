@@ -57,8 +57,55 @@ an aggregator process restart. The worker persists exact prepared payload bytes
 before chain submission, but automatic daemon-restart reload/re-drive is still
 incomplete.
 
-This data plane transports masked updates only. It does not publish PoTT audit
-reveals and does not provide authenticated/confidential remote audit-reveal DA.
+This data plane transports masked updates only. Protocol 5 uses the separate
+audit-reveal interface below; a payload upload is never a reveal publication.
+
+## Protocol-5 Audit Reveal
+
+FlPow call 19,
+`commit_audit_reveal(task_id, worker, epoch, shard_index, reveal_digest)`, is a
+signed worker call. `reveal_digest` is a non-zero SHA-256 of the exact signed
+`flchain-dp-audit-reveal-v3` bytes. A first write requires the pending audit,
+stored beacon/policy, non-empty base committee and a block strictly before
+`AuditVoteCommitDeadlines`. Once present, retrying the same digest is
+idempotent before the first-write committee/deadline validation; a different
+digest is always `AuditRevealDigestConflict`.
+`FlPow.AuditRevealDigests[audit_key]` is retained
+with the audit bindings until terminal base/challenge cleanup.
+
+The Python chain clients expose:
+
+- `get_genesis_hash() -> bytes`, returning the strict 32-byte block-0 hash;
+- `get_audit_reveal_context(...) -> AuditRevealContext | None`, which obtains
+  one GRANDPA-finalized head and pins every storage/constant read to that hash;
+- `get_audit_reveal_digest(...) -> bytes | None`; and
+- `commit_audit_reveal_digest(..., digest)`, which accepts only a non-zero
+  32-byte digest.
+
+`AuditRevealContext` is frozen and includes the finalized block hash, genesis,
+raw worker `AccountId32`, audit key, beacon/leaf count/selected steps, exact
+integer policy, update/masked/transcript/training commitments, optional vector
+payload root and any anchored reveal digest. Absent state returns `None`;
+malformed or contradictory state raises `AuditRevealContextError`. Callers must
+treat both as unverifiable, never PASS.
+
+Production `S3AuditRevealStore` uses genesis-scoped, opaque-worker object keys
+and exact encoded-byte operations. `publish_encoded` conditionally creates and
+then reads back the object; `peek_encoded` is non-destructive; `delete` is
+janitor-only. The client requires HTTPS verification, expected bucket owner,
+provider checksum plus digest metadata, bounded bodies and the configured
+SSE-KMS key. These checks provide exact-byte integrity and role separation when
+matched by bucket/IAM policy; they do not provide a cryptographic availability
+receipt or committee-only encryption. Store/RPC/KMS failure is
+`INCONCLUSIVE`/abstention.
+
+The production bucket policy must enforce conditional creation with both
+`s3:if-none-match` and `s3:ObjectCreationOperation`; client-side
+`IfNoneMatch="*"` is not sufficient against direct credential use. `delete`
+passes the observed `VersionId`. With COMPLIANCE Object Lock it is expected to
+fail with 403 until retention expires, and the durable janitor queue must retry
+later. Omitting `VersionId` would only add a delete marker (ordinary GET then
+returns 404) and is not permanent deletion of the retained version.
 
 ## Chain Bridge gRPC
 

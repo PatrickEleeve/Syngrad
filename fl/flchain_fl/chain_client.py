@@ -149,6 +149,152 @@ class AuditPruneSnapshot:
     finalized_block_hash: str
 
 
+class AuditRevealContextError(RuntimeError):
+    """A finalized audit-reveal context exists but cannot be verified."""
+
+
+@dataclass(frozen=True, slots=True)
+class AuditExecutionPolicy:
+    """Immutable, exact chain policy bound into a protocol-v5 reveal."""
+
+    epsilon_quantized: int
+    epsilon_scale: int
+    min_reexecuted_steps: int
+    model_runtime_fingerprint: bytes
+    calibration_manifest_hash: bytes
+
+    def __post_init__(self) -> None:
+        if not 0 < int(self.epsilon_quantized) <= 0xFFFF_FFFF_FFFF_FFFF:
+            raise ValueError("epsilon_quantized must be a positive u64")
+        if not 0 <= int(self.epsilon_scale) <= 18:
+            raise ValueError("epsilon_scale must be in the range 0..18")
+        if not 0 < int(self.min_reexecuted_steps) <= 0xFFFF:
+            raise ValueError("min_reexecuted_steps must be a positive u16")
+        object.__setattr__(self, "epsilon_quantized", int(self.epsilon_quantized))
+        object.__setattr__(self, "epsilon_scale", int(self.epsilon_scale))
+        object.__setattr__(self, "min_reexecuted_steps", int(self.min_reexecuted_steps))
+        object.__setattr__(
+            self,
+            "model_runtime_fingerprint",
+            _strict_hash32_bytes(
+                self.model_runtime_fingerprint,
+                field="model_runtime_fingerprint",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "calibration_manifest_hash",
+            _strict_hash32_bytes(
+                self.calibration_manifest_hash,
+                field="calibration_manifest_hash",
+            ),
+        )
+        if not any(self.model_runtime_fingerprint):
+            raise ValueError("model_runtime_fingerprint must be non-zero")
+        if not any(self.calibration_manifest_hash):
+            raise ValueError("calibration_manifest_hash must be non-zero")
+
+    @property
+    def epsilon(self) -> float:
+        return self.epsilon_quantized / float(10**self.epsilon_scale)
+
+
+@dataclass(frozen=True, slots=True)
+class AuditRevealContext:
+    """Immutable protocol-v5 reveal bindings from one finalized chain state."""
+
+    finalized_block_hash: str
+    genesis_hash: bytes
+    task_id: int
+    worker_account: bytes
+    epoch: int
+    shard_index: int
+    audit_key: bytes
+    beacon: bytes
+    num_leaves: int
+    selected_steps: tuple[int, ...]
+    audit_policy_id: int
+    audit_policy: AuditExecutionPolicy
+    update_root: bytes
+    masked_payload_hash: bytes
+    transcript_root: bytes
+    training_commitment: bytes
+    payload_root: bytes | None
+    reveal_digest: bytes | None
+    protocol_version: int = 5
+
+    def __post_init__(self) -> None:
+        if int(self.protocol_version) != 5:
+            raise ValueError("audit-reveal context protocol_version must be 5")
+        if not isinstance(self.audit_policy, AuditExecutionPolicy):
+            raise TypeError("audit_policy must be an AuditExecutionPolicy")
+        object.__setattr__(self, "protocol_version", 5)
+        object.__setattr__(self, "task_id", int(self.task_id))
+        object.__setattr__(self, "epoch", int(self.epoch))
+        object.__setattr__(self, "shard_index", int(self.shard_index))
+        object.__setattr__(self, "audit_policy_id", int(self.audit_policy_id))
+        if not 0 <= self.task_id <= 0xFFFF_FFFF_FFFF_FFFF:
+            raise ValueError("task_id must fit u64")
+        if not 0 <= self.epoch <= 0xFFFF_FFFF:
+            raise ValueError("epoch must fit u32")
+        if not 0 <= self.shard_index <= 0xFFFF:
+            raise ValueError("shard_index must fit u16")
+        if not 0 <= self.audit_policy_id <= 0xFFFF_FFFF:
+            raise ValueError("audit_policy_id must fit u32")
+        for name in (
+            "genesis_hash",
+            "worker_account",
+            "audit_key",
+            "beacon",
+            "update_root",
+            "masked_payload_hash",
+            "transcript_root",
+            "training_commitment",
+        ):
+            object.__setattr__(
+                self,
+                name,
+                _strict_hash32_bytes(getattr(self, name), field=name),
+            )
+        for name in ("payload_root", "reveal_digest"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(
+                    self,
+                    name,
+                    _strict_hash32_bytes(value, field=name),
+                )
+        if self.reveal_digest is not None and not any(self.reveal_digest):
+            raise ValueError("reveal_digest must be non-zero")
+        for name in (
+            "genesis_hash",
+            "worker_account",
+            "audit_key",
+            "update_root",
+            "transcript_root",
+            "training_commitment",
+        ):
+            if not any(getattr(self, name)):
+                raise ValueError(f"{name} must be non-zero")
+        if self.payload_root is not None and not any(self.payload_root):
+            raise ValueError("payload_root must be non-zero when present")
+        object.__setattr__(self, "num_leaves", int(self.num_leaves))
+        if self.num_leaves <= 0:
+            raise ValueError("num_leaves must be positive")
+        selected = tuple(int(step) for step in self.selected_steps)
+        if (
+            not selected
+            or selected != tuple(sorted(set(selected)))
+            or any(step < 0 or step >= self.num_leaves for step in selected)
+        ):
+            raise ValueError(
+                "selected_steps must be distinct, sorted transcript indices"
+            )
+        if len(selected) < self.audit_policy.min_reexecuted_steps:
+            raise ValueError("selected_steps do not satisfy the audit policy")
+        object.__setattr__(self, "selected_steps", selected)
+
+
 #: Phases of the on-chain aggregation-round state machine mirrored by the
 #: in-memory client (chain/pallets/aggregation, spec 11).
 _LIVE_ROUND_PHASES = (
@@ -217,6 +363,19 @@ class InMemoryChainClient:
         self.audit_policy_epsilons: dict[tuple[int, str, int, int], float] = {}
         self.audit_policy_fingerprints: dict[tuple[int, str, int, int], bytes] = {}
         self.audit_policy_ids: dict[tuple[int, str, int, int], int] = {}
+        # Protocol-v5 audit-reveal bindings. ``audit_beacons`` uses the same
+        # human-readable scope key as the policy mirrors; reveal digests use
+        # the chain-equivalent audit key so the read/write API exercises the
+        # same immutable uniqueness boundary as the pallet.
+        self.audit_beacons: dict[
+            tuple[int, str, int, int] | bytes, tuple[bytes, int]
+        ] = {}
+        self.audit_reveal_digests: dict[bytes, bytes] = {}
+        self._audit_reveal_digest_lock = threading.Lock()
+        self.audited_steps_per_round = 3
+        self.genesis_hash = hashlib.blake2b(
+            b"FLCHAIN-IN-MEMORY-GENESIS-V1", digest_size=32
+        ).digest()
         # Optional authoritative assignment mirror used by the payload data
         # plane.  ``None``/missing means a lightweight unit-test task did not
         # model scheduler state; an explicit (possibly empty) list is a real
@@ -366,12 +525,121 @@ class InMemoryChainClient:
         policy = self.audit_execution_policy(task_id, worker, epoch, shard_index)
         return policy["epsilon"] if policy else None
 
+    def get_audit_reveal_context(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> AuditRevealContext | None:
+        """Return an immutable in-memory twin of one finalized v5 context.
+
+        Missing beacon, policy, or commitment data is unverifiable and
+        therefore returns ``None``. Existing-but-malformed data raises
+        :class:`AuditRevealContextError`; neither outcome is a PASS verdict.
+        """
+        scope = (int(task_id), str(worker), int(epoch), int(shard_index))
+        if int(task_id) not in self.tasks:
+            return None
+        worker_account = _in_memory_account_id32(worker)
+        audit_key = _audit_key_bytes(
+            int(task_id), worker_account, int(epoch), int(shard_index)
+        )
+        stored_beacon = self.audit_beacons.get(scope)
+        if stored_beacon is None:
+            stored_beacon = self.audit_beacons.get(audit_key)
+        epsilon = self.audit_policy_epsilons.get(scope)
+        if stored_beacon is None or epsilon is None:
+            return None
+        try:
+            commitment = _find_audit_reveal_commitment(
+                self.list_commitments(int(task_id)),
+                worker=worker,
+                worker_account=worker_account,
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+            )
+            if commitment is None:
+                return None
+            beacon, num_leaves = _decode_audit_beacon(stored_beacon)
+            policy_id = int(self.audit_policy_ids.get(scope, 0))
+            epsilon_scale = 6
+            policy = AuditExecutionPolicy(
+                epsilon_quantized=round(float(epsilon) * 10**epsilon_scale),
+                epsilon_scale=epsilon_scale,
+                min_reexecuted_steps=3,
+                model_runtime_fingerprint=self.audit_policy_fingerprints.get(
+                    scope, b"\x01" * 32
+                ),
+                calibration_manifest_hash=b"\x02" * 32,
+            )
+            return _build_audit_reveal_context(
+                finalized_block_hash="in-memory",
+                genesis_hash=self.get_genesis_hash(),
+                task_id=int(task_id),
+                worker_account=worker_account,
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+                audit_key=audit_key,
+                beacon=beacon,
+                num_leaves=num_leaves,
+                audited_steps_per_round=int(self.audited_steps_per_round),
+                audit_policy_id=policy_id,
+                audit_policy=policy,
+                commitment=commitment,
+                reveal_digest=self.audit_reveal_digests.get(audit_key),
+            )
+        except AuditRevealContextError:
+            raise
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AuditRevealContextError(
+                "in-memory audit-reveal context is malformed"
+            ) from exc
+
+    def get_audit_reveal_digest(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> bytes | None:
+        worker_account = _in_memory_account_id32(worker)
+        key = _audit_key_bytes(task_id, worker_account, epoch, shard_index)
+        digest = self.audit_reveal_digests.get(key)
+        if digest is None:
+            return None
+        try:
+            return _strict_nonzero_hash32_bytes(digest, field="reveal_digest")
+        except (TypeError, ValueError) as exc:
+            raise AuditRevealContextError(
+                "in-memory audit reveal digest is malformed"
+            ) from exc
+
+    def commit_audit_reveal_digest(
+        self,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        reveal_digest: bytes | str,
+    ) -> str:
+        """Write one non-zero digest; exact retries are idempotent."""
+        digest = _strict_nonzero_hash32_bytes(reveal_digest, field="reveal_digest")
+        worker_account = _in_memory_account_id32(worker)
+        key = _audit_key_bytes(task_id, worker_account, epoch, shard_index)
+        with self._audit_reveal_digest_lock:
+            existing = self.audit_reveal_digests.get(key)
+            if existing is not None:
+                if bytes(existing) == digest:
+                    return "in-memory"
+                raise ValueError(
+                    "AuditRevealDigestConflict: audit reveal digest is immutable"
+                )
+            self.audit_reveal_digests[key] = digest
+        return "in-memory"
+
     def proof_worker_bytes(self, worker_id: str | None = None) -> bytes:
         return (worker_id or "").encode()
 
     def audit_worker_identity(self, worker_id: str | None = None) -> str:
         """Identity used by in-memory ``PendingAudits`` entries."""
         return str(worker_id or "")
+
+    def get_genesis_hash(self) -> bytes:
+        """Stable namespace root for protocol-v5 reveal storage."""
+        return bytes(self.genesis_hash)
 
     def submit_commitment(self, task_id: int, payload: dict[str, Any]) -> int:
         if task_id not in self.tasks:
@@ -1208,12 +1476,11 @@ class SubstrateRPCClient:
         # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
         self._check_runtime_capability()
 
-    #: Oldest runtime spec_version this client supports. Spec 35 adds the
-    #: production ``RequirePayloadRoot`` policy and protocol-v4 data plane;
-    #: accepting an older runtime would let this client prepare a root-bound
-    #: upload for a chain that does not enforce that binding. It also inherits
-    #: spec 34's backed reward-pot requirement.
-    MIN_SUPPORTED_SPEC_VERSION = 35
+    #: Oldest runtime spec_version this client supports. Spec 36 adds the
+    #: immutable on-chain digest for protocol-v5 remote audit reveals. An
+    #: older runtime cannot bind workers and committees to the same reveal
+    #: bytes, even if it supports spec 35's payload-root policy.
+    MIN_SUPPORTED_SPEC_VERSION = 36
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(
@@ -1249,6 +1516,16 @@ class SubstrateRPCClient:
         """Signer SS58 identity stored in on-chain audit requests."""
         del worker_id
         return self.account_id
+
+    def get_genesis_hash(self) -> bytes:
+        """Return the chain genesis hash as exactly 32 raw bytes."""
+        try:
+            value = self._retry_rpc(
+                "get_block_hash", lambda: self._substrate.get_block_hash(0)
+            )
+            return _strict_hash32_bytes(value, field="genesis_hash")
+        except (TypeError, ValueError) as exc:
+            raise ConnectionError("genesis block hash is malformed") from exc
 
     def sign_audit_reveal(self, message: bytes) -> bytes:
         """Authenticate a selected reveal as this worker's chain account."""
@@ -2484,6 +2761,152 @@ class SubstrateRPCClient:
         result = self._query_value("FlPow", "OpenAuditChallenges", [task_id])
         return [dict(entry) for entry in (result or [])]
 
+    def get_audit_reveal_context(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> AuditRevealContext | None:
+        """Read every protocol-v5 reveal binding at one finalized head.
+
+        ``None`` means the immutable replay context is not complete at that
+        head. RPC/finality failures remain :class:`ConnectionError`, while an
+        existing but malformed context raises :class:`AuditRevealContextError`.
+        Callers must abstain/retry in either case; neither is a PASS verdict.
+        """
+        finalized_hash = self._get_finalized_head_hash()
+        worker_account = _strict_hash32_bytes(
+            self.account_pubkey(worker), field="worker_account"
+        )
+        key = _audit_key_bytes(task_id, worker_account, epoch, shard_index)
+        storage_key = "0x" + key.hex()
+
+        raw_beacon = self._query_value(
+            "FlPow",
+            "AuditBeacons",
+            [storage_key],
+            block_hash=finalized_hash,
+        )
+        if raw_beacon is None:
+            return None
+        raw_policy_id = self._query_value(
+            "FlPow",
+            "AuditPolicySnapshots",
+            [storage_key],
+            block_hash=finalized_hash,
+        )
+        if raw_policy_id is None:
+            return None
+        raw_policy = self._query_value(
+            "FlPow",
+            "AuditPolicies",
+            [raw_policy_id],
+            block_hash=finalized_hash,
+        )
+        if raw_policy is None:
+            return None
+        commitments = self.list_commitments(int(task_id), block_hash=finalized_hash)
+        raw_digest = self._query_value(
+            "FlPow",
+            "AuditRevealDigests",
+            [storage_key],
+            block_hash=finalized_hash,
+        )
+        try:
+            commitment = _find_audit_reveal_commitment(
+                commitments,
+                worker=worker,
+                worker_account=worker_account,
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+            )
+            if commitment is None:
+                return None
+            beacon, num_leaves = _decode_audit_beacon(raw_beacon)
+            policy = _decode_audit_execution_policy(raw_policy)
+            if policy is None:
+                return None
+            genesis_hash = self.get_genesis_hash()
+            digest = (
+                _strict_nonzero_hash32_bytes(raw_digest, field="reveal_digest")
+                if raw_digest is not None
+                else None
+            )
+            return _build_audit_reveal_context(
+                finalized_block_hash=finalized_hash,
+                genesis_hash=genesis_hash,
+                task_id=int(task_id),
+                worker_account=worker_account,
+                epoch=int(epoch),
+                shard_index=int(shard_index),
+                audit_key=key,
+                beacon=beacon,
+                num_leaves=num_leaves,
+                audited_steps_per_round=int(
+                    self._constant(
+                        "FlPow",
+                        "AuditedStepsPerRound",
+                        default=3,
+                        block_hash=finalized_hash,
+                        required=True,
+                    )
+                ),
+                audit_policy_id=int(raw_policy_id),
+                audit_policy=policy,
+                commitment=commitment,
+                reveal_digest=digest,
+            )
+        except AuditRevealContextError:
+            raise
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AuditRevealContextError(
+                "finalized audit-reveal context is malformed"
+            ) from exc
+
+    def get_audit_reveal_digest(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> bytes | None:
+        """Read the expected reveal digest at one GRANDPA-finalized head."""
+        finalized_hash = self._get_finalized_head_hash()
+        worker_account = _strict_hash32_bytes(
+            self.account_pubkey(worker), field="worker_account"
+        )
+        key = _audit_key_bytes(task_id, worker_account, epoch, shard_index)
+        raw = self._query_value(
+            "FlPow",
+            "AuditRevealDigests",
+            ["0x" + key.hex()],
+            block_hash=finalized_hash,
+        )
+        if raw is None:
+            return None
+        try:
+            return _strict_nonzero_hash32_bytes(raw, field="reveal_digest")
+        except (TypeError, ValueError) as exc:
+            raise AuditRevealContextError(
+                "finalized audit reveal digest is malformed"
+            ) from exc
+
+    def commit_audit_reveal_digest(
+        self,
+        task_id: int,
+        worker: str,
+        epoch: int,
+        shard_index: int,
+        reveal_digest: bytes | str,
+    ) -> str:
+        """Commit the exact signed protocol-v5 reveal envelope digest."""
+        digest = _strict_nonzero_hash32_bytes(reveal_digest, field="reveal_digest")
+        call = self._substrate.compose_call(
+            call_module="FlPow",
+            call_function="commit_audit_reveal",
+            call_params={
+                "task_id": int(task_id),
+                "worker": self._resolve_account_id(worker),
+                "epoch": int(epoch),
+                "shard_index": int(shard_index),
+                "reveal_digest": list(digest),
+            },
+        )
+        return self._submit_call(call, keypair=self._signer)
+
     def audit_steps_for(
         self, task_id: int, worker: str, epoch: int, shard_index: int
     ) -> list[int] | None:
@@ -2651,13 +3074,33 @@ class SubstrateRPCClient:
             int(shard_index),
         )
 
-    def _constant(self, pallet: str, name: str, *, default: int) -> int:
+    def _constant(
+        self,
+        pallet: str,
+        name: str,
+        *,
+        default: int,
+        block_hash: str | None = None,
+        required: bool = False,
+    ) -> int:
         try:
-            value = self._substrate.get_constant(pallet, name)
-        except Exception:  # noqa: BLE001 - an older runtime keeps the default
+            value = (
+                self._substrate.get_constant(pallet, name)
+                if block_hash is None
+                else self._substrate.get_constant(pallet, name, block_hash=block_hash)
+            )
+        except Exception as exc:  # noqa: BLE001 - optional legacy fallback
+            if required:
+                raise ConnectionError(
+                    f"Constant query failed for {pallet}.{name}: {exc}"
+                ) from exc
             return default
         raw = getattr(value, "value", value)
-        return int(raw) if raw is not None else default
+        if raw is None:
+            if required:
+                raise ConnectionError(f"Constant {pallet}.{name} is unavailable")
+            return default
+        return int(raw)
 
     def _committee_keypairs(self, committee_uris: list[str] | None):
         if committee_uris:
@@ -4141,6 +4584,210 @@ def _strict_hash32_bytes(value: Any, *, field: str) -> bytes:
     if len(raw) != 32:
         raise ValueError(f"{field} must be exactly 32 bytes")
     return raw
+
+
+def _strict_nonzero_hash32_bytes(value: Any, *, field: str) -> bytes:
+    raw = _strict_hash32_bytes(value, field=field)
+    if not any(raw):
+        raise ValueError(f"{field} must be non-zero")
+    return raw
+
+
+def _field_value(value: Any, *names: str) -> Any:
+    """Read the first available field from decoded SCALE dicts or objects."""
+    if isinstance(value, dict):
+        for name in names:
+            if name in value:
+                return value[name]
+        return None
+    for name in names:
+        if hasattr(value, name):
+            return getattr(value, name)
+    return None
+
+
+def _decode_audit_execution_policy(value: Any) -> AuditExecutionPolicy | None:
+    if isinstance(value, AuditExecutionPolicy):
+        return value
+    epsilon_quantized = _field_value(value, "epsilon_quantized", "epsilonQuantized")
+    epsilon_scale = _field_value(value, "epsilon_scale", "epsilonScale")
+    min_steps = _field_value(value, "min_reexecuted_steps", "minReexecutedSteps")
+    runtime_fingerprint = _field_value(
+        value, "model_runtime_fingerprint", "modelRuntimeFingerprint"
+    )
+    calibration_hash = _field_value(
+        value, "calibration_manifest_hash", "calibrationManifestHash"
+    )
+    if any(
+        item is None
+        for item in (
+            epsilon_quantized,
+            epsilon_scale,
+            min_steps,
+            runtime_fingerprint,
+            calibration_hash,
+        )
+    ):
+        return None
+    return AuditExecutionPolicy(
+        epsilon_quantized=int(epsilon_quantized),
+        epsilon_scale=int(epsilon_scale),
+        min_reexecuted_steps=int(min_steps),
+        model_runtime_fingerprint=_strict_hash32_bytes(
+            runtime_fingerprint, field="model_runtime_fingerprint"
+        ),
+        calibration_manifest_hash=_strict_hash32_bytes(
+            calibration_hash, field="calibration_manifest_hash"
+        ),
+    )
+
+
+def _decode_audit_beacon(value: Any) -> tuple[bytes, int]:
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        raw_beacon, raw_num_leaves = value
+    else:
+        raw_beacon = _field_value(value, "beacon", "col0")
+        raw_num_leaves = _field_value(value, "num_leaves", "numLeaves", "col1")
+    if raw_beacon is None or raw_num_leaves is None:
+        raise AuditRevealContextError("audit beacon has an unexpected shape")
+    beacon = _strict_hash32_bytes(raw_beacon, field="beacon")
+    num_leaves = int(raw_num_leaves)
+    if num_leaves <= 0:
+        raise AuditRevealContextError("audit beacon num_leaves must be positive")
+    return beacon, num_leaves
+
+
+def _in_memory_account_id32(worker: Any) -> bytes:
+    """Stable AccountId32 twin for plain in-memory worker labels."""
+    raw = _account_identity_bytes(worker)
+    if len(raw) == 32:
+        return raw
+    return hashlib.blake2b(
+        b"FLCHAIN-IN-MEMORY-ACCOUNT-V1\x00" + len(raw).to_bytes(4, "little") + raw,
+        digest_size=32,
+    ).digest()
+
+
+def _audit_key_bytes(
+    task_id: int, worker_account: bytes, epoch: int, shard_index: int
+) -> bytes:
+    from .audit_committee import audit_key
+
+    return audit_key(
+        int(task_id),
+        _strict_hash32_bytes(worker_account, field="worker_account"),
+        int(epoch),
+        int(shard_index),
+    )
+
+
+def _find_audit_reveal_commitment(
+    commitments: list[Any],
+    *,
+    worker: Any,
+    worker_account: bytes,
+    epoch: int,
+    shard_index: int,
+) -> dict[str, Any] | None:
+    """Find the one commitment whose immutable fields bind a reveal."""
+    expected_account = bytes(worker_account)
+    expected_label = str(worker)
+    matched: dict[str, Any] | None = None
+    for raw in commitments or []:
+        record = dict(raw)
+        if int(record.get("epoch", -1)) != int(epoch):
+            continue
+        if int(record.get("shard_index", 0)) != int(shard_index):
+            continue
+        account = record.get("worker", record.get("worker_id", ""))
+        if (
+            _account_identity_bytes(account) != expected_account
+            and str(account) != expected_label
+        ):
+            continue
+        if matched is not None:
+            raise AuditRevealContextError(
+                "multiple verified commitments exist for one audit scope"
+            )
+        matched = record
+    return matched
+
+
+def _build_audit_reveal_context(
+    *,
+    finalized_block_hash: str,
+    genesis_hash: bytes,
+    task_id: int,
+    worker_account: bytes,
+    epoch: int,
+    shard_index: int,
+    audit_key: bytes,
+    beacon: bytes,
+    num_leaves: int,
+    audited_steps_per_round: int,
+    audit_policy_id: int,
+    audit_policy: AuditExecutionPolicy,
+    commitment: dict[str, Any],
+    reveal_digest: bytes | None,
+) -> AuditRevealContext | None:
+    """Build a context only when every required chain binding is present."""
+    transcript_meta = _field_value(commitment, "transcript_meta", "transcriptMeta")
+    update_root = _field_value(commitment, "update_root", "updateRoot")
+    masked_payload_hash = _field_value(
+        commitment, "masked_payload_hash", "maskedPayloadHash"
+    )
+    if transcript_meta is None or update_root is None or masked_payload_hash is None:
+        return None
+    training_commitment = _field_value(
+        transcript_meta, "training_commitment", "trainingCommitment"
+    )
+    transcript_root = _field_value(transcript_meta, "transcript_root", "transcriptRoot")
+    transcript_num_leaves = _field_value(transcript_meta, "num_leaves", "numLeaves")
+    if (
+        training_commitment is None
+        or transcript_root is None
+        or transcript_num_leaves is None
+    ):
+        return None
+    if int(transcript_num_leaves) != int(num_leaves):
+        raise AuditRevealContextError(
+            "audit beacon and commitment disagree on num_leaves"
+        )
+
+    vector_meta = _field_value(commitment, "vector_meta", "vectorMeta")
+    payload_root = (
+        _field_value(vector_meta, "payload_root", "payloadRoot")
+        if vector_meta is not None
+        else None
+    )
+    count = int(audited_steps_per_round)
+    if count <= 0:
+        raise AuditRevealContextError(
+            "AuditedStepsPerRound must be positive for a reveal context"
+        )
+    from .pott import derive_audit_steps
+
+    selected_steps = tuple(derive_audit_steps(bytes(beacon), int(num_leaves), count))
+    return AuditRevealContext(
+        finalized_block_hash=str(finalized_block_hash),
+        genesis_hash=genesis_hash,
+        task_id=int(task_id),
+        worker_account=worker_account,
+        epoch=int(epoch),
+        shard_index=int(shard_index),
+        audit_key=audit_key,
+        beacon=beacon,
+        num_leaves=int(num_leaves),
+        selected_steps=selected_steps,
+        audit_policy_id=int(audit_policy_id),
+        audit_policy=audit_policy,
+        update_root=update_root,
+        masked_payload_hash=masked_payload_hash,
+        transcript_root=transcript_root,
+        training_commitment=training_commitment,
+        payload_root=payload_root,
+        reveal_digest=reveal_digest,
+    )
 
 
 def _params_id_from_public_params(params: PublicParams) -> bytes:

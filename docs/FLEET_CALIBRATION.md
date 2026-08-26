@@ -357,8 +357,8 @@ FLCHAIN_S3_PREFIX=flchain
 FLCHAIN_S3_LABEL=s3://<operator-replica-label>
 AWS_ACCESS_KEY_ID=<secret-manager supplied access key>
 AWS_SECRET_ACCESS_KEY=<secret-manager supplied secret key>
-# This is the aggregate-checkpoint replica, not the still-local audit-reveal
-# mailbox. The verifier must read an independently operated replica.
+# This is the aggregate-checkpoint replica, not the protocol-5 audit-reveal
+# store below. The verifier must read an independently operated replica.
 VERIFIER_DA_URL=https://independent-da-replica.example/flchain
 CHAIN_ALLOW_DEV_KEYS=0
 FLCHAIN_ALLOW_INSECURE_GRPC=0
@@ -366,10 +366,15 @@ USE_RUST_VSS=1
 RSA_SETUP_TRANSCRIPT_PATH=/absolute/host/path/validated-ceremony-transcript.json
 FLCHAIN_DP_STATE_FILE=/var/lib/flchain/dp-accountant.json
 FLCHAIN_VRF_SEED_FILE=/var/lib/flchain/vrf-seed.bin
-FLCHAIN_DP_AUDIT_REVEAL_DIR=/var/lib/flchain-audit/reveals
+FLCHAIN_PREPARED_AUDIT_REVEAL_DIR=/var/lib/flchain/audit-reveal-envelopes
+FLCHAIN_AUDIT_REVEAL_STORE=s3
+FLCHAIN_AUDIT_REVEAL_S3_BUCKET=<private audit-reveal bucket>
+FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER=<12-digit account id>
+FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID=arn:aws:kms:<region>:<account>:key/<key-id>
+FLCHAIN_AUDIT_REVEAL_S3_REGION=<region>
+FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS=30
+FLCHAIN_AUDIT_REVEAL_S3_PREFIX=audit-reveals
 OPERATOR_AUDIT_CLEANUP_STATE=/var/lib/flchain-ops/audit-reveal-cleanup.json
-# Explicit admission of the local POSIX mailbox for this rehearsal only.
-FLCHAIN_SINGLE_HOST_REHEARSAL=1
 FLCHAIN_POTT=1
 VERIFIER_POTT=1
 OPERATOR_UNATTESTED_FINALIZE=0
@@ -389,6 +394,13 @@ OPENBLAS_NUM_THREADS=1
 
 ```bash
 python scripts/validate_deployment_env.py --mode production .env
+python scripts/check_audit_reveal_s3.py \
+  --bucket "$FLCHAIN_AUDIT_REVEAL_S3_BUCKET" \
+  --expected-bucket-owner "$FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER" \
+  --kms-key-id "$FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID" \
+  --region "$FLCHAIN_AUDIT_REVEAL_S3_REGION" \
+  --prefix "$FLCHAIN_AUDIT_REVEAL_S3_PREFIX" \
+  --min-retention-days "$FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS"
 ```
 
 Persist those values through your secret/config system; the env block only
@@ -407,23 +419,32 @@ the manifest must be eligible, blocker-free, canonically self-hashed, and its
 `runtime_profile.container_image` must exactly equal the digest in
 `FLCHAIN_CAL_IMAGE`.
 
-The command below uses the base stack's named POSIX reveal volume because every
-worker, verifier and operator is co-located on one trusted host. The v2 envelope
-is worker-signed; verifiers mount the volume read-only, and the operator has
-write access only to delete entries after its durable queue has tracked them
-through the challenge window. Call 15 finalizes/prunes an unchallenged base
-verdict, call 12 adjudicates a challenge, calls 16/17 carry its votes, and call
-18 retries a missing base draw. Missing, malformed, authentication-invalid or parser-limit
-exceeding material is `INCONCLUSIVE` and causes abstention; signed JSON is still
-subject to byte/structure/tensor resource caps before allocation.
+Production-mode roles use the protocol-5 S3 path even in this one-host
+functional rehearsal. The worker persists one exact signed envelope, anchors
+its digest with call 19, then conditionally creates the remote object; verifiers
+read non-destructively and the janitor deletes only after its durable cleanup
+queue observes terminal chain state. With COMPLIANCE Object Lock, its
+version-specific delete is expected to return 403 until retention expires; the
+queue defers and retries instead of adding an unversioned delete marker, which
+would hide GET without erasing the retained version. Missing, malformed, wrong-digest,
+authentication-invalid or parser-limit-exceeding material is `INCONCLUSIVE`
+and causes abstention. Signed JSON remains subject to byte/structure/tensor
+resource caps before allocation.
 
-Do **not** extend this rehearsal to multiple hosts by exporting the POSIX volume
-over NFS/EFS or by giving multiple machines identically named Docker volumes.
-The signature authenticates content but does not provide accountable remote
-availability, confidentiality or identity-scoped access. A real multi-host
-production release is blocked until a remote DA transport provides
-authenticated and confidential delivery, per-worker write ACLs, verifier read
-ACLs and a supervised terminal-cleanup lifecycle.
+The combined one-host `.env` above is not evidence of principal independence.
+A real deployment must inject distinct writer credentials per worker prefix,
+reader credentials into verifier processes and janitor credentials into cleanup
+processes, with bucket and KMS policy enforcing those roles. The checked-in
+base `scripts/audit-reveal-s3-cloudformation.json` stack is deployed once per
+chain/region with actual reader/janitor role names; deploy the separate
+`scripts/audit-reveal-s3-writer-cloudformation.json` stack once per worker with
+`WriterRoleName` and a unique worker prefix. These reference imports are
+same-account/same-region only. `scripts/check_audit_reveal_s3.py` is read-only;
+offline validation is not cloud, IAM, KMS, retention, availability or
+multi-host evidence, and it does not certify a custom endpoint's conditional-
+write/current-version/policy-key semantics. Do not substitute NFS/EFS or
+identically named Docker volumes. SSE-KMS is server-side encryption and
+authorized readers still receive raw records.
 
 The calibrated-image overlay makes the digest operational rather than
 documentary. On a stack using `docker/docker-compose.yml`, the two
@@ -513,11 +534,11 @@ dev signers and plaintext local transport). Do not promote that generated
 `.env` by changing only `FLCHAIN_DEPLOYMENT_MODE`, and do not combine it with
 the production overlays as if that made it a release manifest. A production
 multi-host bundle—including fresh authority keystores, independently signed
-verifier instances, leader/operator supervision, TLS secret distribution, an
-authenticated/confidential remote reveal DA with role ACLs, and
-bootstrap/readiness checks—is not shipped yet.
-It remains an explicit launch blocker; use the generated bundle only for the
-private devnet/WAN soak in `docs/DEPLOYMENT.md`.
+verifier instances, leader/operator supervision, TLS secret distribution,
+per-role protocol-5 S3 credentials/policy, and bootstrap/readiness checks—is
+not shipped yet. Provisioning and multi-host acceptance remain an explicit
+launch blocker; use the generated bundle only for the private devnet/WAN soak
+in `docs/DEPLOYMENT.md`.
 
 Archive only reports, candidate, manifest, policy and strict-check output.
 Delete reveal bundles from both hosts and destroy temporary encrypted

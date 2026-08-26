@@ -90,6 +90,81 @@ def _validated_audit_vote_state_path(
     return normalized or None
 
 
+def _build_verifier_audit_reveal_store(
+    chain,
+    *,
+    deployment_mode: str,
+    environ: dict[str, str] | None = None,
+):
+    """Build this verifier's read-only reveal repository.
+
+    A missing or unreachable object is handled by ``AuditCommitteeVoter`` as
+    an inconclusive abstention. Unsafe repository selection is a startup
+    configuration error and therefore fails before this account can vote.
+    """
+    from flchain_fl.audit_object_store import (
+        AuditRevealStoreRole,
+        build_audit_reveal_store,
+    )
+
+    store_env = dict(os.environ if environ is None else environ)
+    mode = deployment_mode.strip().lower()
+    configured_mode = store_env.get("FLCHAIN_DEPLOYMENT_MODE", "").strip().lower()
+    if configured_mode and configured_mode != mode:
+        raise RuntimeError(
+            "audit reveal deployment mode differs from FLCHAIN_DEPLOYMENT_MODE"
+        )
+    store_env["FLCHAIN_DEPLOYMENT_MODE"] = mode
+    production = mode == "production"
+    backend = store_env.get("FLCHAIN_AUDIT_REVEAL_STORE", "").strip().lower()
+    directory = store_env.get("FLCHAIN_DP_AUDIT_REVEAL_DIR", "").strip()
+    rehearsal = store_env.get("FLCHAIN_SINGLE_HOST_REHEARSAL", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+    if not backend:
+        if production:
+            raise RuntimeError(
+                "production verifiers require FLCHAIN_AUDIT_REVEAL_STORE=s3; "
+                "local storage requires both FLCHAIN_AUDIT_REVEAL_STORE=local "
+                "and FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+            )
+        if not directory:
+            raise RuntimeError(
+                "VERIFIER_POTT requires FLCHAIN_AUDIT_REVEAL_STORE or "
+                "FLCHAIN_DP_AUDIT_REVEAL_DIR"
+            )
+        store_env["FLCHAIN_AUDIT_REVEAL_STORE"] = "local"
+        backend = "local"
+
+    if production and backend != "s3" and not (backend == "local" and rehearsal):
+        raise RuntimeError(
+            "production verifiers require the remote S3 audit reveal store; "
+            "FLCHAIN_AUDIT_REVEAL_STORE=local is allowed only with "
+            "FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+        )
+
+    genesis_reader = getattr(chain, "get_genesis_hash", None)
+    if not callable(genesis_reader):
+        raise RuntimeError(  # noqa: TRY004 - capability/configuration error
+            "chain client cannot pin the audit reveal genesis hash"
+        )
+    try:
+        genesis_hash = genesis_reader()
+    except Exception as exc:
+        raise RuntimeError("could not read the connected chain genesis hash") from exc
+
+    return build_audit_reveal_store(
+        store_env,
+        role=AuditRevealStoreRole.READER,
+        genesis_hash=genesis_hash,
+        verifier=getattr(chain, "verify_audit_reveal_signature", None),
+    )
+
+
 @lru_cache(maxsize=32)
 def _derive_local_runtime_fingerprint(
     model_name: str,
@@ -128,10 +203,14 @@ def build_audit_voter(chain):
     if not POTT:
         return None
     from flchain_fl.audit_committee import AuditCommitteeVoter, DpEnvelopeEvaluator
-    from flchain_fl.audit_transport import AuditRevealStore
     from flchain_fl.step_reexec import TorchStepReexecutor
     from flchain_fl.transcript_audit import TranscriptAuditor
 
+    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production").strip().lower()
+    reveal_store = _build_verifier_audit_reveal_store(
+        chain,
+        deployment_mode=deployment_mode,
+    )
     model_name = os.getenv("VERIFIER_EVAL_MODEL", "").strip()
     if not model_name:
         raise RuntimeError(
@@ -171,7 +250,6 @@ def build_audit_voter(chain):
     dev_epsilon_override = os.getenv(
         "FLCHAIN_DEV_ALLOW_LOCAL_EPSILON", ""
     ).strip().lower() in {"1", "true", "yes", "on"}
-    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "production").strip().lower()
     _validate_local_epsilon_override(
         enabled=dev_epsilon_override,
         deployment_mode=deployment_mode,
@@ -257,11 +335,7 @@ def build_audit_voter(chain):
     return AuditCommitteeVoter(
         chain,
         account_pubkey=chain.account_pubkey(None),
-        reveal_store=AuditRevealStore(
-            os.environ["FLCHAIN_DP_AUDIT_REVEAL_DIR"],
-            verifier=getattr(chain, "verify_audit_reveal_signature", None),
-            require_auth=(deployment_mode == "production"),
-        ),
+        reveal_store=reveal_store,
         # The envelope's DP seed/sigma, delayed beacon and registered-key VRF
         # are independent of PoTT step replay. The voter conjoins both
         # tri-state outcomes: only DP PASS + PoTT PASS can become a PASS vote.

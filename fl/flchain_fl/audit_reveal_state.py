@@ -8,6 +8,7 @@ commitment submission and delayed audit selection from destroying the opening.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -17,9 +18,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-STATE_SCHEMA = "flchain-pending-audit-reveals-v1"
+STATE_SCHEMA = "flchain-pending-audit-reveals-v2"
+LEGACY_STATE_SCHEMAS = frozenset({"flchain-pending-audit-reveals-v1"})
 MAX_PENDING_AUDIT_REVEALS = 256
 MAX_PENDING_AUDIT_STATE_BYTES = 2 * 1024 * 1024
+DEFAULT_PREPARED_AUDIT_REVEAL_MAX_BYTES = 64 * 1024 * 1024
 
 SUBMISSION_STATE_FIELD = "submission_state"
 SUBMISSION_PREPARED = "prepared"
@@ -29,6 +32,7 @@ SUBMISSION_STATES = frozenset(
     {SUBMISSION_PREPARED, SUBMISSION_SUBMITTING, SUBMISSION_CONFIRMED}
 )
 OPENING_PUBLISHED_FIELD = "opening_published"
+PREPARED_ENVELOPE_DIGEST_FIELD = "prepared_reveal_digest"
 DISCLOSURE_RECORDS_FIELD = "audit_disclosure_records"
 DISCLOSURE_BASE_RECORDS_FIELD = "audit_disclosure_base_records"
 DISCLOSURE_BASE_AUDITS_FIELD = "audit_disclosure_base_audits"
@@ -61,12 +65,334 @@ _MATERIAL_FIELDS = set(_BYTE_FIELD_LENGTHS) | _FLOAT_FIELDS | {"beacon_block"}
 _PRIVATE_FIELDS = {
     SUBMISSION_STATE_FIELD,
     OPENING_PUBLISHED_FIELD,
+    PREPARED_ENVELOPE_DIGEST_FIELD,
     *DISCLOSURE_JOURNAL_FIELDS,
 }
+
+__all__ = [
+    "DEFAULT_PREPARED_AUDIT_REVEAL_MAX_BYTES",
+    "DISCLOSURE_BASE_AUDITS_FIELD",
+    "DISCLOSURE_BASE_RECORDS_FIELD",
+    "DISCLOSURE_CHARGED_FIELD",
+    "DISCLOSURE_JOURNAL_FIELDS",
+    "DISCLOSURE_RECORDS_FIELD",
+    "LEGACY_STATE_SCHEMAS",
+    "MAX_PENDING_AUDIT_REVEALS",
+    "MAX_PENDING_AUDIT_STATE_BYTES",
+    "OPENING_PUBLISHED_FIELD",
+    "PREPARED_ENVELOPE_DIGEST_FIELD",
+    "STATE_SCHEMA",
+    "SUBMISSION_CONFIRMED",
+    "SUBMISSION_PREPARED",
+    "SUBMISSION_STATES",
+    "SUBMISSION_STATE_FIELD",
+    "SUBMISSION_SUBMITTING",
+    "AuditRevealKey",
+    "PendingAuditRevealState",
+    "PendingAuditRevealStateError",
+    "PreparedAuditRevealEnvelopeStore",
+]
 
 
 class PendingAuditRevealStateError(RuntimeError):
     """The private pending-reveal state is unsafe or malformed."""
+
+
+class PreparedAuditRevealEnvelopeStore:
+    """Private write-once spool for exact signed reveal-envelope bytes.
+
+    The envelope is deliberately opaque here.  Its SHA-256 digest is the
+    durable link from :class:`PendingAuditRevealState`, so retries load the
+    already-signed bytes instead of serializing or signing the reveal again.
+    """
+
+    def __init__(self, directory: str | os.PathLike[str]) -> None:
+        raw_directory = os.fspath(directory)
+        if not isinstance(raw_directory, str) or not raw_directory.strip():
+            raise ValueError("prepared audit reveal directory must not be empty")
+        self.max_bytes = _configured_prepared_envelope_max_bytes()
+        self.directory = Path(raw_directory).absolute()
+        try:
+            if os.path.lexists(self.directory) and self.directory.is_symlink():
+                raise PendingAuditRevealStateError(
+                    "prepared audit reveal directory must not be a symlink"
+                )
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except PendingAuditRevealStateError:
+            raise
+        except OSError as exc:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal directory is unavailable"
+            ) from exc
+        self._validate_directory()
+
+    def save(self, key: AuditRevealKey, encoded: bytes) -> bytes:
+        """Durably save exact envelope bytes and return their SHA-256 digest.
+
+        An existing address is never overwritten.  Exact bytes make a retry
+        idempotent; any other pre-existing content is corruption rather than
+        repairable state.
+        """
+        normalized_key = _normalize_key(key)
+        exact = _normalize_encoded_envelope(encoded, max_bytes=self.max_bytes)
+        digest = hashlib.sha256(exact).digest()
+        destination = self._entry_path(normalized_key, digest)
+        self._validate_directory()
+        if os.path.lexists(destination):
+            existing = self._load_path(destination, digest)
+            if existing != exact:
+                raise PendingAuditRevealStateError(
+                    "prepared audit reveal envelope conflicts with existing state"
+                )
+            self._fsync_directory()
+            return digest
+
+        descriptor = -1
+        temporary_name: str | None = None
+        try:
+            descriptor, temporary_name = tempfile.mkstemp(
+                dir=self.directory,
+                prefix=".prepared-audit-reveal-",
+                suffix=".tmp",
+            )
+            if hasattr(os, "fchmod"):
+                os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "wb") as handle:
+                descriptor = -1
+                written = handle.write(exact)
+                if written != len(exact):
+                    raise OSError("short prepared audit reveal envelope write")
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            # Re-check immediately before the atomic replacement.  A racing
+            # exact writer is harmless; any other existing state is unsafe.
+            self._validate_directory()
+            if os.path.lexists(destination):
+                existing = self._load_path(destination, digest)
+                if existing != exact:
+                    raise PendingAuditRevealStateError(
+                        "prepared audit reveal envelope conflicts with existing state"
+                    )
+                self._fsync_directory()
+                return digest
+            os.replace(temporary_name, destination)
+            temporary_name = None
+            self._validate_file(destination)
+            self._fsync_directory()
+        except PendingAuditRevealStateError:
+            raise
+        except OSError as exc:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal envelope could not be saved"
+            ) from exc
+        finally:
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except OSError as exc:
+                    raise PendingAuditRevealStateError(
+                        "prepared audit reveal temporary file could not be closed"
+                    ) from exc
+            if temporary_name is not None:
+                try:
+                    os.unlink(temporary_name)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise PendingAuditRevealStateError(
+                        "prepared audit reveal temporary file could not be removed"
+                    ) from exc
+        return digest
+
+    def load(self, key: AuditRevealKey, digest: bytes) -> bytes:
+        """Load one exact bounded envelope and verify its content address."""
+        normalized_key = _normalize_key(key)
+        normalized_digest = _normalize_prepared_envelope_digest(digest)
+        self._validate_directory()
+        return self._load_path(
+            self._entry_path(normalized_key, normalized_digest),
+            normalized_digest,
+        )
+
+    def delete(self, key: AuditRevealKey, digest: bytes) -> bool:
+        """Delete only the exact verified content address; absent is success."""
+        normalized_key = _normalize_key(key)
+        normalized_digest = _normalize_prepared_envelope_digest(digest)
+        self._validate_directory()
+        path = self._entry_path(normalized_key, normalized_digest)
+        try:
+            initial = path.lstat()
+        except FileNotFoundError:
+            self._fsync_directory()
+            return False
+        except OSError as exc:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal envelope is unavailable"
+            ) from exc
+        self._validate_file_info(initial)
+        self._load_path(path, normalized_digest)
+        try:
+            current = path.lstat()
+            self._validate_file_info(current)
+            if (current.st_dev, current.st_ino) != (initial.st_dev, initial.st_ino):
+                raise PendingAuditRevealStateError(
+                    "prepared audit reveal envelope changed during deletion"
+                )
+            path.unlink()
+            self._fsync_directory()
+        except FileNotFoundError:
+            self._fsync_directory()
+            return False
+        except PendingAuditRevealStateError:
+            raise
+        except OSError as exc:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal envelope could not be deleted"
+            ) from exc
+        return True
+
+    def _entry_path(self, key: AuditRevealKey, digest: bytes) -> Path:
+        normalized_key = _normalize_key(key)
+        normalized_digest = _normalize_prepared_envelope_digest(digest)
+        worker = normalized_key[0].encode("utf-8")
+        key_digest = hashlib.sha256(
+            b"FLCHAIN-PREPARED-AUDIT-REVEAL-PATH-V1\x00"
+            + len(worker).to_bytes(2, "big")
+            + worker
+            + normalized_key[1].to_bytes(8, "big")
+            + normalized_key[2].to_bytes(4, "big")
+            + normalized_key[3].to_bytes(2, "big")
+        ).hexdigest()
+        # Both components are fixed-width lowercase hex.  No worker-controlled
+        # string is ever interpolated into a filesystem path.
+        name = f"prepared-reveal-{key_digest}-{normalized_digest.hex()}.bin"
+        return self.directory / name
+
+    def _load_path(self, path: Path, digest: bytes) -> bytes:
+        expected_digest = _normalize_prepared_envelope_digest(digest)
+        before = self._validate_file(path)
+        flags = os.O_RDONLY
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            descriptor = os.open(path, flags)
+        except OSError as exc:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal envelope could not be opened"
+            ) from exc
+        try:
+            with os.fdopen(descriptor, "rb") as handle:
+                descriptor = -1
+                opened = os.fstat(handle.fileno())
+                self._validate_file_info(opened)
+                if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                    raise PendingAuditRevealStateError(
+                        "prepared audit reveal envelope changed while opening"
+                    )
+                if opened.st_size > self.max_bytes:
+                    raise PendingAuditRevealStateError(
+                        "prepared audit reveal envelope exceeds the byte limit"
+                    )
+                encoded = handle.read(self.max_bytes + 1)
+        except PendingAuditRevealStateError:
+            raise
+        except OSError as exc:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal envelope could not be read"
+            ) from exc
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        if len(encoded) > self.max_bytes:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal envelope exceeds the byte limit"
+            )
+        if hashlib.sha256(encoded).digest() != expected_digest:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal envelope failed SHA-256 verification"
+            )
+        return encoded
+
+    def _validate_directory(self) -> None:
+        try:
+            info = self.directory.lstat()
+        except OSError as exc:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal directory is unavailable"
+            ) from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal path must be a real directory"
+            )
+        if os.name == "posix":
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                raise PendingAuditRevealStateError(
+                    "prepared audit reveal directory permissions must be 0700"
+                )
+            if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                raise PendingAuditRevealStateError(
+                    "prepared audit reveal directory must be owned by the worker"
+                )
+
+    def _validate_file(self, path: Path) -> os.stat_result:
+        try:
+            info = path.lstat()
+        except FileNotFoundError as exc:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal envelope is missing"
+            ) from exc
+        except OSError as exc:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal envelope is unavailable"
+            ) from exc
+        self._validate_file_info(info)
+        return info
+
+    @staticmethod
+    def _validate_file_info(info: os.stat_result) -> None:
+        if stat.S_ISLNK(info.st_mode):
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal envelope must not be a symlink"
+            )
+        if not stat.S_ISREG(info.st_mode):
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal envelope must be a regular file"
+            )
+        if os.name == "posix":
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                raise PendingAuditRevealStateError(
+                    "prepared audit reveal envelope permissions must be 0600"
+                )
+            if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                raise PendingAuditRevealStateError(
+                    "prepared audit reveal envelope must be owned by the worker"
+                )
+
+    def _fsync_directory(self) -> None:
+        if os.name != "posix":
+            return
+        flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            flags |= os.O_DIRECTORY
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        try:
+            descriptor = os.open(self.directory, flags)
+        except OSError as exc:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal directory could not be opened"
+            ) from exc
+        try:
+            os.fsync(descriptor)
+        except OSError as exc:
+            raise PendingAuditRevealStateError(
+                "prepared audit reveal directory could not be synchronized"
+            ) from exc
+        finally:
+            os.close(descriptor)
 
 
 class PendingAuditRevealState:
@@ -113,7 +439,10 @@ class PendingAuditRevealState:
                 "pending audit reveal state could not be read"
             ) from exc
 
-        if not isinstance(raw, dict) or raw.get("schema") != STATE_SCHEMA:
+        if not isinstance(raw, dict) or raw.get("schema") not in {
+            STATE_SCHEMA,
+            *LEGACY_STATE_SCHEMAS,
+        }:
             raise PendingAuditRevealStateError(
                 "pending audit reveal state has an unsupported schema"
             )
@@ -201,7 +530,10 @@ class PendingAuditRevealState:
         encoded_reveal: dict[str, Any] = {}
         for field, value in normalized.items():
             encoded_reveal[field] = (
-                value.hex() if field in _BYTE_FIELD_LENGTHS else value
+                value.hex()
+                if field in _BYTE_FIELD_LENGTHS
+                or field == PREPARED_ENVELOPE_DIGEST_FIELD
+                else value
             )
         return {
             "key": {
@@ -246,7 +578,10 @@ class PendingAuditRevealState:
         try:
             for field, value in reveal_obj.items():
                 decoded[field] = (
-                    bytes.fromhex(value) if field in _BYTE_FIELD_LENGTHS else value
+                    bytes.fromhex(value)
+                    if field in _BYTE_FIELD_LENGTHS
+                    or field == PREPARED_ENVELOPE_DIGEST_FIELD
+                    else value
                 )
         except (TypeError, ValueError) as exc:
             raise PendingAuditRevealStateError(
@@ -311,6 +646,60 @@ class PendingAuditRevealState:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+
+
+def _configured_prepared_envelope_max_bytes() -> int:
+    raw = os.getenv(
+        "FLCHAIN_AUDIT_REVEAL_MAX_BYTES",
+        str(DEFAULT_PREPARED_AUDIT_REVEAL_MAX_BYTES),
+    )
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise PendingAuditRevealStateError(
+            "FLCHAIN_AUDIT_REVEAL_MAX_BYTES must be a positive integer"
+        ) from exc
+    if limit <= 0:
+        raise PendingAuditRevealStateError(
+            "FLCHAIN_AUDIT_REVEAL_MAX_BYTES must be a positive integer"
+        )
+    return limit
+
+
+def _normalize_encoded_envelope(encoded: Any, *, max_bytes: int) -> bytes:
+    if not isinstance(encoded, (bytes, bytearray, memoryview)):
+        raise PendingAuditRevealStateError(
+            "prepared audit reveal envelope must be bytes"
+        )
+    size = encoded.nbytes if isinstance(encoded, memoryview) else len(encoded)
+    if size > max_bytes:
+        raise PendingAuditRevealStateError(
+            "prepared audit reveal envelope exceeds the byte limit"
+        )
+    try:
+        return bytes(encoded)
+    except (TypeError, ValueError) as exc:
+        raise PendingAuditRevealStateError(
+            "prepared audit reveal envelope must be bytes"
+        ) from exc
+
+
+def _normalize_prepared_envelope_digest(digest: Any) -> bytes:
+    if not isinstance(digest, (bytes, bytearray, memoryview)):
+        raise PendingAuditRevealStateError(
+            "prepared audit reveal digest must be exactly 32 bytes"
+        )
+    try:
+        normalized = bytes(digest)
+    except (TypeError, ValueError) as exc:
+        raise PendingAuditRevealStateError(
+            "prepared audit reveal digest must be exactly 32 bytes"
+        ) from exc
+    if len(normalized) != 32:
+        raise PendingAuditRevealStateError(
+            "prepared audit reveal digest must be exactly 32 bytes"
+        )
+    return normalized
 
 
 def _normalize_key(key: Any) -> AuditRevealKey:
@@ -401,6 +790,17 @@ def _normalize_reveal(reveal: Mapping[str, Any]) -> dict[str, Any]:
             "pending audit reveal opening_published is malformed"
         )
     normalized[OPENING_PUBLISHED_FIELD] = opening_published
+    if PREPARED_ENVELOPE_DIGEST_FIELD in fields:
+        try:
+            normalized[PREPARED_ENVELOPE_DIGEST_FIELD] = (
+                _normalize_prepared_envelope_digest(
+                    reveal[PREPARED_ENVELOPE_DIGEST_FIELD]
+                )
+            )
+        except PendingAuditRevealStateError as exc:
+            raise PendingAuditRevealStateError(
+                "pending audit reveal prepared_reveal_digest is malformed"
+            ) from exc
     disclosure_fields = fields & DISCLOSURE_JOURNAL_FIELDS
     if disclosure_fields:
         if disclosure_fields != DISCLOSURE_JOURNAL_FIELDS:

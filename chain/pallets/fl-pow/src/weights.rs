@@ -42,6 +42,7 @@ pub trait WeightInfo {
     fn commit_audit_challenge_vote() -> Weight;
     fn reveal_audit_challenge_vote() -> Weight;
     fn retry_audit_committee(verifiers: u32) -> Weight;
+    fn commit_audit_reveal() -> Weight;
     fn prune_verified_commitments(entries: u32) -> Weight;
     fn prune_audit_results(entries: u32) -> Weight;
     /// Weight of the `on_initialize` audit-resolution hook for up to `selections`
@@ -85,7 +86,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         // Conservative compatibility weight retained for downstream mock
         // implementations; live calls use the phase-specific methods below.
         T::DbWeight::get()
-            .reads_writes(9, 9)
+            .reads_writes(9, 10)
             .saturating_add(Weight::from_parts(80_000_000, 8 * 1024))
     }
 
@@ -132,7 +133,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(
                 7u64.saturating_add(n.saturating_mul(4)),
-                10u64.saturating_add(n.saturating_mul(3)),
+                11u64.saturating_add(n.saturating_mul(3)),
             )
             .saturating_add(Weight::from_parts(
                 50_000_000u64.saturating_add(n.saturating_mul(5_000_000)),
@@ -150,7 +151,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         T::DbWeight::get()
             .reads_writes(
                 32u64.saturating_add(n.saturating_mul(10)),
-                33u64.saturating_add(n.saturating_mul(9)),
+                34u64.saturating_add(n.saturating_mul(9)),
             )
             .saturating_add(Weight::from_parts(
                 200_000_000u64
@@ -168,7 +169,7 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         // observer notification (including the Rewards failure/slash path)
         // before clearing all retained bindings and the attempt counter.
         T::DbWeight::get()
-            .reads_writes(32, 32)
+            .reads_writes(32, 33)
             .saturating_add(Weight::from_parts(250_000_000, 24 * 1024))
     }
 
@@ -200,6 +201,15 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
                 8u64.saturating_mul(1024)
                     .saturating_add(n.saturating_mul(64)),
             ))
+    }
+
+    fn commit_audit_reveal() -> Weight {
+        // Pending request, frozen beacon/policy, non-empty committee and vote
+        // deadline are all checked before one immutable digest write. An
+        // exact retry reads the existing digest and performs no write.
+        T::DbWeight::get()
+            .reads_writes(7, 1)
+            .saturating_add(Weight::from_parts(35_000_000, 4 * 1024))
     }
 
     fn prune_verified_commitments(entries: u32) -> Weight {
@@ -316,6 +326,9 @@ impl WeightInfo for () {
             75_000_000u64.saturating_add((verifiers as u64).saturating_mul(250_000)),
             8u64.saturating_mul(1024),
         )
+    }
+    fn commit_audit_reveal() -> Weight {
+        Weight::from_parts(35_000_000, 4 * 1024)
     }
     fn prune_verified_commitments(entries: u32) -> Weight {
         Weight::from_parts(

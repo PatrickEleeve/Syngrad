@@ -10,8 +10,8 @@ fork choice or block finality.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `35` |
-| FL protocol version | `4` |
+| Runtime `spec_version` | `36` |
+| FL protocol version | `5` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -52,7 +52,7 @@ fork choice or block finality.
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
 | Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
 | Protobuf package | `flchain.v1` |
-| Python min supported runtime spec | `35` |
+| Python min supported runtime spec | `36` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -115,7 +115,7 @@ safer RPC defaults.
 | `chain/pallets/task-registry/` — task lifecycle and shard scheduler | Implemented |
 | `chain/pallets/rewards/` — contribution scoring, slashing and reputation | Implemented with bounded settlement |
 | `chain/pallets/dpos/` + runtime/node | Aura/GRANDPA session rotation implemented; real multi-host soak remains a launch gate |
-| `fl/` — Python worker, trainer, aggregator and verifier | Implemented for the admitted profiles; remote authenticated reveal DA remains blocked |
+| `fl/` — Python worker, trainer, aggregator and verifier | Implemented for the admitted profiles; protocol-5 remote reveal acceptance and fleet evidence remain launch gates |
 
 ### Protocol Hardening Now Enforced
 
@@ -130,11 +130,14 @@ safer RPC defaults.
 - DH secure aggregation masks and unmasks per `(task_id, epoch)` round, recovering dropped-worker masks only after every survivor reveals the required signed pairwise mask contributions and `ceil(2n/3)` survivors remain.
 - The FL-PoW pallet rejects mismatched task epochs, unassigned shard submissions, missing DP attestations, malformed setup parameters, and forged VRF audit proofs.
 - VRF-selected commitments enter an on-chain pending-audit queue; audit resolutions are stored on-chain for later slashing/reputation workflows.
-- Protocol-3 audit reveals are finite, resource-bounded, worker-sr25519-signed
-  v2 envelopes. Missing, malformed, authentication-invalid or resource-excess
+- Protocol-5 audit reveals are finite, resource-bounded,
+  worker-sr25519-signed v3 envelopes. One finalized chain context binds the
+  genesis, audit selection, exact policy and commitment roots; FlPow call 19
+  anchors SHA-256 of the exact signed bytes before S3-compatible publication.
+  Missing, malformed, wrong-digest, authentication-invalid or resource-excess
   input is `INCONCLUSIVE` and makes the verifier abstain; it is never worker
   `FAIL` or `PASS`. Base/challenge committees use distinct commit–reveal calls,
-  and terminal state is pruned only after the fraud-challenge lifecycle.
+  and chain/object state is retained through the fraud-challenge lifecycle.
 
 ### Security-Audit Remediation (2026-06)
 
@@ -158,7 +161,7 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
 ```
 
 > The single-host 3-validator chain builds and runs. See **Known Gaps** for the
-> production multi-machine topology, remote audit-reveal availability and
+> production multi-machine topology, remote audit-reveal acceptance and
 > large-model/vector-dropout work that remain in progress. Repository tests do
 > not substitute for fleet calibration or WAN/failure-soak evidence.
 
@@ -192,10 +195,11 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
   forms a network, and the devnet generator provisions per-host libp2p keys,
   external bootnode/reserved-peer addresses and role-specific identities. A
   production multi-*machine* authority/control-plane bundle and WAN/finality
-  soak are not yet shipped. In particular, the audit-reveal mailbox is a local
-  POSIX volume suitable only for a trusted co-located rehearsal; production
-  multi-host launch is blocked on a remote authenticated and confidential DA
-  transport with per-worker write ACLs and verifier read ACLs.
+  soak are not yet shipped. Protocol 5 now provides a chain-anchored,
+  role-scoped S3-compatible audit-reveal path; production multi-host launch
+  still requires reviewed bucket/IAM/KMS retention controls and real failure/
+  soak evidence. SSE-KMS is not committee-only client encryption, and an
+  unavailable object remains unattributable and therefore `INCONCLUSIVE`.
   Docker Compose is secure-by-default (`FLCHAIN_DEPLOYMENT_MODE=production`,
   insecure gRPC and dev keys off); local dev opts down via the banner-marked
   `docker/compose.env.example`, and `production` mode rejects dev authority flags,

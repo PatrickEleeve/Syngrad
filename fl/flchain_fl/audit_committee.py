@@ -1330,6 +1330,40 @@ class AuditCommitteeVoter:
             return None
         # peek, NEVER consume: see the module docstring.
         try:
+            context_reader = getattr(self._chain, "get_audit_reveal_context", None)
+            if callable(context_reader):
+                # FL protocol V5: read every replay binding and the expected
+                # envelope digest from one GRANDPA-finalized snapshot. The
+                # raw transport is not trusted to choose either the bytes or
+                # their interpretation.
+                context = context_reader(task_id, worker, epoch, shard_index)
+                expected_digest = getattr(context, "reveal_digest", None)
+                encoded_reader = getattr(self._reveal_store, "peek_encoded", None)
+                verifier = getattr(
+                    self._chain, "verify_audit_reveal_signature", None
+                )
+                if (
+                    context is None
+                    or expected_digest is None
+                    or not callable(encoded_reader)
+                    or not callable(verifier)
+                ):
+                    return None
+                encoded = encoded_reader(worker, task_id, epoch, shard_index)
+                if encoded is None:
+                    return None
+                from .audit_reveal_v5 import decode_audit_reveal_envelope_v5
+
+                return decode_audit_reveal_envelope_v5(
+                    encoded,
+                    worker,
+                    task_id,
+                    epoch,
+                    shard_index,
+                    context=context,
+                    expected_digest=expected_digest,
+                    verifier=verifier,
+                )
             return self._reveal_store.peek(worker, task_id, epoch, shard_index)
         except Exception:  # noqa: BLE001 - tamper/transport failure means abstain
             # A bad mailbox signature or malformed file can be caused by a
