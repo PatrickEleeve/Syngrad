@@ -18,14 +18,16 @@ use std::collections::HashMap;
 use privacy_crate::largest_demo_lift_prime;
 use privacy_crate::nizk::{AuxiliaryCommitment, SquareProof};
 use privacy_crate::{
-    DealerInfo, DroppedWorker, IntegerCommitment, KeyShare, ModProof, ProofContext, PublicParams,
-    RangeProof, RdpAccountant, ShardShare, SignedKeyShare, VssBundle, commit_integer,
+    DealerInfo, DealerInfoV2, DroppedWorker, HolderInfoV2, IntegerCommitment, KeyShare,
+    KeyShareContextV2, ModProof, ProofContext, PublicParams, RangeProof, RdpAccountant,
+    SecretKindV2, ShardShare, SignedKeyShare, SignedKeyShareV2, VssBundle, commit_integer,
     derive_pairwise_mask, derive_pairwise_mask_stream, derive_pairwise_mask_with_context,
     generate_dh_keypair, generate_identity_keypair, generate_mod_proof, generate_range_proof,
-    identity_public_key, mask_vector_mod, minimum_threshold, prove_secret,
+    identity_public_key, key_share_transcript_v2, mask_vector_mod, minimum_threshold, prove_secret,
     prove_secret_with_context, public_key_from_private, reconstruct_dropped_key,
-    reconstruct_master_secret, reconstruct_secret, recover_aggregate, sign_key_shares,
-    split_secret, verify_bundle, verify_bundle_with_context, verify_key_share, verify_mod_proof,
+    reconstruct_master_secret, reconstruct_secret, reconstruct_threshold_secret_v2,
+    recover_aggregate, sign_key_share_v2, sign_key_shares, split_secret, verify_bundle,
+    verify_bundle_with_context, verify_key_share, verify_key_share_v2, verify_mod_proof,
     verify_range_proof,
 };
 
@@ -116,6 +118,92 @@ fn extract_64_bytes(bytes: &Bound<'_, PyBytes>, field: &str) -> PyResult<[u8; 64
         .as_bytes()
         .try_into()
         .map_err(|_| PyValueError::new_err(format!("{field} must be exactly 64 bytes")))
+}
+
+fn extract_dict_32_bytes(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<[u8; 32]> {
+    let item = dict
+        .get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("missing key: {key}")))?;
+    let bytes: Bound<'_, PyBytes> = item.downcast_into()?;
+    extract_32_bytes(&bytes, key)
+}
+
+fn key_share_v2_common_from_dict(
+    dict: &Bound<'_, PyDict>,
+) -> PyResult<(KeyShareContextV2, SecretKindV2, DealerInfoV2)> {
+    let secret_kind_name = dict
+        .get_item("secret_kind")?
+        .ok_or_else(|| PyValueError::new_err("missing key: secret_kind"))?
+        .extract::<String>()?;
+    let secret_kind = match secret_kind_name.as_str() {
+        "pairwise_dh_sk" => SecretKindV2::PairwiseDhSk,
+        "self_mask_seed" => SecretKindV2::SelfMaskSeed,
+        _ => {
+            return Err(PyValueError::new_err(
+                "secret_kind must be 'pairwise_dh_sk' or 'self_mask_seed'",
+            ));
+        }
+    };
+    let dealer_item = dict
+        .get_item("dealer")?
+        .ok_or_else(|| PyValueError::new_err("missing key: dealer"))?;
+    let dealer_dict: Bound<'_, PyDict> = dealer_item.downcast_into()?;
+    let dealer = DealerInfoV2 {
+        worker_id: dealer_dict
+            .get_item("worker_id")?
+            .ok_or_else(|| PyValueError::new_err("missing key: dealer.worker_id"))?
+            .extract::<String>()?,
+        account: extract_dict_32_bytes(&dealer_dict, "account")?,
+        mask_public_key: extract_dict_32_bytes(&dealer_dict, "mask_public_key")?,
+        identity_public_key: extract_dict_32_bytes(&dealer_dict, "identity_public_key")?,
+    };
+    let context = KeyShareContextV2 {
+        protocol_version: extract_u32(dict, "protocol_version")?,
+        genesis_hash: extract_dict_32_bytes(dict, "genesis_hash")?,
+        task_id: extract_u64(dict, "task_id")?,
+        epoch: extract_u32(dict, "epoch")?,
+        shard_index: extract_u16(dict, "shard_index")?,
+        chain_round_id: extract_u32(dict, "chain_round_id")?,
+        attempt: extract_u32(dict, "attempt")?,
+        cohort_hash: extract_dict_32_bytes(dict, "cohort_hash")?,
+        threshold: dict
+            .get_item("threshold")?
+            .ok_or_else(|| PyValueError::new_err("missing key: threshold"))?
+            .extract::<u8>()?,
+    };
+    Ok((context, secret_kind, dealer))
+}
+
+fn key_share_v2_payload_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<(HolderInfoV2, [u8; 32])> {
+    let holder_item = dict
+        .get_item("holder")?
+        .ok_or_else(|| PyValueError::new_err("missing key: holder"))?;
+    let holder_dict: Bound<'_, PyDict> = holder_item.downcast_into()?;
+    let holder = HolderInfoV2 {
+        worker_id: holder_dict
+            .get_item("worker_id")?
+            .ok_or_else(|| PyValueError::new_err("missing key: holder.worker_id"))?
+            .extract::<String>()?,
+        account: extract_dict_32_bytes(&holder_dict, "account")?,
+        holder_id: holder_dict
+            .get_item("holder_id")?
+            .ok_or_else(|| PyValueError::new_err("missing key: holder.holder_id"))?
+            .extract::<u8>()?,
+    };
+    Ok((holder, extract_dict_32_bytes(dict, "share")?))
+}
+
+fn signed_key_share_v2_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<SignedKeyShareV2> {
+    let (holder, share) = key_share_v2_payload_from_dict(dict)?;
+    let signature_item = dict
+        .get_item("signature")?
+        .ok_or_else(|| PyValueError::new_err("missing key: signature"))?;
+    let signature_bytes: Bound<'_, PyBytes> = signature_item.downcast_into()?;
+    Ok(SignedKeyShareV2 {
+        holder,
+        share,
+        signature: extract_64_bytes(&signature_bytes, "signature")?,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,6 +1247,85 @@ fn py_shamir_split_key<'py>(
     Ok(list)
 }
 
+/// Return the canonical bytes for one V2 share package.
+///
+/// `context` contains all common round fields, `secret_kind`, and the nested
+/// `dealer` dict. `share` contains the nested `holder` dict and 32-byte
+/// `share` value.
+#[pyfunction(name = "key_share_transcript_v2")]
+fn py_key_share_transcript_v2(
+    py: Python<'_>,
+    context: &Bound<'_, PyDict>,
+    share: &Bound<'_, PyDict>,
+) -> PyResult<Py<PyBytes>> {
+    let (context, secret_kind, dealer) = key_share_v2_common_from_dict(context)?;
+    let (holder, share) = key_share_v2_payload_from_dict(share)?;
+    let transcript = key_share_transcript_v2(&context, secret_kind, &dealer, &holder, &share);
+    Ok(PyBytes::new(py, &transcript).unbind())
+}
+
+/// Sign one canonical V2 share and return its 64-byte Ed25519 signature.
+#[pyfunction(name = "sign_key_share_v2")]
+fn py_sign_key_share_v2(
+    py: Python<'_>,
+    signing_key: &Bound<'_, PyBytes>,
+    context: &Bound<'_, PyDict>,
+    share: &Bound<'_, PyDict>,
+) -> PyResult<Py<PyBytes>> {
+    let signing_key = extract_32_bytes(signing_key, "signing_key")?;
+    let (context, secret_kind, dealer) = key_share_v2_common_from_dict(context)?;
+    let (holder, share) = key_share_v2_payload_from_dict(share)?;
+    let signature = sign_key_share_v2(
+        &signing_key,
+        &context,
+        secret_kind,
+        &dealer,
+        &holder,
+        &share,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new(py, &signature).unbind())
+}
+
+/// Verify one canonical V2 share. A well-formed but invalid signature returns
+/// `False`; structurally invalid inputs raise `ValueError`.
+#[pyfunction(name = "verify_key_share_v2")]
+fn py_verify_key_share_v2(
+    context: &Bound<'_, PyDict>,
+    share: &Bound<'_, PyDict>,
+    signature: &Bound<'_, PyBytes>,
+) -> PyResult<bool> {
+    let signature = extract_64_bytes(signature, "signature")?;
+    let (context, secret_kind, dealer) = key_share_v2_common_from_dict(context)?;
+    let (holder, share) = key_share_v2_payload_from_dict(share)?;
+    match verify_key_share_v2(&context, secret_kind, &dealer, &holder, &share, &signature) {
+        Ok(()) => Ok(true),
+        Err(privacy_crate::SecureAggError::InvalidShareSignature(_)) => Ok(false),
+        Err(e) => Err(PyValueError::new_err(e.to_string())),
+    }
+}
+
+/// Verify, de-duplicate, and reconstruct a generic 32-byte V2 secret.
+///
+/// Every item in `shares` has the same shape accepted by
+/// `sign_key_share_v2`, plus a 64-byte `signature` field.
+#[pyfunction(name = "reconstruct_threshold_secret_v2")]
+fn py_reconstruct_threshold_secret_v2(
+    py: Python<'_>,
+    context: &Bound<'_, PyDict>,
+    shares: &Bound<'_, PyList>,
+) -> PyResult<Py<PyBytes>> {
+    let (context, secret_kind, dealer) = key_share_v2_common_from_dict(context)?;
+    let mut signed = Vec::with_capacity(shares.len());
+    for item in shares.iter() {
+        let dict: Bound<'_, PyDict> = item.downcast_into()?;
+        signed.push(signed_key_share_v2_from_dict(&dict)?);
+    }
+    let secret = reconstruct_threshold_secret_v2(&context, secret_kind, &dealer, &signed)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new(py, &secret).unbind())
+}
+
 #[pyfunction(name = "sign_key_shares")]
 fn py_sign_key_shares<'py>(
     py: Python<'py>,
@@ -1329,6 +1496,10 @@ fn flchain_privacy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_generate_identity_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(py_identity_public_key, m)?)?;
     m.add_function(wrap_pyfunction!(py_shamir_split_key, m)?)?;
+    m.add_function(wrap_pyfunction!(py_key_share_transcript_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sign_key_share_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_verify_key_share_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_reconstruct_threshold_secret_v2, m)?)?;
     m.add_function(wrap_pyfunction!(py_sign_key_shares, m)?)?;
     m.add_function(wrap_pyfunction!(py_verify_key_share, m)?)?;
     m.add_function(wrap_pyfunction!(py_reconstruct_dropped_key, m)?)?;

@@ -8,8 +8,8 @@ fork choice. This document specifies both tracks and their interaction.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `36` |
-| FL protocol version | `5` |
+| Runtime `spec_version` | `37` |
+| FL protocol version | `6` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -50,7 +50,9 @@ fork choice. This document specifies both tracks and their interaction.
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
 | Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
 | Protobuf package | `flchain.v1` |
-| Python min supported runtime spec | `36` |
+| Protobuf `protocol_version` fields | `18` |
+| Protobuf `protocol_version` read defaults | `0` |
+| Python min supported runtime spec | `37` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |

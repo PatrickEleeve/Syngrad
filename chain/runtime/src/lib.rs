@@ -75,7 +75,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // immutable SHA-256 digest (FlPow storage + call 19). The additive map is
     // retained through fraud challenges and pruned only at terminal audit
     // resolution; no historical stored SCALE value changes layout.
-    spec_version: 36,
+    // 37: FL protocol V6 replaces coordinator-trusted value reveals with the
+    // dual-secret threshold-unmask transport. No SCALE storage layout or call
+    // index changes; live protocol-v5 rounds must be drained/reset at rollout.
+    spec_version: 37,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -104,7 +107,13 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// v5: remote audit reveals use a genesis- and audit-context-bound signed
 /// envelope whose exact bytes are SHA-256 anchored on chain before publication.
 /// Base and challenge committees must fetch and re-execute that same digest.
-pub const FL_PROTOCOL_VERSION: u32 = 5;
+///
+/// v6: secure aggregation uses an encrypted, acknowledged threshold-share
+/// relay plus an immutable unmask plan. Pairwise DH keys are recoverable only
+/// for excluded dealers; included workers release only their independent
+/// self-mask seed, preventing the coordinator from opening an individual
+/// submitted update by falsely labelling it dropped.
+pub const FL_PROTOCOL_VERSION: u32 = 6;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before
@@ -467,7 +476,7 @@ impl pallet_task_registry::Config for Runtime {
 
 /// M3 adapter: the aggregation pallet's view of fl-pow's verified V2
 /// commitments (worker, shard, committed update root, V2.1 vector length,
-/// protocol-v4 masked-payload root).
+/// protocol-v4 masked-payload root, complete masked-payload hash).
 /// Keeps the two pallet crates dependency-free of each other.
 pub struct FlPowV2Commitments;
 impl pallet_aggregation::V2CommitmentProvider<AccountId> for FlPowV2Commitments {
@@ -478,13 +487,21 @@ impl pallet_aggregation::V2CommitmentProvider<AccountId> for FlPowV2Commitments 
         FlPow::v2_commitment_bindings(task_id, epoch)
             .into_iter()
             .map(
-                |(worker, shard_index, update_root, vector_len, payload_root)| {
+                |(
+                    worker,
+                    shard_index,
+                    update_root,
+                    vector_len,
+                    payload_root,
+                    masked_payload_hash,
+                )| {
                     pallet_aggregation::V2CommitmentInfo {
                         worker,
                         shard_index,
                         update_root,
                         vector_len,
                         payload_root,
+                        masked_payload_hash,
                     }
                 },
             )

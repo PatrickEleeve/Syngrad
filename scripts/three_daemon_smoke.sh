@@ -30,9 +30,10 @@
 # persist the aggregator's signed per-chunk receipts to a local store.
 # The smoke then additionally requires, per worker:
 #   4. the receipt store is non-empty, and every receipt's sr25519
-#      signature verifies over the locally recomputed spec-21 digest
-#      under the aggregator's (bonded //Alice) key — the live proof of
-#      the streaming-receipts path that previously had unit coverage only.
+#      signature verifies over its declared historical V2 or payload-bound
+#      V3 digest under the aggregator's (bonded //Alice) key, with at least
+#      one current payload-protocol receipt — the live proof of the
+#      streaming-receipts path that previously had unit coverage only.
 #
 # Local-only helper: dev keys, --alice, one machine. Not for production.
 set -euo pipefail
@@ -346,7 +347,7 @@ fi
 #    unary path is byte-equivalent on-chain, so this event is the
 #    discriminator) — and that the RECEIPTS did too: every worker
 #    persisted signed per-chunk receipts from the streaming acks, and
-#    each signature verifies over the locally recomputed spec-21 digest
+#    each signature verifies over the locally recomputed versioned digest
 #    under the aggregator's key.
 if [[ "$STREAMING" == "1" ]]; then
   for ((i = 1; i <= WORKERS; i++)); do
@@ -365,7 +366,14 @@ import os
 
 from substrateinterface import Keypair
 
-from flchain_fl.receipts import ReceiptStore, receipt_digest
+from flchain_fl.payload_manifest import PAYLOAD_PROTOCOL_VERSION
+from flchain_fl.receipts import (
+    COMPLETION_RECEIPT_INDEX,
+    COMPLETION_RECEIPT_PROTOCOL_VERSION,
+    ReceiptStore,
+    receipt_digest,
+    receipt_digest_v3,
+)
 
 root = os.environ["RECEIPT_ROOT"]
 signers = [s.strip() for s in os.environ["SMOKE_WORKER_SIGNERS"].split(",") if s.strip()]
@@ -385,6 +393,8 @@ for index, signer_uri in enumerate(signers, start=1):
             "round (0, 0) — the aggregator never learned the live round, so "
             "an on-chain selective-omission challenge could never verify"
         )
+    current_payload_receipts = 0
+    completion_receipts = 0
     for receipt in receipts:
         signer_pub = bytes.fromhex(receipt.signer)
         if signer_pub != bytes(aggregator.public_key):
@@ -393,31 +403,70 @@ for index, signer_uri in enumerate(signers, start=1):
                 f"unexpected key {receipt.signer}"
             )
         signature = bytes.fromhex(receipt.signature)
-        # The digest's shard is the round the receipt binds — shard 0 on
-        # the default plane, the worker's shard group when partitioned.
-        # The smoke accepts any (unique) verifying shard candidate.
-        if not any(
-            Keypair(public_key=signer_pub, ss58_format=42).verify(
-                receipt_digest(
-                    bytes(worker_key.public_key),
-                    receipt.task_id,
-                    receipt.round_id,
-                    receipt.attempt,
-                    receipt.scope,
-                    receipt.index,
-                    bytes.fromhex(receipt.payload_hash),
-                    shard_index=shard,
-                ),
-                signature,
+        protocol_version = int(receipt.protocol_version)
+        payload_root = bytes.fromhex(receipt.payload_root)
+        payload_hash = bytes.fromhex(receipt.payload_hash)
+        if protocol_version:
+            if len(payload_root) != 32:
+                raise SystemExit(
+                    f"streaming smoke FAILED: worker-{index} versioned receipt "
+                    "has no exact 32-byte payload root"
+                )
+            digest = receipt_digest_v3(
+                protocol_version,
+                bytes(worker_key.public_key),
+                receipt.task_id,
+                receipt.shard_index,
+                receipt.round_id,
+                receipt.attempt,
+                receipt.scope,
+                payload_root,
+                receipt.index,
+                payload_hash,
             )
-            for shard in range(4)
+            if protocol_version == PAYLOAD_PROTOCOL_VERSION:
+                current_payload_receipts += 1
+            if protocol_version == COMPLETION_RECEIPT_PROTOCOL_VERSION:
+                if int(receipt.index) != COMPLETION_RECEIPT_INDEX:
+                    raise SystemExit(
+                        f"streaming smoke FAILED: worker-{index} protocol-6 "
+                        "receipt does not use the completion sentinel"
+                    )
+                completion_receipts += 1
+        else:
+            if payload_root:
+                raise SystemExit(
+                    f"streaming smoke FAILED: worker-{index} unversioned receipt "
+                    "carries ambiguous payload-root bytes"
+                )
+            digest = receipt_digest(
+                bytes(worker_key.public_key),
+                receipt.task_id,
+                receipt.round_id,
+                receipt.attempt,
+                receipt.scope,
+                receipt.index,
+                payload_hash,
+                shard_index=receipt.shard_index,
+            )
+        if not Keypair(public_key=signer_pub, ss58_format=42).verify(
+            digest, signature
         ):
             raise SystemExit(
                 f"streaming smoke FAILED: worker-{index} receipt "
                 f"(scope={receipt.scope}, index={receipt.index}) signature "
                 "does not verify over the recomputed digest"
             )
-    summary[f"worker-{index}"] = len(receipts)
+    if current_payload_receipts == 0:
+        raise SystemExit(
+            f"streaming smoke FAILED: worker-{index} persisted no current "
+            f"payload-protocol-{PAYLOAD_PROTOCOL_VERSION} receipt"
+        )
+    summary[f"worker-{index}"] = {
+        "total": len(receipts),
+        "payload_v3": current_payload_receipts,
+        "completion_v6": completion_receipts,
+    }
 print(json.dumps({"streaming_receipts": "VERIFIED", "per_worker": summary}))
 PY
   if [[ "$RECEIPT_STATUS" != 0 ]]; then

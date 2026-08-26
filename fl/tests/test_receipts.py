@@ -1,8 +1,13 @@
-"""M4 receipt digests + bounded local receipt store (import-light)."""
+"""Submission receipt digests + bounded local receipt store (import-light)."""
+
+import os
+import stat
 
 import pytest
 
 from flchain_fl.receipts import (
+    COMPLETION_RECEIPT_INDEX,
+    COMPLETION_RECEIPT_PROTOCOL_VERSION,
     PROPOSAL_BINDING_DOMAIN,
     RECEIPT_DOMAIN,
     RECEIPT_V3_DOMAIN,
@@ -11,6 +16,7 @@ from flchain_fl.receipts import (
     Receipt,
     ReceiptStore,
     blake2_256,
+    completion_receipt_digest,
     proposal_binding_hash,
     receipt_digest,
     receipt_digest_v3,
@@ -25,10 +31,15 @@ def test_receipt_digest_matches_rust_golden_vector():
     digest = receipt_digest(
         bytes(range(32)), 7, 3, 2, SCOPE_CHUNK, 5, bytes([0xAA]) * 32, shard_index=1
     )
-    assert digest.hex() == "bcc14ff18214924ec497fe7a22726e3020adfe353e6ed25d2560aaec91427bd6"
+    assert (
+        digest.hex()
+        == "bcc14ff18214924ec497fe7a22726e3020adfe353e6ed25d2560aaec91427bd6"
+    )
     # The shard defaults to 0 (legacy single-shard rounds) and separates
     # digests across concurrent shard rounds.
-    assert digest != receipt_digest(bytes(range(32)), 7, 3, 2, SCOPE_CHUNK, 5, bytes([0xAA]) * 32)
+    assert digest != receipt_digest(
+        bytes(range(32)), 7, 3, 2, SCOPE_CHUNK, 5, bytes([0xAA]) * 32
+    )
 
 
 def test_proposal_binding_hash_matches_rust_golden_vector():
@@ -40,7 +51,10 @@ def test_proposal_binding_hash_matches_rust_golden_vector():
         b"bafy-checkpoint",
         bytes([5]) * 32,
     )
-    assert digest.hex() == "8d6bf5a10fa7e2ef16ad80060e90f53a11e3c43c1b7bdfdd88b3c86f8f21a92f"
+    assert (
+        digest.hex()
+        == "8d6bf5a10fa7e2ef16ad80060e90f53a11e3c43c1b7bdfdd88b3c86f8f21a92f"
+    )
 
 
 def test_receipt_digest_is_domain_separated_and_field_sensitive():
@@ -52,7 +66,9 @@ def test_receipt_digest_is_domain_separated_and_field_sensitive():
     assert base != receipt_digest(b"\x01" * 32, 1, 2, 3, SCOPE_OPENING, 4, b"\x05" * 32)
     assert base != receipt_digest(b"\x01" * 32, 1, 2, 3, SCOPE_CHUNK, 9, b"\x05" * 32)
     assert base != receipt_digest(b"\x01" * 32, 1, 2, 3, SCOPE_CHUNK, 4, b"\x06" * 32)
-    assert base != receipt_digest(b"\x01" * 32, 1, 2, 3, SCOPE_CHUNK, 4, b"\x05" * 32, shard_index=1)
+    assert base != receipt_digest(
+        b"\x01" * 32, 1, 2, 3, SCOPE_CHUNK, 4, b"\x05" * 32, shard_index=1
+    )
     # Distinct domains never collide by construction.
     assert RECEIPT_DOMAIN != PROPOSAL_BINDING_DOMAIN
     # Deterministic.
@@ -67,7 +83,9 @@ def test_receipt_digest_validates_inputs():
     with pytest.raises(ValueError):
         receipt_digest(b"\x01" * 32, 1, 2, 3, 7, 4, b"\x05" * 32)
     with pytest.raises(ValueError):
-        proposal_binding_hash(b"\x01" * 31, b"\x02" * 32, b"\x03" * 32, b"\x04" * 32, b"", b"\x05" * 32)
+        proposal_binding_hash(
+            b"\x01" * 31, b"\x02" * 32, b"\x03" * 32, b"\x04" * 32, b"", b"\x05" * 32
+        )
 
 
 def test_receipt_v3_canonical_preimage_and_golden_digest():
@@ -99,18 +117,21 @@ def test_receipt_v3_canonical_preimage_and_golden_digest():
         + bytes.fromhex("16151413")
         + chunk_hash
     )
-    assert receipt_digest_v3(
-        4,
-        worker,
-        0x0102030405060708,
-        0x090A,
-        0x0B0C0D0E,
-        0x0F101112,
-        SCOPE_CHUNK,
-        payload_root,
-        0x13141516,
-        chunk_hash,
-    ).hex() == "b6bb003b0ee80ff389e1a836cc5a3e60cdd4612c4d871f86aec5590ef8addc8f"
+    assert (
+        receipt_digest_v3(
+            4,
+            worker,
+            0x0102030405060708,
+            0x090A,
+            0x0B0C0D0E,
+            0x0F101112,
+            SCOPE_CHUNK,
+            payload_root,
+            0x13141516,
+            chunk_hash,
+        ).hex()
+        == "b6bb003b0ee80ff389e1a836cc5a3e60cdd4612c4d871f86aec5590ef8addc8f"
+    )
 
 
 @pytest.mark.parametrize(
@@ -186,7 +207,9 @@ def test_receipt_v3_is_field_sensitive_and_v2_stays_verifiable():
     for position in range(len(values)):
         mutated = list(values)
         if position in (1, 7, 9):
-            mutated[position] = bytes([mutated[position][0] ^ 1]) + mutated[position][1:]
+            mutated[position] = (
+                bytes([mutated[position][0] ^ 1]) + mutated[position][1:]
+            )
         elif position == 6:
             mutated[position] = SCOPE_OPENING
         else:
@@ -194,9 +217,82 @@ def test_receipt_v3_is_field_sensitive_and_v2_stays_verifiable():
         assert receipt_digest_v3(*mutated) != base
     assert RECEIPT_DOMAIN == b"FLCHAIN-AGG-RECEIPT-V2"
     assert RECEIPT_V3_DOMAIN != RECEIPT_DOMAIN
-    assert receipt_digest(
-        bytes(range(32)), 7, 3, 2, SCOPE_CHUNK, 5, bytes([0xAA]) * 32, shard_index=1
-    ).hex() == "bcc14ff18214924ec497fe7a22726e3020adfe353e6ed25d2560aaec91427bd6"
+    assert (
+        receipt_digest(
+            bytes(range(32)), 7, 3, 2, SCOPE_CHUNK, 5, bytes([0xAA]) * 32, shard_index=1
+        ).hex()
+        == "bcc14ff18214924ec497fe7a22726e3020adfe353e6ed25d2560aaec91427bd6"
+    )
+
+
+def test_completion_receipt_v6_golden_and_reserved_layout():
+    worker = bytes(range(32))
+    payload_root = bytes(range(32, 64))
+    masked_payload_hash = b"\xa6" * 32
+    digest = completion_receipt_digest(
+        worker,
+        0x0102030405060708,
+        0x090A,
+        0x0B0C0D0E,
+        0x0F101112,
+        payload_root,
+        masked_payload_hash,
+    )
+    assert (
+        digest.hex()
+        == "bcd6587ae25cfab6dfd8e3d65cc5e5a690393c39e7aae9f205c7005a42b1da0d"
+    )
+    assert COMPLETION_RECEIPT_PROTOCOL_VERSION == 6
+    assert COMPLETION_RECEIPT_INDEX == (1 << 32) - 1
+    assert digest == receipt_digest_v3(
+        6,
+        worker,
+        0x0102030405060708,
+        0x090A,
+        0x0B0C0D0E,
+        0x0F101112,
+        SCOPE_CHUNK,
+        payload_root,
+        0xFFFFFFFF,
+        masked_payload_hash,
+    )
+
+
+def test_completion_receipt_is_field_sensitive_and_not_a_transport_receipt():
+    values = [
+        b"\x01" * 32,
+        1,
+        2,
+        3,
+        4,
+        b"\x05" * 32,
+        b"\x06" * 32,
+    ]
+    base = completion_receipt_digest(*values)
+    for position in range(len(values)):
+        mutated = list(values)
+        if position in (0, 5, 6):
+            mutated[position] = (
+                bytes([mutated[position][0] ^ 1]) + mutated[position][1:]
+            )
+        else:
+            mutated[position] += 1
+        assert completion_receipt_digest(*mutated) != base
+
+    # Current protocol-5 per-chunk receipts remain transport ACKs with their
+    # real chunk index; they cannot alias the reserved v6 completion digest.
+    assert base != receipt_digest_v3(
+        5,
+        values[0],
+        values[1],
+        values[2],
+        values[3],
+        values[4],
+        SCOPE_CHUNK,
+        values[5],
+        0,
+        values[6],
+    )
 
 
 def test_blake2_256_is_substrate_flavored():
@@ -222,6 +318,24 @@ def _receipt(index: int) -> Receipt:
     )
 
 
+def _completion_receipt(*, task_id: int = 7, epoch: int = 9) -> Receipt:
+    return Receipt(
+        worker_id="worker-complete",
+        task_id=task_id,
+        epoch=epoch,
+        round_id=11,
+        attempt=2,
+        shard_index=3,
+        scope=SCOPE_CHUNK,
+        index=COMPLETION_RECEIPT_INDEX,
+        payload_hash="dd" * 32,
+        signature="ee" * 64,
+        signer="ff" * 32,
+        protocol_version=COMPLETION_RECEIPT_PROTOCOL_VERSION,
+        payload_root="cc" * 32,
+    )
+
+
 def test_receipt_store_roundtrip_and_bound(tmp_path):
     store = ReceiptStore(str(tmp_path), max_records=5)
     for index in range(8):
@@ -233,6 +347,13 @@ def test_receipt_store_roundtrip_and_bound(tmp_path):
     assert receipts[0].payload_hash == "aa" * 32
     assert receipts[0].signature == "bb" * 64
     assert len(store) == 5
+
+
+def test_receipt_store_fsyncs_append_before_return(tmp_path, monkeypatch):
+    fsynced: list[int] = []
+    monkeypatch.setattr(os, "fsync", lambda fd: fsynced.append(fd))
+    ReceiptStore(str(tmp_path)).append(_receipt(1))
+    assert fsynced
 
 
 def test_receipt_store_preserves_v3_binding_and_loads_v2_records(tmp_path):
@@ -267,3 +388,125 @@ def test_receipt_store_tolerates_torn_writes(tmp_path):
 def test_receipt_store_rejects_zero_bound(tmp_path):
     with pytest.raises(ValueError):
         ReceiptStore(str(tmp_path), max_records=0)
+
+
+def test_completion_receipt_survives_small_bound_and_restart(tmp_path):
+    store = ReceiptStore(str(tmp_path), max_records=2)
+    store.append(_receipt(0))
+    store.append(_completion_receipt())
+    for index in range(1, 6):
+        store.append(_receipt(index))
+
+    loaded = store.load()
+    assert [receipt.index for receipt in loaded] == [
+        COMPLETION_RECEIPT_INDEX,
+        4,
+        5,
+    ]
+
+    restarted = ReceiptStore(str(tmp_path), max_records=2)
+    assert [receipt.index for receipt in restarted.load()] == [
+        COMPLETION_RECEIPT_INDEX,
+        4,
+        5,
+    ]
+
+
+def test_exact_completion_retries_are_idempotent_across_restart(tmp_path):
+    store = ReceiptStore(str(tmp_path), max_records=1)
+    completion = _completion_receipt()
+    for _ in range(4):
+        store.append(completion)
+
+    restarted = ReceiptStore(str(tmp_path), max_records=1)
+    restarted.append(completion)
+    assert restarted.load() == [completion]
+
+
+def test_completion_receipts_from_distinct_attempts_are_retained(tmp_path):
+    store = ReceiptStore(str(tmp_path), max_records=1)
+    first = _completion_receipt()
+    second = _completion_receipt()
+    second.attempt += 1
+    store.append(first)
+    store.append(second)
+
+    assert [(receipt.round_id, receipt.attempt) for receipt in store.load()] == [
+        (11, 2),
+        (11, 3),
+    ]
+
+
+def test_completion_prune_is_exact_task_epoch_and_positive_settlement(tmp_path):
+    store = ReceiptStore(str(tmp_path), max_records=1)
+    store.append(_completion_receipt(task_id=7, epoch=9))
+    store.append(_completion_receipt(task_id=8, epoch=9))
+    store.append(_receipt(1))
+    calls: list[tuple[int, int]] = []
+
+    removed = store.prune_settled_completion_receipts(
+        lambda task_id, epoch: (
+            calls.append((task_id, epoch)) or (task_id == 7 and epoch == 9)
+        )
+    )
+
+    assert removed == 1
+    assert calls == [(7, 9), (8, 9)]
+    assert [(receipt.task_id, receipt.epoch) for receipt in store.load()] == [
+        (8, 9),
+        (0, 4),
+    ]
+
+
+@pytest.mark.parametrize("result", [False, None, "yes", 1])
+def test_completion_prune_retains_unknown_or_malformed_result(tmp_path, result):
+    store = ReceiptStore(str(tmp_path), max_records=1)
+    store.append(_completion_receipt())
+
+    assert store.prune_settled_completion_receipts(lambda _task, _epoch: result) == 0
+    assert [receipt.index for receipt in store.load()] == [COMPLETION_RECEIPT_INDEX]
+
+
+def test_completion_prune_retains_reader_error_and_malformed_record(tmp_path):
+    store = ReceiptStore(str(tmp_path), max_records=1)
+    completion = _completion_receipt()
+    completion.task_id = "7"  # type: ignore[assignment] - corrupt journal fixture
+    store.append(completion)
+    for index in range(3):
+        store.append(_receipt(index))
+
+    def unavailable(_task_id, _epoch):
+        raise ConnectionError("finalized settlement unavailable")
+
+    assert store.prune_settled_completion_receipts(unavailable) == 0
+    loaded = store.load()
+    assert any(receipt.index == COMPLETION_RECEIPT_INDEX for receipt in loaded)
+    assert [
+        receipt.index for receipt in loaded if receipt.index != COMPLETION_RECEIPT_INDEX
+    ] == [2]
+
+
+def test_corrupt_journal_blocks_destructive_completion_prune(tmp_path):
+    store = ReceiptStore(str(tmp_path), max_records=1)
+    store.append(_completion_receipt())
+    with open(store.path, "a", encoding="utf-8") as handle:
+        handle.write('{"torn":\n')
+    store.append(_receipt(1))
+
+    assert store.prune_settled_completion_receipts(lambda _task, _epoch: True) == 0
+    assert [receipt.index for receipt in store.load()] == [
+        COMPLETION_RECEIPT_INDEX,
+        1,
+    ]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ownership/mode contract")
+def test_receipt_store_enforces_private_permissions(tmp_path):
+    directory = tmp_path / "receipts"
+    directory.mkdir(mode=0o755)
+    store = ReceiptStore(str(directory))
+    store.append(_completion_receipt())
+
+    assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(store.path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(store.path + ".lock").st_mode) == 0o600

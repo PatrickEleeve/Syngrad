@@ -1,12 +1,16 @@
-"""Signed aggregator submission receipts (M4).
+"""Signed aggregator transport and completion receipts.
 
-The bonded aggregator (round leader) signs a domain-separated digest of every
-accepted ``SubmitGradientChunk`` / ``SubmitSketchOpening`` request and returns
-the signature in the gRPC response. Workers persist these receipts in a
-bounded local store: a receipt for a worker that is later absent from the
-frozen on-chain participant set (``Aggregation.RoundParticipants``) is
-objective selective-omission evidence for the on-chain
-``submit_round_challenge`` extrinsic (20% bond slash).
+The bonded aggregator (round leader) can sign domain-separated receipts for
+accepted ``SubmitGradientChunk`` / ``SubmitSketchOpening`` requests. Ordinary
+protocol-5 per-chunk receipts are transport ACKs only: one chunk does not prove
+that the worker delivered its complete vector and durable sketch opening, so
+those receipts are not slashable selective-omission evidence. FL protocol 6
+adds an explicit completion receipt after both conditions hold. It uses the V3
+digest with chunk scope and a reserved ``u32::MAX`` index; only that complete
+payload binding can support an omission challenge. Workers persist both forms
+without reinterpreting historical receipt bytes: transport ACKs occupy a
+bounded FIFO portion, while completion evidence is retained until positive
+GRANDPA-finalized task/epoch settlement.
 
 Byte-level twins of the Rust side (chain/pallets/aggregation):
 
@@ -25,27 +29,33 @@ without torch / grpc / substrate-interface — same policy as
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import hashlib
 import json
 import os
+import stat
+import tempfile
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from typing import Any, Iterator
+from typing import Any
 
 __all__ = [
+    "COMPLETION_RECEIPT_INDEX",
+    "COMPLETION_RECEIPT_PROTOCOL_VERSION",
+    "PROPOSAL_BINDING_DOMAIN",
     "RECEIPT_DOMAIN",
     "RECEIPT_V3_DOMAIN",
-    "PROPOSAL_BINDING_DOMAIN",
     "SCOPE_CHUNK",
     "SCOPE_OPENING",
-    "blake2_256",
-    "receipt_digest",
-    "receipt_preimage_v3",
-    "receipt_digest_v3",
-    "proposal_binding_hash",
     "Receipt",
     "ReceiptStore",
+    "blake2_256",
+    "completion_receipt_digest",
+    "proposal_binding_hash",
+    "receipt_digest",
+    "receipt_digest_v3",
+    "receipt_preimage_v3",
 ]
 
 #: Domain prefix of the aggregator submission-receipt digest. Rust twin:
@@ -66,6 +76,22 @@ PROPOSAL_BINDING_DOMAIN = b"FLCHAIN-AGG-PROPOSAL-V1"
 SCOPE_CHUNK = 0
 SCOPE_OPENING = 1
 
+#: FL protocol 6 completion receipts reuse the payload-root-bound V3 digest,
+#: but reserve ``u32::MAX`` in the chunk-index position for the complete
+#: masked vector. Ordinary protocol-5 per-chunk transport receipts keep their
+#: real chunk indices and are not completion/slashing evidence.
+COMPLETION_RECEIPT_PROTOCOL_VERSION = 6
+COMPLETION_RECEIPT_INDEX = (1 << 32) - 1
+
+_RECEIPT_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_RECEIPT_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_lock_for(directory: str) -> threading.RLock:
+    """Share one in-process lock across store instances for one directory."""
+    with _RECEIPT_THREAD_LOCKS_GUARD:
+        return _RECEIPT_THREAD_LOCKS.setdefault(directory, threading.RLock())
+
 
 def blake2_256(data: bytes) -> bytes:
     """Substrate ``blake2_256``: blake2b with a 32-byte digest."""
@@ -80,29 +106,119 @@ def _exclusive_file_lock(path: str) -> Iterator[None]:
     read by tooling in other processes; an ``fcntl.flock``/``msvcrt`` lock
     serializes append + compact so a compact cannot interleave with another
     process's append (MED-7)."""
-    with open(path, "a+b") as handle:
-        if os.name == "nt":  # pragma: no cover - platform-specific branch
-            import msvcrt
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    created = not os.path.lexists(path)
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        _enforce_private_file_descriptor(descriptor, label="receipt store lock")
+        if created:
+            os.fsync(descriptor)
+            _fsync_directory(os.path.dirname(path))
+        handle = os.fdopen(descriptor, "r+b", closefd=False)
+        try:
+            if os.name == "nt":  # pragma: no cover - platform-specific branch
+                import msvcrt
 
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:  # pragma: no cover - exercised on Linux CI
-            import fcntl
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:  # pragma: no cover - exercised on POSIX CI
+                import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+    finally:
+        os.close(descriptor)
+
+
+def _fsync_directory(path: str) -> None:
+    """Persist a newly created/replaced receipt filename on POSIX."""
+    if os.name == "nt":  # pragma: no cover - Windows cannot fsync dirs
+        return
+    directory_fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _enforce_private_file_descriptor(descriptor: int, *, label: str) -> None:
+    """Require a worker-owned regular file and enforce mode ``0600``."""
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise RuntimeError(f"{label} must be a singly-linked regular file")
+    if os.name == "posix":
+        if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+            raise RuntimeError(f"{label} must be worker-owned")
+        os.fchmod(descriptor, 0o600)
+        if stat.S_IMODE(os.fstat(descriptor).st_mode) != 0o600:
+            raise RuntimeError(f"{label} must have mode 0600")
+
+
+def _prepare_private_directory(path: str) -> tuple[str, tuple[int, int]]:
+    """Create/validate the private receipt root and pin its identity."""
+    directory = os.path.abspath(os.fspath(path))
+    if os.path.realpath(directory) != directory:
+        raise RuntimeError("receipt store path must not traverse a symlink")
+    created = False
+    if not os.path.lexists(directory):
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=False)
+            created = True
+        except FileExistsError:
+            # A racing creator is acceptable only if the resulting directory
+            # passes every private-root check below.
+            pass
+    info = os.lstat(directory)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError("receipt store path must be a regular directory")
+    if os.name == "posix":
+        if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+            raise RuntimeError("receipt store directory must be worker-owned")
+        os.chmod(directory, 0o700)
+        info = os.lstat(directory)
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            raise RuntimeError("receipt store directory must have mode 0700")
+    if created:
+        _fsync_directory(os.path.dirname(directory))
+    return directory, (int(info.st_dev), int(info.st_ino))
+
+
+def _canonical_hex(value: object, size: int) -> bool:
+    if not isinstance(value, str) or len(value) != size * 2:
+        return False
+    if value != value.lower():
+        return False
+    try:
+        decoded = bytes.fromhex(value)
+    except ValueError:
+        return False
+    return len(decoded) == size and decoded.hex() == value
+
+
+def _reject_duplicate_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    decoded: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in decoded:
+            raise ValueError(f"duplicate receipt JSON field {key!r}")
+        decoded[key] = value
+    return decoded
 
 
 def receipt_digest(
@@ -178,7 +294,7 @@ def receipt_preimage_v3(
     chunk_index: int,
     chunk_hash: bytes,
 ) -> bytes:
-    """Canonical bytes signed by an FL protocol v4 chunk receipt.
+    """Canonical bytes signed by a payload-root-bound V3 receipt.
 
     Layout::
 
@@ -195,8 +311,10 @@ def receipt_preimage_v3(
         || chunk_hash:[u8; 32]
 
     The domain and explicit protocol version prevent V2 receipts from being
-    upgraded by reinterpretation. Every integer is type/range checked before
-    encoding, and all cryptographic byte fields have exact lengths.
+    upgraded by reinterpretation. Protocols v4/v5 use real chunk indices;
+    protocol 6 additionally reserves the completion sentinel through
+    :func:`completion_receipt_digest`. Every integer is type/range checked
+    before encoding, and all cryptographic byte fields have exact lengths.
     """
     if type(scope) is not int:
         raise TypeError("scope must be an integer")
@@ -243,6 +361,36 @@ def receipt_digest_v3(
             chunk_index,
             chunk_hash,
         )
+    )
+
+
+def completion_receipt_digest(
+    worker_pubkey: bytes,
+    task_id: int,
+    shard_index: int,
+    round_id: int,
+    attempt: int,
+    payload_root: bytes,
+    masked_payload_hash: bytes,
+) -> bytes:
+    """Return the protocol-6 receipt for one completed masked payload.
+
+    Completion is a reserved V3 chunk-scope receipt whose index is
+    :data:`COMPLETION_RECEIPT_INDEX` and whose ``chunk_hash`` field binds the
+    hash of the complete masked vector. It cannot be confused with ordinary
+    protocol-5 transport ACKs for real chunk indices.
+    """
+    return receipt_digest_v3(
+        COMPLETION_RECEIPT_PROTOCOL_VERSION,
+        worker_pubkey,
+        task_id,
+        shard_index,
+        round_id,
+        attempt,
+        SCOPE_CHUNK,
+        payload_root,
+        COMPLETION_RECEIPT_INDEX,
+        masked_payload_hash,
     )
 
 
@@ -307,75 +455,283 @@ class Receipt:
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), sort_keys=True)
+        return json.dumps(
+            asdict(self), sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
 
     @classmethod
-    def from_json(cls, line: str) -> "Receipt":
-        record = json.loads(line)
-        extra = record.pop("extra", {}) or {}
+    def from_json(cls, line: str) -> Receipt:
+        record = json.loads(line, object_pairs_hook=_reject_duplicate_json_fields)
+        if not isinstance(record, dict):
+            raise TypeError("receipt JSON must be an object")
+        extra = record.pop("extra", {})
+        if extra is None:
+            extra = {}
         return cls(**{**record, "extra": extra})
 
 
 class ReceiptStore:
-    """Bounded local JSON-lines receipt store.
+    """Private durable JSON-lines receipt store.
 
     Receipts append to ``<directory>/receipts.jsonl``; when the file exceeds
-    ``max_records`` entries it is compacted in place, keeping the newest
-    records. Thread-safe within one process AND cross-process safe (an
-    ``fcntl``/``msvcrt`` lock serializes append + compact against tooling
-    reading the store from another process).
+    ``max_records`` ordinary transport entries it is compacted in place,
+    keeping the newest transport records. Protocol-6 completion receipts are
+    settlement-gated evidence and are never counted against or evicted by that
+    bound. Thread-safe within one process AND cross-process safe (an
+    ``fcntl``/``msvcrt`` lock serializes append, compact, and settled pruning
+    against tooling reading the store from another process).
+
+    The root is worker-owned mode ``0700`` and every receipt/lock/temporary
+    file is a singly-linked regular file mode ``0600``. The root device/inode
+    is pinned at construction and revalidated before each operation so a
+    renamed/replaced store cannot redirect evidence writes.
     """
 
     FILENAME = "receipts.jsonl"
 
     def __init__(self, directory: str, *, max_records: int = 10_000) -> None:
-        if max_records < 1:
+        if type(max_records) is not int or max_records < 1:
             raise ValueError("max_records must be >= 1")
-        self._directory = directory
+        self._directory, self._root_identity = _prepare_private_directory(directory)
         self._max_records = max_records
-        self._lock = threading.Lock()
-        os.makedirs(directory, exist_ok=True)
+        self._lock = _thread_lock_for(self._directory)
+
+    def _validate_store_root(self) -> None:
+        if os.path.realpath(self._directory) != self._directory:
+            raise RuntimeError("receipt store path now traverses a symlink")
+        info = os.lstat(self._directory)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise RuntimeError("receipt store root is no longer a directory")
+        if (int(info.st_dev), int(info.st_ino)) != self._root_identity:
+            raise RuntimeError("receipt store directory identity changed")
+        if os.name == "posix":
+            if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                raise RuntimeError("receipt store directory must be worker-owned")
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                raise RuntimeError("receipt store directory must have mode 0700")
+
+    @contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        with self._lock:
+            self._validate_store_root()
+            with _exclusive_file_lock(self.path + ".lock"):
+                # Recheck after taking the process lock. A root replacement
+                # racing the first lstat must fail before any receipt access.
+                self._validate_store_root()
+                yield
 
     @property
     def path(self) -> str:
         return os.path.join(self._directory, self.FILENAME)
 
     def append(self, receipt: Receipt) -> None:
-        with self._lock, _exclusive_file_lock(self.path + ".lock"):
-            with open(self.path, "a", encoding="utf-8") as handle:
-                handle.write(receipt.to_json() + "\n")
+        if not isinstance(receipt, Receipt):
+            raise TypeError("receipt must be a Receipt")
+        line = receipt.to_json() + "\n"
+        with self._exclusive():
+            if self._settlement_key(receipt) is not None:
+                existing, invalid = self._load_with_status_locked()
+                if not invalid and any(
+                    candidate.to_json() == line.rstrip("\n") for candidate in existing
+                ):
+                    # Exact completion RPC retries are idempotent. Distinct
+                    # attempts, roots, signatures, or any other field remain
+                    # separate settlement-gated evidence records.
+                    return
+            created = not os.path.lexists(self.path)
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            descriptor = os.open(self.path, flags, 0o600)
+            try:
+                _enforce_private_file_descriptor(descriptor, label="receipt journal")
+                with os.fdopen(
+                    descriptor, "a", encoding="utf-8", closefd=False
+                ) as handle:
+                    handle.write(line)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            finally:
+                os.close(descriptor)
+            if created:
+                _fsync_directory(self._directory)
             self._compact_locked()
 
     def load(self) -> list[Receipt]:
-        with self._lock, _exclusive_file_lock(self.path + ".lock"):
+        with self._exclusive():
             return self._load_locked()
 
     def __len__(self) -> int:
         return len(self.load())
 
     def _load_locked(self) -> list[Receipt]:
-        if not os.path.exists(self.path):
-            return []
-        receipts: list[Receipt] = []
-        with open(self.path, encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    receipts.append(Receipt.from_json(line))
-                except (json.JSONDecodeError, TypeError):
-                    # A torn write must not poison the whole store.
-                    continue
+        receipts, _invalid = self._load_with_status_locked()
         return receipts
 
+    def _load_with_status_locked(self) -> tuple[list[Receipt], bool]:
+        """Load valid records and report any malformed/torn journal line.
+
+        Public reads retain the historical behavior of returning intact
+        records around a torn write. Mutating compaction/pruning refuses to
+        rewrite a journal containing an unparseable line, so corruption can
+        never silently erase possible completion evidence.
+        """
+        if not os.path.lexists(self.path):
+            return [], False
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(self.path, flags)
+        try:
+            _enforce_private_file_descriptor(descriptor, label="receipt journal")
+            handle = os.fdopen(descriptor, encoding="utf-8", closefd=False)
+            try:
+                lines = list(handle)
+            finally:
+                handle.close()
+        finally:
+            os.close(descriptor)
+        receipts: list[Receipt] = []
+        invalid = False
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                receipts.append(Receipt.from_json(line))
+            except (AttributeError, json.JSONDecodeError, TypeError, ValueError):
+                # A torn write must not poison reads, but it blocks all
+                # destructive rewrites until an operator repairs the journal.
+                invalid = True
+        return receipts, invalid
+
+    @staticmethod
+    def _is_protected_completion_candidate(receipt: Receipt) -> bool:
+        """Fail closed for v6/future or malformed completion discriminants."""
+        protocol_version = receipt.protocol_version
+        index = receipt.index
+        if type(protocol_version) is not int:
+            return True
+        if protocol_version >= COMPLETION_RECEIPT_PROTOCOL_VERSION:
+            return True
+        if type(index) is not int:
+            return True
+        return index == COMPLETION_RECEIPT_INDEX
+
+    @staticmethod
+    def _settlement_key(receipt: Receipt) -> tuple[int, int] | None:
+        """Return a deletion key only for one canonical v6 completion record."""
+        if (
+            type(receipt.protocol_version) is not int
+            or receipt.protocol_version != COMPLETION_RECEIPT_PROTOCOL_VERSION
+            or type(receipt.scope) is not int
+            or receipt.scope != SCOPE_CHUNK
+            or type(receipt.index) is not int
+            or receipt.index != COMPLETION_RECEIPT_INDEX
+            or not isinstance(receipt.worker_id, str)
+            or not receipt.worker_id
+            or not isinstance(receipt.extra, dict)
+        ):
+            return None
+        integer_fields = (
+            (receipt.task_id, (1 << 64) - 1),
+            (receipt.epoch, (1 << 32) - 1),
+            (receipt.round_id, (1 << 32) - 1),
+            (receipt.attempt, (1 << 32) - 1),
+            (receipt.shard_index, (1 << 16) - 1),
+        )
+        if any(
+            type(value) is not int or not 0 <= value <= maximum
+            for value, maximum in integer_fields
+        ):
+            return None
+        if not (
+            _canonical_hex(receipt.payload_root, 32)
+            and _canonical_hex(receipt.payload_hash, 32)
+            and _canonical_hex(receipt.signature, 64)
+            and _canonical_hex(receipt.signer, 32)
+        ):
+            return None
+        return int(receipt.task_id), int(receipt.epoch)
+
+    def prune_settled_completion_receipts(
+        self, resolver: Callable[[int, int], object]
+    ) -> int:
+        """Delete v6 completion evidence only after finalized settlement.
+
+        ``resolver`` must return the singleton ``True`` for the exact
+        ``(task_id, epoch)``. ``False``, ``None``, malformed values, reader
+        errors, malformed records, and corrupt journals all retain evidence.
+        """
+        if not callable(resolver):
+            raise TypeError("resolver must be callable")
+        with self._exclusive():
+            receipts, invalid = self._load_with_status_locked()
+            if invalid:
+                return 0
+            outcomes: dict[tuple[int, int], bool] = {}
+            keep: list[Receipt] = []
+            removed = 0
+            for receipt in receipts:
+                key = self._settlement_key(receipt)
+                if key is None:
+                    keep.append(receipt)
+                    continue
+                if key not in outcomes:
+                    try:
+                        outcomes[key] = resolver(*key) is True
+                    except Exception:  # noqa: BLE001 - unknown retains evidence
+                        outcomes[key] = False
+                if outcomes[key]:
+                    removed += 1
+                else:
+                    keep.append(receipt)
+            if removed:
+                self._replace_locked(keep)
+            return removed
+
     def _compact_locked(self) -> None:
-        receipts = self._load_locked()
-        if len(receipts) <= self._max_records:
+        receipts, invalid = self._load_with_status_locked()
+        if invalid:
             return
-        keep = receipts[-self._max_records :]
-        tmp_path = self.path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            for receipt in keep:
-                handle.write(receipt.to_json() + "\n")
-        os.replace(tmp_path, self.path)
+        ordinary_positions = [
+            index
+            for index, receipt in enumerate(receipts)
+            if not self._is_protected_completion_candidate(receipt)
+        ]
+        if len(ordinary_positions) <= self._max_records:
+            return
+        keep_ordinary = set(ordinary_positions[-self._max_records :])
+        keep = [
+            receipt
+            for index, receipt in enumerate(receipts)
+            if self._is_protected_completion_candidate(receipt)
+            or index in keep_ordinary
+        ]
+        self._replace_locked(keep)
+
+    def _replace_locked(self, receipts: list[Receipt]) -> None:
+        descriptor, tmp_path = tempfile.mkstemp(
+            prefix=".receipts-", suffix=".tmp", dir=self._directory
+        )
+        try:
+            _enforce_private_file_descriptor(
+                descriptor, label="receipt journal temporary file"
+            )
+            with os.fdopen(descriptor, "w", encoding="utf-8", closefd=False) as handle:
+                handle.writelines(receipt.to_json() + "\n" for receipt in receipts)
+                handle.flush()
+                os.fsync(handle.fileno())
+            self._validate_store_root()
+            os.replace(tmp_path, self.path)
+            tmp_path = ""
+            # Make the compacting/pruning rename durable before completion
+            # evidence can be treated as safely persisted or retired.
+            _fsync_directory(self._directory)
+        finally:
+            os.close(descriptor)
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass

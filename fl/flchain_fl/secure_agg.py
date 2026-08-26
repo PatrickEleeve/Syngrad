@@ -199,6 +199,11 @@ class DHMaskingProtocol:
     @staticmethod
     def raw_private_bytes(private_key: object) -> bytes:
         """Extract the raw 32-byte X25519 private scalar for the Rust backend."""
+        if isinstance(private_key, (bytes, bytearray, memoryview)):
+            raw = bytes(private_key)
+            if len(raw) != 32:
+                raise ValueError("X25519 private key must be exactly 32 bytes")
+            return raw
         from cryptography.hazmat.primitives.serialization import (
             Encoding,
             NoEncryption,
@@ -382,23 +387,6 @@ class DHMaskingProtocol:
         -------
         A non-negative integer mask of ``mask_bytes`` bytes.
         """
-        if isinstance(private_key, (bytes, bytearray, memoryview)):
-            if _rust_privacy is None or not hasattr(_rust_privacy, "derive_x25519_mask"):
-                raise ImportError(
-                    "Rust secure aggregation backend is unavailable; install flchain_privacy"
-                )
-            return int(
-                _rust_privacy.derive_x25519_mask(
-                    bytes(private_key),
-                    bytes(peer_public_key_bytes),
-                    round_id,
-                    mask_bytes,
-                )
-            )
-
-        _, X25519PublicKey = cls._get_x25519()
-        HKDF, SHA256 = cls._get_hkdf()
-
         # LOW-12: reject malformed / all-zero / low-order peer public keys.
         # A low-order point makes the ECDH shared secret all-zero, so the
         # attacker could force a mask to a known value and break the pairwise
@@ -458,35 +446,41 @@ class DHMaskingProtocol:
                 )
             )
 
+        _, X25519PublicKey = cls._get_x25519()
+        HKDF, SHA256 = cls._get_hkdf()
         peer_pk = X25519PublicKey.from_public_bytes(peer_public_key_bytes)
         shared_secret: bytes = private_key.exchange(peer_pk)
         if not any(shared_secret):
             raise ValueError("peer X25519 public key is a low-order point")
 
         # Byte-exact twin of privacy/src/secure_agg/masking.rs::expand_mask:
-        # info = "flchain-mask-v2" || round(u64 BE) || mask_bytes(u64 BE)
-        #        || context_len(u64 BE) || context
+        # info = "flchain-mask-v2"
+        #        || put_part(round(u64 BE))
+        #        || put_part(mask_bytes(u64 BE))
+        #        || put_part(context)
         # with the shared HKDF salt "flchain-secure-agg-mask-v1".
-        if context_requested:
-            context = cls._pair_context_transcript(
+        context = (
+            cls._pair_context_transcript(
                 own_worker_id,
                 bytes(own_public_key),
                 peer_worker_id,
                 peer_public_key_bytes,
             )
-            info = (
-                b"flchain-mask-v2"
-                + struct.pack(">Q", round_id)
-                + struct.pack(">Q", mask_bytes)
-                + context
+            if context_requested
+            else b""
+        )
+        round_bytes = struct.pack(">Q", round_id)
+        width_bytes = struct.pack(">Q", mask_bytes)
+        info = b"flchain-mask-v2" + b"".join(
+            (
+                struct.pack(">Q", len(round_bytes)),
+                round_bytes,
+                struct.pack(">Q", len(width_bytes)),
+                width_bytes,
+                struct.pack(">Q", len(context)),
+                context,
             )
-        else:
-            info = (
-                b"flchain-mask-v2"
-                + struct.pack(">Q", round_id)
-                + struct.pack(">Q", mask_bytes)
-                + struct.pack(">Q", 0)
-            )
+        )
         derived = HKDF(
             algorithm=SHA256(),
             length=mask_bytes,

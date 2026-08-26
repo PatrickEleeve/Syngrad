@@ -111,6 +111,9 @@ services:
       AGGREGATOR_V2_ROUND_DEADLINE_SECONDS: ${AGGREGATOR_V2_ROUND_DEADLINE_SECONDS:-120}
       CHECKPOINT_PATH: /var/lib/flchain-checkpoints
       AGGREGATOR_STATE_FILE: /var/lib/flchain-checkpoints/v2_global_model.json
+      FLCHAIN_AGGREGATOR_ROUND_STATE_FILE: ${FLCHAIN_AGGREGATOR_ROUND_STATE_FILE:-/var/lib/flchain-checkpoints/active-rounds/rounds.sqlite3}
+      FLCHAIN_THRESHOLD_UNMASK: ${FLCHAIN_THRESHOLD_UNMASK:-1}
+      FLCHAIN_UNMASK_RELAY_STATE_FILE: ${FLCHAIN_UNMASK_RELAY_STATE_FILE:-/var/lib/flchain/unmask-relay/relay-state.json}
       FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
       # Cross-machine gRPC without TLS: acceptable ONLY on a private,
       # firewalled devnet segment. Configure TLS_CERT_PATH/TLS_KEY_PATH and
@@ -123,6 +126,7 @@ services:
       - "/tmp:size=${FLCHAIN_PYTHON_TMPFS_SIZE:-256m},noexec,nosuid,nodev"
     volumes:
       - checkpoint-data:/var/lib/flchain-checkpoints
+      - unmask-relay-data:/var/lib/flchain/unmask-relay
       - ops-report-data:/var/lib/flchain-ops
     ports:
       - "${FLCHAIN_AGGREGATOR_BIND_HOST:-0.0.0.0}:${FLCHAIN_AGGREGATOR_PORT:-8080}:8080"
@@ -191,6 +195,9 @@ services:
       FLCHAIN_POTT_DIR: /var/lib/flchain/pott
       FLCHAIN_DP_STATE_FILE: /var/lib/flchain/dp-accountant.json
       FLCHAIN_VRF_SEED_FILE: /var/lib/flchain/vrf-seed.bin
+      FLCHAIN_THRESHOLD_UNMASK: ${FLCHAIN_THRESHOLD_UNMASK:-1}
+      FLCHAIN_THRESHOLD_UNMASK_STATE_DIR: ${FLCHAIN_THRESHOLD_UNMASK_STATE_DIR:-/var/lib/flchain/threshold-unmask}
+      FLCHAIN_RECEIPT_DIR: ${FLCHAIN_RECEIPT_DIR:-/var/lib/flchain/receipts}
       FLCHAIN_DP_AUDIT_REVEAL_DIR: /var/lib/flchain-audit/reveals
       MAX_ROUNDS: ${MAX_ROUNDS:-0}
       ROUND_INTERVAL_SECONDS: ${ROUND_INTERVAL_SECONDS:-5}
@@ -288,6 +295,7 @@ volumes:
   node-data:
   worker-data:
   checkpoint-data:
+  unmask-relay-data:
   verifier-vote-data:
   ops-report-data:
   # Host-local by default. Production multi-host PoTT must override the

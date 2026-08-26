@@ -166,6 +166,9 @@ def _strict_pipeline(*, masked_payload_hash: bytes | None = None):
         require_payload_commitment=True,
         receipt_signer=signer,
     )
+    service.set_receipt_context(
+        TASK_ID, 1, 0, shard_index=SHARD, task_epoch=EPOCH
+    )
     _register(service)
     prepared = service.PrepareVectorUpload(_prepare_request(), FakeContext())
     assert prepared.ready
@@ -432,6 +435,39 @@ def test_final_chunk_concat_hash_mismatch_is_not_stored_or_signed():
     assert signer.signed == signed_before
 
 
+def test_receipt_context_loss_after_chain_lookup_prevents_mutation():
+    service, signer, chunks, manifest = _strict_pipeline()
+    original = service._chain_reader.get_vector_commitment
+
+    def invalidate_then_resolve(*args, **kwargs):
+        service.invalidate_receipt_context(TASK_ID, shard_index=SHARD)
+        return original(*args, **kwargs)
+
+    service._chain_reader.get_vector_commitment = invalidate_then_resolve
+    with pytest.raises(RpcAbort) as exc_info:
+        service.SubmitGradientChunk(
+            _chunk_request(chunks, manifest, 0), FakeContext()
+        )
+    assert exc_info.value.code == grpc.StatusCode.UNAVAILABLE
+    assert _stored_chunks(service) == {}
+    assert signer.signed == []
+
+
+def test_receipt_signer_failure_prevents_mutation():
+    service, signer, chunks, manifest = _strict_pipeline()
+
+    def fail_sign(_digest):
+        raise OSError("test signer unavailable")
+
+    signer.sign = fail_sign
+    with pytest.raises(RpcAbort) as exc_info:
+        service.SubmitGradientChunk(
+            _chunk_request(chunks, manifest, 0), FakeContext()
+        )
+    assert exc_info.value.code == grpc.StatusCode.UNAVAILABLE
+    assert _stored_chunks(service) == {}
+
+
 @pytest.mark.parametrize("tamper", ["chunk", "manifest"])
 def test_prepared_payload_store_reopens_exactly_and_fails_closed(tmp_path, tamper):
     chunks = tuple(chunk_vector(VALUES, chunk_size=2))
@@ -593,6 +629,10 @@ def test_prepare_waits_for_assigned_peers_then_freezes_keys_and_context():
         secure_agg_protocol="dh",
         chain_reader=chain,
         require_payload_commitment=True,
+        receipt_signer=CountingSigner(),
+    )
+    service.set_receipt_context(
+        TASK_ID, 1, 0, shard_index=SHARD, task_epoch=EPOCH
     )
     _register(service, "worker-a", chain_key=key_a)
     request_a = _prepare_request(worker_id="worker-a", dh_key=b"\x71" * 32)

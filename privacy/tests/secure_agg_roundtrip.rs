@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use flchain_privacy::{
     DealerInfo, DroppedWorker, SecureAggError, aggregate_masked_values, center_lift,
     derive_pairwise_mask, derive_pairwise_mask_with_context, generate_dh_keypair,
-    generate_identity_keypair, mask_scalar, mask_vector_mod, minimum_threshold, recover_aggregate,
-    sign_key_shares, split_secret, sum_masked_values,
+    generate_identity_keypair, mask_scalar, mask_vector_mod, minimum_threshold,
+    public_key_from_private, recover_aggregate, sign_key_shares, split_secret, sum_masked_values,
 };
 
 #[test]
@@ -111,6 +111,28 @@ fn context_bound_pairwise_masks_match_only_for_same_pair() {
 
     assert_eq!(alice_mask, bob_mask);
     assert_ne!(alice_mask, replayed_as_carol);
+}
+
+#[test]
+fn context_bound_pairwise_mask_matches_cross_language_golden_vector() {
+    let alice_private: [u8; 32] = core::array::from_fn(|index| (index + 1) as u8);
+    let bob_private: [u8; 32] = core::array::from_fn(|index| (index + 33) as u8);
+    let alice_public = public_key_from_private(&alice_private);
+    let bob_public = public_key_from_private(&bob_private);
+
+    assert_eq!(
+        derive_pairwise_mask_with_context(
+            &alice_private,
+            "alice",
+            &alice_public,
+            "bob",
+            &bob_public,
+            17,
+            8,
+        )
+        .unwrap(),
+        0x4594_e97d_2e32_e3b7
+    );
 }
 
 #[test]

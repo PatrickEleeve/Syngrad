@@ -545,8 +545,8 @@ provide failover (leader rotates on timeout/challenge). Per aggregator host:
 | Variable | Used by | Meaning |
 |---|---|---|
 | `CHAIN_RPC_URL` | all Python clients | node RPC (`ws://node:9944` inside the trusted Compose network) |
-| `CHAIN_SIGNER_URI` | worker | bonded worker account; production requires a non-dev URI |
-| `AGGREGATOR_SIGNER_URI` | aggregator + leader | bonded aggregator account used for receipts and round-leader calls |
+| `CHAIN_SIGNER_URI` | worker; aggregator container after overlay mapping | bonded account URI. For the aggregator this is the receipt-signing identity and authoritative admission fails startup if it is missing or unusable |
+| `AGGREGATOR_SIGNER_URI` | aggregator + leader | bonded aggregator account used for receipts and round-leader calls; the production aggregator overlay maps it to `CHAIN_SIGNER_URI` inside the container |
 | `VERIFIER_SIGNER_URI` | verifier | sidecar account; must be an active DPoS delegate to submit aggregation attestations, and separately bonded to participate in the PoTT verifier pool |
 | `OPERATOR_SIGNER_URI` | operator | funded non-Root account for permissionless cranks, vote close/prune and settlement |
 | `FLCHAIN_CHAIN_SPEC_HOST_PATH` / `FLCHAIN_CHAIN_SPEC` | node | absolute frozen raw-spec host path and exact container path `/spec/chain-raw.json` |
@@ -567,7 +567,13 @@ provide failover (leader rotates on timeout/challenge). Per aggregator host:
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | aggregator + leader + audit-reveal writer/reader/janitor | role-specific object-store credentials supplied only by the secret manager/environment; never share one principal across reveal roles |
 | `VERIFIER_DA_URL` or `VERIFIER_DA_DIR` | verifier | independently operated aggregate-checkpoint DA replica; absence makes production validation fail. This is separate from `FLCHAIN_AUDIT_REVEAL_STORE`, which carries protocol-5 PoTT reveals |
 | `FLCHAIN_DP_STATE_FILE`, `FLCHAIN_VRF_SEED_FILE` | worker | durable private accountant and immutable VRF-key state |
-| `FLCHAIN_PREPARED_PAYLOAD_DIR` | worker | private fsync-backed protocol-4 masked-payload store; required in production (defaults beside `FLCHAIN_DP_STATE_FILE` when omitted). It must survive worker restarts and must not be shared with other roles |
+| `FLCHAIN_THRESHOLD_UNMASK=1` | worker + aggregator | mandatory production protocol-6 threshold-unmask gate; production must not silently fall back to legacy value/per-coordinate reveal RPCs |
+| `FLCHAIN_THRESHOLD_UNMASK_STATE_DIR` | worker | absolute private durable directory for dealer keys/shares, holder-decrypted shares and ACK/reveal journals; production requires it, with directory/file permissions enforced as 0700/0600 |
+| `FLCHAIN_RECEIPT_DIR` | worker | absolute private durable directory for signed submission receipts. Protocol-6 completion receipts are slashable evidence, are never evicted by the transport-receipt record bound, and are removed only after a positive GRANDPA-finalized settlement read; production requires this directory and it must be distinct from threshold key/share state |
+| `SESSION_RETENTION_EPOCHS` | worker | legacy/non-threshold session-memory bound (default 2, minimum 1). It is **not** deletion authority for protocol-6 contribution keys, seeds or share journals; threshold state is removed only after positive finalized task/epoch settlement |
+| `FLCHAIN_UNMASK_RELAY_STATE_FILE` | aggregator | absolute private fsync-backed JSON state file for frozen cohorts, opaque envelopes, holder ACKs, finalized plans and reveal-class locks; production requires it. Keep it on its own private volume and never reuse `AGGREGATOR_STATE_FILE`, which is only the model-checkpoint state. Aggregator contexts are not TTL-pruned: the periodic finalized-chain refresher removes them only after `is_task_epoch_settled(task, epoch)` is true |
+| `FLCHAIN_AGGREGATOR_ROUND_STATE_FILE` | aggregator | absolute private SQLite journal for admitted scalar/vector/opening inputs and round phases; production requires it, with private 0700 parent and 0600 database/WAL/SHM files. It must be distinct from both `FLCHAIN_UNMASK_RELAY_STATE_FILE` and `AGGREGATOR_STATE_FILE` |
+| `FLCHAIN_PREPARED_PAYLOAD_DIR` | worker | private fsync-backed payload-protocol-5 masked-payload and replay store; required in production (defaults beside `FLCHAIN_DP_STATE_FILE` when omitted). It contains raw quantized updates, chunks and salts, must survive worker restarts, and must not be shared with other roles. Exact contribution data is removed with a crash-convergent tombstone only after positive finalized settlement |
 | `FLCHAIN_AUDIT_REVEAL_STATE_FILE` | worker | optional explicit path for private pre-selection reveal plus write-ahead submission state; defaults to `audit-reveal-state/pending.json` beside `FLCHAIN_DP_STATE_FILE`. Production requires this derived or explicit durable path; directory/file are enforced as 0700/0600. Never delete it to clear `round_submission_recovery_parked` |
 | `FLCHAIN_PREPARED_AUDIT_REVEAL_DIR` | worker | private fsync-backed store for the one exact signed protocol-5 envelope committed by call 19; defaults to a durable location beside the audit-reveal state. Never share it with verifier or janitor roles |
 | `FLCHAIN_AUDIT_VOTE_STATE` | verifier | mandatory production nonce/commit journal on the verifier-only `verifier-vote-data` volume (not the shared ops volume); directory/file are 0700/0600, corruption fails startup, and duplicate recovery verifies exact on-chain commitment bytes before reveal |
@@ -747,7 +753,7 @@ only exact bytes that can complete that round. On a mixed deployment or an
 existing chain that reads the new additive policy key as false, pause and
 reset/rollback; do not weaken the gate to regain liveness. See ADR 0036.
 
-Runtime spec 36 / FL protocol 5 is the next coordinated audit boundary.
+Runtime spec 36 / FL protocol 5 is a coordinated audit boundary.
 `AuditRevealDigests` and call 19 are additive and do not change historical
 stored SCALE values, but no migration can reconstruct the exact signed v3
 envelope or remote object for an already open protocol-4 audit. Drain or
@@ -757,6 +763,65 @@ and janitor together. Preserve both the worker's private reveal state and
 `FLCHAIN_PREPARED_AUDIT_REVEAL_DIR` across ordinary restarts. Do not mix v4/v5
 readers in one live audit or publish bytes before their call-19 digest is
 visible at a GRANDPA-finalized head. See ADR 0037.
+
+Runtime spec 37 / FL protocol 6 is the coordinated threshold-unmask boundary.
+It adds no pallet storage or call index, but an in-flight protocol-5 round has
+none of the v6 cohort/key bindings, independently encrypted pairwise/self
+shares, durable holder ACKs, or immutable finalized plan. After the drains
+above, stop new admission, drain or explicitly abandon remaining v5
+aggregation/unmask, audit/challenge, reward and prepared state, reset the
+testnet, and deploy the runtime, every worker and the aggregator together. Do
+not mix v5/v6 participants in a live round. See ADR 0038.
+
+For every v6 round, start and monitor the control plane in this order:
+
+1. Freeze the chain-bound same-shard cohort and its non-zero holder IDs. Reject
+   more than 255 members; never reuse an ID to fit a larger cohort. A setup
+   retry may use byte-different valid sr25519 randomness only when every
+   semantic bundle field is unchanged; retain and return the first
+   accepted-and-persisted signature rather than treating the retry as a re-key.
+2. Keep masking X25519, Ed25519 identity, and relay X25519 private keys in
+   private worker storage. Each holder decrypts and fsyncs its assigned
+   ChaCha20-Poly1305 envelope before ACKing the envelope hash. Do not admit
+   masked input until the complete frozen distribution reports the durable ACK
+   barrier ready.
+3. Set `FLCHAIN_THRESHOLD_UNMASK=1`, persist worker dealer/holder state under
+   the absolute `FLCHAIN_THRESHOLD_UNMASK_STATE_DIR`, persist signed completion
+   evidence under the distinct absolute `FLCHAIN_RECEIPT_DIR`, and persist aggregator
+   relay/context/ACK state at the absolute
+   `FLCHAIN_UNMASK_RELAY_STATE_FILE`. Persist admitted aggregator inputs and
+   phases at the distinct absolute `FLCHAIN_AGGREGATOR_ROUND_STATE_FILE`, and
+   the applied-round/model checkpoint at `AGGREGATOR_STATE_FILE`. Keep all
+   three files on private durable storage; active input, model checkpoint and
+   secret-bearing unmask state are not interchangeable. On restart, reconcile
+   exact hashes and context; missing or contradictory state is a fail-closed
+   round, not a reason to regenerate shares, mutate the cohort, enable a legacy
+   RPC, or blame a worker. Both roles retain contribution-scoped state on
+   false/malformed/missing/error settlement reads and remove it only after a
+   GRANDPA-finalized `is_task_epoch_settled(task, epoch)` result is exactly
+   true. `SESSION_RETENTION_EPOCHS` and another task's higher epoch are not
+   threshold deletion authority; the worker identity key is retained. The
+   aggregator atomically saves the retained full journal before deleting
+   in-memory contexts/secrets, and either role faults threshold work closed on
+   a persistence failure. Provision private storage for the longest unresolved
+   recovery horizon and alert on growth rather than deleting by age.
+4. Fetch the unmask plan from a GRANDPA-finalized chain decision. A best-head
+   view, local timeout or operator edit cannot authorize a reveal. Recover only
+   a dropped dealer's pairwise-DH secret. A survivor releases only its
+   independent self-mask seed, directly or by threshold fallback, and the
+   aggregator must reject both classes for one dealer/plan. Admit the plan only
+   with `max(ceil(2n/3), share_threshold + 1)` survivors so one post-plan outage
+   does not strand self-seed reconstruction. Each proposed survivor must first
+   receive a durable ACK for its exact seed-bound sketch opening; the
+   aggregator must observe all of those durable openings before freezing the
+   plan. Missing current receipt authority, receipt signer material, or a
+   signer failure is `UNAVAILABLE` before mutation, never a reason to issue an
+   unsigned production ACK.
+
+The reference single-host and generated devnet paths can exercise this order,
+but they do not prove independent holders, WAN partition recovery, restart
+ordering, or threshold availability. Record those as unmeasured until a real
+multi-machine failure/soak run supplies evidence.
 
 ## 8. Emergency pause & rollback
 
@@ -776,11 +841,12 @@ incident response or runtime rollback: pause, let the chain quiesce, enact the
 WASM swap (`system.setCode` / `authorizeUpgrade`), confirm the head advances on
 the target `spec_version`, then unpause. This generic drain procedure does not
 make every version pair rollback-compatible. In particular, spec 34 / FL
-protocol 3, spec 35 / FL protocol 4 and spec 36 / FL protocol 5 require testnet
-resets and coordinated sidecar restarts; no mixed spec-33/spec-34 reward
-deployment, v3/v4 live round, v4/v5 live audit, 36→35 audit rollback, 35→34
-data-plane rollback, or 34→33 reward rollback is supplied. The boundaries are
-documented in `docs/COMPAT.md` and ADRs 0034–0037. Before
+protocol 3, spec 35 / FL protocol 4, spec 36 / FL protocol 5 and spec 37 / FL
+protocol 6 require testnet resets and coordinated sidecar restarts; no mixed
+spec-33/spec-34 reward deployment, v3/v4 live round, v4/v5 live audit, v5/v6
+live unmask round, 37→36 threshold-unmask rollback, 36→35 audit rollback,
+35→34 data-plane rollback, or 34→33 reward rollback is supplied. The
+boundaries are documented in `docs/COMPAT.md` and ADRs 0034–0038. Before
 mainnet, move Root behind a multisig+timelock
 with `set_paused` on a fast emergency track (see `docs/RELEASE.md` → "Emergency
 governance").

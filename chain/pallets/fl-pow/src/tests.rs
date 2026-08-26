@@ -1226,6 +1226,7 @@ fn pallet_requires_v2_payload_metadata_for_sketch_tasks() {
         assert_eq!(bindings[0].2, [8u8; 32]);
         assert_eq!(bindings[0].3, Some(128));
         assert_eq!(bindings[0].4, Some([10u8; 32]));
+        assert_eq!(bindings[0].5, [9u8; 32]);
         assert_eq!(FlPow::v2_commitment_shards(0, 1), vec![0]);
         assert!(crate::VerifiedV2CommitmentShards::<Test>::contains_key(
             0, 1

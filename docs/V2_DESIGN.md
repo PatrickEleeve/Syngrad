@@ -90,10 +90,14 @@ For chunk `i`, let `chunk_hash = SHA256(chunk_bytes)` and encode:
 
 The leaf is `SHA256(0x00 || payload_len:u64 BE || payload)` and an internal
 node is `SHA256(0x01 || left || right)`; an odd final node pairs with itself.
-Every unary/streaming frame carries the sibling path. Before storage or a
-receipt signature, the aggregator matches root, update root, dimensions and
-whole-payload hash to the exact finalized FlPow commitment. Receipt V3 then
-binds protocol/root/index/hash to the chain round context; see ADR 0036.
+Every unary/streaming frame carries the sibling path. Before storing a chunk,
+the aggregator matches its root, update root and dimensions to the exact
+finalized FlPow commitment; once every ordered chunk is present it also matches
+the whole-payload hash. Per-chunk V3 signatures retain payload-protocol-5 transport
+acknowledgements. Protocol 6 produces slashable evidence only after the full
+hash and durable sketch opening are verified, using the V3 completion sentinel
+and full payload hash; see ADR 0036 for the byte layout and ADR 0038 for current
+evidence semantics.
 
 ### Byte-level specification (locked; golden vectors:
 `fl/tests/vectors/v21_golden.json`, Rust twin in

@@ -3131,13 +3131,21 @@ pub mod pallet {
         /// V2 commitment bindings for `(task, epoch)` (M3): one entry per
         /// verified `V2Sketch` commitment —
         /// `(worker, shard_index, update_root, Some(vector_len) if V2.1,
-        /// payload_root if protocol-v4 metadata committed one)`.
+        /// payload_root if protocol-v4 metadata committed one,
+        /// masked_payload_hash)`.
         /// Consumed by the aggregation pallet's opening verification through
         /// the runtime-wired `V2CommitmentProvider` adapter.
         pub fn v2_commitment_bindings(
             task_id: flchain_task_registry::TaskId,
             epoch: u32,
-        ) -> Vec<(T::AccountId, u16, [u8; 32], Option<u32>, Option<[u8; 32]>)> {
+        ) -> Vec<(
+            T::AccountId,
+            u16,
+            [u8; 32],
+            Option<u32>,
+            Option<[u8; 32]>,
+            [u8; 32],
+        )> {
             VerifiedCommitments::<T>::get(task_id)
                 .iter()
                 .filter(|commitment| {
@@ -3152,6 +3160,7 @@ pub mod pallet {
                         commitment.update_root,
                         commitment.vector_meta.map(|meta| meta.vector_len),
                         commitment.vector_meta.and_then(|meta| meta.payload_root),
+                        commitment.masked_payload_hash,
                     )
                 })
                 .collect()

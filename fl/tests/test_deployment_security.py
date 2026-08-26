@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import subprocess
 import sys
-import json
-import hashlib
 from pathlib import Path
 
 import pytest
@@ -12,25 +12,27 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "fl"))
 
-from scripts.verify_rsa_ceremony import (
-    _canonical_transcript_hash,
-    _params_id,
-    validate_transcript,
+from flchain_fl.runtime_profile import (  # noqa: E402
+    RUNTIME_PACKAGE_DISTRIBUTIONS,
+    RUNTIME_SOURCE_FILES,
+    runtime_profile_fingerprint,
 )
-from scripts.deploy_task import validate_production_ceremony
+
 from scripts.check_audit_reveal_s3 import (
     audit_reveal_bucket_findings,
     cloudformation_template_findings,
     writer_cloudformation_template_findings,
 )
+from scripts.deploy_task import validate_production_ceremony
 from scripts.validate_deployment_env import (
     audit_reveal_store_findings,
     calibrated_profile_findings,
+    threshold_unmask_state_findings,
 )
-from flchain_fl.runtime_profile import (  # noqa: E402
-    RUNTIME_PACKAGE_DISTRIBUTIONS,
-    RUNTIME_SOURCE_FILES,
-    runtime_profile_fingerprint,
+from scripts.verify_rsa_ceremony import (
+    _canonical_transcript_hash,
+    _params_id,
+    validate_transcript,
 )
 
 
@@ -170,10 +172,14 @@ def test_production_data_plane_overlays_split_private_key_from_worker():
     assert "TLS_CERT_PATH: /run/flchain-secrets/aggregator.crt" in aggregator
     assert "TLS_KEY_PATH: /run/flchain-secrets/aggregator.key" in aggregator
     assert "FLCHAIN_PARAMS_FILE: /run/flchain-secrets/public-params.json" in aggregator
+    assert "FLCHAIN_UNMASK_RELAY_STATE_FILE:?" in aggregator
+    assert "FLCHAIN_AGGREGATOR_ROUND_STATE_FILE:?" in aggregator
     assert "AGGREGATOR_SIGNER_URI:?" in aggregator
     assert "FLCHAIN_DEPLOYMENT_MODE: production" in aggregator
     assert "AGGREGATOR_CA_CERT_PATH" in worker
     assert "AGGREGATOR_AUTH_TOKEN:?" in worker
+    assert "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR:?" in worker
+    assert "FLCHAIN_RECEIPT_DIR:?" in worker
     assert "TLS_KEY_PATH" not in worker
     assert "TLS_KEY_HOST_PATH" not in worker
     leader = (ROOT / "docker" / "docker-compose.leader-production.yml").read_text(
@@ -198,6 +204,11 @@ def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
     assert "FLCHAIN_POTT_DIR: /var/lib/flchain/pott" in host
     assert "FLCHAIN_DP_STATE_FILE: /var/lib/flchain/dp-accountant.json" in host
     assert "FLCHAIN_VRF_SEED_FILE: /var/lib/flchain/vrf-seed.bin" in host
+    assert "FLCHAIN_THRESHOLD_UNMASK: ${FLCHAIN_THRESHOLD_UNMASK:-1}" in host
+    assert "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR:" in host
+    assert "FLCHAIN_RECEIPT_DIR:" in host
+    assert "FLCHAIN_UNMASK_RELAY_STATE_FILE:" in host
+    assert "FLCHAIN_AGGREGATOR_ROUND_STATE_FILE:" in host
     assert host.count("${FLCHAIN_ALLOW_INSECURE_GRPC:-0}") == 2
     assert "${FLCHAIN_ALLOW_INSECURE_GRPC:-1}" not in host
     assert (
@@ -215,6 +226,7 @@ def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
     assert "worker-data:/var/lib/flchain" in host
     assert "ops-report-data:/var/lib/flchain-ops" in host
     assert "checkpoint-data:/var/lib/flchain-checkpoints" in host
+    assert "unmask-relay-data:/var/lib/flchain/unmask-relay" in host
     assert "AGGREGATOR_STATE_FILE: /var/lib/flchain-checkpoints/" in host
     assert "FLCHAIN_NODE_KEY_HOST_PATH:?" in host
     main = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
@@ -235,13 +247,82 @@ def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
     worker_image = (ROOT / "docker" / "Dockerfile.worker").read_text(encoding="utf-8")
     assert "/var/lib/flchain-audit" in worker_image
     assert "[substrate,s3,ipfs]" in worker_image
-
     spec_overlay = (ROOT / "docker" / "docker-compose.spec.yml").read_text(
         encoding="utf-8"
     )
     assert "FLCHAIN_CHAIN_SPEC_HOST_PATH" in spec_overlay
     assert "FLCHAIN_CHAIN_SPEC_HOST_PATH:?" in spec_overlay
     assert ":/spec/chain-raw.json:ro" in spec_overlay
+
+
+def test_runtime_profile_closure_covers_threshold_unmask_semantics():
+    assert "fl/flchain_fl/threshold_unmask.py" in RUNTIME_SOURCE_FILES
+
+
+def test_protocol_v6_production_state_paths_are_explicit_and_separate():
+    worker_env = {
+        "FLCHAIN_THRESHOLD_UNMASK": "1",
+        "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR": "/var/lib/flchain/threshold-unmask",
+        "FLCHAIN_RECEIPT_DIR": "/var/lib/flchain/receipts",
+    }
+    assert threshold_unmask_state_findings(
+        worker_env,
+        mode="production",
+        enabled_roles={"worker"},
+    ) == []
+
+    aggregator_env = {
+        "FLCHAIN_THRESHOLD_UNMASK": "1",
+        "FLCHAIN_UNMASK_RELAY_STATE_FILE": (
+            "/var/lib/flchain/unmask-relay/relay-state.json"
+        ),
+        "AGGREGATOR_STATE_FILE": (
+            "/var/lib/flchain-checkpoints/v2_global_model.json"
+        ),
+        "FLCHAIN_AGGREGATOR_ROUND_STATE_FILE": (
+            "/var/lib/flchain-checkpoints/active-rounds/rounds.sqlite3"
+        ),
+    }
+    assert threshold_unmask_state_findings(
+        aggregator_env,
+        mode="production",
+        enabled_roles={"aggregator"},
+    ) == []
+
+    missing_worker = threshold_unmask_state_findings(
+        {"FLCHAIN_THRESHOLD_UNMASK": "1"},
+        mode="production",
+        enabled_roles={"worker"},
+    )
+    assert any("FLCHAIN_THRESHOLD_UNMASK_STATE_DIR" in item for item in missing_worker)
+    assert any("FLCHAIN_RECEIPT_DIR" in item for item in missing_worker)
+
+    reused_worker = dict(worker_env)
+    reused_worker["FLCHAIN_RECEIPT_DIR"] = reused_worker[
+        "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR"
+    ]
+    reused_worker_findings = threshold_unmask_state_findings(
+        reused_worker,
+        mode="production",
+        enabled_roles={"worker"},
+    )
+    assert any(
+        "must name distinct durable directories" in item
+        for item in reused_worker_findings
+    )
+
+    reused = dict(aggregator_env)
+    reused["FLCHAIN_UNMASK_RELAY_STATE_FILE"] = reused["AGGREGATOR_STATE_FILE"]
+    reused_findings = threshold_unmask_state_findings(
+        reused,
+        mode="production",
+        enabled_roles={"aggregator"},
+    )
+    assert any("must name distinct durable files" in item for item in reused_findings)
+
+    assert threshold_unmask_state_findings(
+        {}, mode="devnet", enabled_roles={"aggregator", "worker"}
+    ) == []
 
 
 def _valid_calibrated_profile_env(tmp_path: Path) -> dict[str, str]:
@@ -616,6 +697,9 @@ def test_deployment_cli_enforces_calibrated_profile_in_production(tmp_path):
         "RSA_SETUP_TRANSCRIPT_PATH": str(transcript),
         "FLCHAIN_DP_STATE_FILE": "/var/lib/flchain/dp-accountant.json",
         "FLCHAIN_VRF_SEED_FILE": "/var/lib/flchain/vrf-seed.bin",
+        "FLCHAIN_THRESHOLD_UNMASK": "1",
+        "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR": "/var/lib/flchain/threshold-unmask",
+        "FLCHAIN_RECEIPT_DIR": "/var/lib/flchain/receipts",
         **_valid_audit_reveal_s3_env(),
         **_valid_calibrated_profile_env(tmp_path),
     }

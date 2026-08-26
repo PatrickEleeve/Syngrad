@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import socket
 import threading
@@ -10,6 +11,10 @@ from typing import Any, Callable, ClassVar
 
 from ._encoding import int_to_bytes as _int_to_bytes
 from ._encoding import mapping_get as _mapping_get
+from .receipts import (
+    COMPLETION_RECEIPT_INDEX,
+    COMPLETION_RECEIPT_PROTOCOL_VERSION,
+)
 from .vss_prover import CommitmentBundle, PublicParams
 
 PUBLIC_DEV_KEY_URIS = frozenset(
@@ -1090,6 +1095,62 @@ class InMemoryChainClient:
         state = self.rounds.get((int(task_id), int(shard_index))) or {}
         return list(state.get("participants") or [])
 
+    def get_finalized_threshold_unmask_plan(
+        self,
+        task_id: int,
+        *,
+        shard_index: int = 0,
+        round_id: int,
+        attempt: int,
+        finality_reference: bytes | None = None,
+    ) -> dict[str, Any] | None:
+        """In-memory finalized-state mirror for the v6 release plan.
+
+        The in-memory backend has no block tree, so its deterministic plan
+        digest is the reference.  Supplying a different reference is an
+        unverifiable historical query and therefore fails closed.
+        """
+
+        state = self.rounds.get((int(task_id), int(shard_index))) or {}
+        if (
+            int(state.get("round_id", -1)) != int(round_id)
+            or int(state.get("attempt", -1)) != int(attempt)
+            or state.get("phase")
+            not in ("OpeningsVerified", "Attesting", "Finalized", "Settled")
+        ):
+            return None
+        survivors = sorted(str(value) for value in (state.get("participants") or []))
+        if not survivors:
+            return None
+        encoded = json.dumps(
+            {
+                "task_id": int(task_id),
+                "shard_index": int(shard_index),
+                "round_id": int(round_id),
+                "attempt": int(attempt),
+                "survivors": survivors,
+                "finalized": "in-memory",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        reference = hashlib.sha256(
+            b"FLCHAIN-THRESHOLD-PLAN-FINALITY-V1\x00" + encoded
+        ).digest()
+        if finality_reference is not None:
+            requested = _strict_hash32_bytes(
+                finality_reference, field="threshold plan finality reference"
+            )
+            if requested != reference:
+                raise ConnectionError(
+                    "threshold plan finality reference is not available in the "
+                    "in-memory finalized state"
+                )
+        return {
+            "survivors": survivors,
+            "finality_reference": reference,
+        }
+
     def get_round_openings(
         self, task_id: int, *, shard_index: int = 0
     ) -> dict[str, dict[str, Any]]:
@@ -1240,6 +1301,104 @@ class InMemoryChainClient:
         state = self.rounds.get((int(task_id), int(shard_index)))
         return dict(state) if state is not None else None
 
+    def get_finalized_round(
+        self, task_id: int, *, shard_index: int = 0
+    ) -> dict[str, Any] | None:
+        """Deterministic in-memory mirror of a finalized round read."""
+
+        return self.get_round(int(task_id), shard_index=int(shard_index))
+
+    def get_finalized_task_epoch(self, task_id: int) -> int:
+        """Deterministic in-memory mirror of a finalized task-epoch read."""
+
+        return self.get_task_epoch(int(task_id))
+
+    def get_finalized_receipt_authority(
+        self,
+        task_id: int,
+        *,
+        shard_index: int = 0,
+        round_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomic in-memory receipt authority for one task/shard/round.
+
+        A finished last-shard round advances ``Tasks.epoch``. Its receipts
+        still belong to the epoch archived in ``RoundOutcomes``, so prefer
+        the matching immutable outcome over the now-current task epoch. When
+        ``round_id`` names a prior round, validate and return that immutable
+        outcome; omitted means the current ``Rounds`` entry.
+        """
+
+        state = self.get_finalized_round(int(task_id), shard_index=int(shard_index))
+        if round_id is not None and (
+            type(round_id) is not int or not 0 <= round_id < 2**32
+        ):
+            raise ValueError("receipt round_id must be a u32")
+        if state is None and round_id is None:
+            return None
+        current_round = state.get("round_id") if isinstance(state, dict) else None
+        target_round = current_round if round_id is None else round_id
+        if type(target_round) is not int or not 0 <= target_round < 2**32:
+            raise ConnectionError("finalized receipt round is malformed")
+
+        if state is None or target_round != current_round:
+            outcome = self.get_finalized_round_outcome(
+                int(task_id), target_round, shard_index=int(shard_index)
+            )
+            return _validated_archived_receipt_authority(
+                outcome,
+                round_id=target_round,
+                shard_index=int(shard_index),
+                finalized_head=None,
+            )
+
+        attempt = state.get("attempt")
+        phase = state.get("phase")
+        leader = state.get("leader")
+        if type(attempt) is not int or not 0 <= attempt < 2**32 or leader is None:
+            raise ConnectionError("finalized receipt authority is malformed")
+        if phase in {
+            "Open",
+            "CommitClosed",
+            "SeedFinalized",
+            "OpeningsVerified",
+            "AggregateProposed",
+            "Attesting",
+        }:
+            task_epoch = self.get_finalized_task_epoch(int(task_id))
+            source = "live"
+        elif phase in {"Finalized", "Settled"}:
+            outcome = self.get_finalized_round_outcome(
+                int(task_id), target_round, shard_index=int(shard_index)
+            )
+            archived = _validated_archived_receipt_authority(
+                outcome,
+                round_id=target_round,
+                shard_index=int(shard_index),
+                finalized_head=None,
+            )
+            if (
+                archived["attempt"] != attempt
+                or archived["leader"] != leader
+                or archived["phase"] != phase
+            ):
+                raise ConnectionError(
+                    "terminal receipt authority contradicts its round outcome"
+                )
+            task_epoch = archived["task_epoch"]
+            source = "terminal"
+        else:
+            raise ConnectionError("receipt authority round phase is not eligible")
+        if type(task_epoch) is not int or not 0 <= task_epoch < 2**32:
+            raise ConnectionError("finalized receipt task epoch is malformed")
+        return {
+            **state,
+            "round_id": target_round,
+            "shard_index": int(shard_index),
+            "task_epoch": task_epoch,
+            "authority_source": source,
+        }
+
     def get_round_outcome(
         self, task_id: int, round_id: int, *, shard_index: int = 0
     ) -> dict[str, Any] | None:
@@ -1248,6 +1407,15 @@ class InMemoryChainClient:
             (int(task_id), int(shard_index), int(round_id))
         )
         return dict(outcome) if outcome is not None else None
+
+    def get_finalized_round_outcome(
+        self, task_id: int, round_id: int, *, shard_index: int = 0
+    ) -> dict[str, Any] | None:
+        """Deterministic in-memory mirror of a finalized outcome read."""
+
+        return self.get_round_outcome(
+            int(task_id), int(round_id), shard_index=int(shard_index)
+        )
 
     def get_dp_noise_beacon(self, task_id: int) -> tuple[int, bytes]:
         """Synthetic non-zero chain beacon for in-memory worker tests."""
@@ -1476,11 +1644,10 @@ class SubstrateRPCClient:
         # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
         self._check_runtime_capability()
 
-    #: Oldest runtime spec_version this client supports. Spec 36 adds the
-    #: immutable on-chain digest for protocol-v5 remote audit reveals. An
-    #: older runtime cannot bind workers and committees to the same reveal
-    #: bytes, even if it supports spec 35's payload-root policy.
-    MIN_SUPPORTED_SPEC_VERSION = 36
+    #: Oldest runtime spec_version this client supports. Spec 37 adds the
+    #: protocol-v6 dual-secret threshold-unmask transport. A v6 sidecar must
+    #: not reinterpret a live v5 round or fall back to value-based reveals.
+    MIN_SUPPORTED_SPEC_VERSION = 37
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(
@@ -1545,6 +1712,7 @@ class SubstrateRPCClient:
             Keypair(
                 public_key=public_key,
                 crypto_type=KeypairType.SR25519,
+                ss58_format=42,
             ).verify(bytes(message), bytes(signature))
         )
 
@@ -2388,8 +2556,18 @@ class SubstrateRPCClient:
             {"SelectiveOmission": {
                 "worker": ss58, "scope": 0|1, "index": int,
                 "payload_hash": bytes32, "signature": bytes64}}
+            {"SelectiveOmissionV3": {
+                "worker": ss58, "protocol_version": 6,
+                "payload_root": bytes32, "chunk_index": u32::MAX,
+                "chunk_hash": bytes32, "signature": bytes64}}
         """
         params: dict[str, Any] = {}
+        if "SelectiveOmissionV3" in evidence and set(evidence) != {
+            "SelectiveOmissionV3"
+        }:
+            raise ValueError(
+                "protocol-6 completion evidence must contain exactly one enum variant"
+            )
         if "ConflictingProposal" in evidence:
             payload = evidence["ConflictingProposal"]
             params = {
@@ -2409,6 +2587,73 @@ class SubstrateRPCClient:
                     "index": int(payload["index"]),
                     "payload_hash": list(_normalize_hash32(payload["payload_hash"])),
                     "signature": list(bytes(payload["signature"])),
+                }
+            }
+        elif "SelectiveOmissionV3" in evidence:
+            payload = evidence["SelectiveOmissionV3"]
+            if not isinstance(payload, dict):
+                raise TypeError("SelectiveOmissionV3 payload must be a dict")
+            expected_fields = {
+                "worker",
+                "protocol_version",
+                "payload_root",
+                "chunk_index",
+                "chunk_hash",
+                "signature",
+            }
+            if set(payload) != expected_fields:
+                missing = sorted(expected_fields - set(payload))
+                extra = sorted(set(payload) - expected_fields)
+                raise ValueError(
+                    "SelectiveOmissionV3 payload fields are not canonical: "
+                    f"missing={missing}, extra={extra}"
+                )
+            worker = payload["worker"]
+            if not isinstance(worker, str) or not worker:
+                raise TypeError("SelectiveOmissionV3 worker must be a non-empty string")
+            protocol_version = payload["protocol_version"]
+            if isinstance(protocol_version, bool) or not isinstance(
+                protocol_version, int
+            ):
+                raise TypeError("SelectiveOmissionV3 protocol_version must be an int")
+            if protocol_version != COMPLETION_RECEIPT_PROTOCOL_VERSION:
+                raise ValueError(
+                    "SelectiveOmissionV3 protocol_version must be the protocol-6 "
+                    "completion-receipt version"
+                )
+            chunk_index = payload["chunk_index"]
+            if isinstance(chunk_index, bool) or not isinstance(chunk_index, int):
+                raise TypeError("SelectiveOmissionV3 chunk_index must be an int")
+            if chunk_index != COMPLETION_RECEIPT_INDEX:
+                raise ValueError(
+                    "SelectiveOmissionV3 chunk_index must be the completion-receipt "
+                    "sentinel u32::MAX"
+                )
+
+            def exact_bytes(field: str, length: int) -> bytes:
+                value = payload[field]
+                if not isinstance(value, (bytes, bytearray, memoryview)):
+                    raise TypeError(
+                        f"SelectiveOmissionV3 {field} must be bytes-like"
+                    )
+                raw = bytes(value)
+                if len(raw) != length:
+                    raise ValueError(
+                        f"SelectiveOmissionV3 {field} must be exactly {length} bytes"
+                    )
+                return raw
+
+            payload_root = exact_bytes("payload_root", 32)
+            chunk_hash = exact_bytes("chunk_hash", 32)
+            signature = exact_bytes("signature", 64)
+            params = {
+                "SelectiveOmissionV3": {
+                    "worker": self._resolve_account_id(worker),
+                    "protocol_version": protocol_version,
+                    "payload_root": list(payload_root),
+                    "chunk_index": chunk_index,
+                    "chunk_hash": list(chunk_hash),
+                    "signature": list(signature),
                 }
             }
         else:
@@ -2459,6 +2704,126 @@ class SubstrateRPCClient:
             "Aggregation", "RoundParticipants", [task_id, int(shard_index)]
         )
         return [str(account) for account in (stored or [])]
+
+    def get_finalized_threshold_unmask_plan(
+        self,
+        task_id: int,
+        *,
+        shard_index: int = 0,
+        round_id: int,
+        attempt: int,
+        finality_reference: bytes | None = None,
+    ) -> dict[str, Any] | None:
+        """Read one immutable release plan from a GRANDPA-finalized state.
+
+        Best-head participant queries are not release authorization: a reorg
+        could otherwise make holders expose a different secret class for the
+        same dealer. Both the round phase and participant set are read at one
+        exact finalized block.  The first query returns that block hash as
+        ``finality_reference``. A historical query may supply the reference;
+        it is accepted only after the node proves that hash is the canonical
+        block at its height and no newer than the current finalized head.
+        """
+
+        finalized_hash = self._threshold_plan_snapshot_hash(finality_reference)
+        state = self._query_value(
+            "Aggregation",
+            "Rounds",
+            [int(task_id), int(shard_index)],
+            block_hash=finalized_hash,
+        )
+        if state is None:
+            return None
+        record = dict(state)
+        phase = _round_phase_value(record.get("phase"))
+        if (
+            int(record.get("round_id", -1)) != int(round_id)
+            or int(record.get("attempt", -1)) != int(attempt)
+            or phase not in ("OpeningsVerified", "Attesting", "Finalized", "Settled")
+        ):
+            return None
+        stored = self._query_value(
+            "Aggregation",
+            "RoundParticipants",
+            [int(task_id), int(shard_index)],
+            block_hash=finalized_hash,
+        )
+        survivors = sorted(str(account) for account in (stored or []))
+        if not survivors:
+            return None
+        return {
+            "survivors": survivors,
+            "finality_reference": _strict_hash32_bytes(
+                finalized_hash, field="threshold plan finalized block"
+            ),
+        }
+
+    def _threshold_plan_snapshot_hash(
+        self, finality_reference: bytes | None
+    ) -> str:
+        """Resolve and verify the finalized block used for plan reads.
+
+        A supplied historical reference is authorized only when it is the
+        canonical block at its height and that height is within the current
+        GRANDPA-finalized prefix. Any missing or malformed RPC evidence is a
+        hard error, never an implicit authorization from best-head state.
+        """
+
+        current_hash = self._get_finalized_head_hash()
+        current_bytes = _strict_hash32_bytes(
+            current_hash, field="current GRANDPA finalized head"
+        )
+        if finality_reference is None:
+            return "0x" + current_bytes.hex()
+
+        requested_bytes = _strict_hash32_bytes(
+            finality_reference, field="threshold plan finality reference"
+        )
+        requested_hash = "0x" + requested_bytes.hex()
+        if requested_bytes == current_bytes:
+            return requested_hash
+
+        try:
+            current_number_raw = self._retry_rpc(
+                "get finalized block number",
+                lambda: self._substrate.get_block_number(current_hash),
+            )
+            requested_number_raw = self._retry_rpc(
+                "get threshold plan reference block number",
+                lambda: self._substrate.get_block_number(requested_hash),
+            )
+            if current_number_raw is None or requested_number_raw is None:
+                raise LookupError("node returned no block number")
+            current_number = int(
+                getattr(current_number_raw, "value", current_number_raw)
+            )
+            requested_number = int(
+                getattr(requested_number_raw, "value", requested_number_raw)
+            )
+            if current_number < 0 or requested_number < 0:
+                raise ValueError("node returned a negative block number")
+            if requested_number > current_number:
+                raise LookupError(
+                    "reference is newer than the current GRANDPA finalized head"
+                )
+            canonical_raw = self._retry_rpc(
+                "get canonical threshold plan reference block",
+                lambda: self._substrate.get_block_hash(requested_number),
+            )
+            canonical = _strict_hash32_bytes(
+                canonical_raw, field="canonical threshold plan reference block"
+            )
+        except Exception as exc:
+            raise ConnectionError(
+                "threshold plan finality reference could not be verified against "
+                "the current GRANDPA-finalized chain"
+            ) from exc
+        if canonical != requested_bytes:
+            raise ConnectionError(
+                "threshold plan finality reference is not a canonical ancestor "
+                "of the current GRANDPA-finalized head"
+            )
+        return requested_hash
 
     def get_round_excluded(self, task_id: int, *, shard_index: int = 0) -> list[str]:
         """Accounts the S6a robust statistic flagged for the shard's current
@@ -2627,6 +2992,154 @@ class SubstrateRPCClient:
         record["phase"] = _round_phase_value(record.get("phase"))
         return record
 
+    def get_finalized_round(
+        self, task_id: int, *, shard_index: int = 0
+    ) -> dict[str, Any] | None:
+        """Round state pinned to one GRANDPA-finalized head."""
+
+        finalized_hash = self._get_finalized_head_hash()
+        state = self._query_value(
+            "Aggregation",
+            "Rounds",
+            [int(task_id), int(shard_index)],
+            block_hash=finalized_hash,
+        )
+        if state is None:
+            return None
+        record = dict(state)
+        record["phase"] = _round_phase_value(record.get("phase"))
+        record["finalized_head"] = finalized_hash
+        return record
+
+    def get_finalized_task_epoch(self, task_id: int) -> int:
+        """Task epoch pinned to one GRANDPA-finalized head."""
+
+        finalized_hash = self._get_finalized_head_hash()
+        task = self._query_value(
+            "TaskRegistry",
+            "Tasks",
+            [int(task_id)],
+            block_hash=finalized_hash,
+        )
+        if not isinstance(task, dict):
+            raise ConnectionError(f"task {task_id} is unavailable at finalized head")
+        epoch = task.get("epoch")
+        if type(epoch) is not int or epoch < 0 or epoch > (1 << 32) - 1:
+            raise ConnectionError("finalized task epoch is malformed")
+        return epoch
+
+    def get_finalized_receipt_authority(
+        self,
+        task_id: int,
+        *,
+        shard_index: int = 0,
+        round_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Round/attempt/task-epoch authority pinned to one finalized head.
+
+        The aggregation pallet advances ``Tasks.epoch`` when the last shard
+        finalizes. For that finished round, the receipt epoch is therefore
+        read from its immutable outcome at the same head; a live round uses
+        the task's current epoch. ``round_id`` may select an older immutable
+        Finalized/Settled outcome without opening a second-head read window.
+        """
+
+        if round_id is not None and (
+            type(round_id) is not int or not 0 <= round_id < 2**32
+        ):
+            raise ValueError("receipt round_id must be a u32")
+        finalized_hash = self._get_finalized_head_hash()
+        state = self._query_value(
+            "Aggregation",
+            "Rounds",
+            [int(task_id), int(shard_index)],
+            block_hash=finalized_hash,
+        )
+        if state is None and round_id is None:
+            return None
+        record = dict(state) if isinstance(state, dict) else None
+        if record is not None:
+            record["phase"] = _round_phase_value(record.get("phase"))
+        current_round = record.get("round_id") if record is not None else None
+        target_round = current_round if round_id is None else round_id
+        if type(target_round) is not int or not 0 <= target_round < 2**32:
+            raise ConnectionError("finalized receipt round is malformed")
+
+        if record is None or target_round != current_round:
+            outcome = self._query_value(
+                "Aggregation",
+                "RoundOutcomes",
+                [int(task_id), int(shard_index), target_round],
+                block_hash=finalized_hash,
+            )
+            return _validated_archived_receipt_authority(
+                outcome,
+                round_id=target_round,
+                shard_index=int(shard_index),
+                finalized_head=finalized_hash,
+            )
+
+        attempt = record.get("attempt")
+        phase = record.get("phase")
+        leader = record.get("leader")
+        if type(attempt) is not int or not 0 <= attempt < 2**32 or leader is None:
+            raise ConnectionError("finalized receipt authority is malformed")
+        if phase in {
+            "Open",
+            "CommitClosed",
+            "SeedFinalized",
+            "OpeningsVerified",
+            "AggregateProposed",
+            "Attesting",
+        }:
+            task = self._query_value(
+                "TaskRegistry",
+                "Tasks",
+                [int(task_id)],
+                block_hash=finalized_hash,
+            )
+            if not isinstance(task, dict):
+                raise ConnectionError(
+                    f"task {task_id} is unavailable at finalized head"
+                )
+            task_epoch = task.get("epoch")
+            source = "live"
+        elif phase in {"Finalized", "Settled"}:
+            outcome = self._query_value(
+                "Aggregation",
+                "RoundOutcomes",
+                [int(task_id), int(shard_index), target_round],
+                block_hash=finalized_hash,
+            )
+            archived = _validated_archived_receipt_authority(
+                outcome,
+                round_id=target_round,
+                shard_index=int(shard_index),
+                finalized_head=finalized_hash,
+            )
+            if (
+                archived["attempt"] != attempt
+                or archived["leader"] != leader
+                or archived["phase"] != phase
+            ):
+                raise ConnectionError(
+                    "terminal receipt authority contradicts its round outcome"
+                )
+            task_epoch = archived["task_epoch"]
+            source = "terminal"
+        else:
+            raise ConnectionError("receipt authority round phase is not eligible")
+        if type(task_epoch) is not int or not 0 <= task_epoch < 2**32:
+            raise ConnectionError("finalized receipt task epoch is malformed")
+        return {
+            **record,
+            "round_id": target_round,
+            "shard_index": int(shard_index),
+            "task_epoch": task_epoch,
+            "authority_source": source,
+            "finalized_head": finalized_hash,
+        }
+
     def get_round_outcome(
         self, task_id: int, round_id: int, *, shard_index: int = 0
     ) -> dict[str, Any] | None:
@@ -2640,6 +3153,25 @@ class SubstrateRPCClient:
             return None
         record = dict(outcome)
         record["phase"] = _round_phase_value(record.get("phase"))
+        return record
+
+    def get_finalized_round_outcome(
+        self, task_id: int, round_id: int, *, shard_index: int = 0
+    ) -> dict[str, Any] | None:
+        """Archived outcome pinned to one GRANDPA-finalized head."""
+
+        finalized_hash = self._get_finalized_head_hash()
+        outcome = self._query_value(
+            "Aggregation",
+            "RoundOutcomes",
+            [int(task_id), int(shard_index), int(round_id)],
+            block_hash=finalized_hash,
+        )
+        if outcome is None:
+            return None
+        record = dict(outcome)
+        record["phase"] = _round_phase_value(record.get("phase"))
+        record["finalized_head"] = finalized_hash
         return record
 
     def get_round_context_hash(self, task_id: int, shard_id: int = 0) -> bytes:
@@ -3607,15 +4139,22 @@ class SubstrateRPCClient:
         Unlike the global high-water mark, this storage remains correct when
         independent tasks reuse the same training-epoch number. Operators use
         it to resume from the on-chain frontier after a restart instead of
-        replaying every historical epoch from zero.
+        replaying every historical epoch from zero. The read is pinned to one
+        GRANDPA-finalized head so private threshold material is never erased
+        on the strength of a reversible best-head observation.
         """
-        return bool(
-            self._query_value(
-                "Rewards",
-                "TaskSettledEpochs",
-                [int(task_id), int(epoch)],
-            )
+        finalized_hash = self._get_finalized_head_hash()
+        settled = self._query_value(
+            "Rewards",
+            "TaskSettledEpochs",
+            [int(task_id), int(epoch)],
+            block_hash=finalized_hash,
         )
+        if not isinstance(settled, bool):
+            raise ConnectionError(
+                "finalized task settlement storage is not a SCALE boolean"
+            )
+        return settled
 
     def prune_verified_commitments(self, task_id: int, *, before_epoch: int) -> str:
         """Reclaim verified-commitment buffer slots (signed, retention-gated).
@@ -4815,6 +5354,45 @@ def _round_phase_value(value: Any) -> str:
     if isinstance(value, dict):
         return str(next(iter(value.keys()), ""))
     return str(value)
+
+
+def _validated_archived_receipt_authority(
+    outcome: object,
+    *,
+    round_id: int,
+    shard_index: int,
+    finalized_head: str | None,
+) -> dict[str, Any]:
+    """Validate one immutable Finalized/Settled receipt authority record."""
+
+    if not isinstance(outcome, dict):
+        raise ConnectionError("archived receipt authority outcome is unavailable")
+    record = dict(outcome)
+    record["phase"] = _round_phase_value(record.get("phase"))
+    outcome_round = record.get("round_id")
+    outcome_shard = record.get("shard_index")
+    outcome_attempt = record.get("attempt")
+    outcome_epoch = record.get("task_epoch")
+    if (
+        type(outcome_round) is not int
+        or outcome_round != round_id
+        or type(outcome_shard) is not int
+        or outcome_shard != shard_index
+        or type(outcome_attempt) is not int
+        or not 0 <= outcome_attempt < 2**32
+        or type(outcome_epoch) is not int
+        or not 0 <= outcome_epoch < 2**32
+        or record.get("leader") is None
+        or record["phase"] not in {"Finalized", "Settled"}
+    ):
+        raise ConnectionError("archived receipt authority outcome is malformed")
+    authority = {
+        **record,
+        "authority_source": "archived",
+    }
+    if finalized_head is not None:
+        authority["finalized_head"] = finalized_head
+    return authority
 
 
 def _task_profile_value(value: Any) -> str:

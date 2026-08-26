@@ -152,10 +152,12 @@ re-execution deterministically contradicts the commitment can support
 The new storage and call require runtime `spec_version = 36`. The envelope,
 signature domain and cross-component protocol context require
 `FL_PROTOCOL_VERSION = 5`; mixed v4/v5 sidecars must not process one live
-audit. Existing stored commitment layouts are unchanged, so no value
-migration runs. Testnets must reset or perform a coordinated runtime and
-sidecar cutover because pending v4 audit reveals have no V5 digest/context
-binding.
+audit. The masked-payload transport's protocol field also moves to 5 while its
+`FLCHAIN-PAYLOAD-CHUNK-V1` tree/domain stays unchanged, so prepared chunks,
+sessions and V3 receipts cannot cross the boundary either. Existing stored
+commitment layouts are unchanged, so no value migration runs. Testnets must
+reset or perform a coordinated runtime and sidecar cutover because pending v4
+audit reveals have no V5 digest/context binding.
 
 Single-machine fake-S3 or MinIO tests can validate codec, restart, conditional
 write, checksum, TLS configuration and failure semantics. They do not count as

@@ -119,12 +119,14 @@ canonical `FLCHAIN-PAYLOAD-CHUNK-V1` tree over those exact chunks, and fsyncs
 the manifest/opening material. Production `RequirePayloadRoot` rejects
 rootless commitments. The aggregator then verifies every chunk hash/path and
 matches root, update root, dimensions and concatenated payload hash to the
-worker's exact finalized commitment before storage or receipt signature.
-Receipt V3 signs the same root/index/hash in the chain round context, and the
-on-chain `SelectiveOmissionV3` challenge additionally checks that signed root
-against the omitted worker's verified commitment. Unknown/unavailable chain or
-storage state is retryable infrastructure failure, not worker `FAIL`. See ADR
-0036 for the byte layout and reset boundary.
+worker's exact finalized commitment before accepting completion. Per-chunk V3
+signatures retain payload-protocol-5 transport semantics. Protocol 6 signs
+slashable omission evidence only after the complete vector and durable opening
+are present, using `chunk_index=u32::MAX`, the exact root and full
+`masked_payload_hash`; the on-chain challenge also requires that worker's exact
+current-attempt `RoundOpening`. Unknown/unavailable chain or storage state is
+retryable infrastructure failure, not worker `FAIL`. See ADR 0036 for the byte
+layout and ADR 0038 for the current completion semantics.
 
 ---
 

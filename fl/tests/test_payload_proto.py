@@ -62,6 +62,18 @@ def test_payload_commitment_fields_are_append_only_and_number_locked():
         "payload_root": 8,
         "protocol_version": 9,
     }
+    assert _field_numbers(worker_pb2.SketchOpeningResponse) == {
+        "accepted": 1,
+        "receipt_signature": 2,
+        "receipt_signer": 3,
+        "receipt_round_id": 4,
+        "receipt_attempt": 5,
+        "receipt_shard_index": 6,
+        "completion_receipt": 7,
+        "receipt_protocol_version": 8,
+        "payload_root": 9,
+        "masked_payload_hash": 10,
+    }
     assert _field_numbers(worker_pb2.UploadQuery) == {
         "worker_id": 1,
         "task_id": 2,
@@ -95,7 +107,7 @@ def test_payload_commitment_fields_are_append_only_and_number_locked():
 
 def test_payload_commitment_fields_round_trip_exactly():
     root = bytes(range(32))
-    proof = [b"\xA1" * 32, b"\xB2" * 32]
+    proof = [b"\xa1" * 32, b"\xb2" * 32]
     request = worker_pb2.GradientChunkRequest(
         worker_id="worker-7",
         task_id=42,
@@ -103,8 +115,8 @@ def test_payload_commitment_fields_round_trip_exactly():
         shard_index=3,
         chunk_index=5,
         masked_chunk=b"masked",
-        payload_hash=b"\xCC" * 32,
-        commitment_ref=b"\xDD" * 32,
+        payload_hash=b"\xcc" * 32,
+        commitment_ref=b"\xdd" * 32,
         total_chunks=10,
         vector_length=99,
         payload_root=root,
@@ -131,17 +143,39 @@ def test_payload_commitment_fields_round_trip_exactly():
 
     prepared = worker_pb2.VectorPrepareResponse(
         ready=True,
-        peer_public_keys={"worker-a": b"\xA0" * 32, "worker-b": b"\xB0" * 32},
-        cohort_hash=b"\xC0" * 32,
+        peer_public_keys={"worker-a": b"\xa0" * 32, "worker-b": b"\xb0" * 32},
+        cohort_hash=b"\xc0" * 32,
         message="frozen",
     )
-    decoded_prepared = worker_pb2.VectorPrepareResponse.FromString(prepared.SerializeToString())
+    decoded_prepared = worker_pb2.VectorPrepareResponse.FromString(
+        prepared.SerializeToString()
+    )
     assert decoded_prepared.ready is True
     assert dict(decoded_prepared.peer_public_keys) == {
-        "worker-a": b"\xA0" * 32,
-        "worker-b": b"\xB0" * 32,
+        "worker-a": b"\xa0" * 32,
+        "worker-b": b"\xb0" * 32,
     }
-    assert decoded_prepared.cohort_hash == b"\xC0" * 32
+    assert decoded_prepared.cohort_hash == b"\xc0" * 32
+
+    completion = worker_pb2.SketchOpeningResponse(
+        accepted=True,
+        receipt_signature=b"\x51" * 64,
+        receipt_signer=b"\x52" * 32,
+        receipt_round_id=9,
+        receipt_attempt=2,
+        receipt_shard_index=3,
+        completion_receipt=True,
+        receipt_protocol_version=6,
+        payload_root=root,
+        masked_payload_hash=b"\x53" * 32,
+    )
+    decoded_completion = worker_pb2.SketchOpeningResponse.FromString(
+        completion.SerializeToString()
+    )
+    assert decoded_completion.completion_receipt is True
+    assert decoded_completion.receipt_protocol_version == 6
+    assert decoded_completion.payload_root == root
+    assert decoded_completion.masked_payload_hash == b"\x53" * 32
 
 
 def test_historical_payload_messages_keep_v4_fields_at_defaults():
@@ -166,7 +200,21 @@ def test_historical_payload_messages_keep_v4_fields_at_defaults():
     assert decoded.protocol_version == 0
 
     historical_status = worker_pb2.UploadStatus(known=True, chunks_received=1)
-    decoded_status = worker_pb2.UploadStatus.FromString(historical_status.SerializeToString())
+    decoded_status = worker_pb2.UploadStatus.FromString(
+        historical_status.SerializeToString()
+    )
     assert decoded_status.payload_root == b""
     assert decoded_status.protocol_version == 0
     assert decoded_status.verified_chunks_bitmap == b""
+
+    historical_opening = worker_pb2.SketchOpeningResponse(
+        accepted=True,
+        receipt_signature=b"legacy",
+    )
+    decoded_opening = worker_pb2.SketchOpeningResponse.FromString(
+        historical_opening.SerializeToString()
+    )
+    assert decoded_opening.completion_receipt is False
+    assert decoded_opening.receipt_protocol_version == 0
+    assert decoded_opening.payload_root == b""
+    assert decoded_opening.masked_payload_hash == b""

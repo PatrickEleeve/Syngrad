@@ -34,7 +34,6 @@ TASK_REGISTRY_PATH = (
     ROOT / "chain" / "pallets" / "task-registry" / "src" / "lib.rs"
 )
 PROD_SPEC_PATH = ROOT / "chain" / "specs" / "production-genesis-patch.json"
-PROTO_PATH = ROOT / "proto" / "flchain.proto"
 PY_CLIENT_PATH = ROOT / "fl" / "flchain_fl" / "chain_client.py"
 
 DOMAIN_PATTERN = re.compile(rb"FLCHAIN-[A-Z0-9-]+")
@@ -759,13 +758,233 @@ def extract_production_flags() -> dict[str, Any]:
     }
 
 
+def _mask_proto_comments(text: str, path: Path) -> str:
+    """Replace protobuf comments with spaces while preserving source offsets."""
+
+    output = list(text)
+    index = 0
+    quote: str | None = None
+    while index < len(text):
+        token = text[index]
+        if quote is not None:
+            if token == "\\":
+                index += 2
+                continue
+            if token == quote:
+                quote = None
+            index += 1
+            continue
+        if token in {'"', "'"}:
+            quote = token
+            index += 1
+            continue
+        if text.startswith("//", index):
+            end = text.find("\n", index + 2)
+            if end < 0:
+                end = len(text)
+            for offset in range(index, end):
+                output[offset] = " "
+            index = end
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            if end < 0:
+                raise ValueError(f"unterminated protobuf block comment in {path}")
+            for offset in range(index, end + 2):
+                if output[offset] != "\n":
+                    output[offset] = " "
+            index = end + 2
+            continue
+        index += 1
+    if quote is not None:
+        raise ValueError(f"unterminated protobuf string in {path}")
+    return "".join(output)
+
+
+def _mask_proto_strings(text: str, path: Path) -> str:
+    """Mask strings so braces or field-like text inside options cannot parse."""
+
+    output = list(text)
+    index = 0
+    quote: str | None = None
+    while index < len(text):
+        token = text[index]
+        if quote is None:
+            if token in {'"', "'"}:
+                quote = token
+                output[index] = " "
+            index += 1
+            continue
+        if token == "\\":
+            output[index] = " "
+            if index + 1 < len(text):
+                output[index + 1] = " "
+            index += 2
+            continue
+        output[index] = "\n" if token == "\n" else " "
+        if token == quote:
+            quote = None
+        index += 1
+    if quote is not None:
+        raise ValueError(f"unterminated protobuf string in {path}")
+    return "".join(output)
+
+
+def _proto_block_end(text: str, opening: int, path: Path) -> int:
+    depth = 0
+    for offset in range(opening, len(text)):
+        if text[offset] == "{":
+            depth += 1
+        elif text[offset] == "}":
+            depth -= 1
+            if depth == 0:
+                return offset
+    raise ValueError(f"unterminated protobuf message body in {path}")
+
+
+def _extract_protocol_version_fields(path: Path) -> tuple[str, list[dict[str, Any]]]:
+    """Return the package and every real ``protocol_version`` field in a proto.
+
+    This is intentionally a small source parser rather than a substring count:
+    comments and strings are masked, fields must live in a message body, and
+    the read default is made explicit in the generated manifest. Protobuf
+    descriptors are checked independently by the test suite.
+    """
+
+    original = path.read_text(encoding="utf-8")
+    try:
+        manifest_path = path.relative_to(ROOT).as_posix()
+    except ValueError:  # unit-test fixtures may intentionally live elsewhere
+        manifest_path = path.as_posix()
+    uncommented = _mask_proto_comments(original, path)
+    structure = _mask_proto_strings(uncommented, path)
+    syntax_match = re.search(
+        r"^\s*syntax\s*=\s*[\"'](proto[23])[\"']\s*;",
+        uncommented,
+        re.MULTILINE,
+    )
+    if not syntax_match:
+        raise ValueError(f"cannot find protobuf syntax in {path}")
+    syntax = syntax_match.group(1)
+    package_match = re.search(
+        r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;",
+        structure,
+        re.MULTILINE,
+    )
+    if not package_match:
+        raise ValueError(f"cannot find protobuf package in {path}")
+    package = package_match.group(1)
+
+    message_spans: list[dict[str, Any]] = []
+    for match in re.finditer(
+        r"\bmessage\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", structure
+    ):
+        opening = structure.find("{", match.start(), match.end())
+        message_spans.append(
+            {
+                "name": match.group(1),
+                "start": opening,
+                "end": _proto_block_end(structure, opening, path),
+            }
+        )
+    for message in message_spans:
+        parents = [
+            candidate
+            for candidate in message_spans
+            if candidate["start"] < message["start"] < message["end"] < candidate["end"]
+        ]
+        parent = min(
+            parents,
+            key=lambda item: item["end"] - item["start"],
+            default=None,
+        )
+        message["parent"] = parent
+
+    def qualified_message(message: dict[str, Any]) -> str:
+        names = [message["name"]]
+        parent = message["parent"]
+        while parent is not None:
+            names.append(parent["name"])
+            parent = parent["parent"]
+        return ".".join((package, *reversed(names)))
+
+    field_pattern = re.compile(
+        r"(?m)^[ \t]*(?:(optional|required|repeated)\s+)?"
+        r"([A-Za-z_][A-Za-z0-9_.]*)\s+protocol_version\s*=\s*"
+        r"([0-9]+)\s*(\[[^\]]*\])?\s*;"
+    )
+    matches = list(field_pattern.finditer(structure))
+    token_count = len(re.findall(r"\bprotocol_version\b", structure))
+    if token_count != len(matches):
+        raise ValueError(
+            f"found {token_count} protocol_version token(s) but parsed "
+            f"{len(matches)} field(s) in {path}; refusing to omit an unknown form"
+        )
+
+    fields: list[dict[str, Any]] = []
+    seen_addresses: set[tuple[str, int]] = set()
+    for match in matches:
+        containers = [
+            message
+            for message in message_spans
+            if message["start"] < match.start() < message["end"]
+        ]
+        if not containers:
+            raise ValueError(f"protocol_version field is outside a message in {path}")
+        container = min(
+            containers, key=lambda item: item["end"] - item["start"]
+        )
+        message_name = qualified_message(container)
+        scalar_type = match.group(2)
+        if scalar_type != "uint32":
+            raise ValueError(
+                f"{message_name}.protocol_version in {path} must remain uint32"
+            )
+        number = int(match.group(3))
+        if not 0 < number < (1 << 29) or 19_000 <= number <= 19_999:
+            raise ValueError(
+                f"invalid field number {number} for {message_name}.protocol_version"
+            )
+        address = (message_name, number)
+        if address in seen_addresses:
+            raise ValueError(
+                f"duplicate protocol_version address {message_name} field {number}"
+            )
+        seen_addresses.add(address)
+
+        options = match.group(4) or ""
+        default_match = re.search(r"\bdefault\s*=\s*([+-]?[0-9]+)\b", options)
+        if default_match:
+            default_value = int(default_match.group(1))
+            default_source = "explicit"
+        else:
+            default_value = 0
+            default_source = f"implicit-{syntax}"
+        if not 0 <= default_value <= 0xFFFF_FFFF:
+            raise ValueError(
+                f"default for {message_name}.protocol_version does not fit uint32"
+            )
+        fields.append(
+            {
+                "path": manifest_path,
+                "message": message_name,
+                "field_number": number,
+                "scalar_type": scalar_type,
+                "label": match.group(1) or "singular",
+                "default_value": default_value,
+                "default_source": default_source,
+            }
+        )
+    return package, fields
+
+
 def extract_protobuf() -> dict[str, Any]:
-    text = PROTO_PATH.read_text(encoding="utf-8")
-    package = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", text, re.MULTILINE)
-    if not package:
-        raise ValueError(f"cannot find protobuf package in {PROTO_PATH}")
     schema_hasher = hashlib.sha256()
     proto_paths = sorted((ROOT / "proto").glob("*.proto"))
+    if not proto_paths:
+        raise ValueError(f"no protobuf schemas found under {ROOT / 'proto'}")
+    packages: set[str] = set()
+    protocol_version_fields: list[dict[str, Any]] = []
     for path in proto_paths:
         relative = path.relative_to(ROOT).as_posix().encode("utf-8")
         payload = path.read_bytes()
@@ -773,9 +992,26 @@ def extract_protobuf() -> dict[str, Any]:
         schema_hasher.update(relative)
         schema_hasher.update(len(payload).to_bytes(8, "little"))
         schema_hasher.update(payload)
+        package, fields = _extract_protocol_version_fields(path)
+        packages.add(package)
+        protocol_version_fields.extend(fields)
+    if len(packages) != 1:
+        raise ValueError(
+            "all checked-in protobuf schemas must use one package; found "
+            + ", ".join(sorted(packages))
+        )
+    protocol_version_fields.sort(
+        key=lambda item: (item["path"], item["message"], item["field_number"])
+    )
+    if not protocol_version_fields:
+        raise ValueError("protobuf schemas expose no protocol_version fields")
     return {
-        "protobuf_package": package.group(1),
-        "protobuf_protocol_version_fields": len(re.findall(r"protocol_version", text)),
+        "protobuf_package": next(iter(packages)),
+        "protobuf_protocol_version_fields": len(protocol_version_fields),
+        "protobuf_protocol_version_inventory": protocol_version_fields,
+        "protobuf_protocol_version_default_values": sorted(
+            {item["default_value"] for item in protocol_version_fields}
+        ),
         # Stable source-schema fingerprint. CI does not depend on a host
         # protoc binary, while any checked-in .proto byte change still forces
         # an intentional manifest review/version decision.
@@ -792,29 +1028,84 @@ def extract_python_floor() -> dict[str, Any]:
 
 
 def extract_domain_separators() -> list[str]:
-    """Only git-tracked sources participate; build trees are never scanned."""
+    """Scan tracked sources plus new, non-ignored protocol source files.
+
+    A protocol PR must be able to generate its first manifest before staging or
+    committing a new source file. Tracked files remain repository-wide for
+    compatibility with the historical inventory; untracked files are admitted
+    only from protocol-owned source roots and only through git's
+    ``--exclude-standard`` filter. This avoids build trees and unrelated
+    workspace directories while closing the new-file freshness gap.
+    """
+
+    tracked_output = ""
+    untracked_output = ""
     try:
-        output = subprocess.check_output(
+        tracked_output = subprocess.check_output(
             ["git", "-C", str(ROOT), "ls-files", "--", "*.py", "*.rs"],
             stderr=subprocess.DEVNULL,
             text=True,
         )
+        untracked_output = subprocess.check_output(
+            [
+                "git",
+                "-C",
+                str(ROOT),
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                "chain",
+                "privacy",
+                "fl/flchain_fl",
+                "scripts",
+                "simulation",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
     except (OSError, subprocess.CalledProcessError):
-        output = ""
-    paths = [line.strip() for line in output.splitlines() if line.strip()]
+        tracked_output = ""
+        untracked_output = ""
+    paths = {
+        line.strip()
+        for line in tracked_output.splitlines()
+        if line.strip()
+    }
+    paths.update(
+        line.strip()
+        for line in untracked_output.splitlines()
+        if line.strip().endswith((".py", ".rs"))
+    )
     if not paths:
-        for pattern in ("*.py", "*.rs"):
-            paths.extend(
-                str(path)
-                for path in ROOT.rglob(pattern)
-                if all(
-                    part
-                    not in {".git", "target", ".venv", "node_modules", "__pycache__"}
-                    for part in path.parts
+        source_roots = (
+            ROOT / "chain",
+            ROOT / "privacy",
+            ROOT / "fl" / "flchain_fl",
+            ROOT / "scripts",
+            ROOT / "simulation",
+        )
+        for source_root in source_roots:
+            if not source_root.exists():
+                continue
+            for pattern in ("*.py", "*.rs"):
+                paths.update(
+                    str(path)
+                    for path in source_root.rglob(pattern)
+                    if all(
+                        part
+                        not in {
+                            ".git",
+                            "target",
+                            ".venv",
+                            "node_modules",
+                            "__pycache__",
+                        }
+                        for part in path.parts
+                    )
                 )
-            )
     domains: set[str] = set()
-    for relative in paths:
+    for relative in sorted(paths):
         path = ROOT / relative if not Path(relative).is_absolute() else Path(relative)
         try:
             data = path.read_bytes()

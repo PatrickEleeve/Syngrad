@@ -116,8 +116,60 @@ Production validation also requires:
   `FLCHAIN_DP_AUDIT_REVEAL_DIR` limited to an explicitly acknowledged
   `FLCHAIN_SINGLE_HOST_REHEARSAL=1`; do not export the POSIX mailbox as a
   production multi-host bridge.
-- No `FLCHAIN_ALLOW_INSECURE_UNMASK=1`; DH dropout recovery uses precommitted
-  unmask-share openings by default.
+- Run runtime spec 37, FL protocol 6 workers, and a protocol-6 aggregator as
+  one coordinated deployment. The aggregator's unmask-plan provider must read
+  one GRANDPA-finalized chain decision and persist the finality reference,
+  exact survivor/dropped sets and plan hash. Best-head or timeout-local dropout
+  classifications are not production authorization.
+- Treat the setup bundle's semantic fields, not raw sr25519 signature bytes, as
+  the immutable retry boundary. A byte-different valid signature for the same
+  tuple is idempotent; retain the first accepted-and-persisted signature, and
+  reject any signed-field change.
+- Set `FLCHAIN_THRESHOLD_UNMASK=1` for production worker and aggregator roles.
+  Give each worker an absolute, private, durable
+  `FLCHAIN_THRESHOLD_UNMASK_STATE_DIR` for masking, identity, independent relay
+  and self-mask keys; encrypted outgoing envelopes; decrypted holder shares;
+  and its fsync ACK/reveal journal. Give it a distinct absolute
+  `FLCHAIN_RECEIPT_DIR` for signed protocol evidence; completion receipts must
+  survive record-bound compaction and remain until positive finalized
+  settlement. Give the aggregator an absolute
+  `FLCHAIN_UNMASK_RELAY_STATE_FILE` on an independent private durable volume for
+  frozen contexts, opaque relay envelopes, the ACK barrier, immutable plans
+  and reveal-class locks, plus a distinct absolute
+  `FLCHAIN_AGGREGATOR_ROUND_STATE_FILE` for admitted inputs and phase recovery.
+  Parent directories and database/sidecar files must remain 0700/0600. Neither
+  file may reuse `AGGREGATOR_STATE_FILE`: model checkpoint, active input and
+  secret-bearing relay state have different failure and access boundaries.
+  Startup or restart must fail closed when any required state is absent,
+  unreadable or contradictory. Do not delete state to clear an alert,
+  regenerate a different cohort, or proceed from an upload that lacks the
+  intended holder's fsync ACK.
+- Treat finalized settlement as the sole threshold-state deletion authority on
+  both roles. `SESSION_RETENTION_EPOCHS` and another task's higher epoch must
+  not prune a live contribution. Worker and aggregator retain exact
+  contribution contexts unless a GRANDPA-finalized
+  `is_task_epoch_settled(task, epoch)` read is positively true; false,
+  malformed and failed reads retain state. Deletion is atomic and a persistence
+  failure enters the role's fail-closed fault state. Provision and alert on
+  private storage for the longest unresolved recovery horizon instead of
+  deleting it by age.
+- Keep masking and relay X25519 keys distinct. Dealer-to-holder share envelopes
+  must remain end-to-end encrypted with the protocol-6 X25519 +
+  domain-separated HKDF + ChaCha20-Poly1305 codec; the aggregator must never
+  receive plaintext distribution shares. Restrict holder-state permissions and
+  backups because a malicious reconstruction threshold can disclose secrets.
+- Enforce the protocol-6 reveal matrix: pairwise-DH shares only for dealers in
+  the immutable dropped set; survivor self-mask seeds only, directly or by
+  threshold fallback. Never release both secret classes for one dealer/plan.
+  Require `max(ceil(2n/3), share_threshold + 1)` survivors at plan admission,
+  and reject a cohort above 255 rather than reusing or truncating holder IDs.
+  Require every proposed survivor's exact seed-bound sketch opening to be
+  durably accepted before the plan freezes. Production authoritative
+  admission also requires the bonded aggregator receipt signer; missing or
+  failing signer material must abort before state is persisted or ACKed.
+- Never set `FLCHAIN_ALLOW_INSECURE_UNMASK=1` in production. The legacy
+  value-based `RevealUnmaskShares` and per-coordinate `RevealVectorUnmask`
+  encodings are not fallbacks for a protocol-6 round.
 
 ## Required Replacements
 
@@ -146,3 +198,7 @@ Production validation also requires:
   provide a secret manager, certificate/key rotation, S3 bucket/IAM/KMS policy,
   retention/versioning or multi-host audit-reveal acceptance evidence. Supply
   those in the deployment platform rather than committing secrets to env files.
+- Protocol-6 encrypted relay and durable-ACK behavior has repository coverage,
+  but holder independence, partition recovery, restart ordering and threshold
+  availability have not been accepted on a real multi-machine deployment.
+  Do not infer those results from single-host tests.

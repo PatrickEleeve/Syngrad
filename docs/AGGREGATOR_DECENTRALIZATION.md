@@ -3,6 +3,13 @@
 Status (spec_version 13, M4): **Phases A, B and C implemented**; Phase D
 (shard committees) remains open for M6.
 
+> This section records the original M4 design boundary. At the current
+> protocol-6/spec-37 boundary, an individual chunk signature is only a
+> transport acknowledgement. Slashable omission evidence is the V3 completion
+> receipt returned after the full ordered payload matches its finalized
+> commitment and the worker opening is durable; the chain also joins the exact
+> current-attempt `RoundOpening`. See ADR 0038 and `docs/COMPAT.md`.
+
 * **Phase A** (spec 9–11): round anchoring via the aggregation pallet's
   round state machine (`propose_aggregate` supersedes `record_round`),
   bonded aggregators, deterministic per-round leader election with
@@ -183,6 +190,14 @@ payload_hash)` by the aggregator's bonded key. Workers persist receipts for
 the retention window. A receipt for a chunk whose worker is absent from the
 anchored `participant_set_hash` preimage is a censorship proof: submitted,
 provably received, silently dropped.
+
+That paragraph describes the historical M4 receipt. Protocol 6 does not accept
+it as current slashing evidence: a partial uploader could otherwise obtain one
+signature and frame an honest leader. Current `SelectiveOmissionV3` requires a
+protocol-6 completion sentinel (`chunk_index=u32::MAX`), the committed full
+`masked_payload_hash` and `payload_root`, plus the same worker's exact
+current-attempt on-chain opening. Per-chunk receipts remain useful for upload
+recovery only.
 
 ## 4. What does NOT change
 

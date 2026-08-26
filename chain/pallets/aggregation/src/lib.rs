@@ -70,8 +70,9 @@ pub use pallet::*;
 pub use types::{
     AggregateProposalData, AggregatorSlashReason, AttemptRecordData, CoordinateOpeningData,
     OpeningRecordData, PROPOSAL_BINDING_DOMAIN, RECEIPT_DOMAIN, RECEIPT_SCOPE_CHUNK,
-    RECEIPT_SCOPE_OPENING, RECEIPT_V3_DOMAIN, ROUND_CONTEXT_DOMAIN, RoundChallengeEvidence,
-    RoundContext, RoundId, RoundOutcomeData, RoundPhase, RoundStateData, ShardIndex,
+    RECEIPT_SCOPE_OPENING, RECEIPT_V3_DOMAIN, RECEIPT_V6_COMPLETION_INDEX, ROUND_CONTEXT_DOMAIN,
+    RoundChallengeEvidence, RoundContext, RoundId, RoundOutcomeData, RoundPhase, RoundStateData,
+    ShardIndex,
 };
 
 use frame_support::BoundedVec;
@@ -95,6 +96,12 @@ pub struct V2CommitmentInfo<AccountId> {
     /// the payload-root requirement. This provider DTO is never SCALE-stored;
     /// adding the read-only field does not change pallet storage layout.
     pub payload_root: Option<[u8; 32]>,
+    /// SHA-256 of the complete ordered masked-vector payload. This is copied
+    /// from the verified FlPow commitment through the runtime adapter and is
+    /// never SCALE-stored by this pallet. Protocol-6 completion receipts bind
+    /// this value so one accepted chunk cannot masquerade as a complete
+    /// upload.
+    pub masked_payload_hash: [u8; 32],
 }
 
 /// Source of verified V2 gradient commitments for a `(task, epoch)`. Wired
@@ -296,7 +303,7 @@ pub mod pallet {
     };
     use crate::types::{
         AggregatorSlashReason, PROPOSAL_BINDING_DOMAIN, RECEIPT_DOMAIN, RECEIPT_SCOPE_CHUNK,
-        RECEIPT_SCOPE_OPENING, RoundChallengeEvidence,
+        RECEIPT_SCOPE_OPENING, RECEIPT_V6_COMPLETION_INDEX, RoundChallengeEvidence,
     };
 
     #[pallet::config]
@@ -1515,8 +1522,10 @@ pub mod pallet {
         /// * [`RoundChallengeEvidence::SelectiveOmissionV3`]: the additive
         ///   FL protocol-v4 form, binding the receipt to its exact payload
         ///   Merkle root and protocol version (see
-        ///   [`crate::RECEIPT_V3_DOMAIN`]). Same objective omission proof and
-        ///   slash semantics; historical V2 evidence remains valid.
+        ///   [`crate::RECEIPT_V3_DOMAIN`]). Protocol 6 accepts this form only
+        ///   with [`crate::RECEIPT_V6_COMPLETION_INDEX`], the committed full
+        ///   masked-payload hash, and the worker's exact current-attempt
+        ///   opening. Historical unversioned evidence is rejected in v6.
         #[pallet::call_index(11)]
         #[pallet::weight(<T as Config>::WeightInfo::submit_round_challenge())]
         pub fn submit_round_challenge(
@@ -2762,6 +2771,18 @@ pub mod pallet {
                     payload_hash,
                     signature,
                 } => {
+                    // The unversioned receipt has no way to distinguish a
+                    // single accepted chunk/opening from a complete protocol-6
+                    // contribution. Accepting it in a v6 round lets a worker
+                    // deliberately stop after obtaining the receipt and frame
+                    // an honest leader for the resulting mandatory dropout.
+                    // Historical runtimes keep their byte-for-byte behavior;
+                    // v6 and future protocols must use an explicitly versioned
+                    // evidence form.
+                    ensure!(
+                        T::FlProtocolVersion::get() < 6,
+                        Error::<T>::ChallengeInvalid
+                    );
                     ensure!(
                         scope == RECEIPT_SCOPE_CHUNK || scope == RECEIPT_SCOPE_OPENING,
                         Error::<T>::InvalidReceiptScope
@@ -2896,6 +2917,41 @@ pub mod pallet {
                         commitment.payload_root == Some(payload_root),
                         Error::<T>::ChallengeInvalid
                     );
+                    if protocol_version >= 6 {
+                        // Protocol 6 assigns exactly one slashable meaning to
+                        // this append-only V3 evidence layout. The sentinel
+                        // says `chunk_hash` is the complete ordered masked
+                        // payload hash, not the hash of an individual chunk.
+                        // Future protocols fail closed until they define their
+                        // own semantics instead of inheriting v6 implicitly.
+                        ensure!(protocol_version == 6, Error::<T>::ChallengeInvalid);
+                        ensure!(
+                            chunk_index == RECEIPT_V6_COMPLETION_INDEX,
+                            Error::<T>::ChallengeInvalid
+                        );
+                        ensure!(
+                            chunk_hash.iter().any(|byte| *byte != 0)
+                                && commitment.masked_payload_hash == chunk_hash,
+                            Error::<T>::ChallengeInvalid
+                        );
+
+                        // A complete off-chain upload is not enough: a worker
+                        // could obtain that receipt and intentionally withhold
+                        // its worker-signed on-chain opening, forcing the leader
+                        // to list it as dropped. Join the exact current-attempt
+                        // opening before a slash is possible. `close_openings`
+                        // normally makes this conjunction (opened yet omitted)
+                        // unreachable, which is the desired fail-safe property.
+                        let opening = RoundOpenings::<T>::get((task_id, shard_index, &worker))
+                            .ok_or(Error::<T>::ChallengeInvalid)?;
+                        ensure!(
+                            opening.round_id == state.round_id
+                                && opening.attempt == state.attempt
+                                && opening.shard_index == shard_index
+                                && commitment.vector_len == Some(opening.vector_len),
+                            Error::<T>::ChallengeInvalid
+                        );
+                    }
                     let digest = Self::receipt_digest_v3(
                         protocol_version,
                         &worker,

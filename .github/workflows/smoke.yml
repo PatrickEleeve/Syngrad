@@ -12,7 +12,7 @@ name: Live smoke
 # Nightly matrix (B3 of docs/PRODUCTION_READINESS.md):
 #   * default      — unary data plane, single shard-0 round
 #   * streaming    — SMOKE_STREAMING=1: WorkerDataPlaneV2 streaming upload
-#                    + signed per-chunk receipt verification
+#                    + versioned V3 signed per-chunk receipt verification
 #   * shard-ranges — SMOKE_SHARD_RANGES=1: concurrent per-shard rounds +
 #                    the all-shards epoch barrier (spec 22)
 # plus the in-memory 3-worker e2e suite (fl/tests/test_e2e.py — excluded

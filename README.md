@@ -10,8 +10,8 @@ fork choice or block finality.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `36` |
-| FL protocol version | `5` |
+| Runtime `spec_version` | `37` |
+| FL protocol version | `6` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
 | Audit probability (bps) | `2500` |
@@ -52,7 +52,9 @@ fork choice or block finality.
 | Commitment profiles | `v1-dev, v2-legacy, v2.1` |
 | Runtime pallets | `System, Balances, TransactionPayment, Sudo, Dpos, TaskRegistry, FlPow, Rewards, Timestamp, Authorship, Session, Historical, Aura, Grandpa, Offences, Aggregation` |
 | Protobuf package | `flchain.v1` |
-| Python min supported runtime spec | `36` |
+| Protobuf `protocol_version` fields | `18` |
+| Protobuf `protocol_version` read defaults | `0` |
+| Python min supported runtime spec | `37` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -86,8 +88,10 @@ safer RPC defaults.
 > demonstration model on synthetic data. The V2 vector-aggregation →
 > model-update loop (per `docs/V2_DESIGN.md`) is wired end-to-end at demo scale:
 > masked vector chunks are opened, checked, aggregated, folded into the global
-> model, and redistributed. Vector dropout recovery, large-model checkpoint
-> transport and a production multi-machine deployment remain incomplete;
+> model, and redistributed. Protocol 6 supplies the chain-authorized
+> dual-secret threshold-unmask control plane for dropout recovery; large-model
+> checkpoint transport and a production multi-machine deployment remain
+> incomplete;
 > distributed pre-training of a 7B+ LLM is a target scenario, not a current
 > capability. Block authoring is Aura and finality is GRANDPA; both authority
 > keys rotate atomically from the DPoS-elected session set.
@@ -115,19 +119,31 @@ safer RPC defaults.
 | `chain/pallets/task-registry/` — task lifecycle and shard scheduler | Implemented |
 | `chain/pallets/rewards/` — contribution scoring, slashing and reputation | Implemented with bounded settlement |
 | `chain/pallets/dpos/` + runtime/node | Aura/GRANDPA session rotation implemented; real multi-host soak remains a launch gate |
-| `fl/` — Python worker, trainer, aggregator and verifier | Implemented for the admitted profiles; protocol-5 remote reveal acceptance and fleet evidence remain launch gates |
+| `fl/` — Python worker, trainer, aggregator and verifier | Implemented for the admitted profiles; protocol-6 threshold-unmask and protocol-5 remote-reveal multi-host acceptance evidence remain launch gates |
 
 ### Protocol Hardening Now Enforced
 
 - VSS Fiat-Shamir transcripts are bound to `(task_id, epoch, shard_index, worker account bytes, model_hash)`.
 - gRPC submissions carry `proof_worker` so aggregator verification uses the same worker identity as chain verification.
 - The aggregator rejects missing `proof_worker`, context replay, unregistered workers, unassigned shards, missing DH key shares, and invalid DP noise commitments.
-- Protocol-4 workers freeze the complete chain-assigned DH cohort before
+- Payload-root workers (current payload protocol 5) freeze the complete
+  chain-assigned DH cohort before
   commitment, fsync the exact masked chunks, and bind them with a canonical
   payload Merkle root. The aggregator verifies every path against the exact
-  finalized commitment before storage or a root-bound V3 receipt; production
-  rejects rootless V1/legacy V2 submissions.
-- DH secure aggregation masks and unmasks per `(task_id, epoch)` round, recovering dropped-worker masks only after every survivor reveals the required signed pairwise mask contributions and `ceil(2n/3)` survivors remain.
+  finalized commitment before storage; production rejects rootless V1/legacy
+  V2 submissions. Per-chunk V3 signatures are transport acknowledgements.
+  Protocol 6 emits slashable completion evidence only after the full ordered
+  payload matches the commitment and the worker's opening is durable, and the
+  chain also requires that exact current-attempt opening before a challenge.
+- Protocol-6 secure aggregation freezes one chain-bound cohort, distributes
+  dealer-signed pairwise-DH and independent self-mask shares as
+  holder-encrypted X25519/HKDF/ChaCha20-Poly1305 envelopes, and waits for
+  holder fsync ACKs before masked input. One GRANDPA-finalized immutable plan
+  permits pairwise-secret recovery only for dropped dealers and self-mask
+  release only for survivors (directly or by threshold fallback); both secret
+  kinds for one dealer/plan are rejected. Plan admission reserves one extra
+  survivor beyond the reconstruction threshold, and scalar norms use a
+  self-mask transcript disjoint from every vector-stream coordinate.
 - The FL-PoW pallet rejects mismatched task epochs, unassigned shard submissions, missing DP attestations, malformed setup parameters, and forged VRF audit proofs.
 - VRF-selected commitments enter an on-chain pending-audit queue; audit resolutions are stored on-chain for later slashing/reputation workflows.
 - Protocol-5 audit reveals are finite, resource-bounded,
@@ -185,11 +201,13 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
   sketch coordinates; the aggregator unmasks the coordinate-wise sum, audits it
   against the Merkle-verified openings, folds the FedAvg mean delta into the
   global model, and redistributes it for the next round
-  (`scripts/local_testnet.sh experiment --v2-loop`). Remaining V2 work:
-  vector-path dropout recovery (a worker dropping mid-round stalls the round;
-  the scalar path's threshold recovery is not yet wired for vectors),
-  CID/IPFS-based checkpoint transport for large models (the global delta ships
-  inline over gRPC today), and multi-machine deployment. Distributed 7B+ LLM
+  (`scripts/local_testnet.sh experiment --v2-loop`). Protocol 6 adds the
+  dual-secret threshold-unmask gRPC lifecycle used for dropout recovery. It
+  purpose-separates pairwise masking keys from self-mask seeds and relay keys,
+  durably acknowledges encrypted holder shares, and authorizes reveal from a
+  finalized immutable chain plan. Remaining V2 work is CID/IPFS-based
+  checkpoint transport for large models (the global delta ships inline over
+  gRPC today) and real multi-machine deployment. Distributed 7B+ LLM
   pre-training remains the target scenario, not the current scale.
 - **Multi-machine topology**: a single-host 3-validator Docker Compose stack now
   forms a network, and the devnet generator provisions per-host libp2p keys,
@@ -200,6 +218,10 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
   still requires reviewed bucket/IAM/KMS retention controls and real failure/
   soak evidence. SSE-KMS is not committee-only client encryption, and an
   unavailable object remains unattributable and therefore `INCONCLUSIVE`.
+  Protocol 6's encrypted threshold-share relay and durable holder-ACK barrier
+  likewise have no real multi-host partition/restart/holder-independence
+  acceptance result yet; missing state or shares fail closed and are not
+  worker fault.
   Docker Compose is secure-by-default (`FLCHAIN_DEPLOYMENT_MODE=production`,
   insecure gRPC and dev keys off); local dev opts down via the banner-marked
   `docker/compose.env.example`, and `production` mode rejects dev authority flags,
@@ -210,7 +232,19 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
 - **Transaction validity** now uses standard `CheckNonce` plus balances and transaction payment in the runtime. Remaining production work is operational funding/key management for non-dev accounts, not a custom nonce bypass.
 - **Node / runtime builds** are still heavy because of the Substrate dependency graph; use `FLCHAIN_SKIP_NODE_BUILD=1` once `target/debug/flchain-node` already exists to speed up repeat smoke runs.
 - **Pure-Python VSS fallback** uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path. The `privacy-wheel` CI job now builds the `flchain_privacy` wheel and runs the Rust-backend test suites (`privacy/python/tests/` plus the previously `importorskip`-guarded `fl/tests/` cases), so the production path is exercised on every push.
-- **DH dropout recovery** now supports verifiable threshold unmasking: each worker secret-shares its X25519 key (Shamir over GF(2^8)) and signs every share with an Ed25519 identity key, so the aggregator rejects forged/duplicate/replayed/re-attributed shares and reconstructs a dropped worker's masks only from `ceil(2n/3)` signature-valid shares (see `privacy/src/secure_agg/{shamir,identity,recovery}.rs` and `ThresholdUnmaskCoordinator` in `fl/flchain_fl/secure_agg.py`). The legacy semi-honest value-based unmask path remains available behind `FLCHAIN_ALLOW_INSECURE_UNMASK=1`. Wiring the coordinator into the gRPC `RevealUnmaskShares` round-flow (replacing the value-based proto) is the remaining integration step.
+- **DH dropout recovery** is wired through the protocol-6 gRPC control plane.
+  Each dealer signs Shamir shares of both its X25519 masking secret and an
+  independent self-mask seed (GF(2^8), at most 255 holders), and encrypts them
+  end to end to dedicated holder relay keys. The coordinator verifies context,
+  dealer/holder attribution, signatures, duplicates, threshold, finalized plan
+  and recovered DH public key. It may reconstruct the pairwise secret only for
+  a dropped dealer; a survivor releases only its self-mask seed directly or by
+  threshold fallback, never both classes. The historical value and vector
+  reveal RPCs remain separately decodable but are not v6 fallbacks. Worker
+  replay, atomic dealer batches, aggregator active-round journaling and
+  two-phase model application preserve the admitted round across process
+  restart. Real multi-machine holder-independence, partition and restart
+  acceptance remain deployment gates (see ADR 0038).
 - **Manual sealing** is still available as an escape hatch by exporting `CHAIN_AUTO_SEAL=1`, but the default local path now waits for DPoS/Aura-authored blocks instead.
 
 ## Layout

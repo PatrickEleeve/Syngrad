@@ -97,6 +97,13 @@ x-worker-env: &worker-env
   DP_SAMPLING_RATE: ${DP_SAMPLING_RATE:-1.0}
   FLCHAIN_DP_STATE_FILE: /var/lib/flchain/dp-accountant.json
   FLCHAIN_VRF_SEED_FILE: /var/lib/flchain/vrf-seed.bin
+  # Protocol-v6 holder state lives with the worker's existing private durable
+  # volume. The application creates the child directory 0700 and files 0600.
+  FLCHAIN_THRESHOLD_UNMASK: ${FLCHAIN_THRESHOLD_UNMASK:-1}
+  FLCHAIN_THRESHOLD_UNMASK_STATE_DIR: ${FLCHAIN_THRESHOLD_UNMASK_STATE_DIR:-/var/lib/flchain/threshold-unmask}
+  # Completion receipts are slashable protocol evidence and remain durable
+  # until finalized settlement, independently from threshold key material.
+  FLCHAIN_RECEIPT_DIR: ${FLCHAIN_RECEIPT_DIR:-/var/lib/flchain/receipts}
   FLCHAIN_DP_AUDIT_REVEAL_DIR: /var/lib/flchain-audit/reveals
   # P2a Proof of Training Transcript (docs/FLPOW_SECURITY.md S1). Off by
   # default while the rollout completes; a chain running with
@@ -340,6 +347,11 @@ services:
       # aggregator restart does not reset the federation's model. Defaults
       # onto the checkpoint-data volume (survives container recreation).
       AGGREGATOR_STATE_FILE: ${AGGREGATOR_STATE_FILE:-/var/lib/flchain-checkpoints/v2_global_model.json}
+      FLCHAIN_AGGREGATOR_ROUND_STATE_FILE: ${FLCHAIN_AGGREGATOR_ROUND_STATE_FILE:-/var/lib/flchain-checkpoints/active-rounds/rounds.sqlite3}
+      # Protocol-v6 relay journals can contain reconstructed secrets and must
+      # not share the model-checkpoint file or volume.
+      FLCHAIN_THRESHOLD_UNMASK: ${FLCHAIN_THRESHOLD_UNMASK:-1}
+      FLCHAIN_UNMASK_RELAY_STATE_FILE: ${FLCHAIN_UNMASK_RELAY_STATE_FILE:-/var/lib/flchain/unmask-relay/relay-state.json}
       FLCHAIN_OPS_REPORT_PATH: /var/lib/flchain-ops/ops.json
       FLCHAIN_OPS_REPORT_INTERVAL_SECONDS: ${FLCHAIN_OPS_REPORT_INTERVAL_SECONDS:-5}
       HOME: /tmp/flchain
@@ -366,6 +378,7 @@ services:
     volumes:
       - ops-report-data:/var/lib/flchain-ops
       - checkpoint-data:/var/lib/flchain-checkpoints
+      - unmask-relay-data:/var/lib/flchain/unmask-relay
     ports:
       - "${FLCHAIN_AGGREGATOR_BIND_HOST:-127.0.0.1}:${FLCHAIN_AGGREGATOR_PORT:-8080}:8080"
     depends_on:
@@ -859,6 +872,7 @@ volumes:
   verifier-vote-data:
   ops-report-data:
   checkpoint-data:
+  unmask-relay-data:
   # Shared worker->verifier audit reveal mailbox (P2b). A filesystem is
   # only adequate because these containers share a host; a multi-machine
   # deployment needs the reveal on the DA layer with its hash on chain.
