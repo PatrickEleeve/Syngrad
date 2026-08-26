@@ -314,6 +314,10 @@ jobs:
           FLCHAIN_AGGREGATOR_TLS_KEY_HOST_PATH: ${{ github.workspace }}/README.md
           FLCHAIN_AGGREGATOR_CA_CERT_HOST_PATH: ${{ github.workspace }}/README.md
           FLCHAIN_PARAMS_HOST_PATH: ${{ github.workspace }}/README.md
+          FLCHAIN_THRESHOLD_UNMASK_STATE_DIR: /var/lib/flchain/threshold-unmask
+          FLCHAIN_RECEIPT_DIR: /var/lib/flchain/receipts
+          FLCHAIN_UNMASK_RELAY_STATE_FILE: /var/lib/flchain/unmask-relay/relay-state.json
+          FLCHAIN_AGGREGATOR_ROUND_STATE_FILE: /var/lib/flchain-checkpoints/active-rounds/rounds.sqlite3
         run: |
           docker compose \
             -f docker/docker-compose.yml \
