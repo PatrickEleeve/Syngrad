@@ -3025,6 +3025,118 @@ fn base_vote_deadlines_never_authorize_a_missing_or_empty_committee() {
 }
 
 #[test]
+fn audit_reveal_digest_is_worker_owned_frozen_and_idempotent() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        const WORKER: u64 = 19;
+        const TASK: u64 = 0;
+        let digest = [0xA5; 32];
+        assert!(FlPow::schedule_audit(TASK, &WORKER, 1, 0, 0, 1));
+        let key = crate::audit_key(TASK, &WORKER, 1, 0);
+
+        assert_noop!(
+            FlPow::commit_audit_reveal(
+                RuntimeOrigin::signed(WORKER + 1),
+                TASK,
+                WORKER,
+                1,
+                0,
+                digest,
+            ),
+            crate::Error::<Test>::WorkerMismatch
+        );
+        assert_noop!(
+            FlPow::commit_audit_reveal(
+                RuntimeOrigin::signed(WORKER),
+                TASK,
+                WORKER,
+                1,
+                0,
+                [0u8; 32],
+            ),
+            crate::Error::<Test>::InvalidAuditRevealDigest
+        );
+
+        // A pending request alone is not enough: the immutable replay
+        // context and a real committee must already be frozen.
+        assert_noop!(
+            FlPow::commit_audit_reveal(RuntimeOrigin::signed(WORKER), TASK, WORKER, 1, 0, digest,),
+            crate::Error::<Test>::AuditNotFound
+        );
+        crate::AuditBeacons::<Test>::insert(key, ([0x11; 32], 50));
+        crate::AuditPolicySnapshots::<Test>::insert(key, 0);
+        crate::AuditCommittees::<Test>::insert(key, BoundedVec::default());
+        crate::AuditVoteCommitDeadlines::<Test>::insert(key, 10);
+        crate::AuditVoteDeadlines::<Test>::insert(key, 20);
+        assert_noop!(
+            FlPow::commit_audit_reveal(RuntimeOrigin::signed(WORKER), TASK, WORKER, 1, 0, digest,),
+            crate::Error::<Test>::AuditNotFound
+        );
+        crate::AuditCommittees::<Test>::insert(
+            key,
+            BoundedVec::try_from(vec![90u64]).expect("one-member fixture fits"),
+        );
+        System::set_block_number(10);
+        assert_noop!(
+            FlPow::commit_audit_reveal(RuntimeOrigin::signed(WORKER), TASK, WORKER, 1, 0, digest,),
+            crate::Error::<Test>::AuditVoteClosed
+        );
+
+        System::set_block_number(9);
+        assert_ok!(FlPow::commit_audit_reveal(
+            RuntimeOrigin::signed(WORKER),
+            TASK,
+            WORKER,
+            1,
+            0,
+            digest,
+        ));
+        assert_eq!(FlPow::audit_reveal_digest(key), Some(digest));
+        let committed_events = || {
+            System::events()
+                .iter()
+                .filter(|record| {
+                    matches!(
+                        record.event,
+                        RuntimeEvent::FlPow(crate::Event::AuditRevealCommitted { .. })
+                    )
+                })
+                .count()
+        };
+        assert_eq!(committed_events(), 1);
+
+        // Finality reconciliation can safely replay the exact transaction
+        // even after the first-write window; replacement bytes can never
+        // race an already-reading committee.
+        System::set_block_number(21);
+        crate::AuditCommittees::<Test>::remove(key);
+        crate::AuditVoteCommitDeadlines::<Test>::remove(key);
+        crate::AuditVoteDeadlines::<Test>::remove(key);
+        assert_ok!(FlPow::commit_audit_reveal(
+            RuntimeOrigin::signed(WORKER),
+            TASK,
+            WORKER,
+            1,
+            0,
+            digest,
+        ));
+        assert_eq!(committed_events(), 1);
+        assert_noop!(
+            FlPow::commit_audit_reveal(
+                RuntimeOrigin::signed(WORKER),
+                TASK,
+                WORKER,
+                1,
+                0,
+                [0x5A; 32],
+            ),
+            crate::Error::<Test>::AuditRevealDigestConflict
+        );
+        assert_eq!(FlPow::audit_reveal_digest(key), Some(digest));
+    });
+}
+
+#[test]
 fn audit_policy_vote_domains_match_python_golden_vector() {
     let worker = sp_runtime::AccountId32::new([1u8; 32]);
     let voter = sp_runtime::AccountId32::new([2u8; 32]);
@@ -3069,6 +3181,14 @@ fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
         let key = crate::audit_key(0, &8u64, 1, 0);
         crate::AuditBeacons::<Test>::insert(key, ([0x32; 32], 50));
         assert!(FlPow::draw_audit_committee(0, &8u64, 1, 0));
+        assert_ok!(FlPow::commit_audit_reveal(
+            RuntimeOrigin::signed(8),
+            0,
+            8,
+            1,
+            0,
+            [0x81; 32],
+        ));
 
         // One member commits and never reveals; nobody else votes.
         let nonce = [5u8; 32];
@@ -3109,6 +3229,7 @@ fn a_short_quorum_closes_inconclusive_and_slashes_non_revealers() {
         assert!(FlPow::audit_vote_reveals(key).is_empty());
         assert!(FlPow::audit_vote_commit_deadline(key).is_none());
         assert!(FlPow::audit_vote_deadline(key).is_none());
+        assert!(FlPow::audit_reveal_digest(key).is_none());
         assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, 8), 0);
         assert!(!FlPow::has_unresolved_audit_work(1, &8));
         assert!(FlPow::audit_results(0).is_empty());
@@ -3135,6 +3256,14 @@ fn a_base_quorum_is_provisional_until_call_15_finalizes_it() {
         assert!(FlPow::draw_audit_committee(0, &WORKER, 1, 0));
         let committee = FlPow::audit_committee_members(key).expect("base committee");
         assert_eq!(committee.len(), 3);
+        assert_ok!(FlPow::commit_audit_reveal(
+            RuntimeOrigin::signed(WORKER),
+            0,
+            WORKER,
+            1,
+            0,
+            [0x47; 32],
+        ));
 
         let votes: Vec<(u64, u16, [u8; 32])> = committee
             .iter()
@@ -3184,6 +3313,7 @@ fn a_base_quorum_is_provisional_until_call_15_finalizes_it() {
         assert_eq!(FlPow::unresolved_audits_by_epoch_worker(1, WORKER), 1);
         assert!(FlPow::audit_results(0).is_empty());
         assert_eq!(FlPow::settled_audit_score(key), Some(8_500));
+        assert_eq!(FlPow::audit_reveal_digest(key), Some([0x47; 32]));
         assert_eq!(
             FlPow::settled_audit_committee(key).expect("retained full committee"),
             committee
@@ -3230,6 +3360,7 @@ fn a_base_quorum_is_provisional_until_call_15_finalizes_it() {
         assert_eq!(FlPow::audit_results(0).len(), 1);
         assert!(FlPow::audit_results(0)[0].passed);
         assert_eq!(FlPow::audit_results(0)[0].audit_score_bps, 8_500);
+        assert!(FlPow::audit_reveal_digest(key).is_none());
     });
 }
 
@@ -3930,6 +4061,8 @@ fn an_overturned_verdict_slashes_the_majority_that_backed_it_but_not_dissenters(
             true,
             &[(wrong, true), (also_wrong, true), (dissenter, false)],
         );
+        let key = crate::audit_key(0, &WORKER, 1, 0);
+        crate::AuditRevealDigests::<Test>::insert(key, [0x93; 32]);
         assert!(FlPow::has_unresolved_task_work(0));
 
         assert_ok!(FlPow::challenge_audit_verdict(
@@ -3941,9 +4074,9 @@ fn an_overturned_verdict_slashes_the_majority_that_backed_it_but_not_dissenters(
         ));
         assert_eq!(FlPow::open_audit_challenges(0).len(), 1);
         assert!(FlPow::has_unresolved_task_work(0));
+        assert_eq!(FlPow::audit_reveal_digest(key), Some([0x93; 32]));
 
         // The challenge committee reaches the OPPOSITE verdict.
-        let key = crate::audit_key(0, &WORKER, 1, 0);
         let challenge = crate::challenge_key(&key);
         let committee = FlPow::audit_committee_members(challenge).expect("committee drawn");
         assert!(
@@ -3982,6 +4115,7 @@ fn an_overturned_verdict_slashes_the_majority_that_backed_it_but_not_dissenters(
         assert!(FlPow::open_audit_challenges(0).is_empty());
         assert!(FlPow::audit_beacon(key).is_none());
         assert!(FlPow::audit_policy_snapshot(key).is_none());
+        assert!(FlPow::audit_reveal_digest(key).is_none());
         assert!(FlPow::pending_audits(0).is_empty());
         assert!(!FlPow::has_unresolved_task_work(0));
         assert_eq!(FlPow::audit_results(0).len(), 1);

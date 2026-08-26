@@ -120,9 +120,9 @@ account nonce.
 Addresses are whatever the *other* machines can reach — private IPs, VPN
 addresses, or DNS names.
 
-> **Devnet-only PoTT bridge; not a production design.** Docker networking does
-> not supply reveal availability. The
-> default `audit-reveal-data` volume is local to one host, so it supports only
+> **Devnet-only local PoTT bridge; not a production design.** Docker networking
+> does not supply reveal availability. The default `audit-reveal-data` volume
+> is local to one host, so it supports only
 > that host's co-located worker/verifier pair. Before enabling PoTT across
 > machines in this private devnet, mount the same encrypted, access-controlled POSIX filesystem
 > (for example a private NFS/EFS mount) at an absolute path on every worker and
@@ -130,11 +130,10 @@ addresses, or DNS names.
 > every private `.env`. A Docker named volume with the same name on multiple
 > machines is still multiple unrelated volumes. Protect the shared mount in
 > transit and at rest because reveal bundles contain raw batches and optimizer
-> state. The v2 envelope authenticates its worker writer, but this POSIX bridge
-> does not prove remote availability or enforce protocol-level role ACLs. It
-> must not be promoted to production: real multi-host launch is blocked on an
-> authenticated, confidential remote DA with per-worker write ACLs and verifier
-> read ACLs. If a
+> state. This POSIX bridge does not prove remote availability or enforce
+> protocol-level role ACLs. It must not be promoted to production: protocol 5
+> provides a chain-anchored S3-compatible store, which must be configured with
+> separate writer/reader/janitor credentials and reviewed bucket/KMS policy. If a
 > selected verifier cannot read a remote reveal, the result is
 > `INCONCLUSIVE` and the verifier abstains; infrastructure absence must never
 > be reported as worker `FAIL`.
@@ -440,11 +439,37 @@ does not add this overlay. In both cases, provision real Aura/GRANDPA session
 keys in the persistent node keystore—never restore `--alice` to make startup
 convenient.
 
-These overlays make a trusted one-host stack fail closed; they do not supply a
-production multi-host audit-reveal transport. The local POSIX mailbox is
-admitted only with `FLCHAIN_SINGLE_HOST_REHEARSAL=1`. A real multi-host release
-remains blocked on authenticated and confidential remote reveal DA with
-per-worker write ACLs, verifier read ACLs and terminal cleanup supervision.
+These overlays make a trusted one-host stack fail closed; they do not by
+themselves configure production audit-reveal storage. A multi-host deployment
+must set `FLCHAIN_AUDIT_REVEAL_STORE=s3` for worker, verifier and audit cleanup
+processes, supply role-separated credentials, and pin the expected bucket
+owner, region, customer-managed KMS key ARN and minimum retention. Run the
+read-only `scripts/check_audit_reveal_s3.py` preflight against the provisioned
+bucket/KMS policy. The code derives its namespace from the connected chain
+genesis and rejects a conflicting configured genesis. Local
+POSIX is admitted only with `FLCHAIN_AUDIT_REVEAL_STORE=local` and
+`FLCHAIN_SINGLE_HOST_REHEARSAL=1`. Production acceptance still requires
+reviewed IAM/bucket/KMS retention controls and multi-host failure testing; the
+implemented transport does not make an absent object attributable to a worker.
+
+For the reference AWS layout, deploy
+`scripts/audit-reveal-s3-cloudformation.json` exactly once per chain and region
+in the target account. Pass the actual IAM role names as `ReaderRoleName` and
+`JanitorRoleName`; the stack attaches their policies, rejects equal role names
+and exports the bucket, owner, KMS key, genesis and prefix. Then deploy a
+uniquely named
+`scripts/audit-reveal-s3-writer-cloudformation.json` stack once per worker.
+Its only parameters are `BaseStackName`, `WriterRoleName` (not
+`WorkerRoleName`) and that worker's domain-separated `WorkerPrefix`. The
+writer stack imports the base bucket, owner, KMS key, genesis and audit-reveal
+prefix and scopes that role to one worker prefix. `WriterRoleName` must not be
+the reader role, janitor role or any other worker's role. CloudFormation cannot
+compare names across independently deployed stacks, so deployment acceptance
+must inspect actual managed-policy attachments and reject role reuse.
+CloudFormation exports are account- and region-local, so these reference
+templates support only same-account, same-region roles. A cross-account layout
+requires a separately reviewed KMS key policy and template design; it is not
+supported by changing only a role ARN.
 
 The digest alone is not a production environment. The private env must also
 enable both PoTT paths, pin matching worker/verifier model and batch settings,
@@ -539,21 +564,29 @@ provide failover (leader rotates on timeout/challenge). Per aggregator host:
 | `AGGREGATOR_URL` / `LEADER_AGGREGATOR_URL` | worker / leader | TLS endpoint (base-stack service DNS is `aggregator:8080`) |
 | `AGGREGATOR_AUTH_TOKEN` | aggregator + worker + leader | private data-plane credential; production validation requires at least 32 characters |
 | `FLCHAIN_OBJECT_STORE=s3`, `FLCHAIN_S3_BUCKET`, `FLCHAIN_S3_ENDPOINT`, `FLCHAIN_S3_REGION`, `FLCHAIN_S3_PREFIX`, `FLCHAIN_S3_LABEL` | aggregator + leader | production checkpoint/round DA configuration; the leader fails closed without S3 |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | aggregator + leader | object-store credentials supplied only by the secret manager/environment |
-| `VERIFIER_DA_URL` or `VERIFIER_DA_DIR` | verifier | independently operated aggregate-checkpoint DA replica; absence makes production validation fail, but this does not implement remote PoTT reveal DA |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | aggregator + leader + audit-reveal writer/reader/janitor | role-specific object-store credentials supplied only by the secret manager/environment; never share one principal across reveal roles |
+| `VERIFIER_DA_URL` or `VERIFIER_DA_DIR` | verifier | independently operated aggregate-checkpoint DA replica; absence makes production validation fail. This is separate from `FLCHAIN_AUDIT_REVEAL_STORE`, which carries protocol-5 PoTT reveals |
 | `FLCHAIN_DP_STATE_FILE`, `FLCHAIN_VRF_SEED_FILE` | worker | durable private accountant and immutable VRF-key state |
 | `FLCHAIN_PREPARED_PAYLOAD_DIR` | worker | private fsync-backed protocol-4 masked-payload store; required in production (defaults beside `FLCHAIN_DP_STATE_FILE` when omitted). It must survive worker restarts and must not be shared with other roles |
 | `FLCHAIN_AUDIT_REVEAL_STATE_FILE` | worker | optional explicit path for private pre-selection reveal plus write-ahead submission state; defaults to `audit-reveal-state/pending.json` beside `FLCHAIN_DP_STATE_FILE`. Production requires this derived or explicit durable path; directory/file are enforced as 0700/0600. Never delete it to clear `round_submission_recovery_parked` |
+| `FLCHAIN_PREPARED_AUDIT_REVEAL_DIR` | worker | private fsync-backed store for the one exact signed protocol-5 envelope committed by call 19; defaults to a durable location beside the audit-reveal state. Never share it with verifier or janitor roles |
 | `FLCHAIN_AUDIT_VOTE_STATE` | verifier | mandatory production nonce/commit journal on the verifier-only `verifier-vote-data` volume (not the shared ops volume); directory/file are 0700/0600, corruption fails startup, and duplicate recovery verifies exact on-chain commitment bytes before reveal |
-| `FLCHAIN_DP_AUDIT_REVEAL_DIR` | worker + verifier + operator | selected-reveal mailbox path; POSIX form is single-host rehearsal only |
-| `OPERATOR_AUDIT_CLEANUP_STATE` | operator | durable bounded cleanup queue and call-18 retry watermark; retain reveals through the challenge window, use call 15 for unchallenged finalization/pruning and call 12 for challenge adjudication |
+| `FLCHAIN_AUDIT_REVEAL_STORE=local\|s3` | worker + verifier + audit operator | explicit reveal backend; production multi-host uses `s3`, while `local` requires the single-host acknowledgement |
+| `FLCHAIN_AUDIT_REVEAL_ROLE=writer\|reader\|janitor` | reveal-store clients | explicit S3 role when not supplied by the role-specific process; IAM must independently restrict each principal to its operation |
+| `FLCHAIN_AUDIT_REVEAL_GENESIS_HASH` | reveal-store clients | optional 32-byte hex cross-check; the namespace always comes from block 0 of the connected chain and a mismatch fails startup |
+| `FLCHAIN_AUDIT_REVEAL_S3_BUCKET`, `FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER`, `FLCHAIN_AUDIT_REVEAL_S3_REGION` | reveal-store clients | mandatory bucket identity and explicit region; expected owner must be the 12-digit account id to prevent cross-account bucket confusion |
+| `FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID` | reveal-store clients | mandatory customer-managed KMS key ARN in the same account/region; the exact key is required on put/head/get responses and its policy must be scoped to reveal roles |
+| `FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS` | production gate + S3 preflight | mandatory canonical integer in `1..3650`; bucket lifecycle/object-lock policy must retain challenge evidence for at least this target |
+| `FLCHAIN_AUDIT_REVEAL_S3_PREFIX`, `FLCHAIN_AUDIT_REVEAL_S3_ENDPOINT`, `FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE` | reveal-store clients | optional safe object prefix; a custom endpoint must be an HTTPS origin and requires an explicit absolute CA-bundle path. This is necessary but not production equivalence: independently accept its conditional-write/current-version behavior and `s3:if-none-match` / `s3:ObjectCreationOperation`-equivalent policy keys. Static, fake-S3 or MinIO tests and the current production gate do not certify those semantics |
+| `FLCHAIN_DP_AUDIT_REVEAL_DIR`, `FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH` | local rehearsal worker + verifier + operator | local selected-reveal path and signature gate; the POSIX backend is not a production multi-host bridge |
+| `OPERATOR_AUDIT_CLEANUP_STATE` | operator | durable bounded cleanup queue and call-18 retry watermark; retain reveals through the challenge window, use call 15 for unchallenged finalization/pruning and call 12 for challenge adjudication. The reference janitor has only `s3:GetObject` plus `s3:DeleteObjectVersion`; it never creates delete markers and retries version deletion after COMPLIANCE retention |
 | `AUDIT_COMMITTEE_RETRY_BLOCKS` | operator | minimum durable block interval between call-18 attempts for the same missing committee (default 50); provisional/challenged audits are never retried |
 | `OPERATOR_SETTLE_BATCHES_PER_TICK` | operator | fee-paying reward-settlement calls allowed before yielding back to audit close/retry work (default 2); task epochs with known unresolved audits submit none |
 | `OPERATOR_START_EPOCH` | operator recovery only | optional manual settlement frontier override; normally omit it because restart recovery reads `Rewards.TaskSettledEpochs` and resumes from the newest contiguous task marker |
 | `FLCHAIN_POTT=1` / `VERIFIER_POTT=1` | worker / verifier | enables transcript publication/re-execution; production uses chain policy, never a local epsilon override |
 | `WORKER_MODEL`, `VERIFIER_EVAL_MODEL`, `LOCAL_STEPS`, `BATCH_SIZE`, `VERIFIER_EVAL_BATCH_SIZE`, `MAX_GRADIENT_NORM` | worker + verifier | values must exactly match the eligible calibration manifest |
 | `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS` | worker + verifier | all `1` for the admitted CPU profile; extra numerical env keys must exactly match the manifest |
-| `FLCHAIN_SINGLE_HOST_REHEARSAL=1` | trusted one-host rehearsal only | explicit acknowledgement required while the implementation uses shared POSIX reveals; forbidden as evidence of multi-host readiness |
+| `FLCHAIN_SINGLE_HOST_REHEARSAL=1` | trusted one-host rehearsal only | explicit acknowledgement required to use local POSIX reveals in production mode; forbidden as evidence of multi-host readiness |
 | `COMPOSE_PROFILES` | Compose + preflight | exact enabled roles; an explicitly empty value is node-only |
 | `FAUCET_SIGNER_URI` | faucet | funded faucet account (falls back to `CHAIN_SIGNER_URI`) |
 | `FAUCET_AMOUNT_PLANCKS`, `FAUCET_COOLDOWN_SECONDS`, `FAUCET_GLOBAL_LIMIT`, `FAUCET_GLOBAL_WINDOW_SECONDS`, `FAUCET_STATE_PATH` | faucet | dispense amount + rate limits + persistence |
@@ -714,6 +747,17 @@ only exact bytes that can complete that round. On a mixed deployment or an
 existing chain that reads the new additive policy key as false, pause and
 reset/rollback; do not weaken the gate to regain liveness. See ADR 0036.
 
+Runtime spec 36 / FL protocol 5 is the next coordinated audit boundary.
+`AuditRevealDigests` and call 19 are additive and do not change historical
+stored SCALE values, but no migration can reconstruct the exact signed v3
+envelope or remote object for an already open protocol-4 audit. Drain or
+explicitly abandon pending base/challenge work and retained reveal objects,
+then reset the testnet and deploy runtime, workers, verifiers, audit operator
+and janitor together. Preserve both the worker's private reveal state and
+`FLCHAIN_PREPARED_AUDIT_REVEAL_DIR` across ordinary restarts. Do not mix v4/v5
+readers in one live audit or publish bytes before their call-19 digest is
+visible at a GRANDPA-finalized head. See ADR 0037.
+
 ## 8. Emergency pause & rollback
 
 The aggregation pallet ships a governance kill-switch for the round cadence
@@ -732,10 +776,11 @@ incident response or runtime rollback: pause, let the chain quiesce, enact the
 WASM swap (`system.setCode` / `authorizeUpgrade`), confirm the head advances on
 the target `spec_version`, then unpause. This generic drain procedure does not
 make every version pair rollback-compatible. In particular, spec 34 / FL
-protocol 3 and spec 35 / FL protocol 4 require testnet resets and coordinated
-sidecar restarts; no mixed spec-33/spec-34 reward deployment, v3/v4 live round,
-35→34 data-plane rollback, or 34→33 reward rollback is supplied. The
-boundaries are documented in `docs/COMPAT.md` and ADRs 0034–0036. Before
+protocol 3, spec 35 / FL protocol 4 and spec 36 / FL protocol 5 require testnet
+resets and coordinated sidecar restarts; no mixed spec-33/spec-34 reward
+deployment, v3/v4 live round, v4/v5 live audit, 36→35 audit rollback, 35→34
+data-plane rollback, or 34→33 reward rollback is supplied. The boundaries are
+documented in `docs/COMPAT.md` and ADRs 0034–0037. Before
 mainnet, move Root behind a multisig+timelock
 with `set_paused` on a fast emergency track (see `docs/RELEASE.md` → "Emergency
 governance").

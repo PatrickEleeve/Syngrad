@@ -3,16 +3,14 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 35 and
-`FL_PROTOCOL_VERSION` 4. Spec 35 requires every newly admitted production
-V2.1 commitment and off-chain chunk receipt to bind the exact ordered masked
-payload root. The public-testnet genesis JSON also consistently spells nested
-`AuditExecutionPolicyData` members in camelCase, matching the FRAME genesis
-surface and `scripts/check_prod_spec.py`. That earlier JSON/chain-spec repair
-did not change the then-current spec-34 SCALE/storage interface. Ordinary
-pull-request CI builds the real runtime WASM, emits the built-in
-public-testnet raw spec, and runs the production-spec validator; this gate no
-longer waits for the nightly smoke.
+The current interface boundary is runtime `spec_version` 36 and
+`FL_PROTOCOL_VERSION` 5. Spec 36 makes the exact protocol-5 remote audit-reveal
+envelope chain-addressable: the worker commits its SHA-256 digest while the
+base committee's commit window is live, and every verifier reconstructs the
+immutable reveal context from one explicitly pinned GRANDPA-finalized state
+before fetching or replaying those bytes. Spec 35's required masked-payload
+root remains part of that context and remains enforced for newly admitted
+production V2.1 commitments.
 
 Off-chain fleet-calibration artifacts use bundle schema 2 and
 report/candidate/manifest schema 1 (`scripts/calibrate_audit_epsilon.py`, ADR
@@ -20,15 +18,70 @@ report/candidate/manifest schema 1 (`scripts/calibrate_audit_epsilon.py`, ADR
 interface. The public-testnet chain-spec builder accepts an optional
 `FLCHAIN_AUDIT_POLICY_PATH` at genesis construction time; wrapped candidates
 must be production-eligible and their five existing
-`AuditExecutionPolicyData` fields are validated before insertion. The later
-authenticated audit-reveal lifecycle is a separate protocol change recorded
-under spec 33 and ADR 0034 below.
+`AuditExecutionPolicyData` fields are validated before insertion. The earlier
+authenticated local audit-reveal lifecycle is recorded under spec 33 and ADR
+0034 below; protocol 5 replaces its production transport boundary without
+weakening bounded parsing, disclosure accounting or three-state verdicts.
 The generated capability inventory adds `audited_steps_per_round`, sourced
 from the exported runtime constant; consumers should regenerate rather than
 copying that value into another manifest.
 
-- Runtime `spec_version`: **35** (`chain/runtime/src/lib.rs`).
-  `FL_PROTOCOL_VERSION` is **4**. FlPow appends the genesis-backed
+- Runtime `spec_version`: **36** (`chain/runtime/src/lib.rs`).
+  `FL_PROTOCOL_VERSION` is **5**. FlPow appends
+  `AuditRevealDigests: audit_key -> [u8; 32]`, event
+  `AuditRevealCommitted`, errors `InvalidAuditRevealDigest` and
+  `AuditRevealDigestConflict`, and signed call 19
+  `commit_audit_reveal(task_id, worker, epoch, shard_index, reveal_digest)`.
+  Only the audited worker may write. The digest must be non-zero, the pending
+  audit, frozen beacon/policy snapshot and non-empty base committee must exist,
+  and a first write must land before `AuditVoteCommitDeadlines`. Once present,
+  the identical digest is an idempotent reconciliation before re-checking the
+  first-write committee/deadline conditions, while a different digest is
+  always rejected. Terminal audit or
+  challenge cleanup removes the digest with the other reveal bindings.
+
+  Protocol 5 signs the finite `flchain-dp-audit-reveal-v3` envelope under
+  `FLCHAIN-AUDIT-REVEAL-ENVELOPE-V2`. Its canonical context binds the chain
+  genesis hash, raw worker `AccountId32`, audit key, task/epoch/shard,
+  stored delayed beacon and `num_leaves`, derived selected step indices,
+  audit-policy id and the policy's exact integer fields
+  (`epsilon_quantized`, `epsilon_scale`, minimum re-executed steps, runtime
+  fingerprint and calibration-manifest hash), plus `update_root`,
+  `masked_payload_hash`, `transcript_root`, `training_commitment` and optional
+  vector `payload_root`. `SHA256(exact signed envelope bytes)` is stored in
+  `AuditRevealDigests`; a verifier or retry may not substitute a differently
+  encoded object with the same apparent JSON meaning.
+
+  The Python chain client obtains the finalized head once and pins every
+  storage and constant read used by `AuditRevealContext` to that exact block
+  hash. Missing state returns no context; malformed, contradictory or
+  unverifiable state raises a typed context error. Neither outcome is PASS.
+  The S3-compatible production store namespaces objects by the connected
+  chain's genesis hash and an opaque domain-separated worker prefix, and uses
+  conditional create, expected-owner checks, TLS verification, exact SSE-KMS
+  key checks, bounded reads and independent checksum/digest verification.
+  IAM/KMS/S3 availability remains a deployment trust boundary: unavailable or
+  invalid bytes make the verifier abstain and cannot by themselves prove
+  worker fault.
+
+  Python `MIN_SUPPORTED_SPEC_VERSION` is 36. New deployments must configure
+  the protocol-5 runtime, worker, verifier/operator processes and remote reveal
+  store as one coordinated cutover. Local POSIX storage remains available only
+  for an explicitly acknowledged single-host rehearsal.
+
+  **Spec-36 reset/rollout rule:** `AuditRevealDigests` is an additive storage
+  prefix and call 19 occupies a new index; no historical stored value changes
+  SCALE layout, so there is no value migration. Nevertheless no migration can
+  invent a protocol-5 digest or canonical remote object for an audit already
+  in progress. Stop admission and drain or explicitly abandon pending audits,
+  base/challenge votes and retained reveal objects, then reset the testnet and
+  deploy all protocol-5 components together. Protocol-4 and protocol-5
+  workers/verifiers must not overlap a live audit. A separately reviewed live
+  migration would have to prove all pending reveal bindings and object
+  retention; none is supplied here. See ADR 0037.
+
+- Runtime `spec_version` **35** / `FL_PROTOCOL_VERSION` **4** (historical
+  boundary). FlPow appends the genesis-backed
   `RequirePayloadRoot` storage flag; production and public-testnet genesis set
   it true, while dev/local explicitly set it false for historical fixtures.
   When enabled, V2.1 `vector_meta.payload_root` must be present and non-zero;
@@ -74,7 +127,8 @@ copying that value into another manifest.
   Rust and Python lock the V3 golden digest
   `b6bb003b0ee80ff389e1a836cc5a3e60cdd4612c4d871f86aec5590ef8addc8f`.
 
-  Python `MIN_SUPPORTED_SPEC_VERSION` is 35. Protobuf descriptors, domain
+  At this historical boundary Python `MIN_SUPPORTED_SPEC_VERSION` was 35.
+  Protobuf descriptors, domain
   inventory, production `RequirePayloadRoot`, runtime/protocol versions and
   the Python floor are generated/checked by the capability manifest.
 
@@ -710,10 +764,11 @@ reimplementations must match byte-for-byte.
 | 12 | `close_audit_challenge(task, worker, epoch, shard)` | any signed after the challenge-vote deadline; a determinate result uniquely finalizes the second verdict; the first inconclusive attempt retains evidence for one rotated retry, while the second uniquely finalizes the stored base verdict without slashing its challenger |
 | 13 | `set_audit_execution_policy(policy)` | Root; stores an immutable validated execution policy |
 | 14 | `assign_task_audit_policy(task, policy_id)` | Root or task creator while the task is `Pending` |
-| 15 | `prune_settled_audit_votes(task, worker, epoch, shard)` | **new in spec 33** — any signed after the fraud-challenge deadline and only when no challenge is open; uniquely finalizes the provisional base verdict (including the Rewards observer), then removes `SettledAuditVotes`, `SettledAuditScores`, `SettledAuditCommittees`, `AuditChallengeAttempts`, `AuditBeacons` and `AuditPolicySnapshots` so chain state does not grow without bound |
+| 15 | `prune_settled_audit_votes(task, worker, epoch, shard)` | **new in spec 33** — any signed after the fraud-challenge deadline and only when no challenge is open; uniquely finalizes the provisional base verdict (including the Rewards observer), then removes `SettledAuditVotes`, `SettledAuditScores`, `SettledAuditCommittees`, `AuditChallengeAttempts`, `AuditBeacons`, `AuditPolicySnapshots` and the protocol-5 `AuditRevealDigests` entry so chain state does not grow without bound |
 | 16 | `commit_audit_challenge_vote(task, worker, epoch, shard, commitment)` | **new in spec 33** — sampled second-opinion member before its commit deadline; commits under `challenge_key(base_audit_key)` so challenge votes cannot enter the settled base verdict |
 | 17 | `reveal_audit_challenge_vote(task, worker, epoch, shard, passed, score_bps, evidence_hash, nonce)` | **new in spec 33** — matching challenge-domain commitment, accepted only during its disjoint reveal phase; uses the retained base policy snapshot |
 | 18 | `retry_audit_committee(task, worker, epoch, shard)` | **new in spec 33** — any signed account, for the exact pending audit after its beacon/policy snapshot exists and only before any committee/deadline/provisional verdict/challenge exists; sampling reuses the frozen audit beacon, an unavailable draw leaves the audit pending without worker failure, and success opens the normal commit/reveal window |
+| 19 | `commit_audit_reveal(task, worker, epoch, shard, reveal_digest)` | **new in spec 36 / FL protocol 5** — signed audited worker only; first write requires a non-zero SHA-256 digest, the exact pending audit, frozen beacon/policy, a non-empty base committee and a live commit phase. An identical digest retry is idempotent even after committee/deadline cleanup while the audit remains pending; any differing digest is permanently rejected. The digest remains through a provisional verdict and challenge attempts and is removed only at terminal resolution |
 
 ### Rewards (index 7)
 | idx | call | origin |

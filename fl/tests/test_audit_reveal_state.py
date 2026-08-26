@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -15,13 +16,17 @@ from flchain_fl.audit_reveal_state import (
     DISCLOSURE_CHARGED_FIELD,
     DISCLOSURE_RECORDS_FIELD,
     OPENING_PUBLISHED_FIELD,
+    PREPARED_ENVELOPE_DIGEST_FIELD,
+    STATE_SCHEMA,
     SUBMISSION_CONFIRMED,
     SUBMISSION_PREPARED,
     SUBMISSION_STATE_FIELD,
     SUBMISSION_SUBMITTING,
     PendingAuditRevealState,
     PendingAuditRevealStateError,
+    PreparedAuditRevealEnvelopeStore,
 )
+from flchain_fl.audit_reveal_v5 import decode_audit_reveal_envelope_v5
 from flchain_fl.audit_transport import AuditRevealStore
 from flchain_fl.chain_client import AuditPruneSnapshot
 from flchain_fl.dp import RDPAccountant
@@ -87,6 +92,23 @@ def _material_only(reveal):
     }
 
 
+def _pending_reveal_material():
+    return {
+        "dp_noise_seed": b"n" * 32,
+        "dp_sigma": 1.25,
+        "local_entropy": b"e" * 32,
+        "chain_beacon": b"b" * 32,
+        "beacon_block": 19,
+        "dp_vrf_pre_output": b"v" * 32,
+        "dp_vrf_proof": b"p" * 64,
+        "claimed_privatized_norm": 1.5,
+        "reexecuted_clipped_norm": 1.0,
+        "max_gradient_norm": 2.0,
+        SUBMISSION_STATE_FIELD: SUBMISSION_PREPARED,
+        OPENING_PUBLISHED_FIELD: False,
+    }
+
+
 def _selected_disclosure_worker(monkeypatch, tmp_path):
     monkeypatch.setenv("FLCHAIN_DP_STATE_FILE", str(tmp_path / "dp" / "state.json"))
     chain = InMemoryChainClient()
@@ -108,6 +130,151 @@ def _selected_disclosure_worker(monkeypatch, tmp_path):
     }
     worker._pott_audit_reveal = lambda _epoch, _shard: transcript
     return worker, chain, config, key, transcript
+
+
+class _V5RevealChain(InMemoryChainClient):
+    def __init__(self, *, finalize_commit_immediately: bool):
+        super().__init__()
+        self.finalize_commit_immediately = finalize_commit_immediately
+        self.committed_digest = None
+        self.finalized_digest = None
+        self.sign_calls = 0
+
+    def _context(self):
+        return SimpleNamespace(
+            protocol_version=5,
+            finalized_block_hash="0x" + "44" * 32,
+            genesis_hash=self.get_genesis_hash(),
+            worker_account=b"w" * 32,
+            audit_key=b"a" * 32,
+            beacon=b"b" * 32,
+            num_leaves=50,
+            selected_steps=(1, 7, 21),
+            audit_policy_id=0,
+            audit_policy={
+                "policy_id": 0,
+                "epsilon": 8.0,
+                "epsilon_quantized": 8_000_000,
+                "epsilon_scale": 6,
+                "min_reexecuted_steps": 3,
+                "model_runtime_fingerprint": b"m" * 32,
+                "calibration_manifest_hash": b"c" * 32,
+            },
+            update_root=b"u" * 32,
+            masked_payload_hash=b"h" * 32,
+            transcript_root=b"t" * 32,
+            training_commitment=b"r" * 32,
+            payload_root=b"p" * 32,
+            reveal_digest=self.finalized_digest,
+        )
+
+    def get_audit_reveal_context(self, task_id, worker, epoch, shard_index):
+        assert (task_id, worker, epoch, shard_index) == (1, "worker-1", 1, 0)
+        return self._context()
+
+    def commit_audit_reveal_digest(
+        self, task_id, worker, epoch, shard_index, reveal_digest
+    ):
+        assert (task_id, worker, epoch, shard_index) == (1, "worker-1", 1, 0)
+        digest = bytes(reveal_digest)
+        if self.committed_digest not in {None, digest}:
+            raise ValueError("AuditRevealDigestConflict")
+        self.committed_digest = digest
+        if self.finalize_commit_immediately:
+            self.finalized_digest = digest
+        return "0xcommit"
+
+    def sign_audit_reveal(self, message):
+        self.sign_calls += 1
+        salt = self.sign_calls.to_bytes(8, "big")
+        return salt + hashlib.sha512(salt + bytes(message)).digest()[:56]
+
+    @staticmethod
+    def verify_audit_reveal_signature(_worker, message, signature):
+        raw = bytes(signature)
+        if len(raw) != 64:
+            return False
+        salt = raw[:8]
+        return raw[8:] == hashlib.sha512(salt + bytes(message)).digest()[:56]
+
+
+def _selected_v5_worker(monkeypatch, tmp_path, *, finalize_commit_immediately):
+    chain = _V5RevealChain(
+        finalize_commit_immediately=finalize_commit_immediately
+    )
+    worker, state = _worker_with_state(monkeypatch, tmp_path, chain)
+    worker.process_round(
+        gradient_norm=1.2,
+        shard_index=0,
+        num_samples=32,
+        epoch=1,
+    )
+    chain.pending_audits[1] = [
+        {"worker": "worker-1", "epoch": 1, "shard_index": 0}
+    ]
+    return worker, chain, state
+
+
+def test_v5_worker_persists_commits_and_publishes_one_exact_envelope(
+    monkeypatch, tmp_path
+):
+    worker, chain, _state = _selected_v5_worker(
+        monkeypatch, tmp_path, finalize_commit_immediately=True
+    )
+    key = ("worker-1", 1, 1, 0)
+    mailbox = AuditRevealStore(tmp_path / "v5-mailbox")
+
+    assert worker.publish_selected_audit_reveals(mailbox) == 1
+    digest = worker.audit_reveals[key][PREPARED_ENVELOPE_DIGEST_FIELD]
+    assert chain.committed_digest == digest == chain.finalized_digest
+    assert chain.sign_calls == 1
+    encoded = mailbox.peek_encoded(*key)
+    assert encoded is not None and hashlib.sha256(encoded).digest() == digest
+    assert decode_audit_reveal_envelope_v5(
+        encoded,
+        *key,
+        context=chain._context(),
+        expected_digest=digest,
+        verifier=chain.verify_audit_reveal_signature,
+    ).dp_noise_seed == worker.audit_reveals[key]["dp_noise_seed"]
+
+
+def test_v5_worker_restarts_after_commit_before_finality_without_resigning(
+    monkeypatch, tmp_path
+):
+    worker, chain, _state = _selected_v5_worker(
+        monkeypatch, tmp_path, finalize_commit_immediately=False
+    )
+    key = ("worker-1", 1, 1, 0)
+    mailbox = AuditRevealStore(tmp_path / "v5-lag-mailbox")
+
+    assert worker.publish_selected_audit_reveals(mailbox) == 0
+    digest = worker.audit_reveals[key][PREPARED_ENVELOPE_DIGEST_FIELD]
+    assert chain.committed_digest == digest
+    assert chain.finalized_digest is None
+    assert mailbox.peek_encoded(*key) is None
+    assert chain.sign_calls == 1
+
+    restarted = FLWorker(worker.config, chain)
+    chain.finalized_digest = digest
+    assert restarted.publish_selected_audit_reveals(mailbox) == 1
+    assert chain.sign_calls == 1, "restart must load exact bytes, never re-sign"
+    assert hashlib.sha256(mailbox.peek_encoded(*key)).digest() == digest
+
+
+def test_v5_worker_refuses_conflicting_finalized_digest(monkeypatch, tmp_path):
+    worker, chain, _state = _selected_v5_worker(
+        monkeypatch, tmp_path, finalize_commit_immediately=False
+    )
+    key = ("worker-1", 1, 1, 0)
+    mailbox = AuditRevealStore(tmp_path / "v5-conflict-mailbox")
+    assert worker.publish_selected_audit_reveals(mailbox) == 0
+    assert PREPARED_ENVELOPE_DIGEST_FIELD in worker.audit_reveals[key]
+
+    chain.finalized_digest = b"x" * 32
+    with pytest.raises(RuntimeError, match="conflicts with private prepared"):
+        worker.publish_selected_audit_reveals(mailbox)
+    assert mailbox.peek_encoded(*key) is None
 
 
 def test_recovery_query_uses_backend_audit_identity_not_friendly_worker_id():
@@ -749,3 +916,181 @@ def test_pending_reveal_state_rejects_corruption_and_unsafe_permissions(tmp_path
         directory.chmod(0o755)
         with pytest.raises(PendingAuditRevealStateError, match="owner-only"):
             PendingAuditRevealState(state_path)
+
+
+def test_pending_reveal_state_roundtrips_prepared_envelope_digest(tmp_path):
+    state_path = tmp_path / "private" / "pending.json"
+    state = PendingAuditRevealState(state_path)
+    key = ("worker/with unsafe path text", 7, 9, 2)
+    digest = hashlib.sha256(b"exact signed envelope").digest()
+    reveal = {
+        **_pending_reveal_material(),
+        PREPARED_ENVELOPE_DIGEST_FIELD: digest,
+    }
+
+    state.save({key: reveal})
+
+    assert state.load()[key][PREPARED_ENVELOPE_DIGEST_FIELD] == digest
+    encoded = json.loads(state_path.read_text(encoding="utf-8"))
+    assert encoded["schema"] == STATE_SCHEMA
+    assert (
+        encoded["entries"][0]["reveal"][PREPARED_ENVELOPE_DIGEST_FIELD] == digest.hex()
+    )
+
+
+def test_pending_reveal_state_loads_v1_without_prepared_envelope_digest(tmp_path):
+    state_path = tmp_path / "private" / "pending.json"
+    state = PendingAuditRevealState(state_path)
+    key = ("worker-1", 1, 3, 0)
+    state.save({key: _pending_reveal_material()})
+    encoded = json.loads(state_path.read_text(encoding="utf-8"))
+    encoded["schema"] = "flchain-pending-audit-reveals-v1"
+    encoded["entries"][0]["reveal"].pop(
+        PREPARED_ENVELOPE_DIGEST_FIELD,
+        None,
+    )
+    state_path.write_text(json.dumps(encoded), encoding="utf-8")
+    if os.name == "posix":
+        state_path.chmod(0o600)
+
+    restored = PendingAuditRevealState(state_path).load()[key]
+
+    assert PREPARED_ENVELOPE_DIGEST_FIELD not in restored
+    assert restored[SUBMISSION_STATE_FIELD] == SUBMISSION_PREPARED
+
+
+@pytest.mark.parametrize(
+    "malformed_digest",
+    [
+        b"d" * 31,
+        b"d" * 33,
+        "00" * 32,
+        [0] * 32,
+        32,
+        None,
+    ],
+)
+def test_pending_reveal_state_rejects_malformed_prepared_envelope_digest(
+    tmp_path,
+    malformed_digest,
+):
+    state = PendingAuditRevealState(tmp_path / "private" / "pending.json")
+    reveal = {
+        **_pending_reveal_material(),
+        PREPARED_ENVELOPE_DIGEST_FIELD: malformed_digest,
+    }
+
+    with pytest.raises(
+        PendingAuditRevealStateError,
+        match="prepared_reveal_digest",
+    ):
+        state.save({("worker-1", 1, 3, 0): reveal})
+
+
+def test_prepared_envelope_store_roundtrip_exact_retry_and_delete(tmp_path):
+    directory = tmp_path / "prepared-reveals"
+    store = PreparedAuditRevealEnvelopeStore(directory)
+    key = ("worker/../../not-a-path", 11, 13, 2)
+    encoded = b'{"exact":"signed-envelope-bytes"}'
+
+    digest = store.save(key, encoded)
+    entries = list(directory.glob("prepared-reveal-*.bin"))
+    assert digest == hashlib.sha256(encoded).digest()
+    assert len(entries) == 1
+    assert "worker" not in entries[0].name
+    assert digest.hex() in entries[0].name
+    assert store.load(key, digest) == encoded
+    if os.name == "posix":
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        assert stat.S_IMODE(entries[0].stat().st_mode) == 0o600
+
+    inode = entries[0].stat().st_ino
+    assert store.save(key, encoded) == digest
+    assert entries[0].stat().st_ino == inode
+    assert list(directory.glob("prepared-reveal-*.bin")) == entries
+
+    assert store.delete(key, digest) is True
+    assert store.delete(key, digest) is False
+
+
+def test_prepared_envelope_store_rejects_tamper_and_digest_mismatch(tmp_path):
+    directory = tmp_path / "prepared-reveals"
+    store = PreparedAuditRevealEnvelopeStore(directory)
+    key = ("worker-1", 1, 1, 0)
+    encoded = b"signed-envelope"
+    digest = store.save(key, encoded)
+    path = next(directory.glob(f"prepared-reveal-*-{digest.hex()}.bin"))
+
+    path.write_bytes(b"tampered-envelope")
+    if os.name == "posix":
+        path.chmod(0o600)
+    with pytest.raises(PendingAuditRevealStateError, match="SHA-256"):
+        store.load(key, digest)
+    with pytest.raises(PendingAuditRevealStateError, match="SHA-256"):
+        store.save(key, encoded)
+    with pytest.raises(PendingAuditRevealStateError, match="SHA-256"):
+        store.delete(key, digest)
+
+    other_key = ("worker-2", 1, 1, 0)
+    other_encoded = b"other-envelope"
+    other_digest = store.save(other_key, other_encoded)
+    other_path = next(directory.glob(f"prepared-reveal-*-{other_digest.hex()}.bin"))
+    other_path.write_bytes(b"wrong bytes for the named digest")
+    if os.name == "posix":
+        other_path.chmod(0o600)
+    with pytest.raises(PendingAuditRevealStateError, match="SHA-256"):
+        store.load(other_key, other_digest)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission contract")
+def test_prepared_envelope_store_rejects_unsafe_permissions_and_symlinks(tmp_path):
+    insecure = tmp_path / "insecure"
+    insecure.mkdir(mode=0o755)
+    insecure.chmod(0o755)
+    with pytest.raises(PendingAuditRevealStateError, match="0700"):
+        PreparedAuditRevealEnvelopeStore(insecure)
+
+    directory = tmp_path / "prepared-reveals"
+    store = PreparedAuditRevealEnvelopeStore(directory)
+    key = ("worker-1", 1, 1, 0)
+    encoded = b"signed-envelope"
+    digest = store.save(key, encoded)
+    path = next(directory.glob(f"prepared-reveal-*-{digest.hex()}.bin"))
+    path.chmod(0o644)
+    with pytest.raises(PendingAuditRevealStateError, match="0600"):
+        store.load(key, digest)
+    with pytest.raises(PendingAuditRevealStateError, match="0600"):
+        store.save(key, encoded)
+
+    path.unlink()
+    outside = tmp_path / "outside-envelope"
+    outside.write_bytes(encoded)
+    outside.chmod(0o600)
+    path.symlink_to(outside)
+    with pytest.raises(PendingAuditRevealStateError, match="symlink"):
+        store.load(key, digest)
+    with pytest.raises(PendingAuditRevealStateError, match="symlink"):
+        store.delete(key, digest)
+
+    real_directory = tmp_path / "real-directory"
+    real_directory.mkdir(mode=0o700)
+    real_directory.chmod(0o700)
+    directory_alias = tmp_path / "directory-alias"
+    directory_alias.symlink_to(real_directory, target_is_directory=True)
+    with pytest.raises(PendingAuditRevealStateError, match="symlink"):
+        PreparedAuditRevealEnvelopeStore(directory_alias)
+
+
+def test_prepared_envelope_store_enforces_configured_byte_limit(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("FLCHAIN_AUDIT_REVEAL_MAX_BYTES", "4")
+    store = PreparedAuditRevealEnvelopeStore(tmp_path / "prepared-reveals")
+
+    assert (
+        store.load(("worker-1", 1, 1, 0), store.save(("worker-1", 1, 1, 0), b"1234"))
+        == b"1234"
+    )
+    with pytest.raises(PendingAuditRevealStateError, match="byte limit"):
+        store.save(("worker-1", 1, 2, 0), b"12345")

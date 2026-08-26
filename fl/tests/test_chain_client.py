@@ -1,12 +1,17 @@
 import hashlib
 import threading
+from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 
 import pytest
+from flchain_fl.audit_committee import audit_key
 from flchain_fl.chain_client import (
-    AuditPruneSnapshot,
-    InMemoryChainClient,
     REWARD_POT_ACCOUNT_ID_HEX,
+    AuditExecutionPolicy,
+    AuditPruneSnapshot,
+    AuditRevealContext,
+    AuditRevealContextError,
+    InMemoryChainClient,
     SubstrateRPCClient,
     _blob,
     _bounded_vec,
@@ -17,6 +22,7 @@ from flchain_fl.chain_client import (
     _validate_signer_uri,
     _verification_profile_value,
 )
+from flchain_fl.pott import derive_audit_steps
 from flchain_fl.vss_prover import PublicParams, VSSConfig, VSSProver
 
 
@@ -852,6 +858,248 @@ def test_in_memory_audit_snapshot_is_a_copy_of_one_state():
     assert snapshot.task_epoch == 1
     assert snapshot.pending_audits[0]["epoch"] == 1
     assert snapshot.selection_pending == frozenset({(1, "alice")})
+
+
+def test_in_memory_audit_reveal_context_is_immutable_and_digest_is_write_once():
+    client = InMemoryChainClient()
+    client.create_task(7, "model")
+    worker = "worker-7"
+    scope = (7, worker, 9, 2)
+    assert client.get_genesis_hash() == client.genesis_hash
+    assert len(client.get_genesis_hash()) == 32
+    assert client.get_audit_reveal_context(*scope) is None
+
+    beacon = bytearray(b"b" * 32)
+    transcript_root = bytearray(b"t" * 32)
+    training_commitment = bytearray(b"c" * 32)
+    payload_root = bytearray(b"p" * 32)
+    commitment = {
+        "worker_id": worker,
+        "epoch": 9,
+        "shard_index": 2,
+        "update_root": bytearray(b"u" * 32),
+        "masked_payload_hash": bytearray(b"m" * 32),
+        "transcript_meta": {
+            "training_commitment": training_commitment,
+            "transcript_root": transcript_root,
+            "num_leaves": 8,
+        },
+        "vector_meta": {"payload_root": payload_root},
+    }
+    client.tasks[7].submissions.append(commitment)
+    client.audit_beacons[scope] = (beacon, 8)
+    client.audit_policy_epsilons[scope] = 0.125
+    client.audit_policy_ids[scope] = 11
+    client.audit_policy_fingerprints[scope] = b"f" * 32
+
+    context = client.get_audit_reveal_context(*scope)
+    assert isinstance(context, AuditRevealContext)
+    assert context.protocol_version == 5
+    assert len(context.genesis_hash) == 32
+    assert len(context.worker_account) == 32
+    assert context.audit_key == audit_key(7, context.worker_account, 9, 2)
+    assert context.beacon == b"b" * 32
+    assert context.num_leaves == 8
+    assert context.selected_steps == tuple(derive_audit_steps(b"b" * 32, 8, 3))
+    assert context.audit_policy_id == 11
+    assert isinstance(context.audit_policy, AuditExecutionPolicy)
+    assert context.audit_policy.epsilon_quantized == 125_000
+    assert context.audit_policy.epsilon_scale == 6
+    assert context.audit_policy.epsilon == 0.125
+    assert context.update_root == b"u" * 32
+    assert context.masked_payload_hash == b"m" * 32
+    assert context.transcript_root == b"t" * 32
+    assert context.training_commitment == b"c" * 32
+    assert context.payload_root == b"p" * 32
+    assert context.reveal_digest is None
+
+    with pytest.raises(FrozenInstanceError):
+        context.beacon = b"x" * 32
+    with pytest.raises(FrozenInstanceError):
+        context.audit_policy.epsilon_scale = 0
+
+    # Returned context bytes are detached from all mutable in-memory inputs.
+    beacon[0] = 0
+    transcript_root[0] = 0
+    training_commitment[0] = 0
+    payload_root[0] = 0
+    assert context.beacon == b"b" * 32
+    assert context.transcript_root == b"t" * 32
+    assert context.training_commitment == b"c" * 32
+    assert context.payload_root == b"p" * 32
+
+    digest = b"d" * 32
+    assert client.commit_audit_reveal_digest(*scope, digest) == "in-memory"
+    assert client.commit_audit_reveal_digest(*scope, digest) == "in-memory"
+    assert client.get_audit_reveal_digest(*scope) == digest
+    assert client.get_audit_reveal_context(*scope).reveal_digest == digest
+    with pytest.raises(ValueError, match="AuditRevealDigestConflict"):
+        client.commit_audit_reveal_digest(*scope, b"e" * 32)
+    with pytest.raises(ValueError, match="exactly 32 bytes"):
+        client.commit_audit_reveal_digest(*scope, b"short")
+    with pytest.raises(ValueError, match="non-zero"):
+        client.commit_audit_reveal_digest(*scope, b"\x00" * 32)
+
+    commitment["transcript_meta"]["num_leaves"] = 7
+    with pytest.raises(AuditRevealContextError, match="disagree on num_leaves"):
+        client.get_audit_reveal_context(*scope)
+
+
+def test_rpc_audit_reveal_context_pins_all_chain_reads_to_one_finalized_hash():
+    finalized_hash = "0x" + "44" * 32
+    genesis_hash = "0x" + "11" * 32
+    worker_account = b"w" * 32
+    digest = b"d" * 32
+    expected_key = audit_key(7, worker_account, 9, 2)
+
+    class _FinalizedAuditRevealSubstrate:
+        def __init__(self):
+            self.queries = []
+            self.constant_reads = []
+            self.block_hash_reads = []
+
+        def rpc_request(self, method, params):
+            assert (method, params) == ("chain_getFinalizedHead", [])
+            return {"result": finalized_hash}
+
+        def query(self, *, module, storage_function, params, block_hash):
+            self.queries.append((module, storage_function, params, block_hash))
+            if storage_function == "AuditBeacons":
+                assert params == ["0x" + expected_key.hex()]
+                return _FakeValue(("0x" + "bb" * 32, 8))
+            if storage_function == "AuditPolicySnapshots":
+                return _FakeValue(11)
+            if storage_function == "AuditPolicies":
+                assert params == [11]
+                return _FakeValue(
+                    {
+                        "epsilonQuantized": 125,
+                        "epsilonScale": 3,
+                        "minReexecutedSteps": 3,
+                        "modelRuntimeFingerprint": "0x" + "ff" * 32,
+                        "calibrationManifestHash": list(b"k" * 32),
+                    }
+                )
+            if storage_function == "VerifiedCommitments":
+                return _FakeValue(
+                    [
+                        {
+                            "worker": "0x" + worker_account.hex(),
+                            "epoch": 9,
+                            "shard_index": 2,
+                            "update_root": "0x" + "aa" * 32,
+                            "masked_payload_hash": list(b"m" * 32),
+                            "transcript_meta": {
+                                "training_commitment": "0x" + "cc" * 32,
+                                "transcript_root": list(b"t" * 32),
+                                "num_leaves": 8,
+                            },
+                            "vector_meta": {"payload_root": "0x" + "ee" * 32},
+                        }
+                    ]
+                )
+            if storage_function == "AuditRevealDigests":
+                return _FakeValue("0x" + digest.hex())
+            raise AssertionError((module, storage_function))
+
+        def get_constant(self, pallet, name, block_hash=None):
+            self.constant_reads.append((pallet, name, block_hash))
+            return _FakeValue(3)
+
+        def get_block_hash(self, number):
+            self.block_hash_reads.append(number)
+            assert number == 0
+            return genesis_hash
+
+    substrate = _FinalizedAuditRevealSubstrate()
+    client = _make_test_client(substrate)
+    client.account_pubkey = lambda worker: worker_account
+
+    assert client.get_genesis_hash() == bytes.fromhex("11" * 32)
+    context = client.get_audit_reveal_context(7, "5Worker", 9, 2)
+
+    assert isinstance(context, AuditRevealContext)
+    assert context.finalized_block_hash == finalized_hash
+    assert context.genesis_hash == bytes.fromhex("11" * 32)
+    assert context.worker_account == worker_account
+    assert context.audit_key == expected_key
+    assert context.beacon == bytes.fromhex("bb" * 32)
+    assert context.selected_steps == tuple(
+        derive_audit_steps(bytes.fromhex("bb" * 32), 8, 3)
+    )
+    assert context.audit_policy_id == 11
+    assert context.audit_policy.epsilon_quantized == 125
+    assert context.audit_policy.epsilon_scale == 3
+    assert context.payload_root == bytes.fromhex("ee" * 32)
+    assert context.reveal_digest == digest
+    assert len(substrate.queries) == 5
+    assert {query[3] for query in substrate.queries} == {finalized_hash}
+    assert substrate.constant_reads == [
+        ("FlPow", "AuditedStepsPerRound", finalized_hash)
+    ]
+    assert substrate.block_hash_reads == [0, 0]
+
+
+def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
+    finalized_hash = "0x" + "55" * 32
+    worker_account = b"w" * 32
+    digest = b"d" * 32
+    queries = []
+    client = object.__new__(SubstrateRPCClient)
+    client._get_finalized_head_hash = lambda: finalized_hash
+    client.account_pubkey = lambda worker: worker_account
+
+    def query(module, storage, params, *, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        return "0x" + digest.hex()
+
+    client._query_value = query
+    assert client.get_audit_reveal_digest(7, "5Worker", 9, 2) == digest
+    assert queries == [
+        (
+            "FlPow",
+            "AuditRevealDigests",
+            ["0x" + audit_key(7, worker_account, 9, 2).hex()],
+            finalized_hash,
+        )
+    ]
+
+    calls = []
+
+    class _ComposeSubstrate:
+        def compose_call(self, **kwargs):
+            calls.append(kwargs)
+            return "call-19"
+
+    client._substrate = _ComposeSubstrate()
+    client._signer = object()
+    client._resolve_account_id = lambda worker: f"resolved:{worker}"
+    client._submit_call = lambda call, keypair=None: f"submitted:{call}"
+    assert (
+        client.commit_audit_reveal_digest(7, "5Worker", 9, 2, digest)
+        == "submitted:call-19"
+    )
+    assert calls == [
+        {
+            "call_module": "FlPow",
+            "call_function": "commit_audit_reveal",
+            "call_params": {
+                "task_id": 7,
+                "worker": "resolved:5Worker",
+                "epoch": 9,
+                "shard_index": 2,
+                "reveal_digest": list(digest),
+            },
+        }
+    ]
+    with pytest.raises(ValueError, match="non-zero"):
+        client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"\x00" * 32)
+    with pytest.raises(ValueError, match="exactly 32 bytes"):
+        client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
+
+
+def test_protocol_v5_chain_client_requires_runtime_spec_36():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 36
 
 
 def test_submit_call_retries_same_extrinsic_after_transport_failure():

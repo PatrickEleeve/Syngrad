@@ -408,44 +408,58 @@ FAIL vote. ε is read from `FlPow.AuditPolicySnapshots` +
 `FlPow.AuditPolicies`, never from a verifier environment variable in
 production.
 
-**Transport, stated plainly.** Protocol 3 carries the reveal in the finite,
-tagged `flchain-dp-audit-reveal-v2` envelope. The worker sr25519-signs the
-canonical unsigned payload and a production verifier authenticates the worker
-account from chain before replay. A missing, malformed, unsigned or
-signature-invalid envelope is `INCONCLUSIVE`; it causes abstention, not a
-worker-fault vote. Because the signer is still untrusted, parsing also enforces
-64 MiB, JSON depth/node/separator, mapping-size, tensor-rank, total-element and
-dtype caps before allocation; a cap violation is likewise
-`INCONCLUSIVE`/abstention and cannot OOM the 512 MiB verifier by expanding a
-compact signed object. Committee members read non-destructively. Before vote
-close, the operator persists a cleanup item and retains the mailbox entry
-through the fraud-challenge deadline and any open challenge. A determinate base
-vote remains both pending and provisional; the cleanup loop therefore checks
-settled state first and drives call 15 after the deadline. Call 15 uniquely
-notifies Rewards, emits the terminal `AuditResolved`, and then prunes the base
-vote, score, complete committee, attempt counter, beacon and policy snapshot.
-A determinate challenge uniquely finalizes its second verdict and clears the
-same bindings plus the enumerable open-challenge entry.
+**Transport, stated plainly.** Protocol 5 carries the reveal in the finite,
+tagged `flchain-dp-audit-reveal-v3` envelope. The worker sr25519-signs canonical
+bytes under `FLCHAIN-AUDIT-REVEAL-ENVELOPE-V2`; those bytes bind the chain
+genesis, raw worker account, audit key, stored beacon/leaf count, selected
+steps, exact integer audit policy and every commitment root needed for replay.
+Before any network write the worker fsyncs that one encoded envelope and its
+SHA-256 digest. FlPow call 19 accepts a first digest only from the audited
+worker, only for a fully bound pending audit before
+`AuditVoteCommitDeadlines`. Once present, the identical digest remains an
+idempotent reconciliation before the first-write committee/deadline checks; a
+different digest always conflicts. The worker publishes only
+after the same digest is visible in a newly read GRANDPA-finalized context, and
+it uploads the exact persisted bytes rather than re-signing or re-encoding.
+
+A production verifier pins all context reads to one finalized block, fetches
+the object non-destructively, requires its SHA-256 to equal
+`AuditRevealDigests`, and then verifies context and worker signature before
+replay. A missing context/object, RPC/S3 failure, malformed or signature-invalid
+envelope, digest mismatch, or unavailable re-executor is `INCONCLUSIVE`; it
+causes abstention, not PASS and not a worker-fault vote. Signed input remains
+resource-untrusted, so the 64 MiB, JSON depth/node/separator, mapping-size,
+tensor-rank, total-element and dtype caps still run before allocation. Before
+vote close the operator persists cleanup work and retains the remote object
+through the fraud-challenge deadline and any open challenge. Call 15 finalizes
+an unchallenged base verdict; a determinate challenge uniquely finalizes its
+second verdict. Terminal cleanup removes the chain digest with the beacon and
+policy bindings. The janitor then requests version-specific deletion; under
+COMPLIANCE Object Lock that request is expected to return 403 until retention
+expires, so the durable queue retains and retries it. Adding an unversioned
+delete marker merely makes ordinary GET return 404 while retaining the locked
+version and is not accepted as early cleanup.
 
 Before selection, the worker separately retains the compact DP opening in a
 bounded private state file (0700 directory, 0600 file, fsync plus atomic
 replace), while the PoTT session retains transcript material. Both survive a
-worker restart. The shared mailbox is written only after the coordinates appear
-in `PendingAudits` in a single GRANDPA-finalized snapshot. The same pinned
-snapshot supplies the task epoch and delayed-selection counters used for
-pruning; an unfinalized best-head fork or any finality/RPC failure therefore
-causes neither raw-record publication nor deletion. A failed or ambiguous
-publish keeps private state. A successful publish sets a durable
-`opening_published` tombstone and is not repeated. A keyed disclosure journal
-is fsynced before the mailbox write; once present it means the payload may have
-become visible, so restart reconciliation conservatively advances its exact
-ledger target once even if the later tombstone was never written. The opening
-and tombstone are pruned only after the task epoch advances and delayed
-selection is authoritatively complete, so a restart cannot forget an already
-included commitment and retrain the same epoch. Queue exhaustion refuses a new
-commitment before additional DP spend rather than evicting unresolved evidence.
-`FLCHAIN_AUDIT_REVEAL_STATE_FILE` may override the path; otherwise it is derived
-beside `FLCHAIN_DP_STATE_FILE` on the durable worker volume.
+worker restart. No reveal is prepared until the coordinates appear in
+`PendingAudits` at a GRANDPA-finalized snapshot. Protocol 5 then persists the
+exact signed envelope in `FLCHAIN_PREPARED_AUDIT_REVEAL_DIR` (or its durable
+derived location) before call 19; an unfinalized best-head fork or any
+finality/RPC failure therefore causes neither publication nor deletion. A
+failed or ambiguous publish keeps the prepared bytes and private opening for an
+exact retry. A successful publish sets a durable `opening_published` tombstone
+and is not repeated. A keyed disclosure journal is fsynced immediately before
+the remote write; once present it means the payload may have become visible, so
+restart reconciliation conservatively advances its exact ledger target once
+even if the later tombstone was never written. The opening and tombstone are
+pruned only after the task epoch advances and delayed selection is
+authoritatively complete. Queue exhaustion refuses a new commitment before
+additional DP spend rather than evicting unresolved evidence.
+`FLCHAIN_AUDIT_REVEAL_STATE_FILE` may override the private state path;
+otherwise it is derived beside `FLCHAIN_DP_STATE_FILE` on the durable worker
+volume.
 
 Both transaction writers treat lost responses as ambiguous inclusion, not as
 permission to generate fresh cryptographic material. The worker fsyncs
@@ -482,11 +496,23 @@ or reliability penalty. Therefore a terminal FAIL follows
 the normal pre-settlement exclusion path rather than receiving a clean payout
 and losing only the late-audit percentage slash.
 
-The current 64 MiB shared POSIX mailbox is admitted only for a trusted
-single-host/co-located rehearsal. A signature authenticates content but does
-not provide remote availability, confidentiality or role-scoped access. A real
-multi-host production deployment remains blocked on authenticated and
-confidential remote DA with per-worker write ACLs and verifier read ACLs.
+Production uses the S3-compatible reveal store, not a shared POSIX mailbox.
+Object names are scoped by the connected chain's genesis hash and an opaque,
+domain-separated worker prefix. The client requires HTTPS certificate
+verification, expected bucket owner, one exact SSE-KMS key, provider checksum
+plus its own digest metadata, bounded reads and `If-None-Match: *`; the worker,
+verifier and cleanup processes have distinct writer, reader and janitor roles.
+Bucket/IAM policy must independently enforce create-only writes with both
+`s3:if-none-match` and `s3:ObjectCreationOperation`, because the SDK header does
+not constrain a credential used outside this client.
+SSE-KMS is server-side encryption, not committee-only client-side encryption:
+the storage/KMS control plane and every principal granted reader access remain
+trusted with the raw records. The object store also supplies no cryptographic
+proof of availability or attribution for a missing object. Production launch
+therefore still requires reviewed IAM/KMS/bucket policy, retention/versioning,
+multi-host failure testing and operational evidence; storage failure remains
+an abstention. Local POSIX is admitted only with the explicit
+single-host-rehearsal acknowledgement.
 
 **Worker side.** Gated on `FLCHAIN_POTT=1`:
 `fl/flchain_fl/pott.py` (frozen encodings + recorder + durable store),

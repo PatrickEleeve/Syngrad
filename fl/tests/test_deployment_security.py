@@ -18,7 +18,15 @@ from scripts.verify_rsa_ceremony import (
     validate_transcript,
 )
 from scripts.deploy_task import validate_production_ceremony
-from scripts.validate_deployment_env import calibrated_profile_findings
+from scripts.check_audit_reveal_s3 import (
+    audit_reveal_bucket_findings,
+    cloudformation_template_findings,
+    writer_cloudformation_template_findings,
+)
+from scripts.validate_deployment_env import (
+    audit_reveal_store_findings,
+    calibrated_profile_findings,
+)
 from flchain_fl.runtime_profile import (  # noqa: E402
     RUNTIME_PACKAGE_DISTRIBUTIONS,
     RUNTIME_SOURCE_FILES,
@@ -124,9 +132,7 @@ def test_compose_defaults_are_secure_by_default():
     ):
         assert bind in compose
 
-    entrypoint = (ROOT / "docker" / "entrypoint-node.sh").read_text(
-        encoding="utf-8"
-    )
+    entrypoint = (ROOT / "docker" / "entrypoint-node.sh").read_text(encoding="utf-8")
     assert '[ "$chain_spec" != "/spec/chain-raw.json" ]' in entrypoint
     assert "multiple --chain arguments" in entrypoint
 
@@ -135,9 +141,9 @@ def test_calibrated_compose_overlays_pin_production_runtime_roles_to_one_digest(
     main = (ROOT / "docker" / "docker-compose.calibrated.yml").read_text(
         encoding="utf-8"
     )
-    host = (
-        ROOT / "docker" / "docker-compose.host.calibrated.yml"
-    ).read_text(encoding="utf-8")
+    host = (ROOT / "docker" / "docker-compose.host.calibrated.yml").read_text(
+        encoding="utf-8"
+    )
     required = (
         "worker:",
         "leader:",
@@ -158,9 +164,9 @@ def test_production_data_plane_overlays_split_private_key_from_worker():
     aggregator = (
         ROOT / "docker" / "docker-compose.aggregator-production.yml"
     ).read_text(encoding="utf-8")
-    worker = (
-        ROOT / "docker" / "docker-compose.worker-production.yml"
-    ).read_text(encoding="utf-8")
+    worker = (ROOT / "docker" / "docker-compose.worker-production.yml").read_text(
+        encoding="utf-8"
+    )
     assert "TLS_CERT_PATH: /run/flchain-secrets/aggregator.crt" in aggregator
     assert "TLS_KEY_PATH: /run/flchain-secrets/aggregator.key" in aggregator
     assert "FLCHAIN_PARAMS_FILE: /run/flchain-secrets/public-params.json" in aggregator
@@ -170,16 +176,16 @@ def test_production_data_plane_overlays_split_private_key_from_worker():
     assert "AGGREGATOR_AUTH_TOKEN:?" in worker
     assert "TLS_KEY_PATH" not in worker
     assert "TLS_KEY_HOST_PATH" not in worker
-    leader = (
-        ROOT / "docker" / "docker-compose.leader-production.yml"
-    ).read_text(encoding="utf-8")
+    leader = (ROOT / "docker" / "docker-compose.leader-production.yml").read_text(
+        encoding="utf-8"
+    )
     assert "AGGREGATOR_CA_CERT_PATH" in leader
     assert "AGGREGATOR_SIGNER_URI:?" in leader
     assert "FLCHAIN_DEPLOYMENT_MODE: production" in leader
     assert "TLS_KEY" not in leader
-    node = (
-        ROOT / "docker" / "docker-compose.node-production.yml"
-    ).read_text(encoding="utf-8")
+    node = (ROOT / "docker" / "docker-compose.node-production.yml").read_text(
+        encoding="utf-8"
+    )
     assert "FLCHAIN_NODE_EXTRA_ARGS:?" in node
     assert "FLCHAIN_NODE_KEY_HOST_PATH:?" in node
     assert "FLCHAIN_RPC_CORS:?" in node
@@ -187,21 +193,25 @@ def test_production_data_plane_overlays_split_private_key_from_worker():
 
 
 def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
-    host = (ROOT / "docker" / "docker-compose.host.yml").read_text(
-        encoding="utf-8"
-    )
+    host = (ROOT / "docker" / "docker-compose.host.yml").read_text(encoding="utf-8")
     assert 'profiles: ["verifier"]' in host
     assert "FLCHAIN_POTT_DIR: /var/lib/flchain/pott" in host
     assert "FLCHAIN_DP_STATE_FILE: /var/lib/flchain/dp-accountant.json" in host
     assert "FLCHAIN_VRF_SEED_FILE: /var/lib/flchain/vrf-seed.bin" in host
     assert host.count("${FLCHAIN_ALLOW_INSECURE_GRPC:-0}") == 2
     assert "${FLCHAIN_ALLOW_INSECURE_GRPC:-1}" not in host
-    assert host.count(
-        "${FLCHAIN_AUDIT_REVEAL_VOLUME:-audit-reveal-data}:/var/lib/flchain-audit"
-    ) == 2
-    assert host.count(
-        "${FLCHAIN_AUDIT_REVEAL_VOLUME:-audit-reveal-data}:/var/lib/flchain-audit:ro"
-    ) == 1
+    assert (
+        host.count(
+            "${FLCHAIN_AUDIT_REVEAL_VOLUME:-audit-reveal-data}:/var/lib/flchain-audit"
+        )
+        == 2
+    )
+    assert (
+        host.count(
+            "${FLCHAIN_AUDIT_REVEAL_VOLUME:-audit-reveal-data}:/var/lib/flchain-audit:ro"
+        )
+        == 1
+    )
     assert "worker-data:/var/lib/flchain" in host
     assert "ops-report-data:/var/lib/flchain-ops" in host
     assert "checkpoint-data:/var/lib/flchain-checkpoints" in host
@@ -222,9 +232,7 @@ def test_host_compose_persists_pott_and_supports_remote_reveal_mount():
         encoding="utf-8"
     )
     assert "[s3,ipfs,substrate]" in aggregator_image
-    worker_image = (ROOT / "docker" / "Dockerfile.worker").read_text(
-        encoding="utf-8"
-    )
+    worker_image = (ROOT / "docker" / "Dockerfile.worker").read_text(encoding="utf-8")
     assert "/var/lib/flchain-audit" in worker_image
     assert "[substrate,s3,ipfs]" in worker_image
 
@@ -266,9 +274,7 @@ def _valid_calibrated_profile_env(tmp_path: Path) -> dict[str, str]:
         "batch_size": 8,
         "max_grad_norm": 10.0,
         "scale_log2": 16,
-        "source_sha256": {
-            source: "30" * 32 for source in RUNTIME_SOURCE_FILES
-        },
+        "source_sha256": {source: "30" * 32 for source in RUNTIME_SOURCE_FILES},
         "floating_point": {},
     }
     manifest = {
@@ -314,6 +320,19 @@ def _valid_calibrated_profile_env(tmp_path: Path) -> dict[str, str]:
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
         "OPENBLAS_NUM_THREADS": "1",
+    }
+
+
+def _valid_audit_reveal_s3_env() -> dict[str, str]:
+    return {
+        "FLCHAIN_AUDIT_REVEAL_STORE": "s3",
+        "FLCHAIN_AUDIT_REVEAL_S3_BUCKET": "flchain-private-audit-reveals",
+        "FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER": "123456789012",
+        "FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID": (
+            "arn:aws:kms:us-east-1:123456789012:key/1234-abcd"
+        ),
+        "FLCHAIN_AUDIT_REVEAL_S3_REGION": "us-east-1",
+        "FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS": "30",
     }
 
 
@@ -404,9 +423,7 @@ def test_calibrated_manifest_must_be_eligible_and_self_hashed(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest.update(mutation)
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    assert any(
-        expected in finding for finding in calibrated_profile_findings(env)
-    )
+    assert any(expected in finding for finding in calibrated_profile_findings(env))
 
 
 def test_calibrated_manifest_image_must_match_deployment_image(tmp_path):
@@ -436,9 +453,7 @@ def test_calibrated_manifest_image_must_match_deployment_image(tmp_path):
 def test_deployment_runtime_fields_must_match_manifest(tmp_path, updates, expected):
     env = _valid_calibrated_profile_env(tmp_path)
     env.update(updates)
-    assert any(
-        expected in finding for finding in calibrated_profile_findings(env)
-    )
+    assert any(expected in finding for finding in calibrated_profile_findings(env))
 
 
 def test_calibrated_profile_requires_manifest_path(tmp_path):
@@ -481,9 +496,7 @@ def test_calibrated_manifest_runtime_fingerprint_is_rederived(tmp_path):
     path = Path(env["FLCHAIN_CALIBRATION_MANIFEST"])
     _rewrite_manifest(
         path,
-        lambda manifest: manifest.__setitem__(
-            "model_runtime_fingerprint", "0" * 64
-        ),
+        lambda manifest: manifest.__setitem__("model_runtime_fingerprint", "0" * 64),
     )
     assert any(
         "model_runtime_fingerprint" in finding
@@ -503,9 +516,7 @@ def test_calibrated_manifest_rejects_nonproduction_scale(tmp_path, scale_log2):
         )
 
     _rewrite_manifest(path, mutate)
-    assert any(
-        "scale_log2" in finding for finding in calibrated_profile_findings(env)
-    )
+    assert any("scale_log2" in finding for finding in calibrated_profile_findings(env))
 
 
 def test_calibrated_manifest_rejects_uncontrolled_numeric_environment(tmp_path):
@@ -513,9 +524,7 @@ def test_calibrated_manifest_rejects_uncontrolled_numeric_environment(tmp_path):
     path = Path(env["FLCHAIN_CALIBRATION_MANIFEST"])
 
     def mutate(manifest):
-        manifest["runtime_profile"]["numeric_environment"][
-            "MKL_CBWR"
-        ] = "COMPATIBLE"
+        manifest["runtime_profile"]["numeric_environment"]["MKL_CBWR"] = "COMPATIBLE"
         manifest["model_runtime_fingerprint"] = runtime_profile_fingerprint(
             manifest["runtime_profile"]
         )
@@ -607,8 +616,7 @@ def test_deployment_cli_enforces_calibrated_profile_in_production(tmp_path):
         "RSA_SETUP_TRANSCRIPT_PATH": str(transcript),
         "FLCHAIN_DP_STATE_FILE": "/var/lib/flchain/dp-accountant.json",
         "FLCHAIN_VRF_SEED_FILE": "/var/lib/flchain/vrf-seed.bin",
-        "FLCHAIN_DP_AUDIT_REVEAL_DIR": "/var/lib/flchain-audit/reveals",
-        "FLCHAIN_SINGLE_HOST_REHEARSAL": "1",
+        **_valid_audit_reveal_s3_env(),
         **_valid_calibrated_profile_env(tmp_path),
     }
     _write_matching_chain_spec(chain_spec, env)
@@ -630,7 +638,19 @@ def test_deployment_cli_enforces_calibrated_profile_in_production(tmp_path):
     )
     assert accepted.returncode == 0, accepted.stderr
 
-    env.pop("FLCHAIN_SINGLE_HOST_REHEARSAL")
+    remote_store = {
+        key: env.pop(key)
+        for key in tuple(env)
+        if key.startswith("FLCHAIN_AUDIT_REVEAL_S3_")
+        or key == "FLCHAIN_AUDIT_REVEAL_STORE"
+    }
+    env.update(
+        {
+            "FLCHAIN_AUDIT_REVEAL_STORE": "local",
+            "FLCHAIN_DP_AUDIT_REVEAL_DIR": "/var/lib/flchain-audit/reveals",
+            "FLCHAIN_SINGLE_HOST_REHEARSAL": "1",
+        }
+    )
     env_file.write_text(
         "\n".join(f"{key}={value}" for key, value in env.items()) + "\n",
         encoding="utf-8",
@@ -639,8 +659,11 @@ def test_deployment_cli_enforces_calibrated_profile_in_production(tmp_path):
         command, cwd=str(ROOT), text=True, capture_output=True, check=False
     )
     assert unacknowledged_mailbox.returncode == 1
-    assert "FLCHAIN_SINGLE_HOST_REHEARSAL=1" in unacknowledged_mailbox.stderr
-    env["FLCHAIN_SINGLE_HOST_REHEARSAL"] = "1"
+    assert "cannot be claimed as production" in unacknowledged_mailbox.stderr
+    env.pop("FLCHAIN_DP_AUDIT_REVEAL_DIR")
+    env.pop("FLCHAIN_SINGLE_HOST_REHEARSAL")
+    env.pop("FLCHAIN_AUDIT_REVEAL_STORE")
+    env.update(remote_store)
 
     for profile, signer_key in (
         ("worker", "CHAIN_SIGNER_URI"),
@@ -811,9 +834,9 @@ def test_production_gate_rejects_chain_spec_aliases(tmp_path, alias):
 
 
 def test_deployment_mode_typo_and_cli_override_cannot_bypass_env_mode(tmp_path):
-    patch = (
-        ROOT / "chain" / "specs" / "production-genesis-patch.json"
-    ).read_text(encoding="utf-8")
+    patch = (ROOT / "chain" / "specs" / "production-genesis-patch.json").read_text(
+        encoding="utf-8"
+    )
     env = _node_only_production_env(tmp_path, patch)
     env["FLCHAIN_DEPLOYMENT_MODE"] = "prodution"
 
@@ -851,9 +874,8 @@ def test_production_gate_accepts_verifier_without_worker_or_ceremony(tmp_path):
             "VERIFIER_SIGNER_URI": "verifier-production-signer",
             "CHAIN_ALLOW_DEV_KEYS": "0",
             "FLCHAIN_ALLOW_INSECURE_GRPC": "0",
-            "FLCHAIN_DP_AUDIT_REVEAL_DIR": "/var/lib/flchain-audit/reveals",
-            "FLCHAIN_SINGLE_HOST_REHEARSAL": "1",
             "VERIFIER_DA_URL": "https://replica.example/flchain-da",
+            **_valid_audit_reveal_s3_env(),
         }
     )
     for key in (
@@ -906,7 +928,13 @@ def test_validation_rejects_insecure_production_combo(tmp_path):
     )
 
     result = subprocess.run(
-        [sys.executable, "scripts/validate_deployment_env.py", "--mode", "production", str(env_file)],
+        [
+            sys.executable,
+            "scripts/validate_deployment_env.py",
+            "--mode",
+            "production",
+            str(env_file),
+        ],
         cwd=str(ROOT),
         text=True,
         capture_output=True,
@@ -924,13 +952,18 @@ def test_validation_rejects_insecure_production_combo(tmp_path):
 
 
 def test_aggregator_startup_preflight_blocks_insecure_production():
-    from flchain_fl.aggregator import _run_startup_preflight, evaluate_production_preflight
+    from flchain_fl.aggregator import (
+        _run_startup_preflight,
+        evaluate_production_preflight,
+    )
 
     insecure_env = {
         "FLCHAIN_DEPLOYMENT_MODE": "production",
         "FLCHAIN_ALLOW_INSECURE_GRPC": "1",
     }
-    findings = evaluate_production_preflight(insecure_env, host="0.0.0.0", has_tls=False)
+    findings = evaluate_production_preflight(
+        insecure_env, host="0.0.0.0", has_tls=False
+    )
     assert any("FLCHAIN_ALLOW_INSECURE_GRPC" in f for f in findings)
     assert any("public bind" in f for f in findings)
 
@@ -967,7 +1000,13 @@ def test_missing_rsa_transcript_is_a_clean_finding_not_a_crash(tmp_path):
     )
 
     result = subprocess.run(
-        [sys.executable, "scripts/validate_deployment_env.py", "--mode", "production", str(env_file)],
+        [
+            sys.executable,
+            "scripts/validate_deployment_env.py",
+            "--mode",
+            "production",
+            str(env_file),
+        ],
         cwd=str(ROOT),
         text=True,
         capture_output=True,
@@ -997,7 +1036,13 @@ def test_production_env_requires_rust_vss_and_ceremony(tmp_path):
     )
 
     result = subprocess.run(
-        [sys.executable, "scripts/validate_deployment_env.py", "--mode", "production", str(env_file)],
+        [
+            sys.executable,
+            "scripts/validate_deployment_env.py",
+            "--mode",
+            "production",
+            str(env_file),
+        ],
         cwd=str(ROOT),
         text=True,
         capture_output=True,
@@ -1009,4 +1054,486 @@ def test_production_env_requires_rust_vss_and_ceremony(tmp_path):
     assert "RSA_SETUP_TRANSCRIPT_PATH" in result.stderr
     assert "FLCHAIN_DP_STATE_FILE" in result.stderr
     assert "FLCHAIN_VRF_SEED_FILE" in result.stderr
-    assert "FLCHAIN_DP_AUDIT_REVEAL_DIR" in result.stderr
+    assert "FLCHAIN_AUDIT_REVEAL_STORE=s3" in result.stderr
+
+
+def test_audit_reveal_store_env_is_remote_and_fail_closed_in_production(tmp_path):
+    env = _valid_audit_reveal_s3_env()
+    assert (
+        audit_reveal_store_findings(
+            env,
+            mode="production",
+            enabled_roles={"worker"},
+        )
+        == []
+    )
+
+    local_env = {
+        "FLCHAIN_AUDIT_REVEAL_STORE": "local",
+        "FLCHAIN_DP_AUDIT_REVEAL_DIR": str(tmp_path / "reveals"),
+        "FLCHAIN_SINGLE_HOST_REHEARSAL": "1",
+    }
+    local_findings = audit_reveal_store_findings(
+        local_env,
+        mode="production",
+        enabled_roles={"verifier"},
+    )
+    assert any("cannot be claimed as production" in item for item in local_findings)
+    assert (
+        audit_reveal_store_findings(
+            local_env,
+            mode="devnet",
+            enabled_roles=None,
+        )
+        == []
+    )
+
+    local_env.pop("FLCHAIN_SINGLE_HOST_REHEARSAL")
+    assert any(
+        "FLCHAIN_SINGLE_HOST_REHEARSAL=1" in item
+        for item in audit_reveal_store_findings(
+            local_env,
+            mode="devnet",
+            enabled_roles=None,
+        )
+    )
+
+    s3_rehearsal = _valid_audit_reveal_s3_env()
+    s3_rehearsal["FLCHAIN_SINGLE_HOST_REHEARSAL"] = "1"
+    assert any(
+        "must not set FLCHAIN_SINGLE_HOST_REHEARSAL=1" in item
+        for item in audit_reveal_store_findings(
+            s3_rehearsal,
+            mode="production",
+            enabled_roles={"worker"},
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "missing_key",
+    [
+        "FLCHAIN_AUDIT_REVEAL_S3_BUCKET",
+        "FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER",
+        "FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID",
+        "FLCHAIN_AUDIT_REVEAL_S3_REGION",
+        "FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS",
+    ],
+)
+def test_audit_reveal_store_env_requires_every_s3_security_pin(missing_key):
+    env = _valid_audit_reveal_s3_env()
+    env.pop(missing_key)
+    findings = audit_reveal_store_findings(
+        env,
+        mode="production",
+        enabled_roles={"worker"},
+    )
+    assert any(missing_key in item for item in findings)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        (
+            "FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER",
+            "123",
+            "12-digit AWS account ID",
+        ),
+        (
+            "FLCHAIN_AUDIT_REVEAL_S3_BUCKET",
+            "Not_A_Bucket",
+            "DNS-compatible S3 bucket name",
+        ),
+        (
+            "FLCHAIN_AUDIT_REVEAL_S3_REGION",
+            "global",
+            "explicit AWS region",
+        ),
+        (
+            "FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID",
+            "alias/aws/s3",
+            "customer-managed KMS key ARN",
+        ),
+        (
+            "FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS",
+            "0",
+            "canonical integer in 1..3650",
+        ),
+    ],
+)
+def test_audit_reveal_store_env_rejects_malformed_s3_pins(key, value, expected):
+    env = _valid_audit_reveal_s3_env()
+    env[key] = value
+    findings = audit_reveal_store_findings(
+        env,
+        mode="production",
+        enabled_roles={"operator"},
+    )
+    assert any(expected in item for item in findings)
+
+
+def test_audit_reveal_store_env_rejects_cross_account_region_and_http_endpoint():
+    env = _valid_audit_reveal_s3_env()
+    env.update(
+        {
+            "FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER": "210987654321",
+            "FLCHAIN_AUDIT_REVEAL_S3_REGION": "us-west-2",
+            "FLCHAIN_AUDIT_REVEAL_S3_ENDPOINT": "http://minio.internal:9000",
+        }
+    )
+    findings = audit_reveal_store_findings(
+        env,
+        mode="production",
+        enabled_roles={"worker", "verifier"},
+    )
+    assert any("KMS key account" in item for item in findings)
+    assert any("KMS key region" in item for item in findings)
+    assert any("must be an HTTPS origin" in item for item in findings)
+    assert any(
+        "requires FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE" in item for item in findings
+    )
+
+
+def test_production_gate_does_not_certify_custom_s3_semantics(tmp_path):
+    ca_bundle = tmp_path / "custom-s3-ca.pem"
+    ca_bundle.write_text("test CA", encoding="utf-8")
+    env = _valid_audit_reveal_s3_env()
+    env.update(
+        {
+            "FLCHAIN_AUDIT_REVEAL_S3_ENDPOINT": "https://objects.internal:9000",
+            "FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE": str(ca_bundle),
+        }
+    )
+    findings = audit_reveal_store_findings(
+        env,
+        mode="production",
+        enabled_roles={"worker"},
+    )
+    assert any("independent acceptance is required" in item for item in findings)
+    assert any("fake/MinIO tests" in item for item in findings)
+
+
+def test_audit_reveal_cloudformation_template_has_least_privilege_controls():
+    base_path = ROOT / "scripts" / "audit-reveal-s3-cloudformation.json"
+    writer_path = ROOT / "scripts" / "audit-reveal-s3-writer-cloudformation.json"
+    base = json.loads(base_path.read_text(encoding="utf-8"))
+    writer = json.loads(writer_path.read_text(encoding="utf-8"))
+    assert cloudformation_template_findings(base) == []
+    assert writer_cloudformation_template_findings(writer) == []
+
+    assert "WriterPolicy" not in base["Resources"]
+    assert "WorkerPrefix" not in base["Parameters"]
+    assert set(writer["Parameters"]) == {
+        "BaseStackName",
+        "WorkerPrefix",
+        "WriterRoleName",
+    }
+    assert "GenesisHash" not in writer["Parameters"]
+    assert "AuditRevealPrefix" not in writer["Parameters"]
+    serialized_writer = json.dumps(writer, sort_keys=True)
+    assert "${BaseStackName}-GenesisHash" in serialized_writer
+    assert "${BaseStackName}-AuditRevealPrefix" in serialized_writer
+    assert base["Resources"]["ReaderPolicy"]["Properties"]["Roles"] == [
+        {"Ref": "ReaderRoleName"}
+    ]
+    janitor = base["Resources"]["JanitorPolicy"]
+    assert janitor["Properties"]["Roles"] == [{"Ref": "JanitorRoleName"}]
+    janitor_actions = janitor["Properties"]["PolicyDocument"]["Statement"][0]["Action"]
+    assert "s3:DeleteObjectVersion" in janitor_actions
+    assert "s3:DeleteObject" not in janitor_actions
+    assert set(writer["Resources"]) == {"WriterPolicy"}
+    assert writer["Resources"]["WriterPolicy"]["Properties"]["Roles"] == [
+        {"Ref": "WriterRoleName"}
+    ]
+
+    widened = json.loads(json.dumps(writer))
+    widened["Resources"]["WriterPolicy"]["Properties"]["PolicyDocument"]["Statement"][
+        0
+    ]["Action"] = ["s3:GetObject", "s3:ListBucket"]
+    findings = writer_cloudformation_template_findings(widened)
+    assert any("WriterPolicy actions" in item for item in findings)
+
+    unversioned_delete = json.loads(json.dumps(base))
+    actions = unversioned_delete["Resources"]["JanitorPolicy"]["Properties"][
+        "PolicyDocument"
+    ]["Statement"][0]["Action"]
+    actions.append("s3:DeleteObject")
+    assert any(
+        "JanitorPolicy actions" in item or "unversioned" in item
+        for item in cloudformation_template_findings(unversioned_delete)
+    )
+
+    nonconditional = json.loads(json.dumps(base))
+    statements = nonconditional["Resources"]["AuditRevealBucketPolicy"]["Properties"][
+        "PolicyDocument"
+    ]["Statement"]
+    statements[:] = [
+        statement
+        for statement in statements
+        if statement["Sid"] != "DenyNonConditionalObjectCreation"
+    ]
+    assert any(
+        "DenyNonConditionalObjectCreation" in item
+        for item in cloudformation_template_findings(nonconditional)
+    )
+
+
+def test_audit_reveal_base_template_rejects_missing_role_separation_rule():
+    path = ROOT / "scripts" / "audit-reveal-s3-cloudformation.json"
+    template = json.loads(path.read_text(encoding="utf-8"))
+    template["Rules"].pop("SeparateReaderAndJanitorRoles")
+
+    assert any(
+        "ReaderRoleName equals JanitorRoleName" in item
+        for item in cloudformation_template_findings(template)
+    )
+
+
+def test_audit_reveal_writer_template_rejects_manual_chain_binding_parameter():
+    path = ROOT / "scripts" / "audit-reveal-s3-writer-cloudformation.json"
+    template = json.loads(path.read_text(encoding="utf-8"))
+    template["Parameters"]["GenesisHash"] = {"Type": "String"}
+
+    assert any(
+        "chain/prefix values must be imported" in item
+        for item in writer_cloudformation_template_findings(template)
+    )
+
+
+class _HealthyAuditRevealS3:
+    def __init__(self, *, bucket: str, kms_key_id: str, region: str, prefix: str):
+        self.bucket = bucket
+        self.kms_key_id = kms_key_id
+        self.region = region
+        self.prefix = prefix
+
+    def head_bucket(self, **_kwargs):
+        return {}
+
+    def get_bucket_location(self, **_kwargs):
+        return {"LocationConstraint": self.region}
+
+    def get_bucket_versioning(self, **_kwargs):
+        return {"Status": "Enabled"}
+
+    def get_public_access_block(self, **_kwargs):
+        return {
+            "PublicAccessBlockConfiguration": {
+                "BlockPublicAcls": True,
+                "BlockPublicPolicy": True,
+                "IgnorePublicAcls": True,
+                "RestrictPublicBuckets": True,
+            }
+        }
+
+    def get_bucket_policy_status(self, **_kwargs):
+        return {"PolicyStatus": {"IsPublic": False}}
+
+    def get_bucket_ownership_controls(self, **_kwargs):
+        return {
+            "OwnershipControls": {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]}
+        }
+
+    def get_bucket_encryption(self, **_kwargs):
+        return {
+            "ServerSideEncryptionConfiguration": {
+                "Rules": [
+                    {
+                        "ApplyServerSideEncryptionByDefault": {
+                            "SSEAlgorithm": "aws:kms",
+                            "KMSMasterKeyID": self.kms_key_id,
+                        },
+                        "BucketKeyEnabled": False,
+                    }
+                ]
+            }
+        }
+
+    def get_object_lock_configuration(self, **_kwargs):
+        return {
+            "ObjectLockConfiguration": {
+                "ObjectLockEnabled": "Enabled",
+                "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": 30}},
+            }
+        }
+
+    def get_bucket_policy(self, **_kwargs):
+        object_arn = f"arn:aws:s3:::{self.bucket}/{self.prefix}/*"
+        return {
+            "Policy": json.dumps(
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Sid": "DenyInsecureTransport",
+                            "Effect": "Deny",
+                            "Principal": "*",
+                            "Action": "s3:*",
+                            "Resource": [
+                                f"arn:aws:s3:::{self.bucket}",
+                                f"arn:aws:s3:::{self.bucket}/*",
+                            ],
+                            "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+                        },
+                        {
+                            "Sid": "DenyMissingKmsKeyHeader",
+                            "Effect": "Deny",
+                            "Principal": "*",
+                            "Action": "s3:PutObject",
+                            "Resource": object_arn,
+                            "Condition": {
+                                "Null": {
+                                    "s3:x-amz-server-side-encryption-aws-kms-key-id": "true"
+                                }
+                            },
+                        },
+                        {
+                            "Sid": "DenyNonConditionalObjectCreation",
+                            "Effect": "Deny",
+                            "Principal": "*",
+                            "Action": "s3:PutObject",
+                            "Resource": object_arn,
+                            "Condition": {
+                                "Bool": {"s3:ObjectCreationOperation": "true"},
+                                "Null": {"s3:if-none-match": "true"},
+                            },
+                        },
+                        {
+                            "Sid": "DenyWrongEncryptionAlgorithm",
+                            "Effect": "Deny",
+                            "Principal": "*",
+                            "Action": "s3:PutObject",
+                            "Resource": object_arn,
+                            "Condition": {
+                                "StringNotEquals": {
+                                    "s3:x-amz-server-side-encryption": "aws:kms"
+                                }
+                            },
+                        },
+                        {
+                            "Sid": "DenyWrongKmsKey",
+                            "Effect": "Deny",
+                            "Principal": "*",
+                            "Action": "s3:PutObject",
+                            "Resource": object_arn,
+                            "Condition": {
+                                "StringNotEquals": {
+                                    "s3:x-amz-server-side-encryption-aws-kms-key-id": self.kms_key_id
+                                }
+                            },
+                        },
+                    ],
+                }
+            )
+        }
+
+
+class _HealthyAuditRevealKms:
+    def __init__(self, kms_key_id: str):
+        self.kms_key_id = kms_key_id
+
+    def describe_key(self, **_kwargs):
+        return {
+            "KeyMetadata": {
+                "Arn": self.kms_key_id,
+                "Enabled": True,
+                "KeyManager": "CUSTOMER",
+                "KeyState": "Enabled",
+                "KeyUsage": "ENCRYPT_DECRYPT",
+                "KeySpec": "SYMMETRIC_DEFAULT",
+            }
+        }
+
+    def get_key_rotation_status(self, **_kwargs):
+        return {"KeyRotationEnabled": True}
+
+
+def test_audit_reveal_s3_read_only_preflight_accepts_all_required_controls():
+    env = _valid_audit_reveal_s3_env()
+    bucket = env["FLCHAIN_AUDIT_REVEAL_S3_BUCKET"]
+    kms_key_id = env["FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID"]
+    region = env["FLCHAIN_AUDIT_REVEAL_S3_REGION"]
+    findings = audit_reveal_bucket_findings(
+        _HealthyAuditRevealS3(
+            bucket=bucket,
+            kms_key_id=kms_key_id,
+            region=region,
+            prefix="audit-reveals",
+        ),
+        _HealthyAuditRevealKms(kms_key_id),
+        bucket=bucket,
+        expected_bucket_owner=env["FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER"],
+        kms_key_id=kms_key_id,
+        region=region,
+        min_retention_days=30,
+    )
+    assert findings == []
+
+
+def test_audit_reveal_s3_read_only_preflight_fails_closed_on_weak_controls():
+    env = _valid_audit_reveal_s3_env()
+    bucket = env["FLCHAIN_AUDIT_REVEAL_S3_BUCKET"]
+    kms_key_id = env["FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID"]
+    region = env["FLCHAIN_AUDIT_REVEAL_S3_REGION"]
+
+    class WeakS3(_HealthyAuditRevealS3):
+        def get_bucket_versioning(self, **_kwargs):
+            return {"Status": "Suspended"}
+
+        def get_public_access_block(self, **_kwargs):
+            raise RuntimeError("AccessDenied")
+
+        def get_object_lock_configuration(self, **_kwargs):
+            return {
+                "ObjectLockConfiguration": {
+                    "ObjectLockEnabled": "Enabled",
+                    "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 1}},
+                }
+            }
+
+    class WeakKms(_HealthyAuditRevealKms):
+        def get_key_rotation_status(self, **_kwargs):
+            return {"KeyRotationEnabled": False}
+
+    findings = audit_reveal_bucket_findings(
+        WeakS3(
+            bucket=bucket,
+            kms_key_id=kms_key_id,
+            region=region,
+            prefix="audit-reveals",
+        ),
+        WeakKms(kms_key_id),
+        bucket=bucket,
+        expected_bucket_owner=env["FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER"],
+        kms_key_id=kms_key_id,
+        region=region,
+        min_retention_days=30,
+    )
+    assert any("versioning" in item for item in findings)
+    assert any("public-access block could not be read" in item for item in findings)
+    assert any("COMPLIANCE" in item for item in findings)
+    assert any("shorter than configured" in item for item in findings)
+    assert any("rotation" in item for item in findings)
+
+
+def test_audit_reveal_s3_offline_preflight_disclaims_fleet_acceptance():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/check_audit_reveal_s3.py",
+            "--offline-template-only",
+        ],
+        cwd=str(ROOT),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "not multi-host" in result.stdout
+    assert "fleet-acceptance" in result.stdout
+    assert "actual managed-policy attachments" in result.stdout
+    assert "403 is expected until expiry" in result.stdout
+    assert "cleanup must retry" in result.stdout
+    assert "base and per-worker policy templates" in result.stdout
+    assert "Custom S3-compatible endpoints" in result.stdout
+    assert "not AWS S3 equivalence evidence" in result.stdout

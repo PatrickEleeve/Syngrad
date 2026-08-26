@@ -71,6 +71,88 @@ def test_production_audit_voter_requires_durable_nonce_state():
     )
 
 
+def test_verifier_reveal_store_is_reader_pinned_to_connected_genesis(monkeypatch):
+    captured = {}
+
+    class _Chain:
+        def get_genesis_hash(self):
+            return b"v" * 32
+
+        def verify_audit_reveal_signature(self, *_args):
+            return True
+
+    def fake_builder(env, **kwargs):
+        captured["env"] = dict(env)
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(
+        "flchain_fl.audit_object_store.build_audit_reveal_store",
+        fake_builder,
+    )
+    repository = verifier_loop._build_verifier_audit_reveal_store(
+        _Chain(),
+        deployment_mode="production",
+        environ={"FLCHAIN_AUDIT_REVEAL_STORE": "s3"},
+    )
+
+    assert repository is not None
+    assert captured["role"].value == "reader"
+    assert captured["genesis_hash"] == b"v" * 32
+    assert callable(captured["verifier"])
+
+
+def test_verifier_reveal_store_local_shorthand_is_not_a_production_default(
+    monkeypatch, tmp_path
+):
+    captured = {}
+
+    class _Chain:
+        def get_genesis_hash(self):
+            return b"v" * 32
+
+    def fake_builder(env, **_kwargs):
+        captured.update(env)
+        return object()
+
+    monkeypatch.setattr(
+        "flchain_fl.audit_object_store.build_audit_reveal_store",
+        fake_builder,
+    )
+    verifier_loop._build_verifier_audit_reveal_store(
+        _Chain(),
+        deployment_mode="dev",
+        environ={"FLCHAIN_DP_AUDIT_REVEAL_DIR": str(tmp_path)},
+    )
+    assert captured["FLCHAIN_AUDIT_REVEAL_STORE"] == "local"
+
+    with pytest.raises(RuntimeError, match="require FLCHAIN_AUDIT_REVEAL_STORE=s3"):
+        verifier_loop._build_verifier_audit_reveal_store(
+            _Chain(),
+            deployment_mode="production",
+            environ={"FLCHAIN_DP_AUDIT_REVEAL_DIR": str(tmp_path)},
+        )
+    with pytest.raises(RuntimeError, match="allowed only"):
+        verifier_loop._build_verifier_audit_reveal_store(
+            _Chain(),
+            deployment_mode="production",
+            environ={
+                "FLCHAIN_AUDIT_REVEAL_STORE": "local",
+                "FLCHAIN_DP_AUDIT_REVEAL_DIR": str(tmp_path),
+            },
+        )
+    verifier_loop._build_verifier_audit_reveal_store(
+        _Chain(),
+        deployment_mode="production",
+        environ={
+            "FLCHAIN_AUDIT_REVEAL_STORE": "local",
+            "FLCHAIN_DP_AUDIT_REVEAL_DIR": str(tmp_path),
+            "FLCHAIN_SINGLE_HOST_REHEARSAL": "1",
+        },
+    )
+    assert captured["FLCHAIN_DEPLOYMENT_MODE"] == "production"
+
+
 def test_runtime_fingerprint_is_derived_not_read_from_operator_env(monkeypatch):
     pytest.importorskip("torch", reason="exercised by the CPU calibration CI job")
     claimed = "ab" * 32
@@ -107,8 +189,7 @@ def test_runtime_source_inventory_covers_local_import_closure():
     inventory = set(RUNTIME_SOURCE_FILES)
     package_dir = ROOT / "fl" / "flchain_fl"
     package_modules = {
-        path.stem: f"fl/flchain_fl/{path.name}"
-        for path in package_dir.glob("*.py")
+        path.stem: f"fl/flchain_fl/{path.name}" for path in package_dir.glob("*.py")
     }
     missing: list[tuple[str, str]] = []
     for relative in RUNTIME_SOURCE_FILES:

@@ -1,7 +1,7 @@
 # FLChain Threat Model (Testnet Program Baseline)
 
 Honest statement of what each mechanism does and does not defend against, as
-implemented at runtime spec_version 35 / FL protocol 4. Updated per milestone;
+implemented at runtime spec_version 36 / FL protocol 5. Updated per milestone;
 claims here must never be stronger than the code.
 
 ## Task profiles and privacy claims (spec 15)
@@ -47,11 +47,12 @@ chain safety/liveness.
 | Round attestation quorum (M4, spec 13) | A lying leader finalizing a bad round | `attest_round` by the DPoS delegate committee, ceil(2c/3), votes bound to the canonical proposal binding hash (swap/rotation invalidates votes). Inherits DPoS trust; the verifier sidecar only recomputes what is on-chain (sketch, advisory participant root) — transcript_root is byte-bound to the published DA transcript (the aggregator's anchor hash is a field inside it) and the verifier replays every stored byte — per-part sha256 for chunked payloads, then the reassembled whole. Deadline without quorum → `Challenged` + withholding slash. `finalize_unattested` is a genesis-gated legacy dev bridge (`allow_unattested_finalize=false` in production). |
 | Signed submission receipts (M4, spec 13; V3 digest in protocol 4) | Silent selective censorship by the leader | For protocol-4 chunks, the aggregator sr25519-signs the V3 receipt digest over protocol version, worker/task/shard, round/attempt, scope, `payload_root`, chunk index and chunk hash, after Merkle, cohort and chain-binding checks and, when the vector becomes complete, the whole-payload check. The chain round/attempt plus the unique task/shard commitment establish the challenged epoch; the receipt digest does not carry a separate epoch field. Workers persist receipts locally (`FLCHAIN_RECEIPT_DIR`). Historical receipt encodings/domains remain independently decodable. Limits: receipts require a chain identity and configured aggregator signing key. |
 | Challenge extrinsic (M4, spec 13; V3 evidence in protocol 4) | Conflicting proposals / provable omission | `submit_round_challenge` verifies the leader signature + mismatch (30% slash, eviction) or receipt + participant-set absence (20%). `SelectiveOmissionV3` additionally verifies the V3 domain/signature and requires its `payload_root` to equal the exact on-chain commitment; historical evidence variants retain their SCALE discriminants. Double-jeopardy is guarded per attempt. Withholding (2%/timeout, accumulating) and wrong aggregates (30%) are chain-detected without a challenge. |
-| DP attestation | Norm-level privacy leakage; sigma/policy under-reporting | **Policy attestation, not enforced DP-SGD.** Clips/noises the scalar norm; per-sample Opacus exists but is not wired into the committed pipeline. Spec 16 binds sample rate, clip norm, sigma and RDP accountant id; budget-enabled chains require it. Entropy is a verifiable VRF under an immutable pre-registered key over one exact delayed finalized beacon, preventing the old worker-selected beacon/key grind. The selected-only v2 reveal envelope is worker-sr25519-authenticated; it reads commitment/policy from chain and verifies beacon + VRF + attestation. Missing, unreadable, malformed or authentication-invalid material is `INCONCLUSIVE` and causes abstention, never worker FAIL. Honest limit: the selected committee learns the full seed and can remove noise from that audited scalar norm; unselected seeds stay private. The chain's conservative per-(worker,task) budget is authoritative; the local tight accountant is persistent but host-file rollback is not cryptographically prevented. |
+| DP attestation | Norm-level privacy leakage; sigma/policy under-reporting | **Policy attestation, not enforced DP-SGD.** Clips/noises the scalar norm; per-sample Opacus exists but is not wired into the committed pipeline. Spec 16 binds sample rate, clip norm, sigma and RDP accountant id; budget-enabled chains require it. Entropy is a verifiable VRF under an immutable pre-registered key over one exact delayed finalized beacon, preventing the old worker-selected beacon/key grind. The selected-only protocol-5 reveal is worker-sr25519-authenticated and binds the chain-pinned commitment/policy, beacon, VRF and attestation context. Missing, unreadable, malformed or authentication-invalid material is `INCONCLUSIVE` and causes abstention, never worker FAIL. Honest limit: authorized reveal readers learn the full seed and can remove noise from that audited scalar norm; unselected seeds stay private. The chain's conservative per-(worker,task) budget is authoritative; the local tight accountant is persistent but host-file rollback is not cryptographically prevented. |
 | Ceremony-bound public params (M7, spec 16) | Untraceable / operator-chosen RSA groups on production chains | `set_public_params` carries `transcript_hash`; with `AllowDemoParams=false`, `params_id` binds the transcript plus full canonical `N/g/h`, ordered CRT prime set, lift bound, threshold and randomness bound. Production tooling validates the referenced multi-party transcript and reads chain state back. Honest limit: the chain verifies the BINDING, not ceremony quality; distributed generation remains an external governance/deployment dependency validated by `scripts/verify_rsa_ceremony.py`. |
 | Finality-lagged round seed (M7, spec 16) | Head-author grinding of round randomness | `finalize_seed` entropy = the block hash `SeedFinalityLagBlocks` (5) below the head, folded with the RoundContext — the author including the extrinsic cannot also choose the entropy block. Residual: a heuristic finality depth, not an on-chain finality proof; ≥lag consecutive colluding authors, or a >lag reorg during a finality stall, can still bias it. |
 | Secure aggregation (pairwise masking) | Aggregator reading individual updates | Semi-honest; O(n²) DH bounds scale (~100 workers). |
 | Probabilistic audit + **re-execution** (P1–P3, spec 24–33) | Fabricated training | **25%** VRF selection. Before seven eligible bonded verifiers remain after excluding the audited worker, active DPoS delegates are the bootstrap fallback; the latch then closes permanently and exact 7/7 eligible non-worker committees are sampled from the verifier pool. This is conditional role separation, not proof of operator independence. Base and enumerable larger challenge committees vote in distinct commit–reveal domains (calls 8/9 and 16/17); call 18 permissionlessly retries a missing base draw without re-rolling an open window. An audit re-executes `AuditedStepsPerRound` (3) steps of the worker's pre-committed transcript against a pre-committed dataset and compares state under ε. Signed input remains untrusted: 64 MiB plus JSON structure/mapping/tensor-rank/element/dtype caps are checked before allocation, and any excess is `INCONCLUSIVE`/abstention. Honest limits: a SPOT CHECK, not a proof; real fleet calibration remains a launch gate; economics use creator-declared `C_round` and conventional λ = 3; beacon entropy remains grindable by consecutive colluding authors. |
+| Chain-anchored remote audit reveal (FL protocol 5, spec 36) | Cross-chain/context replay, worker equivocation between verifier readers, mutable remote bytes, and best-head context mixing | One GRANDPA-finalized snapshot supplies genesis, raw worker account, audit key, beacon/leaf count/selected steps, exact policy and all commitment roots. The worker fsyncs one signed v3 envelope, commits its non-zero SHA-256 through FlPow call 19, waits for that exact digest at a finalized head, then conditionally creates the S3 object. Verifiers require exact digest/context/signature equality and read non-destructively. Honest limits: S3/IAM/KMS are trusted control planes; SSE-KMS is not committee-only client-side encryption; authorized reader principals can see raw records; a missing/unavailable object has no cryptographic fault attribution and therefore causes abstention. Bucket policy, retention/versioning, credential separation and multi-host failure evidence remain production gates. |
 | Backed reward pot + guarded completion (spec 34) | Reward inflation, sibling-escrow theft, premature refunds, Root injection, unbacked/double claims | A verified contribution moves only the amount actually drawn from the creator's named task reserve into the `fl/rewar` sovereign pot; it does not burn currency and recreate an IOU. `CreatorRewardEscrowTotal` must equal the creator's shared named reserve, so one corrupt per-task ledger cannot consume a sibling task's backing. Every epoch pool must exactly equal its spec-34 `BackedEpochRewardPool`; cross-epoch or same-epoch subsidy of legacy state fails closed. Settlement waits for terminal audit/challenge state, creates a one-block-delayed pending entitlement, and a bounded crank makes it claimable before the beneficiary claims real pot funds. Completion requires a transactional creator/Root request (call 18), immediately rejects new commitments, snapshots committed/live shards through `VerifiedV2CommitmentShards` into Aggregation `CompletionDrainStatus` / `CompletionDrainPendingShards`, waits at least 1,400 blocks, then lets any signer finalize only after aggregation, audit/challenge and reward state drains; the refund always goes to the stored creator. The snapshot preserves barrier carry but only pending admitted shards may run, preventing both partial multi-shard finality and unbounded shutdown cadence. `PendingSelectionsByTask` and `UnsettledRewardEpochsByTask` keep the cross-pallet guard task-local. A missing live-request snapshot fails closed as undrained, and infrastructure or terminal barrier failure keeps rewards withheld, never worker FAIL. Call 0 is a tombstone, frozen legacy `RewardBalances` is not claimable, and spec 34 requires a testnet reset of all new caches/counters rather than bypassing these guards. |
 | Slashing (named reserves) | Cheap cheating | Real reserved-currency burns for workers AND (spec 13) aggregators: `AGGREGATOR_RESERVE_ID` slashed 30/30/20/2% (wrong aggregate / conflicting proposal / proven omission / per-timeout withholding), 30%-tier slashes evict from the leader registry. Worker and aggregator unbonding go through `UnbondingDelay` (A2, spec 20): the account leaves service immediately but the named reserve stays reserved and fully slashable by late-landing audits and challenges until claimed. Production genesis must set it positive (`check_prod_spec.py` asserts it) and it MUST exceed the audit-resolution horizon. |
 | Consensus (Aura + GRANDPA) | Chain safety | The GRANDPA voter set is rotated per session from the DPoS election (`SessionManager = historical::NoteHistoricalRoot<Runtime, Dpos>`, atomic `SessionKeys{aura, grandpa}`); equivocation slashing landed at M1. Residual: multi-validator rotation is verified in tests, not yet on a live multi-machine network (B2). Clock skew is a hard liveness requirement (3s slots). |
@@ -112,17 +113,18 @@ for the aggregator. Its boundaries are:
   loop; restart recovery therefore remains an operational/code gap rather than
   a claimed guarantee.
 
-This is **masked-update payload transport**, not audit-reveal data
-availability. It never publishes the selected PoTT records, optimizer state or
-other verifier reveal material, and supplies no verifier read ACL,
-confidentiality or accountable remote-availability receipt. The POSIX
-audit-reveal mailbox and its A5 replacement remain a separate launch blocker.
+This remains **masked-update payload transport**, not audit-reveal data
+availability. Protocol 5 supplies the separate chain-anchored S3-compatible
+reveal path described above; the two transports do not substitute for one
+another. The reveal path provides exact-byte integrity and deployable role
+separation, but not a cryptographic availability receipt or fault attribution
+for an absent object.
 
 ## Top open risks (ranked, drive the roadmap)
 
 **Read this first.** Items 1–9 are closed or mitigated; they are kept
 struck-through because the RESIDUALS under each are the part that still
-  matters. As of spec 35 / FL protocol 4 the genuinely open items are:
+  matters. As of spec 36 / FL protocol 5 the genuinely open items are:
 
 * **A launch blocker that is not a code gap**: ε — the audit's tolerance —
   has never been measured across heterogeneous hardware (7b). Everything
@@ -131,10 +133,11 @@ struck-through because the RESIDUALS under each are the part that still
 * **The T1 audit reveal** (item 10): bounded, enforced and counted, but a
   real disclosure of raw records, and deliberately not folded into ε.
 * **Volumetric DoS** (item 11): deployment-level.
-* **Remote audit-reveal DA is a launch blocker**: protocol-4 payload transport
-  carries masked update chunks only. The signed reveal envelope authenticates
-  content, but shared POSIX supplies neither accountable remote availability nor
-  production confidentiality/role ACLs.
+* **Remote audit-reveal production acceptance is a launch blocker**: the
+  protocol-5 S3 path and chain digest are implemented, but production still
+  needs reviewed IAM/KMS/bucket controls, retention/versioning, credential
+  separation and multi-host failure/soak evidence. Storage absence remains
+  unattributable and therefore cannot justify worker FAIL.
 * Plus the standing residuals under 4, 7, 8 and 9 — read them, not the
   strikethroughs.
 
@@ -145,7 +148,7 @@ struck-through because the RESIDUALS under each are the part that still
    substitution with a required chain-bound `payload_root`, frozen prepare
    cohort and V3 omission evidence. Residuals are the process-local aggregator
    upload state and incomplete automatic daemon-restart replay described above;
-   neither changes the separate audit-reveal DA blocker.
+   neither is supplied by the separate protocol-5 audit-reveal path.
 4. ~~Single-verdict aggregation / unprovable censorship~~ — closed at M4
    (attestation quorum, receipts, challenges, slashing). The audit-committee
    trust residual is conditionally mitigated: after seven eligible bonded
@@ -208,12 +211,14 @@ struck-through because the RESIDUALS under each are the part that still
    multiplier; permissioned profile admission is still a first-launch
    assumption because off-profile traffic can waste bounded audit capacity.
    Open worker admission remains blocked on an on-chain profile binding;
-   *(i)* the v2 reveal envelope authenticates worker content, but the
-   shared-filesystem transport has no signed availability receipt, so a missing
-   object cannot distinguish worker withholding from NFS or mount failure.
-   Verifiers abstain rather than slash on that ambiguity. Shared POSIX is only a
-   trusted single-host rehearsal; authenticated/confidential remote DA with
-   per-worker write and verifier read ACLs remains a launch dependency. The
+   *(i)* protocol 5 anchors one exact worker-signed v3 envelope digest on chain
+   and conditionally creates a role-scoped, SSE-KMS S3 object. It prevents
+   cross-context replay and post-anchor byte substitution, but has no signed
+   availability receipt: a missing object still cannot distinguish worker
+   withholding from S3/IAM/KMS or network failure. Verifiers abstain rather
+   than slash on that ambiguity. Shared POSIX remains a trusted single-host
+   rehearsal; reviewed remote IAM/KMS/bucket controls and multi-host evidence
+   remain launch dependencies. The
    operator's persistent cleanup queue plus call 15 finalization/pruning, call
    12 challenge adjudication, calls 16/17 challenge voting and call 18 missing-
    committee retry (from the frozen beacon, with durable operator backoff)

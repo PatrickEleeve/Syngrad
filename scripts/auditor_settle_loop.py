@@ -32,26 +32,31 @@ Run one instance per devnet (any machine), e.g. in the worker image:
       --entrypoint python docker-worker /app/loop.py
 
 Workers publish DP reveal material only after the corresponding commitment is
-present in ``PendingAudits``.  Configure the worker and this operator with the
-same private ``FLCHAIN_DP_AUDIT_REVEAL_DIR``. Missing reveals wait for
-``AUDIT_REVEAL_GRACE_BLOCKS`` and then fail; they are never treated as passing.
-A local-only unverified bypass exists for emergency development use, but is
-explicit and rejected in production.
+present in ``PendingAudits``. Production uses the role-scoped remote S3 reveal
+repository; an explicitly acknowledged single-host rehearsal may retain the
+local directory repository. Missing or unavailable reveal infrastructure does
+not create a worker verdict. A local-only unverified bypass exists for
+emergency development use, but is explicit and rejected in production.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import stat
 import tempfile
 import time
 import traceback
+from pathlib import Path
 
+from flchain_fl.audit_object_store import (
+    AuditRevealStoreRole,
+    S3AuditRevealStore,
+    build_audit_reveal_store,
+)
 from flchain_fl.audit_transport import AuditRevealStore, AuditRevealStoreError
 from flchain_fl.chain_client import SubstrateRPCClient, _validate_signer_uri
-from flchain_fl.settlement import AuditorDaemon, PASS_SCORE_BPS, SettlementDriver
+from flchain_fl.settlement import PASS_SCORE_BPS, AuditorDaemon, SettlementDriver
 
 RPC_URL = os.getenv("CHAIN_RPC_URL", "ws://node:9944")
 TASK_ID = int(os.getenv("TASK_ID", "0"))
@@ -63,24 +68,19 @@ OPERATOR_SHARDS = [
 ]
 SETTLE_LAG = 1  # settle epochs strictly older than (current - SETTLE_LAG)
 DEPLOYMENT_MODE = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+REVEAL_BACKEND = os.getenv("FLCHAIN_AUDIT_REVEAL_STORE", "").strip().lower()
 REVEAL_DIRECTORY = os.getenv("FLCHAIN_DP_AUDIT_REVEAL_DIR")
 MIN_DP_SIGMA_QUANTIZED = int(os.getenv("MIN_DP_SIGMA_QUANTIZED", "0"))
 AUDIT_REVEAL_GRACE_BLOCKS = int(os.getenv("AUDIT_REVEAL_GRACE_BLOCKS", "20"))
-AUDIT_COMMITTEE_RETRY_BLOCKS = int(
-    os.getenv("AUDIT_COMMITTEE_RETRY_BLOCKS", "50")
-)
-SETTLE_BATCHES_PER_TICK = int(
-    os.getenv("OPERATOR_SETTLE_BATCHES_PER_TICK", "2")
-)
-MATURE_BATCHES_PER_TICK = int(
-    os.getenv("OPERATOR_MATURE_BATCHES_PER_TICK", "2")
-)
-MATURE_ITEMS_PER_BATCH = int(
-    os.getenv("OPERATOR_MATURE_ITEMS_PER_BATCH", "32")
-)
+AUDIT_COMMITTEE_RETRY_BLOCKS = int(os.getenv("AUDIT_COMMITTEE_RETRY_BLOCKS", "50"))
+SETTLE_BATCHES_PER_TICK = int(os.getenv("OPERATOR_SETTLE_BATCHES_PER_TICK", "2"))
+MATURE_BATCHES_PER_TICK = int(os.getenv("OPERATOR_MATURE_BATCHES_PER_TICK", "2"))
+MATURE_ITEMS_PER_BATCH = int(os.getenv("OPERATOR_MATURE_ITEMS_PER_BATCH", "32"))
 AUDIT_CLEANUP_STATE = os.getenv(
     "OPERATOR_AUDIT_CLEANUP_STATE",
-    "/var/lib/flchain-ops/audit-reveal-cleanup.json" if REVEAL_DIRECTORY else "",
+    "/var/lib/flchain-ops/audit-reveal-cleanup.json"
+    if REVEAL_BACKEND or REVEAL_DIRECTORY
+    else "",
 )
 _CLEANUP_SCHEMA = "flchain-audit-reveal-cleanup-v1"
 _MAX_CLEANUP_STATE_BYTES = 4 * 1024 * 1024
@@ -92,6 +92,9 @@ def _env_flag(name: str, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+SINGLE_HOST_REHEARSAL = _env_flag("FLCHAIN_SINGLE_HOST_REHEARSAL", False)
 
 
 # Attesting -> Finalized via the `finalize_unattested` DEV BRIDGE. With the
@@ -111,16 +114,16 @@ ALLOW_UNVERIFIED_AUDITS = _env_flag("OPERATOR_ALLOW_UNVERIFIED_AUDITS", False)
 # readers, all of which must `peek` the same selected reveal. Therefore the
 # operator is only an audit *closer* in production; explicit local/dev runs
 # may retain the historical one-reader resolver.
-RESOLVE_AUDITS = _env_flag(
-    "OPERATOR_RESOLVE_AUDITS", DEPLOYMENT_MODE != "production"
-)
+RESOLVE_AUDITS = _env_flag("OPERATOR_RESOLVE_AUDITS", DEPLOYMENT_MODE != "production")
 # Audit verdicts are a committee threshold vote (ceil(2c/3) of the DPoS
 # delegates). On the dev/devnet chains the operator holds the well-known
 # delegate keys and casts all votes itself; a production operator only
 # controls its own delegate key and relies on the other validators' loops.
 COMMITTEE_URIS = [
     uri.strip()
-    for uri in os.getenv("OPERATOR_COMMITTEE_URIS", "//Alice,//Bob,//Charlie").split(",")
+    for uri in os.getenv("OPERATOR_COMMITTEE_URIS", "//Alice,//Bob,//Charlie").split(
+        ","
+    )
     if uri.strip()
 ]
 
@@ -159,10 +162,77 @@ def build_chain() -> SubstrateRPCClient:
     )
 
 
+AuditRevealRepository = AuditRevealStore | S3AuditRevealStore
+
+
+def _build_operator_audit_reveal_store(
+    chain,
+    *,
+    role: AuditRevealStoreRole,
+    deployment_mode: str,
+    environ: dict[str, str] | None = None,
+) -> AuditRevealRepository | None:
+    """Build a role-scoped operator repository pinned to chain genesis."""
+    store_env = dict(os.environ if environ is None else environ)
+    mode = deployment_mode.strip().lower()
+    configured_mode = store_env.get("FLCHAIN_DEPLOYMENT_MODE", "").strip().lower()
+    if configured_mode and configured_mode != mode:
+        raise RuntimeError(
+            "audit reveal deployment mode differs from FLCHAIN_DEPLOYMENT_MODE"
+        )
+    store_env["FLCHAIN_DEPLOYMENT_MODE"] = mode
+    production = mode == "production"
+    backend = store_env.get("FLCHAIN_AUDIT_REVEAL_STORE", "").strip().lower()
+    directory = store_env.get("FLCHAIN_DP_AUDIT_REVEAL_DIR", "").strip()
+    rehearsal = store_env.get("FLCHAIN_SINGLE_HOST_REHEARSAL", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+    if not backend:
+        if production:
+            raise RuntimeError(
+                "production operators require FLCHAIN_AUDIT_REVEAL_STORE=s3; "
+                "local storage requires both FLCHAIN_AUDIT_REVEAL_STORE=local "
+                "and FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+            )
+        if not directory:
+            return None
+        store_env["FLCHAIN_AUDIT_REVEAL_STORE"] = "local"
+        backend = "local"
+
+    if production and backend != "s3" and not (backend == "local" and rehearsal):
+        raise RuntimeError(
+            "production operators require the remote S3 audit reveal store; "
+            "FLCHAIN_AUDIT_REVEAL_STORE=local is allowed only with "
+            "FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+        )
+
+    genesis_reader = getattr(chain, "get_genesis_hash", None)
+    if not callable(genesis_reader):
+        raise RuntimeError(  # noqa: TRY004 - capability/configuration error
+            "chain client cannot pin the audit reveal genesis hash"
+        )
+    try:
+        genesis_hash = genesis_reader()
+    except Exception as exc:
+        raise RuntimeError("could not read the connected chain genesis hash") from exc
+
+    return build_audit_reveal_store(
+        store_env,
+        role=role,
+        genesis_hash=genesis_hash,
+    )
+
+
 def validate_audit_transport_config(
     *,
     deployment_mode: str,
     reveal_directory: str | None,
+    reveal_backend: str | None = None,
+    single_host_rehearsal: bool = False,
     allow_unverified_audits: bool,
     resolve_audits: bool = False,
     committee_uris: list[str] | None = None,
@@ -180,14 +250,18 @@ def validate_audit_transport_config(
             "OPERATOR_RESOLVE_AUDITS is forbidden in production: the legacy "
             "resolver consumes the shared reveal needed by verifier committees"
         )
-    if not reveal_directory:
+    backend = str(reveal_backend or "").strip().lower()
+    if backend != "s3" and not (backend == "local" and single_host_rehearsal):
         raise RuntimeError(
-            "FLCHAIN_DP_AUDIT_REVEAL_DIR is required for production cleanup"
+            "production audit cleanup requires FLCHAIN_AUDIT_REVEAL_STORE=s3; "
+            "local is allowed only with FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+        )
+    if backend == "local" and not reveal_directory:
+        raise RuntimeError(
+            "FLCHAIN_DP_AUDIT_REVEAL_DIR is required for a local rehearsal"
         )
     if not cleanup_state_path:
-        raise RuntimeError(
-            "OPERATOR_AUDIT_CLEANUP_STATE is required in production"
-        )
+        raise RuntimeError("OPERATOR_AUDIT_CLEANUP_STATE is required in production")
     # The `//Alice,//Bob,//Charlie` default is the local/dev committee and
     # must never reach production: those keys are public.
     for uri in committee_uris or []:
@@ -263,8 +337,7 @@ def drain_pending_audits(
                 )
                 bypassed += 1
                 print(
-                    "UNVERIFIED DEV AUDIT BYPASS: "
-                    f"epoch={key[2]} worker={key[0]}",
+                    f"UNVERIFIED DEV AUDIT BYPASS: epoch={key[2]} worker={key[0]}",
                     flush=True,
                 )
             else:
@@ -531,7 +604,11 @@ def prune_terminal_audit_reveals(
 
         try:
             reveal_store.delete(*identity)
-        except OSError:
+        except (OSError, AuditRevealStoreError):
+            # Retention, missing version identity, checksum/KMS metadata drift,
+            # and remote availability are all typed store failures. None makes
+            # terminal evidence safe to forget, and one bad entry must not
+            # prevent the rest of the bounded queue from being examined.
             retained.append(entry)
             continue
         deleted += 1
@@ -620,9 +697,7 @@ def close_elapsed_audit_votes(
                         identity,
                         now + max(1, int(retry_backoff_blocks)),
                     )
-                chain.retry_audit_committee(
-                    int(task_id), worker, epoch, shard_index
-                )
+                chain.retry_audit_committee(int(task_id), worker, epoch, shard_index)
                 waiting += 1
                 continue
             if now < int(deadline):
@@ -631,16 +706,12 @@ def close_elapsed_audit_votes(
             chain.close_audit_vote(int(task_id), worker, epoch, shard_index)
             closed += 1
         except Exception as exc:  # noqa: BLE001 - one audit must not block others
-            if any(
-                marker in str(exc)
-                for marker in ("AuditVoteOpen", "AuditNotFound")
-            ):
+            if any(marker in str(exc) for marker in ("AuditVoteOpen", "AuditNotFound")):
                 waiting += 1
                 continue
             waiting += 1
             print(
-                f"audit vote close deferred: epoch={epoch} worker={worker} "
-                f"error={exc}",
+                f"audit vote close deferred: epoch={epoch} worker={worker} error={exc}",
                 flush=True,
             )
     return closed, waiting
@@ -669,15 +740,10 @@ def close_elapsed_audit_challenges(chain, *, task_id: int) -> tuple[int, int]:
             if deadline is None or now < int(deadline):
                 waiting += 1
                 continue
-            chain.close_audit_challenge(
-                int(task_id), worker, epoch, shard_index
-            )
+            chain.close_audit_challenge(int(task_id), worker, epoch, shard_index)
             closed += 1
         except Exception as exc:  # noqa: BLE001 - isolate independent challenges
-            if any(
-                marker in str(exc)
-                for marker in ("AuditVoteOpen", "AuditNotFound")
-            ):
+            if any(marker in str(exc) for marker in ("AuditVoteOpen", "AuditNotFound")):
                 waiting += 1
                 continue
             waiting += 1
@@ -756,9 +822,7 @@ class RewardMaturityCrank:
         cursor = int(self.chain.get_reward_maturity_cursor())
         next_reward_id = int(self.chain.get_next_reward_id())
         pending = (
-            self.chain.get_pending_reward(cursor)
-            if cursor < next_reward_id
-            else None
+            self.chain.get_pending_reward(cursor) if cursor < next_reward_id else None
         )
         return cursor, next_reward_id, pending
 
@@ -823,6 +887,8 @@ def main() -> None:
     validate_audit_transport_config(
         deployment_mode=DEPLOYMENT_MODE,
         reveal_directory=REVEAL_DIRECTORY,
+        reveal_backend=REVEAL_BACKEND,
+        single_host_rehearsal=SINGLE_HOST_REHEARSAL,
         allow_unverified_audits=ALLOW_UNVERIFIED_AUDITS,
         resolve_audits=RESOLVE_AUDITS,
         committee_uris=COMMITTEE_URIS,
@@ -835,11 +901,34 @@ def main() -> None:
         max_batches=MATURE_BATCHES_PER_TICK,
         max_items=MATURE_ITEMS_PER_BATCH,
     )
-    reveal_store = (
-        AuditRevealStore(REVEAL_DIRECTORY)
-        if REVEAL_DIRECTORY and (RESOLVE_AUDITS or AUDIT_CLEANUP_STATE)
+    if RESOLVE_AUDITS and REVEAL_BACKEND == "s3":
+        raise RuntimeError(
+            "the legacy one-reader audit resolver cannot consume the remote "
+            "S3 repository; set OPERATOR_RESOLVE_AUDITS=0 and run verifier "
+            "committee sidecars"
+        )
+    resolver_store = (
+        _build_operator_audit_reveal_store(
+            chain,
+            role=AuditRevealStoreRole.READER,
+            deployment_mode=DEPLOYMENT_MODE,
+        )
+        if RESOLVE_AUDITS
         else None
     )
+    janitor_store = (
+        _build_operator_audit_reveal_store(
+            chain,
+            role=AuditRevealStoreRole.JANITOR,
+            deployment_mode=DEPLOYMENT_MODE,
+        )
+        if AUDIT_CLEANUP_STATE
+        else None
+    )
+    if AUDIT_CLEANUP_STATE and janitor_store is None:
+        raise RuntimeError(
+            "OPERATOR_AUDIT_CLEANUP_STATE requires a configured audit reveal store"
+        )
     configured_start_raw = os.getenv("OPERATOR_START_EPOCH")
     configured_start = (
         int(configured_start_raw) if configured_start_raw is not None else None
@@ -952,7 +1041,10 @@ def main() -> None:
             elif profile == "V1Norm":
                 try:
                     cur = chain.get_task_epoch(TASK_ID)
-                    if any(int(dict(x).get("epoch", -1)) == cur for x in chain.list_commitments(TASK_ID)):
+                    if any(
+                        int(dict(x).get("epoch", -1)) == cur
+                        for x in chain.list_commitments(TASK_ID)
+                    ):
                         chain.advance_task_epoch(TASK_ID)
                         new = chain.get_task_epoch(TASK_ID)
                         if new != cur:
@@ -979,7 +1071,7 @@ def main() -> None:
                     drain_pending_audits(
                         chain,
                         task_id=TASK_ID,
-                        reveal_store=reveal_store,
+                        reveal_store=resolver_store,
                         committee_uris=COMMITTEE_URIS,
                         min_dp_sigma_quantized=MIN_DP_SIGMA_QUANTIZED,
                         allow_unverified_audits=ALLOW_UNVERIFIED_AUDITS,
@@ -993,10 +1085,10 @@ def main() -> None:
                         retry_backoff_blocks=AUDIT_COMMITTEE_RETRY_BLOCKS,
                     )
                     close_elapsed_audit_challenges(chain, task_id=TASK_ID)
-                    if reveal_store is not None and AUDIT_CLEANUP_STATE:
+                    if janitor_store is not None and AUDIT_CLEANUP_STATE:
                         deleted, retained = prune_terminal_audit_reveals(
                             chain,
-                            reveal_store=reveal_store,
+                            reveal_store=janitor_store,
                             cleanup_state_path=AUDIT_CLEANUP_STATE,
                         )
                         if deleted:
@@ -1029,7 +1121,9 @@ def main() -> None:
                 int(dict(entry)["epoch"])
                 for entry in chain.list_pending_audits(TASK_ID)
             }
-            for past in range(last_settled + 1, max(current - SETTLE_LAG, last_settled)):
+            for past in range(
+                last_settled + 1, max(current - SETTLE_LAG, last_settled)
+            ):
                 try:
                     if chain.is_task_epoch_settled(TASK_ID, past):
                         last_settled = past
@@ -1053,7 +1147,9 @@ def main() -> None:
                             flush=True,
                         )
                         break
-                    print(f"settled epoch {past} (contributions={recorded})", flush=True)
+                    print(
+                        f"settled epoch {past} (contributions={recorded})", flush=True
+                    )
                     last_settled = past
                 except Exception:
                     traceback.print_exc()
@@ -1065,13 +1161,40 @@ def main() -> None:
             # A node restart leaves the websocket permanently broken; rebuild
             # the client (and the driver holding it) so the next pass works.
             try:
-                chain = build_chain()
-                driver = SettlementDriver(chain)
-                maturity_crank = RewardMaturityCrank(
-                    chain,
+                new_chain = build_chain()
+                new_resolver_store = (
+                    _build_operator_audit_reveal_store(
+                        new_chain,
+                        role=AuditRevealStoreRole.READER,
+                        deployment_mode=DEPLOYMENT_MODE,
+                    )
+                    if RESOLVE_AUDITS
+                    else None
+                )
+                new_janitor_store = (
+                    _build_operator_audit_reveal_store(
+                        new_chain,
+                        role=AuditRevealStoreRole.JANITOR,
+                        deployment_mode=DEPLOYMENT_MODE,
+                    )
+                    if AUDIT_CLEANUP_STATE
+                    else None
+                )
+                new_driver = SettlementDriver(new_chain)
+                new_maturity_crank = RewardMaturityCrank(
+                    new_chain,
                     max_batches=MATURE_BATCHES_PER_TICK,
                     max_items=MATURE_ITEMS_PER_BATCH,
                 )
+                # Publish the replacement set atomically only after the
+                # repository has been pinned to the replacement chain's
+                # genesis. A failed reconfiguration leaves the old set intact
+                # and the next pass retries the full reconnect.
+                chain = new_chain
+                resolver_store = new_resolver_store
+                janitor_store = new_janitor_store
+                driver = new_driver
+                maturity_crank = new_maturity_crank
                 print("rpc client reconnected", flush=True)
             except Exception:
                 traceback.print_exc()
