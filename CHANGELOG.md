@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- Live daemon submissions now preserve and decode the structured pallet/error
+  identity of an executed `ExtrinsicFailed` event across SCALE wrapper shapes.
+  Only an exact FlPow `VrfProofInvalid` rejection is retried with a freshly
+  bound VRF; other deterministic rejections remain fail-closed. Bounded worker
+  logs retain the complete actionable error, and a Rust/Python golden vector
+  locks the submission-context hash shared by both implementations.
 - Runtime spec 38 makes protocol-6 threshold unmasking reachable from ordinary
   task assignment. Every shard is scheduled to three distinct worker
   identities, capacity is solved with a deterministic bounded max-flow matcher,

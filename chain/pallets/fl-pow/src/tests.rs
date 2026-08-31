@@ -22,8 +22,8 @@ use crate::{
     GradientCommitment, GradientCommitmentData, IntegerCommitmentPayloadData, ModProofPayloadData,
     PendingAudits, PublicParamsPayload, PublicParamsPayloadData, RangeProofPayloadData,
     SquareProofPayloadData, VectorCommitmentMetaData, VerificationContext, VerificationError,
-    VrfOutputData, WorkerRecord, adjust_difficulty, construct_vrf_input, derive_vrf_output,
-    encode_vrf_proof, verify_commitment,
+    VrfOutputData, WorkerRecord, adjust_difficulty, audit_submission_context_hash,
+    construct_vrf_input, derive_vrf_output, encode_vrf_proof, verify_commitment,
 };
 use sp_core::{
     Pair,
@@ -277,6 +277,22 @@ fn prove_for<AccountId: Encode, Name, Primes>(
 
 fn test_vrf_keypair() -> sr25519::Pair {
     sr25519::Pair::from_seed(&[1u8; 32])
+}
+
+#[test]
+fn submission_context_hash_matches_python_golden_vector() {
+    let mut parent = [0u8; 32];
+    for (index, byte) in parent.iter_mut().enumerate() {
+        *byte = index as u8;
+    }
+    assert_eq!(
+        audit_submission_context_hash(&parent, 42),
+        [
+            0x97, 0xe0, 0x0f, 0xfc, 0x96, 0x9a, 0x21, 0x29, 0xee, 0x2c, 0x14, 0xbe,
+            0x1d, 0xa1, 0x77, 0x92, 0x10, 0x2b, 0xe2, 0x6e, 0xa3, 0x1c, 0x63, 0xf7,
+            0x19, 0x10, 0x5a, 0xc3, 0xe6, 0xbd, 0xef, 0x35,
+        ]
+    );
 }
 
 fn make_vrf_output(

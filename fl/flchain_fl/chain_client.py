@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -1552,6 +1553,19 @@ class _ExtrinsicDispatchFailure(ConnectionError):
     may retry a transient block/event lookup, but an executed dispatch failure
     must be surfaced immediately and must never become an inclusion timeout.
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        module_index: int | None = None,
+        error_index: int | None = None,
+        error_name: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.module_index = module_index
+        self.error_index = error_index
+        self.error_name = error_name
 
 
 class SubstrateRPCClient:
@@ -4745,6 +4759,14 @@ class SubstrateRPCClient:
             # Reset nonce cache so the next attempt re-fetches from chain.
             with self._nonce_lock:
                 self._cached_nonces.pop(signing_keypair.ss58_address, None)
+            # The extrinsic definitely executed and rolled back. Preserve its
+            # structured pallet/error identity so a higher-level caller may
+            # apply a narrowly scoped recovery rule (currently only a freshly
+            # signed VRF-context retry). Wrapping it as a generic connection
+            # error discards that evidence and previously left workers parked
+            # with an undecodable ``{'Module': ...}`` message.
+            if isinstance(exc, _ExtrinsicDispatchFailure):
+                raise
             message = f"Extrinsic submission failed: {exc}"
             if _INCLUSION_TIMEOUT_MARKER in str(exc).lower():
                 # Carry the hash: only the pool can say whether resubmitting
@@ -4804,21 +4826,52 @@ class SubstrateRPCClient:
                 event.get("module_id") == "System"
                 and event.get("event_id") == "ExtrinsicFailed"
             ):
-                dispatch_error = event.get("attributes", {}).get("dispatch_error")
+                attributes = event.get("attributes", {})
+                dispatch_error = _dispatch_item(attributes, "dispatch_error")
+                if dispatch_error is _DISPATCH_MISSING:
+                    raw_attributes = _dispatch_unwrap(attributes)
+                    dispatch_error = (
+                        raw_attributes[0]
+                        if isinstance(raw_attributes, (list, tuple))
+                        and raw_attributes
+                        else None
+                    )
+                details = _module_dispatch_error_details(
+                    self._substrate, dispatch_error
+                )
                 raise _ExtrinsicDispatchFailure(
                     f"Extrinsic {extrinsic_hash} failed in block {block_hash}: "
-                    f"{_describe_dispatch_error(self._substrate, dispatch_error)}"
+                    f"{_describe_dispatch_error(self._substrate, dispatch_error)}",
+                    module_index=details[0] if details is not None else None,
+                    error_index=details[1] if details is not None else None,
+                    error_name=details[2] if details is not None else None,
                 )
 
             if event.get("module_id") == "Sudo" and event.get("event_id") in {
                 "Sudid",
                 "SudoAsDone",
             }:
-                sudo_result = event.get("attributes", {}).get("sudo_result")
-                if isinstance(sudo_result, dict) and "Err" in sudo_result:
+                attributes = event.get("attributes", {})
+                sudo_result = _dispatch_item(attributes, "sudo_result")
+                if sudo_result is _DISPATCH_MISSING:
+                    raw_attributes = _dispatch_unwrap(attributes)
+                    sudo_result = (
+                        raw_attributes[0]
+                        if isinstance(raw_attributes, (list, tuple))
+                        and raw_attributes
+                        else None
+                    )
+                dispatch_error = _dispatch_item(sudo_result, "Err")
+                if dispatch_error is not _DISPATCH_MISSING:
+                    details = _module_dispatch_error_details(
+                        self._substrate, dispatch_error
+                    )
                     raise _ExtrinsicDispatchFailure(
                         f"Sudo call for extrinsic {extrinsic_hash} failed in block {block_hash}: "
-                        f"{_describe_dispatch_error(self._substrate, sudo_result['Err'])}"
+                        f"{_describe_dispatch_error(self._substrate, dispatch_error)}",
+                        module_index=details[0] if details is not None else None,
+                        error_index=details[1] if details is not None else None,
+                        error_name=details[2] if details is not None else None,
                     )
 
     def _wait_for_block_inclusion(
@@ -5478,43 +5531,155 @@ def _submission_retryable(exc: Exception) -> bool:
     return any(marker in text for marker in _RETRYABLE_SUBMISSION_MARKERS)
 
 
-def _describe_dispatch_error(substrate: Any, dispatch_error: Any) -> str:
-    """Render a raw dispatch error with the metadata-decoded pallet error
-    name appended when possible.
+_DISPATCH_MISSING = object()
 
-    Raw ``ExtrinsicFailed`` events carry ``{'Module': {'index': N, 'error':
-    '0x08000000'}}`` — useless for humans AND for daemons that
-    marker-match expected outcomes (the operator loop treats
-    ``DeadlineNotReached`` / ``IntervalNotElapsed`` cranks as no-ops but
-    printed full tracebacks for the undecoded form). Decoding is
-    best-effort: any metadata/shape surprise falls back to the raw repr."""
-    detail = ""
+
+def _dispatch_unwrap(value: Any) -> Any:
+    """Normalize SCALE wrappers and bounded textual event values.
+
+    substrate-interface/scalecodec versions have exposed ``DispatchError`` as
+    plain dictionaries, mapping-like SCALE objects, ``.value`` wrappers, and
+    Python-literal strings. Event data is small and chain-bounded; the length
+    guard keeps the literal fallback from accepting an unbounded payload.
+    """
+
+    current = value
+    for _ in range(4):
+        wrapped = getattr(current, "value", _DISPATCH_MISSING)
+        if wrapped is not _DISPATCH_MISSING and wrapped is not current:
+            current = wrapped
+            continue
+        if isinstance(current, str):
+            text = current.strip()
+            if len(text) <= 4096 and text.startswith(("{", "[", "(")):
+                try:
+                    parsed = ast.literal_eval(text)
+                except (SyntaxError, ValueError):
+                    pass
+                else:
+                    if parsed is not current:
+                        current = parsed
+                        continue
+        break
+    return current
+
+
+def _dispatch_item(value: Any, key: str) -> Any:
+    current = _dispatch_unwrap(value)
+    if isinstance(current, dict):
+        return current.get(key, _DISPATCH_MISSING)
+    getter = getattr(current, "get", None)
+    if callable(getter):
+        try:
+            return getter(key, _DISPATCH_MISSING)
+        except TypeError:
+            try:
+                return getter(key)
+            except (KeyError, TypeError):
+                pass
     try:
-        module = (
-            dispatch_error.get("Module") if isinstance(dispatch_error, dict) else None
+        return current[key]
+    except (KeyError, TypeError, IndexError):
+        return getattr(current, key, _DISPATCH_MISSING)
+
+
+def _dispatch_u8(
+    value: Any, *, encoded_lengths: tuple[int, ...] = (1, 4)
+) -> int:
+    current = _dispatch_unwrap(value)
+    if isinstance(current, bool):
+        raise ValueError("boolean is not a dispatch-error byte")
+    if isinstance(current, int):
+        result = current
+    elif isinstance(current, str):
+        text = current.strip()
+        if text.lower().startswith("0x"):
+            try:
+                encoded = bytes.fromhex(text[2:])
+            except ValueError as exc:
+                raise ValueError("malformed dispatch-error hex") from exc
+            if len(encoded) not in encoded_lengths:
+                raise ValueError("unexpected dispatch-error byte width")
+            result = encoded[0]
+        else:
+            result = int(text, 10)
+    elif isinstance(current, (bytes, bytearray, memoryview, list, tuple)):
+        try:
+            encoded = bytes(current)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("malformed dispatch-error byte sequence") from exc
+        if len(encoded) not in encoded_lengths:
+            raise ValueError("unexpected dispatch-error byte width")
+        result = encoded[0]
+    else:
+        result = int(current)
+    if not 0 <= result <= 255:
+        raise ValueError("dispatch-error byte is outside u8 range")
+    return result
+
+
+def _module_dispatch_error_details(
+    substrate: Any, dispatch_error: Any
+) -> tuple[int, int, str | None] | None:
+    """Return ``(pallet index, error index, metadata name)`` when available."""
+
+    try:
+        module = _dispatch_item(dispatch_error, "Module")
+        if module is _DISPATCH_MISSING:
+            raw_dispatch = _dispatch_unwrap(dispatch_error)
+            if (
+                isinstance(raw_dispatch, (list, tuple))
+                and len(raw_dispatch) == 2
+                and raw_dispatch[0] == "Module"
+            ):
+                module = raw_dispatch[1]
+            else:
+                return None
+        module = _dispatch_unwrap(module)
+        if isinstance(module, (list, tuple)):
+            if len(module) != 2:
+                return None
+            raw_module_index, raw_error = module[0], module[1]
+        else:
+            raw_module_index = _dispatch_item(module, "index")
+            raw_error = _dispatch_item(module, "error")
+            if raw_module_index is _DISPATCH_MISSING or raw_error is _DISPATCH_MISSING:
+                return None
+        module_index = _dispatch_u8(raw_module_index, encoded_lengths=(1,))
+        error_index = _dispatch_u8(raw_error)
+    except Exception:  # noqa: BLE001 - malformed decoder objects must not mask dispatch failure
+        return None
+
+    name: str | None = None
+    try:
+        meta = substrate.metadata.get_module_error(
+            module_index=module_index, error_index=error_index
         )
-        if module is not None:
-            if isinstance(module, (list, tuple)):
-                module_index, raw_error = module[0], module[1]
-            else:
-                module_index, raw_error = module["index"], module["error"]
-            # Post-V14 runtimes encode the error as 4 LE bytes; the first
-            # byte is the variant index.
-            if isinstance(raw_error, str):
-                error_index = int(raw_error[2:4] or "0", 16)
-            elif isinstance(raw_error, (bytes, bytearray)):
-                error_index = raw_error[0]
-            else:
-                error_index = int(raw_error)
-            meta = substrate.metadata.get_module_error(
-                module_index=int(module_index), error_index=error_index
-            )
-            name = getattr(meta, "name", None)
-            if name:
-                detail = f" ({name})"
-    except Exception:  # noqa: BLE001 - decoding must never mask the error
+        raw_name = _dispatch_item(meta, "name")
+        if raw_name is not _DISPATCH_MISSING and raw_name:
+            name = str(raw_name)
+    except Exception:  # noqa: BLE001 - indices remain useful without metadata
         pass
-    return f"{dispatch_error}{detail}"
+    return module_index, error_index, name
+
+
+def _describe_dispatch_error(substrate: Any, dispatch_error: Any) -> str:
+    """Render a dispatch error with a bounded, metadata-decoded identity.
+
+    The structured identity comes first so bounded daemon logs retain the
+    actionable pallet/error code even when a SCALE wrapper has a verbose repr.
+    Any malformed or unknown shape remains undecoded and is never assigned a
+    guessed error name.
+    """
+
+    details = _module_dispatch_error_details(substrate, dispatch_error)
+    if details is None:
+        return str(dispatch_error)
+    module_index, error_index, name = details
+    summary = f"Module(index={module_index}, error={error_index}"
+    if name:
+        summary += f", name={name}"
+    return f"{summary}); raw={dispatch_error}"
 
 
 def _normalize_extrinsic_hash(value: Any) -> str:
