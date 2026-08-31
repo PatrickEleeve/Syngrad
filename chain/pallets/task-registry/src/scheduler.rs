@@ -54,11 +54,8 @@ pub fn assign_shards<Name, Primes, AccountId: Clone + PartialEq>(
     }
     let ranked = unique_ranked;
 
-    let Some(target_assignments) =
-        usize::from(task.model.num_shards).checked_mul(workers_per_shard as usize)
-    else {
-        return None;
-    };
+    let target_assignments =
+        usize::from(task.model.num_shards).checked_mul(workers_per_shard as usize)?;
     let shard_count = usize::from(task.model.num_shards);
     let worker_count = ranked.len();
     if workers_per_shard as usize > worker_count {
