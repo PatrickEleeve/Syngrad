@@ -197,6 +197,12 @@ pub fn development_config() -> Result<ChainSpec, String> {
                     endowed_account("Alice", 1_000_000_000_000_000u128),
                     endowed_account("Bob", 1_000_000_000_000_000u128),
                     endowed_account("Charlie", 1_000_000_000_000_000u128),
+                    endowed_account("Dave", 1_000_000_000_000_000u128),
+                    endowed_account("Eve", 1_000_000_000_000_000u128),
+                    endowed_account("Ferdie", 1_000_000_000_000_000u128),
+                    endowed_account("One", 1_000_000_000_000_000u128),
+                    endowed_account("Two", 1_000_000_000_000_000u128),
+                    endowed_account("Three", 1_000_000_000_000_000u128),
                 ],
             },
             "dpos": {
@@ -253,9 +259,10 @@ pub fn local_testnet_config() -> Result<ChainSpec, String> {
                     endowed_account("Charlie", 1_000_000_000_000_000u128),
                     endowed_account("Dave", 1_000_000_000_000_000u128),
                     endowed_account("Eve", 1_000_000_000_000_000u128),
-                    // Ferdie funds the 5th devnet worker signer
-                    // (deployment.DEV_WORKER_SIGNER_URIS ends at //Ferdie).
                     endowed_account("Ferdie", 1_000_000_000_000_000u128),
+                    endowed_account("One", 1_000_000_000_000_000u128),
+                    endowed_account("Two", 1_000_000_000_000_000u128),
+                    endowed_account("Three", 1_000_000_000_000_000u128),
                 ],
             },
             "dpos": {

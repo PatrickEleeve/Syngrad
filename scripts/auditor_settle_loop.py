@@ -133,7 +133,11 @@ def build_chain() -> SubstrateRPCClient:
     # a nonce sequence with a worker (see docs/SOAK_M1_RESULTS.md §7.5);
     # CHAIN_SIGNER_URI stays as the fallback for existing deployments.
     signer_uri = os.getenv("OPERATOR_SIGNER_URI") or os.getenv("CHAIN_SIGNER_URI")
-    sudo_uri = os.getenv("CHAIN_SUDO_URI")
+    # Compose and the live-smoke harness intentionally export an empty value
+    # for permissionless operators.  Treat that the same as an absent key;
+    # passing ``""`` to SubstrateRPCClient makes it look like a configured,
+    # but invalid, signer and prevents the operator from starting.
+    sudo_uri = os.getenv("CHAIN_SUDO_URI") or None
     if DEPLOYMENT_MODE == "production":
         # Never fall back to the well-known dev keys in production: a bare
         # `//Alice` signer would cast committee votes with a public key.

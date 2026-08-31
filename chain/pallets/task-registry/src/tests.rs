@@ -83,6 +83,7 @@ impl crate::Config for Test {
     type MaxModelNameLen = ConstU32<32>;
     type MaxCrtPrimes = ConstU32<8>;
     type MaxAssignmentsPerTask = ConstU32<8>;
+    type MinWorkersPerShard = ConstU32<1>;
     type MaxActiveTasks = ConstU32<8>;
     // Test mocks seed CurrentEpoch via on_new_epoch, so a constant provider is fine.
     type EpochProvider = ConstU32<0>;
@@ -196,12 +197,180 @@ fn scheduler_assigns_every_shard() {
         },
     ];
 
-    let assignments = assign_shards(&task, &workers);
+    let assignments = assign_shards(&task, &workers, 1).expect("complete assignment");
 
     assert_eq!(assignments.len(), 4);
     assert_eq!(assignments[0].worker_id, 1);
     assert_eq!(assignments[0].shard_index, 0);
     assert_eq!(assignments[3].shard_index, 3);
+}
+
+#[test]
+fn scheduler_builds_distinct_three_worker_cohorts_per_shard() {
+    let task = TrainingTask {
+        task_profile: Default::default(),
+        id: 9,
+        epoch: 1,
+        model_hash: [9u8; 32],
+        model: ModelSpec {
+            name: b"cohort".to_vec(),
+            parameter_count: 1_000,
+            num_shards: 2,
+            model_hash: [9u8; 32],
+        },
+        min_train_steps: 8,
+        crt_primes: vec![59, 61],
+        status: TaskStatus::Pending,
+        verification_profile: VerificationProfile::V2Sketch,
+        sketch_config: Some(v2_sketch_config()),
+        expected_round_cost: 0,
+        privacy_tier: PrivacyTier::SpotCheck,
+    };
+    let workers = (1u64..=3)
+        .map(|worker_id| WorkerCapabilityData {
+            worker_id,
+            gpu_memory_gb: 24,
+            bandwidth_mbps: 1_000,
+            reliability_bps: 9_500,
+            max_concurrent_shards: 2,
+            active: true,
+        })
+        .collect::<Vec<_>>();
+
+    let assignments = assign_shards(&task, &workers, 3).expect("complete cohorts");
+
+    assert_eq!(assignments.len(), 6);
+    for shard_index in 0..2 {
+        let cohort = assignments
+            .iter()
+            .filter(|assignment| assignment.shard_index == shard_index)
+            .map(|assignment| assignment.worker_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(cohort, std::collections::BTreeSet::from([1, 2, 3]));
+    }
+}
+
+#[test]
+fn scheduler_rejects_schedule_when_distinct_cohort_is_too_small() {
+    let task = TrainingTask {
+        task_profile: Default::default(),
+        id: 10,
+        epoch: 1,
+        model_hash: [10u8; 32],
+        model: ModelSpec {
+            name: b"short-cohort".to_vec(),
+            parameter_count: 1_000,
+            num_shards: 1,
+            model_hash: [10u8; 32],
+        },
+        min_train_steps: 8,
+        crt_primes: vec![59],
+        status: TaskStatus::Pending,
+        verification_profile: VerificationProfile::V2Sketch,
+        sketch_config: Some(v2_sketch_config()),
+        expected_round_cost: 0,
+        privacy_tier: PrivacyTier::SpotCheck,
+    };
+    let workers = (1u64..=2)
+        .map(|worker_id| WorkerCapabilityData {
+            worker_id,
+            gpu_memory_gb: 24,
+            bandwidth_mbps: 1_000,
+            reliability_bps: 9_500,
+            max_concurrent_shards: 8,
+            active: true,
+        })
+        .collect::<Vec<_>>();
+
+    assert!(assign_shards(&task, &workers, 3).is_none());
+
+    // Repeating one ActiveWorkers identity must not manufacture a third
+    // threshold holder, even if the corrupt duplicate carries capacity.
+    let duplicate_workers = vec![workers[0].clone(), workers[0].clone(), workers[1].clone()];
+    assert!(assign_shards(&task, &duplicate_workers, 3).is_none());
+}
+
+#[test]
+fn scheduler_finds_feasible_non_greedy_capacity_matching() {
+    let task = TrainingTask {
+        task_profile: Default::default(),
+        id: 11,
+        epoch: 1,
+        model_hash: [11u8; 32],
+        model: ModelSpec {
+            name: b"capacity-matching".to_vec(),
+            parameter_count: 1_000,
+            num_shards: 3,
+            model_hash: [11u8; 32],
+        },
+        min_train_steps: 8,
+        crt_primes: vec![59, 61, 67],
+        status: TaskStatus::Pending,
+        verification_profile: VerificationProfile::V2Sketch,
+        sketch_config: Some(v2_sketch_config()),
+        expected_round_cost: 0,
+        privacy_tier: PrivacyTier::SpotCheck,
+    };
+    // Score order is also 1, 2, 3, 4. The retired cursor-greedy scheduler
+    // produced [1,2,3], [4,2,3], then only [4,3] and incorrectly rejected the
+    // task. A complete matching exists: worker 1 covers one shard, worker 2
+    // covers two, and workers 3+4 cover all three.
+    let workers = vec![
+        WorkerCapabilityData {
+            worker_id: 1,
+            gpu_memory_gb: 80,
+            bandwidth_mbps: 5_000,
+            reliability_bps: 9_900,
+            max_concurrent_shards: 1,
+            active: true,
+        },
+        WorkerCapabilityData {
+            worker_id: 2,
+            gpu_memory_gb: 48,
+            bandwidth_mbps: 2_000,
+            reliability_bps: 9_500,
+            max_concurrent_shards: 2,
+            active: true,
+        },
+        WorkerCapabilityData {
+            worker_id: 3,
+            gpu_memory_gb: 24,
+            bandwidth_mbps: 1_000,
+            reliability_bps: 9_000,
+            max_concurrent_shards: 3,
+            active: true,
+        },
+        WorkerCapabilityData {
+            worker_id: 4,
+            gpu_memory_gb: 16,
+            bandwidth_mbps: 500,
+            reliability_bps: 8_500,
+            max_concurrent_shards: 3,
+            active: true,
+        },
+    ];
+
+    let assignments = assign_shards(&task, &workers, 3).expect("feasible max-flow matching");
+
+    assert_eq!(assignments.len(), 9);
+    for shard_index in 0..3 {
+        assert_eq!(
+            assignments
+                .iter()
+                .filter(|assignment| assignment.shard_index == shard_index)
+                .count(),
+            3
+        );
+    }
+    for worker_id in [3, 4] {
+        assert_eq!(
+            assignments
+                .iter()
+                .filter(|assignment| assignment.worker_id == worker_id)
+                .count(),
+            3
+        );
+    }
 }
 
 #[test]

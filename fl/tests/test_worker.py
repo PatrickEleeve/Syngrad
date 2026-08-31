@@ -26,6 +26,7 @@ from flchain_fl.worker import (
     _resolve_min_local_steps,
     _resolve_round_epoch,
     _sign_vrf,
+    _single_implicit_shard,
 )
 
 
@@ -41,6 +42,13 @@ def _fake_params_proto(params: PublicParams) -> SimpleNamespace:
         p_min=_int_to_bytes(params.p_min),
         randomness_bound_l=params.randomness_bound_l,
     )
+
+
+def test_implicit_shard_resolution_rejects_multiple_assignments():
+    assert _single_implicit_shard([]) is None
+    assert _single_implicit_shard([2, 2]) == 2
+    with pytest.raises(RuntimeError, match="multiple on-chain shard assignments"):
+        _single_implicit_shard([0, 1])
 
 
 def test_public_params_from_proto_validates_aggregator_params(monkeypatch):
@@ -314,6 +322,140 @@ def test_sign_vrf_refuses_zero_block_hash_on_real_chain():
         )
 
 
+def test_audit_submission_context_hash_matches_runtime_golden_vector():
+    from flchain_fl.worker import _audit_submission_context_hash
+
+    assert _audit_submission_context_hash(bytes(range(32)), 42).hex() == (
+        "97e00ffc969a2129ee2c14be1da17792102be26ea31c63f719105ac3e6bdef35"
+    )
+
+
+def test_sign_vrf_refreshes_submission_context_from_each_chain_head(monkeypatch):
+    import flchain_fl.worker as worker_module
+
+    heads = [bytes([1]) * 32, bytes([2]) * 32]
+    numbers = [40, 41]
+
+    class _Substrate:
+        def get_chain_head(self):
+            return "0x" + heads.pop(0).hex()
+
+        def get_block_header(self, _head):
+            return {"header": {"number": numbers.pop(0)}}
+
+    recorded_contexts = []
+
+    def _record_signature(_secret, _task_id, _epoch, _shard, context):
+        recorded_contexts.append(bytes(context))
+        return {
+            "output": bytes(32),
+            "pre_output": bytes(32),
+            "proof": bytes(64),
+        }
+
+    monkeypatch.setattr(
+        worker_module,
+        "_rust_privacy",
+        SimpleNamespace(sign_sr25519_vrf=_record_signature),
+    )
+    client = SimpleNamespace(_substrate=_Substrate())
+
+    for _ in range(2):
+        _sign_vrf(
+            (b"\x01" * 32, b"\x02" * 32),
+            task_id=1,
+            epoch=1,
+            shard_index=0,
+            chain_client=client,
+        )
+
+    assert recorded_contexts == [
+        worker_module._audit_submission_context_hash(bytes([1]) * 32, 41),
+        worker_module._audit_submission_context_hash(bytes([2]) * 32, 42),
+    ]
+    assert recorded_contexts[0] != recorded_contexts[1]
+
+
+def test_worker_retries_only_structured_vrf_dispatch_rejection():
+    from flchain_fl.chain_client import _ExtrinsicDispatchFailure
+    from flchain_fl.worker import _is_vrf_context_rejection
+
+    class _VrfRetryChain(InMemoryChainClient):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        def submit_commitment(self, task_id, payload):
+            self.attempts += 1
+            if self.attempts < 3:
+                raise _ExtrinsicDispatchFailure(
+                    "FlPow.VrfProofInvalid",
+                    module_index=6,
+                    error_index=35,
+                    error_name="VrfProofInvalid",
+                )
+            return super().submit_commitment(task_id, payload)
+
+    client = _VrfRetryChain()
+    worker = FLWorker(FLConfig(), client)
+    result = worker.process_round(
+        gradient_norm=1.2, shard_index=0, num_samples=32, epoch=1
+    )
+
+    assert result.submission_index == 0
+    assert client.attempts == 3
+
+    non_vrf = _ExtrinsicDispatchFailure(
+        "another pallet reused error 35",
+        module_index=7,
+        error_index=35,
+        error_name=None,
+    )
+    assert not _is_vrf_context_rejection(non_vrf)
+    assert _is_vrf_context_rejection(
+        _ExtrinsicDispatchFailure(
+            "metadata name unavailable",
+            module_index=6,
+            error_index=35,
+            error_name=None,
+        )
+    )
+    assert not _is_vrf_context_rejection(
+        _ExtrinsicDispatchFailure(
+            "wrong pallet claimed a familiar name",
+            module_index=7,
+            error_index=35,
+            error_name="VrfProofInvalid",
+        )
+    )
+    assert not _is_vrf_context_rejection(
+        _ExtrinsicDispatchFailure(
+            "pallet identity unavailable",
+            module_index=None,
+            error_index=35,
+            error_name="VrfProofInvalid",
+        )
+    )
+    assert not _is_vrf_context_rejection(
+        _ExtrinsicDispatchFailure(
+            "metadata name disagrees with variant",
+            module_index=6,
+            error_index=35,
+            error_name="DifferentError",
+        )
+    )
+    assert not _is_vrf_context_rejection(
+        _ExtrinsicDispatchFailure(
+            "metadata name paired with the wrong variant",
+            module_index=6,
+            error_index=34,
+            error_name="VrfProofInvalid",
+        )
+    )
+    assert not _is_vrf_context_rejection(ConnectionError("FlPow.VrfProofInvalid"))
+    assert not _is_vrf_context_rejection(ConnectionError("Module error 0x23000000"))
+
+
 def test_worker_submits_commitment():
     client = InMemoryChainClient()
     worker = FLWorker(FLConfig(), client)
@@ -521,6 +663,23 @@ def test_dp_vss_preflight_silent_on_coherent_clip(capsys):
         for line in capsys.readouterr().out.splitlines()
         if line.startswith("{")
     ]
+    assert not [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
+
+
+def test_dp_vss_smoke_clip_is_coherent_with_current_smallest_demo_group(capsys):
+    config = FLConfig()
+    config.privacy.max_gradient_norm = 0.0008
+    worker = FLWorker(config, InMemoryChainClient())
+    capsys.readouterr()
+
+    worker.update_public_params(PublicParams.demo((59,), threshold=1))
+
+    events = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{")
+    ]
+    assert round(config.privacy.max_gradient_norm * 2**16) < worker.params.p_min
     assert not [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
 
 

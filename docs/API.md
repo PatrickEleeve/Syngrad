@@ -46,6 +46,8 @@ Defined in [worker.proto](../proto/worker.proto).
   Binds chain, masking, share-signing and independent relay public keys plus the
   dealer's self-mask commitment, then freezes the canonical same-shard cohort
   and its `1..255` holder IDs against the current finalized receipt context.
+  Runtime spec 38 supplies three distinct assignees per shard; fewer than three
+  remains a hard precondition failure.
 - `ExchangeThresholdShares(ExchangeThresholdSharesRequest) -> ExchangeThresholdSharesResponse`
   Relays opaque dealer-to-holder encrypted shares, fetches the caller's
   envelopes, and records envelope hashes only after the holder durably
@@ -275,7 +277,9 @@ Defined in [task.proto](../proto/task.proto).
 - `ListTasks`
   Lists tasks with optional status filtering.
 - `AssignTask`
-  Triggers shard assignment.
+  Triggers atomic shard assignment. In runtime spec 38 every shard receives
+  three distinct worker accounts; capacity shortfall leaves the task Pending
+  and stores no partial schedule.
 - `CompleteTask`
   Marks a task complete and returns the aggregated result.
 - `GetEpochInfo`

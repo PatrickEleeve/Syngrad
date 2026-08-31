@@ -1375,6 +1375,11 @@ pub mod pallet {
         /// FL protocol V5: this audit already committed different immutable
         /// reveal bytes. Exact retries are accepted; replacement is not.
         AuditRevealDigestConflict,
+        /// The shard's immutable assignment set is smaller than the runtime's
+        /// protocol-6 threshold cohort requirement. This can only arise from
+        /// legacy pre-spec-38 state or corrupt storage; never accept work into
+        /// a round that the secure aggregation path cannot unmask.
+        InsufficientShardCohort,
     }
 
     #[pallet::genesis_config]
@@ -1534,12 +1539,19 @@ pub mod pallet {
                 flchain_task_registry::Pallet::<T>::task_accepts_new_work(commitment.task_id),
                 Error::<T>::TaskCompletionPending
             );
-            let assigned = flchain_task_registry::Pallet::<T>::assignments_for(commitment.task_id)
-                .iter()
-                .any(|assignment| {
-                    assignment.worker_id == who && assignment.shard_index == commitment.shard_index
-                });
+            let assignments =
+                flchain_task_registry::Pallet::<T>::assignments_for(commitment.task_id);
+            let assigned = assignments.iter().any(|assignment| {
+                assignment.worker_id == who && assignment.shard_index == commitment.shard_index
+            });
             ensure!(assigned, Error::<T>::WorkerNotAssigned);
+            ensure!(
+                flchain_task_registry::Pallet::<T>::assignments_have_required_cohort(
+                    &assignments,
+                    commitment.shard_index,
+                ),
+                Error::<T>::InsufficientShardCohort
+            );
             // Assignment membership alone is not enough: task assignments are
             // computed once and persist for the task's lifetime, while
             // `deregister_worker` (+ `claim_unbonded_worker` after the

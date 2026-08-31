@@ -78,7 +78,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 37: FL protocol V6 replaces coordinator-trusted value reveals with the
     // dual-secret threshold-unmask transport. No SCALE storage layout or call
     // index changes; live protocol-v5 rounds must be drained/reset at rollout.
-    spec_version: 37,
+    // 38: task assignment now forms three distinct workers per shard so a
+    // legal on-chain schedule can reach the protocol-v6 threshold-unmask
+    // path. TaskAssignments keeps its SCALE layout; legacy singleton-assigned
+    // tasks must be drained/reset rather than rewritten in flight.
+    spec_version: 38,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -414,6 +418,10 @@ impl pallet_task_registry::Config for Runtime {
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
+    // Protocol 6 threshold unmasking requires a same-shard cohort of at least
+    // three distinct worker identities. 16 shards * 3 replicas = 48, within
+    // MaxAssignmentsPerTask.
+    type MinWorkersPerShard = ConstU32<3>;
     // Hard cap on concurrently active tasks; bounds per-task index storage.
     type MaxActiveTasks = ConstU32<10_000>;
     // Seeds task-registry CurrentEpoch from dpos on storage migration.
@@ -1105,6 +1113,19 @@ mod tests {
         let _ = <Balances as Currency<AccountId>>::make_free_balance_be(account, amount);
     }
 
+    fn register_threshold_cohort(primary: &AccountId) {
+        for worker in [primary.clone(), account(90), account(91)] {
+            fund(&worker, 1_000_000);
+            assert_ok!(TaskRegistry::register_worker(
+                RuntimeOrigin::signed(worker),
+                48,
+                2_500,
+                9_500,
+                1,
+            ));
+        }
+    }
+
     fn v2_sketch_config() -> SketchConfig {
         SketchConfig {
             quantization_bits: 24,
@@ -1208,16 +1229,7 @@ mod tests {
     fn runtime_wires_task_registry_pallet() {
         new_test_ext().execute_with(|| {
             let alice = account(1);
-            // register_worker reserves the MinWorkerBond, so fund alice first.
-            fund(&alice, 1_000_000);
-
-            assert_ok!(TaskRegistry::register_worker(
-                RuntimeOrigin::signed(alice.clone()),
-                48,
-                2_500,
-                9_500,
-                3,
-            ));
+            register_threshold_cohort(&alice);
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(alice.clone()),
                 CreateTaskParams {
@@ -1238,7 +1250,17 @@ mod tests {
             ));
             assert_ok!(TaskRegistry::assign_task(RuntimeOrigin::root(), 0));
 
-            assert_eq!(TaskRegistry::task_assignments(0).len(), 1);
+            let assignments = TaskRegistry::task_assignments(0);
+            assert_eq!(assignments.len(), 3);
+            assert_eq!(
+                assignments
+                    .iter()
+                    .map(|assignment| assignment.worker_id.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                3,
+            );
+            assert!(TaskRegistry::shard_has_required_cohort(0, 0));
 
             // The production runtime must not use task-registry's permissive
             // unit guard. A task-local reward epoch blocks even a third-party
@@ -1265,20 +1287,95 @@ mod tests {
     }
 
     #[test]
+    fn runtime_threshold_cohort_assignment_is_atomic_and_retryable() {
+        new_test_ext().execute_with(|| {
+            let alice = account(1);
+            let bob = account(2);
+            for worker in [alice.clone(), bob] {
+                fund(&worker, 1_000_000);
+                assert_ok!(TaskRegistry::register_worker(
+                    RuntimeOrigin::signed(worker),
+                    48,
+                    2_500,
+                    9_500,
+                    1,
+                ));
+            }
+            assert_ok!(TaskRegistry::create_task(
+                RuntimeOrigin::signed(alice),
+                CreateTaskParams {
+                    task_profile: Default::default(),
+                    epoch: 1,
+                    model_name: BoundedVec::try_from(b"cohort-required".to_vec())
+                        .expect("model name"),
+                    parameter_count: 1_000,
+                    num_shards: 1,
+                    model_hash: [2u8; 32],
+                    min_train_steps: 8,
+                    crt_primes: BoundedVec::try_from(vec![59u64]).expect("crt primes"),
+                    verification_profile: VerificationProfile::V2Sketch,
+                    sketch_config: Some(v2_sketch_config()),
+                    expected_round_cost: 0,
+                    privacy_tier: flchain_task_registry::PrivacyTier::SpotCheck,
+                },
+                10_000,
+            ));
+
+            assert_noop!(
+                TaskRegistry::assign_task(RuntimeOrigin::root(), 0),
+                flchain_task_registry::Error::<Runtime>::NotEnoughWorkers,
+            );
+            assert_eq!(
+                TaskRegistry::tasks(0).expect("task remains present").status,
+                flchain_task_registry::TaskStatus::Pending,
+            );
+            assert!(TaskRegistry::task_assignments(0).is_empty());
+
+            // The permissionless automatic path also leaves the task Pending
+            // and retries it after capacity changes; it never stores a
+            // two-holder partial cohort.
+            assert_ok!(TaskRegistry::auto_assign_epoch_tasks(
+                RuntimeOrigin::signed(account(9)),
+                1,
+                8,
+            ));
+            assert_eq!(
+                TaskRegistry::tasks(0).expect("task remains pending").status,
+                flchain_task_registry::TaskStatus::Pending,
+            );
+            assert!(TaskRegistry::task_assignments(0).is_empty());
+
+            let carol = account(3);
+            fund(&carol, 1_000_000);
+            assert_ok!(TaskRegistry::register_worker(
+                RuntimeOrigin::signed(carol),
+                48,
+                2_500,
+                9_500,
+                1,
+            ));
+            assert_ok!(TaskRegistry::auto_assign_epoch_tasks(
+                RuntimeOrigin::signed(account(9)),
+                1,
+                8,
+            ));
+            assert_eq!(
+                TaskRegistry::tasks(0)
+                    .expect("task becomes assigned")
+                    .status,
+                flchain_task_registry::TaskStatus::Assigned,
+            );
+            assert_eq!(TaskRegistry::task_assignments(0).len(), 3);
+        });
+    }
+
+    #[test]
     fn runtime_wires_aggregation_pallet() {
         new_test_ext().execute_with(|| {
             let alice = account(1);
             let aggregator = account(4);
-            fund(&alice, 1_000_000);
             fund(&aggregator, 1_000_000);
-
-            assert_ok!(TaskRegistry::register_worker(
-                RuntimeOrigin::signed(alice.clone()),
-                48,
-                2_500,
-                9_500,
-                3,
-            ));
+            register_threshold_cohort(&alice);
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(alice.clone()),
                 CreateTaskParams {
@@ -1353,16 +1450,7 @@ mod tests {
         new_test_ext().execute_with(|| {
             let alice = account(1);
             let params = PublicParams::demo(1, 1);
-            // register_worker reserves the MinWorkerBond, so fund alice first.
-            fund(&alice, 1_000_000);
-
-            assert_ok!(TaskRegistry::register_worker(
-                RuntimeOrigin::signed(alice.clone()),
-                48,
-                2_500,
-                9_500,
-                3,
-            ));
+            register_threshold_cohort(&alice);
             assert_ok!(TaskRegistry::create_task(
                 RuntimeOrigin::signed(alice.clone()),
                 CreateTaskParams {

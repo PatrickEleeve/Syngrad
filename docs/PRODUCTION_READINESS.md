@@ -1,20 +1,25 @@
 # Production Readiness Plan
 
-Status: **accepted plan** (2026-07). This document is the authoritative
-classification of remaining work against the bar of a FINAL
-production-grade network — a public chain carrying real value, real
-stake and real training workloads. Items are classified by necessity,
-not by interest. Every future "what should we build next" discussion
-starts here.
+Status: **accepted plan** (2026-07; reconciled with spec 38 on 2026-08-30).
+This document is the authoritative classification of remaining work against
+the bar of a FINAL production-grade network — a public chain carrying real
+value, real stake and real training workloads. Items are classified by
+necessity, not by interest. Every future "what should we build next"
+discussion starts here.
 
-Context: the engineering program through spec 19 delivered the full
+Context: the engineering program through spec 37 delivered the full
 V2Sketch round pipeline (commit → seed → openings → propose → attest →
 finalize → settle), the four-dimension verifier
 (`da`/`participant_root`/`sketch`/`transcript_root`), DP budget
 enforcement, ceremony-bound parameters, DA layer with gzip + chunking,
-worker resilience (round-resume, aggregator failover, DP/VSS preflight)
-and WeightInfo-backed dispatch weights — all live-verified by the
-2-worker three-daemon smoke on a real local chain.
+worker resilience (round-resume, aggregator failover, DP/VSS preflight),
+protocol-6 threshold unmasking and WeightInfo-backed dispatch weights. Spec 38
+adds a deterministic three-distinct-workers-per-shard assignment rule so the
+threshold path is reachable from ordinary chain assignment. The earlier
+two-worker smoke predates that rule and is not evidence for a protocol-6
+cohort. A current-revision green single-host smoke remains required; even when
+green, multiple accounts and processes on one machine prove functional
+reachability, not independent operators, holders or failure domains.
 
 ## A. Production-blocking security gaps (code, do first)
 
@@ -254,7 +259,9 @@ fails closed on the first old non-zero epoch pool; pause and reset/rollback
 rather than weakening the equality guard. At spec 34 this reward change did not
 alter wire encodings, so the protocol version remained 3. Spec 35's separate
 payload-root interface advanced it to 4; spec 36's chain-anchored exact audit
-envelope is the current protocol version 5 boundary.
+envelope advanced it to 5; and spec 37 introduced protocol 6 threshold
+unmasking and completion receipts. Spec 38 changes assignment semantics without
+changing receipt/proof/wire bytes, so the FL protocol version remains 6.
 
 For operation, alert on a negative reward solvency margin:
 
@@ -270,13 +277,15 @@ reconciled during deployment acceptance.
 
 ### A7. Chain-bound masked-payload transport
 
-**Status: implementation landed in FL protocol 4 / runtime spec 35; rollout,
-restart recovery and real multi-host validation remain.** Production
-genesis sets `RequirePayloadRoot=true`, so every new vector commitment must
-contain valid vector metadata and a non-zero `payload_root`. Dev/test genesis may
-explicitly disable the flag. The on-chain metadata field remains
-`Option<Hash>` to preserve the historical SCALE layout; that compatibility is
-not a production fail-open path.
+**Status: implementation and targeted process-restart recovery landed in FL
+protocol 4 / runtime spec 35; protocol 6 / spec 37 added completion evidence,
+and spec 38 makes the required same-shard cohort chain-reachable. A green
+current-revision live smoke plus real multi-host restart/partition validation
+remain.** Production genesis sets `RequirePayloadRoot=true`, so every new vector
+commitment must contain valid vector metadata and a non-zero `payload_root`.
+Dev/test genesis may explicitly disable the flag. The on-chain metadata field
+remains `Option<Hash>` to preserve the historical SCALE layout; that
+compatibility is not a production fail-open path.
 
 The upload now has one fail-closed binding path:
 
@@ -302,13 +311,14 @@ The upload now has one fail-closed binding path:
    verified-chunk bitmap and signed receipts so an interrupted RPC can resume
    while the aggregator process remains live.
 4. Payload-protocol-5 per-chunk V3 receipts are transport/recovery
-   acknowledgements.
-   Protocol 6 creates slashable evidence only after the complete ordered upload
-   matches the finalized commitment and the worker opening is durable. That V3
-   receipt uses chunk scope, `chunk_index=u32::MAX`, the exact `payload_root`
-   and full `masked_payload_hash`. On-chain `SelectiveOmissionV3` additionally
-   requires the unique commitment and exact current-attempt `RoundOpening`;
-   legacy evidence remains decodable but cannot be reinterpreted to slash.
+   acknowledgements. Protocol 6 already implements separate slashable
+   completion evidence after the complete ordered upload matches the finalized
+   commitment and the worker opening is durable. That V3 receipt uses chunk
+   scope, `chunk_index=u32::MAX`, protocol version 6, the exact `payload_root`
+   and full `masked_payload_hash`; it is not a future format. On-chain
+   `SelectiveOmissionV3` additionally requires the unique commitment and exact
+   current-attempt `RoundOpening`; legacy evidence remains decodable but cannot
+   be reinterpreted to slash.
    This is currently defensive evidence rather than a reachable live omission
    slash: `close_openings` forces a worker with that opening into the participant
    set, while the challenge also requires participant absence. It does not
@@ -325,9 +335,11 @@ that payload after current finalized assignment and frozen contribution-context
 checks; ambiguous chain inclusion is reconciled rather than retrained,
 remasked or spent again. The aggregator persists admitted inputs and round
 phase before acknowledgement, and its global-model checkpoint records an
-applied-round marker before the active journal retires the inputs. Unit and
-single-host restart/fault-injection tests cover both crash windows; real
-multi-host partition/restart acceptance remains unmeasured.
+applied-round marker before the active journal retires the inputs. Targeted
+unit/integration restart and fault-injection tests cover both crash windows.
+The spec-38 cohort-enabled live process smoke still needs a green
+current-revision run, and real multi-host partition/restart acceptance remains
+unmeasured.
 
 Production `submit_commitment` does not return after best-head inclusion alone.
 It waits until the exact `(worker, task, epoch, shard)` key is visible through
@@ -338,8 +350,10 @@ worker failure.
 
 This item protects the masked worker-to-aggregator payload. Protocol 5's A5
 path separately transports selected audit material; it does not replace A7's
-masked-payload recovery. Current evidence is unit/integration and local
-single-host smoke coverage; no real multi-machine result is claimed.
+masked-payload recovery. Current evidence includes targeted unit/integration
+coverage and historical single-host payload smoke. The cohort-enabled spec-38
+matrix must turn green before this document claims current-revision live
+coverage; no real multi-machine result is claimed.
 
 ### A4-followup / B4. Fleet ε calibration (LAUNCH BLOCKER)
 The audit's tolerance ε is what separates "floating-point reassociation
@@ -427,27 +441,39 @@ already benchmark-generated). See `docs/BENCHMARKING.md`.
 Every smoke PASS so far is single-host loopback. Production needs the
 same round pipeline validated across real machines: WAN latency, NAT,
 TLS on every gRPC/RPC hop, clock skew, node restarts mid-round.
+Three or six separately keyed worker processes on one CI host are still one
+operator and one failure domain; they cannot establish holder/operator
+independence even when every protocol assertion passes.
 This campaign must use the protocol-5 S3-compatible audit-reveal path with the
 intended production IAM/KMS/bucket policy; testing an NFS bridge cannot close
 that release gate. The remaining work is deployment/validation rather than
 another consensus-code slice.
 
 ### B3. Test-coverage closure
-The existing nightly live-smoke workflow has a three-variant matrix — default,
+The nightly live-smoke workflow has a three-variant matrix — default,
 `SMOKE_STREAMING=1` (WorkerDataPlaneV2 streaming upload plus persisted receipt
 verification) and `SMOKE_SHARD_RANGES=1` (concurrent per-shard rounds + epoch
-barrier) —
-plus the in-memory 3-worker `test_e2e.py` suite (excluded from per-push
-CI, wired into the nightly). Payload-root Merkle, chain binding, V3 receipt and
-resume behavior have targeted unit/integration coverage. The live-smoke
-verifier now selects the declared V2/V3 digest strictly, verifies the exact
-root/version/shard fields and requires at least one current
-payload-protocol-5 receipt per worker; a future protocol-6 receipt must use the
-completion sentinel. Worker prepared-payload replay and aggregator admitted
-input/two-phase-fold recovery have targeted process-restart tests. **Remaining:**
-run the updated nightly successfully after Actions billing is available, and
-complete the B2 real multi-host campaign. The existing smoke remains
-single-host evidence, not fleet evidence.
+barrier) — plus the in-memory 3-worker `test_e2e.py` suite (excluded from
+per-push CI, wired into the nightly). Under spec 38, the default/streaming
+variants need one three-account shard cohort, while the shard-range acceptance
+variant needs at least two shards with two disjoint three-account cohorts. All
+of those processes still run on one host.
+
+Payload-root Merkle, chain binding, V3 receipt and resume behavior have targeted
+unit/integration coverage. Streaming acceptance must verify the exact declared
+digest/root/version/shard fields and require, for every worker, both at least
+one current payload-protocol-5 transport receipt and at least one protocol-6
+completion receipt using `chunk_index=u32::MAX`. Merely counting or printing a
+possibly zero `completion_v6` value is not acceptance. Worker prepared-payload
+replay and aggregator admitted-input/two-phase-fold recovery have targeted
+process-restart tests.
+
+GitHub Actions is currently launching and running these jobs; recent ten-minute
+timeouts are therefore not a billing/quota or no-runner exemption. **Remaining:**
+obtain a green current-revision spec-38 matrix with the assignment and receipt
+assertions above, retain its logs, and complete B2. A green single-host matrix
+closes functional regression coverage only, not fleet or operator-independence
+evidence.
 
 ## C. Launch-shape dependent
 
@@ -466,9 +492,15 @@ per-shard masking groups, LANDED), phase 3 (in-memory per-shard rounds +
 daemon loops, LANDED), phase 4 (chain-keyed rounds + epoch barrier,
 spec 21, LANDED), phase 5 (shard DA layout + windowed checkpoints +
 cross-shard rewards aggregation + multi-shard smoke, spec 22, LANDED).
-**C1 is COMPLETE** — concurrent per-shard rounds are live-verified by
-the `SMOKE_SHARD_RANGES=1` three-daemon smoke (per-shard attested
-finalizations + loss reports + the all-shards epoch barrier).
+**Implementation status: COMPLETE; current live revalidation: OPEN.** The
+per-shard state machine, DA/checkpoint layout, reward aggregation and epoch
+barrier are landed. The former `SMOKE_SHARD_RANGES=1` result predates the
+mandatory protocol-6 cohort scheduler and cannot by itself validate spec 38.
+Closure of the current-revision regression gate requires a green run with at
+least two concurrent shards, three distinct capacity-1 accounts per shard,
+per-shard attested finalizations/loss reports, and the all-shards epoch barrier.
+Running all six worker processes on one machine validates C1 functionality but
+does not satisfy B2 or prove independent operators/failure domains.
 
 ## D. Explicitly NOT production-required (research / alternatives exist)
 
@@ -485,9 +517,10 @@ finalizations + loss reports + the all-shards epoch barrier).
 
 ## Operational prerequisites (no development)
 
-* GitHub Actions billing/quota restored and the red run history
-  re-validated (the wall of failures since 2026-07-19 is a platform
-  execution block — 3-second no-runner no-log failures — not code).
+* Record a green current-revision GitHub Actions run for every spec-38 smoke
+  variant and retain the logs. Actions currently allocates runners and executes
+  the smoke; a timeout or assertion failure is a product/harness result, not a
+  billing/quota waiver.
 * Public testnet genesis + bootnode infrastructure, external security
   review, key-management runbooks (`docs/RELEASE.md` checklist).
 * For the spec-34 testnet reset, issue completion requests, stop admission,
@@ -510,14 +543,26 @@ finalizations + loss reports + the all-shards epoch barrier).
   in-flight protocol-4 audit. Drain or explicitly abandon pending audits and
   challenge retention, reset the testnet, and deploy runtime, workers,
   verifiers and janitor together. Do not mix v4/v5 readers in one live audit.
+* Treat spec 37 / FL protocol 6 as the coordinated threshold-unmask boundary.
+  Drain or abandon live v5 aggregation/unmask, audit/challenge, reward and
+  prepared state, then reset and deploy runtime, workers and aggregator
+  together. No migration can synthesize v6 key bindings, encrypted shares,
+  holder ACKs, finalized plans or completion receipts for an in-flight v5
+  contribution.
+* Treat spec 38 as an assignment-semantics reset boundary. The SCALE element
+  layout is unchanged, but a legacy one-worker shard assignment cannot be
+  converted safely into a frozen three-account threshold cohort. Stop
+  admission, drain or abandon active work, reset the testnet or recreate every
+  affected task, and do not claim readiness from a singleton assignment that
+  commitment admission now rejects.
 
 ## Execution order
 
-Historical A1/A2/A3/A4/A6/C1 implementation work is landed. The current release
-order is:
+Historical A1/A2/A3/A4/A6/C1 implementation work and A7 targeted restart
+recovery are landed. The current release order is:
 
-1. complete A7 durable process-restart recovery and re-enable its CI/nightly
-   evidence →
+1. obtain a green spec-38 default/streaming/shard-range nightly with complete
+   three-account cohorts and mandatory protocol-6 completion-receipt checks →
 2. complete A5 IAM/KMS/retention review and protocol-5 multi-host acceptance →
 3. run B1 target-hardware weights and B4 held-out fleet ε calibration →
 4. run B2 real multi-machine acceptance, then finish external review,

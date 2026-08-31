@@ -1,7 +1,7 @@
 import hashlib
 import threading
 from dataclasses import FrozenInstanceError
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 from flchain_fl.audit_committee import audit_key
@@ -1668,8 +1668,8 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_protocol_v6_chain_client_requires_runtime_spec_37():
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 37
+def test_protocol_v6_chain_client_requires_runtime_spec_38():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 38
 
 
 def test_submit_call_retries_same_extrinsic_after_transport_failure():
@@ -1692,6 +1692,15 @@ class _MultiExtrinsicSubstrate:
     RAW_FOREIGN = "0xbbbb"
     OURS = _extrinsic_hash_of(RAW_OURS)
     FOREIGN = _extrinsic_hash_of(RAW_FOREIGN)
+
+    class _Metadata:
+        def get_module_error(self, module_index, error_index):
+            assert (module_index, error_index) == (15, 35)
+            # Current scalecodec metadata variants may be dictionaries rather
+            # than objects with a ``.name`` attribute.
+            return {"name": "VrfProofInvalid"}
+
+    metadata = _Metadata()
 
     def rpc_request(self, method, params):
         assert method == "chain_getBlock"
@@ -1722,7 +1731,7 @@ class _MultiExtrinsicSubstrate:
                     "module_id": "System",
                     "event_id": "ExtrinsicFailed",
                     "attributes": {
-                        "dispatch_error": {"Module": {"index": 15, "error": "0x01000000"}}
+                        "dispatch_error": {"Module": {"index": 15, "error": "0x23000000"}}
                     },
                 }
             ),
@@ -1739,9 +1748,14 @@ def test_assert_block_success_checks_only_our_extrinsic():
 
 
 def test_assert_block_success_still_fails_our_own_failed_extrinsic():
+    from flchain_fl.chain_client import _ExtrinsicDispatchFailure
+
     client = _make_test_client(_MultiExtrinsicSubstrate())
-    with pytest.raises(ConnectionError, match="failed in block"):
+    with pytest.raises(_ExtrinsicDispatchFailure, match="VrfProofInvalid") as caught:
         client._assert_block_success("0xhead", _MultiExtrinsicSubstrate.FOREIGN)
+    assert caught.value.module_index == 15
+    assert caught.value.error_index == 35
+    assert caught.value.error_name == "VrfProofInvalid"
 
 
 def test_assert_block_success_absent_extrinsic_keeps_scanning():
@@ -1811,6 +1825,41 @@ def test_submit_call_does_not_resubmit_while_the_extrinsic_is_still_pending():
     with pytest.raises(ConnectionError, match="Timed out"):
         client._submit_call({"module": "X"}, keypair=client._signer)
     assert len(calls) == 1
+
+
+def test_submit_call_preserves_dispatch_failure_found_after_timeout():
+    from flchain_fl.chain_client import (
+        InclusionTimeout,
+        _ExtrinsicDispatchFailure,
+    )
+
+    client = _make_test_client(_FlakySubstrate())
+    timed_out = InclusionTimeout("inclusion timed out", "0xaa")
+    rejected = _ExtrinsicDispatchFailure(
+        "extrinsic failed in block h1: FlPow.VrfProofInvalid",
+        module_index=6,
+        error_index=35,
+        error_name="VrfProofInvalid",
+    )
+    calls = []
+
+    def fake_once(call, *, keypair, sudo=False):
+        calls.append(call)
+        raise timed_out
+
+    client._submit_call_once = fake_once
+    client._extrinsic_still_pending = lambda _hash: False
+    client._retry_rpc = lambda _label, call: call()
+    client._substrate.get_chain_head = lambda: "h1"
+    client._scan_back_for_extrinsic = lambda **_kwargs: (_ for _ in ()).throw(
+        rejected
+    )
+
+    with pytest.raises(_ExtrinsicDispatchFailure) as caught:
+        client._submit_call({"module": "FlPow"}, keypair=client._signer)
+
+    assert caught.value is rejected
+    assert calls == [{"module": "FlPow"}]
 
 
 def test_pending_extrinsics_lookup_matches_by_hash():
@@ -2031,7 +2080,68 @@ def test_describe_dispatch_error_decodes_module_error_name():
     )
 
 
-def test_describe_dispatch_error_falls_back_on_decode_surprises():
+def test_describe_dispatch_error_decodes_wrappers_mappings_and_u8_lists():
+    from flchain_fl.chain_client import _describe_dispatch_error
+
+    class _ScaleValue:
+        def __init__(self, value):
+            self.value = value
+
+    class _Metadata:
+        def get_module_error(self, module_index, error_index):
+            assert (module_index, error_index) == (15, 35)
+            return MappingProxyType({"name": "VrfProofInvalid"})
+
+    substrate = SimpleNamespace(metadata=_Metadata())
+    raw = _ScaleValue(
+        MappingProxyType(
+            {
+                "Module": _ScaleValue(
+                    MappingProxyType(
+                        {
+                            "index": _ScaleValue(15),
+                            "error": _ScaleValue([35, 0, 0, 0]),
+                        }
+                    )
+                )
+            }
+        )
+    )
+
+    message = _describe_dispatch_error(substrate, raw)
+    assert message.startswith("Module(index=15, error=35, name=VrfProofInvalid)")
+
+    # Some older wrappers expose the enum itself as a tagged pair.
+    tagged = ("Module", (15, memoryview(b"\x23\x00\x00\x00")))
+    assert "VrfProofInvalid" in _describe_dispatch_error(substrate, tagged)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"Module": {"index": 15, "error": "0x"}},
+        {"Module": {"index": 15, "error": "0x08zz0000"}},
+        {"Module": {"index": 15, "error": [8, 0]}},
+        {"Module": {"index": 15, "error": [256, 0, 0, 0]}},
+        {"Module": {"index": "0x0f00", "error": "0x08000000"}},
+    ],
+)
+def test_describe_dispatch_error_never_guesses_from_malformed_bytes(raw):
+    from flchain_fl.chain_client import _describe_dispatch_error
+
+    calls = []
+
+    class _Metadata:
+        def get_module_error(self, module_index, error_index):
+            calls.append((module_index, error_index))
+            return {"name": "MustNotBeUsed"}
+
+    substrate = SimpleNamespace(metadata=_Metadata())
+    assert _describe_dispatch_error(substrate, raw) == str(raw)
+    assert calls == []
+
+
+def test_describe_dispatch_error_retains_indices_when_metadata_is_unavailable():
     from types import SimpleNamespace
 
     from flchain_fl.chain_client import _describe_dispatch_error
@@ -2042,7 +2152,9 @@ def test_describe_dispatch_error_falls_back_on_decode_surprises():
 
     substrate = SimpleNamespace(metadata=_BrokenMetadata())
     raw = {"Module": {"index": 99, "error": "0x00000000"}}
-    assert _describe_dispatch_error(substrate, raw) == str(raw)
+    message = _describe_dispatch_error(substrate, raw)
+    assert message.startswith("Module(index=99, error=0)")
+    assert str(raw) in message
     # Non-module errors (BadOrigin etc.) pass through untouched.
     assert _describe_dispatch_error(substrate, "BadOrigin") == "BadOrigin"
 
@@ -2106,3 +2218,77 @@ def test_inclusion_scan_walks_back_over_skipped_blocks():
         head="h3", stop_at="h0", extrinsic_hash="0xabc"
     )
     assert checked == ["h3", "h2", "h1"]
+
+
+def test_inclusion_wait_surfaces_executed_dispatch_failure_immediately():
+    from flchain_fl.chain_client import (
+        SubstrateRPCClient,
+        _ExtrinsicDispatchFailure,
+    )
+
+    client = SubstrateRPCClient.__new__(SubstrateRPCClient)
+    client._retry_rpc = lambda _label, call: call()
+    client._substrate = type(
+        "_S", (), {"get_chain_head": staticmethod(lambda: "h1")}
+    )()
+
+    def failed_scan(**_kwargs):
+        raise _ExtrinsicDispatchFailure("extrinsic failed in block h1")
+
+    client._scan_back_for_extrinsic = failed_scan
+    with pytest.raises(ConnectionError, match="failed in block h1"):
+        client._wait_for_block_inclusion(
+            "0xabc", previous_head="h0", timeout=0.01, interval=0
+        )
+
+
+def test_submit_call_once_preserves_structured_dispatch_failure():
+    from flchain_fl.chain_client import _ExtrinsicDispatchFailure
+
+    substrate = _FlakySubstrate()
+    substrate.submit_failures = 0
+    client = _make_test_client(substrate)
+    client._auto_seal = False
+    rejected = _ExtrinsicDispatchFailure(
+        "extrinsic failed in block h1: VrfProofInvalid",
+        module_index=15,
+        error_index=35,
+        error_name="VrfProofInvalid",
+    )
+
+    def reject_inclusion(*_args, **_kwargs):
+        raise rejected
+
+    client._wait_for_block_inclusion = reject_inclusion
+    with pytest.raises(_ExtrinsicDispatchFailure) as caught:
+        client._submit_call_once(
+            {"module": "FlPow"}, keypair=client._signer, sudo=False
+        )
+
+    assert caught.value is rejected
+    assert caught.value.error_name == "VrfProofInvalid"
+    assert client._cached_nonces == {}
+
+
+def test_inclusion_wait_retries_transient_rpc_scan_failure():
+    from flchain_fl.chain_client import SubstrateRPCClient
+
+    client = SubstrateRPCClient.__new__(SubstrateRPCClient)
+    client._retry_rpc = lambda _label, call: call()
+    client._substrate = type(
+        "_S", (), {"get_chain_head": staticmethod(lambda: "h1")}
+    )()
+    attempts = 0
+
+    def flaky_scan(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ConnectionError("temporary block lookup failure")
+        return True
+
+    client._scan_back_for_extrinsic = flaky_scan
+    client._wait_for_block_inclusion(
+        "0xabc", previous_head="h0", timeout=0.1, interval=0
+    )
+    assert attempts == 2

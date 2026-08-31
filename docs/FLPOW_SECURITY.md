@@ -114,7 +114,10 @@ the task profile, because it changes what the network promises data owners.
 
 Protocol 4 closes the previously separate transport gap. Before an
 irreversible commitment, `PrepareVectorUpload` freezes the complete
-chain-assigned same-shard DH cohort; the worker masks once, constructs the
+chain-assigned same-shard DH cohort. Runtime spec 38 makes that cohort
+reachable by assigning three distinct worker identities to every shard; the
+commitment path rejects legacy under-replicated assignment state. The worker
+masks once, constructs the
 canonical `FLCHAIN-PAYLOAD-CHUNK-V1` tree over those exact chunks, and fsyncs
 the manifest/opening material. Production `RequirePayloadRoot` rejects
 rootless commitments. The aggregator then verifies every chunk hash/path and

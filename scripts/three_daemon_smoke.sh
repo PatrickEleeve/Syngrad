@@ -3,7 +3,8 @@
 # run_experiment involvement:
 #
 #   node + aggregator          (scripts/local_testnet.sh up)
-#   worker daemon              commits, uploads, submits spec-12 openings
+#   worker daemon cohorts      three distinct workers per shard commit, upload,
+#                              exchange threshold-unmask shares, submit openings
 #   leader daemon              close_commits/finalize_seed/close_openings,
 #                              publishes the round DA objects, proposes
 #   verifier daemon            attests (committee of 1 on the dev chain),
@@ -13,8 +14,8 @@
 #                              MUST have come from committee attestation
 #
 # Success criteria (polled from chain storage, PER SHARD — the default
-# smoke drives the legacy shard-0 round; SMOKE_SHARD_RANGES=1 drives one
-# round per worker shard concurrently):
+# smoke drives one three-worker shard-0 cohort; SMOKE_SHARD_RANGES=1 drives
+# two disjoint three-worker shard cohorts concurrently):
 #   1. Aggregation.CanonicalCheckpoint(task, shard) is set for every shard
 #      (a round Finalized — by construction via attest_round, the bridge is
 #      disabled),
@@ -24,16 +25,10 @@
 #   3. multi-shard only: task.epoch advanced past 1 — the all-shards epoch
 #      barrier (spec 21/22) actually fired.
 #
-# SMOKE_STREAMING=1 (B3 of docs/PRODUCTION_READINESS.md): workers upload
-# their masked vectors over the M6 streaming data plane
-# (WorkerDataPlaneV2.StreamGradientChunks) instead of unary chunks, and
-# persist the aggregator's signed per-chunk receipts to a local store.
-# The smoke then additionally requires, per worker:
-#   4. the receipt store is non-empty, and every receipt's sr25519
-#      signature verifies over its declared historical V2 or payload-bound
-#      V3 digest under the aggregator's (bonded //Alice) key, with at least
-#      one current payload-protocol receipt — the live proof of the
-#      streaming-receipts path that previously had unit coverage only.
+# Every variant requires, per worker, at least one payload-root-bound
+# protocol-6 completion receipt whose sr25519 signature verifies under the
+# bonded aggregator/leader key. SMOKE_STREAMING=1 additionally requires the
+# M6 streaming event and a current payload-protocol transport receipt.
 #
 # Local-only helper: dev keys, --alice, one machine. Not for production.
 set -euo pipefail
@@ -52,12 +47,25 @@ AGGREGATOR_URL="${AGGREGATOR_URL:-127.0.0.1:8080}"
 TASK_ID="${TASK_ID:-0}"
 TIMEOUT_SECONDS="${SMOKE_TIMEOUT_SECONDS:-420}"
 STREAMING="${SMOKE_STREAMING:-0}"
+SMOKE_MODEL="${SMOKE_MODEL:-demo-v2}"
+export WORKER_MODEL="$SMOKE_MODEL"
+export MODEL_HASH="$SMOKE_MODEL"
 RECEIPT_ROOT="$RUN_DIR/receipts"
-# Multi-worker: distinct dev signers per worker (all endowed at genesis).
-WORKERS="${SMOKE_WORKERS:-2}"
-WORKER_SIGNERS=("//Bob" "//Charlie" "//Dave" "//Eve")
+PRIVATE_STATE_DIR="$RUN_DIR/private-state"
+# Protocol-6 functional topology: three distinct worker accounts per shard.
+# The shard-range variant uses two disjoint three-worker cohorts; all daemons
+# still run on one CI host, which proves reachability rather than operator
+# independence.
+NUM_SHARDS="${SMOKE_NUM_SHARDS:-1}"
+VSS_THRESHOLD="${SMOKE_VSS_THRESHOLD:-1}"
+WORKERS="${SMOKE_WORKERS:-3}"
+WORKER_SIGNERS=("//Charlie" "//Dave" "//Eve" "//Ferdie" "//One" "//Two")
 if (( WORKERS < 1 || WORKERS > ${#WORKER_SIGNERS[@]} )); then
   echo "SMOKE_WORKERS must be 1..${#WORKER_SIGNERS[@]}" >&2
+  exit 1
+fi
+if (( NUM_SHARDS < 1 || WORKERS != NUM_SHARDS * 3 )); then
+  echo "smoke requires exactly three distinct workers per shard" >&2
   exit 1
 fi
 
@@ -80,13 +88,25 @@ start_daemon() {
 }
 
 stop_all() {
-  for name in leader verifier operator worker-smoke worker-smoke-1 worker-smoke-2 worker-smoke-3 worker-smoke-4; do
+  for name in leader verifier operator worker-smoke worker-smoke-1 worker-smoke-2 worker-smoke-3 worker-smoke-4 worker-smoke-5 worker-smoke-6; do
     if [[ -f "$PID_DIR/$name.pid" ]]; then
       kill "$(cat "$PID_DIR/$name.pid")" 2>/dev/null || true
       rm -f "$PID_DIR/$name.pid"
     fi
   done
   bash "$ROOT_DIR/scripts/local_testnet.sh" down || true
+}
+
+dump_recent_logs() {
+  echo "--- recent daemon logs ---"
+  for name in leader verifier operator aggregator node; do
+    echo "== $name =="
+    tail -n 20 "$LOG_DIR/$name.log" 2>/dev/null || true
+  done
+  for ((i = 1; i <= WORKERS; i++)); do
+    echo "== worker-smoke-$i =="
+    tail -n 20 "$LOG_DIR/worker-smoke-$i.log" 2>/dev/null || true
+  done
 }
 
 if [[ "${1:-}" == "down" ]]; then
@@ -98,10 +118,11 @@ fi
 #    aggregator — deploying with ad-hoc demo params while the aggregator
 #    serves its own defaults yields a params_id mismatch that the worker
 #    (correctly) refuses.
-PARAMS_FILE="$RUN_DIR/params.json"
+PARAMS_FILE="$RUN_DIR/params-${NUM_SHARDS}-${VSS_THRESHOLD}.json"
 if [[ ! -f "$PARAMS_FILE" ]]; then
   "$PYTHON_BIN" "$ROOT_DIR/scripts/gen_params.py" \
-    --insecure-demo --num-shards 4 --threshold 2 --out "$PARAMS_FILE"
+    --insecure-demo --num-shards "$NUM_SHARDS" --threshold "$VSS_THRESHOLD" \
+    --out "$PARAMS_FILE"
 fi
 export FLCHAIN_PARAMS_FILE="$PARAMS_FILE"  # picked up by the aggregator
 
@@ -110,39 +131,47 @@ export FLCHAIN_PARAMS_FILE="$PARAMS_FILE"  # picked up by the aggregator
 #    the fresh chain restarts rounds from zero, and restoring a stale
 #    model would make the smoke non-hermetic.
 rm -f "${CHECKPOINT_PATH:-/tmp/flchain_checkpoints}/v2_global_model.json"
-# Multi-worker note: the aggregator's own shard assignment is
-# registration-order based while the workers follow the on-chain scheduler;
-# the two orderings disagreed live (both workers rejected with "shard_index
-# mismatch", then DuplicateCommitment on the epoch retry). Workers now
-# declare their chain-resolved shard at registration
-# (WorkerRegisterRequest.chain_shard_index) and the aggregator adopts it,
-# so no FLCHAIN_TRUST_WORKER_SHARD escape hatch is needed here.
+# Workers declare their chain-resolved shard at gRPC registration
+# (WorkerRegisterRequest.chain_shard_index), and the aggregator adopts it; no
+# FLCHAIN_TRUST_WORKER_SHARD escape hatch is used.
 # SMOKE_SHARD_RANGES=1 (per-shard phases 2+5): workers commit only their
 # shard's coordinate window, the aggregator partitions masking groups by
 # shard (scattering each group's mean into the full-length vector), and —
 # since spec 21 scopes a chain round's participants to same-shard
 # commitments — the daemons run CONCURRENT per-shard rounds: one leader/
 # verifier/operator instance per shard, with the all-shards epoch barrier
-# gating task.epoch. The scheduler assigns worker i shard (i-1) first, so
-# the active shard set is 0..WORKERS-1.
+# gating task.epoch. Capacity-1 workers form disjoint three-account cohorts,
+# so every process resolves exactly one shard.
 SMOKE_SHARDS="0"
 if [[ "${SMOKE_SHARD_RANGES:-0}" == "1" ]]; then
   export FLCHAIN_SHARD_RANGES=1
-  SMOKE_SHARDS=$(seq -s, 0 $((WORKERS - 1)))
+  SMOKE_SHARDS=$(seq -s, 0 $((NUM_SHARDS - 1)))
 fi
 # The aggregator signs M4 submission receipts with the bonded aggregator
 # key when CHAIN_SIGNER_URI is set (inherited through local_testnet.sh's
 # env passthrough — same mechanism as FLCHAIN_PARAMS_FILE). Always on in
-# the smoke: it mirrors the production compose posture, and the streaming
-# variant's receipt verification depends on it.
-export CHAIN_SIGNER_URI="${CHAIN_SIGNER_URI:-//Alice}"
-export CHAIN_ALLOW_DEV_KEYS="${CHAIN_ALLOW_DEV_KEYS:-1}"
-if [[ "$STREAMING" == "1" ]]; then
-  # Fresh receipt stores per run — stale receipts would satisfy the
-  # non-empty check without exercising THIS run's streaming path.
-  rm -rf "$RECEIPT_ROOT"
-  mkdir -p "$RECEIPT_ROOT"
-fi
+# the smoke: it mirrors the production compose posture, and every variant's
+# protocol-6 receipt verification depends on it.
+export CHAIN_SIGNER_URI=//Bob
+export CHAIN_ALLOW_DEV_KEYS=1
+# Do not inherit an operator shell's chain or sudo target into the local
+# aggregator/daemons. Explicit setup commands below opt into //Alice only for
+# their short, sequential governance calls.
+export CHAIN_RPC_URL="$WS_URL"
+export CHAIN_SUDO_URI=
+# Exercise protocol 6 in every live variant and keep each private state class
+# distinct. The run directory is ephemeral in CI.
+export FLCHAIN_THRESHOLD_UNMASK=1
+export AGGREGATOR_SHARDS="$SMOKE_SHARDS"
+export FLCHAIN_UNMASK_RELAY_STATE_FILE="$PRIVATE_STATE_DIR/aggregator-threshold-relay.json"
+export FLCHAIN_AGGREGATOR_ROUND_STATE_FILE="$PRIVATE_STATE_DIR/aggregator-rounds.sqlite3"
+export AGGREGATOR_STATE_FILE="$PRIVATE_STATE_DIR/aggregator-model.json"
+rm -rf "$RECEIPT_ROOT" "$RUN_DIR/worker-state"
+rm -f "$FLCHAIN_UNMASK_RELAY_STATE_FILE" "$FLCHAIN_AGGREGATOR_ROUND_STATE_FILE" \
+  "$FLCHAIN_AGGREGATOR_ROUND_STATE_FILE-wal" \
+  "$FLCHAIN_AGGREGATOR_ROUND_STATE_FILE-shm" "$AGGREGATOR_STATE_FILE"
+mkdir -p "$RECEIPT_ROOT" "$RUN_DIR/worker-state" "$PRIVATE_STATE_DIR"
+chmod 700 "$RECEIPT_ROOT" "$RUN_DIR/worker-state" "$PRIVATE_STATE_DIR"
 bash "$ROOT_DIR/scripts/local_testnet.sh" up
 
 # 3. Create the V2Sketch task (idempotent: an existing identical task is
@@ -154,69 +183,181 @@ bash "$ROOT_DIR/scripts/local_testnet.sh" up
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI=//Alice \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/deploy_task.py" \
   --rpc "$WS_URL" --task-id "$TASK_ID" --params-file "$PARAMS_FILE" \
-  --min-steps 8
+  --model "$SMOKE_MODEL" --min-steps 8
 
 # 4. Bond the aggregator (leader identity) + tight round cadence.
 ACTIVE_SIGNERS=("${WORKER_SIGNERS[@]:0:$WORKERS}")
 SIGNER_LIST=$(IFS=,; echo "${ACTIVE_SIGNERS[*]}")
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
-  SMOKE_WORKER_SIGNERS="$SIGNER_LIST" \
+  SMOKE_WORKER_SIGNERS="$SIGNER_LIST" SMOKE_NUM_SHARDS="$NUM_SHARDS" \
+  SMOKE_SHARD_RANGES="${SMOKE_SHARD_RANGES:-0}" SMOKE_MODEL="$SMOKE_MODEL" \
   "$PYTHON_BIN" - <<'PY'
+import math
 import os
-from flchain_fl.chain_client import SubstrateRPCClient
+import time
 
-chain = SubstrateRPCClient(
-    os.environ["CHAIN_RPC_URL"], signer_uri="//Alice", sudo_uri="//Alice", auto_seal=False
-)
-chain.wait_until_ready()
-task_id = int(os.environ["TASK_ID"])
-try:  # already bonded on reruns
-    print("bond_aggregator:", chain.bond_aggregator())
-except Exception as exc:
-    print(f"bond_aggregator: {exc}")
-try:  # back-to-back rounds for the smoke cadence
-    print("set_round_interval:", chain.set_round_interval(task_id, 1))
-except Exception as exc:
-    print(f"set_round_interval: {exc}")
-# Pre-create every worker's FlPow record NOW, while //Alice has no
-# competing daemons: worker bootstrap only issues its (sudo-signed)
-# update_worker_record when the record is absent, so pre-creating them
-# removes the workers' shared-signer calls — otherwise they race the
-# operator/leader/verifier nonce stream and can starve at boot.
+from flchain_fl.chain_client import SubstrateRPCClient
+from flchain_fl.model_vector import flatten_state, flatten_trainable_state
+from flchain_fl.model_zoo import build_trainer
 from substrateinterface import Keypair
 
-for signer in os.environ["SMOKE_WORKER_SIGNERS"].split(","):
-    account = Keypair.create_from_uri(signer.strip()).ss58_address
+controller = SubstrateRPCClient(
+    os.environ["CHAIN_RPC_URL"], signer_uri="//Alice", sudo_uri="//Alice", auto_seal=False
+)
+controller.wait_until_ready()
+task_id = int(os.environ["TASK_ID"])
+num_shards = int(os.environ["SMOKE_NUM_SHARDS"])
+signers = [
+    signer.strip()
+    for signer in os.environ["SMOKE_WORKER_SIGNERS"].split(",")
+    if signer.strip()
+]
+
+# Keep the receipt/leader signer distinct from the validator/verifier and
+# worker nonce streams.
+aggregator = SubstrateRPCClient(
+    os.environ["CHAIN_RPC_URL"], signer_uri="//Bob", sudo_uri="//Alice", auto_seal=False
+)
+try:  # already bonded on reruns
+    print("bond_aggregator:", aggregator.bond_aggregator())
+except Exception as exc:
+    if "AggregatorAlreadyBonded" not in str(exc):
+        raise SystemExit(f"bond_aggregator failed: {exc}") from exc
+    print(f"bond_aggregator: already bonded ({exc})")
+try:  # back-to-back rounds for the smoke cadence
+    print("set_round_interval:", controller.set_round_interval(task_id, 1))
+except Exception as exc:
+    raise SystemExit(f"set_round_interval failed: {exc}") from exc
+
+# Register every TaskRegistry worker synchronously before assignment. Starting
+# daemons first used to hide an impossible schedule behind a 10-minute timeout.
+for signer in signers:
+    worker_chain = SubstrateRPCClient(
+        os.environ["CHAIN_RPC_URL"], signer_uri=signer, sudo_uri="//Alice", auto_seal=False
+    )
+    print(
+        f"register_worker[{signer}]:",
+        worker_chain.register_worker(
+            signer,
+            gpu_memory_gb=16,
+            bandwidth_mbps=1_000,
+            reliability_bps=9_500,
+            max_concurrent_shards=1,
+        ),
+    )
+    account = Keypair.create_from_uri(signer).ss58_address
     try:
         print(
             f"update_worker_record[{signer}]:",
-            chain.update_worker_record(worker_account=account),
+            controller.update_worker_record(worker_account=account),
         )
     except Exception as exc:
-        print(f"update_worker_record[{signer}]: {exc}")
+        raise SystemExit(f"update_worker_record[{signer}] failed: {exc}") from exc
+
+print("assign_task:", controller.assign_task(task_id))
+
+# Read the assignment from one GRANDPA-finalized snapshot and fail in seconds,
+# not after the daemon poll timeout. Every shard must have exactly three
+# distinct identities and every capacity-1 worker exactly one placement.
+deadline = time.time() + 60
+while True:
+    finalized = controller._get_finalized_head_hash()
+    task = controller._query_value(
+        "TaskRegistry", "Tasks", [task_id], block_hash=finalized
+    )
+    assignments = controller._query_value(
+        "TaskRegistry", "TaskAssignments", [task_id], block_hash=finalized
+    ) or []
+    if task is not None and len(assignments) == num_shards * 3:
+        break
+    if time.time() >= deadline:
+        raise SystemExit(
+            f"finalized assignment missing: task={task!r} assignments={assignments!r}"
+        )
+    time.sleep(1)
+
+placements = [dict(raw) for raw in assignments]
+for shard in range(num_shards):
+    cohort = {
+        str(record.get("worker_id", record.get("worker", "")))
+        for record in placements
+        if int(record.get("shard_index", -1)) == shard
+    }
+    if len(cohort) != 3:
+        raise SystemExit(
+            f"shard {shard} finalized cohort has {len(cohort)} identities, expected 3"
+        )
+worker_counts = {}
+for record in placements:
+    worker = str(record.get("worker_id", record.get("worker", "")))
+    worker_counts[worker] = worker_counts.get(worker, 0) + 1
+if len(worker_counts) != len(signers) or any(count != 1 for count in worker_counts.values()):
+    raise SystemExit(f"capacity-1 worker placement mismatch: {worker_counts}")
+print({"finalized_assignment": "VERIFIED", "placements": placements})
+
+# Fail in seconds when the selected fixture cannot satisfy the task's
+# per-commit V2 sketch bound. The pallet deliberately rejects vectors shorter
+# than sketch_dim; waiting for every daemon to submit the same invalid shape
+# only hides a deterministic deployment error behind the smoke timeout.
+sketch = task.get("sketch_config", {}) if isinstance(task, dict) else {}
+if isinstance(sketch, dict) and "Some" in sketch:
+    sketch = sketch["Some"]
+sketch_dim = int(sketch.get("sketch_dim", 0)) if isinstance(sketch, dict) else 0
+trainer = build_trainer(
+    os.environ["SMOKE_MODEL"], batch_size=8, max_grad_norm=0.0008
+)
+if bool(getattr(trainer, "adapter_only", False)):
+    vector, _ = flatten_trainable_state(trainer.model)
+else:
+    vector, _ = flatten_state(trainer.model.state_dict())
+full_vector_len = len(vector)
+per_commit_len = (
+    math.ceil(full_vector_len / num_shards)
+    if os.environ["SMOKE_SHARD_RANGES"] == "1"
+    else full_vector_len
+)
+if sketch_dim <= 0 or per_commit_len < sketch_dim:
+    raise SystemExit(
+        "smoke model is incompatible with the on-chain sketch bound: "
+        f"model={os.environ['SMOKE_MODEL']} full_vector_len={full_vector_len} "
+        f"per_commit_len={per_commit_len} sketch_dim={sketch_dim}"
+    )
+print(
+    {
+        "vector_shape_preflight": "VERIFIED",
+        "model": os.environ["SMOKE_MODEL"],
+        "full_vector_len": full_vector_len,
+        "per_commit_len": per_commit_len,
+        "sketch_dim": sketch_dim,
+    }
+)
 PY
 
-# 5. The three daemons + one worker.
+# 5. The three role daemons + threshold worker cohort(s).
 start_daemon leader \
-  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
+  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Bob CHAIN_SUDO_URI= \
+  CHAIN_ALLOW_DEV_KEYS=1 \
   TASK_ID="$TASK_ID" AGGREGATOR_URL="$AGGREGATOR_URL" \
+  LEADER_CHECKPOINT_MODEL="$SMOKE_MODEL" \
   LEADER_SHARDS="$SMOKE_SHARDS" \
   FLCHAIN_OBJECT_STORE=local FLCHAIN_DA_DIR="$DA_DIR" \
   LEADER_INTERVAL_SECONDS=3 LEADER_OPENINGS_GRACE_SECONDS=30 \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/leader_loop.py"
 
 start_daemon verifier \
-  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
+  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI= \
+  CHAIN_ALLOW_DEV_KEYS=1 \
   TASK_ID="$TASK_ID" VERIFIER_INTERVAL_SECONDS=3 \
   VERIFIER_SHARDS="$SMOKE_SHARDS" \
-  VERIFIER_DA_DIR="$DA_DIR" VERIFIER_EVAL_MODEL=demo \
+  VERIFIER_DA_DIR="$DA_DIR" VERIFIER_EVAL_MODEL="$SMOKE_MODEL" \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/verifier_loop.py"
 
 start_daemon operator \
-  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI=//Alice \
-  CHAIN_ALLOW_DEV_KEYS=1 TASK_ID="$TASK_ID" \
+  CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Three OPERATOR_SIGNER_URI=//Three \
+  CHAIN_SUDO_URI= CHAIN_ALLOW_DEV_KEYS=1 TASK_ID="$TASK_ID" \
   OPERATOR_SHARDS="$SMOKE_SHARDS" \
   OPERATOR_INTERVAL_SECONDS=5 OPERATOR_UNATTESTED_FINALIZE=0 \
+  OPERATOR_RESOLVE_AUDITS=0 \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/auditor_settle_loop.py"
 
 # DP_TARGET_EPSILON=1000 (dev-only): the fl-pow adaptive difficulty
@@ -226,27 +367,30 @@ start_daemon operator \
 # the default sigma (larger sigmas inflate the DP noise past the tiny demo
 # VSS secret range — observed live as "quantized gradient norm exceeds
 # VSS range") and raise the smoke budget to fit a handful of rounds.
-# MAX_GRADIENT_NORM=0.04: the committed value is the PRIVATIZED norm
-# (scalar + sigma*C gaussian noise) clipped to C, quantized at
-# 2^16/unit against the demo group's p_min = 3599 — so a round passes
-# iff min(clip(privatized), C) * 65536 < 3599, i.e. the noise draw is a
-# per-(worker, task, epoch)-deterministic ~coin-flip whenever
-# C >= 0.055 (observed live: one run all-pass, the next all-fail, every
-# retry burning DP budget). With C * 65536 = 2621 < 3599 the clip bound
-# itself is below the range threshold: overflow is STRUCTURALLY
-# impossible, no dice. Epsilon depends only on sigma, so the budget
-# math is unchanged.
+# MAX_GRADIENT_NORM=0.0008: the smoke generates its current one-prime demo
+# group with p_min=59. The committed PRIVATIZED norm is clipped to C and
+# quantized at 2^16/unit, so 0.0008 * 65536 rounds to 52 < 59. Overflow is
+# therefore structurally impossible for every deterministic DP draw. Do not
+# reuse the old 0.04 setting: that was safe only for the retired p_min=3599
+# demo group. Epsilon depends on sigma rather than C, so the budget math above
+# is unchanged.
 for ((i = 1; i <= WORKERS; i++)); do
+  WORKER_STATE_DIR="$RUN_DIR/worker-state/worker-$i"
   start_daemon "worker-smoke-$i" \
     CHAIN_BACKEND=substrate CHAIN_RPC_URL="$WS_URL" \
     CHAIN_SIGNER_URI="${WORKER_SIGNERS[$((i - 1))]}" \
-    CHAIN_SUDO_URI=//Alice CHAIN_ALLOW_DEV_KEYS=1 \
+    CHAIN_SUDO_URI= CHAIN_ALLOW_DEV_KEYS=1 \
     CHAIN_AUTO_SEAL=0 TASK_ID="$TASK_ID" USE_RUST_VSS=1 \
     AGGREGATOR_URL="$AGGREGATOR_URL" WORKER_ID="smoke-worker-$i" \
-    LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_GRADIENT_NORM=0.04 \
+    LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_GRADIENT_NORM=0.0008 \
     FLCHAIN_SHARD_RANGES="${FLCHAIN_SHARD_RANGES:-0}" \
+    FLCHAIN_THRESHOLD_UNMASK=1 \
+    FLCHAIN_THRESHOLD_UNMASK_STATE_DIR="$WORKER_STATE_DIR/threshold" \
+    FLCHAIN_RECEIPT_DIR="$RECEIPT_ROOT/worker-$i" \
+    FLCHAIN_DP_STATE_FILE="$WORKER_STATE_DIR/dp-accountant.json" \
+    FLCHAIN_VRF_SEED_FILE="$WORKER_STATE_DIR/vrf.seed" \
+    FLCHAIN_PREPARED_PAYLOAD_DIR="$WORKER_STATE_DIR/prepared-payloads" \
     FLCHAIN_STREAMING="$STREAMING" \
-    FLCHAIN_RECEIPT_DIR="$([[ "$STREAMING" == "1" ]] && echo "$RECEIPT_ROOT/worker-$i" || echo "")" \
     MAX_ROUNDS=0 ROUND_INTERVAL_SECONDS=3 \
     "$PYTHON_BIN" -m flchain_fl.worker
 done
@@ -334,33 +478,29 @@ raise SystemExit(
 )
 PY
 if [[ "$POLL_STATUS" != 0 ]]; then
-  echo "--- recent daemon logs ---"
-  for name in leader verifier operator worker-smoke-1 worker-smoke-2 aggregator node; do
-    echo "== $name =="
-    tail -n 20 "$LOG_DIR/$name.log" 2>/dev/null || true
-  done
+  dump_recent_logs
   exit "$POLL_STATUS"
 fi
 
-# 7. Streaming variant: the round went through, now prove the STREAMING
-#    plane carried it — every worker logged a v2_streamed upload (the
-#    unary path is byte-equivalent on-chain, so this event is the
-#    discriminator) — and that the RECEIPTS did too: every worker
-#    persisted signed per-chunk receipts from the streaming acks, and
-#    each signature verifies over the locally recomputed versioned digest
-#    under the aggregator's key.
+# 7. Every variant must leave verifiable protocol-6 completion evidence for
+#    every worker. The streaming variant additionally proves that the M6 path
+#    carried the payload and produced current-protocol transport receipts.
 if [[ "$STREAMING" == "1" ]]; then
   for ((i = 1; i <= WORKERS; i++)); do
     if ! grep -q '"event": "v2_streamed"' "$LOG_DIR/worker-smoke-$i.log"; then
       echo "streaming smoke FAILED: worker-smoke-$i never streamed (no v2_streamed event)"
+      dump_recent_logs
       exit 1
     fi
   done
-  RECEIPT_STATUS=0
-  env RECEIPT_ROOT="$RECEIPT_ROOT" SMOKE_WORKERS="$WORKERS" \
-    SMOKE_WORKER_SIGNERS="$(IFS=,; echo "${WORKER_SIGNERS[*]:0:$WORKERS}")" \
-    AGGREGATOR_SIGNER_URI="$CHAIN_SIGNER_URI" \
-    "$PYTHON_BIN" - <<'PY' || RECEIPT_STATUS=$?
+fi
+
+RECEIPT_STATUS=0
+env RECEIPT_ROOT="$RECEIPT_ROOT" SMOKE_WORKERS="$WORKERS" \
+  SMOKE_STREAMING="$STREAMING" \
+  SMOKE_WORKER_SIGNERS="$(IFS=,; echo "${WORKER_SIGNERS[*]:0:$WORKERS}")" \
+  AGGREGATOR_SIGNER_URI="$CHAIN_SIGNER_URI" \
+  "$PYTHON_BIN" - <<'PY' || RECEIPT_STATUS=$?
 import json
 import os
 
@@ -371,11 +511,13 @@ from flchain_fl.receipts import (
     COMPLETION_RECEIPT_INDEX,
     COMPLETION_RECEIPT_PROTOCOL_VERSION,
     ReceiptStore,
+    SCOPE_CHUNK,
     receipt_digest,
     receipt_digest_v3,
 )
 
 root = os.environ["RECEIPT_ROOT"]
+streaming = os.environ["SMOKE_STREAMING"] == "1"
 signers = [s.strip() for s in os.environ["SMOKE_WORKER_SIGNERS"].split(",") if s.strip()]
 aggregator = Keypair.create_from_uri(os.environ["AGGREGATOR_SIGNER_URI"])
 summary = {}
@@ -384,12 +526,11 @@ for index, signer_uri in enumerate(signers, start=1):
     receipts = ReceiptStore(f"{root}/worker-{index}").load()
     if not receipts:
         raise SystemExit(
-            f"streaming smoke FAILED: worker-{index} persisted no receipts "
-            "(streaming acks carried none?)"
+            f"protocol-6 smoke FAILED: worker-{index} persisted no receipts"
         )
     if all(int(r.round_id) == 0 and int(r.attempt) == 0 for r in receipts):
         raise SystemExit(
-            f"streaming smoke FAILED: worker-{index} receipts are all bound to "
+            f"protocol-6 smoke FAILED: worker-{index} receipts are all bound to "
             "round (0, 0) — the aggregator never learned the live round, so "
             "an on-chain selective-omission challenge could never verify"
         )
@@ -399,7 +540,7 @@ for index, signer_uri in enumerate(signers, start=1):
         signer_pub = bytes.fromhex(receipt.signer)
         if signer_pub != bytes(aggregator.public_key):
             raise SystemExit(
-                f"streaming smoke FAILED: worker-{index} receipt signed by "
+                f"protocol-6 smoke FAILED: worker-{index} receipt signed by "
                 f"unexpected key {receipt.signer}"
             )
         signature = bytes.fromhex(receipt.signature)
@@ -409,7 +550,7 @@ for index, signer_uri in enumerate(signers, start=1):
         if protocol_version:
             if len(payload_root) != 32:
                 raise SystemExit(
-                    f"streaming smoke FAILED: worker-{index} versioned receipt "
+                    f"protocol-6 smoke FAILED: worker-{index} versioned receipt "
                     "has no exact 32-byte payload root"
                 )
             digest = receipt_digest_v3(
@@ -429,14 +570,19 @@ for index, signer_uri in enumerate(signers, start=1):
             if protocol_version == COMPLETION_RECEIPT_PROTOCOL_VERSION:
                 if int(receipt.index) != COMPLETION_RECEIPT_INDEX:
                     raise SystemExit(
-                        f"streaming smoke FAILED: worker-{index} protocol-6 "
+                        f"protocol-6 smoke FAILED: worker-{index} completion "
                         "receipt does not use the completion sentinel"
+                    )
+                if int(receipt.scope) != SCOPE_CHUNK:
+                    raise SystemExit(
+                        f"protocol-6 smoke FAILED: worker-{index} completion "
+                        "receipt does not use chunk scope"
                     )
                 completion_receipts += 1
         else:
             if payload_root:
                 raise SystemExit(
-                    f"streaming smoke FAILED: worker-{index} unversioned receipt "
+                    f"protocol-6 smoke FAILED: worker-{index} unversioned receipt "
                     "carries ambiguous payload-root bytes"
                 )
             digest = receipt_digest(
@@ -453,29 +599,29 @@ for index, signer_uri in enumerate(signers, start=1):
             digest, signature
         ):
             raise SystemExit(
-                f"streaming smoke FAILED: worker-{index} receipt "
+                f"protocol-6 smoke FAILED: worker-{index} receipt "
                 f"(scope={receipt.scope}, index={receipt.index}) signature "
                 "does not verify over the recomputed digest"
             )
-    if current_payload_receipts == 0:
+    if completion_receipts == 0:
+        raise SystemExit(
+            f"protocol-6 smoke FAILED: worker-{index} persisted no signed "
+            "completion receipt"
+        )
+    if streaming and current_payload_receipts == 0:
         raise SystemExit(
             f"streaming smoke FAILED: worker-{index} persisted no current "
             f"payload-protocol-{PAYLOAD_PROTOCOL_VERSION} receipt"
         )
     summary[f"worker-{index}"] = {
         "total": len(receipts),
-        "payload_v3": current_payload_receipts,
+        "payload_current": current_payload_receipts,
         "completion_v6": completion_receipts,
     }
-print(json.dumps({"streaming_receipts": "VERIFIED", "per_worker": summary}))
+print(json.dumps({"protocol_6_receipts": "VERIFIED", "per_worker": summary}))
 PY
-  if [[ "$RECEIPT_STATUS" != 0 ]]; then
-    echo "--- recent daemon logs ---"
-    for name in worker-smoke-1 worker-smoke-2 aggregator; do
-      echo "== $name =="
-      tail -n 20 "$LOG_DIR/$name.log" 2>/dev/null || true
-    done
-    exit "$RECEIPT_STATUS"
-  fi
+if [[ "$RECEIPT_STATUS" != 0 ]]; then
+  dump_recent_logs
+  exit "$RECEIPT_STATUS"
 fi
 echo "three-daemon smoke PASSED (logs in $LOG_DIR; 'bash scripts/three_daemon_smoke.sh down' to stop)"

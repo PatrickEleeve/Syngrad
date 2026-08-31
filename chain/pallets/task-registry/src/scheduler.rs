@@ -1,4 +1,4 @@
-use sp_std::vec::Vec;
+use sp_std::{vec, vec::Vec};
 
 use crate::{ShardAssignmentData, TrainingTaskData, WorkerCapabilityData};
 
@@ -27,50 +27,121 @@ pub fn worker_score<AccountId>(worker: &WorkerCapabilityData<AccountId>) -> u128
         + shards.saturating_mul(500)
 }
 
-pub fn assign_shards<Name, Primes, AccountId: Clone>(
+pub fn assign_shards<Name, Primes, AccountId: Clone + PartialEq>(
     task: &TrainingTaskData<Name, Primes>,
     workers: &[WorkerCapabilityData<AccountId>],
-) -> Vec<ShardAssignmentData<AccountId>> {
-    if workers.is_empty() {
-        return Vec::new();
+    workers_per_shard: u32,
+) -> Option<Vec<ShardAssignmentData<AccountId>>> {
+    if workers.is_empty() || workers_per_shard == 0 || task.model.num_shards == 0 {
+        return None;
     }
 
     let mut ranked = workers.to_vec();
     ranked.sort_by_key(|w| core::cmp::Reverse(worker_score(w)));
+    // The normal ActiveWorkers registry is unique, but consensus code must
+    // not turn a duplicated/corrupt index entry into two apparent threshold
+    // holders. Keep only the first (highest-ranked, then stable-index) record
+    // for each chain identity.
+    let mut unique_ranked: Vec<WorkerCapabilityData<AccountId>> = Vec::with_capacity(ranked.len());
+    for worker in ranked {
+        if unique_ranked
+            .iter()
+            .any(|candidate| candidate.worker_id.eq(&worker.worker_id))
+        {
+            continue;
+        }
+        unique_ranked.push(worker);
+    }
+    let ranked = unique_ranked;
 
-    // MED-4: track per-worker placements within this task so a worker whose
-    // declared `max_concurrent_shards` is already exhausted is skipped rather
-    // than over-subscribed. (Cross-task load would need a storage query; this
-    // is the in-task limit the finding asks for as a minimum.)
-    let mut used: Vec<usize> = (0..ranked.len()).map(|_| 0usize).collect();
-    let mut assignments = Vec::with_capacity(task.model.num_shards as usize);
+    let target_assignments =
+        usize::from(task.model.num_shards).checked_mul(workers_per_shard as usize)?;
+    let shard_count = usize::from(task.model.num_shards);
+    let worker_count = ranked.len();
+    if workers_per_shard as usize > worker_count {
+        return None;
+    }
 
-    let mut cursor = 0usize;
-    while assignments.len() < task.model.num_shards as usize {
-        let mut placed = false;
-        for offset in 0..ranked.len() {
-            let index = (cursor + offset) % ranked.len();
-            let worker = &ranked[index];
-            if used[index] >= worker.max_concurrent_shards as usize {
-                continue;
+    // Deterministic bounded max flow, rather than a greedy placement. Greedy
+    // can reject a feasible schedule by consuming a low-capacity worker on an
+    // early shard. This network encodes the exact constraints:
+    //
+    // source -> shard     capacity `workers_per_shard`
+    // shard  -> worker    capacity 1 (a distinct identity per shard)
+    // worker -> sink      capacity `max_concurrent_shards`
+    //
+    // ActiveWorkers and TaskAssignments are both bounded by
+    // MaxAssignmentsPerTask, so the residual matrix and O(flow * V^2) search
+    // remain runtime-bounded. Node order preserves deterministic score-first
+    // tie breaking.
+    let source = 0usize;
+    let shard_base = 1usize;
+    let worker_base = shard_base + shard_count;
+    let sink = worker_base + worker_count;
+    let node_count = sink + 1;
+    let mut residual = vec![vec![0u32; node_count]; node_count];
+    for shard in 0..shard_count {
+        let shard_node = shard_base + shard;
+        residual[source][shard_node] = workers_per_shard;
+        for worker in 0..worker_count {
+            residual[shard_node][worker_base + worker] = 1;
+        }
+    }
+    for (worker, capability) in ranked.iter().enumerate() {
+        residual[worker_base + worker][sink] = u32::from(capability.max_concurrent_shards);
+    }
+
+    let mut flow = 0usize;
+    while flow < target_assignments {
+        let mut parent = vec![usize::MAX; node_count];
+        let mut queue = Vec::with_capacity(node_count);
+        parent[source] = source;
+        queue.push(source);
+        let mut head = 0usize;
+        while head < queue.len() && parent[sink] == usize::MAX {
+            let current = queue[head];
+            head += 1;
+            for next in 0..node_count {
+                if parent[next] == usize::MAX && residual[current][next] > 0 {
+                    parent[next] = current;
+                    queue.push(next);
+                    if next == sink {
+                        break;
+                    }
+                }
             }
-            assignments.push(ShardAssignmentData {
-                task_id: task.id,
-                worker_id: worker.worker_id.clone(),
-                shard_index: assignments.len() as u16,
-                priority: (ranked.len() - index) as u32,
-            });
-            used[index] += 1;
-            cursor = (index + 1) % ranked.len();
-            placed = true;
+        }
+        if parent[sink] == usize::MAX {
             break;
         }
-        if !placed {
-            // Every remaining worker is at its concurrency cap; no more shards
-            // can be placed within this task.
-            break;
+        let mut current = sink;
+        while current != source {
+            let previous = parent[current];
+            residual[previous][current] -= 1;
+            residual[current][previous] += 1;
+            current = previous;
+        }
+        flow += 1;
+    }
+    if flow != target_assignments {
+        return None;
+    }
+
+    let mut assignments = Vec::with_capacity(flow);
+    for shard in 0..shard_count {
+        let shard_node = shard_base + shard;
+        for (worker, capability) in ranked.iter().enumerate() {
+            let worker_node = worker_base + worker;
+            if residual[worker_node][shard_node] == 1 {
+                assignments.push(ShardAssignmentData {
+                    task_id: task.id,
+                    worker_id: capability.worker_id.clone(),
+                    shard_index: shard as u16,
+                    priority: (ranked.len() - worker) as u32,
+                });
+            }
         }
     }
 
-    assignments
+    Some(assignments)
 }

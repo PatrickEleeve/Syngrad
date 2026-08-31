@@ -21,7 +21,7 @@ unavailable/incompatible, the verifier abstains; it never converts that
 infrastructure gap into a worker PASS or FAIL.
 
 Spec 14 loss reporting (optional): set ``VERIFIER_EVAL_MODEL``
-(``demo``/``mnist-cnn``; requires torch and the independent DA store
+(``demo``/``demo-v2``/``mnist-cnn``; requires torch and the independent DA store
 ``VERIFIER_DA_URL``/``VERIFIER_DA_DIR``) and an approving pass also
 evaluates the round's v2 DA checkpoint on the fixed validation set
 (``VERIFIER_EVAL_SEED``/``VERIFIER_EVAL_SAMPLES``) and submits

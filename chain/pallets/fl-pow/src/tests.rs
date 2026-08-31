@@ -22,8 +22,8 @@ use crate::{
     GradientCommitment, GradientCommitmentData, IntegerCommitmentPayloadData, ModProofPayloadData,
     PendingAudits, PublicParamsPayload, PublicParamsPayloadData, RangeProofPayloadData,
     SquareProofPayloadData, VectorCommitmentMetaData, VerificationContext, VerificationError,
-    VrfOutputData, WorkerRecord, adjust_difficulty, construct_vrf_input, derive_vrf_output,
-    encode_vrf_proof, verify_commitment,
+    VrfOutputData, WorkerRecord, adjust_difficulty, audit_submission_context_hash,
+    construct_vrf_input, derive_vrf_output, encode_vrf_proof, verify_commitment,
 };
 use sp_core::{
     Pair,
@@ -33,6 +33,18 @@ use sp_core::{
 
 type Block = frame_system::mocking::MockBlock<Test>;
 type ProofBlob = BoundedVec<u8, ConstU32<512>>;
+
+std::thread_local! {
+    static TEST_MIN_WORKERS_PER_SHARD: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+}
+
+pub struct TestMinWorkersPerShard;
+
+impl frame_support::traits::Get<u32> for TestMinWorkersPerShard {
+    fn get() -> u32 {
+        TEST_MIN_WORKERS_PER_SHARD.with(|value| value.get())
+    }
+}
 
 construct_runtime!(
     pub enum Test {
@@ -65,6 +77,7 @@ impl flchain_task_registry::Config for Test {
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
+    type MinWorkersPerShard = TestMinWorkersPerShard;
     type MaxActiveTasks = ConstU32<64>;
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
@@ -150,6 +163,7 @@ impl crate::Config for Test {
 }
 
 fn new_test_ext() -> sp_io::TestExternalities {
+    TEST_MIN_WORKERS_PER_SHARD.with(|value| value.set(1));
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .expect("mock storage");
@@ -263,6 +277,22 @@ fn prove_for<AccountId: Encode, Name, Primes>(
 
 fn test_vrf_keypair() -> sr25519::Pair {
     sr25519::Pair::from_seed(&[1u8; 32])
+}
+
+#[test]
+fn submission_context_hash_matches_python_golden_vector() {
+    let mut parent = [0u8; 32];
+    for (index, byte) in parent.iter_mut().enumerate() {
+        *byte = index as u8;
+    }
+    assert_eq!(
+        audit_submission_context_hash(&parent, 42),
+        [
+            0x97, 0xe0, 0x0f, 0xfc, 0x96, 0x9a, 0x21, 0x29, 0xee, 0x2c, 0x14, 0xbe, 0x1d, 0xa1,
+            0x77, 0x92, 0x10, 0x2b, 0xe2, 0x6e, 0xa3, 0x1c, 0x63, 0xf7, 0x19, 0x10, 0x5a, 0xc3,
+            0xe6, 0xbd, 0xef, 0x35,
+        ]
+    );
 }
 
 fn make_vrf_output(
@@ -2325,6 +2355,34 @@ fn worker1_shard0_commitment(
         accountant_id: crate::DP_ACCOUNTANT_ID_RDP,
     });
     commitment
+}
+
+#[test]
+fn legacy_singleton_assignment_is_rejected_after_cohort_upgrade() {
+    new_test_ext().execute_with(|| {
+        let params = PublicParams::demo(4, 3);
+        let vrf_pair = test_vrf_keypair();
+        setup_worker1_v1_task(&params, &vrf_pair);
+        assert_eq!(TaskRegistry::task_assignments(0).len(), 4);
+
+        // Simulate an in-place spec-37 -> spec-38 upgrade: the task remains
+        // Assigned with one worker per shard, while the runtime's mandatory
+        // cohort rises to three. Commitment admission must fail before any
+        // verification, audit or accounting side effect.
+        TEST_MIN_WORKERS_PER_SHARD.with(|value| value.set(3));
+        let commitment = worker1_shard0_commitment(&params, &vrf_pair);
+        assert_noop!(
+            FlPow::submit_commitment(RuntimeOrigin::signed(1), commitment),
+            crate::Error::<Test>::InsufficientShardCohort,
+        );
+        assert!(!crate::SubmittedCommitments::<Test>::get((
+            1u64, 0u64, 1u32, 0u16
+        )));
+        assert!(FlPow::verified_commitments(0).is_empty());
+        assert!(FlPow::pending_audits(0).is_empty());
+        assert_eq!(FlPow::pending_selections_by_task(0), 0);
+        assert_eq!(FlPow::dp_budget_spent_milli(1u64, 0u64), 0);
+    });
 }
 
 #[test]

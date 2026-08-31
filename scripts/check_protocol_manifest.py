@@ -126,6 +126,58 @@ def extract_runtime() -> dict[str, Any]:
             RUNTIME_PATH,
         )
     )
+    min_workers_per_shard = int(
+        _regex_one(
+            r"^\s*type MinWorkersPerShard\s*=\s*ConstU32<(\d+)>;",
+            text,
+            RUNTIME_PATH,
+        )
+    )
+    if min_workers_per_shard < 3:
+        raise ValueError(
+            "protocol-6 threshold unmasking requires MinWorkersPerShard >= 3"
+        )
+    max_crt_primes = int(
+        _regex_one(
+            r"^\s*type MaxCrtPrimes\s*=\s*ConstU32<(\d+)>;",
+            text,
+            RUNTIME_PATH,
+        )
+    )
+    max_assignments_per_task = int(
+        _regex_one(
+            r"^\s*type MaxAssignmentsPerTask\s*=\s*ConstU32<(\d+)>;",
+            text,
+            RUNTIME_PATH,
+        )
+    )
+    max_verified_commitments = int(
+        _regex_one(
+            r"^\s*type MaxVerifiedCommitmentsPerTask\s*=\s*ConstU32<(\d+)>;",
+            text,
+            RUNTIME_PATH,
+        )
+    )
+    max_round_participants = int(
+        _regex_one(
+            r"^\s*type MaxRoundParticipants\s*=\s*ConstU32<(\d+)>;",
+            text,
+            RUNTIME_PATH,
+        )
+    )
+    maximum_cohort_assignments = max_crt_primes * min_workers_per_shard
+    if (
+        min(max_assignments_per_task, max_verified_commitments)
+        < maximum_cohort_assignments
+    ):
+        raise ValueError(
+            "assignment and commitment bounds must each cover "
+            "MaxCrtPrimes * MinWorkersPerShard"
+        )
+    if max_round_participants < min_workers_per_shard:
+        raise ValueError(
+            "MaxRoundParticipants must cover the minimum same-shard cohort"
+        )
     if base_audit_committee_size != min_eligible_audit_verifiers:
         raise ValueError(
             "the capability manifest's exact base committee contract requires "
@@ -177,6 +229,7 @@ def extract_runtime() -> dict[str, Any]:
         "audited_steps_per_round": audited_steps_per_round,
         "base_audit_committee_size": base_audit_committee_size,
         "min_eligible_audit_verifiers": min_eligible_audit_verifiers,
+        "min_workers_per_shard": min_workers_per_shard,
         "audit_commit_phase_blocks": audit_commit_phase_blocks,
         "audit_vote_total_blocks": audit_vote_total_blocks,
         "runtime_pallets": pallets,

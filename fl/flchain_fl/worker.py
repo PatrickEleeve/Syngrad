@@ -4583,9 +4583,9 @@ class FLWorker:
         # The VRF is signed over the predicted inclusion block's context; if the
         # extrinsic slips to a later block the chain rejects it with
         # VrfProofInvalid. Re-sign against the new head and retry rather than
-        # failing the round on an inclusion race. Hex discriminants are
-        # fallbacks when metadata decode is unavailable; keep both the
-        # current (0x23) and historical (0x1e) encodings.
+        # failing the round on an inclusion race. Retries require the decoded
+        # FlPow pallet/error identity; names or bare variant bytes without a
+        # pallet identity never identify the originating module safely.
         last_error: Exception | None = None
         submission_index = None
         for _ in range(3):
@@ -4614,15 +4614,7 @@ class FLWorker:
                 last_error = None
                 break
             except ConnectionError as exc:
-                message = str(exc).lower()
-                if not any(
-                    marker in message
-                    for marker in (
-                        "vrfproofinvalid",
-                        "0x23000000",
-                        "0x1e000000",
-                    )
-                ):
+                if not _is_vrf_context_rejection(exc):
                     raise
                 # These markers are decoded on-chain dispatch rejections, so a
                 # freshly signed in-process retry is safe. Keep the durable
@@ -5023,6 +5015,28 @@ def _audit_submission_context_hash(parent_hash: bytes, submission_block: int) ->
     )
     outer = _scale_compact(len(inner)) + inner
     return hashlib.blake2b(outer, digest_size=32).digest()
+
+
+def _is_vrf_context_rejection(exc: BaseException) -> bool:
+    """Whether an executed dispatch failure is safe to retry with a new VRF.
+
+    Structured metadata is authoritative. Text names and bare hexadecimal
+    error bytes are intentionally insufficient because they do not identify
+    the pallet that emitted the variant.
+    """
+
+    # Runtime pallet index 6 is FlPow and its current VrfProofInvalid variant
+    # is 35 (0x23). Python refuses pre-spec-38 runtimes, so this exact numeric
+    # fallback is scoped to the same public runtime interface it supports.
+    module_index = getattr(exc, "module_index", None)
+    error_index = getattr(exc, "error_index", None)
+    error_name = getattr(exc, "error_name", None)
+    if (module_index, error_index) != (6, 35):
+        return False
+    # A structured-but-unnamed module error still has the exact public
+    # pallet/variant identity. If metadata did return a name, require it to
+    # agree instead of trusting inconsistent decoder output.
+    return error_name is None or str(error_name) == "VrfProofInvalid"
 
 
 def _sign_vrf(
@@ -6415,6 +6429,21 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _single_implicit_shard(assigned: list[int]) -> int | None:
+    """Resolve an implicit shard without silently dropping assignments."""
+
+    unique = sorted({int(shard) for shard in assigned})
+    if not unique:
+        return None
+    if len(unique) != 1:
+        raise RuntimeError(
+            "worker signer has multiple on-chain shard assignments; set "
+            "SHARD_INDEX and run one independently persisted worker process "
+            "per assigned shard"
+        )
+    return unique[0]
+
+
 def _apply_privacy_env(config: FLConfig) -> None:
     """Apply and validate worker DP policy environment overrides."""
     config.privacy.max_gradient_norm = float(
@@ -6704,7 +6733,8 @@ def main() -> int:
                 flush=True,
             )
         if assigned:
-            shard_index = assigned[0]
+            shard_index = _single_implicit_shard(assigned)
+            assert shard_index is not None
             print(
                 json.dumps(
                     {
@@ -7331,7 +7361,12 @@ def main() -> int:
                 msg = str(exc)
                 print(
                     json.dumps(
-                        {"event": "round_error", "epoch": epoch, "error": msg[:200]}
+                        {
+                            "event": "round_error",
+                            "epoch": epoch,
+                            "error_type": type(exc).__name__,
+                            "error": msg[:1000],
+                        }
                     ),
                     flush=True,
                 )

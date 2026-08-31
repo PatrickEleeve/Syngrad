@@ -66,8 +66,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
     }
 
     fn submit_commitment() -> Weight {
-        // Reads: task, assignments, params, worker record, dedup key,
-        // difficulty, DP budget limit and worker/task DP spend.
+        // Reads: task, assignments (also scanned for the fail-closed cohort
+        // check), params, worker record, dedup key, difficulty, DP budget
+        // limit and worker/task DP spend.
         // Writes: pending audits, audit selections and both reward-escrow
         // counters, the task-level completion counter, verified commitments,
         // the lightweight V2 shard index, dedup key, epoch range and DP

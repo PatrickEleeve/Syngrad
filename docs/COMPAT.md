@@ -3,8 +3,11 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 37 and
-`FL_PROTOCOL_VERSION` 6. Spec 37 adds the protocol-6 dual-secret threshold
+The current interface boundary is runtime `spec_version` 38 and
+`FL_PROTOCOL_VERSION` 6. Spec 38 makes the already-current protocol-6
+threshold path reachable from legal chain state: every shard receives three
+distinct worker assignments through a deterministic capacity-bounded matcher.
+Spec 37 added the protocol-6 dual-secret threshold
 unmask control plane: end-to-end encrypted Shamir shares cross a durable holder
 ACK barrier, and one chain-authorized finalized plan permits a dealer's
 pairwise-DH secret only when that dealer is dropped or its independent
@@ -24,11 +27,36 @@ must be production-eligible and their five existing
 authenticated local audit-reveal lifecycle is recorded under spec 33 and ADR
 0034 below; protocol 5 replaces its production transport boundary without
 weakening bounded parsing, disclosure accounting or three-state verdicts.
-The generated capability inventory adds `audited_steps_per_round`, sourced
-from the exported runtime constant; consumers should regenerate rather than
-copying that value into another manifest.
+The generated capability inventory includes `audited_steps_per_round` and
+`min_workers_per_shard`, sourced from exported runtime constants; consumers
+should regenerate rather than copying those values into another manifest.
 
-- Runtime `spec_version`: **37** (`chain/runtime/src/lib.rs`).
+- Runtime `spec_version`: **38** (`chain/runtime/src/lib.rs`).
+  `FL_PROTOCOL_VERSION` remains **6**. `TaskAssignments` now contains exactly
+  `num_shards * MinWorkersPerShard` records; the FLChain runtime fixes
+  `MinWorkersPerShard = 3`. Each shard's three records have distinct worker
+  identities, while one worker may cover different shards subject to its
+  declared `max_concurrent_shards` capacity. Assignment uses deterministic
+  bounded bipartite max flow, so heterogeneous capacity is not rejected by a
+  greedy dead end. Manual and automatic paths discard partial matchings.
+
+  The `TaskAssignments` element and bounded-vector SCALE layouts, call indices,
+  protobuf fields, receipts, proof/signature bytes, and domain separators do
+  not change. FlPow appends `InsufficientShardCohort` to its error metadata;
+  existing error discriminants do not move. The Python minimum runtime is 38
+  because a spec-37 singleton assignment cannot form the mandatory threshold
+  cohort. Commitment admission re-checks the distinct same-shard cohort and
+  fails closed on legacy state.
+
+  **Spec-38 reset/rollout rule:** no migration rewrites live assignments. Stop
+  new admission and drain or abandon aggregation, audit/challenge, reward, and
+  prepared threshold state, then reset the testnet or recreate tasks. Adding
+  holders to a live contribution cannot synthesize frozen key bundles,
+  encrypted shares, holder ACKs, or the immutable finalized release plan. See
+  ADR 0039.
+
+- Runtime `spec_version`: **37** (`chain/runtime/src/lib.rs`, historical
+  boundary).
   `FL_PROTOCOL_VERSION` is **6**. The append-only `worker.proto` additions are
   `PrepareThresholdUnmask`, `ExchangeThresholdShares`,
   `GetThresholdUnmaskPlan`, and `RevealThresholdShares`. One frozen same-shard
@@ -760,8 +788,9 @@ copying that value into another manifest.
   inventory. Spec 34 keeps FL protocol 3 but is a testnet-reset boundary;
   **35** = required payload-root transport / FL protocol 4; **36** =
   chain-anchored remote audit reveals / FL protocol 5; **37** = dual-secret
-  threshold-unmask gRPC lifecycle / FL protocol 6. Specs 35–37 are coordinated
-  reset boundaries described above.
+  threshold-unmask gRPC lifecycle / FL protocol 6; **38** = chain-reachable
+  three-worker shard cohorts with no wire-version change. Specs 35–38 are
+  coordinated reset boundaries described above.
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 6`
   (`chain/runtime/src/lib.rs`). Protocol 6 requires the dual-secret,
@@ -776,7 +805,7 @@ copying that value into another manifest.
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).
 - Python client minimum supported runtime:
-  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 37`
+  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 38`
   (`fl/flchain_fl/chain_client.py`; the `CHAIN_MIN_SPEC_VERSION` override is
   for controlled development only). The current client requires the
   protocol-6 threshold-unmask boundary, protocol-5 remote audit binding,

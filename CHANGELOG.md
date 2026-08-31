@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Multi-shard protocol-6 rounds now compare each finalized threshold release
+  plan with that shard's projection of the task/epoch survivor union. Healthy
+  sibling-shard participants no longer cause a false cohort mismatch, scalar
+  readiness is likewise cohort-scoped, while current-attempt authentication
+  and the frozen contribution context remain unchanged.
+- Live daemon submissions now preserve and decode the structured pallet/error
+  identity of an executed `ExtrinsicFailed` event across SCALE wrapper shapes.
+  Only an exact FlPow `VrfProofInvalid` rejection is retried with a freshly
+  bound VRF; other deterministic rejections remain fail-closed. Bounded worker
+  logs retain the complete actionable error, and a Rust/Python golden vector
+  locks the submission-context hash shared by both implementations.
+- The live V2 smoke uses a deterministic 256-coordinate `demo-v2` fixture and
+  preflights each per-shard vector width against the task's `sketch_dim` before
+  starting daemons. The original 9-parameter demo was correctly rejected as
+  `VectorMetaInvalid` by the production sketch-admission bound.
+- Runtime spec 38 makes protocol-6 threshold unmasking reachable from ordinary
+  task assignment. Every shard is scheduled to three distinct worker
+  identities, capacity is solved with a deterministic bounded max-flow matcher,
+  and both manual and automatic assignment reject partial cohorts. Commitment
+  admission fails closed for legacy singleton assignment state. The existing
+  `TaskAssignments` SCALE layout and FL protocol version 6 are unchanged;
+  persistent testnets require the ADR 0039 drain/reset procedure. The live
+  smoke matrix now preflights finalized three-worker cohorts (six workers for
+  two shards) and requires a signature-valid protocol-6 completion receipt
+  from every worker.
+
 All notable changes to FLChain are documented in this file.
 
 Version tags use the `vX.Y.Z` format.
