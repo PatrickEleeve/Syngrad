@@ -27,7 +27,6 @@ import time
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_ROOT / "fl"))
 
 
 def _reexec_into_venv_if_needed() -> None:

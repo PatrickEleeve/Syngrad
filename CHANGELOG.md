@@ -1,6 +1,48 @@
 # Changelog
 
-## Unreleased
+All notable changes to FLChain are documented in this file.
+
+Version tags use the `vX.Y.Z` format.
+
+## [Unreleased]
+
+No unreleased changes.
+
+## [v0.4.0] - 2026-08-31
+
+### Distribution
+
+- Ordinary setup now consumes manifest-listed, SHA-256-verified release assets
+  for a fixed version. It no longer installs Rust or invokes Cargo/Maturin
+  unless a developer explicitly sets `FLCHAIN_BUILD_FROM_SOURCE=1`.
+- Default and per-host Compose files now use the four versioned GHCR runtime
+  images and contain no source-build metadata. Dedicated build overlays retain
+  the developer workflow, while production remains digest-pinned.
+- One release workflow now gates and assembles Linux/macOS node binaries,
+  Python 3.11--3.13 privacy wheels, multi-architecture role images, a canonical
+  public-testnet raw chain spec, compatibility metadata, and checksums before
+  creating the GitHub Release. Mutable `latest` artifacts are not published or
+  consumed.
+- Release CI now generates that raw chain spec from strict public repository
+  variables only: one non-zero sudo AccountId plus validator account, Aura,
+  and GRANDPA public keys. Duplicate identities, an all-zero value, a sudo /
+  validator role overlap, partial input, and mixed public/legacy input all fail
+  closed without echoing operator values. Legacy mnemonic/SURI variables
+  remain available only for trusted offline generation, so the release job
+  never receives private chain authority material.
+- Native Linux node assets now encode their GNU libc floor in the filename:
+  glibc 2.35 for x86_64 and glibc 2.39 for aarch64. Release CI verifies the
+  exact build-runner baseline, while setup rejects musl, unknown libc, and an
+  older glibc before download instead of selecting an incompatible Ubuntu GNU
+  binary. Unsupported hosts use the digest-pinned node image.
+- Node-only Unix setup now creates no Python environment and its checksum-only
+  resolver is fixed to the release declared by the checkout. Native Python
+  roles require an explicit convenience acknowledgement, consume a
+  manifest-listed `uv.lock`, install exact hash-locked wheel dependencies, and
+  write a release/role/asset-hash receipt. Aggregators reject Torch; workers
+  pin CPU-only Torch 2.10.0 and reject CUDA. The Torch wheel is explicitly not
+  claimed as cross-platform manifest/hash-verified, so production remains the
+  role OCI image pinned by digest.
 
 ### Fixed
 
@@ -29,12 +71,6 @@
   smoke matrix now preflights finalized three-worker cohorts (six workers for
   two shards) and requires a signature-valid protocol-6 completion receipt
   from every worker.
-
-All notable changes to FLChain are documented in this file.
-
-Version tags use the `vX.Y.Z` format.
-
-## [Unreleased]
 
 ### Runtime spec 37 / FL protocol 6: dual-secret threshold unmasking
 

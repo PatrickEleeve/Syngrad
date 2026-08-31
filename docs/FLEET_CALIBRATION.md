@@ -275,16 +275,19 @@ any stale eligible output when `--overwrite` is used.
 ## 5. Bake and verify one raw chain spec
 
 The checked-in production patch remains a public-testnet seed. On the release
-machine, point the builder at the generated candidate and provide real secret
-URIs (the quoted strings below are reminders, not usable credentials):
+machine, point the builder at the generated candidate and provide the public
+identities exported by offline key provisioning. Release CI must never receive
+validator or sudo secret URIs:
 
 ```bash
 export FLCHAIN_AUDIT_POLICY_PATH="$PWD/deploy/calibration/cpu-v1/audit-policy-candidate.json"
-export FLCHAIN_TESTNET_SUDO_SEED='REPLACE_WITH_OPERATOR_SECRET_URI'
-# One-laptop secure-mode rehearsal only (no Byzantine fault tolerance):
-export FLCHAIN_TESTNET_VALIDATOR_SEEDS='REPLACE_WITH_ONE_VALIDATOR_URI'
-# A real testnet/mainnet instead uses at least three distinct validator URIs,
-# one per independently operated node.
+export FLCHAIN_TESTNET_SUDO_ACCOUNT_ID='0x<32-byte sudo AccountId>'
+export FLCHAIN_TESTNET_VALIDATORS_JSON='[
+  {"account_id":"0x<validator AccountId>","aura_public_key":"0x<Aura public key>","grandpa_public_key":"0x<GRANDPA public key>"}
+]'
+# The single entry above is only for a one-laptop secure-mode rehearsal (no
+# Byzantine fault tolerance). A real testnet/mainnet uses at least three
+# distinct validator identities operated on independent nodes.
 
 flchain-node build-spec --chain testnet --raw \
   > deploy/calibration/cpu-v1/testnet-raw.json

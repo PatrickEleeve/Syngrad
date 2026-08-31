@@ -9,6 +9,7 @@ Usage: scripts/release.sh vX.Y.Z [--dry-run]
 Creates an annotated release tag after verifying:
   - the working tree is clean
   - CHANGELOG.md contains a matching version section
+  - every ordinary-user installer and Compose default selects the same version
 
 By default the script pushes the current branch and the tag to origin.
 Use --dry-run to validate inputs and print the release notes without tagging.
@@ -61,6 +62,9 @@ branch="$(git branch --show-current)"
 git remote get-url origin >/dev/null 2>&1 || die "remote 'origin' is not configured"
 git rev-parse "refs/tags/$version" >/dev/null 2>&1 && die "tag $version already exists"
 grep -q "^## \\[$version\\]" CHANGELOG.md || die "CHANGELOG.md is missing a section for $version"
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_distribution.py \
+  check-composes --root . --expected-release "$version" \
+  || die "distribution defaults do not match $version"
 
 notes="$(extract_notes "$version")"
 [[ -n "$notes" ]] || die "failed to extract release notes for $version"

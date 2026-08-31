@@ -8024,6 +8024,9 @@ class AggregatorGrpcServer:
             options=[
                 ("grpc.max_receive_message_length", max_message_bytes),
                 ("grpc.max_send_message_length", max_message_bytes),
+                # A replacement daemon must fail to start instead of sharing
+                # an existing aggregator's port through SO_REUSEPORT.
+                ("grpc.so_reuseport", 0),
             ],
         )
         worker_pb2_grpc.add_WorkerServiceServicer_to_server(self._service, self._server)
@@ -8046,6 +8049,8 @@ class AggregatorGrpcServer:
                     "plain gRPC may only bind to loopback unless FLCHAIN_ALLOW_INSECURE_GRPC=1"
                 )
             self._bound_port = self._server.add_insecure_port(f"{host}:{port}")
+        if self._bound_port == 0:
+            raise RuntimeError(f"aggregator could not bind {host}:{port}")
 
     @property
     def port(self) -> int:

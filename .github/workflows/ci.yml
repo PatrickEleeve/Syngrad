@@ -279,8 +279,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate image-only distribution contract
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_distribution.py check-composes --root .
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_distribution.py self-test
+
       - name: Validate default compose config
         run: docker compose -f docker/docker-compose.yml config > /dev/null
+
+      - name: Validate explicit developer build overlays
+        run: |
+          docker compose \
+            -f docker/docker-compose.yml \
+            -f docker/docker-compose.build.yml \
+            --profile multi-validator \
+            --profile multi-worker \
+            --profile monitoring \
+            config > /dev/null
+          docker compose \
+            -f docker/docker-compose.host.yml \
+            -f docker/docker-compose.host.build.yml \
+            --profile aggregator \
+            --profile worker \
+            --profile verifier \
+            config > /dev/null
 
       - name: Validate all profiles
         run: |

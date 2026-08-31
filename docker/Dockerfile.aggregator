@@ -1,4 +1,41 @@
-# FLChain aggregator image.
+# FLChain aggregator image with Rust VSS bindings.
+
+FROM rust:1.96.1-bookworm AS rust-toolchain
+
+FROM python:3.13-slim-bookworm AS privacy-builder
+
+ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
+ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:${PATH}
+
+COPY docker/configure-apt-mirror.sh /usr/local/bin/configure-apt-mirror
+COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+
+RUN sed -i 's/\r$//' /usr/local/bin/configure-apt-mirror && \
+    chmod +x /usr/local/bin/configure-apt-mirror && \
+    configure-apt-mirror "${DEBIAN_MIRROR}" "${DEBIAN_SECURITY_MIRROR}" && \
+    apt-get install -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 --fix-missing --no-install-recommends \
+        build-essential \
+        clang \
+        cmake \
+        curl \
+        libclang-dev \
+        protobuf-compiler \
+        && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir maturin
+
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY chain/ chain/
+COPY privacy/ privacy/
+
+RUN maturin build --locked -m privacy/python/Cargo.toml --release -o /dist
 
 FROM python:3.13-slim-bookworm
 
@@ -29,12 +66,15 @@ RUN groupadd --system --gid "${FLCHAIN_GID}" flchain && \
 
 WORKDIR /app
 COPY --chown=flchain:flchain fl/ fl/
+COPY --from=privacy-builder /dist/*.whl /tmp/privacy/
 
-RUN pip install --no-cache-dir -e './fl[s3,ipfs,substrate]' && \
+RUN pip install --no-cache-dir /tmp/privacy/*.whl && \
+    pip install --no-cache-dir -e './fl[s3,ipfs,substrate]' && \
     pip install --no-cache-dir 'numpy>=2.0'
 
 ENV HOME=/home/flchain \
     PYTHONPATH=/app/fl
+ENV USE_RUST_VSS=1
 ENV AGGREGATOR_HOST=127.0.0.1
 ENV AGGREGATOR_PORT=8080
 

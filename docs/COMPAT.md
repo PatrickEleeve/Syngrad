@@ -24,6 +24,24 @@ interface. The public-testnet chain-spec builder accepts an optional
 `FLCHAIN_AUDIT_POLICY_PATH` at genesis construction time; wrapped candidates
 must be production-eligible and their five existing
 `AuditExecutionPolicyData` fields are validated before insertion. The earlier
+public-testnet authority input has also gained a public-only release path:
+`FLCHAIN_TESTNET_SUDO_ACCOUNT_ID` is one strict non-zero `0x`-prefixed
+32-byte AccountId and `FLCHAIN_TESTNET_VALIDATORS_JSON` is an array whose
+entries contain exactly `account_id`, `aura_public_key`, and
+`grandpa_public_key`, each a strict non-zero `0x`-prefixed 32-byte value.
+Validator account IDs, Aura keys, and GRANDPA keys must each be unique, and
+the sudo account must not also be a validator account. Partial public input,
+or mixing it with the legacy `FLCHAIN_TESTNET_SUDO_SEED` /
+`FLCHAIN_TESTNET_VALIDATOR_SEEDS` trusted-offline interface, fails closed.
+Release CI therefore needs no mnemonic or SURI. This off-chain chain-spec
+input change does not alter runtime storage, SCALE, wire formats,
+`spec_version`, or `FL_PROTOCOL_VERSION`. Distribution manifest schema 1 now
+requires ABI-qualified raw GNU/Linux node names:
+`flchain-node-linux-gnu-glibc2.35-x86_64` and
+`flchain-node-linux-gnu-glibc2.39-aarch64`. Native selection rejects musl,
+unknown libc implementations, and older glibc before download; macOS node and
+Python-wheel selectors are unchanged. This packaging interface change also
+requires no runtime or FL protocol bump. The earlier
 authenticated local audit-reveal lifecycle is recorded under spec 33 and ADR
 0034 below; protocol 5 replaces its production transport boundary without
 weakening bounded parsing, disclosure accounting or three-state verdicts.

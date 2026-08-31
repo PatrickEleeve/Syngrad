@@ -26,15 +26,21 @@ The reference 3-machine layout:
 Every machine runs the same compose file (`docker/docker-compose.host.yml`);
 roles are selected per host by `COMPOSE_PROFILES` in its generated `.env`.
 
+This multi-host guide uses the multi-architecture node image and is therefore
+the portable Linux path. The optional standalone GNU/Linux node asset has an
+explicit minimum ABI: glibc 2.35 on x86_64 and glibc 2.39 on aarch64. The
+installer rejects musl, unknown libc implementations, and older glibc before
+download; do not copy an Ubuntu-built raw binary around that check.
+
 ### Heterogeneous hardware (macOS + Windows)
 
 The development stack is Docker-only per host, so mixed operating systems and
-CPU architectures work: the base images (`rust`, `debian`, `python` official
-images) are multi-arch and each devnet host **builds its own image natively** —
-arm64 on Apple Silicon, amd64 on Windows/WSL2. That is not valid for a
-calibrated production PoTT profile: production workers and verifiers use the
-same digest-qualified image through the calibrated compose overlays described
-below. A worked development mapping for a
+CPU architectures work. Every host pulls the same fixed FLChain release tag;
+the registry selects its arm64 or amd64 image, and the host does not compile
+the project. Do not add the developer build overlay to this deployment. A
+calibrated production PoTT profile goes further: production workers and
+verifiers use the same digest-qualified image through the calibrated compose
+overlays described below. A worked development mapping for a
 Mac mini + Windows PC + MacBook Pro fleet:
 
 | Machine | Assign as | Why |
@@ -73,9 +79,13 @@ The fix is to freeze genesis once: **one host** exports the raw chain spec
 and **every host** (including the exporter) starts from that file instead
 of regenerating `--chain local` locally.
 
-On one machine, after its image is built:
+On one machine, after pulling the fixed release image:
 
 ```bash
+FLCHAIN_NODE_KEY_HOST_PATH="$PWD/node.key" \
+docker compose -f flchain/docker/docker-compose.host.yml --env-file .env \
+  pull node
+
 FLCHAIN_NODE_KEY_HOST_PATH="$PWD/node.key" \
 docker compose -f flchain/docker/docker-compose.host.yml --env-file .env \
   run --rm --no-deps --entrypoint flchain-node node \
@@ -94,7 +104,8 @@ FLCHAIN_CHAIN_SPEC_HOST_PATH="$PWD/local-raw.json" \
 FLCHAIN_NODE_KEY_HOST_PATH="$PWD/node.key" \
 FLCHAIN_CHAIN_SPEC=/spec/chain-raw.json \
 docker compose -f flchain/docker/docker-compose.host.yml \
-  -f flchain/docker/docker-compose.spec.yml --env-file .env up -d --build
+  -f flchain/docker/docker-compose.spec.yml --env-file .env \
+  up -d --no-build
 ```
 
 A raw spec embeds the runtime WASM, so all hosts also run the *exporter's*
@@ -181,7 +192,11 @@ On each machine, from the directory holding that host's `.env` and
 
 ```bash
 FLCHAIN_NODE_KEY_HOST_PATH="$PWD/node.key" \
-docker compose -f flchain/docker/docker-compose.host.yml --env-file .env up -d --build
+docker compose -f flchain/docker/docker-compose.host.yml --env-file .env pull
+
+FLCHAIN_NODE_KEY_HOST_PATH="$PWD/node.key" \
+docker compose -f flchain/docker/docker-compose.host.yml --env-file .env \
+  up -d --no-build
 ```
 
 Verify from any machine (tunnelled RPC):
@@ -303,12 +318,15 @@ an explicit on-chain DP budget) and reads bootnodes + telemetry from the
 environment:
 
 ```bash
-# REQUIRED (HIGH-1): the builder refuses well-known dev seeds, published
-# BIP39 fixtures, and every `//`-prefixed SURI, and fails closed without
-# operator-supplied keys. Use `0x$(openssl rand -hex 32)` or a fresh
-# unused mnemonic — never `test test … junk` / `abandon … about`.
-export FLCHAIN_TESTNET_SUDO_SEED="<sudo mnemonic or 0x-hex SURI>"
-export FLCHAIN_TESTNET_VALIDATOR_SEEDS="<validator-0 seed>,<validator-1 seed>,<validator-2 seed>"
+# REQUIRED: use only public identities when generating a spec in release CI.
+# Every value is exactly 0x + 64 hexadecimal characters. Entries and public
+# keys must be unique; no extra JSON fields are accepted.
+export FLCHAIN_TESTNET_SUDO_ACCOUNT_ID="0x<32-byte sudo AccountId>"
+export FLCHAIN_TESTNET_VALIDATORS_JSON='[
+  {"account_id":"0x<validator-0 AccountId>","aura_public_key":"0x<validator-0 Aura public key>","grandpa_public_key":"0x<validator-0 GRANDPA public key>"},
+  {"account_id":"0x<validator-1 AccountId>","aura_public_key":"0x<validator-1 Aura public key>","grandpa_public_key":"0x<validator-1 GRANDPA public key>"},
+  {"account_id":"0x<validator-2 AccountId>","aura_public_key":"0x<validator-2 Aura public key>","grandpa_public_key":"0x<validator-2 GRANDPA public key>"}
+]'
 
 # Optional: bake bootnodes + telemetry into the spec (also settable per-node
 # on the CLI). Comma-separated multiaddrs; telemetry verbosity 0..=9.
@@ -320,20 +338,22 @@ flchain-node build-spec --chain testnet --raw > testnet-raw.json
 ```
 
 `--chain testnet` (alias `public_testnet`) resolves to
-`chain_spec::public_testnet_config()`. Unlike the dev/local specs, the builder
-**rejects** the well-known dev seeds (`//Alice`, `//Bob`, ...), the Substrate
-dev phrase, and published BIP39 test vectors (`test test … junk`,
-`abandon … about`, and the other Trezor/spec fixtures). Those private keys
-are public, so a `ChainType::Live` genesis governed by them could be
-upgraded or stalled by anyone. Generate operator keys with
-`openssl rand -hex 32` (prefix `0x`) or a fresh unused mnemonic — never a
-phrase from a BIP39 test file. The deployer supplies the sudo and validator
-keys via the environment variables above; the resulting raw spec carries the
-rotated production keys directly. Freeze **one** raw spec and ship it to every
-node (same reasoning as the devnet "one raw chain spec for mixed architectures"
-section above). Each validator inserts the two session keys into its persistent
-keystore. The commands prompt for the private SURI, keeping it out of shell
-history:
+`chain_spec::public_testnet_config()`. The preferred path consumes only the
+public values exported by offline key provisioning; the resulting raw spec
+contains no private material. It rejects a partial public configuration,
+unknown JSON fields, malformed/short keys, duplicate validator accounts,
+duplicate Aura keys, duplicate GRANDPA keys, and any attempt to combine the
+public variables with legacy seed variables. Freeze **one** raw spec and ship
+it to every node (same reasoning as the devnet "one raw chain spec for mixed
+architectures" section above). Each validator inserts the corresponding
+private session keys into its persistent keystore. The commands prompt for the
+private SURI, keeping it out of shell history:
+
+For trusted offline compatibility only, the builder still accepts
+`FLCHAIN_TESTNET_SUDO_SEED` plus comma-separated
+`FLCHAIN_TESTNET_VALIDATOR_SEEDS`. It rejects public dev seeds and published
+BIP39 fixtures, and every error redacts the supplied value. Never expose that
+legacy path to release CI, and never set legacy and public inputs together.
 
 ```bash
 flchain-node key insert \
@@ -417,6 +437,14 @@ add `docker/docker-compose.calibrated.yml` (or
 `up --no-build --pull always`. This prevents a host-local rebuild from
 silently diverging from the runtime fingerprint recorded in the chain policy;
 the exact commands are in `docs/FLEET_CALIBRATION.md`.
+
+The calibrated digest is only one part of the production image set. Resolve
+the `node`, `aggregator`, `worker`, and `monitor` OCI digests from the matching
+release manifest and set `FLCHAIN_NODE_IMAGE`, `FLCHAIN_AGGREGATOR_IMAGE`,
+`FLCHAIN_WORKER_IMAGE`, and `FLCHAIN_MONITOR_IMAGE` to full `@sha256:`
+references. A semantic-version tag is acceptable for a private local devnet;
+`latest`, branch tags, and a production command containing either build
+overlay are not accepted deployment inputs.
 
 Production data-plane startup also requires the role-specific secret
 overlays. Add `docker/docker-compose.aggregator-production.yml` only on the

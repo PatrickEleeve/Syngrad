@@ -1,0 +1,45 @@
+# Developer-only source-build overlay for a generated per-host deployment.
+# Keep the versioned-image host compose file first so every relative path is
+# resolved from docker/:
+#   docker compose -f docker/docker-compose.host.yml \
+#     -f docker/docker-compose.host.build.yml --env-file .env up -d --build
+# Local builds use separate tags and cannot replace verified release images in
+# Docker's local cache.
+
+x-common-build-args: &common-build-args
+  DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://mirrors.aliyun.com/debian}
+  DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://mirrors.aliyun.com/debian-security}
+  FLCHAIN_UID: ${FLCHAIN_UID:-10001}
+  FLCHAIN_GID: ${FLCHAIN_GID:-10001}
+
+x-node-build: &node-build
+  context: ..
+  dockerfile: docker/Dockerfile.node
+  args: *common-build-args
+
+x-aggregator-build: &aggregator-build
+  context: ..
+  dockerfile: docker/Dockerfile.aggregator
+  args: *common-build-args
+
+x-worker-build: &worker-build
+  context: ..
+  dockerfile: docker/Dockerfile.worker
+  args:
+    <<: *common-build-args
+    PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+    PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
+
+services:
+  node:
+    image: flchain-local-node:dev
+    build: *node-build
+  aggregator:
+    image: flchain-local-aggregator:dev
+    build: *aggregator-build
+  worker:
+    image: flchain-local-worker:dev
+    build: *worker-build
+  verifier:
+    image: flchain-local-worker:dev
+    build: *worker-build

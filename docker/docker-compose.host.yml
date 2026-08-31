@@ -6,18 +6,16 @@
 # always runs; "aggregator", "worker", and "verifier" are opt-in profiles.
 #
 # Usage on each machine (from the directory holding .env + node.key):
-#   docker compose -f <repo>/docker/docker-compose.host.yml --env-file .env up -d
+#   docker compose -f <repo>/docker/docker-compose.host.yml --env-file .env up -d --no-build
+#
+# Developer-only source build:
+#   docker compose -f <repo>/docker/docker-compose.host.yml \
+#     -f <repo>/docker/docker-compose.host.build.yml --env-file .env up -d --build
 #
 # Firewall expectations (see docs/DEPLOYMENT.md):
 #   - p2p port (default 30333) open to the other devnet machines only
 #   - aggregator port (default 8080) open to the worker machines only
 #   - RPC stays loopback-bound; tunnel over SSH when needed
-
-x-common-build-args: &common-build-args
-  DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://mirrors.aliyun.com/debian}
-  DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://mirrors.aliyun.com/debian-security}
-  FLCHAIN_UID: ${FLCHAIN_UID:-10001}
-  FLCHAIN_GID: ${FLCHAIN_GID:-10001}
 
 x-common-logging: &common-logging
   driver: json-file
@@ -32,10 +30,7 @@ services:
     stop_grace_period: ${FLCHAIN_NODE_STOP_GRACE_PERIOD:-60s}
     mem_limit: ${FLCHAIN_NODE_MEM_LIMIT:-2g}
     cpus: ${FLCHAIN_NODE_CPUS:-1.0}
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.node
-      args: *common-build-args
+    image: "${FLCHAIN_NODE_IMAGE:-ghcr.io/patrickeleeve/flchain-node:${FLCHAIN_VERSION:-v0.4.0}}"
     read_only: true
     tmpfs:
       - "/tmp:size=${FLCHAIN_NODE_TMPFS_SIZE:-64m},noexec,nosuid,nodev"
@@ -96,10 +91,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_AGGREGATOR_MEM_LIMIT:-768m}
     cpus: ${FLCHAIN_AGGREGATOR_CPUS:-0.75}
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.aggregator
-      args: *common-build-args
+    image: "${FLCHAIN_AGGREGATOR_IMAGE:-ghcr.io/patrickeleeve/flchain-aggregator:${FLCHAIN_VERSION:-v0.4.0}}"
     read_only: true
     environment:
       AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
@@ -158,13 +150,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_WORKER_MEM_LIMIT:-1g}
     cpus: ${FLCHAIN_WORKER_CPUS:-1.0}
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.worker
-      args:
-        <<: *common-build-args
-        PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
-        PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
+    image: "${FLCHAIN_WORKER_IMAGE:-ghcr.io/patrickeleeve/flchain-worker:${FLCHAIN_VERSION:-v0.4.0}}"
     read_only: true
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-devnet}
@@ -231,13 +217,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_VERIFIER_MEM_LIMIT:-512m}
     cpus: ${FLCHAIN_VERIFIER_CPUS:-0.5}
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.worker
-      args:
-        <<: *common-build-args
-        PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
-        PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
+    image: "${FLCHAIN_WORKER_IMAGE:-ghcr.io/patrickeleeve/flchain-worker:${FLCHAIN_VERSION:-v0.4.0}}"
     read_only: true
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-devnet}

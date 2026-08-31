@@ -1,7 +1,8 @@
 # Production runtime overlay: consume the exact registry digest used by the
-# fleet calibration campaign. The base file retains build metadata for local
-# development; production commands MUST pair this overlay with --no-build and
-# --pull always so no host silently substitutes a local build.
+# fleet calibration campaign. The base file is image-only; source build
+# metadata exists solely in docker-compose.build.yml and must never be included
+# in a production command. Production commands still pair this overlay with
+# --no-build and --pull always.
 
 x-calibrated-runtime-image: &calibrated-runtime-image
   image: ${FLCHAIN_CAL_IMAGE:?set FLCHAIN_CAL_IMAGE to registry/name@sha256:digest}

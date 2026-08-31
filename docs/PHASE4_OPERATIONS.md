@@ -44,8 +44,17 @@ FLCHAIN_CONVERGENCE_REPORT_PATH=/reports/long-run-convergence.json
 Then start monitoring:
 
 ```bash
-docker compose --profile monitoring up -d --build monitor prometheus grafana
+docker compose --env-file docker/compose.env.example \
+  -f docker/docker-compose.yml --profile monitoring \
+  pull monitor prometheus grafana
+docker compose --env-file docker/compose.env.example \
+  -f docker/docker-compose.yml --profile monitoring \
+  up -d --no-build monitor prometheus grafana
 ```
+
+These commands consume the fixed v0.4.0 runtime images. Building image contents
+locally is a developer-only workflow through
+`docker/docker-compose.build.yml`.
 
 Grafana reads the Prometheus metrics exported by `scripts/monitor.py`, including
 chaos pass/fail, tamper rejection, dropout rate, final convergence loss, and

@@ -119,8 +119,10 @@ def main() -> int:
             )
         except ImportError as exc:
             raise SystemExit(
-                f"{exc}\nBuild the wheel first: "
-                "maturin build --release -m privacy/python/Cargo.toml && pip install the wheel"
+                f"{exc}\nInstall the verified v0.4.0 privacy wheel first with "
+                "'bash scripts/setup.sh' (or '.\\scripts\\setup.ps1' on Windows). "
+                "Only developers building from source should set "
+                "FLCHAIN_BUILD_FROM_SOURCE=1 before running setup."
             ) from exc
         print(f"Generated in {time.time() - start:.1f}s", file=sys.stderr)
 
