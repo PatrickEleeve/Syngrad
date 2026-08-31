@@ -27,6 +27,7 @@ from flchain_fl.settlement import AuditReveal
 from flchain_fl.vss_prover import DpPolicy, _dp_noise_commitment, quantize_dp_sigma
 from flchain_fl.worker import FLWorker
 
+from scripts import auditor_settle_loop
 from scripts.auditor_settle_loop import (
     RewardMaturityCrank,
     _build_operator_audit_reveal_store,
@@ -46,6 +47,32 @@ POLICY = DpPolicy(
     clip_norm_quantized=1_000_000,
     accountant_id=1,
 )
+
+
+def test_permissionless_operator_treats_empty_sudo_uri_as_unconfigured(monkeypatch):
+    captured = {}
+
+    def fake_client(rpc_url, *, signer_uri, sudo_uri, auto_seal):
+        captured.update(
+            rpc_url=rpc_url,
+            signer_uri=signer_uri,
+            sudo_uri=sudo_uri,
+            auto_seal=auto_seal,
+        )
+        return object()
+
+    monkeypatch.setattr(auditor_settle_loop, "DEPLOYMENT_MODE", "local")
+    monkeypatch.setattr(auditor_settle_loop, "SubstrateRPCClient", fake_client)
+    monkeypatch.setenv("OPERATOR_SIGNER_URI", "//Three")
+    monkeypatch.setenv("CHAIN_SUDO_URI", "")
+
+    assert auditor_settle_loop.build_chain() is not None
+    assert captured == {
+        "rpc_url": auditor_settle_loop.RPC_URL,
+        "signer_uri": "//Three",
+        "sudo_uri": None,
+        "auto_seal": False,
+    }
 
 
 def _reveal(*, worker: str = "alice", epoch: int = 3, shard: int = 2) -> AuditReveal:
