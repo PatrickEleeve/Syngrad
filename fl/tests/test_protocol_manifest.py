@@ -137,13 +137,14 @@ def test_manifest_declares_the_live_runtime_capabilities():
     } <= set(manifest["receipt_domain_separators"])
 
 
-def test_v6_runtime_protocol_and_python_floor_advance_together():
+def test_spec38_runtime_and_python_floor_keep_protocol_v6():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert (
         manifest["runtime_spec_version"],
         manifest["fl_protocol_version"],
         manifest["python_min_supported_runtime_spec"],
-    ) == (37, 6, 37)
+    ) == (38, 6, 38)
+    assert manifest["min_workers_per_shard"] == 3
 
 
 def _descriptor_protocol_version_fields() -> list[dict[str, object]]:
