@@ -436,6 +436,22 @@ def test_worker_retries_only_structured_vrf_dispatch_rejection():
             error_name="VrfProofInvalid",
         )
     )
+    assert not _is_vrf_context_rejection(
+        _ExtrinsicDispatchFailure(
+            "metadata name disagrees with variant",
+            module_index=6,
+            error_index=35,
+            error_name="DifferentError",
+        )
+    )
+    assert not _is_vrf_context_rejection(
+        _ExtrinsicDispatchFailure(
+            "metadata name paired with the wrong variant",
+            module_index=6,
+            error_index=34,
+            error_name="VrfProofInvalid",
+        )
+    )
     assert not _is_vrf_context_rejection(ConnectionError("FlPow.VrfProofInvalid"))
     assert not _is_vrf_context_rejection(ConnectionError("Module error 0x23000000"))
 

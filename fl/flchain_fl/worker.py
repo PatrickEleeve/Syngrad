@@ -5031,14 +5031,12 @@ def _is_vrf_context_rejection(exc: BaseException) -> bool:
     module_index = getattr(exc, "module_index", None)
     error_index = getattr(exc, "error_index", None)
     error_name = getattr(exc, "error_name", None)
-    if error_name is not None:
-        return str(error_name) == "VrfProofInvalid" and module_index == 6
-    # A structured-but-unnamed module error is still authoritative evidence
-    # that metadata decoding was inconclusive. Match the pallet and variant
-    # together; different pallets may reuse the same error index.
-    if module_index is not None or error_index is not None:
-        return (module_index, error_index) == (6, 35)
-    return False
+    if (module_index, error_index) != (6, 35):
+        return False
+    # A structured-but-unnamed module error still has the exact public
+    # pallet/variant identity. If metadata did return a name, require it to
+    # agree instead of trusting inconsistent decoder output.
+    return error_name is None or str(error_name) == "VrfProofInvalid"
 
 
 def _sign_vrf(

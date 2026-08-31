@@ -1827,6 +1827,41 @@ def test_submit_call_does_not_resubmit_while_the_extrinsic_is_still_pending():
     assert len(calls) == 1
 
 
+def test_submit_call_preserves_dispatch_failure_found_after_timeout():
+    from flchain_fl.chain_client import (
+        InclusionTimeout,
+        _ExtrinsicDispatchFailure,
+    )
+
+    client = _make_test_client(_FlakySubstrate())
+    timed_out = InclusionTimeout("inclusion timed out", "0xaa")
+    rejected = _ExtrinsicDispatchFailure(
+        "extrinsic failed in block h1: FlPow.VrfProofInvalid",
+        module_index=6,
+        error_index=35,
+        error_name="VrfProofInvalid",
+    )
+    calls = []
+
+    def fake_once(call, *, keypair, sudo=False):
+        calls.append(call)
+        raise timed_out
+
+    client._submit_call_once = fake_once
+    client._extrinsic_still_pending = lambda _hash: False
+    client._retry_rpc = lambda _label, call: call()
+    client._substrate.get_chain_head = lambda: "h1"
+    client._scan_back_for_extrinsic = lambda **_kwargs: (_ for _ in ()).throw(
+        rejected
+    )
+
+    with pytest.raises(_ExtrinsicDispatchFailure) as caught:
+        client._submit_call({"module": "FlPow"}, keypair=client._signer)
+
+    assert caught.value is rejected
+    assert calls == [{"module": "FlPow"}]
+
+
 def test_pending_extrinsics_lookup_matches_by_hash():
     from flchain_fl.chain_client import SubstrateRPCClient
 

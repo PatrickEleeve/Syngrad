@@ -4656,6 +4656,12 @@ class SubstrateRPCClient:
                         stop_at="",
                         extrinsic_hash=exc.extrinsic_hash,
                     )
+                except _ExtrinsicDispatchFailure:
+                    # The timeout reconciliation found the exact extrinsic in
+                    # a finalized block and decoded its executed rejection.
+                    # Preserve that evidence for narrowly scoped callers such
+                    # as the VRF inclusion-context retry.
+                    raise
                 except Exception:  # noqa: BLE001 - unknown chain state is not "safe to resubmit"
                     executed = True
                 if executed:
