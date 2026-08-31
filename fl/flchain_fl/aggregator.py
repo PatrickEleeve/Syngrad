@@ -3129,15 +3129,36 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._run_pending_finalize(key, context)
         return response
 
+    def _threshold_cohort_survivors_locked(
+        self, round_key: tuple[int, int], cohort: set[str]
+    ) -> set[str] | None:
+        """Project the data-plane survivor union onto one threshold cohort.
+
+        A V2 data-plane round is keyed by ``(task, epoch)`` and may combine
+        several independently masked shard cohorts into one atomic model
+        fold.  Threshold release plans are shard-local, so comparing either
+        plan with the unprojected cross-shard survivor union rejects every
+        healthy multi-shard round.
+        """
+
+        round_survivors = self._v2_survivors_by_round.get(round_key)
+        if round_survivors is None:
+            return None
+        return set(round_survivors).intersection(cohort)
+
     def _threshold_plan_data_readiness_locked(
-        self, round_key: tuple[int, int], survivors: set[str]
+        self,
+        round_key: tuple[int, int],
+        survivors: set[str],
+        cohort: set[str],
     ) -> str | None:
         """Explain why releasing secrets for this contribution is not yet safe."""
 
         chunks = self._chunks_by_round.get(round_key, {})
         submissions = self._submissions_by_round.get(round_key, {})
         if not chunks and submissions:
-            missing_or_extra = set(submissions) ^ set(survivors)
+            cohort_submissions = set(submissions).intersection(cohort)
+            missing_or_extra = cohort_submissions ^ set(survivors)
             if missing_or_extra:
                 return "scalar survivor set is not fully submitted"
             return None
@@ -6515,16 +6536,20 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 # retryable so later holders can observe completion; readiness
                 # gates apply only before the first release/finalization.
                 if round_key not in self._v2_round_results:
-                    local_survivors = self._v2_survivors_by_round.get(round_key)
-                    if local_survivors is not None and set(local_survivors) != set(
-                        plan["survivors"]
+                    cohort = set(state["participants_by_id"])
+                    local_survivors = self._threshold_cohort_survivors_locked(
+                        round_key, cohort
+                    )
+                    if (
+                        local_survivors is not None
+                        and local_survivors != set(plan["survivors"])
                     ):
                         context.abort(
                             grpc.StatusCode.FAILED_PRECONDITION,
                             "durable vector survivors disagree with the immutable plan",
                         )
                     not_ready = self._threshold_plan_data_readiness_locked(
-                        round_key, set(plan["survivors"])
+                        round_key, set(plan["survivors"]), cohort
                     )
                     if not_ready is not None:
                         return worker_pb2.GetThresholdUnmaskPlanResponse(
@@ -6705,8 +6730,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                     "finalized threshold plan has a malformed release attempt",
                 )
             round_key = (int(task_id), int(epoch))
-            local_survivors = self._v2_survivors_by_round.get(round_key)
-            if local_survivors is not None and set(local_survivors) != set(survivors):
+            local_survivors = self._threshold_cohort_survivors_locked(
+                round_key, cohort
+            )
+            if local_survivors is not None and local_survivors != set(survivors):
                 context.abort(
                     grpc.StatusCode.FAILED_PRECONDITION,
                     "finalized chain participants disagree with the completed payload cohort",
@@ -6717,7 +6744,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             # release and SubmitSketchOpening; post-plan reclassification is
             # forbidden and the round wedges permanently.
             not_ready = self._threshold_plan_data_readiness_locked(
-                round_key, set(survivors)
+                round_key, set(survivors), cohort
             )
             if not_ready is not None:
                 return worker_pb2.GetThresholdUnmaskPlanResponse(

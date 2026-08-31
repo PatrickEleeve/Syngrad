@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- Multi-shard protocol-6 rounds now compare each finalized threshold release
+  plan with that shard's projection of the task/epoch survivor union. Healthy
+  sibling-shard participants no longer cause a false cohort mismatch, scalar
+  readiness is likewise cohort-scoped, while current-attempt authentication
+  and the frozen contribution context remain unchanged.
 - Live daemon submissions now preserve and decode the structured pallet/error
   identity of an executed `ExtrinsicFailed` event across SCALE wrapper shapes.
   Only an exact FlPow `VrfProofInvalid` rejection is retried with a freshly

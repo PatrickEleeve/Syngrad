@@ -496,6 +496,127 @@ def test_release_plan_keeps_one_survivor_outage_margin(
     )
 
 
+def test_new_threshold_plan_projects_cross_shard_survivor_union(
+    monkeypatch,
+):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    monkeypatch.setenv("FLCHAIN_THRESHOLD_UNMASK", "1")
+    monkeypatch.delenv("FLCHAIN_UNMASK_RELAY_STATE_FILE", raising=False)
+    service = AggregatorWorkerService(min_steps=1, secure_agg_protocol="dh")
+    sibling_shard_worker = "worker-from-shard-1"
+
+    def install_unplanned_context(task_id):
+        state = _sample_context(task_id=task_id)
+        plan = state["plan"]
+        assert plan is not None
+        state.update(
+            plan=None,
+            reveals={},
+            direct_self_seeds={},
+            recovered_pairwise={},
+            recovered_self={},
+            recovery_complete=False,
+        )
+        service._threshold_contexts[state["context_id"]] = state
+        service._threshold_context_by_round[state["round_key"]] = state
+        service._threshold_context_by_contribution[
+            tuple(state["round_key"][:3])
+        ] = state
+        service.set_threshold_unmask_plan(
+            state["context_id"],
+            survivors=set(plan["survivors"]),
+            dropped=set(plan["dropped"]),
+            finality_reference=bytes(plan["finality_reference"]),
+        )
+        request = worker_pb2.GetThresholdUnmaskPlanRequest(
+            worker_id="worker-a",
+            task_id=task_id,
+            epoch=state["round_key"][1],
+            shard_index=state["round_key"][2],
+            protocol_version=6,
+            context_id=state["context_id"],
+        )
+        return state, plan, request
+
+    accepted_state, accepted_plan, accepted_request = install_unplanned_context(811)
+    accepted_key = tuple(accepted_state["round_key"][:2])
+    global_survivors = set(accepted_plan["survivors"]) | {
+        sibling_shard_worker
+    }
+    service._v2_survivors_by_round[accepted_key] = global_survivors
+    service._submissions_by_round[accepted_key] = {
+        worker_id: {"worker_id": worker_id} for worker_id in global_survivors
+    }
+
+    response = service.GetThresholdUnmaskPlan(accepted_request, _DirectContext())
+
+    assert response.ready is True
+    assert response.immutable is True
+    assert set(response.survivor_worker_ids) == set(accepted_plan["survivors"])
+
+    rejected_state, rejected_plan, rejected_request = install_unplanned_context(812)
+    rejected_key = tuple(rejected_state["round_key"][:2])
+    missing_local_survivor = set(rejected_plan["survivors"]) - {"worker-b"}
+    service._v2_survivors_by_round[rejected_key] = missing_local_survivor | {
+        sibling_shard_worker
+    }
+    service._submissions_by_round[rejected_key] = {
+        worker_id: {"worker_id": worker_id}
+        for worker_id in missing_local_survivor | {sibling_shard_worker}
+    }
+
+    with pytest.raises(_RpcAbort) as rejected:
+        service.GetThresholdUnmaskPlan(rejected_request, _DirectContext())
+
+    assert rejected.value.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "completed payload cohort" in rejected.value.details
+
+
+def test_immutable_threshold_plan_replay_projects_cross_shard_survivor_union(
+    monkeypatch,
+):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    monkeypatch.setenv("FLCHAIN_THRESHOLD_UNMASK", "1")
+    monkeypatch.delenv("FLCHAIN_UNMASK_RELAY_STATE_FILE", raising=False)
+    service = AggregatorWorkerService(min_steps=1, secure_agg_protocol="dh")
+    state = _sample_context(task_id=813)
+    plan = state["plan"]
+    assert plan is not None
+    service._threshold_contexts[state["context_id"]] = state
+    service._threshold_context_by_round[state["round_key"]] = state
+    service._threshold_context_by_contribution[tuple(state["round_key"][:3])] = state
+    request = worker_pb2.GetThresholdUnmaskPlanRequest(
+        worker_id="worker-a",
+        task_id=state["round_key"][0],
+        epoch=state["round_key"][1],
+        shard_index=state["round_key"][2],
+        protocol_version=6,
+        context_id=state["context_id"],
+    )
+    round_key = tuple(state["round_key"][:2])
+    sibling_shard_worker = "worker-from-shard-1"
+    global_survivors = set(plan["survivors"]) | {sibling_shard_worker}
+    service._v2_survivors_by_round[round_key] = global_survivors
+    service._submissions_by_round[round_key] = {
+        worker_id: {"worker_id": worker_id} for worker_id in global_survivors
+    }
+
+    response = service.GetThresholdUnmaskPlan(request, _DirectContext())
+
+    assert response.ready is True
+    assert response.immutable is True
+    assert set(response.survivor_worker_ids) == set(plan["survivors"])
+
+    service._v2_survivors_by_round[round_key] = set(plan["survivors"]) - {
+        "worker-b"
+    } | {sibling_shard_worker}
+    with pytest.raises(_RpcAbort) as rejected:
+        service.GetThresholdUnmaskPlan(request, _DirectContext())
+
+    assert rejected.value.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "immutable plan" in rejected.value.details
+
+
 @pytest.mark.parametrize(
     ("cohort_size", "share_threshold", "insufficient", "sufficient"),
     [(3, 2, 2, 3), (6, 4, 4, 5)],
@@ -747,6 +868,67 @@ def test_restarted_data_plane_reuses_one_contribution_context_across_attempts(
     assert retried.ready is True
     assert bytes(retried.cohort_hash) == bytes(first.cohort_hash)
     assert dict(retried.peer_public_keys) == dict(first.peer_public_keys)
+
+
+def test_prepare_threshold_unmask_replays_frozen_setup_for_current_attempt(
+    monkeypatch,
+):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    monkeypatch.setenv("FLCHAIN_THRESHOLD_UNMASK", "1")
+    monkeypatch.delenv("FLCHAIN_UNMASK_RELAY_STATE_FILE", raising=False)
+    service = AggregatorWorkerService(min_steps=1, secure_agg_protocol="dh")
+    frozen = _sample_context(chain_round_id=22, attempt=3)
+    service._threshold_contexts[frozen["context_id"]] = frozen
+    service._threshold_context_by_round[frozen["round_key"]] = frozen
+    service._threshold_context_by_contribution[
+        tuple(frozen["round_key"][:3])
+    ] = frozen
+    service._workers_by_epoch[17] = {
+        worker_id: RegisteredWorker(
+            worker_id=worker_id,
+            epoch=17,
+            capability={},
+            assignment_index=index,
+            declared_shard=0,
+        )
+        for index, worker_id in enumerate(frozen["participants_by_id"])
+    }
+    own = frozen["participants_by_id"]["worker-a"]
+
+    def setup_request(chain_round_id, attempt):
+        return worker_pb2.PrepareThresholdUnmaskRequest(
+            worker_id="worker-a",
+            task_id=frozen["round_key"][0],
+            epoch=frozen["round_key"][1],
+            shard_index=frozen["round_key"][2],
+            protocol_version=6,
+            dh_public_key=own["dh_public_key"],
+            identity_public_key=own["identity_public_key"],
+            relay_public_key=own["relay_public_key"],
+            self_mask_commitment=own["self_mask_commitment"],
+            genesis_hash=frozen["genesis_hash"],
+            chain_round_id=chain_round_id,
+            attempt=attempt,
+        )
+
+    service.set_receipt_context(801, 23, 4, shard_index=0, task_epoch=17)
+    replay = service.PrepareThresholdUnmask(
+        setup_request(23, 4), _DirectContext()
+    )
+
+    assert replay.ready is True
+    assert replay.context_id == frozen["context_id"]
+    assert bytes(replay.cohort_hash) == bytes(frozen["cohort_hash"])
+    assert replay.setup_chain_round_id == 22
+    assert replay.setup_attempt == 3
+
+    with pytest.raises(_RpcAbort) as stale:
+        service.PrepareThresholdUnmask(
+            setup_request(22, 3), _DirectContext()
+        )
+
+    assert stale.value.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "current chain round attempt" in stale.value.details
 
 
 def test_prune_threshold_contexts_requires_settlement_and_persists_before_delete(
