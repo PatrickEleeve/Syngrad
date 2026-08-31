@@ -62,6 +62,7 @@ def table(manifest: dict) -> str:
         "| Audited PoTT steps per round | `{audited_steps_per_round}` |\n"
         "| Base audit committee size | `{base_audit_committee_size}` |\n"
         "| Minimum eligible audit verifiers | `{min_eligible_audit_verifiers}` |\n"
+        "| Minimum assigned workers per shard | `{min_workers_per_shard}` |\n"
         "| Audit commit phase (blocks) | `{audit_commit_phase_blocks}` |\n"
         "| Audit vote total window (blocks) | `{audit_vote_total_blocks}` |\n"
         "| Audit outcomes | `{audit_outcomes}` |\n"

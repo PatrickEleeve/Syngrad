@@ -4,8 +4,9 @@ Status (spec_version 13, M4): **Phases A, B and C implemented**; Phase D
 (shard committees) remains open for M6.
 
 > This section records the original M4 design boundary. At the current
-> protocol-6/spec-37 boundary, an individual chunk signature is only a
-> transport acknowledgement. Slashable omission evidence is the V3 completion
+> protocol-6/spec-38 boundary (transport introduced at spec 37), an individual
+> chunk signature is only a transport acknowledgement. Slashable omission
+> evidence is the V3 completion
 > receipt returned after the full ordered payload matches its finalized
 > commitment and the worker opening is durable; the chain also joins the exact
 > current-attempt `RoundOpening`. See ADR 0038 and `docs/COMPAT.md`.

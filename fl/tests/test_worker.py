@@ -26,6 +26,7 @@ from flchain_fl.worker import (
     _resolve_min_local_steps,
     _resolve_round_epoch,
     _sign_vrf,
+    _single_implicit_shard,
 )
 
 
@@ -41,6 +42,13 @@ def _fake_params_proto(params: PublicParams) -> SimpleNamespace:
         p_min=_int_to_bytes(params.p_min),
         randomness_bound_l=params.randomness_bound_l,
     )
+
+
+def test_implicit_shard_resolution_rejects_multiple_assignments():
+    assert _single_implicit_shard([]) is None
+    assert _single_implicit_shard([2, 2]) == 2
+    with pytest.raises(RuntimeError, match="multiple on-chain shard assignments"):
+        _single_implicit_shard([0, 1])
 
 
 def test_public_params_from_proto_validates_aggregator_params(monkeypatch):

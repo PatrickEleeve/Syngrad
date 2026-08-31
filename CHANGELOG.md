@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Runtime spec 38 makes protocol-6 threshold unmasking reachable from ordinary
+  task assignment. Every shard is scheduled to three distinct worker
+  identities, capacity is solved with a deterministic bounded max-flow matcher,
+  and both manual and automatic assignment reject partial cohorts. Commitment
+  admission fails closed for legacy singleton assignment state. The existing
+  `TaskAssignments` SCALE layout and FL protocol version 6 are unchanged;
+  persistent testnets require the ADR 0039 drain/reset procedure. The live
+  smoke matrix now preflights finalized three-worker cohorts (six workers for
+  two shards) and requires a signature-valid protocol-6 completion receipt
+  from every worker.
+
 All notable changes to FLChain are documented in this file.
 
 Version tags use the `vX.Y.Z` format.

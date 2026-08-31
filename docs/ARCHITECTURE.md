@@ -7,7 +7,7 @@ architecture, component interactions, and design decisions.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `37` |
+| Runtime `spec_version` | `38` |
 | FL protocol version | `6` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -15,6 +15,7 @@ architecture, component interactions, and design decisions.
 | Audited PoTT steps per round | `3` |
 | Base audit committee size | `7` |
 | Minimum eligible audit verifiers | `7` |
+| Minimum assigned workers per shard | `3` |
 | Audit commit phase (blocks) | `100` |
 | Audit vote total window (blocks) | `200` |
 | Audit outcomes | `PASS, FAIL, INCONCLUSIVE` |
@@ -51,7 +52,7 @@ architecture, component interactions, and design decisions.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `37` |
+| Python min supported runtime spec | `38` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |

@@ -1644,10 +1644,11 @@ class SubstrateRPCClient:
         # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
         self._check_runtime_capability()
 
-    #: Oldest runtime spec_version this client supports. Spec 37 adds the
-    #: protocol-v6 dual-secret threshold-unmask transport. A v6 sidecar must
-    #: not reinterpret a live v5 round or fall back to value-based reveals.
-    MIN_SUPPORTED_SPEC_VERSION = 37
+    #: Oldest runtime spec_version this client supports. Spec 38 makes the
+    #: protocol-v6 dual-secret threshold-unmask transport reachable through
+    #: legal three-worker shard assignments. A v6 sidecar must not accept a
+    #: legacy singleton assignment or fall back to value-based reveals.
+    MIN_SUPPORTED_SPEC_VERSION = 38
 
     def _check_runtime_capability(self) -> None:
         min_spec = int(
@@ -2290,7 +2291,7 @@ class SubstrateRPCClient:
                 continue
             if assignee_hex == own_hex:
                 shards.append(int(record.get("shard_index", 0)))
-        return sorted(shards)
+        return sorted(set(shards))
 
     def advance_task_epoch(self, task_id: int) -> str:
         """Crank the task to its next epoch.

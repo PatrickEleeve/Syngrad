@@ -162,7 +162,10 @@ Protocol-6 phases per chain-bound `(task_id, epoch, shard, round, attempt)`:
    key, Ed25519 share-signing key, a separate relay X25519 key, and the
    domain-separated SHA-256 commitment to their independent self-mask seed.
    The setup signature, full roster and cohort hash all bind that commitment.
-   The same-shard cohort, threshold, canonical `1..255` holder IDs, and context
+   Runtime spec 38 schedules at least three distinct chain identities per
+   shard, matching protocol 6's minimum viable threshold cohort; legacy
+   singleton assignments fail before commitment admission. The same-shard
+   cohort, threshold, canonical `1..255` holder IDs, and context
    hash then become immutable. A byte-different valid sr25519 retry is accepted
    only when those semantic bundle fields are unchanged; the first
    accepted-and-persisted signature remains frozen. Production refuses setup

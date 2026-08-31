@@ -1,19 +1,20 @@
 name: Live smoke
 
 # The three-daemon smoke drives a FULL production V2 round on a real local
-# chain: release node + gRPC aggregator + 2 worker daemons (distinct dev
-# signers, chain-declared shards) + leader + verifier + operator, committee
-# attestation ON (no unattested dev bridge), loss report on-chain, and the
-# verifier's four verdict dimensions (da / participant_root / sketch /
-# transcript_root) all verified. It is the closest thing to an end-to-end
-# deployment test the repo has — but it needs a release node build (~40+ min
-# cold), so it runs nightly and on demand rather than per-push.
+# chain: release node + gRPC aggregator + three distinct worker accounts per
+# shard + leader + verifier + operator, protocol-6 threshold unmasking and
+# completion receipts ON, committee attestation ON (no unattested dev bridge),
+# loss report on-chain, and the verifier's four verdict dimensions (da /
+# participant_root / sketch / transcript_root) all verified. It is the closest
+# thing to an end-to-end deployment test the repo has — but it needs a release
+# node build (~40+ min cold), so it runs nightly and on demand rather than
+# per-push.
 #
 # Nightly matrix (B3 of docs/PRODUCTION_READINESS.md):
-#   * default      — unary data plane, single shard-0 round
+#   * default      — unary data plane, one shard / three-worker cohort
 #   * streaming    — SMOKE_STREAMING=1: WorkerDataPlaneV2 streaming upload
-#                    + versioned V3 signed per-chunk receipt verification
-#   * shard-ranges — SMOKE_SHARD_RANGES=1: concurrent per-shard rounds +
+#                    + signed transport and protocol-6 completion receipts
+#   * shard-ranges — two shards / six workers, concurrent per-shard rounds +
 #                    the all-shards epoch barrier (spec 22)
 # plus the in-memory 3-worker e2e suite (fl/tests/test_e2e.py — excluded
 # from the per-push CI pytest, wired here instead).
@@ -58,12 +59,18 @@ jobs:
           - variant: default
             streaming: "0"
             shard_ranges: "0"
+            num_shards: "1"
+            workers: "3"
           - variant: streaming
             streaming: "1"
             shard_ranges: "0"
+            num_shards: "1"
+            workers: "3"
           - variant: shard-ranges
             streaming: "0"
             shard_ranges: "1"
+            num_shards: "2"
+            workers: "6"
     name: Three-daemon smoke (${{ matrix.variant }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -149,6 +156,8 @@ jobs:
         env:
           SMOKE_STREAMING: ${{ matrix.streaming }}
           SMOKE_SHARD_RANGES: ${{ matrix.shard_ranges }}
+          SMOKE_NUM_SHARDS: ${{ matrix.num_shards }}
+          SMOKE_WORKERS: ${{ matrix.workers }}
         run: |
           FLCHAIN_SKIP_NODE_BUILD=1 \
           FLCHAIN_NODE_BIN="$PWD/target/release/flchain-node" \

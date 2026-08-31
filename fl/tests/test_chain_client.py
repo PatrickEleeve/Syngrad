@@ -1668,8 +1668,8 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_protocol_v6_chain_client_requires_runtime_spec_37():
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 37
+def test_protocol_v6_chain_client_requires_runtime_spec_38():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 38
 
 
 def test_submit_call_retries_same_extrinsic_after_transport_failure():

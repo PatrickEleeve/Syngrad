@@ -158,8 +158,9 @@ implementation: strict barrier, degraded mode behind a task flag.
 * **Dropout**: per-shard groups shrink the dropout-recovery quorum to
   the shard population — `min_workers` checks become per-shard.
 * **Small shards**: a shard group of 1 worker has NO masking privacy
-  (its "sum" is its own vector). Enforce `min_workers_per_shard >= 2`
-  at scheduling time; degraded-privacy override only for devnets.
+  (its "sum" is its own vector). Runtime spec 38 enforces three distinct
+  assignments per shard, which is also the minimum protocol-6 threshold
+  cohort; there is no task-level degraded-privacy override.
 * **Cross-shard consistency**: the VSS mod-proofs already bind each
   worker's committed norm to its shard prime; per-shard rounds do not
   weaken the R_mod story.

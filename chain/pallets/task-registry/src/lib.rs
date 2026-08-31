@@ -163,6 +163,12 @@ pub mod pallet {
         #[pallet::constant]
         type MaxAssignmentsPerTask: Get<u32>;
 
+        /// Number of distinct worker identities assigned to every model
+        /// shard. The production runtime sets this to three: protocol-6
+        /// threshold unmasking cannot form a valid cohort below that bound.
+        #[pallet::constant]
+        type MinWorkersPerShard: Get<u32>;
+
         /// Hard cap on concurrently active (non-completed) tasks. Bounds the
         /// per-task index storage (`Tasks`, `TaskAssignments`,
         /// `TaskCreators`, `TaskRewardEscrow`) so a funded chain cannot
@@ -1009,8 +1015,15 @@ pub mod pallet {
                 Error::<T>::InvalidModelSpec
             );
             ensure!(params.num_shards > 0, Error::<T>::InvalidShardCount);
+            let required_assignments = u32::from(params.num_shards)
+                .checked_mul(T::MinWorkersPerShard::get())
+                .ok_or(Error::<T>::TooManyAssignments)?;
             ensure!(
-                params.num_shards as u32 <= T::MaxAssignmentsPerTask::get(),
+                T::MinWorkersPerShard::get() > 0,
+                Error::<T>::InvalidShardCount
+            );
+            ensure!(
+                required_assignments <= T::MaxAssignmentsPerTask::get(),
                 Error::<T>::TooManyAssignments
             );
             ensure!(
@@ -1111,7 +1124,7 @@ pub mod pallet {
         }
 
         #[pallet::call_index(3)]
-        #[pallet::weight(T::WeightInfo::assign_task())]
+        #[pallet::weight(T::WeightInfo::assign_task(T::MaxAssignmentsPerTask::get()))]
         pub fn assign_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::ensure_root_or_task_creator(origin, task_id)?;
 
@@ -1127,12 +1140,16 @@ pub mod pallet {
             let workers = Self::active_worker_capabilities();
             ensure!(!workers.is_empty(), Error::<T>::NoWorkersRegistered);
 
-            let assignments = assign_shards(&task, &workers);
+            let expected_assignments = u32::from(task.model.num_shards)
+                .checked_mul(T::MinWorkersPerShard::get())
+                .ok_or(Error::<T>::TooManyAssignments)?;
+            let assignments = assign_shards(&task, &workers, T::MinWorkersPerShard::get())
+                .ok_or(Error::<T>::NotEnoughWorkers)?;
             // Codex P2: never commit a PARTIAL schedule. If the shards that
             // could not be placed are still marked Assigned, the task runs
             // with shards no worker can ever commit or aggregate.
             ensure!(
-                assignments.len() as u32 == task.model.num_shards as u32,
+                assignments.len() as u32 == expected_assignments,
                 Error::<T>::NotEnoughWorkers
             );
             let assignments =
@@ -1848,6 +1865,43 @@ pub mod pallet {
             TaskAssignments::<T>::get(task_id)
         }
 
+        /// Fail-closed cohort check for consumers of assignment storage.
+        ///
+        /// This is intentionally re-checked at commitment admission instead
+        /// of trusting only the scheduler. A spec-37 chain upgraded in place
+        /// can still contain legacy singleton assignments; those tasks must
+        /// remain unusable until operators drain/reset them rather than
+        /// silently bypassing protocol-6 threshold unmasking.
+        pub fn shard_has_required_cohort(task_id: TaskId, shard_index: u16) -> bool {
+            let assignments = TaskAssignments::<T>::get(task_id);
+            Self::assignments_have_required_cohort(&assignments, shard_index)
+        }
+
+        /// Validate an already-loaded assignment snapshot without performing
+        /// a second storage read. Consumers that need both membership and the
+        /// cohort guard should load `TaskAssignments` once, establish the
+        /// worker membership, then call this helper on those same immutable
+        /// bytes.
+        pub fn assignments_have_required_cohort(
+            assignments: &[ShardAssignmentOf<T>],
+            shard_index: u16,
+        ) -> bool {
+            let required = T::MinWorkersPerShard::get() as usize;
+            if required == 0 {
+                return false;
+            }
+            let mut cohort: Vec<T::AccountId> = Vec::with_capacity(required);
+            for assignment in assignments
+                .iter()
+                .filter(|assignment| assignment.shard_index == shard_index)
+            {
+                if !cohort.contains(&assignment.worker_id) {
+                    cohort.push(assignment.worker_id.clone());
+                }
+            }
+            cohort.len() >= required
+        }
+
         /// Whether the task still accepts new commitments. Existing
         /// aggregation/audit state-machine transitions remain available so
         /// work admitted before the completion request can drain.
@@ -2197,8 +2251,22 @@ pub mod pallet {
                     continue;
                 }
 
-                let assignments = assign_shards(&task, &workers);
-                if assignments.len() < task.model.num_shards as usize {
+                let Some(expected_assignments) =
+                    u32::from(task.model.num_shards).checked_mul(T::MinWorkersPerShard::get())
+                else {
+                    Self::remove_pending_task(epoch, task_id);
+                    Self::deposit_event(Event::TaskAssignmentFailed { task_id });
+                    continue;
+                };
+                let Some(assignments) =
+                    assign_shards(&task, &workers, T::MinWorkersPerShard::get())
+                else {
+                    // No complete distinct-worker matching exists. Leave the
+                    // task Pending so a later capacity/worker change can make
+                    // it schedulable; never store a partial cohort.
+                    continue;
+                };
+                if assignments.len() as u32 != expected_assignments {
                     // Codex P2: not every model shard could be placed (every
                     // remaining worker is at its concurrency cap). Leave the
                     // task Pending so it can be retried once capacity frees up
@@ -2212,10 +2280,10 @@ pub mod pallet {
                     ) {
                         Ok(bounded) => bounded,
                         Err(_) => {
-                            // Cannot happen while `num_shards <=
-                            // MaxAssignmentsPerTask`, but if it does, drop the
-                            // task from the index so it is not retried forever
-                            // (LOW-10).
+                            // Cannot happen while `num_shards *
+                            // MinWorkersPerShard <= MaxAssignmentsPerTask`, but
+                            // if it does, drop the task from the index so it is
+                            // not retried forever (LOW-10).
                             Self::remove_pending_task(epoch, task_id);
                             Self::deposit_event(Event::TaskAssignmentFailed { task_id });
                             continue;

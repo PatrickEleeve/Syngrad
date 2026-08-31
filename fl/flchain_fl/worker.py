@@ -6415,6 +6415,21 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _single_implicit_shard(assigned: list[int]) -> int | None:
+    """Resolve an implicit shard without silently dropping assignments."""
+
+    unique = sorted({int(shard) for shard in assigned})
+    if not unique:
+        return None
+    if len(unique) != 1:
+        raise RuntimeError(
+            "worker signer has multiple on-chain shard assignments; set "
+            "SHARD_INDEX and run one independently persisted worker process "
+            "per assigned shard"
+        )
+    return unique[0]
+
+
 def _apply_privacy_env(config: FLConfig) -> None:
     """Apply and validate worker DP policy environment overrides."""
     config.privacy.max_gradient_norm = float(
@@ -6704,7 +6719,8 @@ def main() -> int:
                 flush=True,
             )
         if assigned:
-            shard_index = assigned[0]
+            shard_index = _single_implicit_shard(assigned)
+            assert shard_index is not None
             print(
                 json.dumps(
                     {

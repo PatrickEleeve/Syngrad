@@ -50,6 +50,7 @@ impl pallet_task_registry::Config for Test {
     type MaxModelNameLen = ConstU32<64>;
     type MaxCrtPrimes = ConstU32<16>;
     type MaxAssignmentsPerTask = ConstU32<64>;
+    type MinWorkersPerShard = ConstU32<1>;
     type MaxActiveTasks = ConstU32<64>;
     type EpochProvider = ConstU32<0>;
     type TaskEpochObserver = ();
