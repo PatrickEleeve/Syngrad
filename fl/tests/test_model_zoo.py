@@ -1,5 +1,4 @@
-"""WORKER_MODEL registry: the first real model (MNIST CNN) trains and plugs
-into the V2 flatten/quantize pipeline."""
+"""WORKER_MODEL registry models plug into the V2 flatten/quantize pipeline."""
 
 from __future__ import annotations
 
@@ -23,6 +22,17 @@ from flchain_fl.model_vector import flatten_state  # noqa: E402
 def test_mnist_cnn_is_a_real_small_model():
     params = sum(p.numel() for p in MnistCNN().parameters())
     assert 90_000 <= params <= 120_000  # "real small model" scale, not a toy
+
+
+def test_demo_v2_meets_sketch_minimum_without_changing_legacy_demo():
+    legacy = build_trainer("demo", batch_size=8, max_grad_norm=10.0)
+    v2 = build_trainer("demo-v2", batch_size=8, max_grad_norm=10.0)
+
+    assert legacy.model.linear.in_features == 8
+    assert sum(p.numel() for p in legacy.model.parameters()) == 9
+    assert v2.model.linear.in_features == 255
+    assert v2.model.linear.out_features == 1
+    assert sum(p.numel() for p in v2.model.parameters()) == 256
 
 
 def test_synthetic_task_is_learnable():
@@ -71,7 +81,10 @@ def test_load_mnist_idx_missing_files_is_actionable(tmp_path):
 
 def test_build_trainer_registry(monkeypatch, tmp_path):
     demo = build_trainer("demo", batch_size=8, max_grad_norm=10.0)
-    assert sum(p.numel() for p in demo.model.parameters()) < 100
+    assert sum(p.numel() for p in demo.model.parameters()) == 9
+
+    demo_v2 = build_trainer("demo-v2", batch_size=8, max_grad_norm=10.0)
+    assert sum(p.numel() for p in demo_v2.model.parameters()) == 256
 
     monkeypatch.delenv("MNIST_DATA_DIR", raising=False)
     mnist = build_trainer("mnist-cnn", batch_size=8, max_grad_norm=10.0)

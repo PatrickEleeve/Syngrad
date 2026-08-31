@@ -52,7 +52,7 @@ VALIDATION_SET_DOMAIN = b"flchain-validation-set-v1"
 #: additionally needs transformers/peft and the (pinned) base model; its
 #: committed vector is the ADAPTER-only flatten
 #: (``flatten_trainable_state``), mirroring the worker's M6 adapter path.
-SUPPORTED_EVAL_MODELS = ("demo", "mnist-cnn", "lora")
+SUPPORTED_EVAL_MODELS = ("demo", "demo-v2", "mnist-cnn", "lora")
 
 _EVAL_BATCH_SIZE = 64
 
@@ -69,7 +69,7 @@ class ValidationSetSpec:
     ``(key, value)`` string tuples) — for ``lora`` they pin the base model
     and adapter shape, so verifiers with different configurations derive
     DIFFERENT hashes and the chain's first-report-pins rule separates
-    them. Empty for demo/mnist-cnn (hashes unchanged from before the
+    them. Empty for demo/demo-v2/mnist-cnn (hashes unchanged from before the
     field existed)."""
 
     model: str
@@ -150,16 +150,23 @@ def _seeded_model_build(build: Callable[[], Any]) -> Any:
                 torch.cuda.set_rng_state(state, device)
 
 
-def _build_demo_eval_task(spec: ValidationSetSpec) -> _EvalTask:
-    """Rebuild the demo regressor exactly as ``worker.build_demo_trainer``
-    does (same ``torch.manual_seed(0)`` draw sequence with the default
-    dimensions), then hold out a validation set on the SAME ground-truth
-    weight, drawn from a dedicated generator so it never overlaps the
-    training samples."""
+def _build_demo_regression_eval_task(
+    spec: ValidationSetSpec,
+    *,
+    input_dim: int,
+    output_dim: int,
+    train_samples: int,
+) -> _EvalTask:
+    """Rebuild one demo regressor using the worker's exact seed-0 sequence.
+
+    ``worker.build_demo_trainer`` draws training inputs, the ground-truth
+    weight, label noise, and finally ``nn.Linear`` initialization in that
+    order.  Replaying the same dimensions and order gives the verifier both
+    the identical base vector and the identical ground-truth function for its
+    independently seeded validation samples.
+    """
     torch = _require_torch()
     import torch.nn as nn
-
-    input_dim, output_dim, train_samples = 8, 1, 128
 
     def _seeded() -> tuple[Any, Any]:
         _ = torch.randn(train_samples, input_dim)  # training inputs (draw order)
@@ -171,7 +178,7 @@ def _build_demo_eval_task(spec: ValidationSetSpec) -> _EvalTask:
                 super().__init__()
                 self.linear = nn.Linear(input_dim, output_dim)
 
-            def forward(self, input):  # noqa: A002 - trainer batch key
+            def forward(self, input, **kwargs):  # noqa: A002 - trainer batch key
                 return self.linear(input)
 
         model = _DemoRegressor()  # init draws follow the data draws, as in worker
@@ -195,6 +202,32 @@ def _build_demo_eval_task(spec: ValidationSetSpec) -> _EvalTask:
         manifest=manifest,
         batches=batches,
         loss_fn=nn.functional.mse_loss,
+    )
+
+
+def _build_demo_eval_task(spec: ValidationSetSpec) -> _EvalTask:
+    """Rebuild the original 8 -> 1, 9-parameter demo contract."""
+    return _build_demo_regression_eval_task(
+        spec,
+        input_dim=8,
+        output_dim=1,
+        train_samples=128,
+    )
+
+
+def _build_demo_v2_eval_task(spec: ValidationSetSpec) -> _EvalTask:
+    """Rebuild the 255 -> 1 demo-v2 worker (256 committed parameters)."""
+    from .model_zoo import (
+        DEMO_V2_INPUT_DIM,
+        DEMO_V2_OUTPUT_DIM,
+        DEMO_V2_TRAIN_SAMPLES,
+    )
+
+    return _build_demo_regression_eval_task(
+        spec,
+        input_dim=DEMO_V2_INPUT_DIM,
+        output_dim=DEMO_V2_OUTPUT_DIM,
+        train_samples=DEMO_V2_TRAIN_SAMPLES,
     )
 
 
@@ -315,6 +348,7 @@ def _build_lora_eval_task(spec: ValidationSetSpec) -> _EvalTask:
 
 _EVAL_TASK_BUILDERS = {
     "demo": _build_demo_eval_task,
+    "demo-v2": _build_demo_v2_eval_task,
     "mnist-cnn": _build_mnist_eval_task,
     "lora": _build_lora_eval_task,
 }
@@ -359,9 +393,10 @@ class CheckpointLossEvaluator:
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "CheckpointLossEvaluator | None":
-        """Build from ``VERIFIER_EVAL_MODEL`` (demo|mnist-cnn|lora; unset =
-        evaluation disabled), ``VERIFIER_EVAL_SEED`` (default 1337) and
-        ``VERIFIER_EVAL_SAMPLES`` (default 256). The lora family
+        """Build from ``VERIFIER_EVAL_MODEL``
+        (demo|demo-v2|mnist-cnn|lora; unset = evaluation disabled),
+        ``VERIFIER_EVAL_SEED`` (default 1337) and ``VERIFIER_EVAL_SAMPLES``
+        (default 256). The lora family
         additionally reads ``VERIFIER_EVAL_LORA_BASE`` /
         ``VERIFIER_EVAL_LORA_R`` / ``VERIFIER_EVAL_LORA_ALPHA`` (defaults:
         the model-zoo tiny base, 4, 8) and the optional

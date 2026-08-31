@@ -47,6 +47,9 @@ AGGREGATOR_URL="${AGGREGATOR_URL:-127.0.0.1:8080}"
 TASK_ID="${TASK_ID:-0}"
 TIMEOUT_SECONDS="${SMOKE_TIMEOUT_SECONDS:-420}"
 STREAMING="${SMOKE_STREAMING:-0}"
+SMOKE_MODEL="${SMOKE_MODEL:-demo-v2}"
+export WORKER_MODEL="$SMOKE_MODEL"
+export MODEL_HASH="$SMOKE_MODEL"
 RECEIPT_ROOT="$RUN_DIR/receipts"
 PRIVATE_STATE_DIR="$RUN_DIR/private-state"
 # Protocol-6 functional topology: three distinct worker accounts per shard.
@@ -180,18 +183,22 @@ bash "$ROOT_DIR/scripts/local_testnet.sh" up
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_SIGNER_URI=//Alice CHAIN_SUDO_URI=//Alice \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/deploy_task.py" \
   --rpc "$WS_URL" --task-id "$TASK_ID" --params-file "$PARAMS_FILE" \
-  --min-steps 8
+  --model "$SMOKE_MODEL" --min-steps 8
 
 # 4. Bond the aggregator (leader identity) + tight round cadence.
 ACTIVE_SIGNERS=("${WORKER_SIGNERS[@]:0:$WORKERS}")
 SIGNER_LIST=$(IFS=,; echo "${ACTIVE_SIGNERS[*]}")
 env CHAIN_ALLOW_DEV_KEYS=1 CHAIN_RPC_URL="$WS_URL" TASK_ID="$TASK_ID" \
   SMOKE_WORKER_SIGNERS="$SIGNER_LIST" SMOKE_NUM_SHARDS="$NUM_SHARDS" \
+  SMOKE_SHARD_RANGES="${SMOKE_SHARD_RANGES:-0}" SMOKE_MODEL="$SMOKE_MODEL" \
   "$PYTHON_BIN" - <<'PY'
+import math
 import os
 import time
 
 from flchain_fl.chain_client import SubstrateRPCClient
+from flchain_fl.model_vector import flatten_state, flatten_trainable_state
+from flchain_fl.model_zoo import build_trainer
 from substrateinterface import Keypair
 
 controller = SubstrateRPCClient(
@@ -287,6 +294,43 @@ for record in placements:
 if len(worker_counts) != len(signers) or any(count != 1 for count in worker_counts.values()):
     raise SystemExit(f"capacity-1 worker placement mismatch: {worker_counts}")
 print({"finalized_assignment": "VERIFIED", "placements": placements})
+
+# Fail in seconds when the selected fixture cannot satisfy the task's
+# per-commit V2 sketch bound. The pallet deliberately rejects vectors shorter
+# than sketch_dim; waiting for every daemon to submit the same invalid shape
+# only hides a deterministic deployment error behind the smoke timeout.
+sketch = task.get("sketch_config", {}) if isinstance(task, dict) else {}
+if isinstance(sketch, dict) and "Some" in sketch:
+    sketch = sketch["Some"]
+sketch_dim = int(sketch.get("sketch_dim", 0)) if isinstance(sketch, dict) else 0
+trainer = build_trainer(
+    os.environ["SMOKE_MODEL"], batch_size=8, max_grad_norm=0.0008
+)
+if bool(getattr(trainer, "adapter_only", False)):
+    vector, _ = flatten_trainable_state(trainer.model)
+else:
+    vector, _ = flatten_state(trainer.model.state_dict())
+full_vector_len = len(vector)
+per_commit_len = (
+    math.ceil(full_vector_len / num_shards)
+    if os.environ["SMOKE_SHARD_RANGES"] == "1"
+    else full_vector_len
+)
+if sketch_dim <= 0 or per_commit_len < sketch_dim:
+    raise SystemExit(
+        "smoke model is incompatible with the on-chain sketch bound: "
+        f"model={os.environ['SMOKE_MODEL']} full_vector_len={full_vector_len} "
+        f"per_commit_len={per_commit_len} sketch_dim={sketch_dim}"
+    )
+print(
+    {
+        "vector_shape_preflight": "VERIFIED",
+        "model": os.environ["SMOKE_MODEL"],
+        "full_vector_len": full_vector_len,
+        "per_commit_len": per_commit_len,
+        "sketch_dim": sketch_dim,
+    }
+)
 PY
 
 # 5. The three role daemons + threshold worker cohort(s).
@@ -294,6 +338,7 @@ start_daemon leader \
   CHAIN_RPC_URL="$WS_URL" CHAIN_SIGNER_URI=//Bob CHAIN_SUDO_URI= \
   CHAIN_ALLOW_DEV_KEYS=1 \
   TASK_ID="$TASK_ID" AGGREGATOR_URL="$AGGREGATOR_URL" \
+  LEADER_CHECKPOINT_MODEL="$SMOKE_MODEL" \
   LEADER_SHARDS="$SMOKE_SHARDS" \
   FLCHAIN_OBJECT_STORE=local FLCHAIN_DA_DIR="$DA_DIR" \
   LEADER_INTERVAL_SECONDS=3 LEADER_OPENINGS_GRACE_SECONDS=30 \
@@ -304,7 +349,7 @@ start_daemon verifier \
   CHAIN_ALLOW_DEV_KEYS=1 \
   TASK_ID="$TASK_ID" VERIFIER_INTERVAL_SECONDS=3 \
   VERIFIER_SHARDS="$SMOKE_SHARDS" \
-  VERIFIER_DA_DIR="$DA_DIR" VERIFIER_EVAL_MODEL=demo \
+  VERIFIER_DA_DIR="$DA_DIR" VERIFIER_EVAL_MODEL="$SMOKE_MODEL" \
   "$PYTHON_BIN" "$ROOT_DIR/scripts/verifier_loop.py"
 
 start_daemon operator \

@@ -16,6 +16,10 @@ def _demo_spec(num_samples: int = 128, seed: int = 1337) -> ValidationSetSpec:
     return ValidationSetSpec(model="demo", seed=seed, num_samples=num_samples)
 
 
+def _demo_v2_spec(num_samples: int = 128, seed: int = 1337) -> ValidationSetSpec:
+    return ValidationSetSpec(model="demo-v2", seed=seed, num_samples=num_samples)
+
+
 def _checkpoint(accumulated, round_delta, model="demo") -> RoundCheckpoint:
     return RoundCheckpoint(
         task_id=0,
@@ -34,6 +38,7 @@ def test_validation_set_hash_pins_the_canonical_descriptor():
     assert len(digest) == 32
     assert digest == _demo_spec().hash()  # deterministic
     assert digest != ValidationSetSpec("demo", 1338, 128).hash()
+    assert digest != _demo_v2_spec().hash()
     assert digest != ValidationSetSpec("mnist-cnn", 1337, 128).hash()
     assert digest != ValidationSetSpec("demo", 1337, 129).hash()
 
@@ -50,6 +55,45 @@ def test_demo_eval_base_matches_worker_initial_model():
     task = CheckpointLossEvaluator(_demo_spec())._eval_task()
     assert task.manifest == worker_manifest
     assert task.base_vector == worker_flat
+
+
+def test_demo_v2_eval_matches_worker_model_and_validation_contract():
+    from flchain_fl.model_zoo import build_trainer
+
+    spec = _demo_v2_spec(num_samples=80, seed=2026)
+    trainer = build_trainer("demo-v2", batch_size=16, max_grad_norm=1.0)
+    worker_flat, worker_manifest = flatten_state(trainer.model.state_dict())
+    task = CheckpointLossEvaluator(spec)._eval_task()
+
+    assert task.manifest == worker_manifest
+    assert task.base_vector == worker_flat
+    assert task.manifest.total == 256
+
+    # The evaluator derives labels from the same seed-0 ground-truth weight
+    # used by worker.build_demo_trainer, while validation examples use the
+    # independently pinned validation-set seed.
+    torch.manual_seed(0)
+    _ = torch.randn(128, 255)
+    true_weight = torch.randn(255, 1)
+    generator = torch.Generator().manual_seed(spec.seed)
+    expected_x = torch.randn(spec.num_samples, 255, generator=generator)
+    expected_noise = 0.01 * torch.randn(spec.num_samples, 1, generator=generator)
+    expected_y = expected_x @ true_weight + expected_noise
+    actual_x = torch.cat([inputs for inputs, _targets in task.batches])
+    actual_y = torch.cat([targets for _inputs, targets in task.batches])
+    assert torch.equal(actual_x, expected_x)
+    assert torch.equal(actual_y, expected_y)
+
+
+def test_demo_v2_zero_delta_evaluates_to_zero_milli():
+    spec = _demo_v2_spec()
+    evaluator = CheckpointLossEvaluator(spec)
+    total = evaluator._eval_task().manifest.total
+    zeros = [0.0] * total
+    assert evaluator.evaluate(_checkpoint(zeros, zeros, model="demo-v2")) == (
+        0,
+        spec.hash(),
+    )
 
 
 def test_zero_delta_evaluates_to_zero_milli():

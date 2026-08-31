@@ -5,7 +5,8 @@ The V2 training pipeline is model-agnostic — it flattens whatever
 9-parameter demo regressor. This registry makes the model a deployment
 choice:
 
-- ``demo``       — the original tiny linear regressor (pipeline smoke tests)
+- ``demo``       — the original 9-parameter linear regressor (legacy smoke tests)
+- ``demo-v2``    — a 256-parameter linear regressor meeting V2 sketch minima
 - ``mnist-cnn``  — a ~103k-parameter CNN on MNIST: the first *real* model.
   Uses IDX files from ``MNIST_DATA_DIR`` (fetch with
   ``scripts/fetch_mnist.py``); without data it falls back to a synthetic,
@@ -42,6 +43,13 @@ MNIST_STD = 0.3081
 # Canonical IDX file names (accepted plain or .gz).
 MNIST_TRAIN_IMAGES = "train-images-idx3-ubyte"
 MNIST_TRAIN_LABELS = "train-labels-idx1-ubyte"
+
+# ``nn.Linear(255, 1)`` has 255 weights plus one bias.  Keeping these values
+# named lets the verifier replay the worker's exact seed-0 construction
+# without changing the original 8 -> 1 (9-parameter) ``demo`` contract.
+DEMO_V2_INPUT_DIM = 255
+DEMO_V2_OUTPUT_DIM = 1
+DEMO_V2_TRAIN_SAMPLES = 128
 
 
 def _require_torch() -> None:
@@ -307,6 +315,16 @@ def build_trainer(
         from .worker import build_demo_trainer
 
         return build_demo_trainer(batch_size=batch_size, max_grad_norm=max_grad_norm)
+    if name == "demo-v2":
+        from .worker import build_demo_trainer
+
+        return build_demo_trainer(
+            batch_size=batch_size,
+            max_grad_norm=max_grad_norm,
+            input_dim=DEMO_V2_INPUT_DIM,
+            output_dim=DEMO_V2_OUTPUT_DIM,
+            num_samples=DEMO_V2_TRAIN_SAMPLES,
+        )
     if name in {"mnist-cnn", "mnist"}:
         return build_mnist_trainer(
             batch_size=batch_size,
@@ -316,5 +334,6 @@ def build_trainer(
     if name == "lora":
         return build_lora_trainer(batch_size=batch_size, max_grad_norm=max_grad_norm)
     raise ValueError(
-        f"unknown WORKER_MODEL: {model_name!r} (choices: demo, mnist-cnn, lora)"
+        f"unknown WORKER_MODEL: {model_name!r} "
+        "(choices: demo, demo-v2, mnist-cnn, lora)"
     )

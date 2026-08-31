@@ -10,6 +10,10 @@
   bound VRF; other deterministic rejections remain fail-closed. Bounded worker
   logs retain the complete actionable error, and a Rust/Python golden vector
   locks the submission-context hash shared by both implementations.
+- The live V2 smoke uses a deterministic 256-coordinate `demo-v2` fixture and
+  preflights each per-shard vector width against the task's `sketch_dim` before
+  starting daemons. The original 9-parameter demo was correctly rejected as
+  `VectorMetaInvalid` by the production sketch-admission bound.
 - Runtime spec 38 makes protocol-6 threshold unmasking reachable from ordinary
   task assignment. Every shard is scheduled to three distinct worker
   identities, capacity is solved with a deterministic bounded max-flow matcher,
