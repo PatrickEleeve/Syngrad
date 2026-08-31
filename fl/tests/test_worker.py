@@ -532,6 +532,23 @@ def test_dp_vss_preflight_silent_on_coherent_clip(capsys):
     assert not [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
 
 
+def test_dp_vss_smoke_clip_is_coherent_with_current_smallest_demo_group(capsys):
+    config = FLConfig()
+    config.privacy.max_gradient_norm = 0.0008
+    worker = FLWorker(config, InMemoryChainClient())
+    capsys.readouterr()
+
+    worker.update_public_params(PublicParams.demo((59,), threshold=1))
+
+    events = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{")
+    ]
+    assert round(config.privacy.max_gradient_norm * 2**16) < worker.params.p_min
+    assert not [e for e in events if e.get("event") == "dp_vss_range_incoherent"]
+
+
 def test_dp_vss_preflight_refuses_production_start(monkeypatch, tmp_path):
     monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
     monkeypatch.setenv("FLCHAIN_DP_STATE_FILE", str(tmp_path / "dp.json"))

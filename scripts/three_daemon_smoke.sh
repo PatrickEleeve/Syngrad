@@ -322,16 +322,13 @@ start_daemon operator \
 # the default sigma (larger sigmas inflate the DP noise past the tiny demo
 # VSS secret range — observed live as "quantized gradient norm exceeds
 # VSS range") and raise the smoke budget to fit a handful of rounds.
-# MAX_GRADIENT_NORM=0.04: the committed value is the PRIVATIZED norm
-# (scalar + sigma*C gaussian noise) clipped to C, quantized at
-# 2^16/unit against the demo group's p_min = 3599 — so a round passes
-# iff min(clip(privatized), C) * 65536 < 3599, i.e. the noise draw is a
-# per-(worker, task, epoch)-deterministic ~coin-flip whenever
-# C >= 0.055 (observed live: one run all-pass, the next all-fail, every
-# retry burning DP budget). With C * 65536 = 2621 < 3599 the clip bound
-# itself is below the range threshold: overflow is STRUCTURALLY
-# impossible, no dice. Epsilon depends only on sigma, so the budget
-# math is unchanged.
+# MAX_GRADIENT_NORM=0.0008: the smoke generates its current one-prime demo
+# group with p_min=59. The committed PRIVATIZED norm is clipped to C and
+# quantized at 2^16/unit, so 0.0008 * 65536 rounds to 52 < 59. Overflow is
+# therefore structurally impossible for every deterministic DP draw. Do not
+# reuse the old 0.04 setting: that was safe only for the retired p_min=3599
+# demo group. Epsilon depends on sigma rather than C, so the budget math above
+# is unchanged.
 for ((i = 1; i <= WORKERS; i++)); do
   WORKER_STATE_DIR="$RUN_DIR/worker-state/worker-$i"
   start_daemon "worker-smoke-$i" \
@@ -340,7 +337,7 @@ for ((i = 1; i <= WORKERS; i++)); do
     CHAIN_SUDO_URI= CHAIN_ALLOW_DEV_KEYS=1 \
     CHAIN_AUTO_SEAL=0 TASK_ID="$TASK_ID" USE_RUST_VSS=1 \
     AGGREGATOR_URL="$AGGREGATOR_URL" WORKER_ID="smoke-worker-$i" \
-    LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_GRADIENT_NORM=0.04 \
+    LOCAL_STEPS=8 DP_TARGET_EPSILON=1000 MAX_GRADIENT_NORM=0.0008 \
     FLCHAIN_SHARD_RANGES="${FLCHAIN_SHARD_RANGES:-0}" \
     FLCHAIN_THRESHOLD_UNMASK=1 \
     FLCHAIN_THRESHOLD_UNMASK_STATE_DIR="$WORKER_STATE_DIR/threshold" \

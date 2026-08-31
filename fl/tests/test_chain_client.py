@@ -2106,3 +2106,49 @@ def test_inclusion_scan_walks_back_over_skipped_blocks():
         head="h3", stop_at="h0", extrinsic_hash="0xabc"
     )
     assert checked == ["h3", "h2", "h1"]
+
+
+def test_inclusion_wait_surfaces_executed_dispatch_failure_immediately():
+    from flchain_fl.chain_client import (
+        SubstrateRPCClient,
+        _ExtrinsicDispatchFailure,
+    )
+
+    client = SubstrateRPCClient.__new__(SubstrateRPCClient)
+    client._retry_rpc = lambda _label, call: call()
+    client._substrate = type(
+        "_S", (), {"get_chain_head": staticmethod(lambda: "h1")}
+    )()
+
+    def failed_scan(**_kwargs):
+        raise _ExtrinsicDispatchFailure("extrinsic failed in block h1")
+
+    client._scan_back_for_extrinsic = failed_scan
+    with pytest.raises(ConnectionError, match="failed in block h1"):
+        client._wait_for_block_inclusion(
+            "0xabc", previous_head="h0", timeout=0.01, interval=0
+        )
+
+
+def test_inclusion_wait_retries_transient_rpc_scan_failure():
+    from flchain_fl.chain_client import SubstrateRPCClient
+
+    client = SubstrateRPCClient.__new__(SubstrateRPCClient)
+    client._retry_rpc = lambda _label, call: call()
+    client._substrate = type(
+        "_S", (), {"get_chain_head": staticmethod(lambda: "h1")}
+    )()
+    attempts = 0
+
+    def flaky_scan(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ConnectionError("temporary block lookup failure")
+        return True
+
+    client._scan_back_for_extrinsic = flaky_scan
+    client._wait_for_block_inclusion(
+        "0xabc", previous_head="h0", timeout=0.1, interval=0
+    )
+    assert attempts == 2

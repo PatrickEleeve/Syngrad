@@ -1545,6 +1545,15 @@ def _is_stale_connection_error(exc: BaseException) -> bool:
     return False
 
 
+class _ExtrinsicDispatchFailure(ConnectionError):
+    """An extrinsic was found in a block and its dispatch failed.
+
+    This is intentionally distinct from an RPC ``ConnectionError``: callers
+    may retry a transient block/event lookup, but an executed dispatch failure
+    must be surfaced immediately and must never become an inclusion timeout.
+    """
+
+
 class SubstrateRPCClient:
     """Client for interacting with a Substrate-based FLChain node via JSON-RPC."""
 
@@ -4796,7 +4805,7 @@ class SubstrateRPCClient:
                 and event.get("event_id") == "ExtrinsicFailed"
             ):
                 dispatch_error = event.get("attributes", {}).get("dispatch_error")
-                raise ConnectionError(
+                raise _ExtrinsicDispatchFailure(
                     f"Extrinsic {extrinsic_hash} failed in block {block_hash}: "
                     f"{_describe_dispatch_error(self._substrate, dispatch_error)}"
                 )
@@ -4807,7 +4816,7 @@ class SubstrateRPCClient:
             }:
                 sudo_result = event.get("attributes", {}).get("sudo_result")
                 if isinstance(sudo_result, dict) and "Err" in sudo_result:
-                    raise ConnectionError(
+                    raise _ExtrinsicDispatchFailure(
                         f"Sudo call for extrinsic {extrinsic_hash} failed in block {block_hash}: "
                         f"{_describe_dispatch_error(self._substrate, sudo_result['Err'])}"
                     )
@@ -4841,6 +4850,8 @@ class SubstrateRPCClient:
                         extrinsic_hash=extrinsic_hash,
                     ):
                         return
+                except _ExtrinsicDispatchFailure:
+                    raise
                 except ConnectionError:
                     pass  # transient RPC trouble — keep scanning
             time.sleep(interval)
