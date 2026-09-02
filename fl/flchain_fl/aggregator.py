@@ -3348,9 +3348,31 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         _, epoch = key
         chunks = self._chunks_by_round.get(key, {})
         active_workers = set(chunks)
-        cohorts = self._prepared_round_cohorts_locked(
-            key, active_workers=active_workers
-        )
+        cohorts = self._prepared_round_cohorts_locked(key)
+        if self._shard_partitioned():
+            # A shard-range data-plane round is one atomic model fold spanning
+            # every shard in the parameter group.  Do not freeze the shared
+            # survivor set merely because the first (usually fastest) shard
+            # has started uploading: later shards would then be permanently
+            # classified as dropped for the same (task, epoch), and their
+            # chain rounds could never cross the all-shards epoch barrier.
+            #
+            # PrepareVectorUpload is the immutable cohort boundary.  Waiting
+            # until every configured shard has such a boundary also prevents
+            # a temporarily idle sibling from being silently omitted from an
+            # otherwise irreversible aggregate.
+            expected_shards = set(range(len(self.public_params.crt_primes)))
+            if set(cohorts) != expected_shards:
+                return
+        else:
+            # Legacy whole-vector mode keeps its historical behavior: only
+            # cohorts that actually entered the round participate, so an
+            # unrelated registered/idle shard cannot block progress.
+            cohorts = {
+                shard: cohort
+                for shard, cohort in cohorts.items()
+                if cohort.intersection(active_workers)
+            }
         if not cohorts:
             return
         round_worker_ids = set().union(*cohorts.values())
@@ -3420,9 +3442,13 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             round_worker_ids,
             workers=workers,
         )
-        if below_quorum and not survivors:
+        if below_quorum and (not survivors or self._shard_partitioned()):
             # Below the dropout threshold nothing can be recovered; keep
-            # waiting for stragglers rather than fixing a doomed round.
+            # waiting for stragglers rather than fixing a doomed round.  In
+            # shard-range mode every configured cohort is part of the atomic
+            # fold, so a healthy shard cannot make a sibling shard disappear;
+            # the whole round waits (and is eventually abandoned by the hard
+            # cap) until every shard independently retains quorum.
             #
             # This ALSO covers mass exclusion: if the robust statistic flags
             # so many workers that the survivors fall under quorum, the round

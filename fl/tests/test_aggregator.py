@@ -820,6 +820,64 @@ def test_dropout_demotion_is_scoped_to_the_shard_group(monkeypatch):
     assert survivors == {"w-a0", "w-b0"}
 
 
+def test_shard_range_seed_waits_for_every_prepared_cohort(monkeypatch):
+    """The fastest shard must not freeze out a sibling in the same epoch.
+
+    Shard-range aggregation is one atomic model fold.  Before this regression
+    guard, the first complete cohort fixed the shared seed while the second
+    cohort was still preparing; every later chunk from that cohort was then
+    rejected as a dropped worker.
+    """
+
+    from flchain_fl.vss_prover import PublicParams
+
+    monkeypatch.setenv("FLCHAIN_SHARD_RANGES", "1")
+    service = AggregatorWorkerService(
+        public_params=PublicParams.demo((59, 61)),
+        v2_round_abort_seconds=0,
+    )
+    key = (7, 1)
+    cohorts = {
+        0: {"w-a0", "w-b0", "w-c0"},
+        1: {"w-a1", "w-b1", "w-c1"},
+    }
+    for shard, members in cohorts.items():
+        for worker_id in sorted(members):
+            _register(service, worker_id, 1, shard=shard)
+
+    def complete_chunk(shard):
+        return {0: {"total_chunks": 1, "shard_index": shard}}
+
+    with service._lock:
+        service._prepared_vector_cohorts[(7, 1, 0)] = {
+            "workers": set(cohorts[0])
+        }
+        service._chunks_by_round[key] = {
+            worker_id: complete_chunk(0) for worker_id in cohorts[0]
+        }
+        service._v2_first_chunk_at[key] = time.monotonic()
+        service._maybe_fix_round_seed_locked(key)
+        assert key not in service._round_seed_by_round
+
+        service._prepared_vector_cohorts[(7, 1, 1)] = {
+            "workers": set(cohorts[1])
+        }
+        service._maybe_fix_round_seed_locked(key)
+        assert key not in service._round_seed_by_round
+
+        service._chunks_by_round[key].update(
+            {
+                worker_id: complete_chunk(1)
+                for worker_id in cohorts[1]
+            }
+        )
+        service._maybe_fix_round_seed_locked(key)
+
+        assert len(service._round_seed_by_round[key]) == 32
+        assert service._v2_survivors_by_round[key] == set().union(*cohorts.values())
+        assert service._v2_dropped_by_round[key] == set()
+
+
 def test_receipt_context_refresher_binds_receipts_to_the_live_round():
     # Regression: set_receipt_context was called by NO shipped daemon, so
     # production receipts were signed with (round_id=0, attempt=0) and the
