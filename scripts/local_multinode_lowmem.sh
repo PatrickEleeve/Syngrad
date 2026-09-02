@@ -24,6 +24,7 @@ Environment:
   FLCHAIN_LOWMEM_MONITORING=0       # 1 adds monitor/prometheus/grafana
   FLCHAIN_LOWMEM_MAX_TOTAL_MB=12288 # script refuses budgets above this
   FLCHAIN_LOWMEM_ENV_FILE=...       # defaults to docker/compose.lowmem.env
+  FLCHAIN_BUILD_FROM_SOURCE=0       # 1 opts into the developer build overlay
 
 Default memory budget:
   3 validators * 1536 MiB + aggregator 512 MiB + 2 workers * 1024 MiB = 7168 MiB.
@@ -62,6 +63,12 @@ load_env_file
 VALIDATORS="${FLCHAIN_LOWMEM_VALIDATORS:-3}"
 WORKERS="${FLCHAIN_LOWMEM_WORKERS:-2}"
 MONITORING="${FLCHAIN_LOWMEM_MONITORING:-0}"
+BUILD_FROM_SOURCE="${FLCHAIN_BUILD_FROM_SOURCE:-0}"
+
+case "$BUILD_FROM_SOURCE" in
+  0|1) ;;
+  *) die "FLCHAIN_BUILD_FROM_SOURCE must be 0 or 1, got $BUILD_FROM_SOURCE" ;;
+esac
 
 compose_cmd=(
   docker compose
@@ -70,6 +77,12 @@ compose_cmd=(
   -f "$ROOT_DIR/docker/docker-compose.yml"
   -f "$ROOT_DIR/docker/docker-compose.lowmem.yml"
 )
+
+if [[ "$BUILD_FROM_SOURCE" == "1" ]]; then
+  compose_cmd+=(
+    -f "$ROOT_DIR/docker/docker-compose.build.yml"
+  )
+fi
 
 mem_to_mib() {
   local raw
@@ -171,6 +184,7 @@ Env file: $ENV_FILE
 Validators: $VALIDATORS
 Workers: $WORKERS
 Monitoring: $MONITORING
+Source build: $BUILD_FROM_SOURCE
 Selected services:
 $(selected_services | sed 's/^/  - /')
 Container memory limit sum: ${budget} MiB
@@ -197,7 +211,11 @@ run_up() {
     services+=("$service")
   done < <(selected_services)
   print_plan
-  "${compose_cmd[@]}" up -d --build "${services[@]}"
+  if [[ "$BUILD_FROM_SOURCE" == "1" ]]; then
+    "${compose_cmd[@]}" up -d --build "${services[@]}"
+  else
+    "${compose_cmd[@]}" up -d --no-build "${services[@]}"
+  fi
 }
 
 run_up_control() {
@@ -207,7 +225,11 @@ run_up_control() {
     services+=("$service")
   done < <(control_services)
   print_plan
-  "${compose_cmd[@]}" up -d --build "${services[@]}"
+  if [[ "$BUILD_FROM_SOURCE" == "1" ]]; then
+    "${compose_cmd[@]}" up -d --build "${services[@]}"
+  else
+    "${compose_cmd[@]}" up -d --no-build "${services[@]}"
+  fi
 }
 
 cmd="${1:-}"

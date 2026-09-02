@@ -11,15 +11,43 @@ The `flchain-node` Substrate node binary is implemented. It wires:
   `local` (Alice + Bob + Charlie authorities) presets, seeding DPoS candidates
   and endowed balances at genesis.
 
-## Build
+## Operator Path: Prebuilt v0.4.0
+
+Operators do not need Cargo, a Rust toolchain, or a repository `target/`
+directory. The standalone node binary is in the tens-of-megabytes class; the
+container image additionally contains only its minimal operating-system runtime.
+
+On macOS, Linux, or WSL2, the local helper downloads the node fixed by this
+checkout and verifies its exact Release `SHA256SUMS` entry without Python:
 
 ```bash
-cargo build --release -p flchain-node
+export FLCHAIN_VERSION=v0.4.0
+bash scripts/setup.sh
+bash scripts/local_testnet.sh node
 ```
 
-## Run
+On Docker-supported hosts, a node-only operator can avoid downloading the larger
+PyTorch worker image:
 
 ```bash
+docker compose --env-file docker/compose.env.example \
+  -f docker/docker-compose.yml pull node
+docker compose --env-file docker/compose.env.example \
+  -f docker/docker-compose.yml up -d --no-build node
+```
+
+The published node runtime contains no compiler or Cargo cache. Source builds
+are never an automatic fallback when a release asset is missing.
+
+## Developer Source Build (Explicit Opt-In)
+
+Only protocol developers should compile the node locally. This can create many
+gigabytes of Substrate build output:
+
+```bash
+export FLCHAIN_BUILD_FROM_SOURCE=1
+cargo build --release -p flchain-node
+
 # Single dev node (Alice authors; ephemeral state)
 ./target/release/flchain-node --dev --tmp
 
@@ -42,4 +70,4 @@ key under key type `aura`, so `author_rotateKeys` also works):
   --chain local --key-type aura --scheme sr25519 --suri "<secret-uri>"
 ```
 
-See `docs/DEPLOYMENT_MULTINODE.md` for multi-machine key/network provisioning.
+See `docs/DEPLOYMENT.md` for multi-machine key/network provisioning.

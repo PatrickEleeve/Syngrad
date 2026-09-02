@@ -1,9 +1,3 @@
-x-common-build-args: &common-build-args
-  DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://mirrors.aliyun.com/debian}
-  DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://mirrors.aliyun.com/debian-security}
-  FLCHAIN_UID: ${FLCHAIN_UID:-10001}
-  FLCHAIN_GID: ${FLCHAIN_GID:-10001}
-
 x-common-logging: &common-logging
   driver: json-file
   options:
@@ -36,16 +30,24 @@ x-storage-env: &storage-env
 #
 # Usage:
 #   Single-node (default):
-#     docker compose up -d
+#     docker compose --env-file docker/compose.env.example \
+#       -f docker/docker-compose.yml up -d --no-build
 #
 #   Multi-validator (4 nodes):
-#     docker compose --profile multi-validator up -d
+#     docker compose --env-file docker/compose.env.example \
+#       -f docker/docker-compose.yml --profile multi-validator up -d --no-build
 #
 #   Multi-worker:
-#     docker compose --profile multi-worker up -d
+#     docker compose --env-file docker/compose.env.example \
+#       -f docker/docker-compose.yml --profile multi-worker up -d --no-build
 #
 #   Monitoring:
-#     docker compose --profile monitoring up -d
+#     docker compose --env-file docker/compose.env.example \
+#       -f docker/docker-compose.yml --profile monitoring up -d --no-build
+#
+# Source builds are a developer-only opt-in:
+#   docker compose --env-file docker/compose.env.example \
+#     -f docker/docker-compose.yml -f docker/docker-compose.build.yml up -d --build
 
 x-node-common: &node-common
   init: true
@@ -53,10 +55,7 @@ x-node-common: &node-common
   stop_grace_period: ${FLCHAIN_NODE_STOP_GRACE_PERIOD:-60s}
   mem_limit: ${FLCHAIN_NODE_MEM_LIMIT:-2g}
   cpus: ${FLCHAIN_NODE_CPUS:-1.0}
-  build:
-    context: ..
-    dockerfile: docker/Dockerfile.node
-    args: *common-build-args
+  image: "${FLCHAIN_NODE_IMAGE:-ghcr.io/patrickeleeve/flchain-node:${FLCHAIN_VERSION:-v0.4.0}}"
   read_only: true
   tmpfs:
     - "/tmp:size=${FLCHAIN_NODE_TMPFS_SIZE:-64m},noexec,nosuid,nodev"
@@ -124,13 +123,7 @@ x-worker-common: &worker-common
   stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
   mem_limit: ${FLCHAIN_WORKER_MEM_LIMIT:-1g}
   cpus: ${FLCHAIN_WORKER_CPUS:-1.0}
-  build:
-    context: ..
-    dockerfile: docker/Dockerfile.worker
-    args:
-      <<: *common-build-args
-      PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
-      PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
+  image: "${FLCHAIN_WORKER_IMAGE:-ghcr.io/patrickeleeve/flchain-worker:${FLCHAIN_VERSION:-v0.4.0}}"
   read_only: true
   environment:
     <<: *worker-env
@@ -314,10 +307,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_AGGREGATOR_MEM_LIMIT:-768m}
     cpus: ${FLCHAIN_AGGREGATOR_CPUS:-0.75}
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.aggregator
-      args: *common-build-args
+    image: "${FLCHAIN_AGGREGATOR_IMAGE:-ghcr.io/patrickeleeve/flchain-aggregator:${FLCHAIN_VERSION:-v0.4.0}}"
     read_only: true
     environment:
       <<: *storage-env
@@ -494,13 +484,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_LEADER_MEM_LIMIT:-512m}
     cpus: ${FLCHAIN_LEADER_CPUS:-0.5}
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.worker
-      args:
-        <<: *common-build-args
-        PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
-        PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
+    image: "${FLCHAIN_WORKER_IMAGE:-ghcr.io/patrickeleeve/flchain-worker:${FLCHAIN_VERSION:-v0.4.0}}"
     read_only: true
     environment:
       <<: *storage-env
@@ -551,13 +535,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_OPERATOR_MEM_LIMIT:-512m}
     cpus: ${FLCHAIN_OPERATOR_CPUS:-0.5}
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.worker
-      args:
-        <<: *common-build-args
-        PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
-        PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
+    image: "${FLCHAIN_WORKER_IMAGE:-ghcr.io/patrickeleeve/flchain-worker:${FLCHAIN_VERSION:-v0.4.0}}"
     read_only: true
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
@@ -613,13 +591,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_VERIFIER_MEM_LIMIT:-512m}
     cpus: ${FLCHAIN_VERIFIER_CPUS:-0.5}
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.worker
-      args:
-        <<: *common-build-args
-        PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
-        PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
+    image: "${FLCHAIN_WORKER_IMAGE:-ghcr.io/patrickeleeve/flchain-worker:${FLCHAIN_VERSION:-v0.4.0}}"
     read_only: true
     environment:
       FLCHAIN_DEPLOYMENT_MODE: ${FLCHAIN_DEPLOYMENT_MODE:-production}
@@ -711,10 +683,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_OPS_HEALTH_MEM_LIMIT:-256m}
     cpus: ${FLCHAIN_OPS_HEALTH_CPUS:-0.25}
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.monitor
-      args: *common-build-args
+    image: "${FLCHAIN_MONITOR_IMAGE:-ghcr.io/patrickeleeve/flchain-monitor:${FLCHAIN_VERSION:-v0.4.0}}"
     read_only: true
     environment:
       <<: *storage-env
@@ -745,10 +714,7 @@ services:
     stop_grace_period: ${FLCHAIN_SERVICE_STOP_GRACE_PERIOD:-30s}
     mem_limit: ${FLCHAIN_MONITOR_MEM_LIMIT:-512m}
     cpus: ${FLCHAIN_MONITOR_CPUS:-0.5}
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.monitor
-      args: *common-build-args
+    image: "${FLCHAIN_MONITOR_IMAGE:-ghcr.io/patrickeleeve/flchain-monitor:${FLCHAIN_VERSION:-v0.4.0}}"
     read_only: true
     environment:
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}

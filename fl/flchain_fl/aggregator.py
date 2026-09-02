@@ -8024,6 +8024,9 @@ class AggregatorGrpcServer:
             options=[
                 ("grpc.max_receive_message_length", max_message_bytes),
                 ("grpc.max_send_message_length", max_message_bytes),
+                # A replacement daemon must fail to start instead of sharing
+                # an existing aggregator's port through SO_REUSEPORT.
+                ("grpc.so_reuseport", 0),
             ],
         )
         worker_pb2_grpc.add_WorkerServiceServicer_to_server(self._service, self._server)
@@ -8033,19 +8036,28 @@ class AggregatorGrpcServer:
             self._dataplane_service, self._server
         )
 
-        if tls_cert_path and tls_key_path:
-            with open(tls_cert_path, "rb") as f:
-                cert = f.read()
-            with open(tls_key_path, "rb") as f:
-                key = f.read()
-            credentials = grpc.ssl_server_credentials([(key, cert)])
-            self._bound_port = self._server.add_secure_port(f"{host}:{port}", credentials)
-        else:
-            if not _allow_insecure_grpc_bind(host):
-                raise ValueError(
-                    "plain gRPC may only bind to loopback unless FLCHAIN_ALLOW_INSECURE_GRPC=1"
-                )
-            self._bound_port = self._server.add_insecure_port(f"{host}:{port}")
+        address = f"{host}:{port}"
+        try:
+            if tls_cert_path and tls_key_path:
+                with open(tls_cert_path, "rb") as f:
+                    cert = f.read()
+                with open(tls_key_path, "rb") as f:
+                    key = f.read()
+                credentials = grpc.ssl_server_credentials([(key, cert)])
+                self._bound_port = self._server.add_secure_port(address, credentials)
+            else:
+                if not _allow_insecure_grpc_bind(host):
+                    raise ValueError(
+                        "plain gRPC may only bind to loopback unless "
+                        "FLCHAIN_ALLOW_INSECURE_GRPC=1"
+                    )
+                self._bound_port = self._server.add_insecure_port(address)
+        except RuntimeError as exc:
+            # grpcio historically returned 0 on bind failure, but newer
+            # releases raise RuntimeError. Keep the public failure stable.
+            raise RuntimeError(f"aggregator could not bind {address}") from exc
+        if self._bound_port == 0:
+            raise RuntimeError(f"aggregator could not bind {address}")
 
     @property
     def port(self) -> int:

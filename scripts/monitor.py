@@ -19,15 +19,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import socket
-import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "fl"))
 
 from flchain_fl import FLConfig, InMemoryChainClient  # noqa: E402
 from flchain_fl.chain_client import REWARD_POT_ACCOUNT_ID_HEX  # noqa: E402

@@ -1,16 +1,18 @@
 # Overlay: pin every host to ONE exported raw chain spec.
 #
-# WASM runtime builds are not reproducible across CPU architectures, so on a
-# mixed arm64/x86 fleet each host's natively built `--chain local` genesis has
-# a different hash and the nodes refuse to peer. Export the raw spec once on
-# one host, copy `local-raw.json` to each host, set its absolute host path,
-# and start with:
+# Architecture-specific node binaries can embed byte-different runtime WASM,
+# so a mixed arm64/x86 fleet must not independently generate `--chain local`
+# genesis files. For a private devnet, export the raw spec once with the fixed
+# release image and copy that same `local-raw.json` to every host. A public
+# testnet instead uses the canonical raw spec from the matching GitHub Release.
+# Set the file's absolute host path and start with:
 #
 #   FLCHAIN_CHAIN_SPEC_HOST_PATH="$PWD/local-raw.json" \
 #   FLCHAIN_NODE_KEY_HOST_PATH="$PWD/node.key" \
 #   FLCHAIN_CHAIN_SPEC=/spec/chain-raw.json \
 #   docker compose -f flchain/docker/docker-compose.host.yml \
-#     -f flchain/docker/docker-compose.spec.yml --env-file .env up -d --build
+#     -f flchain/docker/docker-compose.spec.yml --env-file .env \
+#     up -d --no-build
 #
 # (or set FLCHAIN_CHAIN_SPEC in the .env). See docs/DEPLOYMENT.md.
 

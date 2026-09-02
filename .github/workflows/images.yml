@@ -1,0 +1,275 @@
+name: Release OCI images
+
+# Reusable only: release.yml is the sole entry point that can publish release
+# images. Each build pushes only an untagged, content-addressed multi-platform
+# manifest and records its immutable digest for release-manifest.json. The
+# caller creates the commit and semantic tags only after every asset, smoke
+# test, draft Release upload, and anonymous-read gate has passed verification.
+on:
+  workflow_call:
+    inputs:
+      release_version:
+        description: Exact stable release tag (for example v0.4.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    name: ${{ matrix.component }} (linux/amd64, linux/arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: node
+            dockerfile: docker/Dockerfile.node
+          - component: worker
+            dockerfile: docker/Dockerfile.worker
+          - component: aggregator
+            dockerfile: docker/Dockerfile.aggregator
+          - component: monitor
+            dockerfile: docker/Dockerfile.monitor
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate immutable image tags
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo "release_version must be an exact stable semantic tag" >&2
+            exit 1
+          }
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "GITHUB_SHA must be a full lowercase commit SHA" >&2
+            exit 1
+          }
+          [[ "$GITHUB_REF" == "refs/tags/$RELEASE_VERSION" ]] || {
+            echo "release images may only be published from their matching Git tag" >&2
+            exit 1
+          }
+          [[ "${GITHUB_REPOSITORY,,}" == "patrickeleeve/flchain" ]] || {
+            echo "release images may only be published by the canonical repository" >&2
+            exit 1
+          }
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-platform image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          outputs: type=image,name=ghcr.io/patrickeleeve/flchain-${{ matrix.component }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ inputs.release_version }}
+          cache-from: type=gha,scope=release-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.component }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Require a clean checkout after image build
+        shell: bash
+        run: |
+          set -euo pipefail
+          state="$(git status --porcelain --untracked-files=all)"
+          if [[ -n "$state" ]]; then
+            printf '%s\n' "$state" >&2
+            echo "image build unexpectedly changed the checkout" >&2
+            exit 1
+          fi
+
+      - name: Record immutable OCI digest
+        shell: bash
+        env:
+          COMPONENT: ${{ matrix.component }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          OCI_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p oci
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          component = os.environ["COMPONENT"]
+          release = os.environ["RELEASE_VERSION"]
+          git_sha = os.environ["GITHUB_SHA"]
+          digest = os.environ["OCI_DIGEST"]
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              raise SystemExit(f"invalid OCI manifest digest: {digest!r}")
+          value = {
+              "component": component,
+              "repository": f"ghcr.io/patrickeleeve/flchain-{component}",
+              "tags": [release, f"sha-{git_sha}"],
+              "digest": digest,
+          }
+          Path(f"oci/{component}.json").write_text(
+              json.dumps(value, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - name: Upload OCI metadata
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-oci-${{ matrix.component }}
+          path: oci/${{ matrix.component }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke-images:
+    name: Smoke immutable ${{ matrix.component }} image
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [node, worker, aggregator, monitor]
+
+    steps:
+      - name: Download recorded image digest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-oci-${{ matrix.component }}
+          path: oci
+
+      - name: Resolve and validate immutable image reference
+        id: image
+        shell: bash
+        env:
+          COMPONENT: ${{ matrix.component }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          component = os.environ["COMPONENT"]
+          release = os.environ["RELEASE_VERSION"]
+          git_sha = os.environ["GITHUB_SHA"]
+          path = Path("oci") / f"{component}.json"
+          value = json.loads(path.read_text(encoding="utf-8"))
+          expected_repository = f"ghcr.io/patrickeleeve/flchain-{component}"
+          expected_tags = [release, f"sha-{git_sha}"]
+          if set(value) != {"component", "repository", "tags", "digest"}:
+              raise SystemExit(f"invalid OCI metadata schema: {path}")
+          if value["component"] != component:
+              raise SystemExit(f"OCI component mismatch: {value['component']!r}")
+          if value["repository"] != expected_repository:
+              raise SystemExit(f"OCI repository mismatch: {value['repository']!r}")
+          if value["tags"] != expected_tags:
+              raise SystemExit(f"OCI tag metadata mismatch: {value['tags']!r}")
+          if not isinstance(value["digest"], str) or not re.fullmatch(
+              r"sha256:[0-9a-f]{64}", value["digest"]
+          ):
+              raise SystemExit(f"invalid OCI digest: {value['digest']!r}")
+          print(f"reference={expected_repository}@{value['digest']}")
+          PY
+
+      - name: Log in to GHCR for immutable smoke test
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Exercise official immutable image contract
+        shell: bash
+        env:
+          COMPONENT: ${{ matrix.component }}
+          IMAGE_REFERENCE: ${{ steps.image.outputs.reference }}
+        run: |
+          set -euo pipefail
+          case "$COMPONENT" in
+            node)
+              docker run --rm --pull=always --entrypoint flchain-node \
+                "$IMAGE_REFERENCE" --version
+              ;;
+            monitor)
+              docker run --rm --pull=always --entrypoint python \
+                "$IMAGE_REFERENCE" scripts/monitor.py --help
+              ;;
+            worker|aggregator)
+              docker run --rm --pull=always \
+                --entrypoint python \
+                --env "FLCHAIN_SMOKE_COMPONENT=$COMPONENT" \
+                "$IMAGE_REFERENCE" -c '
+          import importlib.util
+          import os
+          import flchain_privacy
+
+          required = {
+              "worker": (
+                  "generate_identity_keypair",
+                  "identity_public_key",
+                  "shamir_split_key",
+                  "sign_key_share_v2",
+                  "verify_key_share_v2",
+                  "generate_x25519_keypair",
+                  "derive_x25519_mask_stream",
+                  "mask_vector",
+                  "generate_sr25519_vrf_keypair",
+                  "sign_sr25519_vrf",
+              ),
+              "aggregator": (
+                  "verify_key_share_v2",
+                  "reconstruct_threshold_secret_v2",
+                  "x25519_public_key_from_private",
+                  "derive_x25519_mask_stream",
+                  "mask_vector",
+              ),
+          }[os.environ["FLCHAIN_SMOKE_COMPONENT"]]
+          missing = [name for name in required if not callable(getattr(flchain_privacy, name, None))]
+          if missing:
+              raise SystemExit(f"missing protocol-v6 flchain_privacy symbols: {missing}")
+          component = os.environ["FLCHAIN_SMOKE_COMPONENT"]
+          if component == "worker":
+              import torch
+
+              if str(torch.__version__).split("+", 1)[0] != "2.10.0":
+                  raise SystemExit(f"worker Torch version mismatch: {torch.__version__}")
+              if torch.version.cuda is not None:
+                  raise SystemExit(f"worker image must use CPU-only Torch, got CUDA {torch.version.cuda}")
+          elif importlib.util.find_spec("torch") is not None:
+              raise SystemExit("aggregator image must not contain Torch")
+          print("protocol-v6 flchain_privacy symbols ok")
+          '
+              ;;
+            *)
+              echo "unsupported smoke component: $COMPONENT" >&2
+              exit 1
+              ;;
+          esac

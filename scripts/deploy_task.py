@@ -17,7 +17,6 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR))
-sys.path.insert(0, str(ROOT_DIR / "fl"))
 
 from flchain_fl import PublicParams, SubstrateRPCClient
 from flchain_fl.vss_prover import load_public_params_with_ceremony

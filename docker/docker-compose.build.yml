@@ -1,0 +1,85 @@
+# Developer-only source-build overlay.
+#
+# The default compose file consumes the versioned GHCR images. Add this file
+# explicitly, together with `--build`, only when developing image contents:
+#   docker compose --env-file docker/compose.env.example \
+#     -f docker/docker-compose.yml \
+#     -f docker/docker-compose.build.yml up -d --build
+# Local builds use deliberately separate tags so they can never replace a
+# verified release image in Docker's local cache.
+
+x-common-build-args: &common-build-args
+  DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://mirrors.aliyun.com/debian}
+  DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://mirrors.aliyun.com/debian-security}
+  FLCHAIN_UID: ${FLCHAIN_UID:-10001}
+  FLCHAIN_GID: ${FLCHAIN_GID:-10001}
+
+x-node-build: &node-build
+  context: ..
+  dockerfile: docker/Dockerfile.node
+  args: *common-build-args
+
+x-aggregator-build: &aggregator-build
+  context: ..
+  dockerfile: docker/Dockerfile.aggregator
+  args: *common-build-args
+
+x-worker-build: &worker-build
+  context: ..
+  dockerfile: docker/Dockerfile.worker
+  args:
+    <<: *common-build-args
+    PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+    PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
+
+x-monitor-build: &monitor-build
+  context: ..
+  dockerfile: docker/Dockerfile.monitor
+  args: *common-build-args
+
+services:
+  node:
+    image: flchain-local-node:dev
+    build: *node-build
+  node-bob:
+    image: flchain-local-node:dev
+    build: *node-build
+  node-charlie:
+    image: flchain-local-node:dev
+    build: *node-build
+  node-dave:
+    image: flchain-local-node:dev
+    build: *node-build
+  aggregator:
+    image: flchain-local-aggregator:dev
+    build: *aggregator-build
+  worker:
+    image: flchain-local-worker:dev
+    build: *worker-build
+  worker-1:
+    image: flchain-local-worker:dev
+    build: *worker-build
+  worker-2:
+    image: flchain-local-worker:dev
+    build: *worker-build
+  worker-3:
+    image: flchain-local-worker:dev
+    build: *worker-build
+  worker-4:
+    image: flchain-local-worker:dev
+    build: *worker-build
+  leader:
+    image: flchain-local-worker:dev
+    build: *worker-build
+  operator:
+    image: flchain-local-worker:dev
+    build: *worker-build
+  verifier:
+    image: flchain-local-worker:dev
+    build: *worker-build
+  ops-health:
+    image: flchain-local-monitor:dev
+    build: *monitor-build
+  monitor:
+    image: flchain-local-monitor:dev
+    build: *monitor-build

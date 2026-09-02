@@ -182,6 +182,20 @@ def test_aggregator_grpc_server_accepts_worker_flow():
         server.stop(0)
 
 
+def test_aggregator_grpc_server_rejects_occupied_port():
+    first = AggregatorGrpcServer(port=0, min_steps=1, secure_agg_protocol="simple")
+    occupied_port = first.start()
+    try:
+        with pytest.raises(RuntimeError, match="aggregator could not bind"):
+            AggregatorGrpcServer(
+                port=occupied_port,
+                min_steps=1,
+                secure_agg_protocol="simple",
+            )
+    finally:
+        first.stop(0)
+
+
 def test_aggregator_grpc_server_accepts_v2_chunk_and_sketch_opening():
     vector_values = [11, -22, 33]
     salts = [bytes([index + 1]) * 16 for index in range(len(vector_values))]

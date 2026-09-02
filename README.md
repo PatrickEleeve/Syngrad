@@ -69,8 +69,10 @@ fork choice or block finality.
 ## Project Status
 
 Python FL services are runnable end-to-end: the worker executes a real local
-training loop, the aggregator exposes a gRPC server, PyO3 bindings build via
-`maturin`, and the Rust VSS backend submits commitments over gRPC. The
+training loop, the aggregator exposes a gRPC server, and the Rust VSS backend
+submits commitments over gRPC. For ordinary users, the PyO3 bindings are
+distributed as a manifest-verified v0.4.0 wheel built by release CI; `maturin`
+is needed only for an explicit developer source build. The
 Substrate client is validated end-to-end against a live dev node: worker
 registration, sudo task/bootstrap calls, task deployment, multi-round worker
 execution, and Rust VSS commitment submission all work against the running
@@ -78,9 +80,9 @@ chain. The dev chain now seeds DPoS delegates at genesis and auto-produces
 blocks from delegate slots, while the Python client waits for inclusion on new
 heads instead of forcing `engine_createBlock` in the default script path. A
 first deployable single-node stack is available through the local deployment
-scripts, and repeated local smoke runs can reuse an existing node binary to
-avoid paying the full Cargo/Substrate rebuild cost each time. The single-node
-Docker Compose path is also validated end-to-end, with non-root Python
+scripts. Those scripts download and verify the fixed v0.4.0 node release by
+default instead of creating a local Cargo build. The single-node Docker Compose
+path likewise pulls versioned runtime images and is validated end-to-end, with non-root Python
 containers, privilege dropping for the node, localhost-bound published ports,
 read-only root filesystems for the Python services, bounded container logs, and
 safer RPC defaults.
@@ -236,8 +238,12 @@ Phase 4  Hardening           [#########-] ~90% (security-audit rounds + a projec
 - **RSA setup ceremony** still assumes trusted safe-prime generation; public parameter validation and a demo/production admission gate are now in code, but distributed or transparent setup remains future operational work.
 - **Pallet weights** are conservative `DbWeight`-scaled bounds behind a `WeightInfo` trait; the DPoS benchmarks run on-hardware in CI, but generating tuned production weight constants on representative validator hardware remains an ops step (see [docs/BENCHMARKING.md](docs/BENCHMARKING.md)).
 - **Transaction validity** now uses standard `CheckNonce` plus balances and transaction payment in the runtime. Remaining production work is operational funding/key management for non-dev accounts, not a custom nonce bypass.
-- **Node / runtime builds** are still heavy because of the Substrate dependency graph; use `FLCHAIN_SKIP_NODE_BUILD=1` once `target/debug/flchain-node` already exists to speed up repeat smoke runs.
-- **Pure-Python VSS fallback** uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path. The `privacy-wheel` CI job now builds the `flchain_privacy` wheel and runs the Rust-backend test suites (`privacy/python/tests/` plus the previously `importorskip`-guarded `fl/tests/` cases), so the production path is exercised on every push.
+- **Distribution size** is role-specific. The standalone node binary is in the
+  tens-of-megabytes class and does not require Rust or Cargo. The worker image
+  is larger because it contains PyTorch and the machine-learning runtime, but
+  release images contain no Rust toolchain, `target/` tree, or compiler cache.
+  Full source builds remain intentionally developer-only.
+- **Pure-Python VSS fallback** uses a simplified proof. The Rust/PyO3 backend (`USE_RUST_VSS=1`) carries the full Boudot-style range proof and is the production path. Release CI builds the `flchain_privacy` wheels and runs the Rust-backend test suites (`privacy/python/tests/` plus the previously `importorskip`-guarded `fl/tests/` cases), so the production path is exercised before publication.
 - **DH dropout recovery** is wired through the protocol-6 gRPC control plane.
   Each dealer signs Shamir shares of both its X25519 masking secret and an
   independent self-mask seed (GF(2^8), at most 255 holders), and encrypts them
@@ -273,73 +279,138 @@ scripts/                       Helper scripts (smoke tests)
 
 ## Quick Start
 
-Supported platforms: **macOS** and **Linux**, including **Windows via WSL2**.
-On **native Windows (PowerShell)** the Substrate node cannot be built
-(upstream limitation) — the node runs in Docker Desktop and the experiment
-layer runs natively; see the PowerShell section below.
+The ordinary-user path consumes the fixed **v0.4.0** release. It verifies the
+release manifest, runtime/protocol compatibility, and SHA-256 before using any
+node or Python artifact. It never invokes Cargo or `maturin`, never installs an
+editable package from the checkout, never uses a mutable latest-release
+endpoint, and never writes a repository `target/` directory.
+
+Setup is role-specific so a node operator never downloads the machine-learning
+stack:
+
+| Command | Installs | PyTorch |
+|---|---|---|
+| `bash scripts/setup.sh` | Verified node binary only | No |
+| `bash scripts/setup.sh --role aggregator` | Node + release FL/aggregator wheels | No |
+| `bash scripts/setup.sh --role worker` | Node + release FL/worker wheels | Yes |
+
+The native GNU/Linux node is intentionally ABI-qualified. The x86_64 asset
+requires glibc 2.35 or newer (Ubuntu 22.04 baseline); the aarch64 asset requires
+glibc 2.39 or newer (Ubuntu 24.04 baseline). Setup detects libc before asset
+selection and rejects musl, an unknown libc, or an older glibc instead of
+downloading an incompatible Ubuntu binary. Use the digest-pinned node image on
+those systems. macOS and native Windows paths are unaffected.
+
+### macOS, Linux, and Windows via WSL2
 
 ```bash
-# 0. One-command environment setup (idempotent; installs system deps, Rust,
-#    a .venv with all Python deps, and the flchain_privacy wheel)
-bash scripts/setup.sh          # or: bash scripts/setup.sh doctor  (check only)
+# Pin the release used by both setup and the local node helper.
+export FLCHAIN_VERSION=v0.4.0
 
-# 1. Start the local stack (node + aggregator; first run cargo-builds the node)
+# Lightweight default: download and verify only the node binary.
+bash scripts/setup.sh
+bash scripts/local_testnet.sh node
+
+# Choose aggregator for a control-plane-only host (still no PyTorch).
+# Production uses the aggregator image by manifest digest.
+FLCHAIN_NATIVE_PYTHON_CONVENIENCE=1 bash scripts/setup.sh --role aggregator
 bash scripts/local_testnet.sh up
+```
 
-# 2. One-round end-to-end smoke test
+For an all-in-one local training test, choose the worker role on a checkout
+without an existing `.venv`. Its environment is a strict superset and can run
+the local aggregator too, so do not install the aggregator role first:
+
+```bash
+export FLCHAIN_VERSION=v0.4.0
+FLCHAIN_NATIVE_PYTHON_CONVENIENCE=1 bash scripts/setup.sh --role worker
 bash scripts/local_testnet.sh smoke
 
-# 3. Multi-epoch experiment + live dashboard (second terminal for the dashboard)
+# Multi-epoch experiment + live dashboard (use a second terminal for dashboard).
 bash scripts/local_testnet.sh experiment --rounds 5
 bash scripts/local_testnet.sh dashboard        # → http://127.0.0.1:8090/
 
-# Tear down
+# Tear down.
 bash scripts/local_testnet.sh down
 ```
 
-All helper scripts automatically use the `.venv` created by `setup.sh`
-(override with `FLCHAIN_PYTHON=/path/to/python`).
+The default node role creates no Python environment. Its Python-free resolver
+accepts only the release fixed by this checkout and verifies the exact node
+entry in that Release's `SHA256SUMS`; use a matching checkout or a
+manifest-digest-pinned image for another version.
 
-> **Windows/WSL note**: clone the repo into the WSL filesystem (e.g. `~/FLChain`),
-> not a `/mnt/c/...` Windows mount — Rust builds on Windows mounts are ~10x
-> slower. `http://127.0.0.1:8090/` served inside WSL is directly reachable from
-> the Windows browser.
+The explicitly acknowledged native aggregator and worker convenience roles
+create `.venv`; `local_testnet.sh` uses it automatically. Their `flchain-fl`,
+privacy-wheel, and dependency-lock assets are manifest-selected and hashed.
+Third-party PyPI dependencies are installed at the exact versions and wheel
+hashes recorded in the release lock. The worker alone installs Torch 2.10.0
+from a CPU-only channel and verifies CUDA is absent, but that Torch wheel is
+version-pinned rather than release-manifest/hash-pinned. Each successful
+install writes a role/version/asset-hash receipt into `.venv`; switching roles
+requires a clean environment. The native path is therefore for local
+convenience, while production reproducibility is the role OCI image pinned by
+manifest digest. In prebuilt mode the runtime rejects `FLCHAIN_PYTHON`
+overrides, editable packages, stale package versions, and already-running
+daemons from a different runtime; custom interpreters remain available only in
+the explicit developer source mode. A bare
+`local_testnet.sh up` after node-only setup fails before starting anything and
+prints the required aggregator setup command.
 
-### Native Windows (PowerShell + Docker Desktop)
+When using WSL2, `http://127.0.0.1:8090/` is directly reachable from the
+Windows browser. A checkout under `/mnt/c/...` is acceptable for the prebuilt
+path; the WSL-filesystem recommendation applies only to developer source builds.
 
-The chain node runs in Docker Desktop; the experiment scripts run natively:
+### Native Windows (Docker Desktop)
+
+Native Windows uses an existing Docker installation for the node. The default
+PowerShell setup validates the same v0.4.0 manifest and pulls only the node
+image by its immutable SHA-256 digest; it does not create a virtualenv or pull
+the much larger worker image:
 
 ```powershell
-.\scripts\setup.ps1            # venv + deps + flchain_privacy wheel (or: setup.ps1 doctor)
-docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml up -d node
-python scripts\run_experiment.py --rounds 5 --allow-dev-keys
-python scripts\dashboard.py    # → http://127.0.0.1:8090/
+$env:FLCHAIN_VERSION = "v0.4.0"
+.\scripts\setup.ps1
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml up -d --no-build node
+
+# Optional native Python convenience roles use verified release assets.
+# Choose one role for a given .venv; worker is the all-in-one superset.
+$env:FLCHAIN_NATIVE_PYTHON_CONVENIENCE = "1"
+.\scripts\setup.ps1 --role aggregator   # no PyTorch
+# Or, instead: .\scripts\setup.ps1 --role worker  # CPU-only Torch 2.10.0
 ```
 
-`setup.ps1` resolves the `flchain_privacy` wheel in order: a matching wheel in
-`dist\`, a local maturin build (if a Rust toolchain is installed), or the
-latest GitHub release — release wheels for Linux/macOS/Windows are built by
-`.github/workflows/wheels.yml` on every version tag.
+`setup.ps1` does not install Docker. If Docker is not already present, use the
+WSL2 node-binary path above. It supports Windows PowerShell 5.1 and PowerShell
+7, enforces TLS 1.2 with bounded downloads, and never silently uses a local
+wheel, compiler, or mutable release.
 
-Developer one-liners:
+### Developer Source Build (Explicit Opt-In)
+
+Only protocol and image developers should compile locally. This path can create
+many gigabytes of Rust/Substrate output:
 
 ```bash
-cd fl && uv run pytest                                    # Python tests
-maturin build -m privacy/python/Cargo.toml --release     # PyO3 bindings
-cargo check --workspace                                   # Rust crates
-FLCHAIN_SKIP_NODE_BUILD=1 scripts/local_testnet.sh smoke  # reuse built node
+export FLCHAIN_BUILD_FROM_SOURCE=1
+bash scripts/setup.sh --role worker   # installs toolchain and builds the wheel
+bash scripts/local_testnet.sh up      # builds the node into target/
+
+# Developer-only image build.
+docker compose --env-file docker/compose.env.example \
+  -f docker/docker-compose.yml \
+  -f docker/docker-compose.build.yml up -d --build
 ```
 
 ## Deployment
 
-For the first deployable version, use the host-based deployment scripts:
+For a local macOS, Linux, or WSL2 deployment, the host helper uses the verified
+v0.4.0 release by default:
 
 ```bash
-# Start the node + aggregator control plane
+# Full single-host test: install the worker superset once, then reuse it for
+# the aggregator and worker processes (no role switching in the same .venv).
+export FLCHAIN_VERSION=v0.4.0
+FLCHAIN_NATIVE_PYTHON_CONVENIENCE=1 bash scripts/setup.sh --role worker
 scripts/local_testnet.sh up
-
-# Reuse a prebuilt node binary when you only want to re-run the stack
-FLCHAIN_SKIP_NODE_BUILD=1 scripts/local_testnet.sh up
 
 # Optionally deploy / inspect the task bootstrap on the live chain
 python3 scripts/deploy_task.py --rpc ws://127.0.0.1:9944 --task-id 0
@@ -356,9 +427,10 @@ scripts/local_testnet.sh logs node
 scripts/local_testnet.sh down
 ```
 
-`scripts/local_testnet.sh` also accepts `FLCHAIN_NODE_BIN=/abs/path/to/flchain-node`
-if you want to launch a non-default node binary. `FLCHAIN_SKIP_NODE_BUILD=1`
-then tells the script to trust that binary instead of rebuilding `flchain-node`.
+`scripts/local_testnet.sh` also accepts
+`FLCHAIN_NODE_BIN=/abs/path/to/flchain-node` as an explicit, user-trusted binary
+override. Without that override it downloads and verifies the fixed release; it
+does not fall back to a compiler.
 `scripts/run_worker.sh` and `scripts/deploy_task.py` now default to
 `CHAIN_AUTO_SEAL=0`, which means they wait for the dev node's DPoS-authored
 blocks; export `CHAIN_AUTO_SEAL=1` only if you want to force legacy
@@ -367,8 +439,9 @@ blocks; export `CHAIN_AUTO_SEAL=1` only if you want to force legacy
 The single-node Docker Compose path is also validated in this environment:
 
 ```bash
-# Build and start the hardened single-node stack
-docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml up -d --build
+# Pull and start the hardened single-node stack from v0.4.0 images.
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml pull node aggregator worker
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml up -d --no-build
 
 # Inspect service health / logs
 docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml ps
@@ -393,11 +466,9 @@ for the local-only defaults and production checklist.
 # Example override file
 cp docker/compose.env.example docker/compose.env
 
-# Then launch with your private env file
-DEBIAN_MIRROR=https://mirrors.aliyun.com/debian \
-DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security \
-PYTORCH_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu \
-docker compose --env-file docker/compose.env -f docker/docker-compose.yml up -d --build
+# Then pull and launch with your private env file.
+docker compose --env-file docker/compose.env -f docker/docker-compose.yml pull
+docker compose --env-file docker/compose.env -f docker/docker-compose.yml up -d --no-build
 ```
 
 ### Low-Memory Multi-Node Validation
@@ -441,10 +512,12 @@ You can also start the monitoring stack on top of the same deployment:
 
 ```bash
 # Start monitor exporter + Prometheus + Grafana
-docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml --profile monitoring up -d monitor prometheus grafana
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml --profile monitoring pull monitor prometheus grafana
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml --profile monitoring up -d --no-build monitor prometheus grafana
 
 # Multi-worker + monitoring together
-docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml --profile multiworker --profile monitoring up -d --build
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml --profile multiworker --profile monitoring pull
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml --profile multiworker --profile monitoring up -d --no-build
 ```
 
 With the monitoring profile enabled, the default local endpoints are:
@@ -453,10 +526,13 @@ With the monitoring profile enabled, the default local endpoints are:
 - Grafana: `http://127.0.0.1:3000`
 - monitor exporter: `http://127.0.0.1:9108/metrics`
 
-The first `node` image build is intentionally heavy because it compiles the full
-Substrate runtime in release mode; subsequent Compose runs reuse Docker layer
-cache and are much faster. This remains a hardened single-node dev deployment,
-not a full production validator topology, but it now adds restart policies,
+The standalone node binary is in the tens-of-megabytes class. Its container also
+includes a minimal operating-system layer, but a node-only operator can pull
+only `flchain-node:v0.4.0` and avoid the worker image entirely. The worker image
+is substantially larger because it carries PyTorch and the machine-learning
+runtime; its final runtime layer still contains no Rust toolchain, Cargo cache,
+or `target/` build tree. This remains a hardened single-node dev deployment,
+not a full production validator topology, but it adds restart policies,
 graceful stop windows, PID limits, read-only Python root filesystems, and a
 worker health probe on top of the earlier non-root and localhost-bind changes.
 

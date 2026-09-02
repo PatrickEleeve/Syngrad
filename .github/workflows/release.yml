@@ -1,40 +1,103 @@
 name: Release
 
+# This workflow is the sole owner of versioned GitHub Releases and GHCR image
+# tags. Reusable wheel/image workflows may only return artifacts to this run.
 on:
   push:
     tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  verify-changelog:
-    name: Verify CHANGELOG
+  verify-release-inputs:
+    name: Verify release inputs
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - name: Check CHANGELOG entry exists for tag
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Require an exact stable semantic tag on main
+        shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME}"
-          grep -q "^## \[${VERSION}\]" CHANGELOG.md || \
-            (echo "ERROR: CHANGELOG.md is missing a section for ${VERSION}" && exit 1)
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo "release tag must be an exact stable semantic version such as v0.4.0" >&2
+            exit 1
+          }
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "GITHUB_SHA must be a full lowercase commit SHA" >&2
+            exit 1
+          }
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "release commit must be reachable from origin/main" >&2
+            exit 1
+          }
+
+      - name: Check CHANGELOG entry exists for tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -Fqx "## [$GITHUB_REF_NAME]" CHANGELOG.md || \
+            grep -Eq "^## \[$GITHUB_REF_NAME\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md || {
+              echo "CHANGELOG.md is missing a section for $GITHUB_REF_NAME" >&2
+              exit 1
+            }
+
+      - name: Require a publicly visible canonical repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_REPOSITORY,,}" == "patrickeleeve/flchain" ]] || {
+            echo "releases may only be published by patrickeleeve/FLChain" >&2
+            exit 1
+          }
+          visibility="$(gh api "repos/$GITHUB_REPOSITORY" --jq '.visibility')"
+          [[ "$visibility" == "public" ]] || {
+            echo "GitHub repository visibility must be public before release" >&2
+            exit 1
+          }
+
+      - name: Validate protocol and distribution contracts
+        run: |
+          set -euo pipefail
+          python3 scripts/check_protocol_manifest.py --check
+          python3 scripts/update_docs_from_manifest.py --check
+          python3 scripts/check_prod_spec.py chain/specs/production-genesis-patch.json
+          python3 scripts/check_distribution.py check-composes --root . \
+            --expected-release "$GITHUB_REF_NAME"
+          python3 scripts/check_distribution.py self-test
 
   rust-tests:
     name: Rust tests (release gate)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    needs: verify-changelog
-
+    timeout-minutes: 60
+    needs: verify-release-inputs
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install system dependencies
         run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Cache Cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry/index
@@ -43,177 +106,695 @@ jobs:
           key: cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-registry-
 
-      - name: cargo test
-        run: cargo test --workspace
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace -- -D warnings
+        env:
+          SKIP_WASM_BUILD: "1"
+
+      - name: Test workspace
+        run: cargo test --locked --workspace
+        env:
+          SKIP_WASM_BUILD: "1"
+
+      - name: Require a clean checkout after Rust gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          state="$(git status --porcelain --untracked-files=all)"
+          if [[ -n "$state" ]]; then
+            printf '%s\n' "$state" >&2
+            echo "release Rust gates unexpectedly changed the checkout" >&2
+            exit 1
+          fi
 
   python-tests:
     name: Python tests (release gate)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: verify-changelog
+    timeout-minutes: 15
+    needs: verify-release-inputs
     defaults:
       run:
         working-directory: fl
-
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
           cache: pip
+          cache-dependency-path: fl/pyproject.toml
       - run: pip install -e ".[dev]"
-      - name: Validate checked-in production genesis policy
-        run: python ../scripts/check_prod_spec.py ../chain/specs/production-genesis-patch.json
-
-      - name: Validate protocol manifest (FL-001)
-        run: python3 ../scripts/check_protocol_manifest.py --check
-
-      - name: Validate docs current-implementation blocks (FL-001)
-        run: python3 ../scripts/update_docs_from_manifest.py --check
-      - run: |
+      - name: Test Python components
+        run: |
           python -m pytest tests/ -v \
             --ignore=tests/test_e2e.py \
             --ignore=tests/test_ipfs_client.py
 
   phase4-ops:
-    name: Phase 4 ops (release gate)
+    name: Phase 4 operations (release gate)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: verify-changelog
+    timeout-minutes: 15
+    needs: verify-release-inputs
     defaults:
       run:
         working-directory: fl
-
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
           cache: pip
+          cache-dependency-path: fl/pyproject.toml
       - run: pip install -e ".[dev]"
       - run: python3 ../scripts/phase4_chaos.py
       - run: python3 ../scripts/long_run_convergence.py --rounds 1000
 
-  build-node-binary:
-    name: Build release binary (${{ matrix.target }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+  build-node-binaries:
+    name: Node binary (${{ matrix.platform }})
     needs: [rust-tests, python-tests, phase4-ops]
-
-    # Debug symbols are the dominant disk consumer for the Substrate build
-    # (wasmtime/cranelift); dropping them + incremental keeps the hosted
-    # runner from exhausting disk (matches ci.yml).
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
     env:
       CARGO_PROFILE_RELEASE_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-      # aarch64 cross toolchain wiring (no-op for the native x86_64 leg): the
-      # cargo linker plus the `cc`/`librocksdb-sys` C/C++ cross compilers and
-      # the pkg-config cross allowance.
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-      CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
-      PKG_CONFIG_ALLOW_CROSS: "1"
-
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            arch_suffix: linux-x86_64
-            cross: false
-          - target: aarch64-unknown-linux-gnu
-            arch_suffix: linux-aarch64
-            cross: true
+          - platform: linux-gnu-glibc2.35-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            glibc_baseline: "2.35"
+            emit_spec: true
+          - platform: linux-gnu-glibc2.39-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            glibc_baseline: "2.39"
+            emit_spec: false
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            emit_spec: false
+          - platform: macos-aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            emit_spec: false
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Free disk space
+      - name: Free Linux runner disk space
+        if: runner.os == 'Linux'
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
           df -h /
 
-      - name: Install system dependencies
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
 
-      - name: Install aarch64 cross toolchain
-        if: matrix.cross
-        run: sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+      - name: Verify the advertised GNU libc baseline
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          EXPECTED_GLIBC: ${{ matrix.glibc_baseline }}
+        run: |
+          set -euo pipefail
+          detected="$(LC_ALL=C getconf GNU_LIBC_VERSION)"
+          [[ "$detected" == "glibc $EXPECTED_GLIBC" ]] || {
+            echo "runner libc $detected does not match advertised glibc $EXPECTED_GLIBC" >&2
+            exit 1
+          }
 
-      - name: Add rustup target
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+
+      - name: Add Rust target
         run: rustup target add ${{ matrix.target }}
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Cache Cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-registry-
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Build release binary
-        run: cargo build -p flchain-node --release --target ${{ matrix.target }}
+      - name: Build release node
+        run: cargo build --locked -p flchain-node --release --target ${{ matrix.target }}
 
-      - name: Stage binary
+      - name: Require a clean checkout after node build
+        shell: bash
         run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/flchain-node \
-            dist/flchain-node-${{ matrix.arch_suffix }}
+          set -euo pipefail
+          state="$(git status --porcelain --untracked-files=all)"
+          if [[ -n "$state" ]]; then
+            printf '%s\n' "$state" >&2
+            echo "node build unexpectedly changed the checkout" >&2
+            exit 1
+          fi
 
-      - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+      - name: Stage node binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/flchain-node" \
+            "dist/flchain-node-${{ matrix.platform }}"
+
+      - name: Generate the one canonical public-testnet raw spec
+        if: matrix.emit_spec
+        shell: bash
+        env:
+          FLCHAIN_TESTNET_SUDO_ACCOUNT_ID: ${{ vars.FLCHAIN_RELEASE_TESTNET_SUDO_ACCOUNT_ID }}
+          FLCHAIN_TESTNET_VALIDATORS_JSON: ${{ vars.FLCHAIN_RELEASE_TESTNET_VALIDATORS_JSON }}
+          FLCHAIN_BOOTNODES: ${{ vars.FLCHAIN_RELEASE_BOOTNODES }}
+          FLCHAIN_TELEMETRY_URL: ${{ vars.FLCHAIN_RELEASE_TELEMETRY_URL }}
+          FLCHAIN_TELEMETRY_VERBOSITY: ${{ vars.FLCHAIN_RELEASE_TELEMETRY_VERBOSITY }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          key_pattern = re.compile(r"0x[0-9A-Fa-f]{64}")
+          sudo = os.environ.get("FLCHAIN_TESTNET_SUDO_ACCOUNT_ID", "")
+          if key_pattern.fullmatch(sudo) is None:
+              raise SystemExit(
+                  "FLCHAIN_RELEASE_TESTNET_SUDO_ACCOUNT_ID must be one public 32-byte hex value"
+              )
+          try:
+              validators = json.loads(os.environ.get("FLCHAIN_TESTNET_VALIDATORS_JSON", ""))
+          except json.JSONDecodeError as exc:
+              raise SystemExit(
+                  "FLCHAIN_RELEASE_TESTNET_VALIDATORS_JSON must be valid JSON"
+              ) from exc
+          fields = {"account_id", "aura_public_key", "grandpa_public_key"}
+          if not isinstance(validators, list) or not validators:
+              raise SystemExit(
+                  "FLCHAIN_RELEASE_TESTNET_VALIDATORS_JSON must be a non-empty array"
+              )
+          seen = {field: set() for field in fields}
+          for index, validator in enumerate(validators):
+              if not isinstance(validator, dict) or set(validator) != fields:
+                  raise SystemExit(
+                      f"validator {index} must contain exactly account_id, "
+                      "aura_public_key, and grandpa_public_key"
+                  )
+              for field in fields:
+                  value = validator[field]
+                  if not isinstance(value, str) or key_pattern.fullmatch(value) is None:
+                      raise SystemExit(f"validator {index} {field} is not a public 32-byte hex value")
+                  normalized = value.lower()
+                  if normalized in seen[field]:
+                      raise SystemExit(f"validator {index} repeats {field}")
+                  seen[field].add(normalized)
+          if sudo.lower() in seen["account_id"]:
+              raise SystemExit("sudo account must not also be a validator account")
+          PY
+          spec="dist/flchain-public-testnet-raw-${GITHUB_REF_NAME}.json"
+          "dist/flchain-node-${{ matrix.platform }}" build-spec --chain testnet --raw > "$spec"
+          python3 scripts/check_prod_spec.py "$spec"
+
+      - name: Upload node assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: flchain-node-${{ github.ref_name }}-${{ matrix.arch_suffix }}
-          path: dist/flchain-node-${{ matrix.arch_suffix }}
+          name: release-asset-node-${{ matrix.platform }}
+          path: dist/*
           if-no-files-found: error
+          retention-days: 7
+
+  build-wheels:
+    name: Build privacy wheels
+    needs: [rust-tests, python-tests, phase4-ops]
+    uses: ./.github/workflows/wheels.yml
+    with:
+      artifact_prefix: release-asset-wheel
+
+  build-fl-wheel:
+    name: Build pure-Python flchain-fl wheel
+    needs: [rust-tests, python-tests, phase4-ops]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Build version-synchronized universal wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_version="${GITHUB_REF_NAME#v}"
+          configured_version="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          value = tomllib.loads(Path("fl/pyproject.toml").read_text(encoding="utf-8"))
+          print(value["project"]["version"])
+          PY
+          )"
+          [[ "$configured_version" == "$package_version" ]] || {
+            echo "flchain-fl package version $configured_version does not match $GITHUB_REF_NAME" >&2
+            exit 1
+          }
+          python -m pip wheel --no-deps --no-cache-dir --wheel-dir dist ./fl
+          wheel="dist/flchain_fl-${package_version}-py3-none-any.whl"
+          [[ -f "$wheel" ]] || {
+            echo "expected universal wheel was not built: $wheel" >&2
+            exit 1
+          }
+          [[ "$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l | tr -d ' ')" == 1 ]] || {
+            echo "pure-Python build emitted an unexpected wheel set" >&2
+            exit 1
+          }
+          python3 scripts/check_distribution.py verify-fl-wheel \
+            --wheel "$wheel" \
+            --release-version "$GITHUB_REF_NAME"
+          native_lock="dist/flchain-native-python-lock-${GITHUB_REF_NAME}.toml"
+          cp fl/uv.lock "$native_lock"
+          python3 scripts/check_distribution.py verify-python-lock \
+            --lock "$native_lock" \
+            --release-version "$GITHUB_REF_NAME"
+
+      - name: Require a clean checkout after Python package build
+        shell: bash
+        run: |
+          set -euo pipefail
+          state="$(git status --porcelain --untracked-files=all)"
+          if [[ -n "$state" ]]; then
+            printf '%s\n' "$state" >&2
+            echo "Python package build unexpectedly changed the checkout" >&2
+            exit 1
+          fi
+
+      - name: Upload pure-Python package asset
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-asset-fl-wheel
+          path: |
+            dist/flchain_fl-*-py3-none-any.whl
+            dist/flchain-native-python-lock-v*.toml
+          if-no-files-found: error
+          retention-days: 7
+
+  build-images:
+    name: Build and publish OCI images
+    # Push untagged content-addressed manifests only after every downloadable
+    # binary and wheel has succeeded. Final tags belong to create-release.
+    needs: [build-node-binaries, build-wheels, build-fl-wheel]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/images.yml
+    with:
+      release_version: ${{ github.ref_name }}
+    secrets: inherit
 
   create-release:
-    name: Create GitHub Release
+    name: Create verified GitHub Release
     runs-on: ubuntu-latest
-    needs: build-node-binary
+    timeout-minutes: 60
+    needs: [build-node-binaries, build-wheels, build-fl-wheel, build-images]
     permissions:
       contents: write
-
+      packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download all downloadable assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-asset-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Download OCI digest metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-oci-*
+          path: oci
+          merge-multiple: true
+
+      - name: Build and verify release manifest
+        run: |
+          set -euo pipefail
+          python3 scripts/check_distribution.py build-manifest \
+            --release-version "$GITHUB_REF_NAME" \
+            --git-sha "$GITHUB_SHA" \
+            --capabilities protocol/current-capabilities.json \
+            --assets-dir artifacts \
+            --oci-dir oci \
+            --output release-manifest.json
+          python3 scripts/check_distribution.py verify-manifest \
+            --manifest release-manifest.json \
+            --capabilities protocol/current-capabilities.json \
+            --assets-dir artifacts \
+            --expected-release "$GITHUB_REF_NAME" \
+            --expected-git-sha "$GITHUB_SHA"
+          cp release-manifest.json artifacts/release-manifest.json
+
+      - name: Generate and verify SHA-256 checksums
+        working-directory: artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
+            | sort -z \
+            | xargs -0 sha256sum > SHA256SUMS
+          sha256sum --check SHA256SUMS
 
       - name: Extract release notes from CHANGELOG
         id: notes
+        shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME}"
-          NOTES=$(awk -v v="$VERSION" '
-            index($0, "## [" v "]") == 1 { in_s = 1 }
-            in_s {
-              if ($0 ~ /^## \[/ && index($0, "## [" v "]") != 1) exit
+          set -euo pipefail
+          awk -v version="$GITHUB_REF_NAME" '
+            index($0, "## [" version "]") == 1 { in_section = 1 }
+            in_section {
+              if ($0 ~ /^## \[/ && index($0, "## [" version "]") != 1) exit
               print
-            }' CHANGELOG.md)
-          echo "RELEASE_NOTES<<EOF" >> "$GITHUB_OUTPUT"
-          echo "$NOTES" >> "$GITHUB_OUTPUT"
-          echo "EOF" >> "$GITHUB_OUTPUT"
+            }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
 
-      - name: Download all binaries
-        uses: actions/download-artifact@v4
-        with:
-          pattern: flchain-node-${{ github.ref_name }}-*
-          path: artifacts/
-          merge-multiple: true
-
-      - name: Generate SHA-256 checksums
+      - name: Prepare OCI promotion inventory
+        shell: bash
         run: |
-          cd artifacts
-          sha256sum flchain-node-* > SHA256SUMS
-          cat SHA256SUMS
+          set -euo pipefail
+          python3 - <<'PY' > oci-promotions.tsv
+          import json
 
-      - name: Create release
-        uses: softprops/action-gh-release@v2
+          with open("release-manifest.json", encoding="utf-8") as handle:
+              manifest = json.load(handle)
+          for image in manifest["oci_images"]:
+              print(f"{image['repository']}\t{image['digest']}")
+          PY
+          [[ "$(wc -l < oci-promotions.tsv | tr -d ' ')" == 4 ]]
+
+      - name: Refuse any pre-existing GitHub Release
+        id: release_preflight
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY" --silent
+          endpoint="repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME"
+          set +e
+          gh api "$endpoint" > existing-release.json 2> existing-release.err
+          status=$?
+          set -e
+          if [[ "$status" == 0 ]]; then
+            state="$(python3 - <<'PY'
+          import json
+
+          value = json.load(open("existing-release.json", encoding="utf-8"))
+          state = "draft" if value.get("draft") else "published"
+          immutable = "immutable" if value.get("immutable") else "mutable"
+          print(f"{state}, {immutable}")
+          PY
+            )"
+            echo "refusing to reuse existing $state GitHub Release" >&2
+            echo "delete a stale draft manually or choose a new tag" >&2
+            exit 1
+          fi
+          if ! grep -Fq "HTTP 404" existing-release.err; then
+            cat existing-release.err >&2
+            echo "could not prove that the release tag is unused" >&2
+            exit 1
+          fi
+          echo "clear=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create complete draft GitHub Release
+        id: create_draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Record the attempt before the API call so a partially created
+          # draft is still cleaned up if an asset upload fails.
+          echo "attempted=true" >> "$GITHUB_OUTPUT"
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --draft \
+            --latest=false \
+            --notes-file release-notes.md \
+            --title "FLChain $GITHUB_REF_NAME" \
+            --verify-tag
+
+      - name: Download and verify every draft Release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" \
+            --json assets,isDraft,tagName > draft-release.json
+          mkdir uploaded
+          gh release download "$GITHUB_REF_NAME" --dir uploaded --pattern '*' --clobber
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          def digest(path: Path) -> str:
+              value = hashlib.sha256()
+              with path.open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      value.update(chunk)
+              return value.hexdigest()
+
+          release = json.loads(Path("draft-release.json").read_text(encoding="utf-8"))
+          if release.get("isDraft") is not True:
+              raise SystemExit("release must remain a draft during verification")
+          if release.get("tagName") != __import__("os").environ["GITHUB_REF_NAME"]:
+              raise SystemExit("draft Release tag mismatch")
+          local = {
+              path.name: path
+              for path in Path("artifacts").iterdir()
+              if path.is_file() and not path.is_symlink()
+          }
+          remote_names = [asset.get("name") for asset in release.get("assets", [])]
+          if len(remote_names) != len(set(remote_names)) or set(remote_names) != set(local):
+              raise SystemExit(
+                  f"draft asset inventory mismatch: local={sorted(local)}, "
+                  f"remote={sorted(remote_names)}"
+              )
+          downloaded = {
+              path.name: path
+              for path in Path("uploaded").iterdir()
+              if path.is_file() and not path.is_symlink()
+          }
+          if set(downloaded) != set(local):
+              raise SystemExit("downloaded draft asset inventory mismatch")
+          for name, local_path in local.items():
+              if digest(local_path) != digest(downloaded[name]):
+                  raise SystemExit(f"downloaded draft asset changed: {name}")
+          PY
+          (cd uploaded && sha256sum --check SHA256SUMS)
+
+      - name: Set up Docker Buildx for verified release promotion
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR for source and conflict verification
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
-          body: ${{ steps.notes.outputs.RELEASE_NOTES }}
-          files: |
-            artifacts/flchain-node-linux-x86_64
-            artifacts/flchain-node-linux-aarch64
-            artifacts/SHA256SUMS
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify digest sources and preflight every target tag
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          inspect_digest() {
+            docker buildx imagetools inspect "$1" \
+              | awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 1 }'
+          }
+
+          inspect_optional_tag() {
+            local reference="$1"
+            local output_file error_file status
+            output_file="$(mktemp)"
+            error_file="$(mktemp)"
+            if docker buildx imagetools inspect "$reference" >"$output_file" 2>"$error_file"; then
+              awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 2 }' \
+                "$output_file"
+              status=$?
+              rm -f "$output_file" "$error_file"
+              return "$status"
+            else
+              status=$?
+            fi
+            if grep -Eqi '(manifest unknown|not found)' "$error_file"; then
+              rm -f "$output_file" "$error_file"
+              return 1
+            fi
+            cat "$error_file" >&2
+            rm -f "$output_file" "$error_file"
+            return "$status"
+          }
+
+          while IFS=$'\t' read -r repository digest; do
+            source_digest="$(inspect_digest "$repository@$digest")"
+            [[ "$source_digest" == "$digest" ]] || {
+              echo "immutable image digest mismatch for $repository" >&2
+              exit 1
+            }
+            for tag in "sha-$GITHUB_SHA" "$GITHUB_REF_NAME"; do
+              if existing="$(inspect_optional_tag "$repository:$tag")"; then
+                [[ "$existing" == "$digest" ]] || {
+                  echo "refusing to overwrite conflicting tag $repository:$tag" >&2
+                  exit 1
+                }
+              else
+                status=$?
+                [[ "$status" == 1 ]] || exit "$status"
+              fi
+            done
+          done < oci-promotions.tsv
+
+      - name: Prove all four GHCR packages allow anonymous digest pulls
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io
+          anonymous_config="$RUNNER_TEMP/flchain-anonymous-docker"
+          mkdir -m 0700 "$anonymous_config"
+          while IFS=$'\t' read -r repository digest; do
+            reference="$repository@$digest"
+            DOCKER_CONFIG="$anonymous_config" docker pull --quiet \
+              --platform linux/amd64 "$reference"
+            docker image rm "$reference" >/dev/null
+          done < oci-promotions.tsv
+
+      - name: Log in to GHCR for final tag promotion
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create immutable-source SHA and semantic image tags
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          inspect_digest() {
+            docker buildx imagetools inspect "$1" \
+              | awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 1 }'
+          }
+
+          inspect_optional_tag() {
+            local reference="$1"
+            local output_file error_file status
+            output_file="$(mktemp)"
+            error_file="$(mktemp)"
+            if docker buildx imagetools inspect "$reference" >"$output_file" 2>"$error_file"; then
+              awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 2 }' \
+                "$output_file"
+              status=$?
+              rm -f "$output_file" "$error_file"
+              return "$status"
+            else
+              status=$?
+            fi
+            if grep -Eqi '(manifest unknown|not found)' "$error_file"; then
+              rm -f "$output_file" "$error_file"
+              return 1
+            fi
+            cat "$error_file" >&2
+            rm -f "$output_file" "$error_file"
+            return "$status"
+          }
+
+          ensure_tag() {
+            local repository="$1" digest="$2" tag="$3" current status
+            if current="$(inspect_optional_tag "$repository:$tag")"; then
+              [[ "$current" == "$digest" ]] || {
+                echo "tag changed after preflight: $repository:$tag" >&2
+                exit 1
+              }
+              return
+            else
+              status=$?
+              [[ "$status" == 1 ]] || exit "$status"
+            fi
+            docker buildx imagetools create \
+              --tag "$repository:$tag" \
+              "$repository@$digest"
+          }
+
+          # Finish every commit-addressed tag before exposing any semantic tag.
+          while IFS=$'\t' read -r repository digest; do
+            ensure_tag "$repository" "$digest" "sha-$GITHUB_SHA"
+          done < oci-promotions.tsv
+          while IFS=$'\t' read -r repository digest; do
+            ensure_tag "$repository" "$digest" "$GITHUB_REF_NAME"
+          done < oci-promotions.tsv
+
+          while IFS=$'\t' read -r repository digest; do
+            for tag in "sha-$GITHUB_SHA" "$GITHUB_REF_NAME"; do
+              promoted="$(inspect_digest "$repository:$tag")"
+              [[ "$promoted" == "$digest" ]] || {
+                echo "image promotion verification failed for $repository:$tag" >&2
+                exit 1
+              }
+            done
+          done < oci-promotions.tsv
+
+      - name: Prove promoted semantic tags remain anonymously visible
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io
+          anonymous_config="$RUNNER_TEMP/flchain-anonymous-promoted"
+          mkdir -m 0700 "$anonymous_config"
+          while IFS=$'\t' read -r repository digest; do
+            promoted="$(
+              DOCKER_CONFIG="$anonymous_config" docker buildx imagetools inspect \
+                "$repository:$GITHUB_REF_NAME" \
+                | awk '$1 == "Digest:" { print $2; found = 1; exit } END { if (!found) exit 1 }'
+            )"
+            [[ "$promoted" == "$digest" ]] || {
+              echo "anonymous semantic tag verification failed for $repository" >&2
+              exit 1
+            }
+          done < oci-promotions.tsv
+
+      - name: Publish the fully verified draft as the final operation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest=false
+
+      - name: Remove an incomplete draft after failure
+        if: ${{ failure() && steps.create_draft.outputs.attempted == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          state="$(
+            gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null \
+              || true
+          )"
+          if [[ "$state" == "true" ]]; then
+            gh release delete "$GITHUB_REF_NAME" --yes
+            echo "removed incomplete draft Release; the Git tag was preserved"
+          elif [[ "$state" == "false" ]]; then
+            echo "release is already published; cleanup will not mutate it" >&2
+          fi

@@ -72,53 +72,52 @@ fn session_keys(seed: &str) -> serde_json::Value {
 
 /// Build an `AccountId` from an operator-supplied seed URI or mnemonic.
 /// `Pair::from_string` accepts both a mnemonic phrase and a `//dev`-style
-/// SURI. Used ONLY for the public testnet, where the deployer supplies real
-/// secrets via `FLCHAIN_TESTNET_SUDO_SEED` / `FLCHAIN_TESTNET_VALIDATOR_SEEDS`;
-/// dev/local specs keep using `account_id_from_seed` (well-known `//Alice`
-/// etc.).
+/// SURI. Used only by the trusted-offline compatibility path, where the
+/// deployer supplies real secrets via `FLCHAIN_TESTNET_SUDO_SEED` /
+/// `FLCHAIN_TESTNET_VALIDATOR_SEEDS`; release CI consumes public identities,
+/// while dev/local specs keep using `account_id_from_seed` (well-known
+/// `//Alice`, etc.).
 fn account_id_from_uri(uri: &str) -> Result<flchain_runtime::AccountId, String> {
     let pair = sr25519::Pair::from_string(uri, None)
-        .map_err(|err| format!("invalid testnet seed URI {uri:?}: {err}"))?;
+        .map_err(|_| "invalid testnet seed URI (secret value redacted)".to_string())?;
     Ok(AccountPublic::from(MultiSigner::from(pair.public())).into_account())
 }
 
-/// Session-keys genesis triple for one operator validator SURI, mirroring
-/// `session_keys` but deriving from the raw SURI (not a `//`-prefixed dev
-/// name). The same SURI seeds both the Aura (sr25519) and GRANDPA (ed25519)
-/// keys, matching how the dev template derives them; production deployments
-/// typically rotate these to two distinct secrets per validator node.
-fn session_keys_from_uri(uri: &str) -> Result<serde_json::Value, String> {
+#[derive(Clone, Debug)]
+struct PublicTestnetValidator {
+    account_id: flchain_runtime::AccountId,
+    aura_public_key: sr25519::Public,
+    grandpa_public_key: ed25519::Public,
+}
+
+enum PublicTestnetAuthorities {
+    /// Preferred release/CI path: genesis consumes public identities only.
+    Public {
+        sudo_account_id: flchain_runtime::AccountId,
+        validators: Vec<PublicTestnetValidator>,
+    },
+    /// Backward-compatible, trusted offline path. Never use this in release CI.
+    LegacySeeds {
+        sudo_seed: String,
+        validator_seeds: Vec<String>,
+    },
+}
+
+/// Derive one legacy validator identity from an operator SURI. The public-key
+/// release path bypasses this helper and supplies distinct public keys.
+fn validator_from_uri(uri: &str) -> Result<PublicTestnetValidator, String> {
     let account = account_id_from_uri(uri)?;
     let aura = sr25519::Pair::from_string(uri, None)
-        .map_err(|err| format!("invalid testnet Aura seed URI {uri:?}: {err}"))?
+        .map_err(|_| "invalid testnet Aura seed URI (secret value redacted)".to_string())?
         .public();
     let grandpa = ed25519::Pair::from_string(uri, None)
-        .map_err(|err| format!("invalid testnet GRANDPA seed URI {uri:?}: {err}"))?
+        .map_err(|_| "invalid testnet GRANDPA seed URI (secret value redacted)".to_string())?
         .public();
-    Ok(serde_json::json!([
-        account,
-        account_id_from_uri(uri)?,
-        {
-            "aura": aura,
-            "grandpa": grandpa,
-        }
-    ]))
-}
-
-fn endowed_account_uri(uri: &str, balance: u128) -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!([account_id_from_uri(uri)?, balance]))
-}
-
-fn dpos_candidate_uri(
-    uri: &str,
-    stake: u128,
-    reputation: u32,
-) -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!({
-        "delegate_id": account_id_from_uri(uri)?,
-        "stake": stake,
-        "reputation": reputation,
-    }))
+    Ok(PublicTestnetValidator {
+        account_id: account,
+        aura_public_key: aura,
+        grandpa_public_key: grandpa,
+    })
 }
 
 /// Well-known development seed NAMES that MUST NOT seed a `ChainType::Live`
@@ -179,6 +178,17 @@ fn is_dev_seed_uri(uri: &str) -> bool {
     }
     let prefix = normalized_mnemonic_prefix(uri);
     WELL_KNOWN_BIP39.contains(&prefix.as_str())
+}
+
+/// Reject a missing or publicly reproducible Live-chain seed without ever
+/// echoing the supplied SURI/mnemonic into an error that may reach CI logs.
+fn require_private_live_seed(uri: &str, context: &str) -> Result<(), String> {
+    if uri.trim().is_empty() || is_dev_seed_uri(uri) {
+        return Err(format!(
+            "{context} must be a private operator key; well-known dev seeds and published BIP39 fixtures are forbidden (secret value redacted)"
+        ));
+    }
+    Ok(())
 }
 
 pub fn development_config() -> Result<ChainSpec, String> {
@@ -347,16 +357,194 @@ fn public_testnet_telemetry() -> Result<Option<TelemetryEndpoints>, String> {
     Ok(Some(endpoints))
 }
 
-/// Operator-supplied public-testnet keys, via `FLCHAIN_TESTNET_SUDO_SEED` (one
-/// SURI/mnemonic) and `FLCHAIN_TESTNET_VALIDATOR_SEEDS` (comma-separated
-/// SURI/mnemonics).
+const PUBLIC_TESTNET_SUDO_ACCOUNT_ENV: &str = "FLCHAIN_TESTNET_SUDO_ACCOUNT_ID";
+const PUBLIC_TESTNET_VALIDATORS_ENV: &str = "FLCHAIN_TESTNET_VALIDATORS_JSON";
+
+fn decode_public_hex_32(value: &str, context: &str) -> Result<[u8; 32], String> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 66 || &bytes[..2] != b"0x" {
+        return Err(format!(
+            "{context} must be exactly 0x followed by 64 hexadecimal characters (input not echoed)"
+        ));
+    }
+
+    fn nibble(value: u8) -> Option<u8> {
+        match value {
+            b'0'..=b'9' => Some(value - b'0'),
+            b'a'..=b'f' => Some(value - b'a' + 10),
+            b'A'..=b'F' => Some(value - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let mut decoded = [0u8; 32];
+    for (index, output) in decoded.iter_mut().enumerate() {
+        let offset = 2 + index * 2;
+        let high = nibble(bytes[offset]).ok_or_else(|| {
+            format!("{context} contains a non-hexadecimal character (input not echoed)")
+        })?;
+        let low = nibble(bytes[offset + 1]).ok_or_else(|| {
+            format!("{context} contains a non-hexadecimal character (input not echoed)")
+        })?;
+        *output = high << 4 | low;
+    }
+    if decoded == [0u8; 32] {
+        return Err(format!(
+            "{context} must not be the all-zero identity (input not echoed)"
+        ));
+    }
+    Ok(decoded)
+}
+
+fn parse_public_testnet_validators(document: &str) -> Result<Vec<PublicTestnetValidator>, String> {
+    let value: serde_json::Value = serde_json::from_str(document).map_err(|_| {
+        format!("{PUBLIC_TESTNET_VALIDATORS_ENV} must be valid JSON (input not echoed)")
+    })?;
+    let entries = value.as_array().ok_or_else(|| {
+        format!("{PUBLIC_TESTNET_VALIDATORS_ENV} must be a JSON array (input not echoed)")
+    })?;
+    if entries.is_empty() {
+        return Err(format!(
+            "{PUBLIC_TESTNET_VALIDATORS_ENV} must contain at least one validator"
+        ));
+    }
+
+    const FIELDS: [&str; 3] = ["account_id", "aura_public_key", "grandpa_public_key"];
+    let mut validators = Vec::with_capacity(entries.len());
+    let mut accounts = std::collections::BTreeMap::<[u8; 32], usize>::new();
+    let mut aura_keys = std::collections::BTreeMap::<[u8; 32], usize>::new();
+    let mut grandpa_keys = std::collections::BTreeMap::<[u8; 32], usize>::new();
+
+    for (index, entry) in entries.iter().enumerate() {
+        let object = entry.as_object().ok_or_else(|| {
+            format!(
+                "{PUBLIC_TESTNET_VALIDATORS_ENV} entry {index} must be an object (input not echoed)"
+            )
+        })?;
+        if object.len() != FIELDS.len() || FIELDS.iter().any(|field| !object.contains_key(*field)) {
+            return Err(format!(
+                "{PUBLIC_TESTNET_VALIDATORS_ENV} entry {index} must contain exactly account_id, aura_public_key, and grandpa_public_key (input not echoed)"
+            ));
+        }
+
+        let read_key = |field: &str| -> Result<[u8; 32], String> {
+            let context = format!("{PUBLIC_TESTNET_VALIDATORS_ENV} entry {index} field {field}");
+            let encoded = object
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("{context} must be a string (input not echoed)"))?;
+            decode_public_hex_32(encoded, &context)
+        };
+        let account_id = read_key("account_id")?;
+        let aura_public_key = read_key("aura_public_key")?;
+        let grandpa_public_key = read_key("grandpa_public_key")?;
+
+        if let Some(first_index) = accounts.insert(account_id, index) {
+            return Err(format!(
+                "{PUBLIC_TESTNET_VALIDATORS_ENV} entries {first_index} and {index} contain the same account_id"
+            ));
+        }
+        if let Some(first_index) = aura_keys.insert(aura_public_key, index) {
+            return Err(format!(
+                "{PUBLIC_TESTNET_VALIDATORS_ENV} entries {first_index} and {index} contain the same aura_public_key"
+            ));
+        }
+        if let Some(first_index) = grandpa_keys.insert(grandpa_public_key, index) {
+            return Err(format!(
+                "{PUBLIC_TESTNET_VALIDATORS_ENV} entries {first_index} and {index} contain the same grandpa_public_key"
+            ));
+        }
+
+        validators.push(PublicTestnetValidator {
+            account_id: account_id.into(),
+            aura_public_key: sr25519::Public::from_raw(aura_public_key),
+            grandpa_public_key: ed25519::Public::from_raw(grandpa_public_key),
+        });
+    }
+    Ok(validators)
+}
+
+fn reject_sudo_validator_overlap(
+    sudo_account_id: &flchain_runtime::AccountId,
+    validators: &[PublicTestnetValidator],
+) -> Result<(), String> {
+    for (index, validator) in validators.iter().enumerate() {
+        if &validator.account_id == sudo_account_id {
+            return Err(format!(
+                "sudo account must be role-separated from validator entry {index} account_id"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn optional_utf8_env(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{name} must be valid UTF-8 (input not echoed)"))
+        }
+    }
+}
+
+/// Preferred release/CI input: `FLCHAIN_TESTNET_SUDO_ACCOUNT_ID` is one strict
+/// 0x-prefixed 32-byte AccountId and `FLCHAIN_TESTNET_VALIDATORS_JSON` is an
+/// array of `{account_id,aura_public_key,grandpa_public_key}` public identities.
+/// No release job needs access to a SURI or mnemonic.
+///
+/// The legacy seed variables remain available only for trusted offline spec
+/// generation. Public and legacy inputs are never combined: a partial or mixed
+/// configuration fails closed.
+fn public_testnet_authorities() -> Result<PublicTestnetAuthorities, String> {
+    let public_sudo = optional_utf8_env(PUBLIC_TESTNET_SUDO_ACCOUNT_ENV)?;
+    let public_validators = optional_utf8_env(PUBLIC_TESTNET_VALIDATORS_ENV)?;
+    let legacy_sudo_present = std::env::var_os("FLCHAIN_TESTNET_SUDO_SEED").is_some();
+    let legacy_validators_present = std::env::var_os("FLCHAIN_TESTNET_VALIDATOR_SEEDS").is_some();
+
+    if public_sudo.is_some() || public_validators.is_some() {
+        if legacy_sudo_present || legacy_validators_present {
+            return Err(
+                "public testnet identity variables must not be combined with legacy seed variables"
+                    .to_string(),
+            );
+        }
+        let sudo = public_sudo.ok_or_else(|| {
+            format!(
+                "{PUBLIC_TESTNET_SUDO_ACCOUNT_ENV} is required when {PUBLIC_TESTNET_VALIDATORS_ENV} is set"
+            )
+        })?;
+        let validator_document = public_validators.ok_or_else(|| {
+            format!(
+                "{PUBLIC_TESTNET_VALIDATORS_ENV} is required when {PUBLIC_TESTNET_SUDO_ACCOUNT_ENV} is set"
+            )
+        })?;
+        let sudo_account_id = decode_public_hex_32(&sudo, PUBLIC_TESTNET_SUDO_ACCOUNT_ENV)?.into();
+        let validators = parse_public_testnet_validators(&validator_document)?;
+        reject_sudo_validator_overlap(&sudo_account_id, &validators)?;
+        return Ok(PublicTestnetAuthorities::Public {
+            sudo_account_id,
+            validators,
+        });
+    }
+
+    let (sudo_seed, validator_seeds) = legacy_public_testnet_authorities()?;
+    Ok(PublicTestnetAuthorities::LegacySeeds {
+        sudo_seed,
+        validator_seeds,
+    })
+}
+
+/// Backward-compatible operator-supplied public-testnet keys, via
+/// `FLCHAIN_TESTNET_SUDO_SEED` (one SURI/mnemonic) and
+/// `FLCHAIN_TESTNET_VALIDATOR_SEEDS` (comma-separated SURI/mnemonics).
 ///
 /// A `ChainType::Live` spec must NEVER be built from the well-known dev seeds
 /// (`//Alice`, `//Bob`, ...) — those private keys are public, so a chain
 /// governed by them can be upgraded or stalled by anyone. Returns `Err` when
 /// the operator leaves them unset or passes a dev seed, so the testnet spec
 /// fails closed instead of shipping a runnable-but-capturable genesis.
-fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
+fn legacy_public_testnet_authorities() -> Result<(String, Vec<String>), String> {
     let sudo = std::env::var("FLCHAIN_TESTNET_SUDO_SEED")
         .map_err(|_| {
             "FLCHAIN_TESTNET_SUDO_SEED is unset: a ChainType::Live public testnet \
@@ -366,12 +554,7 @@ fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
         })?
         .trim()
         .to_string();
-    if sudo.is_empty() || is_dev_seed_uri(&sudo) {
-        return Err(format!(
-            "FLCHAIN_TESTNET_SUDO_SEED must be a real operator key, got {sudo:?} \
-             (well-known dev seeds and published BIP39 fixtures are forbidden on a Live chain)"
-        ));
-    }
+    require_private_live_seed(&sudo, "FLCHAIN_TESTNET_SUDO_SEED")?;
 
     let raw = std::env::var("FLCHAIN_TESTNET_VALIDATOR_SEEDS").map_err(|_| {
         "FLCHAIN_TESTNET_VALIDATOR_SEEDS is unset: a ChainType::Live public testnet \
@@ -379,17 +562,15 @@ fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
             .to_string()
     })?;
     let mut validators = Vec::new();
-    for entry in raw.split(',') {
+    for (index, entry) in raw.split(',').enumerate() {
         let entry = entry.trim();
         if entry.is_empty() {
             continue;
         }
-        if is_dev_seed_uri(entry) {
-            return Err(format!(
-                "FLCHAIN_TESTNET_VALIDATOR_SEEDS contains well-known dev seed or \
-                 published BIP39 fixture {entry:?}"
-            ));
-        }
+        require_private_live_seed(
+            entry,
+            &format!("FLCHAIN_TESTNET_VALIDATOR_SEEDS entry {index}"),
+        )?;
         validators.push(entry.to_string());
     }
     reject_duplicate_validator_accounts(&validators)?;
@@ -399,30 +580,14 @@ fn public_testnet_authorities() -> Result<(String, Vec<String>), String> {
     Ok((sudo, validators))
 }
 
-/// Two SURIs that derive the same AccountId would insert a duplicate DPoS
-/// candidate while `CandidateCount` still counts the vector length, and the
-/// session-keys / balances lists would contain the same account twice.
-#[cfg(test)]
-fn unique_endowment_account_count(
-    sudo_seed: &str,
-    validator_seeds: &[String],
-) -> Result<usize, String> {
-    let mut seen = std::collections::BTreeSet::new();
-    seen.insert(account_id_from_uri(sudo_seed)?);
-    for seed in validator_seeds {
-        seen.insert(account_id_from_uri(seed)?);
-    }
-    Ok(seen.len())
-}
-
 fn reject_duplicate_validator_accounts(seeds: &[String]) -> Result<(), String> {
-    let mut seen = std::collections::BTreeSet::new();
-    for seed in seeds {
+    let mut seen = std::collections::BTreeMap::new();
+    for (index, seed) in seeds.iter().enumerate() {
         let account = account_id_from_uri(seed)?;
-        if !seen.insert(account) {
+        if let Some(first_index) = seen.insert(account, index) {
             return Err(format!(
-                "FLCHAIN_TESTNET_VALIDATOR_SEEDS contains duplicate validator \
-                 account derived from {seed:?}"
+                "FLCHAIN_TESTNET_VALIDATOR_SEEDS entries {first_index} and {index} \
+                 derive the same duplicate validator account (secret values redacted)"
             ));
         }
     }
@@ -593,6 +758,24 @@ fn public_testnet_genesis_patch(
     validator_seeds: &[String],
     default_audit_policy: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let sudo_account_id = account_id_from_uri(sudo_seed)?;
+    let validators = validator_seeds
+        .iter()
+        .map(|seed| validator_from_uri(seed))
+        .collect::<Result<Vec<_>, _>>()?;
+    reject_sudo_validator_overlap(&sudo_account_id, &validators)?;
+    Ok(public_testnet_genesis_patch_from_public(
+        &sudo_account_id,
+        &validators,
+        default_audit_policy,
+    ))
+}
+
+fn public_testnet_genesis_patch_from_public(
+    sudo_account_id: &flchain_runtime::AccountId,
+    validators: &[PublicTestnetValidator],
+    default_audit_policy: serde_json::Value,
+) -> serde_json::Value {
     // Endow the sudo account and every validator; the DPoS candidate set is
     // the validator set itself (stake/reputation descend like the old dev
     // template, without hardcoding a fixed validator count).
@@ -600,31 +783,42 @@ fn public_testnet_genesis_patch(
     const ENDOWMENT: u128 = 1_000_000_000_000_000u128;
     let mut endowed_accounts = std::collections::BTreeSet::new();
     let mut balances = Vec::new();
-    for seed in std::iter::once(sudo_seed).chain(validator_seeds.iter().map(String::as_str)) {
-        let account = account_id_from_uri(seed)?;
-        if endowed_accounts.insert(account) {
-            balances.push(endowed_account_uri(seed, ENDOWMENT)?);
+    for account in std::iter::once(sudo_account_id)
+        .chain(validators.iter().map(|validator| &validator.account_id))
+    {
+        if endowed_accounts.insert(account.clone()) {
+            balances.push(serde_json::json!([account, ENDOWMENT]));
         }
     }
     let mut candidates = Vec::new();
-    for (i, seed) in validator_seeds.iter().enumerate() {
-        candidates.push(dpos_candidate_uri(
-            seed,
-            1_000_000u128
-                .saturating_sub((i as u128) * 200_000u128)
+    for (index, validator) in validators.iter().enumerate() {
+        candidates.push(serde_json::json!({
+            "delegate_id": validator.account_id.clone(),
+            "stake": 1_000_000u128
+                .saturating_sub((index as u128) * 200_000u128)
                 .max(100_000),
-            9_500u32.saturating_sub((i as u32) * 500).max(5_000),
-        )?);
+            "reputation": 9_500u32
+                .saturating_sub((index as u32) * 500)
+                .max(5_000),
+        }));
     }
-    let session_keys = validator_seeds
+    let session_keys = validators
         .iter()
-        .map(|seed| session_keys_from_uri(seed))
-        .collect::<Result<Vec<_>, _>>()?;
-    let sudo_account = account_id_from_uri(sudo_seed)?;
+        .map(|validator| {
+            serde_json::json!([
+                validator.account_id.clone(),
+                validator.account_id.clone(),
+                {
+                    "aura": validator.aura_public_key.clone(),
+                    "grandpa": validator.grandpa_public_key.clone(),
+                }
+            ])
+        })
+        .collect::<Vec<_>>();
 
-    Ok(serde_json::json!({
+    serde_json::json!({
         "sudo": {
-            "key": sudo_account,
+            "key": sudo_account_id,
         },
         "balances": {
             "balances": balances,
@@ -677,18 +871,30 @@ fn public_testnet_genesis_patch(
             // An unpriced task is one the bond cannot be SHOWN to deter.
             "allowUnpricedTasks": false,
         },
-    }))
+    })
 }
 
 pub fn public_testnet_config() -> Result<ChainSpec, String> {
-    let (sudo_seed, validator_seeds) = public_testnet_authorities()?;
+    let authorities = public_testnet_authorities()?;
     // FL-002: an operator may inject a production-eligible calibration
     // candidate before freezing the raw chain spec. With no override, retain
     // the explicit public-testnet seed policy; it is structurally valid but
     // is not evidence of fleet calibration.
     let default_audit_policy = public_testnet_audit_policy()?;
-    let genesis_patch =
-        public_testnet_genesis_patch(&sudo_seed, &validator_seeds, default_audit_policy)?;
+    let genesis_patch = match authorities {
+        PublicTestnetAuthorities::Public {
+            sudo_account_id,
+            validators,
+        } => public_testnet_genesis_patch_from_public(
+            &sudo_account_id,
+            &validators,
+            default_audit_policy,
+        ),
+        PublicTestnetAuthorities::LegacySeeds {
+            sudo_seed,
+            validator_seeds,
+        } => public_testnet_genesis_patch(&sudo_seed, &validator_seeds, default_audit_policy)?,
+    };
 
     let mut builder = ChainSpec::builder(wasm_binary()?, Default::default())
         .with_name("FLChain Public Testnet")
@@ -711,8 +917,11 @@ pub fn public_testnet_config() -> Result<ChainSpec, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_audit_policy_document, public_testnet_genesis_patch,
-        public_testnet_seed_audit_policy, reject_duplicate_validator_accounts,
+        account_id_from_uri, decode_public_hex_32, parse_audit_policy_document,
+        parse_public_testnet_validators, public_testnet_genesis_patch,
+        public_testnet_genesis_patch_from_public, public_testnet_seed_audit_policy,
+        reject_duplicate_validator_accounts, reject_sudo_validator_overlap,
+        require_private_live_seed,
     };
 
     const MNEMONIC_A: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -725,6 +934,11 @@ mod tests {
         let err = reject_duplicate_validator_accounts(&[seed.clone(), seed])
             .expect_err("duplicate SURIs must fail closed");
         assert!(err.contains("duplicate validator"));
+        assert!(err.contains("entries 0 and 1"));
+        assert!(
+            !err.contains(MNEMONIC_A),
+            "error leaked validator seed: {err}"
+        );
     }
 
     #[test]
@@ -736,22 +950,120 @@ mod tests {
     }
 
     #[test]
-    fn sudo_overlapping_a_validator_is_endowed_once() {
-        use super::unique_endowment_account_count;
+    fn legacy_sudo_validator_role_overlap_is_rejected_without_echo() {
         let sudo = MNEMONIC_A.to_string();
-        let validators = vec![MNEMONIC_A.to_string(), MNEMONIC_B.to_string()];
-        assert_eq!(
-            unique_endowment_account_count(&sudo, &validators).expect("valid SURIs"),
-            2
-        );
+        let validators = vec![sudo.clone(), MNEMONIC_B.to_string()];
+        let err =
+            public_testnet_genesis_patch(&sudo, &validators, public_testnet_seed_audit_policy())
+                .expect_err("sudo and validator roles must be separated");
+        assert!(err.contains("validator entry 0"));
+        assert!(!err.contains(MNEMONIC_A), "error leaked sudo seed: {err}");
     }
 
     #[test]
     fn malformed_testnet_seed_uri_returns_error() {
-        let err = super::account_id_from_uri("%%%not-a-seed%%%").expect_err("typo must not panic");
+        let secret = "%%%not-a-seed%%%";
+        let err = account_id_from_uri(secret).expect_err("typo must not panic");
         assert!(
             err.contains("invalid testnet seed URI"),
             "unexpected diagnostic: {err}"
+        );
+        assert!(!err.contains(secret), "error leaked malformed seed: {err}");
+    }
+
+    #[test]
+    fn live_seed_policy_errors_redact_supplied_values() {
+        for (context, secret) in [
+            ("FLCHAIN_TESTNET_SUDO_SEED", "//release-sudo-secret"),
+            ("FLCHAIN_TESTNET_VALIDATOR_SEEDS entry 7", MNEMONIC_A),
+        ] {
+            let err = require_private_live_seed(secret, context)
+                .expect_err("publicly reproducible seed must fail closed");
+            assert!(
+                err.contains(context),
+                "missing safe location context: {err}"
+            );
+            assert!(!err.contains(secret), "error leaked supplied seed: {err}");
+        }
+    }
+
+    fn public_key(byte: u8) -> String {
+        format!("0x{}", format!("{byte:02x}").repeat(32))
+    }
+
+    fn public_validator(account: u8, aura: u8, grandpa: u8) -> serde_json::Value {
+        serde_json::json!({
+            "account_id": public_key(account),
+            "aura_public_key": public_key(aura),
+            "grandpa_public_key": public_key(grandpa),
+        })
+    }
+
+    #[test]
+    fn strict_public_identity_decoder_rejects_length_and_redacts_input() {
+        for invalid in [
+            "11".repeat(32),
+            format!("0x{}", "11".repeat(31)),
+            format!("0x{}1z", "11".repeat(31)),
+            public_key(0),
+        ] {
+            let err = decode_public_hex_32(&invalid, "validator entry 4 account_id")
+                .expect_err("malformed public identity must fail closed");
+            assert!(err.contains("validator entry 4 account_id"));
+            assert!(
+                !err.contains(&invalid),
+                "error echoed invalid identity: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_sudo_validator_role_overlap_is_rejected_by_index() {
+        let validator_document =
+            serde_json::json!([public_validator(1, 2, 3), public_validator(4, 5, 6)]).to_string();
+        let validators = parse_public_testnet_validators(&validator_document)
+            .expect("valid public validator identities");
+        let sudo: flchain_runtime::AccountId = decode_public_hex_32(&public_key(4), "sudo")
+            .expect("valid sudo account")
+            .into();
+        let err = reject_sudo_validator_overlap(&sudo, &validators)
+            .expect_err("sudo and validator roles must be separated");
+        assert!(err.contains("validator entry 1"));
+        assert!(
+            !err.contains(&public_key(4)),
+            "error echoed public identity: {err}"
+        );
+    }
+
+    #[test]
+    fn public_validator_parser_rejects_duplicate_public_identities_by_index() {
+        for duplicated_field in ["account_id", "aura_public_key", "grandpa_public_key"] {
+            let mut second = public_validator(4, 5, 6);
+            second[duplicated_field] = public_validator(1, 2, 3)[duplicated_field].clone();
+            let document = serde_json::json!([public_validator(1, 2, 3), second,]).to_string();
+            let err = parse_public_testnet_validators(&document)
+                .expect_err("duplicate public identity must fail closed");
+            assert!(
+                err.contains("entries 0 and 1"),
+                "missing safe indexes: {err}"
+            );
+            assert!(err.contains(duplicated_field), "missing field name: {err}");
+            assert!(
+                !err.contains(&document),
+                "error echoed validator JSON: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_validator_parser_rejects_malformed_json_without_echoing_it() {
+        let malformed = r#"[{"account_id":"operator-input-that-must-not-be-echoed"}"#;
+        let err = parse_public_testnet_validators(malformed)
+            .expect_err("malformed public validator JSON must fail closed");
+        assert!(err.contains("must be valid JSON"));
+        assert!(
+            !err.contains(malformed),
+            "error echoed validator JSON: {err}"
         );
     }
 
@@ -780,9 +1092,8 @@ mod tests {
     fn public_testnet_genesis_patch_decodes_and_builds_runtime_storage() {
         use sp_runtime::BuildStorage;
 
-        // These deterministic keys are test-only inputs to the extracted
-        // patch builder; `public_testnet_config` still rejects public dev
-        // seeds and requires operator-supplied secrets.
+        // These deterministic legacy SURIs are test-only inputs to the
+        // compatibility patch builder. Release CI uses public identities.
         let sudo = format!("0x{}", "11".repeat(32));
         let validators = vec![
             format!("0x{}", "22".repeat(32)),
@@ -810,6 +1121,40 @@ mod tests {
         genesis
             .build_storage()
             .expect("public-testnet genesis builds runtime storage");
+    }
+
+    #[test]
+    fn public_identity_genesis_patch_decodes_and_builds_runtime_storage() {
+        use sp_runtime::BuildStorage;
+
+        let validators = parse_public_testnet_validators(
+            &serde_json::json!([
+                public_validator(2, 12, 22),
+                public_validator(3, 13, 23),
+                public_validator(4, 14, 24),
+            ])
+            .to_string(),
+        )
+        .expect("valid public validator identities");
+        let sudo: flchain_runtime::AccountId = decode_public_hex_32(&public_key(1), "sudo")
+            .expect("valid sudo account")
+            .into();
+        let patch = public_testnet_genesis_patch_from_public(
+            &sudo,
+            &validators,
+            public_testnet_seed_audit_policy(),
+        );
+
+        let mut full = serde_json::to_value(flchain_runtime::RuntimeGenesisConfig::default())
+            .expect("default runtime genesis serializes");
+        merge_json(&mut full, patch);
+        let genesis: flchain_runtime::RuntimeGenesisConfig =
+            serde_json::from_value(full).expect("public-identity genesis decodes");
+        assert_eq!(genesis.session.keys.len(), 3);
+        assert_eq!(genesis.dpos.candidates.len(), 3);
+        genesis
+            .build_storage()
+            .expect("public-identity genesis builds runtime storage");
     }
 
     #[test]

@@ -1272,56 +1272,70 @@ pub fn slash_amount(reason: SlashReason, stake: Balance) -> Balance {
 
 ### Prerequisites
 
-One-command setup on macOS / Linux / Windows-WSL2: `bash scripts/setup.sh`
-(idempotent; `bash scripts/setup.sh doctor` to check). The manual steps it
-automates:
+The ordinary setup path uses the fixed v0.4.0 release. Node-only setup verifies
+the exact Release `SHA256SUMS` entry without requiring Python; Python roles also
+validate `release-manifest.json` and runtime/protocol compatibility. It does not
+invoke Cargo or `maturin` and does not create `target/`:
 
 ```bash
-# Rust stable toolchain — rust-toolchain.toml pins the version automatically.
-# WASM targets and rust-src are declared in rust-toolchain.toml; rustup will
-# install them on first `cargo build`.
-rustup show  # confirm active toolchain
+export FLCHAIN_VERSION=v0.4.0
+bash scripts/setup.sh          # or: bash scripts/setup.sh doctor
 
-# Python 3.11+ environment
-python -m venv .venv && source .venv/bin/activate
-pip install -e ./fl[dev]
-
-# Build the flchain_privacy PyO3 extension (Rust → Python bindings)
-pip install maturin
-maturin build -m privacy/python/Cargo.toml --release -o dist/
-pip install dist/flchain_privacy_python-*.whl
-
-# Protobuf compiler (for Substrate p2p layer, not generated proto stubs)
-apt install -y protobuf-compiler
-
-# Docker (for containerised testnet)
+# Docker is optional for the containerised path.
 docker compose version  # >= 2.20
 ```
+
+The standalone node binary is in the tens-of-megabytes class. The worker image
+is much larger because it includes PyTorch, but published runtime images contain
+no Rust compiler, Cargo registry, or build cache.
 
 ### Quick Start
 
 ```bash
-# 1. Build chain
-cargo build -p flchain-node --release
+# 1. Node-only operators download just the verified binary.
+export FLCHAIN_VERSION=v0.4.0
+bash scripts/setup.sh
+bash scripts/local_testnet.sh node
 
-# 2. Launch local testnet (node + aggregator) via helper script
+# 2. For an all-in-one local FL test, install the worker superset once.
+FLCHAIN_NATIVE_PYTHON_CONVENIENCE=1 bash scripts/setup.sh --role worker
 bash scripts/local_testnet.sh up
 
-# 3. Launch a worker (runs training rounds against the local node)
+# 3. Launch a worker (runs training rounds against the local node).
 bash scripts/local_testnet.sh worker worker-0
 
-# 4. Run a single-round smoke test (node + aggregator + one worker)
+# 4. Run a single-round smoke test (node + aggregator + one worker).
 bash scripts/local_testnet.sh smoke
 
-# 5. Monitor status
+# 5. Monitor status.
 bash scripts/local_testnet.sh status
 
-# --- OR use Docker Compose for a fully containerised stack ---
-docker compose -f docker/docker-compose.yml up -d
+# Or consume the fixed images without building locally.
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml pull
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml up -d --no-build
 open http://localhost:3000  # Grafana dashboard (if monitoring stack added)
 ```
 
+### Developer Source Build (Explicit Opt-In)
+
+Local Rust/Substrate builds can consume many gigabytes. Use them only for
+protocol or image development:
+
+```bash
+export FLCHAIN_BUILD_FROM_SOURCE=1
+bash scripts/setup.sh              # installs Rust and builds privacy bindings
+bash scripts/local_testnet.sh up   # builds the node into target/
+
+# Developer-only container image build.
+docker compose --env-file docker/compose.env.example \
+  -f docker/docker-compose.yml \
+  -f docker/docker-compose.build.yml up -d --build
+```
+
 ### Testing
+
+Testing is a developer workflow and assumes the explicit
+`FLCHAIN_BUILD_FROM_SOURCE=1` environment described above.
 
 ```bash
 # Rust unit tests (all pallets + privacy crate)

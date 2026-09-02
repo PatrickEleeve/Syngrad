@@ -145,8 +145,10 @@ privacy/python/             # PyO3 / maturin bindings (exposes PublicParams,
 ```
 
 The `fl-pow` pallet links against `privacy` at compile time to run on-chain NIZK
-verification.  The Python worker links against `privacy/python` at runtime via the
-`flchain_privacy` wheel built with `maturin`.
+verification. The Python worker loads `privacy/python` at runtime through the
+`flchain_privacy` wheel. Release CI builds that wheel with `maturin`; ordinary
+v0.4.0 installations select and verify the prebuilt wheel from
+`release-manifest.json` and do not carry a Rust toolchain.
 
 ### FL Engine (`fl/`)
 
@@ -319,10 +321,15 @@ Verified commitment stored on-chain
 ### Single-node Dev Stack (current default)
 
 ```bash
-scripts/local_testnet.sh up      # node + aggregator
+export FLCHAIN_VERSION=v0.4.0
+scripts/local_testnet.sh up      # verified prebuilt node + aggregator
 scripts/local_testnet.sh worker  # one worker
 python scripts/deploy_task.py    # submit training task
 ```
+
+The default helper downloads the manifest-selected node into the user release
+cache. It never creates `target/`; a source build requires the explicit
+developer setting `FLCHAIN_BUILD_FROM_SOURCE=1`.
 
 Components started:
 - Substrate node (Aura / DPoS-gated dev consensus, `--chain dev`)
@@ -332,7 +339,8 @@ Components started:
 ### Multi-node Testnet (Docker Compose)
 
 ```bash
-cd docker && docker compose up -d
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml pull
+docker compose --env-file docker/compose.env.example -f docker/docker-compose.yml up -d --no-build
 ```
 
 Starts:
@@ -340,9 +348,16 @@ Starts:
 - 1 gRPC aggregator
 - 1 worker (configurable via `docker compose scale worker=N`)
 
+The node-only artifact is in the tens-of-megabytes class. Worker deployments
+remain larger because the worker runtime includes PyTorch, but the published
+runtime images contain no Cargo registry, Rust compiler, or build cache.
+
 For a full 21-delegate DPoS testnet, run multiple node instances with `--bob`, `--charlie`,
 etc. and connect them via `--bootnodes`.  The `local_testnet.sh` script handles this for
 up to 4 validators.
+
+Source compilation is reserved for protocol and image developers and is
+documented under “Developer Source Build” in the project README.
 
 ### Production launch gates
 
