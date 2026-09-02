@@ -159,7 +159,10 @@ jobs:
           SMOKE_NUM_SHARDS: ${{ matrix.num_shards }}
           SMOKE_WORKERS: ${{ matrix.workers }}
         run: |
-          FLCHAIN_SKIP_NODE_BUILD=1 \
+          # CI deliberately exercises the checked-out Python sources while
+          # reusing the release node built above. Production/runtime helpers
+          # otherwise require a manifest-verified role virtualenv.
+          FLCHAIN_BUILD_FROM_SOURCE=1 \
           FLCHAIN_NODE_BIN="$PWD/target/release/flchain-node" \
           FLCHAIN_PYTHON="$(which python)" \
           SMOKE_TIMEOUT_SECONDS=600 \
