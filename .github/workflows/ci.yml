@@ -292,6 +292,9 @@ jobs:
         run: docker compose -f docker/docker-compose.yml config > /dev/null
 
       - name: Validate explicit developer build overlays
+        env:
+          FLCHAIN_NODE_EXTRA_ARGS: --validator --node-key-file /keys/node.key
+          FLCHAIN_NODE_KEY_HOST_PATH: ${{ github.workspace }}/README.md
         run: |
           docker compose \
             -f docker/docker-compose.yml \
