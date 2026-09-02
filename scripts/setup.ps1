@@ -16,6 +16,7 @@
 #
 #   $env:FLCHAIN_BUILD_FROM_SOURCE = "1"
 #   .\scripts\setup.ps1
+# Keep this file ASCII: Windows PowerShell 5.1 misreads UTF-8 without a BOM.
 
 $ErrorActionPreference = "Stop"
 $Mode = "setup"
@@ -435,7 +436,7 @@ function Install-VerifiedNodeImage([string]$ImageReference) {
 }
 
 function Doctor {
-    Say "flchain doctor — role=$Role, native Windows"
+    Say "flchain doctor - role=$Role, native Windows"
 
     $dockerReady = $false
     try {
@@ -455,7 +456,7 @@ function Doctor {
             Ok "cached node image present: $versionedNode"
             Warn "run setup again to revalidate it against the release manifest digest"
         } else {
-            Bad "verified node image missing — run: .\scripts\setup.ps1 --role $Role"
+            Bad "verified node image missing - run: .\scripts\setup.ps1 --role $Role"
         }
     }
 
@@ -500,7 +501,7 @@ function Doctor {
                 else { Bad "native runtime or install receipt is invalid" }
             }
         } else {
-            Bad "venv not created yet — run: .\scripts\setup.ps1 --role $Role"
+            Bad "venv not created yet - run: .\scripts\setup.ps1 --role $Role"
         }
     }
 
@@ -524,7 +525,7 @@ function Doctor {
 function Setup-Venv {
     $py = Find-Python
     if (-not $py) {
-        Bad "no Python >= 3.11 on PATH — install one, then re-run"
+        Bad "no Python >= 3.11 on PATH - install one, then re-run"
         exit 1
     }
     $created = $false
