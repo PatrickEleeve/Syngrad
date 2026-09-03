@@ -314,15 +314,32 @@ class FedAvgChain(_BASE_STRATEGY):
         if n == 1:
             return [1.0]
 
-        # Cumulative loss model: average loss of a coalition = weighted
-        # average of individual losses by sample count.
+        valid_losses = [
+            result.loss
+            for result in results
+            if result.num_samples > 0 and math.isfinite(result.loss)
+        ]
+        # The empty coalition needs a finite value. Using the worst valid
+        # individual loss makes the first sampled worker comparable without
+        # granting an arbitrary position bonus.
+        baseline_loss = max(valid_losses, default=0.0)
+
+        # Cumulative loss model: average loss of valid coalition members,
+        # weighted by sample count. Invalid worker-reported losses are neutral
+        # here and later receive only the floor weight.
         def coalition_loss(members: list[FitResult]) -> float:
-            if not members:
-                return float("inf")
-            total_samples = sum(m.num_samples for m in members)
+            valid_members = [
+                member
+                for member in members
+                if member.num_samples > 0 and math.isfinite(member.loss)
+            ]
+            total_samples = sum(member.num_samples for member in valid_members)
             if total_samples == 0:
-                return float("inf")
-            return sum(m.loss * m.num_samples for m in members) / total_samples
+                return baseline_loss
+            return (
+                sum(member.loss * member.num_samples for member in valid_members)
+                / total_samples
+            )
 
         marginals: list[float] = [0.0] * n
         rng: random.Random = (
@@ -335,7 +352,7 @@ class FedAvgChain(_BASE_STRATEGY):
             perm = list(range(n))
             rng.shuffle(perm)
 
-            prev_loss = float("inf")
+            prev_loss = baseline_loss
             coalition: list[FitResult] = []
             for idx in perm:
                 coalition.append(results[idx])

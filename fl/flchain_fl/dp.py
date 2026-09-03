@@ -407,13 +407,7 @@ class RDPAccountant:
             raise ValueError("steps must be non-negative")
         if steps == 0:
             return
-        # Fail closed for non-finite and negative sampling rates exactly
-        # like the Rust accountant: a NaN here previously clamped to 0.0 and
-        # silently charged zero privacy loss for the step.
-        if not math.isfinite(sampling_rate) or sampling_rate < 0.0:
-            sampling_rate = 1.0
-        else:
-            sampling_rate = min(sampling_rate, 1.0)
+        sampling_rate = self._normalize_sampling_rate(sampling_rate)
         for i, alpha in enumerate(self.alphas):
             if sampling_rate >= 1.0:
                 step_eps = self._gaussian_rdp(alpha, sigma)
@@ -433,7 +427,7 @@ class RDPAccountant:
         """Return epsilon after hypothetically adding more Gaussian steps."""
         if additional_steps <= 0:
             return self.get_epsilon(delta)
-        sampling_rate = max(0.0, min(sampling_rate, 1.0))
+        sampling_rate = self._normalize_sampling_rate(sampling_rate)
         best_epsilon = float("inf")
         for rdp_eps, alpha in zip(self._rdp_epsilons, self.alphas):
             if sampling_rate >= 1.0:
@@ -454,18 +448,30 @@ class RDPAccountant:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _normalize_sampling_rate(sampling_rate: float) -> float:
+        """Clamp valid rates and charge invalid values as full sampling."""
+        if not math.isfinite(sampling_rate) or sampling_rate < 0.0:
+            return 1.0
+        return min(sampling_rate, 1.0)
+
+    @staticmethod
     def _rdp_to_dp(rdp_epsilon: float, alpha: float, delta: float) -> float:
         """Convert a single (alpha, rdp_epsilon) pair to (epsilon, delta)-DP.
 
         Uses the tight conversion:
             epsilon = rdp_epsilon - log(delta) / (alpha - 1) + log(1 - 1/alpha)
         """
-        if alpha <= 1.0:
+        if not math.isfinite(rdp_epsilon) or not math.isfinite(alpha) or alpha <= 1.0:
             return float("inf")
-        if delta <= 0.0:
+        if not math.isfinite(delta) or not 0.0 < delta < 1.0:
             return float("inf")
         # log(1 - 1/alpha) is always negative, tightening the bound.
-        return rdp_epsilon - math.log(delta) / (alpha - 1.0) + math.log(1.0 - 1.0 / alpha)
+        epsilon = (
+            rdp_epsilon
+            - math.log(delta) / (alpha - 1.0)
+            + math.log(1.0 - 1.0 / alpha)
+        )
+        return max(0.0, epsilon)
 
     def get_epsilon(self, delta: float) -> float:
         """Compute the best (smallest) epsilon for a given delta.
@@ -483,7 +489,7 @@ class RDPAccountant:
         The minimum epsilon such that the mechanism is (epsilon, delta)-DP.
         Returns ``float('inf')`` if no finite epsilon exists.
         """
-        if delta <= 0.0:
+        if not math.isfinite(delta) or not 0.0 < delta < 1.0:
             return float("inf")
 
         best_epsilon = float("inf")

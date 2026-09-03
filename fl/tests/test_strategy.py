@@ -1,3 +1,7 @@
+import math
+
+import pytest
+
 from flchain_fl.chain_client import InMemoryChainClient
 from flchain_fl.strategy import FedAvgChain, FedAvgChainStrategy, FitResult
 
@@ -24,6 +28,37 @@ def test_shapley_permutations_are_clamped_positive():
     strategy = FedAvgChain(shapley_permutations=0)
 
     assert strategy.shapley_permutations == 1
+
+
+def test_shapley_first_position_does_not_erase_the_better_worker():
+    results = [
+        FitResult("better", num_samples=10, loss=1.0, model_update={}),
+        FitResult("worse", num_samples=10, loss=3.0, model_update={}),
+    ]
+
+    for seed in range(4):
+        weights = FedAvgChain(
+            shapley_seed=seed, shapley_permutations=1
+        ).compute_shapley_weights(results)
+        assert weights[0] > 0.99
+        assert weights[1] < 0.01
+
+
+def test_shapley_nonfinite_loss_cannot_poison_other_workers():
+    results = [
+        FitResult("better", num_samples=10, loss=1.0, model_update={}),
+        FitResult("invalid", num_samples=10, loss=float("nan"), model_update={}),
+        FitResult("worse", num_samples=10, loss=3.0, model_update={}),
+    ]
+
+    weights = FedAvgChain(
+        shapley_seed=1, shapley_permutations=20
+    ).compute_shapley_weights(results)
+
+    assert all(math.isfinite(weight) for weight in weights)
+    assert sum(weights) == pytest.approx(1.0)
+    assert weights[0] > weights[2]
+    assert weights[1] == pytest.approx(weights[2])
 
 
 def test_chain_client_is_fail_closed_without_authoritative_lookup():

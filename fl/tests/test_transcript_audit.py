@@ -690,6 +690,25 @@ def test_loading_a_state_of_the_wrong_length_raises(honest_round):
         _load_flat(model, [0.1, 0.2])
 
 
+def test_reexecution_moves_nested_batch_tensors_to_model_device():
+    torch = pytest.importorskip("torch")
+
+    from flchain_fl.step_reexec import _move_to_device
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    batch = {
+        "input": torch.ones(2),
+        "nested": [torch.zeros(1), (torch.full((1,), 2.0), "metadata")],
+    }
+
+    moved = _move_to_device(batch, device)
+
+    assert moved["input"].device == device
+    assert moved["nested"][0].device == device
+    assert moved["nested"][1][0].device == device
+    assert moved["nested"][1][1] == "metadata"
+
+
 # --- epsilon calibration (P2b exit criterion) ---------------------------
 
 

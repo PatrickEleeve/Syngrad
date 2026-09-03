@@ -161,6 +161,7 @@ class LocalTrainer:
 
         total_loss = 0.0
         total_samples = 0
+        total_grad_norm = 0.0
         steps_done = 0
 
         data_iter = iter(self.data_loader)
@@ -226,11 +227,8 @@ class LocalTrainer:
                     self.model.parameters(), self.config.max_grad_norm
                 )
 
-            step_grad_norm = (
-                self.compute_gradient_norm(self.model)
-                if self.transcript_recorder is not None
-                else 0.0
-            )
+            step_grad_norm = self.compute_gradient_norm(self.model)
+            total_grad_norm += step_grad_norm
 
             # Step
             self.optimizer.step()
@@ -258,8 +256,9 @@ class LocalTrainer:
             if self.log_fn and self.config.log_interval > 0 and steps_done % self.config.log_interval == 0:
                 self.log_fn(steps_done, step_loss)
 
-        # Compute gradient norm from the last backward pass.
-        gradient_norm = self.compute_gradient_norm(self.model)
+        # Bind the public round statistic to all completed work, rather than
+        # allowing the final batch alone to determine the committed norm.
+        gradient_norm = total_grad_norm / steps_done
 
         avg_loss = total_loss / total_samples if total_samples > 0 else 0.0
 
