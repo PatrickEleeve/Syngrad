@@ -63,7 +63,7 @@ never worker FAIL and never PASS.
   satisfy `audited_steps * batch_size <= MAX_AUDIT_RECORDS_PER_ROUND`. This
   makes an accepted calibration profile deployable without exceeding the
   worker-side audit disclosure guard when a real audit is selected.
-- The first eligible profile is CPU-only `demo`/`mnist-cnn` on the repository
+- The first eligible profile is CPU-only `demo`/`demo-v2`/`mnist-cnn` on the repository
   synthetic fixture. `MNIST_DATA_DIR` is ignored by the harness. LoRA,
   accelerators, mixed architectures and private datasets are outside this
   evidence profile. The chain does not enforce dataset classification at task

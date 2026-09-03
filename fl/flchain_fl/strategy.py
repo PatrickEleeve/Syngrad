@@ -1,10 +1,14 @@
-"""FedAvgChain: federated averaging strategy with on-chain commitment verification,
-Shapley-weighted aggregation, and IPFS checkpoint upload.
+"""Legacy Flower integration with an on-chain commitment-admission lookup,
+worker-reported-loss permutation weighting, and checkpoint upload.
 
 Flower (flwr) is used when available; if not installed the module falls back to an
 internal base-class so that the rest of the codebase can import this file without
-requiring Flower in the environment.
+requiring Flower in the environment. This module is not the production secure-
+aggregation path. Its admission lookup does not prove that a delivered update
+matches the payload committed on chain, and its weighting is not model-update
+Shapley valuation.
 """
+
 from __future__ import annotations
 
 import logging
@@ -22,6 +26,7 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 try:
     from flwr.server.strategy import Strategy as _FlwrStrategy  # type: ignore[import-untyped]
+
     _BASE_STRATEGY = _FlwrStrategy
     _FLWR_AVAILABLE = True
 except ImportError:
@@ -33,19 +38,27 @@ except ImportError:
         def initialize_parameters(self, client_manager: Any) -> Any:
             return None
 
-        def configure_fit(self, server_round: int, parameters: Any, client_manager: Any) -> list:
+        def configure_fit(
+            self, server_round: int, parameters: Any, client_manager: Any
+        ) -> list:
             return []
 
-        def configure_evaluate(self, server_round: int, parameters: Any, client_manager: Any) -> list:
+        def configure_evaluate(
+            self, server_round: int, parameters: Any, client_manager: Any
+        ) -> list:
             return []
 
         def evaluate(self, server_round: int, parameters: Any) -> Any:
             return None
 
-        def aggregate_fit(self, server_round: int, results: list, failures: list) -> tuple:
+        def aggregate_fit(
+            self, server_round: int, results: list, failures: list
+        ) -> tuple:
             raise NotImplementedError
 
-        def aggregate_evaluate(self, server_round: int, results: list, failures: list) -> tuple:
+        def aggregate_evaluate(
+            self, server_round: int, results: list, failures: list
+        ) -> tuple:
             raise NotImplementedError
 
     _BASE_STRATEGY = _BaseStrategy  # type: ignore[misc,assignment]
@@ -54,6 +67,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Internal data containers
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class FitResult:
@@ -65,9 +79,9 @@ class FitResult:
 
     worker_id: str
     num_samples: int
-    loss: float                         # Training loss reported by the worker
-    model_update: dict[str, Any]        # {param_name: value} — the gradient/weight update
-    verified: bool = False              # Set by the chain client after on-chain NIZK verification
+    loss: float  # Training loss reported by the worker
+    model_update: dict[str, Any]  # {param_name: value} — the gradient/weight update
+    verified: bool = False  # Compatibility flag for admission; not payload provenance
     metadata: dict[str, Any] = field(default_factory=dict)
 
     # ------------------------------------------------------------------
@@ -98,13 +112,16 @@ class EvalResult:
 # FedAvgChain strategy
 # ---------------------------------------------------------------------------
 
+
 class FedAvgChain(_BASE_STRATEGY):
     """Federated averaging strategy extended for FLChain.
 
     Key differences from vanilla FedAvg:
 
-    * Only results with ``verified=True`` are accepted (on-chain NIZK check).
-    * Aggregation is Shapley-weighted rather than sample-count weighted.
+    * Only results with ``verified=True`` are accepted (a commitment-admission
+      gate, not proof that the delivered payload matches the commitment).
+    * Aggregation uses a worker-reported-loss permutation heuristic. It is not
+      validation-set/model-update Shapley valuation.
     * The aggregated model is uploaded to IPFS/LocalFileStorage after every
       round and the resulting CID is emitted as a log message.
     * ``aggregate_evaluate`` computes a weighted-average loss and returns
@@ -115,13 +132,13 @@ class FedAvgChain(_BASE_STRATEGY):
     storage:
         Checkpoint storage backend (default: ``LocalFileStorage``).
     shapley_permutations:
-        Number of Monte-Carlo permutations for Shapley approximation.
+        Number of permutations for the worker-loss heuristic.
         Higher numbers give better estimates at linear cost.  Defaults to 20.
     shapley_seed:
         Optional deterministic seed for tests/simulations or a chain-derived
         epoch seed.  When omitted, production sampling uses ``SystemRandom``.
     min_fit_clients:
-        Minimum number of *verified* results required for aggregation to
+        Minimum number of admitted results required for aggregation to
         proceed.  Raises ``RuntimeError`` when the threshold is not met.
     chain_client:
         Optional chain client used for on-chain commitment lookups.  When
@@ -187,10 +204,11 @@ class FedAvgChain(_BASE_STRATEGY):
 
         Steps:
         1. Normalise inputs to ``FitResult`` objects.
-        2. Filter: only accept results whose on-chain commitment is
-           verified (or ``verified=True`` when no chain client is configured).
+        2. Filter: only accept results with an on-chain admitted commitment
+           (or ``verified=True`` when no chain client is configured). This does
+           not bind ``model_update`` to that commitment.
         3. Guard: abort if fewer than ``min_fit_clients`` remain.
-        4. Compute Shapley weights.
+        4. Compute worker-reported-loss heuristic weights.
         5. Produce weighted-average model update.
         6. Upload checkpoint to storage.
 
@@ -202,7 +220,7 @@ class FedAvgChain(_BASE_STRATEGY):
         """
         fit_results = [self._normalise_fit(r) for r in results]
 
-        # Step 2 — filter unverified results
+        # Step 2 — filter results without the configured admission signal
         verified = self._filter_verified(fit_results, server_round)
 
         if len(verified) < self.min_fit_clients:
@@ -214,7 +232,7 @@ class FedAvgChain(_BASE_STRATEGY):
             )
             return None, {"num_verified": len(verified), "num_total": len(fit_results)}
 
-        # Step 4 — Shapley weights
+        # Step 4 — worker-reported-loss permutation weights
         weights = self.compute_shapley_weights(verified)
 
         # Step 5 — weighted average
@@ -254,9 +272,9 @@ class FedAvgChain(_BASE_STRATEGY):
             return None, {}
 
         # Weighted average loss
-        weighted_loss = sum(
-            r.loss * r.num_samples for r in eval_results
-        ) / total_samples
+        weighted_loss = (
+            sum(r.loss * r.num_samples for r in eval_results) / total_samples
+        )
 
         # Weighted average of each reported metric
         all_metric_keys: set[str] = set()
@@ -272,7 +290,9 @@ class FedAvgChain(_BASE_STRATEGY):
             ]
             key_total_samples = sum(n for _, n in values)
             if key_total_samples > 0:
-                aggregated_metrics[key] = sum(v * n for v, n in values) / key_total_samples
+                aggregated_metrics[key] = (
+                    sum(v * n for v, n in values) / key_total_samples
+                )
 
         aggregated_metrics["loss"] = weighted_loss
         aggregated_metrics["num_workers"] = float(len(eval_results))
@@ -281,27 +301,28 @@ class FedAvgChain(_BASE_STRATEGY):
         return weighted_loss, aggregated_metrics
 
     def compute_shapley_weights(self, results: list[FitResult]) -> list[float]:
-        """Approximate Shapley values via Monte-Carlo permutation sampling.
+        """Compute a permutation heuristic from worker-reported training loss.
 
         For each permutation of the worker set, each worker's marginal
-        contribution to the cumulative loss reduction is recorded.  The
-        Shapley value is the mean marginal contribution across all sampled
-        permutations.
+        change in the sample-weighted average of reported losses is recorded.
+        This neither evaluates coalition models on a fixed validation set nor
+        measures the submitted update's true marginal utility.
 
         A lower loss is *better*, so marginal contribution is defined as
         the *reduction* in loss when a worker is added to the coalition
         (positive = helpful, zero = neutral, can be negative = harmful).
 
-        The raw Shapley values are normalised to a probability simplex
+        The raw heuristic values are normalised to a probability simplex
         (non-negative, sum to 1) so they can be used directly as
-        aggregation weights.  Any worker with a non-positive Shapley
-        value receives a small floor weight (``1e-6``) so it is not
-        completely excluded.
+        aggregation weights. Any worker with a non-positive heuristic value
+        receives a small floor weight (``1e-6``) so it is not
+        completely excluded. Treat these as simulation weights, not security or
+        reward evidence.
 
         Parameters
         ----------
         results:
-            Verified ``FitResult`` objects (at least one required).
+            Admission-filtered ``FitResult`` objects (at least one required).
 
         Returns
         -------
@@ -387,7 +408,7 @@ class FedAvgChain(_BASE_STRATEGY):
         Parameters
         ----------
         results:
-            Verified ``FitResult`` objects.
+            Admission-filtered ``FitResult`` objects.
         weights:
             Corresponding aggregation weights (must sum > 0).
 
@@ -433,6 +454,7 @@ class FedAvgChain(_BASE_STRATEGY):
             try:
                 # Try torch.Tensor aggregation
                 import torch  # type: ignore[import-not-found]
+
                 if isinstance(first_val, torch.Tensor):
                     for val, _w in values_and_weights[1:]:
                         if val.shape != first_val.shape:
@@ -453,10 +475,18 @@ class FedAvgChain(_BASE_STRATEGY):
                 continue
 
             # List of numerics (e.g. flattened tensor)
-            if isinstance(first_val, list) and first_val and isinstance(first_val[0], (int, float)):
+            if (
+                isinstance(first_val, list)
+                and first_val
+                and isinstance(first_val[0], (int, float))
+            ):
                 length = len(first_val)
                 for val, _w in values_and_weights[1:]:
-                    if not isinstance(val, list) or not val or not isinstance(val[0], (int, float)):
+                    if (
+                        not isinstance(val, list)
+                        or not val
+                        or not isinstance(val[0], (int, float))
+                    ):
                         raise ValueError(
                             f"shape mismatch for parameter {key!r}: expected a list "
                             f"of numerics, got {type(val).__name__}"
@@ -555,21 +585,20 @@ class FedAvgChain(_BASE_STRATEGY):
                     "worker_id", str(getattr(_proxy, "cid", id(_proxy)))
                 )
                 return self._normalise_eval(eval_res)
-        raise TypeError(
-            f"Cannot convert {type(result).__name__} to EvalResult."
-        )
+        raise TypeError(f"Cannot convert {type(result).__name__} to EvalResult.")
 
     def _filter_verified(
         self,
         results: list[FitResult],
         server_round: int,
     ) -> list[FitResult]:
-        """Return only results whose on-chain commitment has been verified.
+        """Return only results with the configured commitment-admission signal.
 
         A configured ``chain_client`` is the only authoritative source. The
         worker-supplied ``verified`` flag is used only when no chain client
         is attached; missing task/epoch context or a missing lookup fails
-        closed (Codex P1).
+        closed. Admission does not bind the delivered ``model_update`` to the
+        stored commitment.
         """
         verified: list[FitResult] = []
         for r in results:
@@ -662,6 +691,7 @@ class FedAvgChain(_BASE_STRATEGY):
 # ---------------------------------------------------------------------------
 # Backward-compatible static helper (original stub interface)
 # ---------------------------------------------------------------------------
+
 
 class FedAvgChainStrategy:
     """Backward-compatible class preserved from the original stub.

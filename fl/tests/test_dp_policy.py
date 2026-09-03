@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from flchain_fl.dp import DP_SEED_BYTES, DifferentialPrivacy, derive_dp_noise_seed
+from flchain_fl.dp import (
+    DPConfig,
+    DP_SEED_BYTES,
+    DifferentialPrivacy,
+    derive_dp_noise_seed,
+)
 from flchain_fl.dp_audit import audit_dp_attestation
 from flchain_fl.vss_prover import (
     DP_ACCOUNTANT_ID_RDP,
@@ -18,10 +23,19 @@ SEED = bytes(range(32))
 POLICY = DpPolicy(sample_rate_milli=250, clip_norm_quantized=1_000_000, accountant_id=1)
 
 
+def test_dp_sgd_accountant_name_is_validated_at_configuration_time():
+    assert DPConfig(accountant_type=" RDP ").accountant_type == "rdp"
+    with pytest.raises(ValueError, match="accountant_type"):
+        DPConfig(accountant_type="unknown")
+
+
 def test_policy_bound_commitment_accepts_matching_policy():
     commitment = _dp_noise_commitment(SEED, 0.8, POLICY)
     assert verify_dp_noise_commitment(
-        dp_noise_seed=SEED, dp_sigma=0.8, dp_noise_commitment=commitment, dp_policy=POLICY
+        dp_noise_seed=SEED,
+        dp_sigma=0.8,
+        dp_noise_commitment=commitment,
+        dp_policy=POLICY,
     )
 
 
@@ -30,7 +44,6 @@ def test_policy_bound_commitment_rejects_any_policy_mismatch():
     mismatches = [
         DpPolicy(sample_rate_milli=251, clip_norm_quantized=1_000_000, accountant_id=1),
         DpPolicy(sample_rate_milli=250, clip_norm_quantized=999_999, accountant_id=1),
-        DpPolicy(sample_rate_milli=250, clip_norm_quantized=1_000_000, accountant_id=2),
         None,  # legacy verification of a policy-bound commitment must fail
     ]
     for wrong in mismatches:
@@ -94,7 +107,9 @@ def test_dp_audit_verifies_policy_bound_attestation():
         dp_sigma=0.8,
         dp_noise_commitment=commitment,
         dp_sigma_quantized=800_000,
-        dp_policy=DpPolicy(sample_rate_milli=999, clip_norm_quantized=1, accountant_id=1),
+        dp_policy=DpPolicy(
+            sample_rate_milli=999, clip_norm_quantized=1, accountant_id=1
+        ),
         local_entropy=local_entropy,
         chain_beacon=chain_beacon,
         task_id=7,
@@ -104,14 +119,47 @@ def test_dp_audit_verifies_policy_bound_attestation():
     assert not wrong.passed
 
 
-def test_dp_policy_from_floats_clamps_and_quantizes():
+def test_dp_policy_from_floats_validates_and_quantizes():
     policy = DpPolicy.from_floats(sample_rate=0.25, clip_norm=1.0)
     assert policy.sample_rate_milli == 250
     assert policy.clip_norm_quantized == quantize_dp_clip_norm(1.0) == 1_000_000
     assert policy.accountant_id == DP_ACCOUNTANT_ID_RDP
-    # Clamped to [1, 1000].
-    assert DpPolicy.from_floats(sample_rate=0.0, clip_norm=1.0).sample_rate_milli == 1
-    assert DpPolicy.from_floats(sample_rate=5.0, clip_norm=1.0).sample_rate_milli == 1_000
+    with pytest.raises(ValueError, match="sample_rate"):
+        DpPolicy.from_floats(sample_rate=0.0, clip_norm=1.0)
+    with pytest.raises(ValueError, match="sample_rate"):
+        DpPolicy.from_floats(sample_rate=5.0, clip_norm=1.0)
+    with pytest.raises(ValueError, match="sample_rate"):
+        DpPolicy.from_floats(sample_rate=True, clip_norm=1.0)
+
+
+def test_sample_rate_wire_quantization_rounds_up_conservatively():
+    assert (
+        DpPolicy.from_floats(sample_rate=0.250_001, clip_norm=1.0).sample_rate_milli
+        == 251
+    )
+    assert DpPolicy.from_floats(sample_rate=1e-12, clip_norm=1.0).sample_rate_milli == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("sample_rate_milli", 1.5),
+        ("sample_rate_milli", True),
+        ("clip_norm_quantized", 1.5),
+        ("accountant_id", True),
+        ("accountant_id", 2),
+    ],
+)
+def test_dp_policy_wire_fields_require_exact_integers(field, value):
+    values = {
+        "sample_rate_milli": 250,
+        "clip_norm_quantized": 1_000_000,
+        "accountant_id": 1,
+    }
+    values[field] = value
+
+    with pytest.raises(ValueError, match=field):
+        DpPolicy(**values)
 
 
 # --- chain-mixed noise seed -------------------------------------------------
@@ -126,8 +174,12 @@ def test_derive_dp_noise_seed_is_deterministic_and_mixes_all_inputs():
         entropy, round_seed, task_id=1, epoch=2, shard_index=3
     )
     variants = [
-        derive_dp_noise_seed(bytes([8]) * 32, round_seed, task_id=1, epoch=2, shard_index=3),
-        derive_dp_noise_seed(entropy, bytes([1]) * 32, task_id=1, epoch=2, shard_index=3),
+        derive_dp_noise_seed(
+            bytes([8]) * 32, round_seed, task_id=1, epoch=2, shard_index=3
+        ),
+        derive_dp_noise_seed(
+            entropy, bytes([1]) * 32, task_id=1, epoch=2, shard_index=3
+        ),
         derive_dp_noise_seed(entropy, round_seed, task_id=2, epoch=2, shard_index=3),
         derive_dp_noise_seed(entropy, round_seed, task_id=1, epoch=3, shard_index=3),
         derive_dp_noise_seed(entropy, round_seed, task_id=1, epoch=2, shard_index=4),
@@ -142,7 +194,9 @@ def test_derive_dp_noise_seed_requires_real_entropy():
 
 def test_privatize_norm_accepts_derived_seed_and_stays_reproducible():
     dp = DifferentialPrivacy(max_gradient_norm=1.0, sigma=0.8)
-    seed = derive_dp_noise_seed(bytes([3]) * 32, bytes([4]) * 32, task_id=1, epoch=1, shard_index=0)
+    seed = derive_dp_noise_seed(
+        bytes([3]) * 32, bytes([4]) * 32, task_id=1, epoch=1, shard_index=0
+    )
     norm_a, seed_a = dp.privatize_norm(1.5, seed=seed)
     norm_b, seed_b = dp.privatize_norm(1.5, seed=seed)
     assert seed_a == seed_b == seed

@@ -169,7 +169,7 @@ services:
       TASK_ID: ${TASK_ID:-0}
       USE_RUST_VSS: ${USE_RUST_VSS:-1}
       WORKER_ID: ${WORKER_ID:-worker-host}
-      WORKER_MODEL: ${WORKER_MODEL:-demo}
+      WORKER_MODEL: ${WORKER_MODEL:-demo-v2}
       MNIST_DATA_DIR: ${MNIST_DATA_DIR:-}
       LOCAL_STEPS: ${LOCAL_STEPS:-50}
       BATCH_SIZE: ${BATCH_SIZE:-8}

@@ -12,6 +12,7 @@ from typing import Any, Callable, ClassVar
 
 from ._encoding import int_to_bytes as _int_to_bytes
 from ._encoding import mapping_get as _mapping_get
+from .config import normalize_deployment_mode
 from .receipts import (
     COMPLETION_RECEIPT_INDEX,
     COMPLETION_RECEIPT_PROTOCOL_VERSION,
@@ -26,9 +27,7 @@ PUBLIC_DEV_KEY_URIS = frozenset(
 # `TypeId("modl") || SCALE(PalletId) || SCALE(()) || trailing zeroes`.
 # The protocol manifest and a dedicated test lock this public account identity
 # to the runtime source so monitoring cannot silently query the wrong pot.
-REWARD_POT_ACCOUNT_ID_HEX = "0x" + (
-    b"modl" + b"fl/rewar" + bytes(20)
-).hex()
+REWARD_POT_ACCOUNT_ID_HEX = "0x" + (b"modl" + b"fl/rewar" + bytes(20)).hex()
 
 
 def _commitment_is_verified(
@@ -460,10 +459,9 @@ class InMemoryChainClient:
         epoch = int(getattr(task, "epoch", 0) or 0)
         existing = self.dataset_commitments.get(key)
         if existing is not None:
-            if (
-                bytes(existing["data_root"]) == bytes(_hash32_bytes(data_root))
-                and int(existing["n_records"]) == int(n_records)
-            ):
+            if bytes(existing["data_root"]) == bytes(_hash32_bytes(data_root)) and int(
+                existing["n_records"]
+            ) == int(n_records):
                 return "in-memory"
             raise ValueError(
                 "dataset commitment is immutable for this task; changed data "
@@ -736,9 +734,7 @@ class InMemoryChainClient:
             _account_identity_bytes(entry.get("worker_id", entry.get("worker", "")))
             for entry in assignments
             if int(entry.get("shard_index", 0)) == int(shard_index)
-            and _account_identity_bytes(
-                entry.get("worker_id", entry.get("worker", ""))
-            )
+            and _account_identity_bytes(entry.get("worker_id", entry.get("worker", "")))
         }
 
     def is_commitment_verified(
@@ -775,9 +771,7 @@ class InMemoryChainClient:
         task_id = int(task_id)
         if task_id not in self.tasks:
             raise KeyError(f"task {task_id} is not registered")
-        normalized = {
-            (int(epoch), str(worker)) for epoch, worker in epoch_workers
-        }
+        normalized = {(int(epoch), str(worker)) for epoch, worker in epoch_workers}
         return AuditPruneSnapshot(
             task_epoch=int(self.tasks[task_id].epoch),
             pending_audits=tuple(
@@ -1667,16 +1661,31 @@ class SubstrateRPCClient:
         # errors. Override via CHAIN_MIN_SPEC_VERSION (0 disables, dev only).
         self._check_runtime_capability()
 
-    #: Oldest runtime spec_version this client supports. Spec 38 makes the
-    #: protocol-v6 dual-secret threshold-unmask transport reachable through
-    #: legal three-worker shard assignments. A v6 sidecar must not accept a
-    #: legacy singleton assignment or fall back to value-based reveals.
-    MIN_SUPPORTED_SPEC_VERSION = 38
+    #: Oldest runtime spec_version this client supports. Spec 39 removes the
+    #: unproven public norm from admission and audit selection; accepting an
+    #: older runtime would reintroduce a security decision based on
+    #: worker-selected telemetry.
+    MIN_SUPPORTED_SPEC_VERSION = 39
+    #: Newer runtimes may change DP-policy bounds or commitment semantics.
+    #: Refuse unknown versions until this client has been reviewed against
+    #: their capability manifest.
+    MAX_SUPPORTED_SPEC_VERSION = 39
 
     def _check_runtime_capability(self) -> None:
-        min_spec = int(
-            os.getenv("CHAIN_MIN_SPEC_VERSION", str(self.MIN_SUPPORTED_SPEC_VERSION))
-        )
+        mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
+        configured_min = os.getenv("CHAIN_MIN_SPEC_VERSION")
+        try:
+            min_spec = int(
+                configured_min
+                if configured_min is not None
+                else self.MIN_SUPPORTED_SPEC_VERSION
+            )
+        except ValueError as exc:
+            raise ConnectionError("CHAIN_MIN_SPEC_VERSION must be an integer") from exc
+        if mode == "production" and configured_min is not None:
+            raise ConnectionError(
+                "CHAIN_MIN_SPEC_VERSION override is forbidden in production"
+            )
         if min_spec <= 0:
             return
         try:
@@ -1692,6 +1701,13 @@ class SubstrateRPCClient:
             raise ConnectionError(
                 f"Runtime spec_version {spec_version} is older than the minimum "
                 f"supported {min_spec}; upgrade the node or pin an older client "
+                "(set CHAIN_MIN_SPEC_VERSION=0 to bypass in dev)."
+            )
+        if spec_version > self.MAX_SUPPORTED_SPEC_VERSION:
+            raise ConnectionError(
+                f"Runtime spec_version {spec_version} is newer than the maximum "
+                f"supported {self.MAX_SUPPORTED_SPEC_VERSION}; upgrade this client "
+                "after reviewing the runtime capability manifest "
                 "(set CHAIN_MIN_SPEC_VERSION=0 to bypass in dev)."
             )
 
@@ -2223,9 +2239,7 @@ class SubstrateRPCClient:
                 ) from last_error
             self._sleep(max(0.0, float(interval)))
 
-    def get_task_shard_workers(
-        self, task_id: int, shard_index: int
-    ) -> set[bytes]:
+    def get_task_shard_workers(self, task_id: int, shard_index: int) -> set[bytes]:
         """Return scheduler assignees from one GRANDPA-finalized snapshot."""
 
         finalized_hash = self._get_finalized_head_hash()
@@ -2657,9 +2671,7 @@ class SubstrateRPCClient:
             def exact_bytes(field: str, length: int) -> bytes:
                 value = payload[field]
                 if not isinstance(value, (bytes, bytearray, memoryview)):
-                    raise TypeError(
-                        f"SelectiveOmissionV3 {field} must be bytes-like"
-                    )
+                    raise TypeError(f"SelectiveOmissionV3 {field} must be bytes-like")
                 raw = bytes(value)
                 if len(raw) != length:
                     raise ValueError(
@@ -2782,9 +2794,7 @@ class SubstrateRPCClient:
             ),
         }
 
-    def _threshold_plan_snapshot_hash(
-        self, finality_reference: bytes | None
-    ) -> str:
+    def _threshold_plan_snapshot_hash(self, finality_reference: bytes | None) -> str:
         """Resolve and verify the finalized block used for plan reads.
 
         A supplied historical reference is authorized only when it is the
@@ -3292,9 +3302,7 @@ class SubstrateRPCClient:
             [int(task_id)],
             block_hash=finalized_hash,
         )
-        normalized = {
-            (int(epoch), str(worker)) for epoch, worker in epoch_workers
-        }
+        normalized = {(int(epoch), str(worker)) for epoch, worker in epoch_workers}
         selection_pending: set[tuple[int, str]] = set()
         for epoch, worker in sorted(normalized):
             raw = self._query_value(
@@ -3715,9 +3723,7 @@ class SubstrateRPCClient:
         Missing storage is a protocol mismatch, never permission to collapse
         commit and reveal into one copyable phase.
         """
-        raw = self._query_value(
-            "FlPow", "AuditVoteCommitDeadlines", ["0x" + key.hex()]
-        )
+        raw = self._query_value("FlPow", "AuditVoteCommitDeadlines", ["0x" + key.hex()])
         return int(raw) if raw is not None else None
 
     def audit_vote_commit(self, key: bytes) -> bytes | None:
@@ -3748,9 +3754,7 @@ class SubstrateRPCClient:
 
     def audit_challenge_attempt(self, key: bytes) -> int:
         """Current bounded challenge attempt for a base audit key."""
-        raw = self._query_value(
-            "FlPow", "AuditChallengeAttempts", ["0x" + key.hex()]
-        )
+        raw = self._query_value("FlPow", "AuditChallengeAttempts", ["0x" + key.hex()])
         return int(raw or 0)
 
     def settled_audit_vote(self, key: bytes) -> dict[str, Any] | None:
@@ -4401,6 +4405,55 @@ class SubstrateRPCClient:
             profile = next(iter(profile.keys()), None)
         return _verification_profile_value(profile)
 
+    def get_task_sketch_config(self, task_id: int) -> dict[str, Any] | None:
+        """Return the authoritative V2 sketch policy from a finalized task."""
+        finalized_hash = self._get_finalized_head_hash()
+        task = self._query_value(
+            "TaskRegistry", "Tasks", [task_id], block_hash=finalized_hash
+        )
+        if task is None:
+            raise ConnectionError(f"task {task_id} not found on chain")
+        if not isinstance(task, dict):
+            raise ConnectionError(f"task {task_id} has an invalid on-chain record")
+        profile = task.get("verification_profile")
+        if isinstance(profile, dict):
+            profile = next(iter(profile.keys()), None)
+        if _verification_profile_value(profile) != "V2Sketch":
+            return None
+        sketch = task.get("sketch_config")
+        if isinstance(sketch, dict) and set(sketch) == {"Some"}:
+            sketch = sketch["Some"]
+        if not isinstance(sketch, dict):
+            raise ConnectionError(f"task {task_id} is missing its V2 sketch config")
+        required = (
+            "quantization_bits",
+            "max_l2_norm_quantized",
+            "sketch_dim",
+            "opened_coords_per_round",
+            "params_id",
+            "min_worker_stake",
+        )
+        missing = [name for name in required if name not in sketch]
+        if missing:
+            raise ConnectionError(
+                f"task {task_id} sketch config is missing: {', '.join(missing)}"
+            )
+        try:
+            return {
+                "quantization_bits": int(sketch["quantization_bits"]),
+                "max_l2_norm_quantized": int(sketch["max_l2_norm_quantized"]),
+                "sketch_dim": int(sketch["sketch_dim"]),
+                "opened_coords_per_round": int(sketch["opened_coords_per_round"]),
+                "params_id": _strict_nonzero_hash32_bytes(
+                    sketch["params_id"], field="task sketch params_id"
+                ),
+                "min_worker_stake": int(sketch["min_worker_stake"]),
+            }
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ConnectionError(
+                f"task {task_id} has an invalid V2 sketch config"
+            ) from exc
+
     def get_task_profile(self, task_id: int) -> str:
         """Spec 15 data-plane profile of the on-chain task
         ("HorizontalAdapterFL" / "ModelParallelExperimental")."""
@@ -4471,9 +4524,7 @@ class SubstrateRPCClient:
 
     def get_reward_liabilities(self) -> dict[str, int]:
         """Return the two backed liability classes and their exact sum."""
-        epoch_pool = int(
-            self._query_value("Rewards", "TotalEpochPoolLiability") or 0
-        )
+        epoch_pool = int(self._query_value("Rewards", "TotalEpochPoolLiability") or 0)
         reward = int(self._query_value("Rewards", "TotalRewardLiability") or 0)
         return {
             "epoch_pool": epoch_pool,
@@ -4483,9 +4534,9 @@ class SubstrateRPCClient:
 
     def get_reward_pot_balance(self) -> int:
         """Free balance of the spec-34 Rewards sovereign account."""
-        account = self._query_value(
-            "System", "Account", [REWARD_POT_ACCOUNT_ID_HEX]
-        ) or {}
+        account = (
+            self._query_value("System", "Account", [REWARD_POT_ACCOUNT_ID_HEX]) or {}
+        )
         if not isinstance(account, dict):
             raise ConnectionError("System.Account returned a non-object reward pot")
         data = account.get("data") or account.get("Data") or {}
@@ -4838,8 +4889,7 @@ class SubstrateRPCClient:
                     raw_attributes = _dispatch_unwrap(attributes)
                     dispatch_error = (
                         raw_attributes[0]
-                        if isinstance(raw_attributes, (list, tuple))
-                        and raw_attributes
+                        if isinstance(raw_attributes, (list, tuple)) and raw_attributes
                         else None
                     )
                 details = _module_dispatch_error_details(
@@ -4863,8 +4913,7 @@ class SubstrateRPCClient:
                     raw_attributes = _dispatch_unwrap(attributes)
                     sudo_result = (
                         raw_attributes[0]
-                        if isinstance(raw_attributes, (list, tuple))
-                        and raw_attributes
+                        if isinstance(raw_attributes, (list, tuple)) and raw_attributes
                         else None
                     )
                 dispatch_error = _dispatch_item(sudo_result, "Err")
@@ -5589,9 +5638,7 @@ def _dispatch_item(value: Any, key: str) -> Any:
         return getattr(current, key, _DISPATCH_MISSING)
 
 
-def _dispatch_u8(
-    value: Any, *, encoded_lengths: tuple[int, ...] = (1, 4)
-) -> int:
+def _dispatch_u8(value: Any, *, encoded_lengths: tuple[int, ...] = (1, 4)) -> int:
     current = _dispatch_unwrap(value)
     if isinstance(current, bool):
         raise ValueError("boolean is not a dispatch-error byte")

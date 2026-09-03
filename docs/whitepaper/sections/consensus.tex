@@ -21,7 +21,7 @@ Purpose & Block production, tx ordering & Probabilistic contribution evidence \\
 Cycle time & $\sim$3 seconds (block) & $\sim$30 seconds (training round) \\
 Participants & 21 elected delegates & All registered workers \\
 Finality & GRANDPA & Per-epoch aggregation \\
-Output & Authored block & Verified gradient commitment \\
+Output & Authored block & Admitted commitment with checked scalar proofs \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -61,11 +61,11 @@ Broadcast shard assignments and minimum training steps $k$\;
 }
 
 \tcp{Secure Aggregation (Semi-Honest)}
-$\bar{g} \leftarrow \textsc{SecureAggregate}(\{g_i\}_{i \in \text{verified}})$ \tcp*{Masks cancel}
+$\bar{g} \leftarrow \textsc{SecureAggregate}(\{g_i\}_{i \in \text{admitted}})$ \tcp*{Masks cancel}
 $\mathcal{M}_n \leftarrow \mathcal{M}_{n-1} - \eta \cdot \bar{g}$\;
 
 \tcp{Rewards}
-$\mathbf{R} \leftarrow \textsc{ShapleyRewards}(\{w_i\}, \Delta\mathcal{L})$\;
+$\mathbf{R} \leftarrow \textsc{SettlePerCommitmentRewards}(\{w_i\})$ \tcp*{Worker-local quality factor}
 Upload $\mathcal{M}_n$ checkpoint to IPFS\;
 
 \Return{$\mathcal{M}_n, \mathbf{R}$}
@@ -79,17 +79,17 @@ The DPoS track uses a stake-weighted election to select the top 21 delegates at 
 
 The current implementation runs Aura slot authoring with GRANDPA finality over the DPoS-elected validator set; consensus keys rotate atomically with the DPoS session. Finalized blocks carry BFT safety as long as fewer than $1/3$ of delegates are malicious. Because DPoS delegates are economically bonded through staking, the cost of a finality attack scales linearly with the total staked value. Before finalization, best-chain blocks are not yet BFT-final.
 
-DPoS blocks contain standard transactions (token transfers, staking operations, governance votes) as well as FL-PoW gradient commitment extrinsics. Gradient commitments are verified as part of extrinsic execution: validators check task epoch, shard assignment, DP attestation, VSS public parameters, NIZK range and modular-consistency proofs, worker statistics, and the worker's VRF proof before accepting the commitment into on-chain verified storage. The expensive part that remains asynchronous is the optional off-chain re-execution audit selected after submission.
+DPoS blocks contain standard transactions (token transfers, staking operations, governance votes) as well as FL-PoW gradient commitment extrinsics. Commitments are verified as part of extrinsic execution: validators check task epoch, shard assignment, DP attestation, VSS public parameters, NIZK range and modular-consistency proofs, and the worker's VRF proof before accepting them into on-chain storage. The public norm statistic is untrusted telemetry and is not an admission or audit-selection input. The expensive part that remains asynchronous is the off-chain re-execution audit selected after submission.
 
-\subsection{FL-PoW Compute Verification}
+\subsection{FL-PoW Contribution Checks and Sampled Audits}
 
 The FL-PoW track operates at a coarser granularity than block production. Each FL-PoW ``round'' corresponds to one training iteration across all active workers and takes approximately 30 seconds, encompassing:
 
 \begin{enumerate}
     \item \textbf{Local training} ($\sim$20s in the historical benchmark): Each worker performs $k$ steps of SGD on its local data shard. Per-sample clipping and Gaussian DP-SGD are optional profile capabilities and are not proven by the chain.
-    \item \textbf{Commitment generation} ($\sim$200ms): The worker quantizes its gradient norm to a fixed-point integer, generates the VSS integer commitment $C_S$, and produces NIZK proofs $\pi_{\text{range}}$ and $\pi_{\text{mod}}$.
+    \item \textbf{Commitment generation} ($\sim$200ms): The worker quantizes a DP-noised norm-telemetry scalar, generates the VSS integer commitment $C_S$, and proves that chosen scalar's range and commitment consistency. This is not evidence that training produced it.
     \item \textbf{On-chain submission and verification} ($\sim$5s): The commitment is submitted as a blockchain extrinsic. Validators verify the NIZK proofs on-chain ($\sim$50ms per proof).
-    \item \textbf{Secure aggregation} ($\sim$5s): Verified workers participate in the four-phase Bonawitz protocol to compute the aggregate gradient without revealing individual contributions.
+    \item \textbf{Secure aggregation} ($\sim$5s): Admitted workers participate in the four-phase Bonawitz protocol to compute the aggregate update without revealing individual contributions under the stated semi-honest/collusion assumptions.
 \end{enumerate}
 
 \subsection{Adaptive Difficulty}
@@ -130,7 +130,7 @@ Each gradient commitment submitted to the chain contains:
     \item \textbf{VSS commitment}: $C_S = g^S \cdot h^r \bmod N$, the integer commitment to the quantized gradient norm.
     \item \textbf{Range proof} ($\pi_{\text{range}}$): Boudot square decomposition proving $0 \leq S < P_{\min}$.
     \item \textbf{Mod proof} ($\pi_{\text{mod}}$): Shifted-base $\Sigma$-protocol proving $S \equiv s_i \pmod{p_i}$ for the assigned shard.
-    \item \textbf{Statistics}: quantized norm $S$, local sample count, actual training steps.
+    \item \textbf{Worker-declared telemetry}: quantized scalar $S$, bounded sample count, and bounded step count. These fields are not proof that every sample or step was used.
     \item \textbf{DP attestation}: $H(\text{noise\_seed} \| \sigma)$ committing to the DP noise parameters.
     \item \textbf{Audit data}: VRF output for probabilistic audit selection.
 \end{itemize}

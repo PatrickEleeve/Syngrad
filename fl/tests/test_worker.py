@@ -8,12 +8,14 @@ from flchain_fl import (
     FLWorker,
     InMemoryChainClient,
     LocalTrainer,
+    PrivacyConfig,
     TrainerConfig,
 )
 from flchain_fl.vss_prover import PublicParams
 from flchain_fl.worker import (
     PendingCommitmentRecoveryError,
     _allow_insecure_grpc_target,
+    _apply_authoritative_sketch_config,
     _apply_privacy_env,
     _build_chain_client,
     _build_worker_audit_reveal_store,
@@ -27,6 +29,8 @@ from flchain_fl.worker import (
     _resolve_round_epoch,
     _sign_vrf,
     _single_implicit_shard,
+    _trainer_update_vector_length,
+    _validate_v2_model_shape,
 )
 
 
@@ -49,6 +53,93 @@ def test_implicit_shard_resolution_rejects_multiple_assignments():
     assert _single_implicit_shard([2, 2]) == 2
     with pytest.raises(RuntimeError, match="multiple on-chain shard assignments"):
         _single_implicit_shard([0, 1])
+
+
+def test_v2_shape_preflight_rejects_legacy_demo_and_shard_too_small():
+    class _Tensor:
+        def __init__(self, size):
+            self._size = size
+
+        def numel(self):
+            return self._size
+
+    class _Model:
+        def __init__(self, size):
+            self._size = size
+
+        def state_dict(self):
+            return {"weight": _Tensor(self._size)}
+
+    legacy = SimpleNamespace(model=_Model(9), adapter_only=False)
+    compatible = SimpleNamespace(model=_Model(256), adapter_only=False)
+    assert _trainer_update_vector_length(compatible) == 256
+
+    with pytest.raises(RuntimeError, match="committed_vector_length=9"):
+        _validate_v2_model_shape(
+            legacy,
+            sketch_dim=64,
+            num_shards=1,
+            shard_ranges=False,
+            model_name="demo",
+        )
+    assert _validate_v2_model_shape(
+        compatible,
+        sketch_dim=128,
+        num_shards=1,
+        shard_ranges=False,
+        model_name="demo-v2",
+    ) == (256, 256)
+    with pytest.raises(RuntimeError, match="committed_vector_length=64"):
+        _validate_v2_model_shape(
+            compatible,
+            sketch_dim=128,
+            num_shards=4,
+            shard_ranges=True,
+            model_name="demo-v2",
+        )
+
+
+def test_authoritative_task_sketch_drives_worker_encoding_config():
+    config = FLConfig()
+    params_id = b"p" * 32
+    _apply_authoritative_sketch_config(
+        config,
+        params_id,
+        {
+            "quantization_bits": 20,
+            "max_l2_norm_quantized": 3 * (1 << 20),
+            "sketch_dim": 64,
+            "opened_coords_per_round": 128,
+            "params_id": params_id,
+            "min_worker_stake": 10,
+        },
+    )
+
+    assert config.verification.v2_quantization_bits == 20
+    assert config.verification.max_l2_norm == 3.0
+    assert config.verification.sketch_dim == 64
+    assert config.verification.opened_coords_per_round == 128
+    assert config.verification.rsa_params_id == params_id.hex()
+
+    with pytest.raises(RuntimeError, match="params_id differs"):
+        _apply_authoritative_sketch_config(
+            config,
+            b"x" * 32,
+            {
+                "quantization_bits": 20,
+                "max_l2_norm_quantized": 3 * (1 << 20),
+                "sketch_dim": 64,
+                "opened_coords_per_round": 128,
+                "params_id": params_id,
+                "min_worker_stake": 10,
+            },
+        )
+
+
+@pytest.mark.parametrize("active_params_id", [b"", b"x" * 31, b"\x00" * 32])
+def test_authoritative_task_sketch_rejects_invalid_active_params_id(active_params_id):
+    with pytest.raises(ValueError, match="public-parameter id"):
+        _apply_authoritative_sketch_config(FLConfig(), active_params_id, {})
 
 
 def test_public_params_from_proto_validates_aggregator_params(monkeypatch):
@@ -481,16 +572,18 @@ def test_worker_builds_v2_vector_metadata_for_commitment():
     client = InMemoryChainClient()
     config = FLConfig()
     config.verification.profile = "v2_sketch"
-    config.verification.sketch_dim = 3
+    config.verification.sketch_dim = 64
     worker = FLWorker(config, client)
+    quantized_values = [11, -22, 33, *([0] * 61)]
+    salts = [bytes([index + 1]) * 16 for index in range(64)]
 
     result = worker.process_v2_vector_round(
         gradient_norm=1.2,
-        quantized_values=[11, -22, 33],
+        quantized_values=quantized_values,
         shard_index=0,
         num_samples=32,
         epoch=1,
-        salts=[b"a" * 16, b"b" * 16, b"c" * 16],
+        salts=salts,
         sketch_seed=b"s" * 32,
     )
 
@@ -507,19 +600,21 @@ def test_worker_uses_ceremony_bound_task_params_id_for_v2_commitment():
     client = InMemoryChainClient()
     config = FLConfig()
     config.verification.profile = "v2_sketch"
-    config.verification.sketch_dim = 3
+    config.verification.sketch_dim = 64
     worker = FLWorker(config, client)
     ceremony_bound_id = bytes.fromhex("a5" * 32)
     assert ceremony_bound_id != worker.params.params_id()
     worker.update_public_params(worker.params, params_id=ceremony_bound_id)
+    quantized_values = [11, -22, 33, *([0] * 61)]
+    salts = [bytes([index + 1]) * 16 for index in range(64)]
 
     worker.process_v2_vector_round(
         gradient_norm=1.2,
-        quantized_values=[11, -22, 33],
+        quantized_values=quantized_values,
         shard_index=0,
         num_samples=32,
         epoch=1,
-        salts=[b"a" * 16, b"b" * 16, b"c" * 16],
+        salts=salts,
         sketch_seed=b"s" * 32,
     )
 
@@ -626,6 +721,391 @@ def test_privacy_environment_overrides_are_validated(monkeypatch):
     monkeypatch.setenv("DP_SAMPLING_RATE", "0")
     with pytest.raises(ValueError, match="DP_SAMPLING_RATE"):
         _apply_privacy_env(FLConfig())
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("DP_SIGMA", "nan"),
+        ("DP_SIGMA", "inf"),
+        ("MAX_GRADIENT_NORM", "nan"),
+        ("DP_TARGET_EPSILON", "inf"),
+        ("DP_DELTA", "nan"),
+        ("DP_SAMPLING_RATE", "inf"),
+    ],
+)
+def test_non_finite_privacy_environment_is_rejected(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValueError, match=name):
+        _apply_privacy_env(FLConfig())
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_worker_rejects_non_finite_round_values_before_dp_spend(value):
+    client = InMemoryChainClient()
+    worker = FLWorker(FLConfig(), client)
+
+    with pytest.raises(ValueError, match="gradient_norm"):
+        worker.process_round(value, shard_index=0, num_samples=8, epoch=1, loss=0.5)
+    with pytest.raises(ValueError, match="loss"):
+        worker.process_round(0.5, shard_index=0, num_samples=8, epoch=1, loss=value)
+
+    assert worker.dp_accountant.steps == 0
+    assert worker.audit_reveals == {}
+    assert client.list_commitments(1) == []
+
+
+def test_worker_rejects_negative_gradient_norm_before_dp_spend():
+    client = InMemoryChainClient()
+    worker = FLWorker(FLConfig(), client)
+
+    with pytest.raises(ValueError, match="gradient_norm"):
+        worker.process_round(-1.0, shard_index=0, num_samples=8, epoch=1, loss=-1.0)
+
+    assert worker.dp_accountant.steps == 0
+    assert worker.audit_reveals == {}
+    assert client.list_commitments(1) == []
+
+
+def test_v2_local_inputs_fail_before_payload_preparer():
+    worker = FLWorker(FLConfig(), InMemoryChainClient())
+    calls = 0
+
+    def payload_preparer(**_kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("payload preparation must not start")
+
+    base = {
+        "gradient_norm": 0.5,
+        "quantized_values": [1, 2],
+        "shard_index": 0,
+        "num_samples": 8,
+        "epoch": 1,
+        "payload_preparer": payload_preparer,
+    }
+    with pytest.raises(ValueError, match="salts"):
+        worker.process_v2_vector_round(**base, salts=[])
+    with pytest.raises(ValueError, match="salt"):
+        worker.process_v2_vector_round(**base, salts=[b"short", b"x" * 16])
+    with pytest.raises(ValueError, match="sketch_seed"):
+        worker.process_v2_vector_round(**base, sketch_seed=b"")
+    with pytest.raises(ValueError, match="local_transform"):
+        worker.process_v2_vector_round(**base, local_transform=[])
+    with pytest.raises(ValueError, match="num_leaves"):
+        worker.process_v2_vector_round(
+            **base,
+            transcript_meta={
+                "training_commitment": b"t" * 32,
+                "transcript_root": b"r" * 32,
+                "num_leaves": 49,
+                "scale_log2": 16,
+            },
+        )
+
+    assert calls == 0
+    assert worker.dp_accountant.steps == 0
+
+
+def test_v2_budget_preflight_runs_before_payload_preparer():
+    config = FLConfig()
+    config.privacy.dp_target_epsilon = 1e-12
+    worker = FLWorker(config, InMemoryChainClient())
+    calls = 0
+
+    def payload_preparer(**_kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("payload preparation must not start")
+
+    with pytest.raises(RuntimeError, match="privacy budget exhausted"):
+        worker.process_v2_vector_round(
+            gradient_norm=0.5,
+            quantized_values=[1, 2],
+            shard_index=0,
+            num_samples=8,
+            epoch=1,
+            payload_preparer=payload_preparer,
+        )
+
+    assert calls == 0
+
+
+def test_invalid_high_level_round_identity_fails_before_training():
+    worker = FLWorker(FLConfig(), InMemoryChainClient())
+
+    class NeverTrain:
+        def train_steps(self, _steps):
+            raise AssertionError("training must not start")
+
+    with pytest.raises(ValueError, match="epoch"):
+        worker.process_training_round(NeverTrain(), shard_index=0, epoch=-1)
+    with pytest.raises(ValueError, match="shard_index"):
+        worker.process_v2_training_round(NeverTrain(), shard_index=99, epoch=1)
+
+
+def test_compression_mode_fails_closed_in_production(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    monkeypatch.setenv("FLCHAIN_COMPRESSION", "topk_ef")
+
+    with pytest.raises(RuntimeError, match="production top-k compression is disabled"):
+        FLWorker(FLConfig(), InMemoryChainClient())
+
+
+def test_deployment_mode_typo_fails_closed_before_worker_security_gates(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "prodution")
+
+    with pytest.raises(ValueError, match="FLCHAIN_DEPLOYMENT_MODE"):
+        FLWorker(FLConfig(), InMemoryChainClient())
+
+
+def test_unknown_compression_mode_is_rejected(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_COMPRESSION", "mystery")
+
+    with pytest.raises(ValueError, match="FLCHAIN_COMPRESSION"):
+        FLWorker(FLConfig(), InMemoryChainClient())
+
+
+def test_v2_compression_is_shard_local_and_commits_residual_after_success(
+    monkeypatch,
+):
+    monkeypatch.setenv("FLCHAIN_COMPRESSION", "topk_ef")
+    monkeypatch.setenv("FLCHAIN_TOPK", "1")
+    monkeypatch.setenv("FLCHAIN_SHARD_RANGES", "1")
+    worker = FLWorker(FLConfig(), InMemoryChainClient())
+
+    class Model:
+        values = [0.0, 0.0, 0.0, 0.0]
+
+        def state_dict(self):
+            return {"weight": list(self.values)}
+
+    class Trainer:
+        model = Model()
+        adapter_only = False
+
+        def train_steps(self, steps):
+            self.model.values = [100.0, 1.0, 0.5, 0.25]
+            return SimpleNamespace(
+                gradient_norm=1.0,
+                loss=0.5,
+                num_samples=8,
+                num_steps=steps,
+            )
+
+    captured = {}
+
+    def submit(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(v2_update={"local_transform": kwargs["local_transform"]})
+
+    monkeypatch.setattr(worker, "process_v2_vector_round", submit)
+    result = worker.process_v2_training_round(Trainer(), shard_index=1, epoch=1)
+
+    # Four model coordinates / four CRT shards => shard 1 owns only the second
+    # coordinate. Full-vector top-k would have selected 100 from shard 0 and
+    # submitted zero here; shard-first compression preserves this shard's 1.0.
+    assert captured["quantized_values"] == [1 << 24]
+    assert result.v2_update["local_transform"]["compression"] == {
+        "compression_version": 1,
+        "compression_top_k": 1,
+    }
+    _settings, compressor = next(iter(worker._compressors.values()))
+    assert compressor.residual == [0.0]
+
+
+def test_failed_v2_submission_does_not_advance_compression_residual(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_COMPRESSION", "topk_ef")
+    monkeypatch.setenv("FLCHAIN_TOPK", "1")
+    worker = FLWorker(FLConfig(), InMemoryChainClient())
+
+    class Model:
+        values = [0.0, 0.0]
+
+        def state_dict(self):
+            return {"weight": list(self.values)}
+
+    class Trainer:
+        model = Model()
+        adapter_only = False
+
+        def train_steps(self, steps):
+            self.model.values = [1.0, 0.5]
+            return SimpleNamespace(
+                gradient_norm=1.0,
+                loss=0.5,
+                num_samples=8,
+                num_steps=steps,
+            )
+
+    def fail_submit(**_kwargs):
+        raise RuntimeError("injected submit failure")
+
+    monkeypatch.setattr(worker, "process_v2_vector_round", fail_submit)
+    with pytest.raises(RuntimeError, match="injected submit failure"):
+        worker.process_v2_training_round(Trainer(), shard_index=0, epoch=1)
+
+    _settings, compressor = next(iter(worker._compressors.values()))
+    assert compressor.residual == []
+
+
+def test_worker_revalidates_mutated_privacy_config_on_startup():
+    config = FLConfig()
+    config.privacy.dp_sigma = float("nan")
+
+    with pytest.raises(ValueError, match="dp_sigma"):
+        FLWorker(config, InMemoryChainClient())
+
+
+def test_sigma_below_runtime_floor_cannot_round_up_into_valid_policy():
+    with pytest.raises(ValueError, match="dp_sigma"):
+        PrivacyConfig(dp_sigma=0.099_999_6)
+
+
+def test_worker_revalidates_mutated_verification_config_on_startup():
+    config = FLConfig()
+    config.verification.v2_quantization_bits = 65
+
+    with pytest.raises(ValueError, match="v2_quantization_bits"):
+        FLWorker(config, InMemoryChainClient())
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value", "message"),
+    [
+        ("chain", "task_id", -1, "task_id"),
+        ("chain", "task_id", 1 << 64, "task_id"),
+        ("worker", "local_steps", 1.5, "local_steps"),
+        ("worker", "local_steps", 1 << 32, "local_steps"),
+        ("worker", "batch_size", 0, "batch_size"),
+    ],
+)
+def test_worker_revalidates_mutated_wire_config_on_startup(
+    section, field, value, message
+):
+    config = FLConfig()
+    setattr(getattr(config, section), field, value)
+
+    with pytest.raises(ValueError, match=message):
+        FLWorker(config, InMemoryChainClient())
+
+
+def test_privacy_config_rejects_unlimited_or_zero_policy():
+    with pytest.raises(ValueError, match="dp_target_epsilon"):
+        PrivacyConfig(dp_target_epsilon=float("inf"))
+    with pytest.raises(ValueError, match="dp_sigma"):
+        PrivacyConfig(dp_sigma=0.0)
+    with pytest.raises(ValueError, match="runtime policy range"):
+        PrivacyConfig(dp_sigma=0.05)
+    with pytest.raises(ValueError, match="runtime policy range"):
+        PrivacyConfig(dp_sigma=5.1)
+    with pytest.raises(ValueError, match="quantization_bits"):
+        PrivacyConfig(quantization_bits=16.0)
+    with pytest.raises(ValueError, match="uint64 telemetry"):
+        PrivacyConfig(quantization_bits=64)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_gradient_norm", True),
+        ("dp_sigma", True),
+        ("dp_target_epsilon", True),
+        ("dp_delta", True),
+        ("dp_sampling_rate", True),
+    ],
+)
+def test_privacy_config_rejects_boolean_numeric_policies(field, value):
+    with pytest.raises(ValueError, match=field):
+        PrivacyConfig(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("num_samples", 1 << 32, "num_samples"),
+        ("num_steps", 1 << 32, "num_steps"),
+        ("epoch", 1 << 32, "epoch"),
+        ("shard_index", 1 << 16, "shard_index"),
+    ],
+)
+def test_round_wire_integers_fail_before_dp_spend(field, value, message):
+    client = InMemoryChainClient()
+    worker = FLWorker(FLConfig(), client)
+    arguments = {
+        "gradient_norm": 0.5,
+        "shard_index": 0,
+        "num_samples": 8,
+        "epoch": 1,
+        "num_steps": 50,
+        "loss": 0.5,
+    }
+    arguments[field] = value
+
+    with pytest.raises(ValueError, match=message):
+        worker.process_round(**arguments)
+
+    assert worker.dp_accountant.steps == 0
+    assert worker.audit_reveals == {}
+    assert client.list_commitments(1) == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"gradient_norm": float("nan")}, "gradient_norm"),
+        ({"loss": float("inf")}, "loss"),
+        ({"quantized_values": [1 << 127]}, "signed 128-bit"),
+    ],
+)
+def test_v2_invalid_input_fails_before_payload_preparation(overrides, message):
+    client = InMemoryChainClient()
+    worker = FLWorker(FLConfig(), client)
+    calls = []
+
+    def prepare_payload(**kwargs):
+        calls.append(kwargs)
+        return {}
+
+    arguments = {
+        "gradient_norm": 0.5,
+        "quantized_values": [1, -1],
+        "shard_index": 0,
+        "num_samples": 8,
+        "epoch": 1,
+        "num_steps": 50,
+        "loss": 0.5,
+        "payload_preparer": prepare_payload,
+    }
+    arguments.update(overrides)
+
+    with pytest.raises((ValueError, FloatingPointError), match=message):
+        worker.process_v2_vector_round(**arguments)
+
+    assert calls == []
+    assert worker.dp_accountant.steps == 0
+    assert worker.audit_reveals == {}
+
+
+def test_direct_malformed_v2_update_fails_before_dp_spend():
+    client = InMemoryChainClient()
+    worker = FLWorker(FLConfig(), client)
+
+    with pytest.raises(ValueError, match="v2_update"):
+        worker.process_round(
+            gradient_norm=0.5,
+            shard_index=0,
+            num_samples=8,
+            epoch=1,
+            num_steps=50,
+            loss=0.5,
+            v2_update=[],
+        )
+
+    assert worker.dp_accountant.steps == 0
+    assert worker.audit_reveals == {}
+    assert client.list_commitments(1) == []
 
 
 # === DP/VSS range-coherence preflight ====================================

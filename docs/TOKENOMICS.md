@@ -122,7 +122,7 @@ cheating, so permitting them re-opens the gap for any task that opts out.
 
 Deterrence is meaningful only if honest rewards are payable without introducing
 an inflation path. Task creation therefore reserves a creator-funded budget.
-When a verified contribution becomes eligible for the epoch pool,
+When a protocol-admitted contribution becomes eligible for the epoch pool,
 task-registry moves the amount actually drawn from that named reserve into the
 rewards pallet's `fl/rewar` sovereign account. The epoch pool is recorded only
 after that currency movement. This is a transfer of existing issuance, not a

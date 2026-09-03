@@ -2,10 +2,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import math
+from numbers import Real
 import os
 import secrets
 from typing import Any
 
+from .config import (
+    DP_POLICY_QUANT_SCALE,
+    MAX_QUANTIZATION_BITS,
+    normalize_deployment_mode,
+)
 from .dp import DP_SEED_BYTES
 from .gradient_quantizer import GradientQuantizer
 
@@ -18,27 +25,56 @@ except ImportError:  # pragma: no cover - exercised when the wheel is not instal
 # Fixed-point scale used to quantize the DP noise multiplier (sigma) into the
 # integer ``dp_sigma_quantized`` field that is committed on-chain. Must match
 # the on-chain minimum-sigma floor (pallet_fl_pow::Config::MinDpSigmaQuantized).
-DP_SIGMA_QUANT_SCALE = 1_000_000
+DP_SIGMA_QUANT_SCALE = DP_POLICY_QUANT_SCALE
 
 # Fixed-point scale for the per-sample clipping bound committed in the M7
 # DP policy (``DpPolicyData::clip_norm_quantized`` on-chain).
-DP_CLIP_QUANT_SCALE = 1_000_000
+DP_CLIP_QUANT_SCALE = DP_POLICY_QUANT_SCALE
 
 #: Accountant identifier for the RDP moments accountant
 #: (``flchain_fl_pow::DP_ACCOUNTANT_ID_RDP`` on-chain).
 DP_ACCOUNTANT_ID_RDP = 1
 
 
+def _positive_finite_real(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a positive finite value")
+    try:
+        normalized = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive finite value") from exc
+    if not math.isfinite(normalized) or normalized <= 0.0:
+        raise ValueError(f"{name} must be a positive finite value")
+    return normalized
+
+
 def quantize_dp_sigma(dp_sigma: float) -> int:
     """Quantize the DP noise multiplier to the fixed-point integer scale used
-    on-chain. Clamped to non-negative."""
-    return max(0, round(float(dp_sigma) * DP_SIGMA_QUANT_SCALE))
+    on-chain."""
+    value = _positive_finite_real(dp_sigma, "dp_sigma")
+    scaled = value * DP_SIGMA_QUANT_SCALE
+    if not math.isfinite(scaled):
+        raise ValueError("dp_sigma is outside the on-chain u64 range")
+    # The chain's charge decreases as sigma increases. Rounding down ensures
+    # the billed public value is never larger (and therefore never cheaper)
+    # than the multiplier used locally.
+    quantized = math.floor(scaled)
+    if quantized <= 0 or quantized > (1 << 64) - 1:
+        raise ValueError("dp_sigma is outside the on-chain u64 range")
+    return quantized
 
 
 def quantize_dp_clip_norm(clip_norm: float) -> int:
     """Quantize the per-sample clipping bound to the on-chain fixed-point
-    scale. Clamped to non-negative."""
-    return max(0, round(float(clip_norm) * DP_CLIP_QUANT_SCALE))
+    scale."""
+    value = _positive_finite_real(clip_norm, "clip_norm")
+    scaled = value * DP_CLIP_QUANT_SCALE
+    if not math.isfinite(scaled):
+        raise ValueError("clip_norm is outside the on-chain u64 range")
+    quantized = round(scaled)
+    if quantized <= 0 or quantized > (1 << 64) - 1:
+        raise ValueError("clip_norm is outside the on-chain u64 range")
+    return quantized
 
 
 @dataclass(slots=True, frozen=True)
@@ -46,17 +82,32 @@ class DpPolicy:
     """Full DP policy bound into the M7 noise attestation preimage.
 
     Mirror of the on-chain ``flchain_fl_pow::DpPolicyData``. All fields are
-    committed: a worker that trains under a different policy than it committed
-    fails the attestation recomputation during audit re-execution.
+    committed, so an auditor can detect a reveal that differs from the on-chain
+    declaration. The commitment alone does **not** prove that local training
+    executed DP-SGD or actually used the declared policy.
     """
 
-    #: Poisson subsampling rate q in milli-units (``round(q * 1000)``,
-    #: clamped to [1, 1000] on-chain).
+    #: Poisson subsampling rate q in milli-units (``ceil(q * 1000)``).
     sample_rate_milli: int
     #: Per-sample clipping bound C at :data:`DP_CLIP_QUANT_SCALE`.
     clip_norm_quantized: int
     #: Accountant type id (:data:`DP_ACCOUNTANT_ID_RDP`).
     accountant_id: int = DP_ACCOUNTANT_ID_RDP
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("sample_rate_milli", self.sample_rate_milli),
+            ("clip_norm_quantized", self.clip_norm_quantized),
+            ("accountant_id", self.accountant_id),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{name} must be an integer")
+        if not 1 <= self.sample_rate_milli <= 1_000:
+            raise ValueError("sample_rate_milli must be in [1, 1000]")
+        if not 1 <= self.clip_norm_quantized <= (1 << 64) - 1:
+            raise ValueError("clip_norm_quantized must be a positive u64")
+        if self.accountant_id != DP_ACCOUNTANT_ID_RDP:
+            raise ValueError(f"accountant_id must be {DP_ACCOUNTANT_ID_RDP} (RDP)")
 
     @classmethod
     def from_floats(
@@ -66,11 +117,19 @@ class DpPolicy:
         clip_norm: float,
         accountant_id: int = DP_ACCOUNTANT_ID_RDP,
     ) -> "DpPolicy":
-        sample_rate_milli = min(1_000, max(1, round(float(sample_rate) * 1_000)))
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, Real):
+            raise ValueError("sample_rate must be a finite value in (0, 1]")
+        rate = float(sample_rate)
+        if not math.isfinite(rate) or not 0.0 < rate <= 1.0:
+            raise ValueError("sample_rate must be a finite value in (0, 1]")
+        # A policy commitment must never advertise a LOWER sampling rate than
+        # the accountant charged. Ceiling is conservative at the wire's
+        # milli-unit precision; every valid positive q remains encodable.
+        sample_rate_milli = math.ceil(rate * 1_000)
         return cls(
             sample_rate_milli=sample_rate_milli,
             clip_norm_quantized=quantize_dp_clip_norm(clip_norm),
-            accountant_id=int(accountant_id),
+            accountant_id=accountant_id,
         )
 
     def as_dict(self) -> dict[str, int]:
@@ -99,11 +158,12 @@ def _dp_noise_commitment(
              ‖ sample_rate_milli(4B BE) ‖ clip_norm_quantized(8B BE)
              ‖ accountant_id(1B) )
 
-    Including the committed fields in the preimage ties the on-chain claims
-    to the attestation, so a worker cannot declare one policy on-chain while
-    having trained under another without the mismatch surfacing when the
-    attestation is recomputed during audit re-execution.
+    Including the fields in the preimage ties later disclosure to the on-chain
+    declaration. It does not authenticate how the worker actually trained;
+    that requires independent re-execution or a future training proof.
     """
+    if len(dp_noise_seed) != DP_SEED_BYTES:
+        raise ValueError(f"dp_noise_seed must be exactly {DP_SEED_BYTES} bytes")
     sigma_quantized = quantize_dp_sigma(dp_sigma)
     hasher = hashlib.sha256()
     hasher.update(dp_noise_seed)
@@ -127,17 +187,20 @@ def verify_dp_noise_commitment(
     """Recompute the DP noise attestation from a revealed ``(seed, sigma[,
     policy])`` and compare it to the on-chain commitment.
 
-    Used by the probabilistic audit path: a worker that committed a high
-    ``dp_sigma_quantized`` (or a different policy) on-chain but used other
-    values to generate noise will fail this check, which the auditor flags as
-    an ``AuditFailure``. ``dp_policy=None`` verifies a legacy pre-M7
-    attestation.
+    Used by the probabilistic audit path to verify disclosure consistency. A
+    worker that reveals a different sigma, seed, or policy fails this check;
+    the check does not prove which values were used during private training.
+    ``dp_policy=None`` verifies a legacy pre-M7 attestation.
 
-    This is the commitment-binding half of the DP audit re-execution; the full
-    check (including the optional gradient-statistic re-execution) is available
-    via ``flchain_fl.dp_audit.audit_dp_attestation``.
+    ``flchain_fl.dp_audit.audit_dp_attestation`` also exposes an optional
+    scalar-consistency helper. That comparison is sound only if an independent
+    source supplies the same full-round statistic; current sampled PoTT does
+    not do so.
     """
-    expected = _dp_noise_commitment(dp_noise_seed, dp_sigma, dp_policy)
+    try:
+        expected = _dp_noise_commitment(dp_noise_seed, dp_sigma, dp_policy)
+    except (OverflowError, TypeError, ValueError):
+        return False
     actual = (
         dp_noise_commitment.hex()
         if isinstance(dp_noise_commitment, (bytes, bytearray))
@@ -264,11 +327,15 @@ class PublicParams:
         return self.rsa_modulus.bit_length() < 2048
 
     def validate(self, *, allow_insecure_demo: bool = False) -> bool:
-        if _rust_privacy is not None and hasattr(_rust_privacy.PublicParams, "from_components"):
+        if _rust_privacy is not None and hasattr(
+            _rust_privacy.PublicParams, "from_components"
+        ):
             _to_rust_public_params(self).validate(allow_insecure_demo)
             return True
         if not allow_insecure_demo and self.is_demo():
-            raise ValueError("RSA modulus must be at least 2048 bits for production parameters")
+            raise ValueError(
+                "RSA modulus must be at least 2048 bits for production parameters"
+            )
         if self.generator_g <= 1 or self.generator_h <= 1:
             raise ValueError("generators must be non-trivial")
         if self.generator_g == self.generator_h:
@@ -335,7 +402,10 @@ class PublicParams:
             randomness_bound_l=int(data["randomness_bound_l"]),
         )
         expected_id = data.get("params_id")
-        if expected_id is not None and params.params_id().hex() != str(expected_id).lower():
+        if (
+            expected_id is not None
+            and params.params_id().hex() != str(expected_id).lower()
+        ):
             raise ValueError("params_id does not match the serialized parameters")
         return params
 
@@ -423,6 +493,40 @@ class VSSConfig:
     use_rust_backend: bool = False
     max_gradient_norm: float = 10.0
 
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.quantization_bits, bool)
+            or not isinstance(self.quantization_bits, int)
+            or not 0 <= self.quantization_bits <= MAX_QUANTIZATION_BITS
+        ):
+            raise ValueError(
+                f"quantization_bits must be an integer in [0, {MAX_QUANTIZATION_BITS}]"
+            )
+        if not isinstance(self.crt_primes, (tuple, list)) or not self.crt_primes:
+            raise ValueError("crt_primes must be a non-empty sequence")
+        normalized_primes: list[int] = []
+        for prime in self.crt_primes:
+            if (
+                isinstance(prime, bool)
+                or not isinstance(prime, int)
+                or not 2 <= prime <= (1 << 64) - 1
+            ):
+                raise ValueError("crt_primes must contain uint64 values >= 2")
+            normalized_primes.append(prime)
+        if len(set(normalized_primes)) != len(normalized_primes):
+            raise ValueError("crt_primes must be distinct")
+        for index, left in enumerate(normalized_primes):
+            if any(
+                math.gcd(left, right) != 1 for right in normalized_primes[index + 1 :]
+            ):
+                raise ValueError("crt_primes must be pairwise coprime")
+        self.crt_primes = tuple(normalized_primes)
+        if type(self.use_rust_backend) is not bool:
+            raise ValueError("use_rust_backend must be a boolean")
+        self.max_gradient_norm = _positive_finite_real(
+            self.max_gradient_norm, "max_gradient_norm"
+        )
+
 
 @dataclass(slots=True)
 class ProofContext:
@@ -433,26 +537,44 @@ class ProofContext:
     model_hash: bytes
 
     def __post_init__(self) -> None:
-        if len(self.model_hash) != 32:
+        for name, value, upper in (
+            ("task_id", self.task_id, (1 << 64) - 1),
+            ("epoch", self.epoch, (1 << 32) - 1),
+            ("shard_index", self.shard_index, (1 << 16) - 1),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 0 <= value <= upper
+            ):
+                raise ValueError(f"{name} is outside its unsigned protocol range")
+        if not isinstance(self.worker, (bytes, bytearray)) or not self.worker:
+            raise ValueError("worker must be non-empty bytes")
+        if (
+            not isinstance(self.model_hash, (bytes, bytearray))
+            or len(self.model_hash) != 32
+        ):
             raise ValueError("model_hash must be exactly 32 bytes")
+        self.worker = bytes(self.worker)
+        self.model_hash = bytes(self.model_hash)
 
     def as_rust_dict(self) -> dict[str, Any]:
         return {
-            "task_id": int(self.task_id),
-            "epoch": int(self.epoch),
-            "shard_index": int(self.shard_index),
-            "worker": bytes(self.worker),
-            "model_hash": bytes(self.model_hash),
+            "task_id": self.task_id,
+            "epoch": self.epoch,
+            "shard_index": self.shard_index,
+            "worker": self.worker,
+            "model_hash": self.model_hash,
         }
 
     def transcript_parts(self) -> tuple[bytes, ...]:
         return (
             b"flchain-proof-context-v1",
-            int(self.task_id).to_bytes(8, "big"),
-            int(self.epoch).to_bytes(4, "big"),
-            int(self.shard_index).to_bytes(2, "big"),
-            bytes(self.worker),
-            bytes(self.model_hash),
+            self.task_id.to_bytes(8, "big"),
+            self.epoch.to_bytes(4, "big"),
+            self.shard_index.to_bytes(2, "big"),
+            self.worker,
+            self.model_hash,
         )
 
 
@@ -501,20 +623,31 @@ class CommitmentBundle:
             if self.commitment != _bytes_to_int(self.vss_bundle["commitment_value"]):
                 return False
             context = self.proof_context.as_rust_dict() if self.proof_context else None
-            return bool(_rust_privacy.py_verify_bundle(rust_params, self.vss_bundle, context))
+            return bool(
+                _rust_privacy.py_verify_bundle(rust_params, self.vss_bundle, context)
+            )
 
         if self.range_proof.claimed_value != self.quantized_norm:
             return False
-        if self.public_mod_proof is not None and self.public_mod_proof.claimed_value != self.quantized_norm:
+        if (
+            self.public_mod_proof is not None
+            and self.public_mod_proof.claimed_value != self.quantized_norm
+        ):
             return False
         if self.mod_proof.claimed_value != self.quantized_norm:
             return False
-        if self.quantized_norm >= params.p_min or self.quantized_norm >= params.lift_prime:
+        if (
+            self.quantized_norm >= params.p_min
+            or self.quantized_norm >= params.lift_prime
+        ):
             return False
 
         adjusted_range = (
             self.commitment
-            * _mod_inverse(pow(params.generator_g, self.quantized_norm, params.rsa_modulus), params.rsa_modulus)
+            * _mod_inverse(
+                pow(params.generator_g, self.quantized_norm, params.rsa_modulus),
+                params.rsa_modulus,
+            )
         ) % params.rsa_modulus
         range_challenge = _challenge(
             b"flchain-range-v1",
@@ -544,9 +677,13 @@ class CommitmentBundle:
             return False
         adjusted_mod = (
             self.commitment
-            * _mod_inverse(pow(params.generator_g, residue, params.rsa_modulus), params.rsa_modulus)
+            * _mod_inverse(
+                pow(params.generator_g, residue, params.rsa_modulus), params.rsa_modulus
+            )
         ) % params.rsa_modulus
-        g_tilde = pow(params.generator_g, self.mod_proof.shard_prime, params.rsa_modulus)
+        g_tilde = pow(
+            params.generator_g, self.mod_proof.shard_prime, params.rsa_modulus
+        )
         mod_challenge = _challenge(
             b"flchain-mod-v1",
             *(self.proof_context.transcript_parts() if self.proof_context else ()),
@@ -572,6 +709,8 @@ class CommitmentBundle:
 
 class VSSProver:
     def __init__(self, params: PublicParams, config: VSSConfig) -> None:
+        if tuple(config.crt_primes) != tuple(params.crt_primes):
+            raise ValueError("VSSConfig crt_primes must match PublicParams")
         self.params = params
         self.config = config
         if _rust_vss_required() and not config.use_rust_backend:
@@ -609,20 +748,30 @@ class VSSProver:
         proof_context: ProofContext | None = None,
         dp_policy: DpPolicy | None = None,
     ) -> CommitmentBundle:
+        # Validate the public DP policy before generating any modular proof.
+        # Otherwise an unencodable sigma fails only after expensive proving.
+        quantize_dp_sigma(dp_sigma)
+        if (
+            isinstance(shard_index, bool)
+            or not isinstance(shard_index, int)
+            or not 0 <= shard_index < len(self.config.crt_primes)
+        ):
+            raise ValueError("shard_index is outside the configured CRT shard set")
         quantized_norm = self._quantize_and_validate_gradient_norm(gradient_norm)
         if proof_context is not None and proof_context.shard_index != shard_index:
-            raise ValueError("proof context shard_index does not match commitment shard_index")
-        # HIGH-1: the DP noise seed MUST be the M7 chain-derived 32-byte seed
-        # (mix of the registered-key VRF output and the delayed finalized
-        # chain beacon). Accepting an arbitrary/self-chosen seed here would let
-        # a caller pick the noise independently of the binding the committee
-        # later re-executes. The worker obtains it via derive_dp_noise_seed.
-        if dp_noise_seed is None or len(dp_noise_seed) != DP_SEED_BYTES:
             raise ValueError(
-                f"dp_noise_seed must be exactly {DP_SEED_BYTES} bytes and "
-                "derived from the chain beacon/registration-key VRF "
-                "(derive_dp_noise_seed)"
+                "proof context shard_index does not match commitment shard_index"
             )
+        # This low-level API can validate only the wire width. FLWorker derives
+        # the seed from the M7 beacon/registered-key VRF, and the audit path
+        # separately checks that derivation. Do not mistake this length check
+        # for provenance authentication.
+        if (
+            not isinstance(dp_noise_seed, (bytes, bytearray))
+            or len(dp_noise_seed) != DP_SEED_BYTES
+        ):
+            raise ValueError(f"dp_noise_seed must be exactly {DP_SEED_BYTES} bytes")
+        dp_noise_seed = bytes(dp_noise_seed)
 
         if self.config.use_rust_backend:
             return self._commit_and_prove_with_rust_backend(
@@ -802,7 +951,12 @@ def _largest_demo_lift_prime(p_min: int, crt_primes: tuple[int, ...]) -> int:
 
 
 def _rust_vss_required() -> bool:
-    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "").strip().lower()
+    raw_deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "").strip()
+    deployment_mode = (
+        normalize_deployment_mode(raw_deployment_mode)
+        if raw_deployment_mode
+        else "local"
+    )
     env_mode = os.getenv("FLCHAIN_ENV", "").strip().lower()
     if (
         os.getenv("FLCHAIN_REQUIRE_RUST_VSS", "0") == "1"

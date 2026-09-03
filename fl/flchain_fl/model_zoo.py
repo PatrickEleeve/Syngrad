@@ -279,7 +279,9 @@ def build_lora_trainer(
         task_type=peft.TaskType.CAUSAL_LM,
         r=int(lora_r if lora_r is not None else os.getenv("FLCHAIN_LORA_R", "4")),
         lora_alpha=int(
-            lora_alpha if lora_alpha is not None else os.getenv("FLCHAIN_LORA_ALPHA", "8")
+            lora_alpha
+            if lora_alpha is not None
+            else os.getenv("FLCHAIN_LORA_ALPHA", "8")
         ),
         lora_dropout=0.0,
     )
@@ -310,7 +312,10 @@ def build_trainer(
     max_grad_norm: float,
 ) -> LocalTrainer:
     """Build the worker's trainer by registry name (``WORKER_MODEL``)."""
-    name = (model_name or "demo").strip().lower()
+    # The protocol's V2 sketch floor is 64 coordinates. Keep the 9-parameter
+    # model available for legacy unit/smoke callers, but make the 256-parameter
+    # fixture the safe default for an unspecified daemon model.
+    name = (model_name or "demo-v2").strip().lower()
     if name == "demo":
         from .worker import build_demo_trainer
 

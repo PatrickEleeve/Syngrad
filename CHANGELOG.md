@@ -6,7 +6,48 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
-No unreleased changes.
+### Security
+
+- Runtime spec 39 reclassifies `gradient_norm_quantized` as untrusted
+  worker telemetry. Its existing VSS proofs still bind and bound the chosen
+  scalar, but FlPow no longer uses it for self-history rejection, cohort audit
+  selection, rewards, reputation, or slashing. Legacy cohort storage is
+  retained only for decode compatibility and drained without action; FL wire
+  protocol 6 is unchanged.
+- Local training, DP noise, scalar/vector quantization, VSS proof preparation,
+  and direct submission now reject NaN/Inf loss, gradients, parameters, norms,
+  sigma, and vector values before privacy spend or publication.
+- Python RDP accounting now validates positive finite sigma, a non-empty strictly
+  increasing finite alpha set, non-negative integer steps, and finite
+  non-negative restored state before mutating the live privacy budget.
+- V2 round inputs are validated before training or payload preparation. Top-k
+  error feedback is now shard-local and transactional, carries clipping and
+  quantization loss forward, and advances only after the chain commitment is
+  accepted. The later aggregator delivery receipt is not yet part of that
+  experimental state transition.
+  Because its transform/residual state is not yet protocol-bound and durable,
+  production workers now reject top-k compression instead of presenting the
+  experimental path as auditable.
+
+### Changed
+
+- The honest worker telemetry is defined precisely as the DP-noised,
+  fixed-point arithmetic mean of per-optimizer-step post-clipping gradient L2
+  norms; it is not sample-weighted and is not proof of full-round training.
+- Python clients accept exactly runtime spec 39 by default, failing closed on
+  both older and unknown newer policy semantics. Sampling-rate declarations
+  round upward to milli-units and only the supported RDP accountant id is
+  accepted. Torch trainer tests
+  and the Opacus conservatism comparison run in a dependency-complete CI job
+  against the published Torch 2.10.0 combination instead of being silently
+  skipped.
+- Privacy documentation and reports now distinguish default scalar-policy
+  bookkeeping from optional, explicitly executed Opacus DP-SGD; neither the
+  attestation nor its budget counter proves that DP-SGD ran.
+- Worker and round-leader defaults now use the 256-coordinate `demo-v2`
+  fixture, which satisfies the runtime V2 sketch floor. Fleet calibration and
+  deployment preflight support the same model; the 9-coordinate `demo` fixture
+  remains available only when selected explicitly.
 
 ## [v0.4.0] - 2026-08-31
 

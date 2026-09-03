@@ -3,8 +3,13 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 38 and
-`FL_PROTOCOL_VERSION` 6. Spec 38 makes the already-current protocol-6
+The current interface boundary is runtime `spec_version` 39 and
+`FL_PROTOCOL_VERSION` 6. Spec 39 keeps the existing norm commitment bytes but
+classifies `gradient_norm_quantized` as untrusted worker telemetry: range/mod
+proofs establish only boundedness and commitment consistency, and the scalar
+no longer drives training/statistical admission, audit selection, rewards, or
+slashing; its own encoding and proofs remain mandatory. Spec 38
+makes the already-current protocol-6
 threshold path reachable from legal chain state: every shard receives three
 distinct worker assignments through a deterministic capacity-bounded matcher.
 Spec 37 added the protocol-6 dual-secret threshold
@@ -49,7 +54,43 @@ The generated capability inventory includes `audited_steps_per_round` and
 `min_workers_per_shard`, sourced from exported runtime constants; consumers
 should regenerate rather than copying those values into another manifest.
 
-- Runtime `spec_version`: **38** (`chain/runtime/src/lib.rs`).
+- Runtime `spec_version`: **39** (`chain/runtime/src/lib.rs`).
+  `FL_PROTOCOL_VERSION` remains **6**. The SCALE/protobuf
+  `gradient_norm_quantized` field, integer commitment, range/mod proofs,
+  receipts, signatures, and domain separators do not change. The field is now
+  explicitly untrusted telemetry because no deployed proof binds it to the
+  worker's training execution. FlPow no longer compares it with a worker
+  record, writes/scores cohort norms, or uses its numeric value for
+  training/statistical rejection, audit selection, rewards, reputation, or
+  slashing. Its own encoding/range/mod proofs remain mandatory. Legacy worker-
+  norm fields, including `NO_BASELINE_STD_SENTINEL`, are inert compatibility
+  telemetry; audit selection uses delayed-VRF sampling.
+
+  `CohortState`, `CohortAnomaliesFlagged`, `StatisticalAnomaly`, and existing
+  configuration/record fields retain their storage/metadata positions for
+  decode compatibility. Spec-39 execution does not populate or act on cohort
+  telemetry or the average/deviation/sentinel values; none is verified
+  onboarding state or an audit-selection override.
+  Task-epoch maintenance drains any old
+  cohort entries. Python training, DP,
+  quantization, proof preparation, and submission boundaries reject non-finite
+  values before privacy spend/publication. RDP sigma, alpha orders and restored
+  state are validated, and Torch/Opacus contract tests are mandatory in CI.
+  Python `MIN_SUPPORTED_SPEC_VERSION` and `MAX_SUPPORTED_SPEC_VERSION` are 39;
+  unknown newer runtimes fail closed until their policy bounds and commitment
+  semantics have been reviewed.
+
+  **Spec-39 rollout rule:** stop new admission and allow already-selected
+  audits/challenges to settle, then deploy runtime and sidecars together. No
+  storage migration or testnet reset is required; historical commitments stay
+  decodable and legacy cohort entries are discarded without becoming audit
+  evidence. A 39→38 rollback is unsupported while work is live because it
+  would restore security decisions based on that telemetry; pause/drain,
+  verify legacy cohort state is empty, and restart the whole fleet, or reset a
+  testnet if that cannot be established. See ADR 0041.
+
+- Runtime `spec_version`: **38** (`chain/runtime/src/lib.rs`, historical
+  boundary).
   `FL_PROTOCOL_VERSION` remains **6**. `TaskAssignments` now contains exactly
   `num_shards * MinWorkersPerShard` records; the FLChain runtime fixes
   `MinWorkersPerShard = 3`. Each shard's three records have distinct worker
@@ -807,8 +848,10 @@ should regenerate rather than copying those values into another manifest.
   **35** = required payload-root transport / FL protocol 4; **36** =
   chain-anchored remote audit reveals / FL protocol 5; **37** = dual-secret
   threshold-unmask gRPC lifecycle / FL protocol 6; **38** = chain-reachable
-  three-worker shard cohorts with no wire-version change. Specs 35–38 are
-  coordinated reset boundaries described above.
+  three-worker shard cohorts with no wire-version change; **39** = unproven
+  public gradient norm downgraded to telemetry, with finite/RDP fail-closed
+  boundaries and no wire-version change. Specs 35–38 are coordinated reset
+  boundaries; spec 39 uses the drain-and-upgrade rule above.
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 6`
   (`chain/runtime/src/lib.rs`). Protocol 6 requires the dual-secret,
@@ -822,13 +865,15 @@ should regenerate rather than copying those values into another manifest.
 - Proto package: `flchain.v1` (`proto/*.proto`; Python stubs checked in at
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).
-- Python client minimum supported runtime:
-  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 38`
+- Python client supported runtime window:
+  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 39` and
+  `MAX_SUPPORTED_SPEC_VERSION = 39`
   (`fl/flchain_fl/chain_client.py`; the `CHAIN_MIN_SPEC_VERSION` override is
   for controlled development only). The current client requires the
-  protocol-6 threshold-unmask boundary, protocol-5 remote audit binding,
+  spec-39 norm-telemetry security boundary, protocol-6 threshold-unmask
+  boundary, protocol-5 remote audit binding,
   protocol-4 payload roots and spec-34 backed reward calls 10/11; running it
-  against an older runtime is rejected at startup. The client also queries the
+  against an older or unknown newer runtime is rejected at startup. The client also queries the
   spec-21 shard-keyed round storage
   (`Rounds`/`CanonicalCheckpoint`/`RoundParticipants`/`RoundOpenings` take
   `[task_id, shard_index]`) and computes the RECEIPT-V2 digest, so it
@@ -1248,7 +1293,7 @@ is real: it fetches `checkpoint.json` from the INDEPENDENT verifier store
 through the manifest hash chain (proposal `da_manifest_hash` → manifest
 blake2b → entry sha256/size) and delegates to the torch-optional
 `flchain_fl/loss_eval.py` evaluator (`CheckpointLossEvaluator`), enabled
-via `VERIFIER_EVAL_MODEL` (`demo`|`mnist-cnn`|`lora`; unset = old stub
+via `VERIFIER_EVAL_MODEL` (`demo`|`demo-v2`|`mnist-cnn`|`lora`; unset = old stub
 behaviour), `VERIFIER_EVAL_SEED` (default 1337), `VERIFIER_EVAL_SAMPLES`
 (default 256); the lora family additionally pins
 `VERIFIER_EVAL_LORA_BASE/R/ALPHA` into the hashed identity and evaluates
@@ -1434,6 +1479,12 @@ Spec 15 (M6) additions — 7B LoRA data plane + dual-layer DA:
   `1` (the committed object is still a full-length quantized integer
   vector); the compression version rides in the off-chain update metadata
   (`v2_update["compression"]`) and the DA transcript.
+  **Spec-39 safety boundary:** that historical metadata path was not actually
+  chain-bound or restart-durable. The worker now rejects top-k compression in
+  production. Local/dev preparation is shard-first and transactional, carries
+  clipping/quantization error in the residual, and advances it only after an
+  explicitly confirmed submission. Production support requires a future
+  protocol version that binds and journals the transform and prior residual.
 - **Real-sharding groundwork**: `model_sharding.shard_coordinate_range` /
   `shard_slice` / `scatter_shard_delta` — shard `i` owns the fixed uniform
   window `[i*w, (i+1)*w)`, `w = ceil(len/num_shards)` (last shard

@@ -531,8 +531,8 @@ fn commitment_verifies_for_valid_submission() {
 
 #[test]
 fn full_audit_buffer_does_not_reject_an_honest_commitment() {
-    // Slice 0 regression: the forced (no-baseline) audit push ended in `?`,
-    // so once a task's PendingAudits buffer filled, submit_commitment
+    // Historical pre-spec-39 regression: the no-baseline scheduling path ended
+    // in `?`, so once a task's PendingAudits buffer filled, submit_commitment
     // REJECTED otherwise-valid commitments — one worker's undrained audit
     // queue denied service to everyone else on the task. Scheduling is now
     // best-effort: the commitment lands, and the dropped audit is visible as
@@ -831,7 +831,7 @@ fn dp_sigma_above_maximum_is_rejected() {
 }
 
 #[test]
-fn fresh_worker_without_baseline_is_forced_into_audit() {
+fn direct_verification_ignores_legacy_worker_norm_records() {
     let params = PublicParams::demo(4, 3);
     let task = task(&params);
     let worker = b"worker-1".to_vec();
@@ -840,9 +840,9 @@ fn fresh_worker_without_baseline_is_forced_into_audit() {
     let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
     let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
 
-    // Sentinel std => no calibrated baseline: the deviation test must NOT pass
-    // the submission through on trust; it must force an audit instead.
-    let fresh = VerificationContext {
+    // The old sentinel is retained only for storage/API compatibility. Direct
+    // verification cannot turn it into an immediate audit in runtime spec 39.
+    let sentinel_record = VerificationContext {
         worker_record: Some(WorkerRecord {
             avg_norm_quantized: 0,
             std_norm_quantized: crate::NO_BASELINE_STD_SENTINEL,
@@ -851,15 +851,17 @@ fn fresh_worker_without_baseline_is_forced_into_audit() {
         task_id: task.id,
         ..VerificationContext::default()
     };
-    let outcome =
-        verify_commitment(&commitment, &task, &encode_public_params(&params), &fresh).unwrap();
-    assert!(
-        outcome.should_audit,
-        "fresh worker submission must be audited"
-    );
+    let outcome = verify_commitment(
+        &commitment,
+        &task,
+        &encode_public_params(&params),
+        &sentinel_record,
+    )
+    .unwrap();
+    assert!(!outcome.should_audit, "legacy sentinel must be inert");
 
-    // A worker with a real baseline is trusted (subject to the deviation test).
-    let calibrated = VerificationContext {
+    // Populated historical values are equally inert.
+    let ordinary_record = VerificationContext {
         worker_record: Some(WorkerRecord {
             avg_norm_quantized: 12_300,
             std_norm_quantized: 100,
@@ -872,12 +874,42 @@ fn fresh_worker_without_baseline_is_forced_into_audit() {
         &commitment,
         &task,
         &encode_public_params(&params),
-        &calibrated,
+        &ordinary_record,
     )
     .unwrap();
     assert!(
         !outcome.should_audit,
-        "calibrated worker must not be force-audited"
+        "ordinary legacy norm telemetry must not trigger an immediate audit"
+    );
+}
+
+#[test]
+fn worker_selected_norm_telemetry_does_not_drive_security_decisions() {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    // This value is deliberately far outside the worker record's historical
+    // range, but it carries a valid range/mod proof for the chosen scalar.
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 1,
+            std_norm_quantized: 1,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        max_norm_deviation_multiplier: 1,
+        task_id: task.id,
+        ..VerificationContext::default()
+    };
+
+    let outcome = verify_commitment(&commitment, &task, &encode_public_params(&params), &context)
+        .expect("valid bounded telemetry must not be rejected as training evidence");
+    assert!(
+        !outcome.should_audit,
+        "norm telemetry must not select an audit"
     );
 }
 
@@ -992,6 +1024,14 @@ fn pallet_verifies_and_stores_commitments() {
         ));
         assert_eq!(FlPow::verified_commitments(0).len(), 1);
         assert_eq!(FlPow::verified_commitments(0)[0].submitted_at, 0);
+        assert!(
+            FlPow::cohort_norms((task.id, task.epoch, 0)).is_empty(),
+            "spec 39 must not index worker-selected norm telemetry"
+        );
+        assert!(!System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::CohortAnomaliesFlagged { .. })
+        )));
 
         // Spec 23: task assignments outlive registration, so a worker that
         // deregistered (and whose bond the unbonding path releases) must not
@@ -2544,10 +2584,10 @@ fn zero_sigma_is_rejected_even_with_an_unbounded_budget() {
 }
 
 #[test]
-fn update_worker_record_rejects_absurd_std() {
-    // LOW-10: a std at or above MAX_WORKER_STD_QUANTIZED would make
-    // `allowed_deviation = multiplier * std` admit any plausible norm, so the
-    // extrinsic must refuse to write such a record.
+fn update_worker_record_preserves_legacy_encoding_ranges() {
+    // Preserve the pre-spec-39 worker-record encoding boundary. Values in the
+    // reserved gap are neither populated legacy telemetry nor the exact
+    // historical sentinel encoding and therefore remain invalid.
     new_test_ext().execute_with(|| {
         assert_noop!(
             FlPow::update_worker_record(RuntimeOrigin::root(), 1u64, 12_300, u128::MAX),
@@ -2562,9 +2602,7 @@ fn update_worker_record_rejects_absurd_std() {
             ),
             crate::Error::<Test>::InvalidWorkerRecordStats,
         );
-        // Values BETWEEN the calibrated cap and the sentinel are still
-        // rejected (they would look like a baseline to a looser check
-        // while making allowed_deviation admit any plausible norm).
+        // Values between the populated-record cap and sentinel stay reserved.
         assert_noop!(
             FlPow::update_worker_record(
                 RuntimeOrigin::root(),
@@ -2574,15 +2612,15 @@ fn update_worker_record_rejects_absurd_std() {
             ),
             crate::Error::<Test>::InvalidWorkerRecordStats,
         );
-        // The exact no-baseline sentinel is the bootstrap marker and must
-        // be writable (Codex P2).
+        // The exact historical sentinel stays writable for compatibility, but
+        // spec 39 gives it no audit-selection semantics.
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
             1u64,
             12_300,
             crate::NO_BASELINE_STD_SENTINEL,
         ));
-        // A normal calibrated std is still accepted.
+        // An ordinary legacy std value is still accepted.
         assert_ok!(FlPow::update_worker_record(
             RuntimeOrigin::root(),
             1u64,
@@ -3581,9 +3619,9 @@ fn audit_steps_are_distinct_and_beacon_dependent() {
 #[test]
 fn delayed_beacon_pins_the_audited_steps_for_every_drawn_audit() {
     // The steps MUST come from the delayed beacon, not from anything
-    // available at submission time: a forced (no-baseline) audit is
-    // deterministic, so a worker able to derive the indices while building
-    // its commitment could fabricate every step except the probed ones.
+    // available at submission time. Otherwise a worker able to derive the
+    // indices while building its commitment could fabricate every step except
+    // the probed ones.
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
         let worker = 42u64;
@@ -3605,20 +3643,15 @@ fn delayed_beacon_pins_the_audited_steps_for_every_drawn_audit() {
     });
 }
 
-// --- S4: cohort-relative anomaly ----------------------------------------
+// --- Retired S4 norm telemetry ------------------------------------------
 
 #[test]
-fn the_deferred_sweep_catches_the_early_submitter_the_live_check_cannot() {
-    // THE reason the deferred sweep exists. The submit-time check is
-    // structurally order-dependent: the first MinCohortSize submitters of a
-    // shard see too few peers to be scored, so an adversary that submits
-    // FIRST escapes it entirely. Sweeping the completed cohort at the epoch
-    // boundary is what closes that hole.
+fn legacy_cohort_data_is_drained_without_scheduling_an_audit() {
     new_test_ext().execute_with(|| {
         System::set_block_number(1);
         const TASK: u64 = 0;
-        // Worker 1 submitted first with an absurd norm; workers 2..=7 are a
-        // normal cohort that arrived afterwards.
+        // Pre-upgrade storage may contain an obvious outlier. It is still
+        // worker-selected telemetry and therefore cannot be security input.
         crate::CohortState::<Test>::mutate((TASK, 1u32, 0u16), |entries| {
             entries.try_push((1u64, 9_000_000u128)).unwrap();
             for worker in 2u64..=7 {
@@ -3628,33 +3661,13 @@ fn the_deferred_sweep_catches_the_early_submitter_the_live_check_cannot() {
         assert!(FlPow::pending_audits(TASK).is_empty());
 
         let flagged = FlPow::sweep_cohort_anomalies(TASK, 1, 0);
-        assert_eq!(flagged, 1, "only the outlier should be flagged");
-        let pending = FlPow::pending_audits(TASK);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].worker, 1);
-        assert!(System::events().iter().any(|record| matches!(
-            record.event,
-            RuntimeEvent::FlPow(crate::Event::CohortAnomaliesFlagged { flagged: 1, .. })
-        )));
-        // Sweep-scheduled audits are immediately pinnable and votable.
-        let key = crate::audit_key(TASK, &1u64, 1, 0);
-        assert!(FlPow::audit_beacon(key).is_some());
-        assert!(FlPow::audit_vote_deadline(key).is_some());
-    });
-}
-
-#[test]
-fn a_normal_cohort_is_swept_without_flagging_anyone() {
-    new_test_ext().execute_with(|| {
-        System::set_block_number(1);
-        const TASK: u64 = 0;
-        crate::CohortState::<Test>::mutate((TASK, 1u32, 0u16), |entries| {
-            for worker in 1u64..=8 {
-                entries.try_push((worker, 1_000 + worker as u128)).unwrap();
-            }
-        });
-        assert_eq!(FlPow::sweep_cohort_anomalies(TASK, 1, 0), 0);
+        assert_eq!(flagged, 0);
         assert!(FlPow::pending_audits(TASK).is_empty());
+        assert!(FlPow::cohort_norms((TASK, 1u32, 0u16)).is_empty());
+        assert!(!System::events().iter().any(|record| matches!(
+            record.event,
+            RuntimeEvent::FlPow(crate::Event::CohortAnomaliesFlagged { .. })
+        )));
     });
 }
 
@@ -3683,21 +3696,6 @@ fn sweeping_an_epoch_drains_its_cohort_index() {
             1,
             "a LATER epoch's cohort must survive the sweep",
         );
-    });
-}
-
-#[test]
-fn a_small_cohort_sweep_is_a_no_op() {
-    // Single-worker and tiny-cohort rounds must behave exactly as they did
-    // before S4 — documented, not silently different.
-    new_test_ext().execute_with(|| {
-        System::set_block_number(1);
-        crate::CohortState::<Test>::mutate((0u64, 1u32, 0u16), |entries| {
-            entries.try_push((1u64, 9_000_000u128)).unwrap();
-            entries.try_push((2u64, 1_000u128)).unwrap();
-        });
-        assert_eq!(FlPow::sweep_cohort_anomalies(0, 1, 0), 0);
-        assert!(FlPow::pending_audits(0).is_empty());
     });
 }
 

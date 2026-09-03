@@ -6,23 +6,14 @@ use sp_std::vec::Vec;
 
 pub type VrfOutput = [u8; 32];
 
-/// Sentinel `std_norm_quantized` value used for a freshly-registered worker
-/// that has no calibrated norm baseline yet. A deviation test against this
-/// placeholder is meaningless (it would admit almost any value), so the
-/// verifier falls back to an absolute bound and forces an audit for such
-/// submissions instead of trusting them. See `verification.rs`.
+/// Legacy `std_norm_quantized` sentinel retained for SCALE/API compatibility.
+/// Runtime spec 39 does not give this value audit-selection or other security
+/// semantics. See `verification.rs`.
 pub const NO_BASELINE_STD_SENTINEL: u128 = 1_000_000_000;
 
-/// Upper bound on a *calibrated* `std_norm_quantized` (LOW-10).
-///
-/// `update_worker_record` rejects records declaring a larger std, except
-/// the exact [`NO_BASELINE_STD_SENTINEL`] bootstrap marker, and the
-/// verifier treats a std at or above this bound as "no baseline" (force
-/// audit) rather than trusting it. Without the bound, a std just below
-/// [`NO_BASELINE_STD_SENTINEL`] — which the sentinel test still treats as a
-/// baseline — would make `allowed_deviation = multiplier * std` admit any
-/// plausible gradient norm, silently disabling the statistical-anomaly gate.
-/// A real per-round norm std is orders of magnitude smaller than 1e6.
+/// Compatibility boundary for pre-spec-39 worker records. Neither this value
+/// nor [`NO_BASELINE_STD_SENTINEL`] is used to assess a submitted norm or make
+/// a security decision in runtime spec 39.
 pub const MAX_WORKER_STD_QUANTIZED: u128 = 1_000_000;
 
 /// VRF proof payload: contains the sr25519 VRF pre-output and proof that bind
@@ -218,9 +209,8 @@ pub const DP_ACCOUNTANT_ID_RDP: u8 = 1;
 /// preimage `H(seed ‖ sigma)`; `Some` opts the commitment into the extended
 /// policy-bound preimage `H(seed ‖ sigma ‖ sample_rate_milli ‖
 /// clip_norm_quantized ‖ accountant_id)` (byte-level spec in
-/// docs/PRIVACY.md). The fields are structural inputs to the audit
-/// re-execution: a worker that commits one policy on-chain but trained with
-/// another fails the attestation recomputation during audit.
+/// docs/PRIVACY.md). The fields bind a later reveal to the on-chain declaration;
+/// they do not prove that private training actually used the declared policy.
 #[derive(
     Clone,
     Copy,
@@ -343,6 +333,11 @@ pub struct GradientCommitmentData<AccountId, Bytes> {
     pub range_proof: RangeProofPayloadData<Bytes>,
     pub public_mod_proof: ModProofPayloadData<Bytes>,
     pub mod_proof: ModProofPayloadData<Bytes>,
+    /// Worker-selected norm telemetry (an honest worker reports a DP-noised
+    /// value). Range/mod proofs bind and bound this scalar but do not prove it
+    /// was derived from training or that the declared noise was applied. It is
+    /// excluded from training/statistical admission, audit selection, rewards,
+    /// and slashing. Its encoding and range/mod proofs must still be valid.
     pub gradient_norm_quantized: u128,
     pub num_samples: u32,
     pub num_steps: u32,
@@ -459,7 +454,11 @@ pub struct AuditResultData<AccountId> {
     RuntimeDebug,
 )]
 pub struct WorkerRecord {
+    /// Legacy telemetry retained for SCALE/storage compatibility. Not training
+    /// evidence and not an input to security or reward decisions in spec 39.
     pub avg_norm_quantized: u128,
+    /// Legacy norm variability/sentinel field. In spec 39 every value is inert
+    /// compatibility telemetry, not onboarding state or an audit override.
     pub std_norm_quantized: u128,
     /// sr25519 public key used for VRF proof verification.
     /// Workers must register this key before submitting commitments.
@@ -473,16 +472,18 @@ pub struct VerificationContext {
     /// Previously unbounded — see docs/FLPOW_SECURITY.md Slice 0.
     pub max_train_steps: u32,
     pub audit_probability: Perbill,
+    /// Legacy configuration retained in the context ABI. Inert since spec 39;
+    /// worker-selected norm telemetry is not a security input.
     pub max_norm_deviation_multiplier: u128,
-    /// Minimum acceptable quantized DP sigma. Commitments declaring a smaller
-    /// sigma are rejected, forcing workers to actually add differential-privacy
-    /// noise rather than submitting a placeholder attestation.
+    /// Minimum acceptable declared quantized DP sigma. This validates policy
+    /// encoding/accounting but does not prove that the worker added noise.
     pub min_dp_sigma_quantized: u64,
     /// Maximum acceptable quantized DP sigma (`Config::MaxDpSigmaQuantized`).
     /// WITHOUT an upper bound the self-reported sigma is also the DP-billing
     /// input: a worker could declare an absurd sigma (e.g. 80.0) to make the
     /// on-chain per-round epsilon estimate collapse to ~0 while actually
-    /// training at a low sigma. Commitments above this cap are rejected.
+    /// training at a low sigma. Commitments above this cap are rejected, but
+    /// the cap still does not prove that the declared noise was applied.
     pub max_dp_sigma_quantized: u64,
     /// Upper bound on the self-reported `num_samples` (`Config::MaxSamplesPerRound`).
     /// `num_samples` becomes the reward-side contribution weight, so it must

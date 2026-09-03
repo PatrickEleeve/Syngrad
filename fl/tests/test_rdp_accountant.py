@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from flchain_fl.dp import RDPAccountant
+from flchain_fl.dp import DEFAULT_ALPHAS, RDPAccountant
 
 
 class TestRDPEpsilonIncreasesWithSteps:
@@ -164,7 +164,9 @@ class TestSubsampledRdpIsConservative:
                 for _ in range(25):
                     acc.record_step(sigma=sigma, sampling_rate=q)
                     eps = acc.get_epsilon(delta)
-                    assert math.isfinite(eps), f"epsilon not finite (q={q}, sigma={sigma})"
+                    assert math.isfinite(eps), (
+                        f"epsilon not finite (q={q}, sigma={sigma})"
+                    )
                     assert eps > prev, (
                         f"epsilon not strictly increasing (q={q}, sigma={sigma}): "
                         f"{prev} -> {eps}"
@@ -172,14 +174,15 @@ class TestSubsampledRdpIsConservative:
                     prev = eps
 
     def test_at_least_as_conservative_as_opacus(self):
-        # Cross-check against Opacus' reference accountant when available. The
-        # CI environment does not install Opacus, so skip rather than fail.
+        # Cross-check against Opacus when available. The dedicated privacy CI
+        # job pre-imports this exact module/API, so a skip there cannot pass.
         rdp_analysis = pytest.importorskip("opacus.accountants.analysis.rdp")
         compute_rdp = rdp_analysis.compute_rdp
         get_privacy_spent = rdp_analysis.get_privacy_spent
 
         delta = 1e-5
-        orders = [1 + x / 10.0 for x in range(1, 100)] + list(range(12, 64))
+        fractional_orders = [1 + x / 10.0 for x in range(1, 100)]
+        orders = sorted(set(fractional_orders).union(DEFAULT_ALPHAS))
         for q in self.QS:
             for sigma in self.SIGMAS:
                 for steps in (1, 10, 50):
@@ -248,7 +251,55 @@ class TestRemainingBudgetDecreases:
 
 
 class TestInvalidPrivacyInputsFailClosed:
-    @pytest.mark.parametrize("sampling_rate", [float("nan"), float("inf"), -0.1])
+    @pytest.mark.parametrize("sigma", [0.0, -1.0, float("nan"), float("inf")])
+    def test_invalid_sigma_is_rejected_without_mutating_state(self, sigma):
+        accountant = RDPAccountant()
+        before = accountant.state_dict()
+
+        with pytest.raises(ValueError, match="sigma"):
+            accountant.record_step(sigma=sigma, sampling_rate=0.1)
+
+        assert accountant.state_dict() == before
+
+    @pytest.mark.parametrize(
+        "alphas",
+        [
+            None,
+            "2,3",
+            (),
+            (1.0, 2.0),
+            (2.0, 2.0),
+            (3.0, 2.0),
+            (2.0, float("nan")),
+            (2.0, float("inf")),
+            (2.0, 513.0),
+            (2.0, True),
+            (2.0, "3"),
+        ],
+    )
+    def test_invalid_alpha_orders_are_rejected(self, alphas):
+        with pytest.raises(ValueError, match="alphas"):
+            RDPAccountant(alphas)
+
+    def test_numeric_failure_does_not_partially_charge_alpha_vector(self):
+        accountant = RDPAccountant((2.0, 512.0))
+        before = accountant.state_dict()
+
+        with pytest.raises(ValueError, match="numeric range"):
+            accountant.record_step(sigma=1e-308, sampling_rate=1.0)
+
+        assert accountant.state_dict() == before
+
+    @pytest.mark.parametrize("additional_steps", [-1, 1.5, True])
+    def test_projected_steps_must_be_non_negative_integers(self, additional_steps):
+        with pytest.raises(ValueError, match="additional_steps"):
+            RDPAccountant().projected_epsilon(
+                additional_steps=additional_steps,
+                sigma=1.0,
+                delta=1e-5,
+            )
+
+    @pytest.mark.parametrize("sampling_rate", [float("nan"), float("inf"), -0.1, 0.0])
     def test_projected_epsilon_charges_invalid_sampling_as_full_batch(
         self, sampling_rate
     ):
@@ -267,6 +318,13 @@ class TestInvalidPrivacyInputsFailClosed:
         )
 
         assert projected == full_batch
+
+    @pytest.mark.parametrize("sampling_rate", [False, True, "0.1"])
+    def test_sampling_rate_rejects_non_real_values(self, sampling_rate):
+        accountant = RDPAccountant()
+
+        with pytest.raises(ValueError, match="sampling_rate"):
+            accountant.record_step(sigma=1.0, sampling_rate=sampling_rate)
 
     @pytest.mark.parametrize("delta", [float("nan"), float("inf"), 0.0, 1.0, 2.0])
     def test_invalid_delta_returns_infinite_epsilon(self, delta):

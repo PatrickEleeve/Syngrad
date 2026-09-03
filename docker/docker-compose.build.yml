@@ -30,7 +30,7 @@ x-worker-build: &worker-build
   args:
     <<: *common-build-args
     PYTORCH_EXTRA_INDEX_URL: ${PYTORCH_EXTRA_INDEX_URL:-https://download.pytorch.org/whl/cpu}
-    PYTORCH_VERSION: ${PYTORCH_VERSION:-2.7.1}
+    PYTORCH_VERSION: ${PYTORCH_VERSION:-2.10.0}
 
 x-monitor-build: &monitor-build
   context: ..

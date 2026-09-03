@@ -35,6 +35,11 @@ def test_demo_v2_meets_sketch_minimum_without_changing_legacy_demo():
     assert sum(p.numel() for p in v2.model.parameters()) == 256
 
 
+def test_unspecified_worker_model_defaults_to_v2_compatible_fixture():
+    trainer = build_trainer("", batch_size=8, max_grad_norm=10.0)
+    assert sum(p.numel() for p in trainer.model.parameters()) == 256
+
+
 def test_synthetic_task_is_learnable():
     trainer = build_mnist_trainer(batch_size=32, max_grad_norm=10.0, seed=0)
     first = trainer.train_steps(5)
@@ -48,7 +53,9 @@ def test_flattened_delta_matches_parameter_count():
     before, _ = flatten_state(trainer.model.state_dict())
     trainer.train_steps(2)
     after, _ = flatten_state(trainer.model.state_dict())
-    assert len(before) == len(after) == sum(p.numel() for p in trainer.model.parameters())
+    assert (
+        len(before) == len(after) == sum(p.numel() for p in trainer.model.parameters())
+    )
     assert any(a != b for a, b in zip(after, before))
 
 

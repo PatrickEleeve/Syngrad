@@ -91,9 +91,11 @@ pub enum VerificationProfile {
 ///
 /// * `HorizontalAdapterFL` — the default and the only production-claimed
 ///   profile: workers hold the full (base) model locally and exchange ONLY
-///   adapter/update vectors (LoRA weights, sparse deltas). Activations and
-///   raw data never leave a worker; the existing privacy claims
-///   (docs/PRIVACY.md) apply unchanged.
+///   adapter/update vectors (LoRA weights, sparse deltas) on the normal training
+///   data plane. A selected T1 PoTT audit may disclose a bounded raw record to
+///   its authorized verifier committee. Deployments that cannot accept that
+///   disclosure must not claim the current T1 production profile; no-record
+///   T2/T3 profiles remain future work (see docs/PRIVACY.md).
 /// * `ModelParallelExperimental` — pipeline/tensor-parallel training where
 ///   ACTIVATIONS CROSS NODE BOUNDARIES. This carries a SEPARATE, weaker
 ///   privacy claim (activations can leak training data to peer shard

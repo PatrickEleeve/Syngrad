@@ -1,14 +1,15 @@
 # Consensus Protocol Specification
 
 FLChain uses **Aura block authoring and GRANDPA finality** over a
-DPoS-elected Session validator set. FL-PoW is the separate verified-compute
-contribution protocol; it does not participate in block production or chain
-fork choice. This document specifies both tracks and their interaction.
+DPoS-elected Session validator set. FL-PoW is the separate contribution-
+admission and sampled-audit protocol; it does not participate in block
+production or chain fork choice. Its checks do not prove every claimed
+training step. This document specifies both tracks and their interaction.
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `38` |
+| Runtime `spec_version` | `39` |
 | FL protocol version | `6` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -53,7 +54,7 @@ fork choice. This document specifies both tracks and their interaction.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `38` |
+| Python min supported runtime spec | `39` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -74,7 +75,7 @@ fork choice. This document specifies both tracks and their interaction.
 | Cycle time | ~3 seconds (Aura slot) | ~30 seconds (training round) |
 | Participants | 21 elected delegates | All registered workers |
 | Finality | GRANDPA, DPoS-rotated session voter keys | Per-epoch aggregation |
-| Output | Authored block | Verified gradient commitment |
+| Output | Authored block | Admitted commitment with verified scalar proofs |
 | Pallet | `dpos` | `fl-pow` |
 
 ---
@@ -112,7 +113,7 @@ Session epoch N / task training epoch E
 │       - Integer commitment C_S = g^S · h^r mod N
 │       - Range proof π_range (Boudot square decomposition)
 │       - Modular consistency proof π_mod (Σ-protocol)
-│       - Gradient statistics (norm_quantized, num_samples, num_steps)
+│       - Untrusted norm telemetry plus bounded num_samples/num_steps claims
 │       - DP noise attestation H(seed ‖ σ) and committed dp_sigma_quantized
 │       - VRF output (for audit selection)
 │
@@ -134,14 +135,13 @@ Session epoch N / task training epoch E
 │     New model weights uploaded to IPFS; CID recorded on-chain.
 │
 └─ [Rewards] Distribution
-      Rewards::settle_epoch_rewards_batch() (permissionless crank) splits the
-      sovereign-pot-backed epoch reward pool by ContributionWeights
-      (Shapley-style approximation × audit pass rate × reliability ×
-      clipped committee-median loss delta — spec 14).
+      Rewards::settle_epoch_rewards_batch() (permissionless crank) pays a base
+      amount per admitted commitment, scaled by a worker-local quality factor
+      from audit pass rate, reliability, and clipped round-loss/alignment
+      performance. It does not currently split the pool by ContributionWeight.
       A worker is deferred while its delayed audit draw or any
       scheduled/provisional audit remains unresolved; other ready workers in
       the bounded batch may settle.
-      R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
       Awards enter a one-block-delayed pending queue; a bounded permissionless
       maturity crank makes them claimable, then only the beneficiary can claim
       a real transfer from the reward pot. Slashing burns matching pot backing.
@@ -328,25 +328,20 @@ raises the cost of grinding rather than eliminating it.
 
 Error (on audit failure): `AuditFailure` → escalating slash and reputation penalty.
 
-### Phase 5 — Statistical Anomaly Check (O(1), always)
+### Phase 5 — Worker identity and legacy norm-record compatibility (spec 39)
 
-For a worker with a **calibrated baseline** (`std_norm < NO_BASELINE_STD_SENTINEL`):
+`gradient_norm_quantized` is worker-selected telemetry. Its NIZKs prove only
+range and commitment consistency; no deployed proof binds it to the training
+run. Its numeric value is therefore excluded from training/statistical
+rejection, cohort comparison, audit selection, rewards and slashing. Its own
+encoding and range/mod proofs remain mandatory.
 
-```
-norm_deviation = |S - worker_record.avg_norm|
-if norm_deviation > MaxNormDeviationMultiplier * worker_record.std_norm:  // saturating
-    return Err(StatisticalAnomaly)
-```
-
-`MaxNormDeviationMultiplier = 3` (3-sigma rule).
-
-For a **fresh worker with no calibrated baseline** (placeholder/sentinel std), the
-deviation test is meaningless, so instead the norm is checked against the
-absolute reconstruction bound (`S < lift_prime`, else `StatisticalAnomaly`) and
-the submission is **unconditionally forced into the audit set** (`should_audit`)
-rather than trusted on a pass-through.
-
-Error: `StatisticalAnomaly` → slashing at 5% of stake
+`NO_BASELINE_STD_SENTINEL` and every other legacy norm-record value are inert
+compatibility telemetry. They are not verified onboarding state and do not
+override audit selection; workers receive the ordinary delayed-VRF audit
+probability. `StatisticalAnomaly` and cohort metadata remain decodable
+historical discriminants but are not emitted by spec-39 execution. See ADR
+0041.
 
 ---
 
@@ -405,27 +400,33 @@ no pot burn.
 
 ## Reward Distribution
 
-End-of-epoch reward pool split by:
+Current settlement pays each eligible worker in deterministic account order:
 
 ```
-R_i = α · ΔL_i + β · Rep_i + γ · Stake_i
-
-α = 0.6  (performance: marginal loss reduction via ContributionWeight —
-          Shapley-style approximation; since spec 14 the committee-median
-          `report_round_loss` delta (clipped to ±MaxLossDeltaMilli) is the
-          on-chain performance signal)
-β = 0.2  (reliability: EMA reputation score)
-γ = 0.2  (skin-in-the-game: normalised stake)
+R_i = min(pool_remaining,
+          BaseRewardPerCommitment × admitted_commitments_i × quality_i / 10_000)
 ```
 
-**ContributionWeight (Shapley-style approximation)**: random permutation samples, each measuring the marginal
-decrease in validation loss when worker `i` is added.  Computationally tractable at
-O(20 · n) forward passes.
+`quality_i` is batch-size independent. It combines the worker's audit pass
+rate, task-registry reliability, and a clipped performance factor. The latter
+multiplies the committee-median **round** loss delta by the worker's
+leave-one-out alignment with the opened-coordinate consensus direction. Stake
+is not an additive reward term. Failed or unresolved audit/task components are
+excluded or withheld according to the finality gates above.
+
+The repository also exposes a `contribution_weights` helper. It samples 16–64
+deterministic permutations and measures marginals of a concave utility over
+samples, steps, commitment count, shard coverage, and quality, then applies the
+same identity factors before normalization. The current
+`settle_epoch_rewards_batch` path does **not** use those normalized weights.
+Neither implementation evaluates coalition models or held-out validation loss,
+so current payouts are not model-update Shapley contributions. A
+validation-set-backed Shapley mechanism remains a future design target.
 
 ### Custody, maturity, and claim
 
 Task creation reserves the creator's reward budget under the task reserve ID.
-When a verified commitment is admitted, task-registry moves only the amount
+When a protocol-admitted commitment becomes reward-eligible, task-registry moves only the amount
 actually available from that reserve into the rewards pallet's stable
 `PalletId(*b"fl/rewar")` account. Rewards records the epoch-pool liability only
 after that currency movement succeeds. Because a creator's tasks share one
@@ -491,7 +492,7 @@ pub const AUDIT_SAMPLE_SIZE:      usize= 64;        // (superseded, unused)
 // state under an L-inf tolerance epsilon. See docs/FLPOW_SECURITY.md S1.
 pub const COSINE_SIM_THRESHOLD:   f64  = 0.95;      // (superseded, unused)
 pub const SLASH_FRACTION_RANGE:   Perbill = 20%;    // Invalid range/mod proof
-pub const MAX_GRADIENT_NORM:      f64  = 10.0;      // Pre-proof norm cap
+pub const MAX_GRADIENT_NORM:      f64  = 10.0;      // Worker telemetry clip bound
 pub const RSA_MODULUS_BITS:       u32  = 2048;      // VSS security parameter
 pub const QUANTIZATION_BITS:      u32  = 32;        // float → fixed-point
 pub const SECURITY_SLACK_BITS:    u32  = 128;       // Σ-protocol hiding slack
@@ -509,20 +510,19 @@ norm proof is valid, context-bound, and consistent with the task assignment.
 **Argument**:
 1. `C_S` is computationally binding under Strong RSA: the worker cannot open it to a
    different value without breaking RSA.
-2. `π_range` proves `S` is in `[0, P_min)`: the worker cannot inflate the committed norm.
-3. `π_mod` proves norm residue consistency for the configured shard/lift prime.
+2. `π_range` proves the worker-selected `S` is in `[0, P_min)`; it does not
+   prove that `S` is the submitted vector's norm or came from training.
+3. `π_mod` proves scalar residue consistency for the configured shard/lift prime.
 4. The 25% probabilistic audit plus PoTT re-execution catches non-training:
    a worker that skipped a fraction `j/k` of steps evades all `m` probes with
    probability `((k−j)/k)^m`, and across `n` audited opportunities the chance
    that no audit ever runs is `0.75^n`. For `n = 20` that background evasion
    probability is already below 1%.
-5. The statistical anomaly check catches sudden norm shifts not consistent with genuine
-   training history.
 
-This does not prove that the masked aggregation payload is the same vector whose
-norm was committed. Production V2 tasks use delayed-randomness sketch openings
-and aggregate sketch checks, specified in `docs/V2_DESIGN.md`, before finalizing
-rewards.
+The scalar commitment is telemetry, not training evidence. Production V2 tasks
+bind the masked aggregation payload through delayed-randomness sketch openings
+and aggregate sketch checks, specified in `docs/V2_DESIGN.md`, before
+finalizing rewards; PoTT provides probabilistic sampled training evidence.
 
 ### DPoS Liveness
 
@@ -544,8 +544,11 @@ head before treating a block as settled.
 
 ### Privacy
 
-See `docs/PRIVACY.md` for the formal privacy argument.  The VSS + DP + secure
-aggregation stack provides:
-- (ε, δ)-DP for individual training examples
+See `docs/PRIVACY.md` for the formal privacy argument. The VSS + optional
+DP-SGD + secure aggregation stack provides distinct, conditional properties:
+
+- `(ε, δ)` example-level DP only when the worker explicitly executes the
+  supported Opacus DP-SGD profile; the chain binds declarations but does not
+  prove that execution
 - Semantic security for individual gradient vectors (secure aggregation)
-- Soundness for gradient commitments (VSS NIZKs)
+- Soundness only for the stated scalar commitment relations (VSS NIZKs)

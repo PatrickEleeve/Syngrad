@@ -6,7 +6,12 @@ can reproduce it. Regression guard against the previous low-entropy,
 `%.6f`-rounded seed that was derived *from* the noise.
 """
 
-from flchain_fl.dp import DP_SEED_BYTES, DifferentialPrivacy, gaussian_from_seed
+from flchain_fl.dp import (
+    DP_SEED_BYTES,
+    DifferentialPrivacy,
+    gaussian_from_seed,
+    reproduce_privatized_norm,
+)
 from flchain_fl.vss_prover import verify_dp_noise_commitment, _dp_noise_commitment
 
 import pytest
@@ -61,3 +66,29 @@ def test_dp_noise_commitment_binds_the_committed_seed():
     assert not verify_dp_noise_commitment(
         dp_noise_seed=seed, dp_sigma=0.2, dp_noise_commitment=commitment
     )
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_privatize_norm_rejects_non_finite_training_statistic(value):
+    dp = DifferentialPrivacy(max_gradient_norm=1.0, sigma=0.8)
+
+    with pytest.raises(ValueError, match="gradient_norm must be finite"):
+        dp.privatize_norm(value, seed=b"\x05" * DP_SEED_BYTES)
+
+
+@pytest.mark.parametrize("sigma", [0.0, -1.0, float("nan"), float("inf")])
+def test_dp_configuration_rejects_invalid_sigma(sigma):
+    with pytest.raises(ValueError, match="sigma"):
+        DifferentialPrivacy(max_gradient_norm=1.0, sigma=sigma)
+
+
+def test_reproduction_rejects_non_finite_or_out_of_range_norms():
+    seed = b"\x06" * DP_SEED_BYTES
+    for clipped_norm in (float("nan"), float("inf"), -0.1, 1.1):
+        with pytest.raises(ValueError):
+            reproduce_privatized_norm(
+                seed,
+                dp_sigma=0.8,
+                max_gradient_norm=1.0,
+                clipped_norm=clipped_norm,
+            )

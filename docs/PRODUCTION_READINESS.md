@@ -1,6 +1,6 @@
 # Production Readiness Plan
 
-Status: **accepted plan** (2026-07; reconciled with spec 38 on 2026-08-30).
+Status: **accepted plan** (2026-07; reconciled with spec 39 on 2026-09-03).
 This document is the authoritative classification of remaining work against
 the bar of a FINAL production-grade network — a public chain carrying real
 value, real stake and real training workloads. Items are classified by
@@ -20,6 +20,9 @@ two-worker smoke predates that rule and is not evidence for a protocol-6
 cohort. A current-revision green single-host smoke remains required; even when
 green, multiple accounts and processes on one machine prove functional
 reachability, not independent operators, holders or failure domains.
+Spec 39 additionally removes the worker-selected public norm from admission,
+audit, reward and slashing decisions; it remains compatibility telemetry, not
+evidence of training.
 
 ## A. Production-blocking security gaps (code, do first)
 
@@ -110,8 +113,9 @@ honest bounds; in brief:
 * **P3** — `MinWorkerBond ≥ λ · C_round / (P_audit · f_slash)` enforced at
   task creation and asserted on production genesis; `AuditProbability`
   raised 5% → 25%; wrong verdicts are challengeable and slashable.
-* **P4/S4/S5** — per-worker contribution signal and cohort-relative anomaly
-  detection.
+* **P4/S5** — per-worker contribution uses independently evaluated
+  leave-one-out alignment. The former S4 norm detector is retired because its
+  input was worker-selected rather than training-proven.
 * **S6a/S6b** — robust outlier statistic on the opened projection, and
   enforced exclusion of flagged workers from the aggregate.
 * **S7** — privacy tier is an explicit task field; T2/T3 rejected rather
@@ -123,11 +127,14 @@ honest bounds; in brief:
    B4 below, and it is a launch blocker, not a nicety.
 2. **Exclusion is opt-in and best-effort** (`AGGREGATOR_ENFORCE_EXCLUSION`),
    degrading to observe-only if the chain verdict is late.
-3. **The economics rest on a creator-declared `C_round`** and a conventional
+3. **The public norm is not training-proven.** Spec 39 confines it to labelled
+   telemetry; a future exact round-statistic proof would require a new protocol
+   design and version.
+4. **The economics rest on a creator-declared `C_round`** and a conventional
    λ = 3, neither derived from a measured attacker model.
-4. **P6 (T2 enclave / T3 ZK verifiers)** remains unimplemented — the reason
+5. **P6 (T2 enclave / T3 ZK verifiers)** remains unimplemented — the reason
    `create_task` rejects those tiers.
-5. **Production multi-host reveal acceptance remains incomplete.** Protocol 5
+6. **Production multi-host reveal acceptance remains incomplete.** Protocol 5
    implements a chain-anchored, role-scoped S3-compatible path; reviewed
    bucket/IAM/KMS policy, retention/versioning and real multi-host failure/soak
    evidence are still missing. The store cannot cryptographically attribute an
@@ -337,7 +344,7 @@ remasked or spent again. The aggregator persists admitted inputs and round
 phase before acknowledgement, and its global-model checkpoint records an
 applied-round marker before the active journal retires the inputs. Targeted
 unit/integration restart and fault-injection tests cover both crash windows.
-The spec-38 cohort-enabled live process smoke still needs a green
+The current spec-39 cohort-enabled live process smoke still needs a green
 current-revision run, and real multi-host partition/restart acceptance remains
 unmeasured.
 
@@ -351,7 +358,7 @@ worker failure.
 This item protects the masked worker-to-aggregator payload. Protocol 5's A5
 path separately transports selected audit material; it does not replace A7's
 masked-payload recovery. Current evidence includes targeted unit/integration
-coverage and historical single-host payload smoke. The cohort-enabled spec-38
+coverage and historical single-host payload smoke. The cohort-enabled spec-39
 matrix must turn green before this document claims current-revision live
 coverage; no real multi-machine result is claimed.
 
@@ -389,7 +396,7 @@ Host identity and execution profile are separate: different anonymous host IDs
 establish the campaign claim of physical separation, while an exact source,
 Python, PyTorch/backend, architecture, thread, model, optimizer and dtype
 fingerprint locks the supported runtime. The first supported profile is
-CPU-only `demo`/`mnist-cnn` on the repository synthetic fixture. GPU, LoRA,
+CPU-only `demo`/`demo-v2`/`mnist-cnn` on the repository synthetic fixture. GPU, LoRA,
 mixed architectures and private data are outside the evidence profile. The
 chain does not enforce that data classification at admission, so an operator
 attestation and permissioned task/host inventory remain required.
@@ -470,7 +477,7 @@ process-restart tests.
 
 GitHub Actions is currently launching and running these jobs; recent ten-minute
 timeouts are therefore not a billing/quota or no-runner exemption. **Remaining:**
-obtain a green current-revision spec-38 matrix with the assignment and receipt
+obtain a green current-revision spec-39 matrix with the assignment and receipt
 assertions above, retain its logs, and complete B2. A green single-host matrix
 closes functional regression coverage only, not fleet or operator-independence
 evidence.
@@ -495,7 +502,7 @@ cross-shard rewards aggregation + multi-shard smoke, spec 22, LANDED).
 **Implementation status: COMPLETE; current live revalidation: OPEN.** The
 per-shard state machine, DA/checkpoint layout, reward aggregation and epoch
 barrier are landed. The former `SMOKE_SHARD_RANGES=1` result predates the
-mandatory protocol-6 cohort scheduler and cannot by itself validate spec 38.
+mandatory protocol-6 cohort scheduler and cannot by itself validate the current spec 39.
 Closure of the current-revision regression gate requires a green run with at
 least two concurrent shards, three distinct capacity-1 accounts per shard,
 per-shard attested finalizations/loss reports, and the all-shards epoch barrier.
@@ -517,7 +524,7 @@ does not satisfy B2 or prove independent operators/failure domains.
 
 ## Operational prerequisites (no development)
 
-* Record a green current-revision GitHub Actions run for every spec-38 smoke
+* Record a green current-revision GitHub Actions run for every spec-39 smoke
   variant and retain the logs. Actions currently allocates runners and executes
   the smoke; a timeout or assertion failure is a product/harness result, not a
   billing/quota waiver.
@@ -561,7 +568,7 @@ does not satisfy B2 or prove independent operators/failure domains.
 Historical A1/A2/A3/A4/A6/C1 implementation work and A7 targeted restart
 recovery are landed. The current release order is:
 
-1. obtain a green spec-38 default/streaming/shard-range nightly with complete
+1. obtain a green spec-39 default/streaming/shard-range nightly with complete
    three-account cohorts and mandatory protocol-6 completion-receipt checks →
 2. complete A5 IAM/KMS/retention review and protocol-5 multi-host acceptance →
 3. run B1 target-hardware weights and B4 held-out fleet ε calibration →

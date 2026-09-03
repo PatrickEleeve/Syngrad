@@ -13,10 +13,10 @@ Byzantine-fault, independent-finality or remote-availability claim.
 The first supported campaign is intentionally narrow:
 
 - the exact immutable worker image used by production (currently Python 3.13,
-  CPU PyTorch 2.7.1), identified by registry digest;
+  CPU PyTorch 2.10.0), identified by registry digest;
 - one CPU architecture, fixed numerical thread settings, identical source,
   model, optimizer, dtype, batch size, clipping and quantization scale;
-- `demo` or `mnist-cnn`, using the repository's deterministic synthetic
+- `demo`, `demo-v2`, or `mnist-cnn`, using the repository's deterministic synthetic
   fixture for calibration;
 - a full production-length training trajectory `k`, with only the runtime's
   three beacon-selected steps `m=3` retained and re-executed.

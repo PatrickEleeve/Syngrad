@@ -14,7 +14,12 @@ except ImportError:  # pragma: no cover - exercised when torch is unavailable
 
 @dataclass(slots=True)
 class TrainResult:
-    """Result of a local training run."""
+    """Result of a local training run.
+
+    ``gradient_norm`` is the arithmetic mean of the post-clipping gradient L2
+    norm for each completed optimizer step. It is not sample-weighted and, once
+    reported by a worker, is untrusted telemetry rather than training proof.
+    """
 
     gradient_norm: float
     loss: float
@@ -31,6 +36,27 @@ class TrainerConfig:
 
     log_interval: int = 0
     """If > 0, log loss every *log_interval* steps (via the optional *log_fn*)."""
+
+    def __post_init__(self) -> None:
+        if self.max_grad_norm is not None:
+            if isinstance(self.max_grad_norm, bool) or not isinstance(
+                self.max_grad_norm, (int, float)
+            ):
+                raise ValueError("max_grad_norm must be a positive finite value")
+            try:
+                self.max_grad_norm = float(self.max_grad_norm)
+            except (OverflowError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    "max_grad_norm must be a positive finite value"
+                ) from exc
+            if not math.isfinite(self.max_grad_norm) or self.max_grad_norm <= 0.0:
+                raise ValueError("max_grad_norm must be a positive finite value")
+        if (
+            isinstance(self.log_interval, bool)
+            or not isinstance(self.log_interval, int)
+            or self.log_interval < 0
+        ):
+            raise ValueError("log_interval must be a non-negative integer")
 
 
 class LocalTrainer:
@@ -133,10 +159,24 @@ class LocalTrainer:
         """
         _require_torch()
         total_sq = 0.0
-        for param in model.parameters():
+        for name, param in model.named_parameters():
             if param.grad is not None:
-                total_sq += param.grad.data.norm(2).item() ** 2
-        return math.sqrt(total_sq)
+                grad = param.grad.detach()
+                finite_values = grad.coalesce().values() if grad.is_sparse else grad
+                if not torch.isfinite(finite_values).all().item():
+                    raise FloatingPointError(
+                        f"gradient for parameter {name!r} is not finite"
+                    )
+                component_norm = finite_values.norm(2).item()
+                if not math.isfinite(component_norm):
+                    raise FloatingPointError(
+                        f"gradient norm for parameter {name!r} is not finite"
+                    )
+                total_sq += component_norm**2
+        norm = math.sqrt(total_sq)
+        if not math.isfinite(norm):
+            raise FloatingPointError("total gradient norm is not finite")
+        return norm
 
     # ------------------------------------------------------------------
     # Training loop
@@ -146,18 +186,29 @@ class LocalTrainer:
         """Run *num_steps* SGD steps and return a :class:`TrainResult`.
 
         The data loader is cycled as many times as needed to reach
-        *num_steps*.  If *num_steps* is 0 or negative, no training is
-        performed and a zero-valued result is returned.
+        *num_steps*. If *num_steps* is 0, no training is performed and a
+        zero-valued result is returned. Negative values, non-integers, and
+        values outside the protocol uint32 range are rejected.
 
         Gradient clipping (if configured) is applied before the
         optimizer step.
         """
         _require_torch()
-        if num_steps <= 0:
+        if (
+            isinstance(num_steps, bool)
+            or not isinstance(num_steps, int)
+            or num_steps < 0
+            or num_steps > (1 << 32) - 1
+        ):
+            raise ValueError("num_steps must be a uint32 integer")
+        if num_steps == 0:
             return TrainResult(gradient_norm=0.0, loss=0.0, num_samples=0, num_steps=0)
 
         self.model.train()
-        device = next(self.model.parameters()).device
+        first_parameter = next(self.model.parameters(), None)
+        if first_parameter is None:
+            raise ValueError("model must have at least one trainable parameter")
+        device = first_parameter.device
 
         total_loss = 0.0
         total_samples = 0
@@ -192,7 +243,11 @@ class LocalTrainer:
                 }
                 batch_size = self._infer_batch_size_from_dict(batch)
             elif isinstance(batch, (list, tuple)):
-                batch_size = len(batch[0]) if len(batch) > 0 and hasattr(batch[0], "__len__") else 1
+                batch_size = (
+                    len(batch[0])
+                    if len(batch) > 0 and hasattr(batch[0], "__len__")
+                    else 1
+                )
             elif isinstance(batch, torch.Tensor):
                 batch = batch.to(device)
                 batch_size = batch.size(0)
@@ -215,16 +270,31 @@ class LocalTrainer:
 
             # Forward
             self.optimizer.zero_grad()
-            output = self.model(batch) if not isinstance(batch, dict) else self.model(**batch)
+            output = (
+                self.model(batch)
+                if not isinstance(batch, dict)
+                else self.model(**batch)
+            )
             loss = self.loss_fn(output, batch)
+            if not isinstance(loss, torch.Tensor):
+                raise TypeError("loss_fn must return a torch.Tensor")
+            if loss.ndim != 0:
+                raise ValueError("loss_fn must return a scalar tensor")
+            if not torch.isfinite(loss.detach()).all().item():
+                raise FloatingPointError("training loss is not finite")
 
             # Backward
             loss.backward()
+            # Reject a failed backward pass before clipping can turn an
+            # infinite total norm into an apparently bounded value.
+            self.compute_gradient_norm(self.model)
 
             # Gradient clipping
             if self.config.max_grad_norm is not None:
                 nn.utils.clip_grad_norm_(
-                    self.model.parameters(), self.config.max_grad_norm
+                    self.model.parameters(),
+                    self.config.max_grad_norm,
+                    error_if_nonfinite=True,
                 )
 
             step_grad_norm = self.compute_gradient_norm(self.model)
@@ -232,6 +302,8 @@ class LocalTrainer:
 
             # Step
             self.optimizer.step()
+            self._ensure_finite_parameters(self.model)
+            self._ensure_finite_optimizer_state(self.optimizer)
 
             if self.transcript_recorder is not None:
                 from .pott import quantize_norm
@@ -248,12 +320,16 @@ class LocalTrainer:
                     batch_indices=batch_indices,
                 )
 
-            step_loss = loss.item()
+            step_loss = float(loss.detach().item())
             total_loss += step_loss * batch_size
             total_samples += batch_size
             steps_done += 1
 
-            if self.log_fn and self.config.log_interval > 0 and steps_done % self.config.log_interval == 0:
+            if (
+                self.log_fn
+                and self.config.log_interval > 0
+                and steps_done % self.config.log_interval == 0
+            ):
                 self.log_fn(steps_done, step_loss)
 
         # Bind the public round statistic to all completed work, rather than
@@ -261,6 +337,10 @@ class LocalTrainer:
         gradient_norm = total_grad_norm / steps_done
 
         avg_loss = total_loss / total_samples if total_samples > 0 else 0.0
+        if not math.isfinite(gradient_norm):
+            raise FloatingPointError("mean per-step gradient norm is not finite")
+        if not math.isfinite(avg_loss):
+            raise FloatingPointError("average training loss is not finite")
 
         return TrainResult(
             gradient_norm=gradient_norm,
@@ -272,6 +352,48 @@ class LocalTrainer:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _ensure_finite_parameters(model: nn.Module) -> None:
+        """Fail immediately if an optimizer step corrupts model state."""
+        _require_torch()
+        for name, value in model.state_dict().items():
+            detached = value.detach()
+            if (detached.is_floating_point() or detached.is_complex()) and not (
+                torch.isfinite(detached).all().item()
+            ):
+                raise FloatingPointError(
+                    f"model state {name!r} is not finite after optimizer step"
+                )
+
+    @staticmethod
+    def _ensure_finite_optimizer_state(optimizer: Any) -> None:
+        """Reject non-finite momentum/moment state before the next step."""
+        _require_torch()
+
+        def visit(value: Any, path: str) -> None:
+            if isinstance(value, torch.Tensor):
+                detached = value.detach()
+                if (detached.is_floating_point() or detached.is_complex()) and not (
+                    torch.isfinite(detached).all().item()
+                ):
+                    raise FloatingPointError(
+                        f"optimizer state {path!r} is not finite after optimizer step"
+                    )
+                return
+            if isinstance(value, float) and not math.isfinite(value):
+                raise FloatingPointError(
+                    f"optimizer state {path!r} is not finite after optimizer step"
+                )
+            if isinstance(value, dict):
+                for key, nested in value.items():
+                    visit(nested, f"{path}.{key}")
+            elif isinstance(value, (list, tuple)):
+                for index, nested in enumerate(value):
+                    visit(nested, f"{path}[{index}]")
+
+        for index, state in enumerate(optimizer.state.values()):
+            visit(state, f"parameter[{index}]")
 
     @staticmethod
     def flatten_parameters(model: nn.Module) -> list[float]:

@@ -119,7 +119,9 @@ def _canonical(value: Any) -> bytes:
     if isinstance(value, float):
         # Through the same fixed-point path as tensors so a float and a
         # 0-dim tensor of the same value canonicalise identically.
-        return b"f" + encode_int_vector(quantize_vector([value], scale=1 << DEFAULT_SCALE_LOG2))
+        return b"f" + encode_int_vector(
+            quantize_vector([value], scale=1 << DEFAULT_SCALE_LOG2)
+        )
     if isinstance(value, dict):
         parts = [b"d"]
         for key in sorted(value):
@@ -258,7 +260,9 @@ def dataset_root(records: Sequence[Any], *, salt: bytes) -> bytes:
 # --- transcript ----------------------------------------------------------
 
 
-def state_hash(values: Sequence[float], *, scale_log2: int = DEFAULT_SCALE_LOG2) -> bytes:
+def state_hash(
+    values: Sequence[float], *, scale_log2: int = DEFAULT_SCALE_LOG2
+) -> bytes:
     """Hash of a parameter/optimizer state through the fixed-point encoding."""
     quantized = quantize_vector(list(values), scale=1 << int(scale_log2))
     return _h(_STATE_DOMAIN, encode_int_vector(quantized))
@@ -339,7 +343,9 @@ def training_commitment(
     return _h(_COMMIT_DOMAIN, data_root, model_root, hyper, _h(_SEED_DOMAIN, seed))
 
 
-def derive_round_seed(beacon: bytes, task_id: int, epoch: int, shard_index: int) -> bytes:
+def derive_round_seed(
+    beacon: bytes, task_id: int, epoch: int, shard_index: int
+) -> bytes:
     """PER-ROUND seed from the chain beacon.
 
     Deliberately not process-lifetime: besides committing to nothing across
@@ -380,7 +386,9 @@ def derive_batch_indices(
         for offset in range(0, 32, 8):
             if len(picked) >= wanted:
                 break
-            index = int.from_bytes(digest[offset : offset + 8], "big") % int(dataset_size)
+            index = int.from_bytes(digest[offset : offset + 8], "big") % int(
+                dataset_size
+            )
             if index not in seen:
                 seen.add(index)
                 picked.append(index)
@@ -397,10 +405,9 @@ def derive_audit_steps(beacon: bytes, num_leaves: int, count: int) -> list[int]:
     exactly or the worker reveals steps the verifier did not ask for.
 
     The entropy MUST be the delayed beacon, never anything available when
-    the commitment was built. A forced (no-baseline) audit is deterministic
-    — a worker knows its first submission will be audited — so if the
-    indices were derivable at submission time it could fabricate everything
-    except the probed steps, and PoTT would prove nothing.
+    the commitment was built. If the indices were derivable at submission time,
+    a worker could fabricate everything except the probed steps and defeat the
+    spot check.
 
     Returns distinct indices in draw order, ascending-sorted for a stable
     reveal ordering.
@@ -723,7 +730,8 @@ class TranscriptStateStore:
 
     def _path(self, task_id: int, epoch: int, shard_index: int) -> str:
         return os.path.join(
-            self._dir, f"transcript-t{int(task_id)}-e{int(epoch)}-s{int(shard_index)}.json"
+            self._dir,
+            f"transcript-t{int(task_id)}-e{int(epoch)}-s{int(shard_index)}.json",
         )
 
     def put(self, transcript: TrainingTranscript) -> str:
@@ -731,14 +739,18 @@ class TranscriptStateStore:
         tmp = f"{path}.tmp"
         with open(tmp, "wb") as handle:
             handle.write(
-                json.dumps(transcript.to_json(), sort_keys=True, separators=(",", ":")).encode()
+                json.dumps(
+                    transcript.to_json(), sort_keys=True, separators=(",", ":")
+                ).encode()
             )
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
         return path
 
-    def get(self, task_id: int, epoch: int, shard_index: int) -> TrainingTranscript | None:
+    def get(
+        self, task_id: int, epoch: int, shard_index: int
+    ) -> TrainingTranscript | None:
         path = self._path(task_id, epoch, shard_index)
         try:
             with open(path, "rb") as handle:

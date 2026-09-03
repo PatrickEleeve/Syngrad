@@ -1556,7 +1556,7 @@ pub mod pallet {
         ///   outcome's `loss_report` and exposed to the rewards pallet via
         ///   `epoch_round_loss_delta` (the `RoundLossProvider` runtime
         ///   wiring), which clips it to `±MaxLossDeltaMilli` and folds it
-        ///   into the ContributionWeight performance term.
+        ///   into the worker-local payout performance factor.
         #[pallet::call_index(12)]
         #[pallet::weight(<T as Config>::WeightInfo::report_round_loss())]
         pub fn report_round_loss(

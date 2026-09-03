@@ -65,9 +65,7 @@ class _ResponseLostBeforeInclusion(InMemoryChainClient):
     def is_commitment_verified(self, worker_id, task_id, epoch, shard_index=0):
         if self.query_error:
             raise ConnectionError("authoritative commitment storage unavailable")
-        return super().is_commitment_verified(
-            worker_id, task_id, epoch, shard_index
-        )
+        return super().is_commitment_verified(worker_id, task_id, epoch, shard_index)
 
 
 class _NeverTrain:
@@ -122,9 +120,7 @@ def _selected_disclosure_worker(monkeypatch, tmp_path):
         epoch=1,
     )
     key = ("worker-1", 1, 1, 0)
-    chain.pending_audits[1] = [
-        {"worker": "worker-1", "epoch": 1, "shard_index": 0}
-    ]
+    chain.pending_audits[1] = [{"worker": "worker-1", "epoch": 1, "shard_index": 0}]
     transcript = {
         "steps": [{"index": 0, "batch": [{"index": index} for index in range(4)]}]
     }
@@ -199,9 +195,7 @@ class _V5RevealChain(InMemoryChainClient):
 
 
 def _selected_v5_worker(monkeypatch, tmp_path, *, finalize_commit_immediately):
-    chain = _V5RevealChain(
-        finalize_commit_immediately=finalize_commit_immediately
-    )
+    chain = _V5RevealChain(finalize_commit_immediately=finalize_commit_immediately)
     worker, state = _worker_with_state(monkeypatch, tmp_path, chain)
     worker.process_round(
         gradient_norm=1.2,
@@ -209,9 +203,7 @@ def _selected_v5_worker(monkeypatch, tmp_path, *, finalize_commit_immediately):
         num_samples=32,
         epoch=1,
     )
-    chain.pending_audits[1] = [
-        {"worker": "worker-1", "epoch": 1, "shard_index": 0}
-    ]
+    chain.pending_audits[1] = [{"worker": "worker-1", "epoch": 1, "shard_index": 0}]
     return worker, chain, state
 
 
@@ -230,13 +222,16 @@ def test_v5_worker_persists_commits_and_publishes_one_exact_envelope(
     assert chain.sign_calls == 1
     encoded = mailbox.peek_encoded(*key)
     assert encoded is not None and hashlib.sha256(encoded).digest() == digest
-    assert decode_audit_reveal_envelope_v5(
-        encoded,
-        *key,
-        context=chain._context(),
-        expected_digest=digest,
-        verifier=chain.verify_audit_reveal_signature,
-    ).dp_noise_seed == worker.audit_reveals[key]["dp_noise_seed"]
+    assert (
+        decode_audit_reveal_envelope_v5(
+            encoded,
+            *key,
+            context=chain._context(),
+            expected_digest=digest,
+            verifier=chain.verify_audit_reveal_signature,
+        ).dp_noise_seed
+        == worker.audit_reveals[key]["dp_noise_seed"]
+    )
 
 
 def test_v5_worker_restarts_after_commit_before_finality_without_resigning(
@@ -286,9 +281,7 @@ def test_recovery_query_uses_backend_audit_identity_not_friendly_worker_id():
             assert worker_id == "worker-friendly-name"
             return "5SignerSs58Identity"
 
-        def is_commitment_verified(
-            self, worker_id, task_id, epoch, shard_index=0
-        ):
+        def is_commitment_verified(self, worker_id, task_id, epoch, shard_index=0):
             self.call = (worker_id, task_id, epoch, shard_index)
             return True
 
@@ -300,9 +293,7 @@ def test_recovery_query_uses_backend_audit_identity_not_friendly_worker_id():
         chain=SimpleNamespace(task_id=7),
     )
     worker.audit_reveals = {
-        ("5SignerSs58Identity", 7, 9, 2): {
-            SUBMISSION_STATE_FIELD: SUBMISSION_CONFIRMED
-        }
+        ("5SignerSs58Identity", 7, 9, 2): {SUBMISSION_STATE_FIELD: SUBMISSION_CONFIRMED}
     }
 
     with pytest.raises(PendingCommitmentRecoveryError) as caught:
@@ -350,9 +341,7 @@ def test_included_response_loss_restart_preserves_opening_and_dp_spend(
     # Simulate two further daemon iterations after selected publication. The
     # private opening is no longer republished, but its durable tombstone must
     # keep reconciling/parking the still-current epoch every time.
-    chain.pending_audits[1] = [
-        {"worker": "worker-1", "epoch": 1, "shard_index": 0}
-    ]
+    chain.pending_audits[1] = [{"worker": "worker-1", "epoch": 1, "shard_index": 0}]
     mailbox = AuditRevealStore(tmp_path / "mailbox")
     assert restarted.publish_selected_audit_reveals(mailbox) == 1
     assert restarted.audit_reveals[key][OPENING_PUBLISHED_FIELD] is True
@@ -446,7 +435,7 @@ def test_exhausted_budget_fails_before_prepared_round_guard(monkeypatch, tmp_pat
     monkeypatch.setenv("FLCHAIN_DP_STATE_FILE", str(tmp_path / "dp" / "state.json"))
     chain = InMemoryChainClient()
     config = FLConfig()
-    config.privacy.dp_target_epsilon = 0.0
+    config.privacy.dp_target_epsilon = 1e-12
     worker, _state = _worker_with_state(monkeypatch, tmp_path, chain, config)
 
     def preparation_must_not_start():
@@ -465,9 +454,7 @@ def test_exhausted_budget_fails_before_prepared_round_guard(monkeypatch, tmp_pat
     assert worker.audit_reveals == {}
 
 
-def test_prepared_round_parks_before_retraining_or_second_dp_charge(
-    monkeypatch, tmp_path
-):
+def test_proof_failure_does_not_prepare_or_charge_round(monkeypatch, tmp_path):
     monkeypatch.setenv("FLCHAIN_DP_STATE_FILE", str(tmp_path / "dp" / "state.json"))
     chain = InMemoryChainClient()
     config = FLConfig()
@@ -483,21 +470,8 @@ def test_prepared_round_parks_before_retraining_or_second_dp_charge(
             epoch=1,
         )
 
-    key = ("worker-1", 1, 1, 0)
-    spent = worker.dp_accountant.steps
-    assert spent > 0
-    assert worker.audit_reveals[key][SUBMISSION_STATE_FIELD] == SUBMISSION_PREPARED
-    assert chain.list_commitments(1) == []
-
-    restarted = FLWorker(config, chain)
-    trainer = _NeverTrain()
-    with pytest.raises(PendingCommitmentRecoveryError) as caught:
-        restarted.process_training_round(trainer, shard_index=0, epoch=1)
-
-    assert caught.value.status == "prepared"
-    assert trainer.calls == 0
-    assert restarted.dp_accountant.steps == spent
-    assert restarted.audit_reveals[key][SUBMISSION_STATE_FIELD] == SUBMISSION_PREPARED
+    assert worker.dp_accountant.steps == 0
+    assert worker.audit_reveals == {}
     assert chain.list_commitments(1) == []
 
 
@@ -574,9 +548,7 @@ def test_best_head_audit_is_not_published_or_pruned_before_finality(
     # this opening, while the finalized snapshot remains at epoch 1 with no
     # PendingAudit. Neither raw data publication nor pruning may follow it.
     chain.advance_task_epoch(1)
-    chain.pending_audits[1] = [
-        {"worker": "worker-1", "epoch": 1, "shard_index": 0}
-    ]
+    chain.pending_audits[1] = [{"worker": "worker-1", "epoch": 1, "shard_index": 0}]
     mailbox = AuditRevealStore(tmp_path / "mailbox")
 
     assert worker.publish_selected_audit_reveals(mailbox) == 0
@@ -643,9 +615,7 @@ def test_finalized_snapshot_failure_neither_publishes_nor_prunes(monkeypatch, tm
     )
     key = ("worker-1", 1, 1, 0)
     chain.advance_task_epoch(1)
-    chain.pending_audits[1] = [
-        {"worker": "worker-1", "epoch": 1, "shard_index": 0}
-    ]
+    chain.pending_audits[1] = [{"worker": "worker-1", "epoch": 1, "shard_index": 0}]
     mailbox = AuditRevealStore(tmp_path / "mailbox")
 
     assert worker.publish_selected_audit_reveals(mailbox) == 0
@@ -677,9 +647,7 @@ def test_failed_selected_publish_remains_durable_for_restart(monkeypatch, tmp_pa
     assert key in resumed.audit_reveals
 
 
-def test_published_tombstone_reconciles_disclosure_after_restart(
-    monkeypatch, tmp_path
-):
+def test_published_tombstone_reconciles_disclosure_after_restart(monkeypatch, tmp_path):
     worker, chain, config, key, _transcript = _selected_disclosure_worker(
         monkeypatch, tmp_path
     )

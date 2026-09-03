@@ -1,5 +1,6 @@
 """Tests for the off-chain DP audit re-execution (flchain_fl.dp_audit)."""
 
+import pytest
 
 from flchain_fl.dp import DP_SEED_BYTES, DifferentialPrivacy, reproduce_privatized_norm
 from flchain_fl.dp_audit import audit_dp_attestation
@@ -29,9 +30,24 @@ def test_honest_attestation_passes():
     assert result.passed, result.reason
 
 
-def test_reexecuted_norm_matches_claim():
-    # The auditor re-derives the clipped norm and reproduces the exact noised
-    # value the honest worker submitted.
+@pytest.mark.parametrize("malformed_seed", [None, "seed", object(), b"x" * 31])
+def test_malformed_seed_returns_failure_instead_of_raising(malformed_seed):
+    seed, _, commitment = _attest(0.8, 1.5, 1.0)
+    result = audit_dp_attestation(
+        dp_noise_seed=malformed_seed,
+        dp_sigma=0.8,
+        dp_noise_commitment=commitment,
+        dp_sigma_quantized=quantize_dp_sigma(0.8),
+    )
+
+    assert not result.passed
+    assert "dp_noise_seed" in result.reason
+
+
+def test_independently_supplied_norm_matches_claim():
+    # This optional helper is sound only when the caller supplies a genuinely
+    # independent clipped norm. Production spec 39 does not treat the worker's
+    # historical same-source field as re-execution evidence.
     max_grad_norm = 2.0
     seed, privatized, commitment = _attest(1.1, 1.3, max_grad_norm)
     clipped = min(1.3, max_grad_norm)
@@ -46,9 +62,26 @@ def test_reexecuted_norm_matches_claim():
     )
     assert result.passed, result.reason
     # Sanity: the recomputation is deterministic and exact.
-    assert reproduce_privatized_norm(
-        seed, dp_sigma=1.1, max_gradient_norm=max_grad_norm, clipped_norm=clipped
-    ) == privatized
+    assert (
+        reproduce_privatized_norm(
+            seed, dp_sigma=1.1, max_gradient_norm=max_grad_norm, clipped_norm=clipped
+        )
+        == privatized
+    )
+
+
+def test_partial_norm_evidence_fails_closed():
+    seed, privatized, commitment = _attest(0.8, 0.5, 1.0)
+    result = audit_dp_attestation(
+        dp_noise_seed=seed,
+        dp_sigma=0.8,
+        dp_noise_commitment=commitment,
+        dp_sigma_quantized=quantize_dp_sigma(0.8),
+        claimed_privatized_norm=privatized,
+    )
+
+    assert not result.passed
+    assert "all gradient-norm audit fields" in result.reason
 
 
 def test_wrong_sigma_fails_commitment_binding():

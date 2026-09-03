@@ -105,7 +105,7 @@ distributed MoE whose capacity is the network**.
 |---|---|---|---|
 | Single semi-honest aggregator | network | committee aggregation + rotation (design doc first) | M2 design, M3 impl |
 | Python int-list aggregation, O(n·d) in one process | model | numpy/Rust streaming aggregation | M2 |
-| Dense full-state delta per round | model | top-k / low-rank compressed update commitments | ✅ M6 groundwork (spec 15): `WORKER_MODEL=lora` commits ONLY adapter weights; `FLCHAIN_COMPRESSION=topk_ef` adds versioned top-k + error feedback (sparse wire encoding = follow-up) |
+| Dense full-state delta per round | model | top-k / low-rank compressed update commitments | ⚠️ M6 groundwork only: `WORKER_MODEL=lora` commits adapter weights; spec 39 restricts `FLCHAIN_COMPRESSION=topk_ef` to local/dev until transform metadata and residual transitions are protocol-bound and durable |
 | Every-round sync | model | DiLoCo-style outer loop (epoch-aligned) | M3 |
 | Pairwise masking O(n²) | network | committee-scoped masking (unchanged inside committees) | M3 |
 | `GetGlobalModel` single gRPC message | model | chunked/IPFS checkpoint distribution (CIDs already on-chain) | M2 (paged today; M6 added the streaming UPLOAD plane `WorkerDataPlaneV2` with resume for the worker→aggregator direction) |

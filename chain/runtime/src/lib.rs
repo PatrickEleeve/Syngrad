@@ -82,7 +82,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // legal on-chain schedule can reach the protocol-v6 threshold-unmask
     // path. TaskAssignments keeps its SCALE layout; legacy singleton-assigned
     // tasks must be drained/reset rather than rewritten in flight.
-    spec_version: 38,
+    // 39: the worker-selected public gradient norm is compatibility telemetry
+    // only. Its existing proof still establishes range/commitment consistency,
+    // but the scalar no longer drives rejection, cohort audit selection,
+    // rewards, or slashing because no proof binds it to the training run.
+    spec_version: 39,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -153,6 +157,7 @@ parameter_types! {
     // verification is what lets the audit rate rise, and a 5x rate cuts the
     // bond the safety condition demands by 5x for the same deterrence.
     pub const AuditProbability: Perbill = Perbill::from_percent(25);
+    // Legacy compatibility metadata; norm deviation is inert since spec 39.
     pub const MaxNormDeviationMultiplier: u128 = 3;
     pub const MinCandidateStake: u128 = 1_000;
     /// One session (= one chain epoch) is 200 blocks: ~10 min at 3 s blocks.
@@ -702,13 +707,11 @@ impl pallet_fl_pow::Config for Runtime {
     /// P2b: `m` = 3 of `k` steps re-executed per audit — 0.6% of a k=500
     /// round, which is what makes a high audit rate affordable.
     type AuditedStepsPerRound = ConstU32<AUDITED_STEPS_PER_ROUND>;
-    // S4 cohort anomaly (docs/FLPOW_SECURITY.md). FLAG-ONLY: exceeding the
-    // cutoff schedules an audit, never a rejection — a slash still requires a
-    // committee verdict. 3.5 is the conventional robust-z cutoff.
+    // Legacy S4 cohort telemetry constants, inert since runtime spec 39.
+    // Retained in metadata/configuration compatibility only.
     type MaxCohortZX100 = ConstU32<350>;
     type CohortMadFloorBps = ConstU16<100>;
-    // Below 5 peers median/MAD are not estimators, so smaller cohorts stay
-    // byte-identical to their pre-S4 behaviour.
+    // Historical minimum cohort size; no spec-39 security decision uses it.
     type MinCohortSize = ConstU32<5>;
     // S3.3 verdict fraud proofs (docs/FLPOW_SECURITY.md). The window must
     // exceed the time an independent party needs to re-execute the revealed
@@ -729,10 +732,10 @@ impl pallet_fl_pow::Config for Runtime {
     // Epochs settle quickly (operator loop); keep 2 rounds of history before
     // permissionless pruning may reclaim the bounded buffers.
     type PruneRetentionEpochs = ConstU32<2>;
-    // M7: conservative on-chain DP ceiling of epsilon 100.0 (milli-units) per
-    // (worker, task) at the fixed delta 1e-5. Dev/local chain specs disable
-    // it via the genesis flag `dpBudgetLimitMilli: 0`; the Python
-    // RDPAccountant remains the tight tracker (docs/PRIVACY.md).
+    // M7: conservative on-chain declared-policy ceiling of epsilon 100.0
+    // (milli-units) per (worker, task) at the fixed delta 1e-5. Dev/local chain
+    // specs disable it via `dpBudgetLimitMilli: 0`; the Python RDPAccountant
+    // maintains a local RDP projection. Neither counter attests execution.
     // The default worker policy (sigma 0.8, 50 steps) costs ~81.5 epsilon
     // under this intentionally coarse no-subsampling bound, so 100 permits
     // one default round while still enforcing exhaustion thereafter.

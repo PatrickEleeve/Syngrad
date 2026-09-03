@@ -25,7 +25,11 @@ MANIFEST = ROOT / "protocol" / "current-capabilities.json"
 def test_manifest_is_checked_in_and_current():
     assert MANIFEST.exists()
     result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "check_protocol_manifest.py"), "--check"],
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "check_protocol_manifest.py"),
+            "--check",
+        ],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -36,7 +40,9 @@ def test_manifest_is_checked_in_and_current():
 
 def test_manifest_declares_the_live_runtime_capabilities():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    runtime = (ROOT / "chain" / "runtime" / "src" / "lib.rs").read_text(encoding="utf-8")
+    runtime = (ROOT / "chain" / "runtime" / "src" / "lib.rs").read_text(
+        encoding="utf-8"
+    )
     fl_pow = (ROOT / "chain" / "pallets" / "fl-pow" / "src" / "lib.rs").read_text(
         encoding="utf-8"
     )
@@ -47,8 +53,7 @@ def test_manifest_declares_the_live_runtime_capabilities():
     )
     assert (
         "pub const AUDITED_STEPS_PER_ROUND: u32 = "
-        f"{manifest['audited_steps_per_round']};"
-        in runtime
+        f"{manifest['audited_steps_per_round']};" in runtime
     )
     assert manifest["audited_steps_per_round"] > 0
     assert manifest["audit_probability_bps"] == 2500
@@ -57,6 +62,8 @@ def test_manifest_declares_the_live_runtime_capabilities():
     assert manifest["audit_commit_phase_blocks"] == 100
     assert manifest["audit_vote_total_blocks"] == 200
     assert manifest["audit_outcomes"] == ["PASS", "FAIL", "INCONCLUSIVE"]
+    assert manifest["gradient_norm_semantics"] == "untrusted-worker-telemetry"
+    assert manifest["gradient_norm_security_decisions"] is False
     assert manifest["inconclusive_reward_policy"] == "withhold-task-no-slash"
     retry_index = manifest["retry_audit_committee_call_index"]
     assert retry_index == 18
@@ -78,12 +85,8 @@ def test_manifest_declares_the_live_runtime_capabilities():
     assert manifest["legacy_root_reward_funding_enabled"] is False
     assert manifest["leftover_task_escrow_policy"] == "refund-creator"
     assert manifest["reward_slash_sink"] == "burn"
-    assert manifest["reward_epoch_backing_policy"] == (
-        "strict-per-epoch-pool-equality"
-    )
-    assert manifest["reward_legacy_epoch_pool_policy"] == (
-        "fail-closed-reset-required"
-    )
+    assert manifest["reward_epoch_backing_policy"] == ("strict-per-epoch-pool-equality")
+    assert manifest["reward_legacy_epoch_pool_policy"] == ("fail-closed-reset-required")
     assert manifest["task_completion_policy"] == (
         "creator-request-permissionless-drained-finalize"
     )
@@ -99,9 +102,7 @@ def test_manifest_declares_the_live_runtime_capabilities():
     assert manifest["task_completion_missing_snapshot_policy"] == (
         "fail-closed-reset-required"
     )
-    assert manifest["task_completion_request_weight_bound"] == (
-        "MaxAssignmentsPerTask"
-    )
+    assert manifest["task_completion_request_weight_bound"] == ("MaxAssignmentsPerTask")
     assert manifest["task_completion_carry_policy"] == (
         "preserve-barrier-carry-drain-admitted-only"
     )
@@ -125,9 +126,7 @@ def test_manifest_declares_the_live_runtime_capabilities():
     assert bytes.fromhex(REWARD_POT_ACCOUNT_ID_HEX.removeprefix("0x")) == (
         b"modl" + manifest["reward_pallet_id"].encode("ascii") + bytes(20)
     )
-    assert "FLCHAIN-CURRENT-IMPLEMENTATION" not in manifest[
-        "receipt_domain_separators"
-    ]
+    assert "FLCHAIN-CURRENT-IMPLEMENTATION" not in manifest["receipt_domain_separators"]
     assert {
         "FLCHAIN-SECURE-AGG-KEYSHARE-V2",
         "FLCHAIN-SELF-MASK-COMMITMENT-V1",
@@ -137,13 +136,14 @@ def test_manifest_declares_the_live_runtime_capabilities():
     } <= set(manifest["receipt_domain_separators"])
 
 
-def test_spec38_runtime_and_python_floor_keep_protocol_v6():
+def test_spec39_runtime_and_python_floor_keep_protocol_v6():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert (
         manifest["runtime_spec_version"],
         manifest["fl_protocol_version"],
         manifest["python_min_supported_runtime_spec"],
-    ) == (38, 6, 38)
+        manifest["python_max_supported_runtime_spec"],
+    ) == (39, 6, 39, 39)
     assert manifest["min_workers_per_shard"] == 3
 
 
@@ -272,7 +272,7 @@ def test_threshold_attempt_binding_fields_are_pinned_in_generated_stubs():
 def test_protocol_version_source_parser_ignores_comments_and_strings(tmp_path):
     schema = tmp_path / "fixture.proto"
     schema.write_text(
-        '''syntax = "proto3";
+        """syntax = "proto3";
 package fixture.v1;
 // uint32 protocol_version = 99;
 message Outer {
@@ -282,7 +282,7 @@ message Outer {
     uint32 protocol_version = 7;
   }
 }
-''',
+""",
         encoding="utf-8",
     )
 
@@ -305,12 +305,12 @@ message Outer {
 def test_protocol_version_source_parser_records_explicit_default(tmp_path):
     schema = tmp_path / "legacy.proto"
     schema.write_text(
-        '''syntax = "proto2";
+        """syntax = "proto2";
 package fixture.v1;
 message Legacy {
   optional uint32 protocol_version = 1 [default = 6];
 }
-''',
+""",
         encoding="utf-8",
     )
 
@@ -324,12 +324,12 @@ message Legacy {
 def test_protocol_version_source_parser_rejects_unknown_occurrence(tmp_path):
     schema = tmp_path / "unknown.proto"
     schema.write_text(
-        '''syntax = "proto3";
+        """syntax = "proto3";
 package fixture.v1;
 message Unknown {
   option (protocol_version) = 6;
 }
-''',
+""",
         encoding="utf-8",
     )
 
@@ -337,9 +337,7 @@ message Unknown {
         _extract_protocol_version_fields(schema)
 
 
-def test_domain_inventory_sees_untracked_protocol_sources_only(
-    tmp_path, monkeypatch
-):
+def test_domain_inventory_sees_untracked_protocol_sources_only(tmp_path, monkeypatch):
     """First manifest generation must not require staging a new source file."""
 
     def test_domain(suffix: str) -> str:
@@ -455,10 +453,7 @@ def test_generated_doc_blocks_publish_audit_contract():
             "| Completion request weight bound | "
             f"`{manifest['task_completion_request_weight_bound']}` |"
         ),
-        (
-            "| Completion carry policy | "
-            f"`{manifest['task_completion_carry_policy']}` |"
-        ),
+        (f"| Completion carry policy | `{manifest['task_completion_carry_policy']}` |"),
         (
             "| Completion guard storage | "
             f"`{', '.join(manifest['task_completion_guard_storage'])}` |"

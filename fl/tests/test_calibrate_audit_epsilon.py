@@ -104,9 +104,7 @@ def _fake_report(
         )
     ]
     evaluation_epsilon = float(Decimal(epsilon)) if phase == "validation" else None
-    round_results = cal._round_results(
-        observations, epsilon=evaluation_epsilon
-    )
+    round_results = cal._round_results(observations, epsilon=evaluation_epsilon)
     runtime_profile = _fake_runtime_profile()
     runtime_profile["batch_size"] = batch_size
     runtime_profile["scale_log2"] = scale_log2
@@ -214,9 +212,7 @@ def test_report_reveal_capacity_accepts_85_and_rejects_86():
 
 @pytest.mark.parametrize("scale_log2", [24, 63])
 def test_nonproduction_scale_cannot_become_selection_ready(scale_log2):
-    report = _fake_report(
-        phase="calibration", rounds=10, scale_log2=scale_log2
-    )
+    report = _fake_report(phase="calibration", rounds=10, scale_log2=scale_log2)
     candidate = _fit_candidate(report)
     assert candidate["selection_ready"] is False
     assert any("DEFAULT_SCALE_LOG2=16" in blocker for blocker in candidate["blockers"])
@@ -264,9 +260,7 @@ def test_record_encoding_preserves_tuple_list_and_tensor_dtypes():
         {"float": torch.tensor([1.25], dtype=torch.float32)},
         [torch.tensor([1, 2], dtype=torch.int64), True],
     )
-    decoded = cal._decode_record(
-        json.loads(json.dumps(cal._encode_record(record)))
-    )
+    decoded = cal._decode_record(json.loads(json.dumps(cal._encode_record(record))))
 
     assert isinstance(decoded, tuple)
     assert isinstance(decoded[1], list)
@@ -290,6 +284,27 @@ def test_mnist_calibration_ignores_external_dataset_environment(monkeypatch):
     monkeypatch.setattr(model_zoo, "build_mnist_trainer", fake_builder)
     assert cal.build("mnist-cnn", 8, 10.0) is sentinel
     assert observed["data_dir"] is None
+
+
+def test_demo_v2_calibration_uses_the_worker_model_registry(monkeypatch):
+    _torch()
+    import flchain_fl.model_zoo as model_zoo
+
+    sentinel = object()
+    observed = {}
+
+    def fake_builder(name, **kwargs):
+        observed["name"] = name
+        observed.update(kwargs)
+        return sentinel
+
+    monkeypatch.setattr(model_zoo, "build_trainer", fake_builder)
+    assert cal.build("demo-v2", 8, 10.0) is sentinel
+    assert observed == {
+        "name": "demo-v2",
+        "batch_size": 8,
+        "max_grad_norm": 10.0,
+    }
 
 
 def test_bundle_hash_and_json_finite_checks_fail_closed(tmp_path):
@@ -396,9 +411,9 @@ def test_shards_are_disjoint_and_phase_seeds_are_domain_separated():
     )
     assert not set(first) & set(second)
     assert sorted(first + second) == list(range(100, 110))
-    assert cal._round_randomness("campaign", "calibration", 100) != cal._round_randomness(
-        "campaign", "validation", 100
-    )
+    assert cal._round_randomness(
+        "campaign", "calibration", 100
+    ) != cal._round_randomness("campaign", "validation", 100)
 
 
 def test_bundle_persists_only_production_selected_steps_from_longer_round():
@@ -416,9 +431,7 @@ def test_bundle_persists_only_production_selected_steps_from_longer_round():
 
 
 def test_nonfinite_measurement_is_inconclusive_not_a_false_positive_pass():
-    report = cal.summarise(
-        [0.0, float("nan"), float("inf")], scale_log2=16, margin=8.0
-    )
+    report = cal.summarise([0.0, float("nan"), float("inf")], scale_log2=16, margin=8.0)
     assert report["measured"] == 1
     assert report["inconclusive"] == 2
     assert report["fp_rate_at_recommended"] is None
@@ -466,9 +479,7 @@ def test_candidate_epsilon_keeps_18_decimal_identity_in_validation_report(
 ):
     calibration = _fake_report(phase="calibration", rounds=1)
     candidate = _fit_candidate(calibration)
-    quantized, represented = cal.quantize_epsilon(
-        "0.123456789012345678", scale=18
-    )
+    quantized, represented = cal.quantize_epsilon("0.123456789012345678", scale=18)
     candidate.update(
         {
             "epsilon": represented,
@@ -477,9 +488,7 @@ def test_candidate_epsilon_keeps_18_decimal_identity_in_validation_report(
             "epsilon_ceiling": "1",
         }
     )
-    candidate["candidate_sha256"] = cal._digest_without(
-        candidate, "candidate_sha256"
-    )
+    candidate["candidate_sha256"] = cal._digest_without(candidate, "candidate_sha256")
     cal.validate_candidate(candidate)
 
     steps = cal._selected_audit_steps(
@@ -537,9 +546,9 @@ def test_candidate_epsilon_keeps_18_decimal_identity_in_validation_report(
 def test_exact_confidence_gate_requires_2995_zero_failure_rounds():
     assert cal.exact_binomial_upper_bound(0, 2994, confidence=0.95) >= 0.001
     assert cal.exact_binomial_upper_bound(0, 2995, confidence=0.95) < 0.001
-    assert cal.exact_binomial_upper_bound(1, 2995, confidence=0.95) > cal.exact_binomial_upper_bound(
-        0, 2995, confidence=0.95
-    )
+    assert cal.exact_binomial_upper_bound(
+        1, 2995, confidence=0.95
+    ) > cal.exact_binomial_upper_bound(0, 2995, confidence=0.95)
 
 
 def test_epsilon_quantization_always_rounds_up():
@@ -594,8 +603,7 @@ def test_candidate_freeze_and_heldout_finalization_emit_chain_policy():
     assert scope_blocked["production_eligible"] is False
     assert no_scope_policy is None
     assert any(
-        "checkpoint lifecycle" in blocker
-        for blocker in scope_blocked["blockers"]
+        "checkpoint lifecycle" in blocker for blocker in scope_blocked["blockers"]
     )
 
     from scripts.check_prod_spec import check_calibration_provenance
@@ -634,7 +642,9 @@ def test_finalization_rejects_unbound_or_duplicate_validation_trials():
     assert manifest["production_eligible"] is False
     assert policy is None
     assert any("not bound" in blocker for blocker in manifest["blockers"])
-    assert any("duplicate validation trial" in blocker for blocker in manifest["blockers"])
+    assert any(
+        "duplicate validation trial" in blocker for blocker in manifest["blockers"]
+    )
 
 
 def test_report_validator_recomputes_false_positive_from_step_observations():
@@ -890,9 +900,7 @@ def test_candidate_above_precommitted_safety_ceiling_is_blocked():
 
     candidate["selection_ready"] = True
     candidate["blockers"] = []
-    candidate["candidate_sha256"] = cal._digest_without(
-        candidate, "candidate_sha256"
-    )
+    candidate["candidate_sha256"] = cal._digest_without(candidate, "candidate_sha256")
     with pytest.raises(cal.ArtifactError, match="safety ceiling"):
         cal.validate_candidate(candidate)
 
@@ -920,9 +928,7 @@ def test_finalizer_rederives_epsilon_from_calibration_reports():
     candidate = _fit_candidate(calibration)
     candidate["epsilon"] = "0.0005"
     candidate["epsilon_quantized"] = 500
-    candidate["candidate_sha256"] = cal._digest_without(
-        candidate, "candidate_sha256"
-    )
+    candidate["candidate_sha256"] = cal._digest_without(candidate, "candidate_sha256")
     validation = _fake_report(
         phase="validation",
         rounds=2995,
@@ -944,9 +950,7 @@ def test_finalizer_rederives_epsilon_from_calibration_reports():
 
     assert manifest["production_eligible"] is False
     assert policy is None
-    assert any(
-        "not derived" in blocker for blocker in manifest["blockers"]
-    )
+    assert any("not derived" in blocker for blocker in manifest["blockers"])
 
 
 def test_host_fingerprint_records_backend_without_leaking_hostname():

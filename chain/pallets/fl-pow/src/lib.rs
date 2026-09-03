@@ -48,6 +48,14 @@ pub use vrf::{
     construct_vrf_input, derive_vrf_output, encode_vrf_proof, evaluate, verify_vrf_proof,
 };
 
+/// Machine-readable protocol contract for the legacy V1 norm scalar.
+///
+/// The scalar and its proofs remain mandatory for wire compatibility, but the
+/// value is worker-selected telemetry and cannot influence a security or
+/// economic decision in runtime spec 39.
+pub const GRADIENT_NORM_SEMANTICS: &str = "untrusted-worker-telemetry";
+pub const GRADIENT_NORM_SECURITY_DECISIONS: bool = false;
+
 /// Callback for downstream pallets (rewards) whenever FL-PoW produces an
 /// on-chain verified fact. This replaces the old flow where an off-chain
 /// operator mirrored these facts into the rewards pallet via Root extrinsics:
@@ -185,11 +193,9 @@ fn pott_hash(parts: &[&[u8]]) -> [u8; 32] {
 /// The `m` transcript step indices an audit probes (P2b of
 /// docs/FLPOW_SECURITY.md S1). Twin of `pott.py::derive_audit_steps`.
 ///
-/// `beacon` MUST be the DELAYED audit beacon. A forced (no-baseline) audit
-/// is deterministic — a worker knows its first submission will be audited —
-/// so indices derivable from anything available at submission time would let
-/// it fabricate every step except the probed ones, and the transcript would
-/// prove nothing.
+/// `beacon` MUST be the DELAYED audit beacon. If indices were derivable from
+/// anything available at submission time, a worker could fabricate every step
+/// except the known probes and defeat the spot check.
 ///
 /// Returns distinct indices, ascending.
 pub fn audit_step_indices(beacon: &[u8; 32], num_leaves: u32, count: u32) -> Vec<u32> {
@@ -325,15 +331,16 @@ pub mod pallet {
         #[pallet::constant]
         type AuditProbability: Get<Perbill>;
 
+        /// Legacy norm-deviation parameter, inert since runtime spec 39.
         #[pallet::constant]
         type MaxNormDeviationMultiplier: Get<u128>;
 
         /// Minimum acceptable quantized DP sigma (noise multiplier).
         ///
-        /// Commitments declaring a smaller sigma are rejected, so workers must
-        /// actually add differential-privacy noise rather than submitting a
-        /// placeholder DP attestation. The scale is the fixed-point factor the
-        /// FL worker uses to quantize sigma; a value of `0` disables the floor.
+        /// Commitments declaring a smaller sigma are rejected. This constrains
+        /// and bills the declared policy; it does not prove that the worker
+        /// actually added noise. The scale is the fixed-point factor the FL
+        /// worker uses to quantize sigma; a value of `0` disables the floor.
         #[pallet::constant]
         type MinDpSigmaQuantized: Get<u64>;
 
@@ -345,7 +352,8 @@ pub mod pallet {
         /// i.e. 80_000_000 quantized) to drive the conservative per-round
         /// epsilon estimate (`dp_budget::round_epsilon_milli`, which scales as
         /// `1/sigma^2`) to ~0 while actually training at a low sigma. This cap
-        /// keeps the on-chain DP budget meaningful for real noise levels.
+        /// keeps declared-policy accounting within its supported range. It
+        /// does not prove that the declared noise was applied.
         #[pallet::constant]
         type MaxDpSigmaQuantized: Get<u64>;
 
@@ -442,21 +450,15 @@ pub mod pallet {
         #[pallet::constant]
         type AuditedStepsPerRound: Get<u32>;
 
-        /// S4: robust z cutoff for the cohort anomaly check, ×100
-        /// (`350` = 3.5). Exceeding it FLAGS FOR AUDIT — it never rejects.
+        /// Legacy S4 cohort telemetry parameter, inert since spec 39.
         #[pallet::constant]
         type MaxCohortZX100: Get<u32>;
 
-        /// S4: floor on the cohort MAD, in basis points of the cohort
-        /// median. Honest workers all clip to the same `max_grad_norm`, so
-        /// their norms cluster and MAD is frequently zero; unfloored, z is
-        /// then infinite for every worker that is not identical.
+        /// Legacy S4 cohort telemetry parameter, inert since spec 39.
         #[pallet::constant]
         type CohortMadFloorBps: Get<u16>;
 
-        /// S4: minimum peers before the cohort check runs. Median/MAD are
-        /// not estimators below ~5 samples, and single-worker rounds must
-        /// stay byte-identical to their pre-S4 behaviour.
+        /// Legacy S4 cohort telemetry parameter, inert since spec 39.
         #[pallet::constant]
         type MinCohortSize: Get<u32>;
 
@@ -506,16 +508,18 @@ pub mod pallet {
         #[pallet::constant]
         type PruneRetentionEpochs: Get<u32>;
 
-        /// Default on-chain DP budget ceiling per `(worker, task)` pair, in
-        /// milli-epsilon units (e.g. `8_000` = epsilon 8.0 at delta 1e-5).
+        /// Default on-chain declared-policy budget ceiling per `(worker, task)`
+        /// pair, in milli-epsilon units (e.g. `8_000` = epsilon 8.0 at
+        /// delta 1e-5 for a matching executed mechanism).
         ///
-        /// Each verified commitment charges a conservative per-round epsilon
-        /// estimate (`dp_budget::round_epsilon_milli`, no-subsampling zCDP
-        /// bound — see docs/PRIVACY.md); once the accumulated spend would
+        /// Each verified commitment charges a conservative per-round policy
+        /// projection (`dp_budget::round_epsilon_milli`, no-subsampling zCDP
+        /// bound — see docs/PRIVACY.md); once the accumulated charge would
         /// exceed the ceiling, further submissions are rejected with
         /// `DpBudgetExhausted`. `0` disables enforcement. Genesis-overridable
         /// via [`DpBudgetLimit`] (dev chains disable it; the Python
-        /// `RDPAccountant` remains the tight tracker).
+        /// `RDPAccountant` maintains a local RDP projection). Neither counter
+        /// proves that the declared mechanism executed.
         #[pallet::constant]
         type MaxDpBudgetMilli: Get<u64>;
     }
@@ -675,15 +679,9 @@ pub mod pallet {
     pub type AuditCommittees<T: Config> =
         StorageMap<_, Blake2_128Concat, [u8; 32], BoundedVec<T::AccountId, T::MaxAuditVotes>>;
 
-    /// S4: lean per-cohort norm index, `(task, epoch, shard) -> [(worker,
-    /// norm)]`.
-    ///
-    /// A DEDICATED index, not an optimisation. The only other on-chain home
-    /// of `gradient_norm_quantized` is `VerifiedCommitments`, whose entries
-    /// carry range proofs with up to 8 auxiliary blobs of `MaxProofBytes` —
-    /// hundreds of KB per submission. Reading that vector to compute a
-    /// median would put the whole task's proof material in every block's
-    /// PoV. This holds `(AccountId, u128)` only: ~2.5 KB at 64 members.
+    /// Legacy S4 per-cohort norm index. Spec 39 never writes or scores it;
+    /// epoch cleanup only drains pre-upgrade entries. The storage declaration
+    /// remains so the runtime can decode existing state without a migration.
     #[pallet::storage]
     #[pallet::getter(fn cohort_norms)]
     pub type CohortState<T: Config> = StorageNMap<
@@ -917,7 +915,7 @@ pub mod pallet {
         T::MaxDpBudgetMilli::get()
     }
 
-    /// Active DP budget ceiling in milli-epsilon (`0` = enforcement
+    /// Active declared-policy budget ceiling in milli-epsilon (`0` = enforcement
     /// disabled). Configured at genesis (dev/local chains set `0`; production
     /// leaves it at the strict `Config::MaxDpBudgetMilli` default) — the same
     /// one-binary/two-policies pattern as [`AllowDemoParams`].
@@ -925,7 +923,7 @@ pub mod pallet {
     #[pallet::getter(fn dp_budget_limit_milli)]
     pub type DpBudgetLimit<T: Config> = StorageValue<_, u64, ValueQuery, DefaultDpBudgetLimit<T>>;
 
-    /// Cumulative conservative DP spend in milli-epsilon per
+    /// Cumulative conservative declared-policy charge in milli-epsilon per
     /// `(worker, task)` pair (M7). The budget is intentionally scoped per
     /// task — a task defines one dataset/model engagement, and a fresh task
     /// starts a fresh ceiling — rather than folded into the global
@@ -933,10 +931,11 @@ pub mod pallet {
     /// per-task map also prunes naturally with the task).
     ///
     /// There is deliberately NO intra-task reset/refund path: the Python
-    /// `RDPAccountant` tracks the true cumulative spend off-chain, and an
-    /// on-chain reset would let a worker launder a spent budget by re-running
-    /// the same submissions under a fresh counter. Recovery happens by opening
-    /// a new task, not by resetting this map.
+    /// `RDPAccountant` tracks the local declared-policy projection off-chain,
+    /// and an on-chain reset would let a worker launder a charged budget by
+    /// re-running the same submissions under a fresh counter. Recovery happens
+    /// by opening a new task, not by resetting this map. These counters do not
+    /// attest that DP-SGD ran.
     #[pallet::storage]
     #[pallet::getter(fn dp_budget_spent_milli)]
     pub type DpBudgetSpentMilli<T: Config> = StorageDoubleMap<
@@ -1086,8 +1085,8 @@ pub mod pallet {
             challenger: T::AccountId,
             upheld: Option<bool>,
         },
-        /// S4: the deferred whole-cohort sweep flagged workers for audit.
-        /// Flag-only — a slash still requires a committee verdict.
+        /// Legacy S4 event retained at its existing metadata discriminant.
+        /// Runtime spec 39 does not emit it.
         CohortAnomaliesFlagged {
             task_id: flchain_task_registry::TaskId,
             epoch: u32,
@@ -1238,7 +1237,7 @@ pub mod pallet {
         /// rate above 1000 milli, zero clip norm, or an unsupported
         /// accountant id).
         DpPolicyInvalid,
-        /// The conservative on-chain DP spend estimate for this submission
+        /// The conservative on-chain declared-policy charge for this submission
         /// would exceed the worker's remaining budget for the task.
         DpBudgetExhausted,
         /// V2.1 vector metadata is malformed (zero vector_len/chunk_count,
@@ -1267,11 +1266,10 @@ pub mod pallet {
         DpSigmaTooHigh,
         InvalidNumSamples,
         WorkerRecordMissing,
-        /// LOW-10: `update_worker_record` received a `std_norm_quantized` at or
-        /// above [`MAX_WORKER_STD_QUANTIZED`] that is not the exact
-        /// [`NO_BASELINE_STD_SENTINEL`]. A calibrated std that large would
-        /// make the deviation test admit any plausible norm.
+        /// Legacy worker-record encoding is outside its accepted range.
         InvalidWorkerRecordStats,
+        /// Legacy error retained at its existing metadata discriminant.
+        /// Runtime spec 39 does not reject commitments by norm telemetry.
         StatisticalAnomaly,
         VrfKeyMissing,
         VrfProofInvalid,
@@ -1484,12 +1482,9 @@ pub mod pallet {
             std_norm_quantized: u128,
         ) -> DispatchResult {
             ensure_root(origin)?;
-            // LOW-10: a calibrated std at or above MAX_WORKER_STD_QUANTIZED
-            // would make `allowed_deviation = multiplier * std` admit any
-            // plausible gradient norm. The exact no-baseline sentinel is the
-            // one exception: bootstrap / first-round workers use it so the
-            // verifier falls back to the absolute bound and forces an audit
-            // Reject every other value in the sentinel range.
+            // Preserve the pre-spec-39 encoding boundary. Both the exact
+            // sentinel and populated values are inert compatibility telemetry,
+            // not verified onboarding state or audit-selection controls.
             ensure!(
                 std_norm_quantized < MAX_WORKER_STD_QUANTIZED
                     || std_norm_quantized == NO_BASELINE_STD_SENTINEL,
@@ -1632,18 +1627,19 @@ pub mod pallet {
             let outcome = verify_commitment(&commitment, &task, &params, &context)
                 .map_err(Self::map_verification_error)?;
 
-            // M7: conservative on-chain DP budget per (worker, task). The
-            // estimate ignores subsampling amplification, so it upper-bounds
-            // the true spend for any declared sample rate; the Python
-            // RDPAccountant remains the tight tracker (docs/PRIVACY.md).
+            // M7: conservative on-chain declared-policy budget per
+            // (worker, task). The projection ignores subsampling amplification,
+            // so it upper-bounds a matching executed Gaussian mechanism for any
+            // declared sample rate. It does not prove that mechanism executed;
+            // the Python accountant maintains a local RDP projection.
             let mut dp_charge: Option<(u64, u64)> = None;
             if dp_budget_limit > 0 {
                 let round_epsilon_milli = crate::dp_budget::round_epsilon_milli(
                     commitment.dp_sigma_quantized,
                     commitment.num_steps,
                 );
-                // Invariant: reject the u64::MAX sentinel so an infinite DP
-                // spend can never pass the budget comparison.
+                // Invariant: reject the u64::MAX sentinel so an unbounded
+                // declared-policy charge cannot pass the budget comparison.
                 ensure!(
                     round_epsilon_milli != u64::MAX,
                     Error::<T>::DpBudgetExhausted
@@ -1654,48 +1650,12 @@ pub mod pallet {
                 dp_charge = Some((round_epsilon_milli, new_spent));
             }
 
-            // S4: cohort-relative anomaly. The self-history check above
-            // detects *change*; a worker that has fabricated consistently is
-            // consistent with itself and sails through it. This compares
-            // against the peers on the same shard of the same epoch.
-            //
-            // Flag-only, never reject: the cohort does not exist until peers
-            // have submitted, so a rejection rule would be order-dependent —
-            // the adversary submits first and escapes entirely. Early
-            // submitters are covered instead by the deferred whole-cohort
-            // sweep at the epoch boundary (`sweep_cohort_anomalies`).
-            let cohort_flag = {
-                let peers = CohortState::<T>::get((
-                    commitment.task_id,
-                    commitment.epoch,
-                    commitment.shard_index,
-                ));
-                let norms: Vec<u128> = peers.iter().map(|(_, norm)| *norm).collect();
-                crate::verification::cohort_should_audit(
-                    &norms,
-                    commitment.gradient_norm_quantized,
-                    T::MaxCohortZX100::get(),
-                    T::CohortMadFloorBps::get(),
-                    T::MinCohortSize::get(),
-                )
-            };
-            // Record this norm for the peers who submit after us. Full is
-            // not an error: the bound equals the per-task commitment cap, so
-            // it can only bind alongside a full commitment vector, and a
-            // missing entry only makes the statistic slightly less informed.
-            CohortState::<T>::mutate(
-                (commitment.task_id, commitment.epoch, commitment.shard_index),
-                |entries| {
-                    if !entries.iter().any(|(account, _)| account == &who) {
-                        let _ = entries.try_push((who.clone(), commitment.gradient_norm_quantized));
-                    }
-                },
-            );
-
-            // Force/cohort audits use the same best-effort scheduling path as
-            // the VRF audit: a full PendingAudits buffer drops the audit with
-            // an event, it does not reject an otherwise valid commitment.
-            if outcome.should_audit || cohort_flag {
+            // The public norm is untrusted telemetry: its proofs establish
+            // range and commitment consistency, not derivation from training.
+            // Neither it nor the legacy worker-norm fields feed admission or
+            // audit selection in spec 39. Delayed VRF selection is resolved
+            // after submission, so this immediate outcome remains false.
+            if outcome.should_audit {
                 Self::schedule_audit(
                     commitment.task_id,
                     &who,
@@ -1817,9 +1777,9 @@ pub mod pallet {
             Self::deposit_event(Event::CommitmentVerified {
                 task_id: commitment.task_id,
                 worker: who,
-                // Invariant: the event reports every scheduled audit (forced,
-                // cohort-flagged, or VRF), not just `outcome.should_audit`.
-                should_audit: outcome.should_audit || cohort_flag,
+                // Delayed VRF selection is reported when it resolves; spec 39
+                // has no immediate norm-derived audit override.
+                should_audit: outcome.should_audit,
                 audit_score_parts: 0,
             });
             Ok(())
@@ -2847,10 +2807,10 @@ pub mod pallet {
                     && !AuditChallenges::<T>::contains_key(key),
                 Error::<T>::AuditVoteOpen
             );
-            // A forced audit may be pending before its delayed selection has
-            // pinned entropy. Sampling before that point would let the caller
-            // choose a different committee timing, so retry only after both
-            // immutable replay bindings exist.
+            // A legacy/corrupt or partially scheduled audit may lack pinned
+            // entropy. Sampling then would let the caller choose a different
+            // committee timing, so retry only after both immutable replay
+            // bindings exist.
             ensure!(
                 AuditBeacons::<T>::contains_key(key),
                 Error::<T>::AuditNotFound
@@ -3354,8 +3314,8 @@ pub mod pallet {
                         selection.epoch,
                         selection.shard_index,
                     );
-                    // A cohort sweep may already have pinned its own entropy;
-                    // once a beacon is pinned it is immutable for this audit.
+                    // A prior scheduling attempt may already have pinned its
+                    // entropy; once pinned it is immutable for this audit.
                     if !AuditBeacons::<T>::contains_key(key) {
                         AuditBeacons::<T>::insert(key, (audit_output, selection.num_leaves));
                     }
@@ -3373,8 +3333,12 @@ pub mod pallet {
             }
         }
 
-        /// S4: sweep every shard cohort of one task's finished training epoch,
-        /// then drain that `(task, epoch)` cohort index.
+        /// Drain legacy cohort telemetry for one finished training epoch.
+        ///
+        /// Spec 39 retired norm-based audit decisions because the committed
+        /// scalar is not proven to originate from training. The storage layout
+        /// remains readable for compatibility, but its contents are never used
+        /// to reject, audit, reward, or slash a worker.
         pub fn sweep_task_cohorts(task_id: flchain_task_registry::TaskId, epoch: u32) {
             let keys: Vec<u16> = CohortState::<T>::iter_prefix((task_id,))
                 .filter(|((key_epoch, _), _)| *key_epoch == epoch)
@@ -3382,75 +3346,17 @@ pub mod pallet {
                 .collect();
             for shard_index in keys {
                 Self::sweep_cohort_anomalies(task_id, epoch, shard_index);
-                CohortState::<T>::remove((task_id, epoch, shard_index));
             }
         }
 
-        /// S4: re-score one complete cohort and flag anyone the submit-time
-        /// check could not have caught. Scheduled cohort audits are pinned and
-        /// given a committee immediately, like every other pending audit.
+        /// Retire one legacy cohort without making a security decision.
         pub fn sweep_cohort_anomalies(
             task_id: flchain_task_registry::TaskId,
             epoch: u32,
             shard_index: u16,
         ) -> u32 {
-            let cohort = CohortState::<T>::get((task_id, epoch, shard_index));
-            let norms: Vec<u128> = cohort.iter().map(|(_, norm)| *norm).collect();
-            let mut flagged = 0u32;
-            let block = frame_system::Pallet::<T>::block_number()
-                .try_into()
-                .unwrap_or(0u64);
-            for (worker, norm) in cohort.iter() {
-                if !crate::verification::cohort_should_audit(
-                    &norms,
-                    *norm,
-                    T::MaxCohortZX100::get(),
-                    T::CohortMadFloorBps::get(),
-                    T::MinCohortSize::get(),
-                ) {
-                    continue;
-                }
-                if Self::schedule_audit(task_id, worker, epoch, shard_index, 0, block) {
-                    Self::pin_cohort_audit(task_id, worker, epoch, shard_index);
-                    flagged = flagged.saturating_add(1);
-                }
-            }
-            if flagged > 0 {
-                Self::deposit_event(Event::CohortAnomaliesFlagged {
-                    task_id,
-                    epoch,
-                    shard_index,
-                    flagged,
-                    cohort: cohort.len() as u32,
-                });
-            }
-            flagged
-        }
-
-        /// Pin audit entropy and draw the committee for a cohort-scheduled
-        /// audit. The sweep has no VRF selection to reuse, so the current
-        /// audit entropy is the pinning beacon.
-        fn pin_cohort_audit(
-            task_id: flchain_task_registry::TaskId,
-            worker: &T::AccountId,
-            epoch: u32,
-            shard_index: u16,
-        ) {
-            let key = super::audit_key(task_id, worker, epoch, shard_index);
-            if !AuditBeacons::<T>::contains_key(key) {
-                let num_leaves = VerifiedCommitments::<T>::get(task_id)
-                    .iter()
-                    .find(|commitment| {
-                        &commitment.worker == worker
-                            && commitment.epoch == epoch
-                            && commitment.shard_index == shard_index
-                    })
-                    .and_then(|commitment| commitment.transcript_meta)
-                    .map(|meta| meta.num_leaves)
-                    .unwrap_or(0);
-                AuditBeacons::<T>::insert(key, (Self::audit_entropy(), num_leaves));
-            }
-            Self::draw_audit_committee(task_id, worker, epoch, shard_index);
+            CohortState::<T>::remove((task_id, epoch, shard_index));
+            0
         }
 
         /// P2b: the transcript step indices this audit probes, or `None` if
@@ -3626,8 +3532,8 @@ pub mod pallet {
                 return true;
             }
             // Committee membership is part of the audit replay binding. Use
-            // the beacon pinned when the delayed selection (or cohort sweep)
-            // resolved, never fresh block entropy chosen at retry time.
+            // the beacon pinned when delayed selection resolved, never fresh
+            // block entropy chosen at retry time.
             // Missing entropy is an infrastructure/coverage failure, not a
             // worker verdict.
             let Some((entropy, _)) = AuditBeacons::<T>::get(key) else {
@@ -3740,14 +3646,13 @@ pub mod pallet {
 
         /// Queue an audit for `(task, worker, epoch, shard)`, best-effort.
         ///
-        /// The single scheduling path for BOTH the forced (no-baseline)
-        /// audit at submission and the delayed VRF selection. Returns whether
-        /// the audit is now pending.
+        /// The single best-effort scheduling path. Runtime spec 39 reaches it
+        /// through delayed VRF selection; the immediate verification outcome
+        /// has no norm-derived override. Returns whether the audit is pending.
         ///
-        /// * **Deduplicates** — a commitment can be both force-audited and
-        ///   VRF-selected; queueing it twice let `finalize_audit` resolve the
-        ///   same audit twice and double-count the worker's pass/fail
-        ///   tallies.
+        /// * **Deduplicates** — retries or repeated scheduling must not let
+        ///   `finalize_audit` resolve the same audit twice and double-count the
+        ///   worker's pass/fail tallies.
         /// * **Never errors** — a full per-task buffer must not reject an
         ///   otherwise valid commitment. It used to `?`, so one task's
         ///   undrained audit queue rejected honest submissions outright.
@@ -3840,9 +3745,9 @@ pub mod pallet {
     }
 }
 
-/// Difficulty and S4 cohort sweeps run when a TASK training epoch advances,
-/// keyed by `(task, finished_epoch, shard)` — never on the DPoS session
-/// index, which is unrelated to `commitment.epoch`.
+/// Difficulty adjustment and legacy cohort-state retirement run when a TASK
+/// training epoch advances, keyed by `(task, finished_epoch, shard)` — never
+/// on the DPoS session index, which is unrelated to `commitment.epoch`.
 impl<T: pallet::Config> flchain_task_registry::TaskEpochObserver for pallet::Pallet<T> {
     fn on_task_epoch_advanced(task_id: flchain_task_registry::TaskId, finished_epoch: u32) {
         if finished_epoch == 0 {

@@ -78,7 +78,7 @@ x-worker-env: &worker-env
   USE_RUST_VSS: ${USE_RUST_VSS:-1}
   AGGREGATOR_URL: ${AGGREGATOR_URL:-aggregator:8080}
   WORKER_ID: ${WORKER_ID:-worker-0}
-  WORKER_MODEL: ${WORKER_MODEL:-demo}
+  WORKER_MODEL: ${WORKER_MODEL:-demo-v2}
   # lora family: base model + optional pinned hub revision (tag / branch /
   # commit hash) so every worker trains against identical base weights.
   FLCHAIN_LORA_BASE: ${FLCHAIN_LORA_BASE:-}
@@ -500,7 +500,7 @@ services:
       LEADER_SHARDS: ${LEADER_SHARDS:-0}
       LEADER_INTERVAL_SECONDS: ${LEADER_INTERVAL_SECONDS:-5}
       LEADER_OPENINGS_GRACE_SECONDS: ${LEADER_OPENINGS_GRACE_SECONDS:-60}
-      LEADER_CHECKPOINT_MODEL: ${LEADER_CHECKPOINT_MODEL:-${WORKER_MODEL:-demo}}
+      LEADER_CHECKPOINT_MODEL: ${LEADER_CHECKPOINT_MODEL:-${WORKER_MODEL:-demo-v2}}
       AGGREGATOR_URL: ${LEADER_AGGREGATOR_URL:-aggregator:8080}
       AGGREGATOR_AUTH_TOKEN: ${AGGREGATOR_AUTH_TOKEN:-}
       AGGREGATOR_CA_CERT_PATH: ${AGGREGATOR_CA_CERT_PATH:-}

@@ -26,13 +26,12 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = ROOT / "protocol" / "current-capabilities.json"
 RUNTIME_PATH = ROOT / "chain" / "runtime" / "src" / "lib.rs"
 FL_POW_PATH = ROOT / "chain" / "pallets" / "fl-pow" / "src" / "lib.rs"
+FL_POW_VERIFICATION_PATH = (
+    ROOT / "chain" / "pallets" / "fl-pow" / "src" / "verification.rs"
+)
 REWARDS_PATH = ROOT / "chain" / "pallets" / "rewards" / "src" / "lib.rs"
-AGGREGATION_PATH = (
-    ROOT / "chain" / "pallets" / "aggregation" / "src" / "lib.rs"
-)
-TASK_REGISTRY_PATH = (
-    ROOT / "chain" / "pallets" / "task-registry" / "src" / "lib.rs"
-)
+AGGREGATION_PATH = ROOT / "chain" / "pallets" / "aggregation" / "src" / "lib.rs"
+TASK_REGISTRY_PATH = ROOT / "chain" / "pallets" / "task-registry" / "src" / "lib.rs"
 PROD_SPEC_PATH = ROOT / "chain" / "specs" / "production-genesis-patch.json"
 PY_CLIENT_PATH = ROOT / "fl" / "flchain_fl" / "chain_client.py"
 
@@ -65,7 +64,11 @@ def _rust_function_body(text: str, function_name: str, path: Path) -> str:
     """Return one Rust function body using a strict, brace-balanced scan."""
 
     matches = list(
-        re.finditer(rf"\bfn\s+{re.escape(function_name)}\s*\(", text, re.MULTILINE)
+        re.finditer(
+            rf"\bfn\s+{re.escape(function_name)}(?:\s*<[^(){{}}]*>)?\s*\(",
+            text,
+            re.MULTILINE,
+        )
     )
     if len(matches) != 1:
         raise ValueError(
@@ -243,6 +246,48 @@ def extract_runtime() -> dict[str, Any]:
     }
 
 
+def extract_gradient_norm_contract() -> dict[str, Any]:
+    """Extract and guard the spec-39 trust boundary for norm telemetry."""
+
+    pallet = FL_POW_PATH.read_text(encoding="utf-8")
+    verification = FL_POW_VERIFICATION_PATH.read_text(encoding="utf-8")
+    semantics = _regex_one(
+        r'pub const GRADIENT_NORM_SEMANTICS:\s*&str\s*=\s*"([^"]+)";',
+        pallet,
+        FL_POW_PATH,
+    )
+    decisions = _regex_one(
+        r"pub const GRADIENT_NORM_SECURITY_DECISIONS:\s*bool\s*=\s*(true|false);",
+        pallet,
+        FL_POW_PATH,
+    )
+    if semantics != "untrusted-worker-telemetry" or decisions != "false":
+        raise ValueError(
+            "runtime spec 39 requires untrusted, non-security norm telemetry"
+        )
+
+    verify_body = _rust_function_body(
+        verification, "verify_commitment", FL_POW_VERIFICATION_PATH
+    )
+    forbidden = (
+        "avg_norm_quantized",
+        "std_norm_quantized",
+        "NO_BASELINE_STD_SENTINEL",
+        "MAX_WORKER_STD_QUANTIZED",
+        "CohortState",
+    )
+    used = [token for token in forbidden if token in verify_body]
+    if used:
+        raise ValueError(
+            "norm compatibility state must not drive commitment verification: "
+            + ", ".join(used)
+        )
+    return {
+        "gradient_norm_semantics": semantics,
+        "gradient_norm_security_decisions": False,
+    }
+
+
 def extract_audit_contract() -> dict[str, Any]:
     """Extract the public tri-state/retry contract from FlPow and Rewards."""
 
@@ -259,9 +304,7 @@ def extract_audit_contract() -> dict[str, Any]:
         )
     )
 
-    committee_draw = _rust_function_body(
-        fl_pow, "draw_audit_committee", FL_POW_PATH
-    )
+    committee_draw = _rust_function_body(fl_pow, "draw_audit_committee", FL_POW_PATH)
     worker_exclusion = re.search(
         r"\.filter\(\|account\|\s*account\s*!=\s*worker\)", committee_draw
     )
@@ -420,7 +463,10 @@ def extract_reward_contract() -> dict[str, Any]:
     complete_body = _rust_function_body(
         task_registry, "complete_task", TASK_REGISTRY_PATH
     )
-    if "unreserve_named" not in complete_body or "TaskRewardRefunded" not in complete_body:
+    if (
+        "unreserve_named" not in complete_body
+        or "TaskRewardRefunded" not in complete_body
+    ):
         raise ValueError("complete_task no longer refunds undrawn creator escrow")
 
     burn_body = _rust_function_body(rewards, "burn_reward_pot", REWARDS_PATH)
@@ -430,21 +476,20 @@ def extract_reward_contract() -> dict[str, Any]:
     epoch_backing_body = _rust_function_body(
         rewards, "ensure_epoch_reward_pool_backed", REWARDS_PATH
     )
-    if not all(
-        marker in epoch_backing_body
-        for marker in (
-            "EpochRewardPool::<T>::get(epoch)",
-            "BackedEpochRewardPool::<T>::get(epoch)",
-            "EpochRewardPoolBackingMismatch",
+    if (
+        not all(
+            marker in epoch_backing_body
+            for marker in (
+                "EpochRewardPool::<T>::get(epoch)",
+                "BackedEpochRewardPool::<T>::get(epoch)",
+                "EpochRewardPoolBackingMismatch",
+            )
         )
-    ) or "pub type BackedEpochRewardPool" not in rewards:
+        or "pub type BackedEpochRewardPool" not in rewards
+    ):
         raise ValueError("epoch settlement no longer requires exact local backing")
-    enqueue_body = _rust_function_body(
-        rewards, "enqueue_pending_reward", REWARDS_PATH
-    )
-    residue_body = _rust_function_body(
-        rewards, "burn_epoch_pool_residue", REWARDS_PATH
-    )
+    enqueue_body = _rust_function_body(rewards, "enqueue_pending_reward", REWARDS_PATH)
+    residue_body = _rust_function_body(rewards, "burn_epoch_pool_residue", REWARDS_PATH)
     observer_accounting = re.search(
         r"EpochRewardPool::<T>::mutate\(epoch.*?"
         r"BackedEpochRewardPool::<T>::mutate\(epoch.*?"
@@ -498,8 +543,7 @@ def extract_task_completion_contract() -> dict[str, Any]:
         raise ValueError("task completion cooldown must be positive")
     if (
         "type TaskCompletionCooldownBlocks = "
-        "ConstU64<TASK_COMPLETION_COOLDOWN_BLOCKS>;"
-        not in runtime
+        "ConstU64<TASK_COMPLETION_COOLDOWN_BLOCKS>;" not in runtime
     ):
         raise ValueError("runtime no longer wires the exported completion cooldown")
 
@@ -537,7 +581,9 @@ def extract_task_completion_contract() -> dict[str, Any]:
             "completion request must transactionally charge its bounded observer snapshot"
         )
 
-    finalize_body = _rust_function_body(task_registry, "complete_task", TASK_REGISTRY_PATH)
+    finalize_body = _rust_function_body(
+        task_registry, "complete_task", TASK_REGISTRY_PATH
+    )
     if not all(
         marker in finalize_body
         for marker in (
@@ -574,10 +620,14 @@ def extract_task_completion_contract() -> dict[str, Any]:
         "Aggregation::has_completion_work",
     )
     if not all(marker in runtime_guard for marker in required_runtime_guards):
-        raise ValueError("runtime completion guard no longer drains all FL state machines")
+        raise ValueError(
+            "runtime completion guard no longer drains all FL state machines"
+        )
 
     if "type TaskCompletionObserver = RuntimeTaskCompletionObserver;" not in runtime:
-        raise ValueError("runtime no longer wires the task completion lifecycle observer")
+        raise ValueError(
+            "runtime no longer wires the task completion lifecycle observer"
+        )
     runtime_request_observer = _rust_function_body(
         runtime, "on_requested", RUNTIME_PATH
     )
@@ -593,9 +643,7 @@ def extract_task_completion_contract() -> dict[str, Any]:
             "runtime observer no longer begins and reclaims the aggregation drain snapshot"
         )
 
-    fl_pow_guard = _rust_function_body(
-        fl_pow, "has_unresolved_task_work", FL_POW_PATH
-    )
+    fl_pow_guard = _rust_function_body(fl_pow, "has_unresolved_task_work", FL_POW_PATH)
     reward_guard = _rust_function_body(
         rewards, "has_unsettled_task_rewards", REWARDS_PATH
     )
@@ -705,16 +753,16 @@ def extract_task_completion_contract() -> dict[str, Any]:
     ):
         raise ValueError("fl-pow no longer maintains its V2 shard index")
 
-    rewards_terminal = _rust_function_body(
-        runtime, "is_terminal_failure", RUNTIME_PATH
-    )
+    rewards_terminal = _rust_function_body(runtime, "is_terminal_failure", RUNTIME_PATH)
     if "Aggregation::is_epoch_round_terminal_failure" not in rewards_terminal:
         raise ValueError(
             "rewards no longer consumes aggregation's closing-epoch terminal marker"
         )
 
     create_body = _rust_function_body(task_registry, "create_task", TASK_REGISTRY_PATH)
-    draw_body = _rust_function_body(task_registry, "draw_task_reward", TASK_REGISTRY_PATH)
+    draw_body = _rust_function_body(
+        task_registry, "draw_task_reward", TASK_REGISTRY_PATH
+    )
     if (
         not all(
             marker in task_registry
@@ -733,7 +781,9 @@ def extract_task_completion_contract() -> dict[str, Any]:
             )
         )
     ):
-        raise ValueError("creator aggregate escrow no longer guards sibling task reserves")
+        raise ValueError(
+            "creator aggregate escrow no longer guards sibling task reserves"
+        )
 
     return {
         "task_completion_policy": "creator-request-permissionless-drained-finalize",
@@ -746,9 +796,7 @@ def extract_task_completion_contract() -> dict[str, Any]:
         "task_completion_snapshot_policy": "transactional-bounded-shard-snapshot",
         "task_completion_missing_snapshot_policy": "fail-closed-reset-required",
         "task_completion_request_weight_bound": "MaxAssignmentsPerTask",
-        "task_completion_carry_policy": (
-            "preserve-barrier-carry-drain-admitted-only"
-        ),
+        "task_completion_carry_policy": ("preserve-barrier-carry-drain-admitted-only"),
         "task_completion_guard_storage": [
             "TaskRegistry.TaskCompletionRequests",
             "Aggregation.CompletionDrainStatus",
@@ -929,9 +977,7 @@ def _extract_protocol_version_fields(path: Path) -> tuple[str, list[dict[str, An
     package = package_match.group(1)
 
     message_spans: list[dict[str, Any]] = []
-    for match in re.finditer(
-        r"\bmessage\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", structure
-    ):
+    for match in re.finditer(r"\bmessage\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", structure):
         opening = structure.find("{", match.start(), match.end())
         message_spans.append(
             {
@@ -984,9 +1030,7 @@ def _extract_protocol_version_fields(path: Path) -> tuple[str, list[dict[str, An
         ]
         if not containers:
             raise ValueError(f"protocol_version field is outside a message in {path}")
-        container = min(
-            containers, key=lambda item: item["end"] - item["start"]
-        )
+        container = min(containers, key=lambda item: item["end"] - item["start"])
         message_name = qualified_message(container)
         scalar_type = match.group(2)
         if scalar_type != "uint32":
@@ -1074,10 +1118,14 @@ def extract_protobuf() -> dict[str, Any]:
 
 def extract_python_floor() -> dict[str, Any]:
     text = PY_CLIENT_PATH.read_text(encoding="utf-8")
-    match = re.search(r"MIN_SUPPORTED_SPEC_VERSION\s*=\s*(\d+)", text)
-    if not match:
+    minimum = re.search(r"MIN_SUPPORTED_SPEC_VERSION\s*=\s*(\d+)", text)
+    maximum = re.search(r"MAX_SUPPORTED_SPEC_VERSION\s*=\s*(\d+)", text)
+    if not minimum or not maximum:
         raise ValueError(f"cannot find MIN_SUPPORTED_SPEC_VERSION in {PY_CLIENT_PATH}")
-    return {"python_min_supported_runtime_spec": int(match.group(1))}
+    return {
+        "python_min_supported_runtime_spec": int(minimum.group(1)),
+        "python_max_supported_runtime_spec": int(maximum.group(1)),
+    }
 
 
 def extract_domain_separators() -> list[str]:
@@ -1120,11 +1168,7 @@ def extract_domain_separators() -> list[str]:
     except (OSError, subprocess.CalledProcessError):
         tracked_output = ""
         untracked_output = ""
-    paths = {
-        line.strip()
-        for line in tracked_output.splitlines()
-        if line.strip()
-    }
+    paths = {line.strip() for line in tracked_output.splitlines() if line.strip()}
     paths.update(
         line.strip()
         for line in untracked_output.splitlines()
@@ -1180,6 +1224,7 @@ def build_manifest() -> dict[str, Any]:
         ),
     }
     manifest.update(extract_runtime())
+    manifest.update(extract_gradient_norm_contract())
     manifest.update(extract_audit_contract())
     manifest.update(extract_reward_contract())
     manifest.update(extract_task_completion_contract())

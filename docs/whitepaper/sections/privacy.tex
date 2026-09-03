@@ -1,7 +1,7 @@
 \section{Privacy Stack}
 \label{sec:privacy}
 
-\flchain{} employs a four-layer privacy defense, restructured around the VSS scheme from ``A Proof System for Rings''~\cite{chen2025rings}. The critical architectural insight is that Layer~3 (VSS) \emph{decouples input validity from computation}, allowing Layer~2 (Secure Aggregation) to operate under weaker semi-honest assumptions, dramatically reducing protocol complexity and communication overhead.
+\flchain{} employs four complementary privacy and integrity layers. Its VSS construction is adapted from ``A Proof System for Rings''~\cite{chen2025rings}, but the deployed relation binds and bounds only a worker-selected scalar. It does not validate the masked update vector or prove training provenance, so secure aggregation, payload binding, robust filtering, and sampled re-execution retain separate assumptions and responsibilities.
 
 \subsection{Layer 1: Differential Privacy}
 
@@ -29,7 +29,7 @@ The values $C = 1.0$, $\sigma = 1.1$, $\varepsilon = 8.0$, and $\delta = 10^{-5}
 
 \subsection{Layer 2: Secure Aggregation}
 
-The second layer protects individual gradient vectors during aggregation. We implement the Bonawitz et al.\ protocol~\cite{bonawitz2017secure} with a key simplification enabled by the VSS layer.
+The second layer protects individual gradient vectors during aggregation. We implement the Bonawitz et al.\ protocol~\cite{bonawitz2017secure} under the documented semi-honest confidentiality and threshold-collusion assumptions.
 
 \subsubsection{Protocol Overview}
 
@@ -54,19 +54,19 @@ The protocol proceeds in four phases per epoch:
     \end{equation}
 \end{enumerate}
 
-\subsubsection{Semi-Honest Simplification via VSS}
+\subsubsection{Semi-Honest Confidentiality and Separate Input Controls}
 
 In the original Bonawitz protocol, a malicious worker could submit an arbitrary value as their ``gradient,'' potentially poisoning the aggregate. Defending against this requires expensive consistency checks: commitments to the input values, zero-knowledge proofs that the masked input matches the committed value, and abort/blame protocols when inconsistencies are detected.
 
-In \flchain{}, the VSS layer (Layer~3) has already proven on-chain that each worker's gradient norm is bounded ($\Rrange{}$) and shard-consistent ($\Rmod{}$) \emph{before} the aggregation protocol begins. This means:
+In \flchain{}, the VSS layer proves only that a worker-selected public scalar is bounded ($\Rrange{}$) and consistent with its own commitment ($\Rmod{}$). It does not validate the masked update vector or prove that training produced the scalar. Therefore:
 
 \begin{itemize}
-    \item No malicious-input consistency checks are needed during aggregation.
-    \item No abort/blame protocols are required for input mismatch.
-    \item The aggregator can be semi-honest: it follows the protocol correctly but may try to learn individual gradients from the masked inputs. The pairwise masking prevents this.
+    \item Vector/payload commitments and opened-coordinate checks remain necessary.
+    \item Malicious-update filtering and sampled training audits remain separate controls.
+    \item Pairwise masking protects confidentiality only under the stated semi-honest/collusion assumptions; it does not make malicious inputs valid.
 \end{itemize}
 
-This simplification reduces the communication complexity from $O(n^2 \cdot d)$ (malicious-secure, where $d$ is gradient dimension) to $O(n^2 \cdot \kappa + n \cdot d)$ (semi-honest, where $\kappa$ is the security parameter for key exchange), yielding approximately 40\% overhead reduction in practice.
+The semi-honest design has communication complexity $O(n^2 \cdot \kappa + n \cdot d)$, but its lower overhead is a design tradeoff rather than a security consequence of the scalar VSS proof.
 
 \subsection{Layer 3: Verifiable Secret Sharing}
 
@@ -184,8 +184,8 @@ The final privacy-adjacent layer provides probabilistic computation-integrity ch
 \toprule
 \textbf{Party} & \textbf{Sees} & \textbf{Trust Assumption} \\
 \midrule
-Worker & Own data, own gradient & Semi-honest (VSS proves input validity) \\
-Aggregator & Sum of masked gradients & Semi-honest (sufficient---VSS guarantees well-formed inputs) \\
+Worker & Own data, own gradient & Potentially malicious; VSS proves only scalar range/consistency \\
+Aggregator & Sum of masked gradients & Semi-honest confidentiality assumption; input validity is separate \\
 Blockchain & Commitments + NIZK proofs & Trustless ($\Sigma$-protocol verification on-chain) \\
 Other workers & Nothing about peer data & No trust required \\
 \bottomrule

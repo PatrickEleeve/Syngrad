@@ -1,7 +1,8 @@
 # FL-PoW Security Analysis and Remediation Design
 
-Status: **implemented through S6b and S7's structural half; only the T2/T3
-verifiers (P6) remain.** Every phase
+Status: **implemented through S6b and S7's structural half; T2/T3 verifiers
+(P6) remain. Runtime spec 39 also retires the S4 norm detector because its
+input is not training-proven.** Every active phase
 of the remediation train below is landed except the two the plan itself
 defers, each with stated unblock conditions. Section 6 records the residual
 risk that survives all of it. This is the authoritative
@@ -31,6 +32,10 @@ What that does and does not buy, precisely:
   `j/k` of its steps evades all `m` probes with probability `((k−j)/k)^m`.
   With `m = 3` that is not a proof of computation, it is a spot check whose
   evasion probability is bounded and priced.
+* **The public norm is telemetry, not evidence.** Its VSS proof binds and
+  bounds a worker-selected scalar but does not show that training produced it.
+  Spec 39 removes it from admission, audit selection, rewards and slashing.
+  Proving an exact all-step aggregate requires a future protocol design.
 * **The pricing rests on two soft inputs.** The S8 bond inequality is
   enforced, but against a creator-*declared* `C_round` and a conventional
   λ = 3. Neither is derived from a measured attacker cost model.
@@ -98,12 +103,12 @@ the task profile, because it changes what the network promises data owners.
 
 | Claim | Verified on-chain? | Reality |
 |---|---|---|
-| The committed norm is in `[0, P_min)` | **Yes** — `R_range` NIZK | True but weak: bounds a number the worker picked |
-| The shard residue matches the commitment | **Yes** — `R_mod` NIZK | Prevents cross-shard inconsistency, says nothing about training |
+| The committed scalar is in `[0, P_min)` | **Yes** — `R_range` NIZK | Format/binding property only: bounds a number the worker picked; spec 39 excludes it from security decisions |
+| The scalar's shard residue matches the commitment | **Yes** — `R_mod` NIZK | Prevents commitment/proof inconsistency, says nothing about training or the submitted vector |
 | The opened coordinates match the committed update vector | **Yes** — spec 12 Merkle openings at chain-derived indices | Real and valuable: binds the *submitted vector* |
 | Each accepted masked upload chunk belongs to the committed payload | **Yes in protocol 4** — context-bound payload Merkle path plus exact finalized commitment lookup | Binds transport bytes/root/index/count to the chain commitment; it does not reveal or prove the private update by itself |
 | The aggregate equals the sum of committed updates | **Yes** — on-chain sketch recomputation | Real; catches a lying leader |
-| DP noise parameters match what was declared | **Yes** — `dp_noise_commitment` pre-commitment + selected reveal | Real; the one honest audit path that exists |
+| DP noise parameters match what was declared | **Yes** — `dp_noise_commitment` pre-commitment + selected reveal | Binds the scalar's noise policy and entropy, not the worker-selected pre-noise scalar to training |
 | **`num_steps` training steps were performed** | **Partly** — P2a/P2b | The transcript binds the whole trajectory and an audit re-executes `m` of `k` steps. Not a proof of *all* `k`: skipping a fraction `j/k` evades all probes with probability `((k−j)/k)^m` |
 | **The update came from the worker's real data** | **Partly** — S2 | `data_root` is pre-committed and audits resolve it from the chain, so records provably predate selection. Cannot show the data is *authentic* rather than plausible synthetic — a permanent limit, see S2 |
 | **The update is not adversarial** | **Yes, opt-in** — S6a+S6b | The chain runs a robust statistic on the opened projection and publishes who it flags; the aggregator drops them from the fold (`AGGREGATOR_ENFORCE_EXCLUSION`). Degrades to observe-only if the verdict is late |
@@ -144,7 +149,7 @@ in §2, the shipped subsections below, and §6 residual risks.
 | G1 | No proof of computational effort; `num_steps` self-reported | **Critical** | Protocol |
 | G2 | Audit re-execution was not implemented; verdict was a bare vote | **Closed by P2b/FL-002** | Historical implementation gap |
 | G3 | Audit committee == validator set; no independent verification | **Critical** | Protocol |
-| G4 | Statistical anomaly baseline is the worker's own history | High | Protocol |
+| G4 | Statistical anomaly input is worker-selected and not training-proven | **Retired in spec 39** | Historical protocol flaw; scalar is now telemetry only |
 | G5 | Reward's dominant (α=0.6) term is a per-round constant | High | Economics |
 | G6 | Secure aggregation forecloses Byzantine-robust aggregation | High | Design tension |
 | G7 | Audit requires private data; no dataset pre-commitment | High | Protocol |
@@ -353,7 +358,8 @@ held-out rounds. An operator-precommitted ε ceiling also protects detection
 sensitivity; otherwise an arbitrarily large tolerance could trivially pass the
 honest false-positive gate.
 
-The first supported calibration profile is CPU-only `demo`/`mnist-cnn` with a
+The first supported calibration profile is CPU-only
+`demo`/`demo-v2`/`mnist-cnn` with a
 deterministic synthetic fixture. Reveal bundles contain raw records and full
 model/optimizer states, are private mode-0600 artifacts, and must not be
 committed or published. GPU, LoRA, mixed architectures and private training
@@ -370,10 +376,9 @@ audit in the same pass that draws the committee, and
 
 Two things forced the design here:
 
-* **The entropy MUST be the delayed beacon.** A forced (no-baseline) audit
-  is deterministic — a worker knows its first submission will be audited —
-  so indices derivable from anything available at commitment-build time
-  would let it fabricate every step except the probed ones.
+* **The entropy MUST be the delayed beacon.** If indices were derivable from
+  anything available at commitment-build time, a worker could fabricate every
+  step except the known probes and defeat the spot check.
 * **The beacon is STORED, not recomputed.** `AuditEntropy` keeps moving, so
   a verifier recomputing it a few blocks after the worker would derive
   different steps and reject an honest reveal.
@@ -668,7 +673,7 @@ best-effort and remains a residual.
   implemented one-way latch consults the active-DPoS fallback only until seven
   eligible bonded verifiers remain after excluding the audited worker, then
   closes permanently.
-  And a pool-short forced audit is **never deleted and never silently
+  And a pool-short selected audit is **never deleted and never silently
   passed** — it stays pending/escrowed and emits `AuditCommitteeUnavailable`.
   Any signed operator may drive call 18 for the exact pending coordinates once
   its immutable beacon/policy bindings exist; a failed retry preserves state,
@@ -729,64 +734,35 @@ migration. Testnet reset starts them and `TaskCompletionRequests` empty; an
 accidental live upgrade must reset/rollback or use a separately reviewed
 migration, never bypass the conservative missing-snapshot behavior.
 
-### S4 — Cohort-relative anomaly detection *(closes G4)*
+### S4 — Norm anomaly detection *(retired in spec 39)*
 
-Add a cohort-relative detector alongside the self-history one:
+The earlier self-history hard reject and cohort-relative audit flag both used
+`gradient_norm_quantized`. That scalar is chosen by the worker; its VSS proofs
+establish range and commitment consistency but do not bind it to the submitted
+update or training transcript. A malicious worker could therefore select the
+value needed to pass or steer either detector.
 
-```
-mad_eff = max(MAD, median · CohortMadFloorBps / 10_000)
-z_i     = |norm_i − median(norms of this task/epoch/shard)| / (1.4826 · mad_eff)
-if z_i > MaxCohortZ:  set should_audit  (NEVER reject)
-```
+Spec 39 removes both uses. `CohortState` is no longer populated or scored, and
+legacy entries are drained without scheduling audits. The worker-record
+sentinel and all other norm-record values are inert compatibility telemetry;
+audit selection remains delayed-VRF based. Stored fields and metadata
+discriminants remain decodable but carry no current security semantics.
 
-Four things the first draft of this section got wrong, corrected here after
-reading the code:
-
-* **It cannot reject, and it cannot run at submit time as a gate.**
-  `submit_commitment` verifies ONE commitment; the cohort for
-  `(task, epoch, shard)` only exists once peers have submitted. A rejection
-  rule would be order-dependent — the adversary submits first and escapes
-  entirely, while an early outlier moves the baseline for later honest
-  workers. The check therefore sets `should_audit` and is complemented by a
-  deferred pass over the complete cohort. **A slash still only ever follows
-  a committee verdict**, which keeps the existing accountability model.
-* **"One pass over the round's commitments" is a PoV trap.** The only
-  on-chain home of `gradient_norm_quantized` is `VerifiedCommitments`, whose
-  entries carry range proofs with up to 8 auxiliary blobs of `MaxProofBytes`
-  — hundreds of KB per submission. A dedicated lean `CohortState` index
-  keyed `(task, epoch, shard)` holding only `(AccountId, u128)` pairs
-  (~2.5 KB at 64 members) is mandatory, not an optimisation.
-* **MAD = 0 is the common case, not an edge case.** Honest workers all clip
-  to the same `max_grad_norm`, so their norms cluster tightly and MAD is
-  frequently zero — an unfloored z is then infinite for every non-identical
-  member. Hence `mad_eff`, and skip the check entirely when `median == 0`.
-* **`MaxCohortZ` needs a cohort-size floor.** Median/MAD are not estimators
-  below ~5 samples. Below `MinCohortSize` the check is skipped and behaviour
-  is byte-identical to today. Single-worker and tiny-cohort rounds are
-  therefore explicitly unaffected — documented, not silently different.
-
-**"Replace" must not be read as "delete".** In the real code the
-self-history block (`verification.rs:216-237`) is a hard reject whose `else`
-branch sets `force_audit` for workers carrying the
-`NO_BASELINE_STD_SENTINEL` placeholder. Deleting it would remove the
-pre-baseline audit forcing. It stays behaviourally unchanged; only its
-classification changes — it detects *change*, not *quality*.
-
-Residual: a coordinated group large enough to move the median moves the
-baseline with it. Bound it by keeping the absolute `MAX_GRADIENT_NORM` gate
-and by S6.
+This is intentionally a reduction in claim, not a replacement detector. A
+sound all-round norm would require authenticated per-step values plus a sum
+proof, a ZK aggregation proof, or complete replay. Three sampled PoTT steps
+cannot prove an exact 50–500-step mean. See ADR 0041.
 
 ### S5 — A per-worker contribution signal *(closes G5)*
 
-Today `ContributionScore.loss_delta_milli` is filled from
+`ContributionScore.loss_delta_milli` is filled from
 `RoundLoss::loss_delta_milli(task_id, epoch)` — the committee median for the
-*round*. Every worker in the same task and epoch receives the identical
-value, so the α = 0.6 "performance-dominant" term carries **zero** individual
-information, and free-riding with a well-formed near-zero update earns the
-same as real work (net of audit risk). The reward formula in `CLAUDE.md` is
-therefore not implemented as documented.
+*round*. On its own every worker in that task/epoch would receive the identical
+value. The current worker-local payout factor therefore multiplies it by the
+worker's leave-one-out alignment; the old additive reward formula and a
+validation-loss Shapley interpretation are not implemented.
 
-**Fix, using data the chain already has.** Every participant's verified
+**Implemented construction, using data the chain already has.** Every participant's checked
 opened coordinates sit in `RoundOpenings` at the *same* chain-derived
 indices.
 
@@ -808,7 +784,7 @@ counts found in review:
   with a total it contributed to — most visibly in a small cohort, where a
   single worker is a large fraction of the sum.
 
-Corrected: score against the **leave-one-out** aggregate and keep magnitude,
+The implementation scores against the **leave-one-out** aggregate and keeps magnitude,
 normalised by the cohort rather than by the worker's own norm:
 
 ```
@@ -825,11 +801,10 @@ sum already uses) — no floats in the runtime. Cost is the same order as the
 aggregate-sketch sum already computed in `propose_aggregate`
 (≤ 256 coordinates × participants), plus one median over participants.
 
-Fold `align_i` into the performance term in place of the round constant, and
-keep the committee loss delta as a *round-level multiplier* (it correctly
-measures whether the round as a whole helped). Higher-fidelity leave-one-out
-scoring stays available for audited workers, where the individual vector is
-revealed anyway.
+Settlement folds `align_i` into its worker-local performance factor and keeps
+the committee loss delta as a *round-level multiplier* (it measures whether the
+round as a whole helped). This is still projection-level evidence, not a
+coalition-model validation-loss Shapley value.
 
 ### S6 — Robust aggregation on the sketch projection *(mitigates G6)*
 
@@ -964,7 +939,7 @@ surface against the real code; each is stated.
 | **P2b — Make audits real (mechanism)** ✅ | Step selection, DA reveal, single-step re-execution, evidence | A fabricated update is caught in the adversarial functional tests; PASS requires every selected step to be re-executed |
 | **P2c — Fleet ε evidence** ⏳ | Cross-host calibration, frozen candidate, held-out validation, immutable image/profile | Operators run the physical-host campaign and establish the honest false-positive upper bound < 0.1% for every approved environment stratum |
 | **S6a — Exclusion, observe-only** ✅ | Chain-side robust statistic + `RoundExcluded` | Outliers are identified and published; no data-plane behaviour change |
-| **P4 — Make rewards mean something** ✅ | S5 (leave-one-out alignment), S4 (cohort anomaly) | A free-rider submitting well-formed near-zero updates earns measurably less than an honest worker in a live run |
+| **P4 — Make rewards mean something** ✅ | S5 (leave-one-out alignment); S4 norm anomaly retired in spec 39 | A free-rider submitting a near-zero update loses the independently evaluated performance bonus; no worker-selected norm is used |
 | **P3 — Make cheating unprofitable** ✅ | S8 (bond condition, raised `P_audit`), S3.3 (verdict fraud proofs) | The inequality holds with λ ≥ 3 under production parameters and is CI-asserted |
 | **S6b — Exclusion, enforced** ✅ | Data-plane removal | A flagged worker's vector is masked out of the finalized aggregate; all four unblock conditions resolved |
 | **S7 — Tier declared + T1 enforced** ✅ | `PrivacyTier` on the task; reveal budget | Workers see the tier before joining; T2/T3 are REJECTED at creation rather than silently run as T1 |
@@ -975,8 +950,8 @@ a mechanism whose only consequence was to *invoke the audit committee* — then
 the validator set voting in plaintext, where a lazy voter could copy the first
 revealed verdict. Landing them first would have meant shipping a detector wired to a
 verdict this document classifies as Critical-broken. P1 also removes one of
-P2b's blockers for free: a forced audit can currently be resolved before the
-beacon delay elapses, but once a vote requires a drawn committee, no
+P2b's blockers for free: in the earlier design a forced audit could be resolved
+before the beacon delay elapsed, but once a vote requires a drawn committee, no
 committee ⇒ no vote ⇒ no premature resolution.
 
 **Why S6a precedes P4.** P4 scores every member of the frozen participant
@@ -1068,8 +1043,8 @@ audit parameters).
 | `MinWorkerBond` | `15_000` — secures `C_round ≤ 125` | Enforced against `λ · C_round / (P_audit · f_slash)` at task creation (S8); expected penalty 0.25·0.10·15 000 = 375 > 3× `BaseRewardPerCommitment` |
 | `EconomicSafetyMarginX100` (λ) | 300 (= 3.0) | Convention, not a derivation |
 | `TaskCompletionCooldownBlocks` | **1,400** | Minimum observation window after creator/Root closes commitment admission; cross-pallet aggregation/audit/reward drain remains mandatory afterward |
-| `MaxCohortZX100` | 350 (= 3.5) | Cohort-relative anomaly gate, FLAG-ONLY (S4) |
-| `MinCohortSize` | 5 | Median/MAD are not estimators below this |
+| `MaxCohortZX100` | 350 (= 3.5) | Legacy metadata/config compatibility; inert since spec 39 |
+| `MinCohortSize` | 5 | Legacy metadata/config compatibility; inert since spec 39 |
 | `OutlierCoordBudgetBps` | 2 000 (20% of opened coords) | Robust-projection flagging, observe-only (S6a) |
 | `ChallengeWindowBlocks` | 600 (~30 min) | Must exceed independent re-execution time (S3.3) |
 | `ChallengeCommitteeMultiplier` | 2× | The second opinion must be harder to capture than the first |
