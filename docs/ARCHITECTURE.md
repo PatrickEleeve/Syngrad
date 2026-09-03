@@ -164,12 +164,25 @@ fl/flchain_fl/
 ├── gradient_quantizer.py  # float32 gradient norm → fixed-point integer S
 ├── secure_agg.py       # Bonawitz full-width modular masking (Z_2^k) + threshold unmask
 ├── dp.py               # scalar-norm DP + RDP accountant + optional Opacus DP-SGD (attach_dp_to_model)
-├── strategy.py         # Legacy Flower simulation heuristic + checkpoint upload
+├── strategy.py         # Strict Flower 1.27 simulation-only compatibility adapter
 ├── model_sharding.py   # PipelineParallelism: layer partitioning + shard management
 ├── ipfs_client.py      # IPFS upload/download (falls back to LocalFileStorage)
 ├── data_loader.py      # Privacy-preserving batched data loading
 └── config.py           # Global hyperparameters and network config
 ```
+
+The optional `strategy.py` surface is deliberately outside the production data
+flow. It subclasses concrete Flower 1.27 `FedAvg`, but a normal `FitRes` cannot
+reproduce the salted V2 Merkle root, coordinate openings, or authenticated
+aggregation transcript. The adapter therefore rejects production deployment
+and all former chain-admission arguments. In simulations it consumes only
+`FitRes.parameters`, freezes an ordered server-owned tensor schema from the
+initial model, requires the current model/schema roots to be echoed, and
+rejects a malformed client update in full. Only float16/32/64 parameters are
+accepted. Aggregation is uniform unless the server provides an explicit
+positive finite client-weight map; worker loss and sample counts do not select
+fit weights. The output is a Flower `Parameters` object. Production continues
+through `AggregatorGrpcServer` below.
 
 ### gRPC / Protobuf (`proto/`)
 
@@ -378,7 +391,7 @@ Completing a single-host Compose rehearsal does not satisfy those gates.
 | Blockchain | Substrate (Polkadot SDK) | Pallet modularity; WASM forkless upgrades; future parachain path |
 | Consensus | Aura + GRANDPA, DPoS-elected authorities | Fast tx ordering, BFT finality; session rotation keeps consensus keys aligned with the DPoS election |
 | VSS / NIZKs | Integer commitments over QR_N + Σ-protocols | Bounds and binds public scalar telemetry without trusted setup per circuit; does not prove training provenance |
-| FL framework | Custom gRPC orchestration | Chain-aware round state and secure aggregation; the legacy Flower strategy is not the production aggregation path |
+| FL framework | Custom gRPC orchestration | Chain-aware round state and secure aggregation; the deprecated Flower 1.27 adapter is simulation-only and rejects production mode |
 | Training | PyTorch + DeepSpeed (optional) | Industry standard; GPU + CPU fallback |
 | DP | Scalar telemetry noise + declared-policy RDP projection (Opacus DP-SGD available) | Worker commits a DP-noised telemetry scalar; the Python RDP accountant tracks the declared-policy epsilon projection. That projection is a DP guarantee only when the matching mechanism actually executes. Opacus per-sample DP-SGD is available via `dp.attach_dp_to_model` but is not the default worker path. |
 | Secure aggregation | Bonawitz protocol (semi-honest) | Lower-overhead confidentiality design; malicious-input validity remains a separate vector/audit concern |

@@ -8,6 +8,17 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- Python package 0.5 removes the Flower adapter's pseudo-verification gate. A
+  normal `FitRes` cannot reproduce the salted V2 update Merkle root, so
+  `FedAvgChain` now rejects production mode, all legacy chain lookup arguments,
+  and worker metrics named `model_update`, `verified`, `update_root`, or
+  `commitment_ref`. Security- and reward-bearing rounds must use the
+  authenticated gRPC aggregator.
+- The simulation adapter freezes a server-owned positional parameter schema
+  from `initial_parameters`, ordered names, shape, dtype, vector length, and a
+  matching model-version root. Missing/extra tensors, schema mismatches,
+  unsupported dtypes, NaN/Inf, malformed counts, stale roots, and non-finite
+  evaluation values reject the complete client result.
 - Runtime spec 39 reclassifies `gradient_norm_quantized` as untrusted
   worker telemetry. Its existing VSS proofs still bind and bound the chosen
   scalar, but FlPow no longer uses it for self-history rejection, cohort audit
@@ -31,6 +42,12 @@ Version tags use the `vX.Y.Z` format.
 
 ### Changed
 
+- `flchain-fl` is now version 0.5.0 and supports Flower `>=1.27,<1.28` only.
+  The deprecated `FedAvgChain` name remains a concrete `FedAvg` subclass for
+  simulations, reads `FitRes.parameters`, and returns Flower `Parameters`.
+  Fit aggregation is uniform by default or uses an explicit server-owned
+  client-weight map; worker-reported loss and sample counts never choose model
+  weights. A dependency-complete Flower 1.27 CI job enforces this API contract.
 - The honest worker telemetry is defined precisely as the DP-noised,
   fixed-point arithmetic mean of per-optimizer-step post-clipping gradient L2
   norms; it is not sample-weighted and is not proof of full-round training.

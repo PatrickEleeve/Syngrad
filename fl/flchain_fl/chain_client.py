@@ -744,7 +744,7 @@ class InMemoryChainClient:
         epoch: int,
         shard_index: int = 0,
     ) -> bool:
-        """Authoritative (task, epoch, shard, worker) lookup for FedAvgChain."""
+        """Read stored commitment status; this does not bind an off-chain payload."""
         return _commitment_is_verified(
             self.list_commitments(int(task_id)),
             worker_id=worker_id,
@@ -2269,7 +2269,7 @@ class SubstrateRPCClient:
         epoch: int,
         shard_index: int = 0,
     ) -> bool:
-        """Authoritative (task, epoch, shard, worker) lookup for FedAvgChain."""
+        """Read stored commitment status; this does not bind an off-chain payload."""
         identities = {str(worker_id or "")}
         resolver = getattr(self, "_resolve_account_id", None)
         if callable(resolver) and worker_id:
