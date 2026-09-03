@@ -38,7 +38,9 @@ def test_pending_finalize_is_restored_when_aggregation_raises():
     class _Stub:
         def __init__(self):
             self._finalize_lock = threading.Lock()
+            self._lock = threading.Lock()
             self._pending_finalize = {(0, 1): {"round_seed": b"s"}}
+            self._in_flight_finalize = set()
             self._v2_round_results = {}
 
         def _finalize_v2_round_from_snapshot(self, key, snapshot, context):
@@ -60,6 +62,7 @@ def test_deterministic_finalize_failure_is_not_requeued():
             self._finalize_lock = threading.Lock()
             self._lock = threading.Lock()
             self._pending_finalize = {(0, 1): {"round_seed": b"s"}}
+            self._in_flight_finalize = set()
             self._v2_round_results = {}
 
         def _finalize_v2_round_from_snapshot(self, key, snapshot, context):
@@ -113,6 +116,7 @@ def test_liveness_finalize_requeues_when_receipt_authority_is_invalidated():
             self._finalize_lock = threading.Lock()
             self._lock = threading.Lock()
             self._pending_finalize = {(0, 1): {"round_seed": b"s"}}
+            self._in_flight_finalize = set()
             self._v2_round_results = {}
 
         def _finalize_v2_round_from_snapshot(self, key, snapshot, context):
@@ -123,6 +127,53 @@ def test_liveness_finalize_requeues_when_receipt_authority_is_invalidated():
         AggregatorWorkerService._run_pending_finalize(stub, (0, 1), _LivenessContext())
     assert (0, 1) not in stub._pending_finalize
     assert stub._v2_round_results[(0, 1)]["finalize_failed"] is True
+
+
+def test_pending_finalize_reserves_round_until_heavy_fold_finishes():
+    started = threading.Event()
+    release = threading.Event()
+
+    class _Stub:
+        def __init__(self):
+            self._finalize_lock = threading.Lock()
+            self._lock = threading.Lock()
+            self._pending_finalize = {(0, 1): {"round_seed": b"s"}}
+            self._in_flight_finalize = set()
+            self._v2_round_results = {}
+            self.finalize_calls = 0
+
+        def _finalize_v2_round_from_snapshot(self, key, snapshot, context):
+            self.finalize_calls += 1
+            started.set()
+            assert release.wait(timeout=5)
+
+    stub = _Stub()
+    thread = threading.Thread(
+        target=AggregatorWorkerService._run_pending_finalize,
+        args=(stub, (0, 1), None),
+    )
+    thread.start()
+    assert started.wait(timeout=5)
+
+    with stub._lock:
+        assert (0, 1) in stub._in_flight_finalize
+        # Mirror the eligibility gate: it must not recreate the snapshot
+        # while the lock-free fold is still running.
+        if (
+            (0, 1) not in stub._v2_round_results
+            and (0, 1) not in stub._pending_finalize
+            and (0, 1) not in stub._in_flight_finalize
+        ):
+            stub._pending_finalize[(0, 1)] = {"round_seed": b"duplicate"}
+
+    AggregatorWorkerService._run_pending_finalize(stub, (0, 1), None)
+    release.set()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert stub.finalize_calls == 1
+    assert (0, 1) not in stub._pending_finalize
+    assert (0, 1) not in stub._in_flight_finalize
 
 
 def test_unknown_finalize_error_fails_closed_except_persist_and_oserror():

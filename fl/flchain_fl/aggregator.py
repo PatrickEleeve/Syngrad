@@ -940,6 +940,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         # ``_run_pending_finalize`` executes it under ``self._finalize_lock``
         # so two RPC threads cannot double-finalize the same round.
         self._pending_finalize: dict[tuple[int, int], dict[str, Any]] = {}
+        self._in_flight_finalize: set[tuple[int, int]] = set()
         self._finalize_lock = Lock()
         self._liveness_stop: threading.Event | None = None
         self._liveness_thread: threading.Thread | None = None
@@ -3761,6 +3762,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             | set(self._v2_seed_fixed_at)
         )
         live -= {key for key, record in self._v2_round_results.items()}
+        live -= self._in_flight_finalize
         pending: list[tuple[int, int]] = []
         for key in list(live):
             self._maybe_fix_round_seed_locked(key)
@@ -3932,7 +3934,11 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             if context is not None:
                 self._ensure_round_not_settled_locked(key[0], key[1], context)
             return
-        if key in self._v2_round_results or key in self._pending_finalize:
+        if (
+            key in self._v2_round_results
+            or key in self._pending_finalize
+            or key in self._in_flight_finalize
+        ):
             return
         round_seed = self._round_seed_by_round.get(key)
         if round_seed is None:
@@ -4010,16 +4016,25 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         empty queue and returns. The heavy compute in
         ``_finalize_v2_round_from_snapshot`` therefore runs at most once per
         round and never while ``self._lock`` is held."""
-        with self._finalize_lock:
+        # Reserve the key while holding the same lock used by the eligibility
+        # gate. Popping the snapshot without this reservation leaves a window
+        # where another RPC can recreate it and finalize the round twice.
+        with self._lock:
+            if key in self._in_flight_finalize:
+                return
             snapshot = self._pending_finalize.pop(key, None)
             if snapshot is None:
                 return
+            self._in_flight_finalize.add(key)
         try:
-            self._finalize_v2_round_from_snapshot(key, snapshot, context)
+            # Global model folds and their persistence stay serialized even
+            # when different round keys become ready at the same time.
+            with self._finalize_lock:
+                self._finalize_v2_round_from_snapshot(key, snapshot, context)
         except Exception as exc:
             if _is_transient_finalize_error(exc):
                 # Persist/transport faults can succeed on retry (Codex P1).
-                with self._finalize_lock:
+                with self._lock:
                     if key not in self._pending_finalize and key not in self._v2_round_results:
                         self._pending_finalize[key] = snapshot
             else:
@@ -4035,6 +4050,9 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                             "error": str(exc)[:200],
                         }
             raise
+        finally:
+            with self._lock:
+                self._in_flight_finalize.discard(key)
 
     def GetRoundSketchSeed(self, request, context):  # noqa: N802
         self._authorize(context)
@@ -7556,6 +7574,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._pending_finalize,
         ):
             protected.update(int(key[1]) for key in table)
+        protected.update(int(key[1]) for key in self._in_flight_finalize)
         for old_epoch in [
             value
             for value in self._workers_by_epoch
@@ -7577,33 +7596,52 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         if cutoff < 0:
             return
 
-        for epoch in [epoch for epoch in self._workers_by_epoch if epoch <= cutoff]:
+        protected_epochs = {key[1] for key in self._in_flight_finalize}
+
+        def expired_round(key: tuple[int, int]) -> bool:
+            return key[1] <= cutoff and key not in self._in_flight_finalize
+
+        for epoch in [
+            epoch
+            for epoch in self._workers_by_epoch
+            if epoch <= cutoff and epoch not in protected_epochs
+        ]:
             self._workers_by_epoch.pop(epoch, None)
-        for epoch in [epoch for epoch in self._public_keys_by_epoch if epoch <= cutoff]:
+        for epoch in [
+            epoch
+            for epoch in self._public_keys_by_epoch
+            if epoch <= cutoff and epoch not in protected_epochs
+        ]:
             self._public_keys_by_epoch.pop(epoch, None)
-        for key in [cohort_key for cohort_key in self._frozen_mask_cohort if cohort_key[0] <= cutoff]:
+        for key in [
+            cohort_key
+            for cohort_key in self._frozen_mask_cohort
+            if cohort_key[0] <= cutoff and cohort_key[0] not in protected_epochs
+        ]:
             self._frozen_mask_cohort.pop(key, None)
         for key in [
             cohort_key
             for cohort_key in self._prepared_vector_cohorts
-            if cohort_key[1] <= cutoff
+            if cohort_key[1] <= cutoff and cohort_key[1] not in protected_epochs
         ]:
             self._prepared_vector_cohorts.pop(key, None)
         for key in [
             binding_key
             for binding_key in self._verified_payload_bindings
-            if binding_key[1] <= cutoff
+            if binding_key[1] <= cutoff and binding_key[1] not in protected_epochs
         ]:
             self._verified_payload_bindings.pop(key, None)
-        for round_key in [key for key in self._unmask_shares_by_round if key[1] <= cutoff]:
+        for round_key in [key for key in self._unmask_shares_by_round if expired_round(key)]:
             self._unmask_shares_by_round.pop(round_key, None)
-        for round_key in [key for key in self._unmask_commitments_by_round if key[1] <= cutoff]:
+        for round_key in [
+            key for key in self._unmask_commitments_by_round if expired_round(key)
+        ]:
             self._unmask_commitments_by_round.pop(round_key, None)
-        for round_key in [key for key in self._submissions_by_round if key[1] <= cutoff]:
+        for round_key in [key for key in self._submissions_by_round if expired_round(key)]:
             self._submissions_by_round.pop(round_key, None)
-        for round_key in [key for key in self._chunks_by_round if key[1] <= cutoff]:
+        for round_key in [key for key in self._chunks_by_round if expired_round(key)]:
             self._chunks_by_round.pop(round_key, None)
-        for round_key in [key for key in self._sketch_openings_by_round if key[1] <= cutoff]:
+        for round_key in [key for key in self._sketch_openings_by_round if expired_round(key)]:
             self._sketch_openings_by_round.pop(round_key, None)
         for state in (
             self._v2_first_chunk_at,
@@ -7619,7 +7657,7 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._v2_round_results,
             self._round_seed_by_round,
         ):
-            for round_key in [key for key in state if key[1] <= cutoff]:
+            for round_key in [key for key in state if expired_round(key)]:
                 state.pop(round_key, None)
 
     def _shard_for_assignment(self, assignment_index: int) -> ModelShard | None:

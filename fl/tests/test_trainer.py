@@ -128,6 +128,32 @@ class TestGradientNormComputation:
         norm = LocalTrainer.compute_gradient_norm(model)
         assert norm == 0.0
 
+    def test_round_gradient_norm_averages_every_step(self):
+        class _ScalarModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.tensor(0.0))
+
+            def forward(self, **batch):
+                return self.weight * batch["input"]
+
+        model = _ScalarModel()
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+        loader = [
+            {"input": torch.tensor([1.0])},
+            {"input": torch.tensor([3.0])},
+        ]
+        trainer = LocalTrainer(
+            model=model,
+            optimizer=optimizer,
+            data_loader=loader,
+            loss_fn=lambda output, _batch: output.sum(),
+        )
+
+        result = trainer.train_steps(2)
+
+        assert result.gradient_norm == pytest.approx(2.0)
+
 
 class TestGradientClipping:
     """With max_grad_norm set, gradient norms should stay bounded."""
@@ -145,8 +171,7 @@ class TestGradientClipping:
         )
 
         result = trainer.train_steps(10)
-        # The gradient norm reported is computed after clipping + optimizer step,
-        # so it reflects the last step's post-clip gradient.
+        # The gradient norm reported averages every step after clipping.
         # Due to the optimizer step modifying parameters, we just verify it
         # was produced and is finite.
         assert result.gradient_norm >= 0.0

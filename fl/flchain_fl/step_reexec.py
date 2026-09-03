@@ -59,6 +59,9 @@ class TorchStepReexecutor:
         _prime_optimizer_state(model, optimizer, optimizer_before)
 
         collated = _collate(batch)
+        parameter = next(model.parameters(), None)
+        if parameter is not None:
+            collated = _move_to_device(collated, parameter.device)
         optimizer.zero_grad()
         output = model(**collated) if isinstance(collated, dict) else model(collated)
         loss = loss_fn(output, collated)
@@ -72,6 +75,21 @@ class TorchStepReexecutor:
         from .trainer import LocalTrainer
 
         return LocalTrainer.flatten_parameters(model)
+
+
+def _move_to_device(value: Any, device: Any) -> Any:
+    """Recursively place a revealed batch on the reconstructed model device."""
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return value.to(device)
+    if isinstance(value, dict):
+        return {key: _move_to_device(item, device) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_move_to_device(item, device) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_move_to_device(item, device) for item in value)
+    return value
 
 
 def _load_flat(model: Any, flat: Sequence[float]) -> None:

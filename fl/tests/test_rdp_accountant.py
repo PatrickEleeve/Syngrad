@@ -245,3 +245,34 @@ class TestRemainingBudgetDecreases:
 
         remaining = accountant.remaining_budget(target_epsilon, delta)
         assert remaining < 0.0, f"Expected negative remaining budget, got {remaining}"
+
+
+class TestInvalidPrivacyInputsFailClosed:
+    @pytest.mark.parametrize("sampling_rate", [float("nan"), float("inf"), -0.1])
+    def test_projected_epsilon_charges_invalid_sampling_as_full_batch(
+        self, sampling_rate
+    ):
+        accountant = RDPAccountant()
+        projected = accountant.projected_epsilon(
+            additional_steps=1,
+            sigma=1.0,
+            delta=1e-5,
+            sampling_rate=sampling_rate,
+        )
+        full_batch = accountant.projected_epsilon(
+            additional_steps=1,
+            sigma=1.0,
+            delta=1e-5,
+            sampling_rate=1.0,
+        )
+
+        assert projected == full_batch
+
+    @pytest.mark.parametrize("delta", [float("nan"), float("inf"), 0.0, 1.0, 2.0])
+    def test_invalid_delta_returns_infinite_epsilon(self, delta):
+        accountant = RDPAccountant()
+
+        assert math.isinf(accountant.get_epsilon(delta))
+
+    def test_conversion_never_returns_negative_epsilon(self):
+        assert RDPAccountant._rdp_to_dp(0.0, 2.0, 0.9) == 0.0
