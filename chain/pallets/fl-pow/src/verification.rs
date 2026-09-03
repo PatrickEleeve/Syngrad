@@ -10,8 +10,8 @@ use sp_std::vec::Vec;
 use thiserror::Error;
 
 use crate::{
-    GradientCommitmentData, MAX_WORKER_STD_QUANTIZED, PublicParamsPayloadData, VerificationContext,
-    VerificationOutcome, verify_vrf_proof,
+    GradientCommitmentData, PublicParamsPayloadData, VerificationContext, VerificationOutcome,
+    verify_vrf_proof,
 };
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -74,6 +74,8 @@ pub enum VerificationError {
     InvalidNumSamples,
     #[error("worker record is missing")]
     WorkerNotRegistered,
+    /// Legacy error retained for stable pallet metadata. Spec 39 does not
+    /// reject a commitment based on worker-selected norm telemetry.
     #[error("commitment is a statistical anomaly")]
     StatisticalAnomaly,
     #[error("worker has not registered a VRF public key")]
@@ -154,10 +156,10 @@ where
     if commitment.num_steps > context.max_train_steps.max(task.min_train_steps) {
         return Err(VerificationError::ExcessiveSteps);
     }
-    // MED-6: `num_samples` is self-reported and passed straight to the rewards
-    // observer as the contribution weight, so it must be a positive, bounded
-    // count. Zero would pay a worker for work on no data; an unbounded value
-    // would let a worker inflate its contribution arbitrarily.
+    // MED-6: `num_samples` is worker-declared and enters the rewards
+    // contribution score, so it must be a positive, bounded count. When a
+    // dataset commitment exists, the pallet also caps it by that committed
+    // record count before observing the contribution.
     if commitment.num_samples == 0 || commitment.num_samples > context.max_samples_per_round {
         return Err(VerificationError::InvalidNumSamples);
     }
@@ -177,14 +179,11 @@ where
     if distinct_bytes < 8 {
         return Err(VerificationError::DpAttestationInvalid);
     }
-    // Sigma interval gate (HIGH-3): the DP layer is only meaningful if the
-    // worker actually injected noise, so `dp_sigma_quantized` must be within
-    // [min, max]. `dp_sigma_quantized` is a committed field bound into the
-    // `dp_noise_commitment` preimage, so a worker cannot claim a high sigma
-    // here while having used a lower one without that mismatch surfacing
-    // during audit re-execution — but it CAN claim an absurdly high sigma to
-    // make the on-chain per-round epsilon estimate collapse to ~0. The upper
-    // bound closes that billing loophole.
+    // Declared-sigma interval gate (HIGH-3). The value is bound into the
+    // attestation and used for deterministic budget accounting, so accepting
+    // an absurd declaration would collapse the billed epsilon. This validates
+    // policy encoding only; it does not prove the worker actually injected
+    // noise or ran DP-SGD.
     if commitment.dp_sigma_quantized < context.min_dp_sigma_quantized {
         return Err(VerificationError::DpSigmaTooLow);
     }
@@ -253,38 +252,13 @@ where
         .worker_record
         .as_ref()
         .ok_or(VerificationError::WorkerNotRegistered)?;
-    // A worker whose record still carries the placeholder/sentinel std (or an
-    // implausibly large one) has no calibrated baseline yet. A deviation test
-    // against that sentinel is effectively a no-op — it would admit nearly any
-    // value — so fall back to the absolute semantic bound and force these
-    // pre-baseline submissions into the audit set rather than trusting them.
-    //
-    // LOW-10: the bound is `MAX_WORKER_STD_QUANTIZED`, not the sentinel itself.
-    // A std just below the sentinel would still be "a baseline" under a
-    // sentinel test while making `allowed_deviation = multiplier * std` admit
-    // any plausible norm; `update_worker_record` also rejects such records.
-    let has_baseline = worker_record.std_norm_quantized < MAX_WORKER_STD_QUANTIZED;
-    let mut force_audit = false;
-    if has_baseline {
-        // Saturating: both operands are governance-/record-controlled u128s, so
-        // a large multiplier must not overflow (debug panic / release wrap).
-        let allowed_deviation = context
-            .max_norm_deviation_multiplier
-            .saturating_mul(worker_record.std_norm_quantized.max(1));
-        let deviation = commitment
-            .gradient_norm_quantized
-            .abs_diff(worker_record.avg_norm_quantized);
-        if deviation > allowed_deviation {
-            return Err(VerificationError::StatisticalAnomaly);
-        }
-    } else {
-        // Absolute bound: the norm must lie within the proven reconstruction
-        // range. (Defense in depth — also enforced above via `lift_prime`.)
-        if commitment.gradient_norm_quantized >= u128::from(params.lift_prime) {
-            return Err(VerificationError::StatisticalAnomaly);
-        }
-        force_audit = true;
-    }
+    // `gradient_norm_quantized` proves only that a worker-selected scalar is
+    // bounded and commitment-consistent. It does NOT prove that the scalar was
+    // produced by the declared training run, so it must never reject work or
+    // influence admission, audit selection, rewards, reputation or slashing.
+    // The pre-spec-39 worker norm fields remain decodable compatibility
+    // telemetry only. A future operator override must use a dedicated,
+    // explicitly named control instead of repurposing those fields.
 
     // VRF proof verification: ensure the worker cannot forge the audit score.
     let vrf_public_key = worker_record
@@ -303,10 +277,10 @@ where
 
     // Probabilistic audit selection is resolved later from this verified VRF
     // pre-output plus a post-submission block hash; that decision is not exposed
-    // at submit time. `should_audit` here is the *deterministic* policy override
-    // that forces an audit when the worker has no calibrated baseline yet.
+    // at submit time. No worker-supplied norm or legacy norm statistic may
+    // override that delayed decision.
     Ok(VerificationOutcome {
-        should_audit: force_audit,
+        should_audit: false,
         audit_score: Perbill::from_parts(0),
     })
 }
@@ -616,142 +590,4 @@ fn decode_auxiliary_commitment<Bytes: AsRef<[u8]>>(
             z_r: decode_biguint(&payload.square_proof.z_r)?,
         },
     })
-}
-
-/// S4 — cohort-relative anomaly detection (docs/FLPOW_SECURITY.md).
-///
-/// The deployed check compares a worker against its OWN history, which a
-/// worker that has been consistently fabricating passes trivially: it is
-/// consistent with itself. This compares against the peers who trained the
-/// same shard of the same task in the same epoch.
-///
-/// ```text
-/// mad_eff = max(MAD, median · mad_floor_bps / 10_000)
-/// z       = |norm_i − median| / (1.4826 · mad_eff)
-/// ```
-///
-/// Four properties are load-bearing, each for a reason that only shows up
-/// against the real code:
-///
-/// * **It can only flag for audit, never reject.** `submit_commitment`
-///   verifies ONE commitment, and the cohort for `(task, epoch, shard)` only
-///   exists once peers have submitted. A rejection rule would be
-///   order-dependent: the adversary submits first and escapes entirely,
-///   while an early honest outlier moves the baseline for everyone after it.
-///   A slash still only ever follows a committee verdict.
-/// * **MAD = 0 is the common case.** Honest workers all clip to the same
-///   `max_grad_norm`, so norms cluster tightly and MAD is frequently zero —
-///   an unfloored z is then infinite for every worker that is not identical,
-///   i.e. the whole cohort.
-/// * **Below `min_cohort` it is skipped.** Median/MAD are not estimators on
-///   2–4 samples, and a tiny cohort is exactly where one honest worker looks
-///   anomalous. Single-worker rounds are therefore byte-identical to before.
-/// * **A zero median means no scale.** Skip rather than divide.
-///
-/// `1.4826` (the normal-consistency constant) is applied as `14826/10000` in
-/// integer arithmetic; the runtime has no floats.
-pub fn cohort_should_audit(
-    peer_norms: &[u128],
-    own_norm: u128,
-    max_z_x100: u32,
-    mad_floor_bps: u16,
-    min_cohort: u32,
-) -> bool {
-    if (peer_norms.len() as u32) < min_cohort.max(1) {
-        return false;
-    }
-    let mut sorted: Vec<u128> = peer_norms.to_vec();
-    sorted.sort_unstable();
-    let median = sorted[sorted.len() / 2];
-    if median == 0 {
-        return false;
-    }
-
-    let mut deviations: Vec<u128> = sorted
-        .iter()
-        .map(|norm| norm.abs_diff(median))
-        .collect::<Vec<_>>();
-    deviations.sort_unstable();
-    let mad = deviations[deviations.len() / 2];
-
-    // The floor must not vanish to zero through integer truncation, or a
-    // tightly-clustered cohort silently disables the check.
-    let floor = median
-        .saturating_mul(mad_floor_bps as u128)
-        .saturating_div(10_000)
-        .max(1);
-    let mad_eff = mad.max(floor);
-
-    // z > max_z  <=>  |norm - median| * 10_000 * 100 > max_z_x100 * 14_826 * mad_eff
-    let deviation = own_norm.abs_diff(median);
-    let Some(lhs) = deviation.checked_mul(1_000_000) else {
-        // A deviation this large is unambiguously anomalous; overflow here
-        // must not read as "within range".
-        return true;
-    };
-    let rhs = (max_z_x100 as u128)
-        .saturating_mul(14_826)
-        .saturating_mul(mad_eff);
-    lhs > rhs
-}
-
-#[cfg(test)]
-mod cohort_tests {
-    use super::cohort_should_audit;
-
-    const MAX_Z_X100: u32 = 350;
-    const FLOOR_BPS: u16 = 100;
-    const MIN_COHORT: u32 = 5;
-
-    fn check(peers: &[u128], own: u128) -> bool {
-        cohort_should_audit(peers, own, MAX_Z_X100, FLOOR_BPS, MIN_COHORT)
-    }
-
-    #[test]
-    fn a_typical_member_of_a_normal_cohort_is_not_flagged() {
-        let peers = [1_000u128, 1_010, 995, 1_005, 1_002, 998];
-        assert!(!check(&peers, 1_003));
-    }
-
-    #[test]
-    fn a_far_outlier_is_flagged() {
-        let peers = [1_000u128, 1_010, 995, 1_005, 1_002, 998];
-        assert!(check(&peers, 900_000));
-        // ...and symmetric on the low side: a near-zero norm among peers
-        // that all did real work is the free-rider signature.
-        assert!(check(&peers, 1));
-    }
-
-    #[test]
-    fn a_tightly_clustered_cohort_does_not_flag_everyone() {
-        // MAD = 0 here. Unfloored, z is infinite for anyone not exactly at
-        // the median — which is most of an honest cohort.
-        let peers = [1_000u128; 8];
-        assert!(!check(&peers, 1_000));
-        assert!(!check(&peers, 1_001), "one unit off must not be anomalous");
-        // The floor still lets a gross outlier through to audit.
-        assert!(check(&peers, 500_000));
-    }
-
-    #[test]
-    fn a_small_cohort_is_skipped_entirely() {
-        // Byte-identical to pre-S4 behaviour: a single-worker or tiny round
-        // is never flagged by this check, however extreme the value.
-        assert!(!check(&[1_000u128, 1_001], 999_999));
-        assert!(!check(&[], 999_999));
-    }
-
-    #[test]
-    fn a_zero_median_cohort_is_skipped() {
-        // No scale to normalise against; dividing would be meaningless.
-        assert!(!check(&[0u128; 8], 999_999));
-    }
-
-    #[test]
-    fn an_extreme_deviation_never_reads_as_within_range() {
-        // Overflow must resolve toward "audit this", because the opposite
-        // direction silently exempts the most extreme submissions there are.
-        let peers = [1u128; 8];
-        assert!(check(&peers, u128::MAX));
-    }
 }

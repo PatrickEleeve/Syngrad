@@ -44,6 +44,43 @@ def test_spec33_resolve_audit_never_falls_back_to_plaintext_vote():
         )
 
 
+def test_task_sketch_config_is_read_from_one_finalized_task_snapshot():
+    client = object.__new__(SubstrateRPCClient)
+    finalized_hash = "0x" + "42" * 32
+    queries = []
+    client._get_finalized_head_hash = lambda: finalized_hash
+
+    def query(module, storage, params, block_hash=None):
+        queries.append((module, storage, params, block_hash))
+        return {
+            "verification_profile": {"V2Sketch": None},
+            "sketch_config": {
+                "Some": {
+                    "quantization_bits": 24,
+                    "max_l2_norm_quantized": 10 * (1 << 24),
+                    "sketch_dim": 128,
+                    "opened_coords_per_round": 256,
+                    "params_id": list(b"p" * 32),
+                    "min_worker_stake": 1_000,
+                }
+            },
+        }
+
+    client._query_value = query
+
+    assert client.get_task_sketch_config(7) == {
+        "quantization_bits": 24,
+        "max_l2_norm_quantized": 10 * (1 << 24),
+        "sketch_dim": 128,
+        "opened_coords_per_round": 256,
+        "params_id": b"p" * 32,
+        "min_worker_stake": 1_000,
+    }
+    assert queries == [
+        ("TaskRegistry", "Tasks", [7], finalized_hash),
+    ]
+
+
 def test_spec33_resolve_audit_does_not_reveal_during_commit_phase():
     class _Keypair:
         public_key = b"v" * 32
@@ -298,18 +335,21 @@ def test_protocol_6_completion_evidence_requires_exact_payload_fields():
 def test_protocol_6_completion_receipt_digest_matches_rust_golden():
     from flchain_fl.receipts import SCOPE_CHUNK, receipt_digest_v3
 
-    assert receipt_digest_v3(
-        6,
-        bytes(range(32)),
-        0x0102030405060708,
-        0x090A,
-        0x0B0C0D0E,
-        0x0F101112,
-        SCOPE_CHUNK,
-        bytes(range(32, 64)),
-        (1 << 32) - 1,
-        b"\x5a" * 32,
-    ).hex() == "fa1744e74ccf1a28734a24536ff1a1e5de6d8a7dabf31b073fecadbdf8577224"
+    assert (
+        receipt_digest_v3(
+            6,
+            bytes(range(32)),
+            0x0102030405060708,
+            0x090A,
+            0x0B0C0D0E,
+            0x0F101112,
+            SCOPE_CHUNK,
+            bytes(range(32, 64)),
+            (1 << 32) - 1,
+            b"\x5a" * 32,
+        ).hex()
+        == "fa1744e74ccf1a28734a24536ff1a1e5de6d8a7dabf31b073fecadbdf8577224"
+    )
 
 
 def test_payload_v4_in_memory_lookup_is_exact_and_assignment_none_is_distinct():
@@ -572,13 +612,16 @@ def test_in_memory_threshold_unmask_plan_reference_is_deterministic_and_strict()
         7, shard_index=2, round_id=12, attempt=3
     )
     assert plan is not None
-    assert client.get_finalized_threshold_unmask_plan(
-        7,
-        shard_index=2,
-        round_id=12,
-        attempt=3,
-        finality_reference=plan["finality_reference"],
-    ) == plan
+    assert (
+        client.get_finalized_threshold_unmask_plan(
+            7,
+            shard_index=2,
+            round_id=12,
+            attempt=3,
+            finality_reference=plan["finality_reference"],
+        )
+        == plan
+    )
 
     with pytest.raises(ConnectionError, match="not available"):
         client.get_finalized_threshold_unmask_plan(
@@ -792,9 +835,7 @@ def test_archived_receipt_authority_uses_requested_outcome_at_same_head():
         raise AssertionError(storage)
 
     client._query_value = query
-    authority = client.get_finalized_receipt_authority(
-        7, shard_index=3, round_id=5
-    )
+    authority = client.get_finalized_receipt_authority(7, shard_index=3, round_id=5)
     assert authority["round_id"] == 5
     assert authority["attempt"] == 4
     assert authority["task_epoch"] == 9
@@ -969,10 +1010,7 @@ def test_task_completion_calls_and_request_query_use_spec34_interfaces():
 
     client._query_value = query
 
-    assert (
-        client.request_task_completion(9)
-        == "submitted:request_task_completion"
-    )
+    assert client.request_task_completion(9) == "submitted:request_task_completion"
     assert client.complete_task(9) == "submitted:complete_task"
     assert client.get_task_completion_request(9) == {
         "requested_at": 100,
@@ -1147,7 +1185,9 @@ def test_encode_vrf_output_uses_real_vrf_pre_output_shape():
 def test_v2_params_id_is_deterministic_for_public_params():
     params = PublicParams.demo((59, 61, 67, 71), threshold=2)
 
-    assert _params_id_from_public_params(params) == _params_id_from_public_params(params)
+    assert _params_id_from_public_params(params) == _params_id_from_public_params(
+        params
+    )
     assert len(_params_id_from_public_params(params)) == 32
 
 
@@ -1166,9 +1206,7 @@ def test_in_memory_task_preserves_authoritative_ceremony_params_id():
 
 def test_rpc_task_params_id_reads_authoritative_fl_pow_storage():
     client = object.__new__(SubstrateRPCClient)
-    client._query_value = lambda module, storage, keys=None: {
-        "params_id": [0x33] * 32
-    }
+    client._query_value = lambda module, storage, keys=None: {"params_id": [0x33] * 32}
 
     assert client.get_task_params_id(9) == bytes([0x33]) * 32
 
@@ -1202,7 +1240,9 @@ def test_verification_profile_normalization_accepts_proto_and_runtime_names():
     assert _verification_profile_value("VERIFICATION_PROFILE_V1_NORM") == "V1Norm"
 
 
-def test_validate_signer_uri_rejects_public_dev_keys_unless_explicitly_allowed(monkeypatch):
+def test_validate_signer_uri_rejects_public_dev_keys_unless_explicitly_allowed(
+    monkeypatch,
+):
     monkeypatch.delenv("CHAIN_ALLOW_DEV_KEYS", raising=False)
     with pytest.raises(RuntimeError, match="public dev-phrase derivation"):
         _validate_signer_uri("CHAIN_SIGNER_URI", "//Alice")
@@ -1248,9 +1288,12 @@ def _extrinsic_hash_of(raw_hex: str) -> str:
     """blake2b-256 of the raw encoded extrinsic — the receipt hash."""
     import hashlib
 
-    return "0x" + hashlib.blake2b(
-        bytes.fromhex(raw_hex.removeprefix("0x")), digest_size=32
-    ).hexdigest()
+    return (
+        "0x"
+        + hashlib.blake2b(
+            bytes.fromhex(raw_hex.removeprefix("0x")), digest_size=32
+        ).hexdigest()
+    )
 
 
 class _FakeKeypair:
@@ -1385,9 +1428,7 @@ def test_audit_snapshot_pins_every_storage_read_to_one_finalized_hash():
             if (module, storage_function) == ("TaskRegistry", "Tasks"):
                 return _FakeValue({"epoch": 7})
             if (module, storage_function) == ("FlPow", "PendingAudits"):
-                return _FakeValue(
-                    [{"worker": "alice", "epoch": 6, "shard_index": 0}]
-                )
+                return _FakeValue([{"worker": "alice", "epoch": 6, "shard_index": 0}])
             if storage_function == "PendingSelectionsByEpochWorker":
                 return _FakeValue(1 if params[0] == 5 else 0)
             raise AssertionError((module, storage_function))
@@ -1415,9 +1456,7 @@ def test_audit_snapshot_pins_every_storage_read_to_one_finalized_hash():
 def test_in_memory_audit_snapshot_is_a_copy_of_one_state():
     client = InMemoryChainClient()
     client.create_task(1, "model")
-    client.pending_audits[1] = [
-        {"worker": "alice", "epoch": 1, "shard_index": 0}
-    ]
+    client.pending_audits[1] = [{"worker": "alice", "epoch": 1, "shard_index": 0}]
     client.pending_selection_counts[(1, "alice")] = 1
 
     snapshot = client.get_audit_prune_snapshot(1, {(1, "alice")})
@@ -1668,8 +1707,49 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_protocol_v6_chain_client_requires_runtime_spec_38():
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 38
+def test_protocol_v6_chain_client_requires_runtime_spec_39():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 39
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 39
+
+
+@pytest.mark.parametrize(
+    ("spec_version", "error"),
+    [
+        (38, "older than"),
+        (39, None),
+        (40, "newer than"),
+    ],
+)
+def test_runtime_capability_enforces_exact_supported_window(
+    monkeypatch, spec_version, error
+):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    monkeypatch.delenv("CHAIN_MIN_SPEC_VERSION", raising=False)
+    client = object.__new__(SubstrateRPCClient)
+    client._retry_rpc = lambda _name, call: call()
+    client._substrate = SimpleNamespace(
+        rpc_request=lambda _method, _params: {"result": {"specVersion": spec_version}}
+    )
+
+    if error is None:
+        client._check_runtime_capability()
+    else:
+        with pytest.raises(ConnectionError, match=error):
+            client._check_runtime_capability()
+
+
+def test_runtime_capability_override_is_development_only(monkeypatch):
+    client = object.__new__(SubstrateRPCClient)
+    client._retry_rpc = lambda *_args, **_kwargs: pytest.fail(
+        "disabled development check must not query the runtime"
+    )
+    monkeypatch.setenv("CHAIN_MIN_SPEC_VERSION", "0")
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    client._check_runtime_capability()
+
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    with pytest.raises(ConnectionError, match="forbidden in production"):
+        client._check_runtime_capability()
 
 
 def test_submit_call_retries_same_extrinsic_after_transport_failure():
@@ -1707,11 +1787,7 @@ class _MultiExtrinsicSubstrate:
         # substrate-interface post-processes chain_getBlock: raw extrinsics
         # arrive as int-byte lists on current versions (hex on older ones)
         # — serve one of each to pin both shapes.
-        return {
-            "result": {
-                "block": {"extrinsics": [[0xAA, 0xAA], self.RAW_FOREIGN]}
-            }
-        }
+        return {"result": {"block": {"extrinsics": [[0xAA, 0xAA], self.RAW_FOREIGN]}}}
 
     def get_events(self, block_hash):
         return [
@@ -1731,7 +1807,9 @@ class _MultiExtrinsicSubstrate:
                     "module_id": "System",
                     "event_id": "ExtrinsicFailed",
                     "attributes": {
-                        "dispatch_error": {"Module": {"index": 15, "error": "0x23000000"}}
+                        "dispatch_error": {
+                            "Module": {"index": 15, "error": "0x23000000"}
+                        }
                     },
                 }
             ),
@@ -1791,7 +1869,9 @@ def test_submit_call_rebuilds_with_fresh_nonce_after_inclusion_timeout():
 
     client._submit_call_once = fake_once
     client._extrinsic_still_pending = lambda _hash: False  # dropped/replaced
-    assert client._submit_call({"module": "X"}, keypair=client._signer) == "0x" + "aa" * 32
+    assert (
+        client._submit_call({"module": "X"}, keypair=client._signer) == "0x" + "aa" * 32
+    )
     assert len(calls) == 2  # first attempt timed out, second landed
 
 
@@ -1851,9 +1931,7 @@ def test_submit_call_preserves_dispatch_failure_found_after_timeout():
     client._extrinsic_still_pending = lambda _hash: False
     client._retry_rpc = lambda _label, call: call()
     client._substrate.get_chain_head = lambda: "h1"
-    client._scan_back_for_extrinsic = lambda **_kwargs: (_ for _ in ()).throw(
-        rejected
-    )
+    client._scan_back_for_extrinsic = lambda **_kwargs: (_ for _ in ()).throw(rejected)
 
     with pytest.raises(_ExtrinsicDispatchFailure) as caught:
         client._submit_call({"module": "FlPow"}, keypair=client._signer)
@@ -2047,7 +2125,10 @@ def test_in_memory_task_profile_defaults_and_normalization():
 
     # SCALE decode shape and loose spellings normalize.
     assert _task_profile_value({"HorizontalAdapterFL": None}) == "HorizontalAdapterFL"
-    assert _task_profile_value("model_parallel_experimental") == "ModelParallelExperimental"
+    assert (
+        _task_profile_value("model_parallel_experimental")
+        == "ModelParallelExperimental"
+    )
     import pytest
 
     with pytest.raises(ValueError):
@@ -2168,8 +2249,10 @@ def test_inclusion_timeout_is_not_retryable():
     from flchain_fl.chain_client import _submission_retryable
 
     assert not _submission_retryable(
-        ConnectionError("Extrinsic submission failed: Timed out waiting for "
-                        "extrinsic 0xabc inclusion")
+        ConnectionError(
+            "Extrinsic submission failed: Timed out waiting for "
+            "extrinsic 0xabc inclusion"
+        )
     )
     # Pool rejections DID provably never execute — still retried.
     assert _submission_retryable(ConnectionError("Transaction is temporarily banned"))
@@ -2228,9 +2311,7 @@ def test_inclusion_wait_surfaces_executed_dispatch_failure_immediately():
 
     client = SubstrateRPCClient.__new__(SubstrateRPCClient)
     client._retry_rpc = lambda _label, call: call()
-    client._substrate = type(
-        "_S", (), {"get_chain_head": staticmethod(lambda: "h1")}
-    )()
+    client._substrate = type("_S", (), {"get_chain_head": staticmethod(lambda: "h1")})()
 
     def failed_scan(**_kwargs):
         raise _ExtrinsicDispatchFailure("extrinsic failed in block h1")
@@ -2275,9 +2356,7 @@ def test_inclusion_wait_retries_transient_rpc_scan_failure():
 
     client = SubstrateRPCClient.__new__(SubstrateRPCClient)
     client._retry_rpc = lambda _label, call: call()
-    client._substrate = type(
-        "_S", (), {"get_chain_head": staticmethod(lambda: "h1")}
-    )()
+    client._substrate = type("_S", (), {"get_chain_head": staticmethod(lambda: "h1")})()
     attempts = 0
 
     def flaky_scan(**_kwargs):

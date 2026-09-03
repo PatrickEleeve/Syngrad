@@ -4,18 +4,19 @@ Two daemons close the loop that the pallets expose but nothing previously
 drove:
 
 - :class:`AuditorDaemon` resolves ``PendingAudits``: for each selected
-  commitment it re-executes the DP attestation from the worker's *revealed*
-  ``(seed, sigma)`` (see :mod:`flchain_fl.dp_audit`) and casts committee
-  votes (``vote_audit``). Failed verdicts automatically mark the worker
-  slashable on-chain (fl-pow -> rewards observer); no separate Root call.
+  commitment it checks consistency of the worker's revealed ``(seed, sigma)``
+  with the DP attestation (see :mod:`flchain_fl.dp_audit`) and casts committee
+  votes (``vote_audit``). This check does not prove that DP-SGD executed or that
+  the public scalar came from training. Failed verdicts automatically mark the
+  worker slashable on-chain (fl-pow -> rewards observer); no separate Root call.
 - :class:`SettlementDriver` settles each fully-elapsed epoch
   (``settle_epoch_rewards_batch``, a permissionless signed crank), which
   pays rewards from the task-escrow-funded pool, updates reputation, and
   slashes audit failures; it then prunes the settled epoch's bounded
   buffers once the on-chain retention window elapses.
 
-Contributions are derived on-chain from verified commitments (fl-pow ->
-rewards observer); the drivers no longer mirror them with Root extrinsics.
+Contributions are derived on-chain from protocol-admitted commitments (fl-pow
+-> rewards observer); the drivers no longer mirror them with Root extrinsics.
 Audit verdicts use the sampled audit committee commit/reveal path; configure
 the operator with the committee keys it controls.
 """
@@ -40,6 +41,8 @@ class AuditReveal:
     beacon_block: int
     dp_vrf_pre_output: bytes
     dp_vrf_proof: bytes
+    # Legacy protocol-6 scalar fields. They are worker claims and are not
+    # passed into the verifier as independent re-execution evidence in spec 39.
     claimed_privatized_norm: float | None = None
     reexecuted_clipped_norm: float | None = None
     max_gradient_norm: float | None = None
@@ -154,14 +157,20 @@ class AuditorDaemon:
                     None,
                 )
                 if commitment is None:
-                    passed, reason = False, "matching verified on-chain commitment not found"
+                    passed, reason = (
+                        False,
+                        "matching verified on-chain commitment not found",
+                    )
                 elif not self._chain.validate_dp_noise_beacon(
                     worker,
                     reveal.beacon_block,
                     bytes(reveal.chain_beacon),
                     int(commitment.get("submitted_at", reveal.beacon_block)),
                 ):
-                    passed, reason = False, "DP reveal uses a stale or non-canonical chain beacon"
+                    passed, reason = (
+                        False,
+                        "DP reveal uses a stale or non-canonical chain beacon",
+                    )
                 else:
                     try:
                         vrf_ok = self._chain.verify_dp_vrf(
@@ -174,7 +183,12 @@ class AuditorDaemon:
                             proof=bytes(reveal.dp_vrf_proof),
                             expected_output=bytes(reveal.local_entropy),
                         )
-                    except (AttributeError, TypeError, RuntimeError, ImportError) as exc:
+                    except (
+                        AttributeError,
+                        TypeError,
+                        RuntimeError,
+                        ImportError,
+                    ) as exc:
                         # Verifier implementation/deployment failure: leave
                         # the audit pending instead of voting fail/slash
                         # (Codex P1).
@@ -191,7 +205,10 @@ class AuditorDaemon:
                         )
                         continue
                     if not vrf_ok:
-                        passed, reason = False, "DP reveal has an invalid registered-key VRF proof"
+                        passed, reason = (
+                            False,
+                            "DP reveal has an invalid registered-key VRF proof",
+                        )
                     else:
                         onchain_commitment = commitment.get("dp_noise_commitment", b"")
                         if isinstance(onchain_commitment, str):
@@ -241,7 +258,8 @@ class AuditorDaemon:
         task_id: int,
         reveals: dict[tuple[str, int, int, int], AuditReveal] | None = None,
         *,
-        reveal_provider: Callable[[str, int, int, int], AuditReveal | None] | None = None,
+        reveal_provider: Callable[[str, int, int, int], AuditReveal | None]
+        | None = None,
         timeout: float = 30.0,
         interval: float = 2.0,
     ) -> list[AuditOutcome]:
@@ -359,11 +377,7 @@ class SettlementDriver:
         batch_size = max(1, int(max_recipients))
         batch_budget = max(
             1,
-            int(
-                self._MAX_SETTLE_BATCHES
-                if max_batches is None
-                else max_batches
-            ),
+            int(self._MAX_SETTLE_BATCHES if max_batches is None else max_batches),
         )
         batches_submitted = 0
         settled = getattr(self._chain, "is_epoch_settled", None)

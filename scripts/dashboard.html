@@ -110,7 +110,7 @@
     <div id="chart-commits"></div>
   </div>
   <div class="card">
-    <h2>Mean gradient norm (quantized) per epoch</h2>
+    <h2>Untrusted worker-reported norm telemetry (quantized)</h2>
     <div id="chart-norm"></div>
   </div>
 </div>
@@ -322,7 +322,8 @@ function render(s) {
     const [epoch, list] = byEpoch[i];
     const steps = list.reduce((acc, c) => acc + c.num_steps, 0);
     return `<span class="k">epoch</span> ${epoch}<br>` +
-           `<span class="k">mean norm (quantized)</span> ${fmt(means[i])}<br>` +
+           `<span class="k">untrusted mean norm telemetry</span> ${fmt(means[i])}<br>` +
+           `<span class="k">security/reward use</span> none<br>` +
            `<span class="k">total steps</span> ${fmt(steps)} · <span class="k">samples</span> ` +
            fmt(list.reduce((acc, c) => acc + c.num_samples, 0));
   });

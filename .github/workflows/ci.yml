@@ -121,8 +121,8 @@ jobs:
 
       - name: Install dependencies
         # The general suite owns the authenticated Substrate reveal tests.
-        # Torch remains isolated in the calibration job below because its CPU
-        # wheel is large and only two runtime-fingerprint tests need it.
+        # Torch/Opacus remain isolated in the calibration job below because
+        # their CPU wheels are large.
         run: pip install -e ".[dev,substrate]"
 
       # F-class only (unused imports/variables, broken f-strings): E-class
@@ -153,7 +153,7 @@ jobs:
   # calibration harness from being silently import-skipped by exercising its
   # real CPU re-execution path in a small, explicit job.
   calibration:
-    name: PoTT calibration (CPU torch)
+    name: Training + privacy calibration (CPU torch)
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -167,17 +167,27 @@ jobs:
 
       - name: Install CPU calibration dependencies
         run: |
-          pip install 'torch==2.7.1' --index-url https://download.pytorch.org/whl/cpu
-          pip install -e "fl[dev]"
-          python -c "import torch; print(torch.__version__)"
+          pip install 'torch==2.10.0' --index-url https://download.pytorch.org/whl/cpu
+          pip install -e "fl[dev,privacy]"
+          python -c "import opacus, torch; print(torch.__version__, opacus.__version__)"
 
-      - name: Exercise calibration artifacts and finite-value audit gate
+      - name: Exercise training and finite-value gates
         run: |
+          python -m pytest fl/tests/test_trainer.py -v
+          python -m pytest fl/tests/test_dp_sgd.py -v
+          python -m pytest fl/tests/test_model_zoo.py -v
           python -m pytest fl/tests/test_calibrate_audit_epsilon.py -v
           python -m pytest \
             fl/tests/test_transcript_audit.py::test_non_finite_reexecution_is_inconclusive_not_a_silent_pass \
             fl/tests/test_transcript_audit.py::test_non_finite_policy_epsilon_abstains \
             fl/tests/test_verifier_runtime_profile.py \
+            -v
+
+      - name: Cross-check RDP accounting against Opacus
+        run: |
+          python -c "from opacus.accountants.analysis.rdp import compute_rdp, get_privacy_spent; assert callable(compute_rdp) and callable(get_privacy_spent)"
+          python -m pytest \
+            fl/tests/test_rdp_accountant.py::TestSubsampledRdpIsConservative::test_at_least_as_conservative_as_opacus \
             -v
 
   # ─── Privacy PyO3 wheel: production VSS path ─────────────────────────────────

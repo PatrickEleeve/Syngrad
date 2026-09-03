@@ -20,9 +20,9 @@ pub use reputation::{DEFAULT_REPUTATION, MAX_REPUTATION, update_reputation};
 pub use slashing::{SlashOutcome, SlashReason, apply_slash};
 
 /// DEPRECATED spec-14 alias for [`contribution_weights`] (`shapley.rs` was
-/// renamed to `contribution.rs`; "Shapley" survives only as the algorithm
-/// description — ContributionWeight (Shapley-style approximation)). Uses the
-/// default loss-delta clip bound; kept for exactly one release.
+/// renamed to `contribution.rs`). The helper samples a concave resource/quality
+/// utility, not coalition-model validation loss, and current settlement does
+/// not call it. Uses the default loss-delta clip bound; kept for one release.
 #[deprecated(
     note = "renamed to `contribution_weights` in spec 14; this alias will be removed next release"
 )]
@@ -66,8 +66,8 @@ pub trait RoundFinalizedProvider {
 /// [`RoundFinalizedProvider`]: the runtime wires this to
 /// `flchain_aggregation::Pallet::epoch_round_loss_delta`, keeping the two
 /// crates dependency-free of each other. The rewards pallet clips the value
-/// to `±Config::MaxLossDeltaMilli` before folding it into the
-/// ContributionWeight performance term.
+/// to `±Config::MaxLossDeltaMilli` before folding it into the worker-local
+/// payout quality factor.
 pub trait RoundLossProvider {
     fn loss_delta_milli(task_id: flchain_task_registry::TaskId, epoch: u32) -> Option<i32>;
 }
@@ -309,7 +309,7 @@ pub mod pallet {
         type MaxSamplesPerCommitment: Get<u32>;
 
         /// Clip bound (milli-units) for the committee-reported round loss
-        /// delta folded into the ContributionWeight performance term
+        /// delta folded into the worker-local payout performance factor
         /// (spec 14).
         #[pallet::constant]
         type MaxLossDeltaMilli: Get<u32>;
@@ -797,7 +797,7 @@ pub mod pallet {
 
     /// Resolved audit tallies `(passed, failed)` per (epoch, worker),
     /// fed by fl-pow's `on_audit_resolved` observer notifications (spec 14).
-    /// Folded into the ContributionWeight audit pass-rate multiplier at
+    /// Folded into the worker-local payout quality factor at
     /// settlement; `EpochAuditFailures` above stays the hard exclusion gate.
     #[pallet::storage]
     #[pallet::getter(fn epoch_audit_stats)]
@@ -2431,7 +2431,7 @@ impl<T: pallet::Config> flchain_fl_pow::FlPowObserver<T::AccountId> for pallet::
         // score, which nothing updated before (see note_worker_audit).
         flchain_task_registry::Pallet::<T>::note_worker_audit(worker, passed);
         // Spec 14: tally passes AND failures so settlement can fold an
-        // audit pass-rate multiplier into the ContributionWeight. Skip
+        // audit pass-rate multiplier into the worker-local quality factor. Skip
         // when THIS task's epoch is already settled so a late verdict
         // cannot poison a later task that reuses the epoch number.
         let task_settled = pallet::TaskSettledEpochs::<T>::get(task_id, epoch);

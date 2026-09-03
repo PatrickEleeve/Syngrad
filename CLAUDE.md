@@ -2,27 +2,30 @@
 
 ## Project Overview
 
-FLChain is a decentralized large-scale compute network in which useful Federated
-Learning training — not wasteful hash computation — is what earns block rewards.
-Workers earn by contributing gradient updates to global model training, verified
-on-chain.
+FLChain is a decentralized large-scale compute network in which Federated
+Learning contributions — not wasteful hash computation — can earn rewards.
+The chain admits commitments after structural, policy, and cryptographic checks
+and uses sampled audit evidence; it does not verify every training step or prove
+the provenance of every submitted update.
 
 **What secures the chain (read this before sizing the security budget).** Chain
 safety comes entirely from DPoS + Aura + GRANDPA. FL-PoW contributes NOTHING to
-block security: it is a proof-of-useful-*contribution* layer that governs reward
-eligibility and slashing, not a Sybil-resistance mechanism. Rewriting history
-costs an attacker stake, not training compute. "FL-PoW" keeps the name for
-continuity with the literature; read it as "verified useful work", never as
-"work that orders blocks".
+block security: it is a contribution-admission and sampled-audit layer that
+governs reward eligibility and slashing, not a Sybil-resistance mechanism.
+Rewriting history costs an attacker stake, not training compute. "FL-PoW" keeps
+the name for continuity with the literature; it must not be read as proof that
+all claimed work ran or as work that orders blocks.
 
-**Target scenario**: Distributed pre-training of general-purpose large language models (7B–70B parameters) across heterogeneous nodes, where private data never leaves its origin.
+**Target scenario**: Distributed training across heterogeneous nodes with data
+normally kept at its origin. Selected T1 audits disclose bounded records to an
+authorized committee; T2/T3 no-record-disclosure profiles are future work.
 
 **Core thesis**: Compute spent to earn rewards should produce real ML value. Block
-production (DPoS) is decoupled from compute verification (FL-PoW) so the chain
+production (DPoS) is decoupled from contribution checks and sampled audits so the chain
 stays fast while training stays useful — and so that a training outage degrades
 rewards, never liveness.
 
-**Cryptographic foundation**: The verification layer is built on a Verifiable Secret Sharing (VSS) scheme over rings, based on Integer Commitments over Groups of Unknown Order. This approach is adapted from *"A Proof System for Rings"* (Chen, Guo, Liu — NYU Shanghai Capstone, Fall 2025, supervised by Mingyuan Wang). The key insight is that by proving input validity (range + modular consistency) via VSS *before* computation begins, the subsequent MPC/aggregation protocol only needs semi-honest security — dramatically reducing overhead. Gradients are committed as integers in an RSA group (no finite-field encoding overhead), and Σ-protocol NIZKs prove norm bounds and shard consistency natively over rings.
+**Cryptographic foundation**: The verification layer uses a Verifiable Secret Sharing (VSS) construction over rings, based on Integer Commitments over Groups of Unknown Order and adapted from *"A Proof System for Rings"* (Chen, Guo, Liu — NYU Shanghai Capstone, Fall 2025, supervised by Mingyuan Wang). In the deployed protocol the VSS proof binds and bounds one worker-selected scalar; it does not prove that training produced that scalar or validate the masked update vector. Payload commitments, sampled PoTT re-execution and robust aggregation remain separate controls. Pairwise masking provides confidentiality under its documented semi-honest/collusion assumptions rather than deriving malicious-input security from VSS.
 
 **Reference**: The VSS construction uses Integer Commitments in QR_N (quadratic residues mod RSA modulus N), with two NIZK relations: R_range (Boudot square decomposition for integer range proofs) and R_mod (shifted-base Σ-protocol for modular consistency). See `docs/PRIVACY.md` for full formal specification.
 
@@ -78,7 +81,7 @@ flchain/
 │       │   ├── src/
 │       │   │   ├── lib.rs             # Pallet entry: storage, events, errors, calls
 │       │   │   ├── types.rs           # GradientCommitment (VSS-based), IntegerCommitment, RangeProof, ModProof
-│       │   │   ├── verification.rs    # VSS NIZK verification: R_range + R_mod + statistical checks
+│       │   │   ├── verification.rs    # VSS NIZKs plus structural/policy checks
 │       │   │   ├── difficulty.rs      # Adaptive difficulty (min training steps k)
 │       │   │   ├── vrf.rs             # VRF-based audit selection
 │       │   │   └── tests.rs
@@ -95,7 +98,7 @@ flchain/
 │       ├── rewards/                   # Token economics & reward distribution
 │       │   ├── src/
 │       │   │   ├── lib.rs
-│       │   │   ├── shapley.rs         # Approximate Shapley value computation
+│       │   │   ├── contribution.rs    # ContributionWeight helper + live quality factor
 │       │   │   ├── slashing.rs        # Slashing conditions & execution
 │       │   │   ├── reputation.rs      # On-chain reputation scoring
 │       │   │   └── tests.rs
@@ -161,9 +164,9 @@ flchain/
 │   │   │   └── verifier.rs            # On-chain NIZK verifier (used in fl-pow pallet)
 │   │   ├── secure_agg/
 │   │   │   ├── mod.rs
-│   │   │   ├── masking.rs             # Pairwise DH masking (semi-honest sufficient, VSS guarantees inputs)
+│   │   │   ├── masking.rs             # Pairwise DH masking (semi-honest confidentiality model)
 │   │   │   ├── threshold.rs           # t-of-n secret sharing for dropout resilience
-│   │   │   └── protocol.rs            # Bonawitz protocol (simplified: no malicious-input checks needed)
+│   │   │   └── protocol.rs            # Bonawitz protocol; input-integrity controls are separate
 │   │   └── dp/
 │   │       ├── mod.rs
 │   │       ├── noise.rs               # Calibrated Gaussian noise generation
@@ -223,11 +226,11 @@ through on-chain state transitions:
 
 | Property | Block Consensus | FL Verification |
 |---|---|---|
-| Purpose | Block production, tx ordering | Compute contribution proof |
+| Purpose | Block production, tx ordering | Contribution admission and sampled audit |
 | Cycle time | ~3 seconds (block) | ~30 seconds (training round) |
 | Participants | 21 elected delegates | All registered workers |
 | Finality | GRANDPA (voter set rotated per session from the DPoS election via pallet-session) | Per-epoch aggregation |
-| Output | Authored block | Verified gradient commitment |
+| Output | Authored block | Admitted commitment with verified scalar proofs |
 
 ### Epoch Lifecycle
 
@@ -236,14 +239,14 @@ Epoch N (10 minutes)
 ├── [DPoS] Delegate election (stake-weighted top-21)
 ├── [DPoS] Round-robin block production (3s interval, ~200 blocks/epoch)
 ├── [FL-PoW] Task scheduler assigns model shards to workers
-├── [FL-PoW] Workers perform k local SGD steps on private data
+├── [FL-PoW] Workers claim k local SGD steps and prepare commitments/evidence
 ├── [FL-PoW] Workers submit gradient commitments (VSS integer commit + NIZK proofs)
-├── [FL-PoW] On-chain verification: R_range (norm bound) + R_mod (shard consistency)
+├── [FL-PoW] On-chain verification: structural/policy checks plus R_range/R_mod on a worker-selected scalar
 ├── [FL-PoW] Probabilistic audit: 25% selected; every chosen PoTT step re-executed
-├── [FL-PoW] Verified commitments recorded in DPoS blocks
-├── [Aggregation] Secure aggregation of verified gradients
+├── [FL-PoW] Protocol-admitted commitments recorded in DPoS blocks
+├── [Aggregation] Secure aggregation of admitted masked updates
 ├── [Aggregation] Global model checkpoint updated
-├── [Rewards] Shapley-weighted reward distribution
+├── [Rewards] Per-commitment payout scaled by a worker-local quality factor
 └── Epoch N+1 begins (new delegate set, updated difficulty)
 ```
 
@@ -346,23 +349,23 @@ pub struct GradientCommitment<AccountId, BlockNumber> {
     pub epoch: u32,
 
     // === VSS Integer Commitment (replaces simple hash) ===
-    // C_S = g^S * h^r mod N, where S is the quantized gradient norm (fixed-point integer)
+    // C_S = g^S * h^r mod N, where S is worker-selected norm telemetry
     pub gradient_commitment: IntegerCommitment,
 
     // === NIZK Proofs (Σ-protocol + Fiat-Shamir) ===
-    // Proves: 0 ≤ S < P_min (gradient within valid dynamic range)
+    // Proves only: 0 ≤ S < P_min (the chosen scalar is in range)
     pub range_proof: RangeProof,
-    // Proves: S ≡ s_i (mod p_i) for this worker's shard
-    // (ensures shard gradient is consistent with global gradient commitment)
+    // Proves only: S ≡ s_i (mod p_i) for the public residue
+    // (does not bind the masked model update or its shard contents)
     pub mod_proof: ModProof,
 
-    // === Gradient statistics (public, for Shapley computation) ===
-    pub gradient_norm_quantized: u128,    // S: quantized L2 norm (public after VSS)
-    pub num_samples: u32,                 // Local dataset size used
-    pub num_steps: u32,                   // Actual training steps performed
+    // === Public worker telemetry (not security/reward evidence) ===
+    pub gradient_norm_quantized: u128,    // S: worker-selected scalar bound by VSS
+    pub num_samples: u32,                 // Worker-declared count; bounded, not proof of use
+    pub num_steps: u32,                   // Worker-declared count; sampled PoTT evidence only
 
     // === DP attestation ===
-    pub dp_noise_commitment: H256,        // H(noise_seed || sigma): proves DP noise was added
+    pub dp_noise_commitment: H256,        // H(seed || declared policy); not execution proof
 
     // === Audit ===
     pub vrf_output: VRFOutput,            // For probabilistic audit selection
@@ -386,8 +389,8 @@ use crate::nizk::{verify_range_proof, verify_mod_proof};
 
 /// Full verification pipeline for a gradient commitment.
 /// Implements the VSS Verify protocol from "A Proof System for Rings":
-///   1. Verify R_range: gradient norm is within valid CRT reconstruction bounds
-///   2. Verify R_mod: shard gradient is consistent with global commitment
+///   1. Verify R_range: the committed scalar is within CRT bounds
+///   2. Verify R_mod: the public residue is consistent with that scalar
 ///   3. Structural + contextual checks
 pub fn verify_commitment<T: Config>(
     commitment: &GradientCommitment<T::AccountId, T::BlockNumber>,
@@ -450,14 +453,11 @@ pub fn verify_commitment<T: Config>(
         Self::schedule_audit(commitment)?;
     }
 
-    // Phase 5: Contextual checks (worker history consistency)
+    // Phase 5: Require the worker record/VRF key. Runtime spec 39 does not
+    // compare worker-selected norm telemetry with self-history or a cohort.
     let worker_record = WorkerRecords::<T>::get(&commitment.worker)
         .ok_or(Error::<T>::WorkerNotRegistered)?;
-    let norm_deviation = commitment.gradient_norm_quantized.abs_diff(worker_record.avg_norm_quantized);
-    ensure!(
-        norm_deviation <= T::MaxNormDeviation::get() * worker_record.std_norm_quantized,
-        Error::<T>::StatisticalAnomaly
-    );
+    ensure!(worker_record.vrf_public_key.is_some(), Error::<T>::VrfKeyMissing);
 
     Ok(())
 }
@@ -579,31 +579,32 @@ pub fn adjust_difficulty(
 
 ### Four-Layer Defense (VSS-Integrated)
 
-The privacy stack is restructured around the VSS scheme from "A Proof System for Rings".
-The key architectural change: Layer 3 (VSS) **decouples input validity from computation**,
-allowing Layer 2 (Secure Aggregation) to run under weaker semi-honest assumptions.
+The privacy stack includes the VSS scheme from "A Proof System for Rings".
+Its deployed proofs bind and bound one worker-selected public scalar; they do
+not validate the full update or justify the separate semi-honest aggregation
+assumption. Runtime spec 39 treats that scalar as telemetry only.
 
 ```
-Layer 1: Differential Privacy (protects individual data points)
-   └── Per-sample gradient clipping (max_norm = C)
-   └── Calibrated Gaussian noise: N(0, σ²C²I)
-   └── RDP accountant tracks cumulative epsilon
+Layer 1: Optional Differential Privacy profile (conditional protection)
+   └── Opacus can provide per-sample clipping + Gaussian DP-SGD when wired in
+   └── Default worker noises only public scalar telemetry, not the update vector
+   └── Declared-policy RDP budget does not prove the mechanism executed
 
 Layer 2: Secure Aggregation (protects individual gradient vectors)
    └── Pairwise Diffie-Hellman key exchange per epoch
    └── Additive secret sharing: worker_i sends g_i + mask_i
    └── Masks cancel on summation: Σ mask_i = 0
    └── t-of-n threshold: tolerates up to 1/3 dropout
-   └── ** Semi-honest security is SUFFICIENT ** (VSS pre-validates all inputs)
+   └── Semi-honest confidentiality assumption; malicious-input validity is separate
 
-Layer 3: Verifiable Secret Sharing — VSS (guarantees input validity)  [NEW]
+Layer 3: Verifiable Secret Sharing — VSS (scalar binding/range only)
    └── Integer Commitment over Group of Unknown Order (RSA group QR_N)
    └── Commit gradient as integer: C_S = g^S · h^r mod N
    └── R_range NIZK: Boudot square decomposition proves 0 ≤ S < P_min
    └── R_mod NIZK: shifted-base Σ-protocol proves S ≡ s_i (mod p_i)
-   └── Decouples input validity from MPC computation phase
+   └── Does not prove that S came from training or equals the update-vector norm
 
-Layer 4: Probabilistic Audit (guarantees computation integrity)
+Layer 4: Probabilistic Audit (sampled computation evidence)
    └── VRF-based random selection (25% of submissions)         [implemented]
    └── DP policy/seed reveal verified against a pre-commitment [implemented]
    └── Sampled, bonded audit committee + commit-reveal votes   [implemented: P1]
@@ -612,7 +613,7 @@ Layer 4: Probabilistic Audit (guarantees computation integrity)
    └── Beacon-selected step indices (AuditBeacons)             [implemented: P2b]
    └── Off-chain re-execution of selected steps                [implemented: P2b]
    └── Tolerance comparison on the recomputed state            [implemented: P2b]
-   └── Cohort-relative anomaly detection (flag-only)           [implemented: S4]
+   └── Cohort-relative norm anomaly detection                  [retired in spec 39]
    └── Leave-one-out per-worker contribution signal            [implemented: S5]
    └── Robust outlier statistic on the opened projection       [implemented: S6a]
    └── Verdict fraud proofs (challenge_audit_verdict)          [implemented: S3.3]
@@ -621,7 +622,8 @@ Layer 4: Probabilistic Audit (guarantees computation integrity)
    └── Excluding flagged workers from the aggregate            [DEFERRED: S6b]
    └── TEE tier for silos that permit no leak                  [DEFERRED: P6]
 
-   ** The chain CAN now tell real training from a well-formed fabrication.
+   ** Sampled PoTT re-execution provides probabilistic evidence of training; it
+   does not turn the public norm scalar into a proof of the entire run.
    Four bounds on that, all documented in docs/FLPOW_SECURITY.md §0:
 
    1. Detection is a SPOT CHECK, not a proof: skipping j/k steps evades all
@@ -646,7 +648,7 @@ Layer 4: Probabilistic Audit (guarantees computation integrity)
 | Proof size | ~128 bytes (constant) | ~2-4 KB (linear in security param) |
 | Prover cost | ~5s (GPU, EZKL compile + prove) | ~200ms (CPU, modular exponentiation) |
 | Verifier cost | ~200ms (pairing operation) | ~50ms (modular exponentiation) |
-| What it proves | "gradient comes from declared architecture" | "gradient is bounded AND shard-consistent" |
+| What it proves | "gradient comes from declared architecture" | "a worker-selected scalar is bounded and commitment-consistent" |
 | Security assumption | Knowledge of exponent + pairing | Strong RSA assumption |
 
 *Note: RSA modulus N requires trusted generation of safe primes P', Q'. For decentralized
@@ -657,8 +659,8 @@ Groups of imaginary quadratic fields (transparent, no trusted setup — see Futu
 
 | Party | Sees | Trust assumption |
 |---|---|---|
-| Worker | Own data, own gradient | Semi-honest (VSS proves input validity) |
-| Aggregator | Sum of masked gradients only | Semi-honest (sufficient — VSS guarantees inputs are well-formed) |
+| Worker | Own data, own gradient | Potentially malicious; VSS proves only scalar range/consistency |
+| Aggregator | Sum of masked gradients only | Semi-honest confidentiality assumption; input validity is separate |
 | Blockchain | Commitments + NIZK proofs | Trustless (Σ-protocol verification on-chain) |
 | Other workers | Nothing about peer data | No trust required |
 
@@ -680,7 +682,7 @@ This replaces the previous EZKL-based ZK circuit approach. Key advantages:
   - No finite-field encoding overhead (gradients stay as integers)
   - No per-circuit trusted setup (only RSA modulus generation)
   - Faster proving (~200ms CPU vs ~5s GPU for EZKL)
-  - Proofs decouple input validity from computation (semi-honest agg sufficient)
+  - Proofs bind and range-check the scalar without validating the update vector
 
 Reference: "A Proof System for Rings" (Chen, Guo, Liu, 2025), Sections 5.1-5.4
 """
@@ -817,7 +819,7 @@ def dequantize_norm(quantized_norm: int, config: QuantizationConfig) -> float:
     return quantized_norm / scale
 ```
 
-### Secure Aggregation Protocol (Semi-Honest — Sufficient Due to VSS)
+### Secure Aggregation Protocol (Semi-Honest Confidentiality Model)
 
 ```python
 # fl/flchain_fl/secure_agg.py
@@ -826,15 +828,11 @@ def dequantize_norm(quantized_norm: int, config: QuantizationConfig) -> float:
 Bonawitz et al. (Google, CCS 2017) secure aggregation protocol,
 adapted for blockchain-aware FL with dropout tolerance.
 
-** KEY SIMPLIFICATION (VSS integration) **
-Because the VSS layer has already cryptographically guaranteed that all worker
-inputs are valid CRT residues of a bounded integer (Section 6.2 of "A Proof
-System for Rings"), this aggregation protocol operates under SEMI-HONEST
-assumptions only. We do NOT need:
-  - Malicious-input checks during aggregation
-  - Expensive consistency verification between masked inputs
-  - Complex abort/blame protocols for input mismatch
-This reduces communication overhead by ~40% compared to malicious-secure variants.
+The masking protocol provides confidentiality under its documented semi-honest
+and collusion assumptions. The VSS proof binds and bounds only a worker-chosen
+scalar; it does not validate or bind the masked model-update vector. Vector
+payload roots/openings, robust filtering, dropout handling, abort behavior, and
+sampled PoTT evidence are separate controls and remain necessary.
 
 Protocol phases per epoch:
   Phase 0: Advertise — workers register for this epoch
@@ -950,11 +948,11 @@ Worker daemon lifecycle:
   1. Register with chain (stake CMP tokens)
   2. Receive shard assignment for current epoch
   3. Pull model shard weights from IPFS
-  4. Train on local data for k steps with DP-SGD
+  4. Train on local data for k steps (DP-SGD only in an explicitly wrapped profile)
   5. Quantize gradient norm to fixed-point integer
   6. Generate VSS integer commitment + NIZK proofs (range + mod consistency)
   7. Submit gradient commitment to chain (on-chain verification of NIZKs)
-  8. Apply secure aggregation mask (semi-honest — VSS guarantees inputs)
+  8. Apply secure aggregation mask (confidentiality; input checks are separate)
   9. Wait for epoch completion, receive rewards
 """
 
@@ -1009,7 +1007,7 @@ class FLWorker:
         # 6. Submit to chain (validators verify NIZKs on-chain)
         await self.chain_client.submit_commitment(commitment)
 
-        # 7. Participate in secure aggregation (semi-honest sufficient)
+        # 7. Participate in secure aggregation (confidentiality model only)
         await self.secure_agg_client.submit_masked_gradient(
             epoch_id, gradient
         )
@@ -1072,17 +1070,19 @@ def create_shard_assignments(
     return assignments
 ```
 
-### Custom Flower Strategy
+### Legacy / simulation Flower Strategy
 
 ```python
 # fl/flchain_fl/strategy.py
 
 """
-FedAvgChain: extends Flower's FedAvg with:
-- Shapley-weighted aggregation (instead of sample-count weighting)
-- On-chain VSS commitment verification before accepting gradients
-  (R_range + R_mod NIZK proofs must pass on-chain before gradient is eligible)
-- Semi-honest secure aggregation (sufficient because VSS pre-validates inputs)
+FedAvgChain: experimental Flower integration with:
+- A worker-reported-loss permutation heuristic (not the on-chain payout formula
+  and not a model-update Shapley contribution)
+- An on-chain commitment-admission lookup before accepting a result. That lookup
+  does not by itself prove that the delivered model update matches the committed
+  payload.
+- Semi-honest secure aggregation (an explicit trust-model tradeoff)
 - IPFS checkpoint upload after aggregation
 """
 
@@ -1095,7 +1095,8 @@ class FedAvgChain(FedAvg):
         self.dp_config = dp_config
 
     def aggregate_fit(self, server_round, results, failures):
-        # 1. Filter: only accept results with verified on-chain commitments
+        # 1. Filter by an admitted on-chain commitment. Production use would
+        #    also need to bind the delivered payload to that commitment.
         verified = []
         for client_proxy, fit_res in results:
             worker_id = client_proxy.cid
@@ -1104,7 +1105,7 @@ class FedAvgChain(FedAvg):
             else:
                 log.warning(f"Worker {worker_id} commitment not verified, excluding")
 
-        # 2. Compute Shapley weights
+        # 2. Compute the simulation-only worker-loss heuristic
         weights = self.compute_shapley_weights(verified)
 
         # 3. Weighted aggregation
@@ -1118,8 +1119,8 @@ class FedAvgChain(FedAvg):
 
     def compute_shapley_weights(self, results) -> list[float]:
         """
-        Approximate Shapley value using permutation sampling.
-        Measures each worker's marginal contribution to loss reduction.
+        Permutation heuristic over worker-reported training loss.
+        This is not coalition-model validation and is not security evidence.
         """
         # Monte Carlo approximation with 100 permutations
         ...
@@ -1133,56 +1134,34 @@ class FedAvgChain(FedAvg):
 
 | Token | Symbol | Transferable | Purpose |
 |---|---|---|---|
-| Compute Token | $CMP | Yes | Payment for training tasks; worker rewards |
-| Reputation Score | REP | No | On-chain credit; influences shard assignment & audit frequency |
-| Governance Token | $GOV | Yes (vesting) | Protocol parameter voting; earned via long-term staking |
+| Compute Token | $CMP | Design target | Current task escrow/rewards use native balances |
+| Reputation Score | REP | No | Current on-chain settlement quality and penalty score |
+| Governance Token | $GOV | Future | Separate governance asset/voting remains a design target |
 
-### Reward Formula
+### Current Reward Formula
 
 ```
-R_i = α · ΔL_i + β · Rep_i + γ · Stake_i
-
-Where:
-  ΔL_i   = marginal loss reduction from worker i's gradient (Shapley approx)
-  Rep_i   = normalized reputation score [0, 1]
-  Stake_i = normalized stake amount [0, 1]
-  α = 0.6  (performance-dominant: most reward from useful work)
-  β = 0.2  (reliability bonus)
-  γ = 0.2  (skin-in-the-game bonus)
+R_i = min(pool_remaining,
+          BaseRewardPerCommitment × admitted_commitments_i × quality_i / 10_000)
 ```
+
+`quality_i` is a worker-local, batch-size-independent factor derived from audit
+pass rate, task-registry reliability, and a clipped performance signal combining
+the committee-median round loss delta with that worker's leave-one-out update
+alignment. Stake is not an additive payout term. The `ContributionWeight`
+permutation helper in `rewards/contribution.rs` computes marginals over a
+concave resource/quality utility, but current settlement does not use those
+normalized weights. A true model-update Shapley reward based on held-out
+coalition validation remains future work.
 
 ### Slashing Conditions
 
-```rust
-// chain/pallets/rewards/src/slashing.rs
-
-pub enum SlashReason {
-    /// R_range NIZK proof verification failed (gradient norm out of bounds)
-    InvalidRangeProof,
-    /// R_mod NIZK proof verification failed (shard inconsistent with commitment)
-    InvalidModProof,
-    /// Gradient norm exceeds maximum (pre-proof structural check)
-    GradientNormViolation,
-    /// Probabilistic audit: re-execution mismatch
-    AuditFailure,
-    /// Statistical anomaly: gradient stats deviate from declared values
-    StatisticalAnomaly,
-    /// Offline during assigned epoch (missed commitment)
-    MissedEpoch,
-}
-
-pub fn slash_amount(reason: SlashReason, stake: Balance) -> Balance {
-    let fraction = match reason {
-        SlashReason::InvalidRangeProof => Perbill::from_percent(20),
-        SlashReason::InvalidModProof => Perbill::from_percent(20),
-        SlashReason::GradientNormViolation => Perbill::from_percent(10),
-        SlashReason::AuditFailure => Perbill::from_percent(15),
-        SlashReason::StatisticalAnomaly => Perbill::from_percent(5),
-        SlashReason::MissedEpoch => Perbill::from_percent(2),
-    };
-    fraction * stake
-}
-```
+The executable `SlashReason` variants and fractions live in
+`chain/pallets/rewards/src/slashing.rs`. Runtime spec 39 does not slash on the
+worker-selected norm or emit the legacy `StatisticalAnomaly` path. Failed
+committee audits and defined aggregation faults can slash; inconclusive audit
+evidence withholds the affected contribution without converting missing or
+malformed verifier input into worker guilt.
 
 ---
 
@@ -1196,10 +1175,10 @@ pub fn slash_amount(reason: SlashReason, stake: Balance) -> Balance {
 | VSS / commitments | Integer Commitments over QR_N (RSA group) + num-bigint | Rust |
 | NIZK proofs | Σ-protocols (Fiat-Shamir): Boudot range proof + shifted-base mod proof | Rust |
 | Gradient quantization | Fixed-point integer encoding (32-bit) | Python + Rust |
-| FL framework | Flower (flwr) + custom Strategy | Python |
+| FL framework | Native worker/aggregator path; Flower adapter is not yet production-supported | Python |
 | Training | PyTorch + DeepSpeed ZeRO-3 + Megatron-LM | Python |
-| Differential privacy | Opacus (DP-SGD) | Python |
-| Secure aggregation | Bonawitz protocol (semi-honest, simplified by VSS pre-validation) | Python + Rust |
+| Differential privacy | Optional Opacus DP-SGD; scalar-policy attestation by default | Python |
+| Secure aggregation | Bonawitz protocol (semi-honest confidentiality model) | Python + Rust |
 | Model storage | IPFS + Filecoin | Go |
 | P2P networking | libp2p (Substrate built-in) | Rust |
 | Gradient transport | gRPC (tonic) | Rust + Python |
@@ -1238,7 +1217,7 @@ pub fn slash_amount(reason: SlashReason, stake: Balance) -> Balance {
 - [ ] Implement `fl/flchain_fl/gradient_quantizer.py`: float → fixed-point integer quantization
 - [ ] On-chain NIZK verifier in `fl-pow` pallet (verify_range_proof, verify_mod_proof)
 - [ ] Integrate Opacus DP-SGD into worker training loop
-- [ ] Implement Bonawitz secure aggregation (semi-honest variant, simplified by VSS)
+- [x] Implement Bonawitz secure aggregation under an explicit semi-honest model; scalar VSS does not validate vectors
 - [ ] RDP accountant: track cumulative epsilon across epochs
 - [ ] Privacy integration tests: verify VSS proofs are sound, aggregator cannot reconstruct individual gradients
 - [ ] Benchmark: VSS proof generation time, on-chain verification gas cost, proof size
@@ -1247,7 +1226,8 @@ pub fn slash_amount(reason: SlashReason, stake: Balance) -> Balance {
 
 **Goal**: Token economics live, multi-worker testnet.
 
-- [ ] Implement `rewards` pallet: Shapley approximation, reward distribution, slashing
+- [x] Implement `rewards` pallet: per-commitment payout, worker-local quality factor, and slashing
+- [ ] Evaluate a validation-set-backed model-update Shapley design before calling rewards "Shapley-weighted"
 - [ ] Reputation system: on-chain score updated per epoch
 - [ ] Adaptive difficulty adjustment for training steps k
 - [ ] VRF-based probabilistic audit system
@@ -1391,19 +1371,19 @@ cd fl && pytest tests/test_vss_prover.py tests/test_dh_secure_agg.py \
 
 1. **Substrate over Cosmos SDK**: Pallets allow modular FL verification without rewriting the Aura/GRANDPA consensus layer. WASM runtime enables forkless upgrades critical for a research chain. Future Polkadot parachain option.
 
-2. **Flower over PySyft/FedML**: Cleanest Strategy abstraction for custom aggregation. gRPC transport is swappable. Active community (Google, academic labs).
+2. **Custom gRPC orchestration for the production path**: The secure-aggregation round state and chain bindings use the repository's gRPC services. `FedAvgChain` is a legacy/simulation integration and must not be treated as the production trust boundary.
 
-3. **VSS with Integer Commitments over EZKL/Groth16**: Based on "A Proof System for Rings" (Chen, Guo, Liu, NYU Shanghai 2025). Gradients are naturally integers (after quantization), not field elements. Integer commitments in RSA groups avoid the expensive float→int→field encoding pipeline. Σ-protocol NIZKs are ~25x faster to prove than EZKL circuits (~200ms CPU vs ~5s GPU) and require no per-circuit trusted setup. The VSS layer decouples input validity from computation, allowing secure aggregation to run semi-honest (Section 6.2 of paper) — this is the single biggest architectural simplification.
+3. **VSS with Integer Commitments over EZKL/Groth16**: Based on "A Proof System for Rings" (Chen, Guo, Liu, NYU Shanghai 2025). Integer commitments avoid a finite-field encoding step and require no per-circuit trusted setup. The deployed relation binds and range-checks a scalar only; it does not establish update-vector validity or training provenance. Performance figures remain benchmark targets, not a substitute for those missing relations.
 
 4. **Σ-protocols (Fiat-Shamir) over Groth16/Plonk for on-chain verification**: Trade-off: proofs are larger (~2-4 KB vs 128 bytes) but verification is faster (~50ms modular exponentiation vs ~200ms pairing). No trusted setup per circuit — critical for a network where model architectures change frequently. The Strong RSA assumption is well-studied and conservative. Future migration path: Class Groups eliminate even the RSA trusted setup.
 
-5. **Bonawitz Secure Aggregation (semi-honest) over full malicious-secure MPC**: The VSS pre-validation layer guarantees all inputs are well-formed before aggregation begins (Section 3.3 of "A Proof System for Rings": "decoupling validity from computation"). This means the aggregation protocol only needs semi-honest security — no expensive consistency checks for malformed inputs, no abort/blame protocols. Communication overhead drops ~40% compared to malicious-secure variants. Practical for 100+ workers with O(n²) key exchange but O(n) masked input.
+5. **Bonawitz Secure Aggregation (semi-honest confidentiality model)**: Pairwise masking hides individual updates under the documented non-collusion and threshold assumptions. The scalar VSS relation does not make masked vectors well formed, so payload-root binding, sampled opened-coordinate checks, robust filtering and abort handling remain necessary. The protocol has O(n²) key exchange and O(n) masked-input traffic.
 
-6. **DPoS + FL-PoW hybrid over pure FL-PoW**: Pure FL-PoW limits TPS to training round frequency (~1 block/30s). DPoS handles high-frequency transactions (task dispatch, reward settlement) at 3s blocks while FL-PoW handles compute proof at its natural cadence.
+6. **DPoS + FL-PoW hybrid over pure FL-PoW**: DPoS handles high-frequency transactions (task dispatch, reward settlement) at 3s blocks while FL-PoW handles contribution commitments and sampled audits at training cadence. FL-PoW does not secure fork choice or prove every step.
 
-7. **Pipeline parallelism over data parallelism for large models**: 7B+ models don't fit on a single GPU. Sharding by layer groups allows each worker to hold 1-2 shards in VRAM. Aggregation is per-shard, reducing communication overhead.
+7. **Pipeline parallelism as an experimental large-model direction**: 7B+ models do not fit on a single commodity GPU, but the current production-claimed T1 profile is horizontal adapter FL. Cross-node activation/model-parallel profiles remain experimental and carry a different privacy boundary.
 
-8. **Probabilistic audit over full re-execution**: Full re-execution of every gradient is O(n × training_cost) — infeasible. Sampling with severe slashing makes cheating negative-EV while keeping verification cost at O(P_audit · n).
+8. **Probabilistic audit over full re-execution**: Full re-execution of every gradient is O(n × training_cost) — infeasible. Sampling plus slashing aims to deter cheating while keeping verification cost at O(P_audit · n); negative expected value remains conditional on the documented detection, bond, collusion, and attack-gain assumptions.
 
    **As implemented**: an audit re-executes `AuditedStepsPerRound` (3) of
    the worker's `k` committed transcript steps — ~0.6% of the round at
@@ -1518,10 +1498,10 @@ without knowing the witness. (Theorem 3 of paper, statistical ZK in ROM)
 | C_S = g^S · h^r mod N | On-chain integer commitment (in GradientCommitment struct) |
 | π_range | RangeProof (in GradientCommitment struct) |
 | π_i for R_mod | ModProof (in GradientCommitment struct) |
-| P_min | MAX_GRADIENT_NORM (quantized) — reconstruction uniqueness bound |
-| Reconstruction | Aggregator recovers global gradient norm from shard residues |
+| P_min | CRT reconstruction uniqueness bound for the committed scalar |
+| Reconstruction | VSS primitive can reconstruct the scalar; production aggregation does not treat it as a global update norm |
 | VSS Verify | On-chain fl-pow pallet verification (verify_commitment) |
-| "Decoupling validity from computation" | VSS pre-validates → secure aggregation runs semi-honest |
+| Deployed VSS guarantee | Binds/bounds a worker-selected scalar; does not validate the full update or training provenance |
 
 ### A.6 Known Limitations & Future Work
 
@@ -1532,8 +1512,9 @@ without knowing the witness. (Theorem 3 of paper, statistical ZK in ROM)
 2. **Proof Size**: Σ-protocol proofs are ~2-4 KB vs Groth16's 128 bytes. Acceptable for our
    use case (one commitment per worker per epoch, ~200 blocks between proofs).
 
-3. **Scalar Commitment Only**: We commit to the gradient NORM (scalar), not the full gradient
-   vector. The full vector's privacy is handled by secure aggregation (Layer 2). Extending to
+3. **Scalar Commitment Only**: We commit to worker-selected norm telemetry, not the full gradient
+   vector. The full vector's confidentiality is handled by secure aggregation (Layer 2), while
+   validity and provenance require separate controls. Extending to
    commit to full high-dimensional gradient vectors would require commitments to each coordinate
    or a vector commitment scheme — future work.
 

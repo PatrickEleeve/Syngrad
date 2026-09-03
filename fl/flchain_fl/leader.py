@@ -123,7 +123,7 @@ class RoundLeader:
         *,
         anchor: Any,
         store: Any | None = None,
-        checkpoint_model: str = "demo",
+        checkpoint_model: str = "demo-v2",
         openings_grace_seconds: float = 60.0,
         commit_grace_seconds: float = 20.0,
         commit_deadline_seconds: float = 180.0,
@@ -280,7 +280,9 @@ class RoundLeader:
         anchor = self._anchor.get_round_anchor(self._task_id, epoch)
         if not anchor or not _field(anchor, "ready", False):
             return None  # data-plane aggregation still running
-        participants = [str(p) for p in self._chain.get_round_participants(self._task_id)]
+        participants = [
+            str(p) for p in self._chain.get_round_participants(self._task_id)
+        ]
         if not participants:
             return None
         openings = dict(self._chain.get_round_openings(self._task_id))
@@ -312,7 +314,9 @@ class RoundLeader:
         da_manifest_hash = _ZERO32
         accumulated: list[float] | None = None
         if self._store is not None:
-            rounds_aggregated, accumulated = self._anchor.get_global_model(self._task_id)
+            rounds_aggregated, accumulated = self._anchor.get_global_model(
+                self._task_id
+            )
             previous = (
                 self._previous_delta
                 if self._previous_delta is not None
@@ -458,9 +462,7 @@ class RoundLeader:
 
         latest_attempt = max(_attempt_of(key) for key in parts)
         payload = b"".join(
-            self._store.get(key)
-            for key in parts
-            if _attempt_of(key) == latest_attempt
+            self._store.get(key) for key in parts if _attempt_of(key) == latest_attempt
         )
         try:
             checkpoint = RoundCheckpoint.from_json(payload)
@@ -508,9 +510,7 @@ class RoundLeader:
             return None
         try:
             try:
-                outcome = getter(
-                    self._task_id, round_id, shard_index=self._shard_index
-                )
+                outcome = getter(self._task_id, round_id, shard_index=self._shard_index)
             except TypeError:
                 # ShardScopedChain already binds shard_index.
                 outcome = getter(self._task_id, round_id)
@@ -528,7 +528,11 @@ class RoundLeader:
         """Restart recovery: read the PREVIOUS round's published checkpoint
         from our own DA store so the next round_delta stays post − pre even
         across a leader restart. Best-effort; empty = first round."""
-        if round_id <= 1 or self._store is None or not hasattr(self._store, "list_keys"):
+        if (
+            round_id <= 1
+            or self._store is None
+            or not hasattr(self._store, "list_keys")
+        ):
             return []
         from .da_checkpoint import RoundCheckpoint
 

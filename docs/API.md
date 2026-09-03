@@ -254,7 +254,9 @@ Defined in [chain.proto](../proto/chain.proto).
 - `GetVerifiedCommitments`
   Returns commitments already accepted on chain for a task / epoch.
 - `GetWorkerRecord`
-  Returns the worker's historical norm statistics used by anomaly checks.
+  Returns legacy norm-record fields plus the registered VRF identity. Under
+  runtime spec 39 the norm values are compatibility telemetry only: they do not
+  drive anomaly rejection, audit selection, rewards, reputation, or slashing.
 - `RegisterWorker`
   Registers worker capability metadata and initial stake context.
 - `GetRewardBalance`

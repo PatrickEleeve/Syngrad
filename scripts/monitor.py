@@ -485,7 +485,12 @@ def render_prometheus_metrics(
         )
     if status.dp_budget_limit_milli >= 0:
         metrics.append(
-            ("flchain_fl_pow_dp_budget_limit_milli", "gauge", status.dp_budget_limit_milli, None)
+            (
+                "flchain_fl_pow_dp_budget_limit_milli",
+                "gauge",
+                status.dp_budget_limit_milli,
+                None,
+            )
         )
     # P1 audit coverage. Alert on these: a rising audits_without_committee or
     # inconclusive_audits means the effective audit rate is decaying toward
@@ -740,7 +745,9 @@ def _ops_metric_is_fresh(
         ttl = max(1.0, float(os.getenv("FLCHAIN_OPS_GAUGE_STALE_SECONDS", "120")))
     except (TypeError, ValueError, OverflowError):
         return False
-    age = (datetime.now(timezone.utc) - updated_at.astimezone(timezone.utc)).total_seconds()
+    age = (
+        datetime.now(timezone.utc) - updated_at.astimezone(timezone.utc)
+    ).total_seconds()
     return age <= ttl
 
 
@@ -761,14 +768,21 @@ def run_fl_smoke_test() -> dict[str, Any]:
         )
 
     submissions = client.list_commitments(config.chain.task_id)
-    result = SecureAggregator().aggregate(task_id=config.chain.task_id, submissions=submissions)
+    result = SecureAggregator().aggregate(
+        task_id=config.chain.task_id, submissions=submissions
+    )
 
     return {
         "workers": len(workers),
         "submissions": len(submissions),
-        "weighted_avg_norm": round(result.weighted_average_quantized_norm, 2),
+        "untrusted_weighted_avg_norm_telemetry": round(
+            result.weighted_average_quantized_norm, 2
+        ),
+        "gradient_norm_security_or_reward_use": "none",
         "total_samples": result.total_samples,
-        "all_have_commitment": all("commitment" in submission for submission in submissions),
+        "all_have_commitment": all(
+            "commitment" in submission for submission in submissions
+        ),
     }
 
 
@@ -818,7 +832,9 @@ def serve_metrics_forever(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
             return
 
-        def _send_bytes(self, status_code: HTTPStatus, payload: bytes, content_type: str) -> None:
+        def _send_bytes(
+            self, status_code: HTTPStatus, payload: bytes, content_type: str
+        ) -> None:
             self.send_response(status_code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
@@ -837,12 +853,18 @@ def _value_of(value: Any) -> Any:
     return getattr(value, "value", value)
 
 
-def _query_value(substrate: Any, module: str, storage_function: str, params: list[Any] | None = None) -> Any:
-    result = substrate.query(module=module, storage_function=storage_function, params=params or [])
+def _query_value(
+    substrate: Any, module: str, storage_function: str, params: list[Any] | None = None
+) -> Any:
+    result = substrate.query(
+        module=module, storage_function=storage_function, params=params or []
+    )
     return _value_of(result)
 
 
-def _query_map(substrate: Any, module: str, storage_function: str) -> list[tuple[Any, Any]]:
+def _query_map(
+    substrate: Any, module: str, storage_function: str
+) -> list[tuple[Any, Any]]:
     rows = []
     for row in substrate.query_map(module=module, storage_function=storage_function):
         if isinstance(row, tuple) and len(row) == 2:
@@ -1017,9 +1039,15 @@ def main() -> int:
         help="Aggregator host:port to probe",
     )
     parser.add_argument("--watch", action="store_true", help="Continuously refresh")
-    parser.add_argument("--interval", type=int, default=10, help="Refresh interval (seconds)")
-    parser.add_argument("--json", action="store_true", help="Emit JSON instead of a table")
-    parser.add_argument("--smoke-test", action="store_true", help="Run FL protocol smoke test")
+    parser.add_argument(
+        "--interval", type=int, default=10, help="Refresh interval (seconds)"
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="Emit JSON instead of a table"
+    )
+    parser.add_argument(
+        "--smoke-test", action="store_true", help="Run FL protocol smoke test"
+    )
     parser.add_argument(
         "--serve-metrics",
         action="store_true",
@@ -1072,7 +1100,11 @@ def main() -> int:
                 # (keeps the loop portable and avoids spawning processes).
                 print("\n" + "=" * 60)
                 status = query_chain_status(args.rpc, args.aggregator)
-                print(json.dumps(asdict(status), indent=2) if args.json else format_status(status))
+                print(
+                    json.dumps(asdict(status), indent=2)
+                    if args.json
+                    else format_status(status)
+                )
                 time.sleep(args.interval)
         except KeyboardInterrupt:
             print("\nMonitor stopped.")

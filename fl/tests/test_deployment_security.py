@@ -25,6 +25,7 @@ from scripts.check_audit_reveal_s3 import (
 )
 from scripts.deploy_task import validate_production_ceremony
 from scripts.validate_deployment_env import (
+    CALIBRATED_MODEL_FAMILIES,
     audit_reveal_store_findings,
     calibrated_profile_findings,
     threshold_unmask_state_findings,
@@ -265,29 +266,33 @@ def test_protocol_v6_production_state_paths_are_explicit_and_separate():
         "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR": "/var/lib/flchain/threshold-unmask",
         "FLCHAIN_RECEIPT_DIR": "/var/lib/flchain/receipts",
     }
-    assert threshold_unmask_state_findings(
-        worker_env,
-        mode="production",
-        enabled_roles={"worker"},
-    ) == []
+    assert (
+        threshold_unmask_state_findings(
+            worker_env,
+            mode="production",
+            enabled_roles={"worker"},
+        )
+        == []
+    )
 
     aggregator_env = {
         "FLCHAIN_THRESHOLD_UNMASK": "1",
         "FLCHAIN_UNMASK_RELAY_STATE_FILE": (
             "/var/lib/flchain/unmask-relay/relay-state.json"
         ),
-        "AGGREGATOR_STATE_FILE": (
-            "/var/lib/flchain-checkpoints/v2_global_model.json"
-        ),
+        "AGGREGATOR_STATE_FILE": ("/var/lib/flchain-checkpoints/v2_global_model.json"),
         "FLCHAIN_AGGREGATOR_ROUND_STATE_FILE": (
             "/var/lib/flchain-checkpoints/active-rounds/rounds.sqlite3"
         ),
     }
-    assert threshold_unmask_state_findings(
-        aggregator_env,
-        mode="production",
-        enabled_roles={"aggregator"},
-    ) == []
+    assert (
+        threshold_unmask_state_findings(
+            aggregator_env,
+            mode="production",
+            enabled_roles={"aggregator"},
+        )
+        == []
+    )
 
     missing_worker = threshold_unmask_state_findings(
         {"FLCHAIN_THRESHOLD_UNMASK": "1"},
@@ -320,9 +325,12 @@ def test_protocol_v6_production_state_paths_are_explicit_and_separate():
     )
     assert any("must name distinct durable files" in item for item in reused_findings)
 
-    assert threshold_unmask_state_findings(
-        {}, mode="devnet", enabled_roles={"aggregator", "worker"}
-    ) == []
+    assert (
+        threshold_unmask_state_findings(
+            {}, mode="devnet", enabled_roles={"aggregator", "worker"}
+        )
+        == []
+    )
 
 
 def _valid_calibrated_profile_env(tmp_path: Path) -> dict[str, str]:
@@ -455,6 +463,10 @@ def _write_matching_chain_spec(path: Path, env: dict[str, str]) -> None:
 
 def test_calibrated_production_profile_accepts_complete_frozen_runtime(tmp_path):
     assert calibrated_profile_findings(_valid_calibrated_profile_env(tmp_path)) == []
+
+
+def test_default_v2_demo_model_has_a_supported_calibration_profile():
+    assert "demo-v2" in CALIBRATED_MODEL_FAMILIES
 
 
 @pytest.mark.parametrize(

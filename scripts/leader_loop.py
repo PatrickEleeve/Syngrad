@@ -21,7 +21,7 @@ Environment:
   LEADER_INTERVAL_SECONDS          pass interval (default 5)
   LEADER_OPENINGS_GRACE_SECONDS    openings grace window (default 60)
   LEADER_CHECKPOINT_MODEL          checkpoint model family
-                                   (default WORKER_MODEL, then "demo")
+                                   (default WORKER_MODEL, then "demo-v2")
   FLCHAIN_OBJECT_STORE=s3|local    DA store (required in production)
 
 Reuses the operator/verifier loop skeleton: reconnect on websocket death,
@@ -47,15 +47,11 @@ TASK_IDS = [
 INTERVAL = float(os.getenv("LEADER_INTERVAL_SECONDS", "5"))
 OPENINGS_GRACE = float(os.getenv("LEADER_OPENINGS_GRACE_SECONDS", "60"))
 # Per-shard rounds phase 3: one leader instance per (task, shard).
-SHARDS = [
-    int(raw)
-    for raw in os.getenv("LEADER_SHARDS", "0").split(",")
-    if raw.strip()
-]
+SHARDS = [int(raw) for raw in os.getenv("LEADER_SHARDS", "0").split(",") if raw.strip()]
 CHECKPOINT_MODEL = (
     os.getenv("LEADER_CHECKPOINT_MODEL", "").strip()
     or os.getenv("WORKER_MODEL", "").strip()
-    or "demo"
+    or "demo-v2"
 )
 AGGREGATOR_URL = os.getenv("AGGREGATOR_URL", "aggregator:8080")
 DEPLOYMENT_MODE = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()

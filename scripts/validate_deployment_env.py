@@ -93,7 +93,7 @@ PUBLIC_BIND_VARS = {
     "FLCHAIN_GRAFANA_BIND_HOST",
 }
 CALIBRATED_IMAGE_RE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
-CALIBRATED_MODEL_FAMILIES = {"demo", "mnist-cnn"}
+CALIBRATED_MODEL_FAMILIES = {"demo", "demo-v2", "mnist-cnn"}
 MAX_DEPLOYMENT_MANIFEST_BYTES = 16 * 1024 * 1024
 CALIBRATED_THREAD_VARS = (
     "OMP_NUM_THREADS",
@@ -138,8 +138,7 @@ def threshold_unmask_state_findings(
     findings: list[str] = []
     if env.get("FLCHAIN_THRESHOLD_UNMASK", "").strip() != "1":
         findings.append(
-            "production aggregator/worker roles require "
-            "FLCHAIN_THRESHOLD_UNMASK=1"
+            "production aggregator/worker roles require FLCHAIN_THRESHOLD_UNMASK=1"
         )
 
     def require_absolute_private_path(key: str, *, directory: bool) -> str:
@@ -233,9 +232,7 @@ def calibrated_profile_findings(
 
     manifest_value = env.get("FLCHAIN_CALIBRATION_MANIFEST", "").strip()
     if not manifest_value:
-        findings.append(
-            "calibrated production requires FLCHAIN_CALIBRATION_MANIFEST"
-        )
+        findings.append("calibrated production requires FLCHAIN_CALIBRATION_MANIFEST")
     else:
         manifest_path = Path(manifest_value)
         if not manifest_path.is_absolute():
@@ -263,7 +260,13 @@ def calibrated_profile_findings(
                     findings.append(
                         "calibration manifest must use canonical JSON serialization"
                     )
-            except (OSError, TypeError, ValueError, RecursionError, OverflowError) as exc:
+            except (
+                OSError,
+                TypeError,
+                ValueError,
+                RecursionError,
+                OverflowError,
+            ) as exc:
                 findings.append(
                     f"calibration manifest is not finite canonical JSON: {exc}"
                 )
@@ -304,7 +307,9 @@ def calibrated_profile_findings(
 
             runtime_profile = manifest.get("runtime_profile")
             if not isinstance(runtime_profile, dict):
-                findings.append("calibration manifest runtime_profile must be an object")
+                findings.append(
+                    "calibration manifest runtime_profile must be an object"
+                )
             else:
                 try:
                     validate_runtime_profile(runtime_profile)
@@ -492,8 +497,7 @@ def calibrated_profile_findings(
             if enabled
         ]
         if any(
-            manifest_runtime_profile.get("model") != model
-            for model in active_models
+            manifest_runtime_profile.get("model") != model for model in active_models
         ):
             findings.append(
                 "WORKER_MODEL/VERIFIER_EVAL_MODEL must equal the calibration "
@@ -542,9 +546,7 @@ def calibrated_profile_findings(
                 "MAX_GRADIENT_NORM must equal the calibration manifest runtime "
                 "profile max_grad_norm"
             )
-        numeric_environment = {
-            key: env[key] for key in NUMERIC_ENV_KEYS if key in env
-        }
+        numeric_environment = {key: env[key] for key in NUMERIC_ENV_KEYS if key in env}
         if manifest_runtime_profile.get("numeric_environment") != numeric_environment:
             findings.append(
                 "numerical environment must exactly match the calibration manifest "
@@ -566,14 +568,18 @@ def calibrated_profile_findings(
         "FLCHAIN_DEV_ALLOW_LOCAL_EPSILON",
     ):
         if env.get(key, "").strip():
-            findings.append(f"calibrated production forbids local epsilon override {key}")
+            findings.append(
+                f"calibrated production forbids local epsilon override {key}"
+            )
 
     return findings
 
 
 def load_env(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
-    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_no, raw_line in enumerate(
+        path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -634,9 +640,7 @@ def audit_reveal_store_findings(
     local_selected = backend == "local" or (not backend and bool(local_directory))
 
     if backend and backend not in {"local", "s3"}:
-        findings.append(
-            "FLCHAIN_AUDIT_REVEAL_STORE must be exactly local or s3"
-        )
+        findings.append("FLCHAIN_AUDIT_REVEAL_STORE must be exactly local or s3")
 
     if local_selected:
         if env.get("FLCHAIN_SINGLE_HOST_REHEARSAL") != "1":
@@ -645,8 +649,7 @@ def audit_reveal_store_findings(
             )
         if not local_directory:
             findings.append(
-                "FLCHAIN_AUDIT_REVEAL_STORE=local requires "
-                "FLCHAIN_DP_AUDIT_REVEAL_DIR"
+                "FLCHAIN_AUDIT_REVEAL_STORE=local requires FLCHAIN_DP_AUDIT_REVEAL_DIR"
             )
 
     production_reveal_roles = bool(
@@ -664,8 +667,7 @@ def audit_reveal_store_findings(
         return findings
     if env.get("FLCHAIN_SINGLE_HOST_REHEARSAL") == "1":
         findings.append(
-            "production S3 audit reveals must not set "
-            "FLCHAIN_SINGLE_HOST_REHEARSAL=1"
+            "production S3 audit reveals must not set FLCHAIN_SINGLE_HOST_REHEARSAL=1"
         )
 
     for key in AUDIT_REVEAL_S3_REQUIRED:
@@ -679,9 +681,7 @@ def audit_reveal_store_findings(
             "S3 bucket name"
         )
 
-    owner = env.get(
-        "FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER", ""
-    ).strip()
+    owner = env.get("FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER", "").strip()
     if owner and not AWS_ACCOUNT_ID_RE.fullmatch(owner):
         findings.append(
             "FLCHAIN_AUDIT_REVEAL_S3_EXPECTED_BUCKET_OWNER must be a 12-digit "
@@ -690,16 +690,13 @@ def audit_reveal_store_findings(
 
     region = env.get("FLCHAIN_AUDIT_REVEAL_S3_REGION", "").strip()
     if region and not AWS_REGION_RE.fullmatch(region):
-        findings.append(
-            "FLCHAIN_AUDIT_REVEAL_S3_REGION must be an explicit AWS region"
-        )
+        findings.append("FLCHAIN_AUDIT_REVEAL_S3_REGION must be an explicit AWS region")
 
     kms_key_id = env.get("FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID", "").strip()
     kms_match = KMS_KEY_ARN_RE.fullmatch(kms_key_id) if kms_key_id else None
     if kms_key_id and kms_match is None:
         findings.append(
-            "FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID must be a customer-managed "
-            "KMS key ARN"
+            "FLCHAIN_AUDIT_REVEAL_S3_KMS_KEY_ID must be a customer-managed KMS key ARN"
         )
     elif kms_match is not None:
         if owner and kms_match.group("account") != owner:
@@ -708,13 +705,10 @@ def audit_reveal_store_findings(
             )
         if region and kms_match.group("region") != region:
             findings.append(
-                "audit reveal KMS key region must equal "
-                "FLCHAIN_AUDIT_REVEAL_S3_REGION"
+                "audit reveal KMS key region must equal FLCHAIN_AUDIT_REVEAL_S3_REGION"
             )
 
-    raw_retention = env.get(
-        "FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS", ""
-    ).strip()
+    raw_retention = env.get("FLCHAIN_AUDIT_REVEAL_S3_MIN_RETENTION_DAYS", "").strip()
     if raw_retention:
         try:
             retention_days = int(raw_retention)
@@ -730,9 +724,9 @@ def audit_reveal_store_findings(
                 "integer in 1..3650"
             )
 
-    prefix = env.get(
-        "FLCHAIN_AUDIT_REVEAL_S3_PREFIX", "audit-reveals"
-    ).strip().strip("/")
+    prefix = (
+        env.get("FLCHAIN_AUDIT_REVEAL_S3_PREFIX", "audit-reveals").strip().strip("/")
+    )
     if (
         not prefix
         or not AUDIT_REVEAL_PREFIX_RE.fullmatch(prefix)
@@ -754,9 +748,7 @@ def audit_reveal_store_findings(
                 "FLCHAIN_AUDIT_REVEAL_S3_ENDPOINT must be an HTTPS origin "
                 "without credentials, query or fragment"
             )
-        ca_bundle = env.get(
-            "FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE", ""
-        ).strip()
+        ca_bundle = env.get("FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE", "").strip()
         if not ca_bundle:
             findings.append(
                 "a custom audit reveal S3 endpoint requires "
@@ -769,9 +761,7 @@ def audit_reveal_store_findings(
                     "FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE must be an absolute path"
                 )
             elif not ca_path.is_file():
-                findings.append(
-                    "FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE file does not exist"
-                )
+                findings.append("FLCHAIN_AUDIT_REVEAL_S3_CA_BUNDLE file does not exist")
         findings.append(
             "production validation does not certify custom S3-compatible "
             "endpoint conditional-write/current-version policy semantics; "
@@ -786,12 +776,10 @@ def audit_reveal_store_findings(
             "FLCHAIN_AUDIT_REVEAL_REQUIRE_AUTH=1 when explicitly configured"
         )
 
-    configured_genesis = env.get(
-        "FLCHAIN_AUDIT_REVEAL_GENESIS_HASH", ""
-    ).strip().removeprefix("0x")
-    if configured_genesis and not re.fullmatch(
-        r"[0-9a-fA-F]{64}", configured_genesis
-    ):
+    configured_genesis = (
+        env.get("FLCHAIN_AUDIT_REVEAL_GENESIS_HASH", "").strip().removeprefix("0x")
+    )
+    if configured_genesis and not re.fullmatch(r"[0-9a-fA-F]{64}", configured_genesis):
         findings.append(
             "FLCHAIN_AUDIT_REVEAL_GENESIS_HASH must be 32-byte hex when set"
         )
@@ -800,7 +788,9 @@ def audit_reveal_store_findings(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate FLChain deployment env files")
+    parser = argparse.ArgumentParser(
+        description="Validate FLChain deployment env files"
+    )
     parser.add_argument("env_file", type=Path)
     parser.add_argument(
         "--mode",
@@ -842,9 +832,7 @@ def main() -> int:
         findings.append("DEBIAN_SECURITY_MIRROR must use HTTPS")
 
     if mode != "production":
-        findings.extend(
-            audit_reveal_store_findings(env, mode=mode, enabled_roles=None)
-        )
+        findings.extend(audit_reveal_store_findings(env, mode=mode, enabled_roles=None))
 
     if mode == "production":
         profiles_declared = "COMPOSE_PROFILES" in env
@@ -877,7 +865,9 @@ def main() -> int:
         node_args = set(env.get("FLCHAIN_NODE_EXTRA_ARGS", "").split())
         bad_flags = sorted(node_args & DEV_NODE_FLAGS)
         if bad_flags:
-            findings.append(f"production mode rejects local node flags: {', '.join(bad_flags)}")
+            findings.append(
+                f"production mode rejects local node flags: {', '.join(bad_flags)}"
+            )
         if env.get("FLCHAIN_CHAIN_SPEC", "").strip() != "/spec/chain-raw.json":
             findings.append(
                 "production mode requires "
@@ -906,9 +896,7 @@ def main() -> int:
             findings.append("production mode requires USE_RUST_VSS=1")
         worker_state_keys = []
         if "worker" in enabled_roles:
-            worker_state_keys.extend(
-                ("FLCHAIN_DP_STATE_FILE", "FLCHAIN_VRF_SEED_FILE")
-            )
+            worker_state_keys.extend(("FLCHAIN_DP_STATE_FILE", "FLCHAIN_VRF_SEED_FILE"))
         if "operator" in enabled_roles:
             worker_state_keys.append("OPERATOR_AUDIT_CLEANUP_STATE")
         for key in worker_state_keys:
@@ -972,26 +960,22 @@ def main() -> int:
         require_absolute_host_file("FLCHAIN_NODE_KEY_HOST_PATH")
         findings.extend(production_chain_spec_findings(env))
 
-        if "worker" in enabled_roles and not env.get(
-            "CHAIN_SIGNER_URI", ""
-        ).strip():
+        if "worker" in enabled_roles and not env.get("CHAIN_SIGNER_URI", "").strip():
             findings.append("production worker role requires CHAIN_SIGNER_URI")
         if "worker" in enabled_roles and not env.get("AGGREGATOR_URL", "").strip():
             findings.append("production worker role requires AGGREGATOR_URL")
-        if "verifier" in enabled_roles and not env.get(
-            "VERIFIER_SIGNER_URI", ""
-        ).strip():
-            findings.append(
-                "production verifier role requires VERIFIER_SIGNER_URI"
-            )
+        if (
+            "verifier" in enabled_roles
+            and not env.get("VERIFIER_SIGNER_URI", "").strip()
+        ):
+            findings.append("production verifier role requires VERIFIER_SIGNER_URI")
         if enabled_roles & {"worker", "leader"}:
             require_absolute_host_file("FLCHAIN_AGGREGATOR_CA_CERT_HOST_PATH")
-        if "leader" in enabled_roles and not env.get(
-            "AGGREGATOR_SIGNER_URI", ""
-        ).strip():
-            findings.append(
-                "production leader role requires AGGREGATOR_SIGNER_URI"
-            )
+        if (
+            "leader" in enabled_roles
+            and not env.get("AGGREGATOR_SIGNER_URI", "").strip()
+        ):
+            findings.append("production leader role requires AGGREGATOR_SIGNER_URI")
         if "leader" in enabled_roles:
             object_store = env.get("FLCHAIN_OBJECT_STORE", "").strip().lower()
             if object_store != "s3":
@@ -1009,9 +993,10 @@ def main() -> int:
                 "production verifier requires independent VERIFIER_DA_URL or "
                 "VERIFIER_DA_DIR"
             )
-        if "operator" in enabled_roles and not env.get(
-            "OPERATOR_SIGNER_URI", ""
-        ).strip():
+        if (
+            "operator" in enabled_roles
+            and not env.get("OPERATOR_SIGNER_URI", "").strip()
+        ):
             findings.append("production operator role requires OPERATOR_SIGNER_URI")
         if "aggregator" in enabled_roles:
             if not env.get("AGGREGATOR_SIGNER_URI", "").strip():
@@ -1024,15 +1009,17 @@ def main() -> int:
                 "FLCHAIN_PARAMS_HOST_PATH",
             ):
                 require_absolute_host_file(key)
-        findings.extend(
-            calibrated_profile_findings(env, base_dir=args.env_file.parent)
-        )
+        findings.extend(calibrated_profile_findings(env, base_dir=args.env_file.parent))
         if env.get("FLCHAIN_ALLOW_PUBLIC_BIND") != "1":
             for key in sorted(PUBLIC_BIND_VARS):
                 if env.get(key) in {"0.0.0.0", "::"}:
-                    findings.append(f"production mode rejects public bind {key}={env[key]}")
+                    findings.append(
+                        f"production mode rejects public bind {key}={env[key]}"
+                    )
         if env.get("FLCHAIN_GRAFANA_ADMIN_PASSWORD"):
-            findings.append("do not store FLCHAIN_GRAFANA_ADMIN_PASSWORD in a tracked production env file")
+            findings.append(
+                "do not store FLCHAIN_GRAFANA_ADMIN_PASSWORD in a tracked production env file"
+            )
         transcript_path = env.get("RSA_SETUP_TRANSCRIPT_PATH") or env.get(
             "FLCHAIN_RSA_SETUP_TRANSCRIPT_PATH"
         )
@@ -1044,7 +1031,9 @@ def main() -> int:
                 if not transcript_file.is_absolute():
                     transcript_file = args.env_file.parent / transcript_file
                 ceremony = validate_transcript(transcript_file)
-                expected_params_id = env.get("RSA_PARAMS_ID", "").lower().removeprefix("0x")
+                expected_params_id = (
+                    env.get("RSA_PARAMS_ID", "").lower().removeprefix("0x")
+                )
                 if expected_params_id and expected_params_id != ceremony.params_id:
                     findings.append("RSA_PARAMS_ID does not match the setup transcript")
             except (ValueError, OSError) as exc:

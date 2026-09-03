@@ -7,12 +7,35 @@ import os
 import stat
 import tempfile
 from dataclasses import dataclass
+from numbers import Real
 
 # Width of the genuine random DP noise seed committed on-chain.
 DP_SEED_BYTES = 32
 
 #: Domain-separation label for the M7 chain-mixed DP noise seed derivation.
 DP_SEED_DOMAIN = b"flchain-dp-seed-v1"
+
+
+def _positive_finite(value: float, name: str) -> float:
+    """Return ``value`` as a float, rejecting unsafe numeric policies."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a positive finite value")
+    try:
+        normalized = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive finite value") from exc
+    if not math.isfinite(normalized) or normalized <= 0.0:
+        raise ValueError(f"{name} must be a positive finite value")
+    return normalized
+
+
+def _nonnegative_integer(value: int, name: str) -> int:
+    """Accept real integer values without silently truncating floats/bools."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a non-negative integer")
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
 
 
 def derive_dp_noise_seed(
@@ -34,21 +57,34 @@ def derive_dp_noise_seed(
                         ‖ epoch    (4B BE)
                         ‖ shard    (2B BE) )
 
-    The immutable key is registered before the future beacon block exists;
-    auditors verify the VRF proof and exact canonical beacon. Only a selected
-    audit reveals the derived seed.
+    This pure derivation validates widths, not entropy provenance. The
+    production worker supplies a registered-key VRF output and auditors verify
+    that proof plus the exact canonical beacon before accepting a reveal.
     """
-    if len(local_entropy) != 32:
+    if not isinstance(local_entropy, (bytes, bytearray)) or len(local_entropy) != 32:
         raise ValueError("local_entropy must be exactly 32 bytes")
-    if len(chain_beacon) != 32 or not any(chain_beacon):
+    if (
+        not isinstance(chain_beacon, (bytes, bytearray))
+        or len(chain_beacon) != 32
+        or not any(chain_beacon)
+    ):
         raise ValueError("chain_beacon must be a non-zero 32-byte hash")
+    task_id = _nonnegative_integer(task_id, "task_id")
+    epoch = _nonnegative_integer(epoch, "epoch")
+    shard_index = _nonnegative_integer(shard_index, "shard_index")
+    if task_id > (1 << 64) - 1:
+        raise ValueError("task_id must fit uint64")
+    if epoch > (1 << 32) - 1:
+        raise ValueError("epoch must fit uint32")
+    if shard_index > (1 << 16) - 1:
+        raise ValueError("shard_index must fit uint16")
     hasher = hashlib.sha256()
     hasher.update(DP_SEED_DOMAIN)
     hasher.update(bytes(local_entropy))
     hasher.update(bytes(chain_beacon))
-    hasher.update(int(task_id).to_bytes(8, "big"))
-    hasher.update(int(epoch).to_bytes(4, "big"))
-    hasher.update(int(shard_index).to_bytes(2, "big"))
+    hasher.update(task_id.to_bytes(8, "big"))
+    hasher.update(epoch.to_bytes(4, "big"))
+    hasher.update(shard_index.to_bytes(2, "big"))
     return hasher.digest()
 
 
@@ -58,12 +94,31 @@ def gaussian_from_seed(seed: bytes, mean: float, std: float) -> float:
     Uses a SHA-256 counter stream to produce two uniforms + the Box-Muller
     transform. Because it is a pure function of ``(seed, mean, std)``, an
     auditor who learns the committed seed (and the public sigma / clip bound)
-    can reproduce the exact DP noise during audit re-execution — which the old
-    `%.6f`-rounded, independently-drawn noise made impossible.
+    can reproduce the exact scalar noise during an attestation consistency
+    check — which the old `%.6f`-rounded, independently-drawn noise made
+    impossible. Reproducing this scalar does not prove how private training ran.
     """
 
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != DP_SEED_BYTES:
+        raise ValueError(f"seed must be exactly {DP_SEED_BYTES} bytes")
+    if isinstance(mean, bool) or not isinstance(mean, Real):
+        raise ValueError("mean must be finite")
+    if isinstance(std, bool) or not isinstance(std, Real):
+        raise ValueError("std must be a finite non-negative value")
+
+    try:
+        normalized_mean = float(mean)
+        normalized_std = float(std)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("mean and std must fit finite floating-point values") from exc
+    if not math.isfinite(normalized_mean):
+        raise ValueError("mean must be finite")
+    if not math.isfinite(normalized_std) or normalized_std < 0.0:
+        raise ValueError("std must be a finite non-negative value")
+    normalized_seed = bytes(seed)
+
     def _uniform(counter: int) -> float:
-        block = hashlib.sha256(seed + counter.to_bytes(8, "big")).digest()
+        block = hashlib.sha256(normalized_seed + counter.to_bytes(8, "big")).digest()
         # 53-bit mantissa from the first 8 bytes -> uniform in (0, 1).
         val = (int.from_bytes(block[:8], "big") >> 11) / (1 << 53)
         return val or 1e-308
@@ -71,7 +126,10 @@ def gaussian_from_seed(seed: bytes, mean: float, std: float) -> float:
     u1 = _uniform(0)
     u2 = _uniform(1)
     z = math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
-    return mean + std * z
+    result = normalized_mean + normalized_std * z
+    if not math.isfinite(result):
+        raise ValueError("Gaussian sample is outside the supported numeric range")
+    return result
 
 
 @dataclass(slots=True)
@@ -79,8 +137,17 @@ class DifferentialPrivacy:
     max_gradient_norm: float
     sigma: float
 
+    def __post_init__(self) -> None:
+        self.max_gradient_norm = _positive_finite(
+            self.max_gradient_norm, "max_gradient_norm"
+        )
+        self.sigma = _positive_finite(self.sigma, "sigma")
+
     def noise_std(self) -> float:
-        return self.sigma * max(self.max_gradient_norm, 1e-9)
+        std = self.sigma * self.max_gradient_norm
+        if not math.isfinite(std):
+            raise ValueError("DP noise standard deviation is not finite")
+        return std
 
     def privatize_norm(
         self, gradient_norm: float, *, seed: bytes | None = None
@@ -93,23 +160,35 @@ class DifferentialPrivacy:
         actually reproducible at audit time (unlike the previous low-entropy
         ``H(nonce:clipped:sigma:noise)`` seed derived *from* the noise).
 
-        ``seed`` is REQUIRED and MUST be the M7 chain-mixed seed from
-        :func:`derive_dp_noise_seed` — a SHA-256 mix of the registered-key VRF
-        output and the delayed finalized chain beacon. The legacy
-        ``seed=None`` fresh-random path was removed (HIGH-1): it let a caller
-        inject a self-chosen seed and thereby pick the noise independently of
-        the beacon/VRF binding the commitment is later judged against.
+        ``seed`` is required. :class:`~flchain_fl.worker.FLWorker` supplies the
+        M7 chain-mixed seed from :func:`derive_dp_noise_seed`; this low-level
+        method can validate only its width, not provenance. The legacy
+        ``seed=None`` fresh-random path was removed so callers cannot
+        accidentally bypass an explicit seed policy.
         """
-        clipped = max(0.0, min(gradient_norm, self.max_gradient_norm))
+        if isinstance(gradient_norm, bool) or not isinstance(gradient_norm, Real):
+            raise ValueError("gradient_norm must be finite")
+        try:
+            normalized_norm = float(gradient_norm)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError("gradient_norm must be finite") from exc
+        if not math.isfinite(normalized_norm):
+            raise ValueError("gradient_norm must be finite")
+        if normalized_norm < 0.0:
+            raise ValueError("gradient_norm must be non-negative")
+        clipped = min(normalized_norm, self.max_gradient_norm)
         if seed is None:
             raise ValueError(
                 "privatize_norm requires the M7 chain-derived DP noise seed; "
                 "call derive_dp_noise_seed(...) and pass the result"
             )
-        if len(seed) != DP_SEED_BYTES:
+        if not isinstance(seed, (bytes, bytearray)) or len(seed) != DP_SEED_BYTES:
             raise ValueError(f"seed must be exactly {DP_SEED_BYTES} bytes")
+        seed = bytes(seed)
         noise = gaussian_from_seed(seed, 0.0, self.noise_std())
         privatized = max(0.0, clipped + noise)
+        if not math.isfinite(privatized):
+            raise ValueError("privatized gradient norm is not finite")
         return privatized, seed
 
 
@@ -122,29 +201,74 @@ def reproduce_privatized_norm(
 ) -> float:
     """Recompute the privatized norm an honest worker would have produced.
 
-    Pure function of the committed DP seed plus public parameters, so an auditor
-    that re-derives ``clipped_norm`` (by re-executing the worker's clipped
-    gradient statistic) can reproduce the exact noised value and compare it to
-    the worker's submission. This is the gradient-statistic half of the DP audit
-    re-execution (see ``dp_audit.audit_dp_attestation``).
+    Pure function of the committed DP seed plus public parameters. A comparison
+    against the worker submission is sound only when an independent source
+    supplies the same full-round ``clipped_norm`` statistic. Current sampled
+    PoTT does not reconstruct that statistic; see ``dp_audit``.
     """
-    std = dp_sigma * max(max_gradient_norm, 1e-9)
+    if isinstance(clipped_norm, bool) or not isinstance(clipped_norm, Real):
+        raise ValueError("clipped_norm must be finite")
+    try:
+        normalized_clipped_norm = float(clipped_norm)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("clipped_norm must be finite") from exc
+    if not math.isfinite(normalized_clipped_norm):
+        raise ValueError("clipped_norm must be finite")
+    sigma = _positive_finite(dp_sigma, "dp_sigma")
+    clip_bound = _positive_finite(max_gradient_norm, "max_gradient_norm")
+    if normalized_clipped_norm < 0.0 or normalized_clipped_norm > clip_bound:
+        raise ValueError("clipped_norm must be within [0, max_gradient_norm]")
+    std = sigma * clip_bound
+    if not math.isfinite(std):
+        raise ValueError("DP noise standard deviation is not finite")
     noise = gaussian_from_seed(dp_noise_seed, 0.0, std)
-    return max(0.0, clipped_norm + noise)
+    result = max(0.0, normalized_clipped_norm + noise)
+    if not math.isfinite(result):
+        raise ValueError("reproduced privatized norm is not finite")
+    return result
 
 
 @dataclass(slots=True)
 class DPConfig:
     """DP-SGD configuration for Opacus-backed per-sample gradient privacy."""
 
-    max_grad_norm: float = 1.0        # per-sample clipping bound C
-    noise_multiplier: float = 1.1     # sigma (fallback when target_epsilon is None)
+    max_grad_norm: float = 1.0  # per-sample clipping bound C
+    noise_multiplier: float = 1.1  # sigma (fallback when target_epsilon is None)
     target_epsilon: float | None = 8.0
     target_delta: float = 1e-5
-    accountant_type: str = "rdp"      # RDP gives tighter bounds than basic composition
+    accountant_type: str = "rdp"  # RDP gives tighter bounds than basic composition
+
+    def __post_init__(self) -> None:
+        self.max_grad_norm = _positive_finite(self.max_grad_norm, "max_grad_norm")
+        self.noise_multiplier = _positive_finite(
+            self.noise_multiplier, "noise_multiplier"
+        )
+        if self.target_epsilon is not None:
+            self.target_epsilon = _positive_finite(
+                self.target_epsilon, "target_epsilon"
+            )
+        if isinstance(self.target_delta, bool) or not isinstance(
+            self.target_delta, Real
+        ):
+            raise ValueError("target_delta must be a finite value between 0 and 1")
+        try:
+            self.target_delta = float(self.target_delta)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "target_delta must be a finite value between 0 and 1"
+            ) from exc
+        if not math.isfinite(self.target_delta) or not 0.0 < self.target_delta < 1.0:
+            raise ValueError("target_delta must be a finite value between 0 and 1")
+        if not isinstance(self.accountant_type, str):
+            raise ValueError("accountant_type must be one of: rdp, gdp, prv")
+        self.accountant_type = self.accountant_type.strip().lower()
+        if self.accountant_type not in {"rdp", "gdp", "prv"}:
+            raise ValueError("accountant_type must be one of: rdp, gdp, prv")
 
 
-def attach_dp_to_model(model, optimizer, data_loader, config: DPConfig, *, epochs: int = 1):
+def attach_dp_to_model(
+    model, optimizer, data_loader, config: DPConfig, *, epochs: int = 1
+):
     """Wrap a PyTorch ``model``/``optimizer``/``data_loader`` with Opacus DP-SGD.
 
     This is the real per-sample-clipping DP-SGD training path (distinct from the
@@ -155,6 +279,9 @@ def attach_dp_to_model(model, optimizer, data_loader, config: DPConfig, *, epoch
     Returns ``(model, optimizer, data_loader, privacy_engine)``. Use
     ``privacy_engine.get_epsilon(delta)`` to read the spent budget.
     """
+    if isinstance(epochs, bool) or not isinstance(epochs, int) or epochs <= 0:
+        raise ValueError("epochs must be a positive integer")
+
     from opacus import PrivacyEngine  # lazy: heavy optional dependency
 
     privacy_engine = PrivacyEngine(accountant=config.accountant_type)
@@ -187,14 +314,15 @@ def attach_dp_to_model(model, optimizer, data_loader, config: DPConfig, *, epoch
 # grid keeps the (epsilon, delta) conversion close to the optimum while
 # guaranteeing the bound stays an over-estimate of the true privacy loss.
 DEFAULT_ALPHAS: tuple[float, ...] = tuple(float(a) for a in range(2, 65))
+MAX_SUPPORTED_ALPHA = 512.0
 
 
 class AuditDisclosureLedger:
     """Counts raw training records disclosed under audit (S7 tier T1).
 
     **This is deliberately NOT part of the RDP accounting, and the two must
-    never be summed.** The DP-SGD noise on a published gradient is a
-    Gaussian mechanism and composes as one. An audit reveal is a *full
+    never be summed.** When a deployment actually runs the optional DP-SGD
+    mechanism, its Gaussian releases compose through RDP. An audit reveal is a *full
     disclosure of a subsample*: the committee sees the records themselves,
     in the clear, with Merkle paths proving they are the committed ones.
     There is no sigma to charge. Folding a count into an epsilon would
@@ -227,9 +355,7 @@ class AuditDisclosureLedger:
 
     def record_disclosure(self, records: int) -> None:
         """Charge one audit reveal of ``records`` raw training records."""
-        count = int(records)
-        if count < 0:
-            raise ValueError("disclosed record count must be non-negative")
+        count = _nonnegative_integer(records, "disclosed record count")
         self._records += count
         self._audits += 1
 
@@ -244,10 +370,16 @@ class AuditDisclosureLedger:
         within a live process. As with epsilon, a fresh process cannot
         detect host-level rollback — the on-chain audit record is the
         rollback-resistant authority."""
-        if not state:
+        if state is None:
             return
-        self._records = max(self._records, int(state.get("disclosed_records", 0)))
-        self._audits = max(self._audits, int(state.get("audits", 0)))
+        if not isinstance(state, dict):
+            raise ValueError("audit disclosure state must be an object")
+        records = _nonnegative_integer(
+            state.get("disclosed_records", 0), "disclosed record count"
+        )
+        audits = _nonnegative_integer(state.get("audits", 0), "audit count")
+        self._records = max(self._records, records)
+        self._audits = max(self._audits, audits)
 
 
 class RDPAccountant:
@@ -276,8 +408,10 @@ class RDPAccountant:
     upper bound on Opacus's).
     """
 
-    def __init__(self, alphas: tuple[float, ...] | list[float] = DEFAULT_ALPHAS) -> None:
-        self.alphas: tuple[float, ...] = tuple(alphas)
+    def __init__(
+        self, alphas: tuple[float, ...] | list[float] = DEFAULT_ALPHAS
+    ) -> None:
+        self.alphas = self._validate_alphas(alphas)
         # Cumulative RDP epsilon at each alpha order.
         self._rdp_epsilons: list[float] = [0.0] * len(self.alphas)
         self._steps: int = 0
@@ -285,6 +419,41 @@ class RDPAccountant:
         # shares this object's persistence so the two numbers cannot drift
         # apart across restarts, and nothing else.
         self.audit_disclosure = AuditDisclosureLedger()
+
+    @staticmethod
+    def _validate_alphas(
+        alphas: tuple[float, ...] | list[float],
+    ) -> tuple[float, ...]:
+        if not isinstance(alphas, (tuple, list)):
+            raise ValueError("alphas must be a non-empty ordered list")
+        if any(
+            isinstance(alpha, bool) or not isinstance(alpha, (int, float))
+            for alpha in alphas
+        ):
+            raise ValueError("alphas must contain only real numeric values")
+        try:
+            normalized = tuple(float(alpha) for alpha in alphas)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "alphas must contain finite floating-point values"
+            ) from exc
+        if not normalized:
+            raise ValueError("alphas must not be empty")
+        if any(
+            not math.isfinite(alpha) or alpha <= 1.0 or alpha > MAX_SUPPORTED_ALPHA
+            for alpha in normalized
+        ):
+            raise ValueError(
+                "alphas must contain only finite values in "
+                f"(1, {MAX_SUPPORTED_ALPHA:g}]"
+            )
+        if any(left >= right for left, right in zip(normalized, normalized[1:])):
+            raise ValueError("alphas must be strictly increasing without duplicates")
+        return normalized
+
+    @staticmethod
+    def _validate_sigma(sigma: float) -> float:
+        return _positive_finite(sigma, "sigma")
 
     @property
     def steps(self) -> int:
@@ -307,12 +476,22 @@ class RDPAccountant:
         For the Gaussian mechanism with noise multiplier *sigma*:
             epsilon(alpha) = alpha / (2 * sigma^2)
         """
-        if sigma <= 0.0:
-            return float("inf")
-        return alpha / (2.0 * sigma * sigma)
+        if not math.isfinite(alpha) or not 1.0 < alpha <= MAX_SUPPORTED_ALPHA:
+            raise ValueError(
+                f"alpha must be a finite value in (1, {MAX_SUPPORTED_ALPHA:g}]"
+            )
+        sigma = RDPAccountant._validate_sigma(sigma)
+        result = (alpha / 2.0) / sigma / sigma
+        if not math.isfinite(result):
+            raise ValueError(
+                "Gaussian RDP spend is outside the supported numeric range"
+            )
+        return result
 
     @staticmethod
-    def _subsampled_gaussian_rdp(alpha: float, sigma: float, sampling_rate: float) -> float:
+    def _subsampled_gaussian_rdp(
+        alpha: float, sigma: float, sampling_rate: float
+    ) -> float:
         """Per-step RDP epsilon for the subsampled Gaussian mechanism.
 
         Implements the full integer-order binomial upper bound of Mironov et al.
@@ -330,8 +509,11 @@ class RDPAccountant:
         collapses to the exact Gaussian RDP ``alpha / (2 sigma^2)``, so the
         ``q ~ 1`` boundary is handled correctly without a special case.
         """
-        if sigma <= 0.0:
-            return float("inf")
+        if not math.isfinite(alpha) or not 1.0 < alpha <= MAX_SUPPORTED_ALPHA:
+            raise ValueError(
+                f"alpha must be a finite value in (1, {MAX_SUPPORTED_ALPHA:g}]"
+            )
+        sigma = RDPAccountant._validate_sigma(sigma)
         q = sampling_rate
         if q <= 0.0:
             return 0.0
@@ -348,13 +530,13 @@ class RDPAccountant:
         log_q = math.log(q)
         log_1mq = math.log1p(-q)
         two_sigma_sq = 2.0 * sigma * sigma
+        if two_sigma_sq == 0.0:
+            raise ValueError("sigma is below the supported numeric range")
 
         log_terms: list[float] = []
         for k in range(a_int + 1):
             log_binom = (
-                math.lgamma(a_int + 1)
-                - math.lgamma(k + 1)
-                - math.lgamma(a_int - k + 1)
+                math.lgamma(a_int + 1) - math.lgamma(k + 1) - math.lgamma(a_int - k + 1)
             )
             log_term = (
                 log_binom
@@ -365,7 +547,12 @@ class RDPAccountant:
             log_terms.append(log_term)
 
         log_a = RDPAccountant._log_sum_exp(log_terms)
-        return log_a / (a_int - 1.0)
+        result = log_a / (a_int - 1.0)
+        if not math.isfinite(result):
+            raise ValueError(
+                "subsampled Gaussian RDP spend is outside the supported numeric range"
+            )
+        return result
 
     @staticmethod
     def _log_sum_exp(values: list[float]) -> float:
@@ -382,7 +569,10 @@ class RDPAccountant:
         return m + math.log(total)
 
     def record_step(self, sigma: float, sampling_rate: float = 1.0) -> None:
-        """Record one DP-SGD step and accumulate RDP epsilon.
+        """Record one declared Gaussian step and accumulate projected RDP.
+
+        The accountant is mathematical bookkeeping; calling it does not attest
+        that the corresponding DP-SGD mechanism actually executed.
 
         Parameters
         ----------
@@ -401,19 +591,28 @@ class RDPAccountant:
         sigma: float,
         sampling_rate: float = 1.0,
     ) -> None:
-        """Record ``steps`` identical DP-SGD mechanisms in one update."""
-        steps = int(steps)
-        if steps < 0:
-            raise ValueError("steps must be non-negative")
+        """Record ``steps`` identical declared Gaussian mechanisms."""
+        steps = _nonnegative_integer(steps, "steps")
+        sigma = self._validate_sigma(sigma)
         if steps == 0:
             return
         sampling_rate = self._normalize_sampling_rate(sampling_rate)
-        for i, alpha in enumerate(self.alphas):
+        updated: list[float] = []
+        for current, alpha in zip(self._rdp_epsilons, self.alphas):
             if sampling_rate >= 1.0:
                 step_eps = self._gaussian_rdp(alpha, sigma)
             else:
                 step_eps = self._subsampled_gaussian_rdp(alpha, sigma, sampling_rate)
-            self._rdp_epsilons[i] += steps * step_eps
+            increment = steps * step_eps
+            candidate = current + increment
+            if (
+                not math.isfinite(increment)
+                or increment < 0.0
+                or not math.isfinite(candidate)
+            ):
+                raise ValueError("RDP update is outside the supported numeric range")
+            updated.append(candidate)
+        self._rdp_epsilons = updated
         self._steps += steps
 
     def projected_epsilon(
@@ -425,7 +624,9 @@ class RDPAccountant:
         sampling_rate: float = 1.0,
     ) -> float:
         """Return epsilon after hypothetically adding more Gaussian steps."""
-        if additional_steps <= 0:
+        additional_steps = _nonnegative_integer(additional_steps, "additional_steps")
+        sigma = self._validate_sigma(sigma)
+        if additional_steps == 0:
             return self.get_epsilon(delta)
         sampling_rate = self._normalize_sampling_rate(sampling_rate)
         best_epsilon = float("inf")
@@ -450,9 +651,15 @@ class RDPAccountant:
     @staticmethod
     def _normalize_sampling_rate(sampling_rate: float) -> float:
         """Clamp valid rates and charge invalid values as full sampling."""
-        if not math.isfinite(sampling_rate) or sampling_rate < 0.0:
+        if isinstance(sampling_rate, bool) or not isinstance(sampling_rate, Real):
+            raise ValueError("sampling_rate must be a real numeric value")
+        try:
+            normalized = float(sampling_rate)
+        except (OverflowError, TypeError, ValueError):
             return 1.0
-        return min(sampling_rate, 1.0)
+        if not math.isfinite(normalized) or normalized <= 0.0:
+            return 1.0
+        return min(normalized, 1.0)
 
     @staticmethod
     def _rdp_to_dp(rdp_epsilon: float, alpha: float, delta: float) -> float:
@@ -467,9 +674,7 @@ class RDPAccountant:
             return float("inf")
         # log(1 - 1/alpha) is always negative, tightening the bound.
         epsilon = (
-            rdp_epsilon
-            - math.log(delta) / (alpha - 1.0)
-            + math.log(1.0 - 1.0 / alpha)
+            rdp_epsilon - math.log(delta) / (alpha - 1.0) + math.log(1.0 - 1.0 / alpha)
         )
         return max(0.0, epsilon)
 
@@ -522,16 +727,21 @@ class RDPAccountant:
     def privacy_report(self, target_epsilon: float, delta: float) -> dict:
         """Both privacy quantities, side by side and separately labelled.
 
-        `epsilon` covers the DP-SGD noise on published gradients ONLY. It
-        does not and cannot cover `audit_disclosed_records` — see
-        AuditDisclosureLedger for why summing them would be wrong."""
+        `epsilon` is the declared-policy RDP projection. It is interpretable as
+        a DP guarantee only if the caller actually executed the matching
+        mechanism, which this state cannot attest. It does not and cannot cover
+        `audit_disclosed_records` — see AuditDisclosureLedger for why summing
+        them would be wrong.
+        """
         return {
             # additional_steps=0 makes this the CURRENT spend, not a
             # projection — the accountant exposes no separate accessor.
             "epsilon": self.projected_epsilon(
                 additional_steps=0, sigma=1.0, delta=delta
             ),
-            "epsilon_covers": "DP-SGD noise on published gradients only",
+            "epsilon_covers": (
+                "declared DP policy projection; mechanism execution not attested"
+            ),
             "target_epsilon": float(target_epsilon),
             "delta": float(delta),
             "steps": int(self._steps),
@@ -548,22 +758,54 @@ class RDPAccountant:
         process cannot detect host-level rollback of the file; production uses
         the on-chain DP budget as the rollback-resistant authority.
         """
+        if not isinstance(state, dict):
+            raise ValueError("accountant state must be an object")
         schema = state.get("schema")
         if schema not in (None, self.STATE_SCHEMA, *self.LEGACY_STATE_SCHEMAS):
             raise ValueError(f"unsupported accountant state schema: {schema!r}")
-        alphas = tuple(float(a) for a in state["alphas"])
+        try:
+            alphas = self._validate_alphas(state["alphas"])
+            raw_rdp = state["rdp_epsilons"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "accountant state contains invalid numeric fields"
+            ) from exc
+        if not isinstance(raw_rdp, (list, tuple)) or any(
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            for value in raw_rdp
+        ):
+            raise ValueError("accountant state RDP values must be real numbers")
+        try:
+            loaded = [float(value) for value in raw_rdp]
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "accountant state RDP values must be finite and non-negative"
+            ) from exc
         if alphas != self.alphas:
             raise ValueError("accountant state has a different alpha order set")
-        loaded = [float(v) for v in state["rdp_epsilons"]]
         if len(loaded) != len(self._rdp_epsilons):
             raise ValueError("accountant state has a mismatched epsilon vector")
+        if any(not math.isfinite(value) or value < 0.0 for value in loaded):
+            raise ValueError(
+                "accountant state RDP values must be finite and non-negative"
+            )
+        loaded_steps = _nonnegative_integer(state.get("steps", 0), "state steps")
+        audit_state = state.get("audit_disclosure")
+        if schema == self.STATE_SCHEMA and (
+            not isinstance(audit_state, dict)
+            or not {"disclosed_records", "audits"}.issubset(audit_state)
+        ):
+            raise ValueError(
+                "v2 accountant state must contain complete audit_disclosure state"
+            )
+        AuditDisclosureLedger().load_state_dict(audit_state)
         self._rdp_epsilons = [
             max(current, incoming)
             for current, incoming in zip(self._rdp_epsilons, loaded)
         ]
-        self._steps = max(self._steps, int(state.get("steps", 0)))
+        self._steps = max(self._steps, loaded_steps)
         # Absent on v1 files; the ledger reads a missing block as zero.
-        self.audit_disclosure.load_state_dict(state.get("audit_disclosure"))
+        self.audit_disclosure.load_state_dict(audit_state)
 
     def save_state(self, path: str | os.PathLike[str]) -> None:
         """Durably and atomically persist private accountant state.
@@ -626,9 +868,13 @@ class RDPAccountant:
             raise RuntimeError("accountant state parent must be a directory")
         if os.name == "posix":
             if stat.S_IMODE(info.st_mode) & 0o077:
-                raise RuntimeError("accountant state directory must be owner-only (0700)")
+                raise RuntimeError(
+                    "accountant state directory must be owner-only (0700)"
+                )
             if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
-                raise RuntimeError("accountant state directory must be owned by the worker")
+                raise RuntimeError(
+                    "accountant state directory must be owned by the worker"
+                )
 
     @staticmethod
     def _validate_state_file(state_path: str) -> None:

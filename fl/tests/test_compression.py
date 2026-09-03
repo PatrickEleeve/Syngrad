@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from flchain_fl.compression import (
@@ -20,6 +22,8 @@ def test_top_k_selection_is_deterministic_with_lower_index_ties():
     assert top_k_indices(values, 2) == [1, 2]
     assert top_k_indices(values, 10) == [0, 1, 2, 3]
     assert top_k_indices(values, 0) == []
+    with pytest.raises(ValueError, match="k must be an integer"):
+        top_k_indices(values, True)
 
 
 def test_identity_mode_keeps_delta_and_zero_residual():
@@ -65,6 +69,73 @@ def test_layout_change_mid_task_is_rejected():
     compressor.compress([1.0, 2.0])
     with pytest.raises(ValueError):
         compressor.compress([1.0, 2.0, 3.0])
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_delta_is_rejected_without_poisoning_residual(bad_value):
+    compressor = ErrorFeedbackCompressor(
+        CompressionConfig(version=COMPRESSION_TOPK_EF_V1, top_k=1)
+    )
+    compressor.compress([1.0, 0.5])
+    before = compressor.residual
+
+    with pytest.raises(ValueError, match="finite"):
+        compressor.compress([bad_value, 0.0])
+
+    assert compressor.residual == before
+
+
+@pytest.mark.parametrize("bad_value", [True, "1.0"])
+def test_non_real_delta_is_rejected_without_poisoning_residual(bad_value):
+    compressor = ErrorFeedbackCompressor(
+        CompressionConfig(version=COMPRESSION_TOPK_EF_V1, top_k=1)
+    )
+
+    with pytest.raises(ValueError, match="finite real"):
+        compressor.compress([1.0, bad_value])
+
+    assert compressor.residual == []
+
+
+def test_prepare_is_transactional_and_recovers_clip_and_quantization_error():
+    compressor = ErrorFeedbackCompressor(
+        CompressionConfig(version=COMPRESSION_TOPK_EF_V1, top_k=2)
+    )
+
+    candidate = compressor.prepare(
+        [100.0, 3.0, 0.5],
+        max_output_norm=10.0,
+        quantization_scale=256,
+    )
+
+    assert compressor.residual == []
+    assert candidate.quantized_values is not None
+    transmitted = [value / 256 for value in candidate.quantized_values]
+    assert math.sqrt(sum(value * value for value in transmitted)) <= 10.0
+    # Nearest rounding of both clipped selected coordinates would exceed the
+    # cap; the corrective truncation path therefore runs and its loss is kept.
+    assert candidate.quantized_values == (2558, 76, 0)
+    assert [
+        value + residual
+        for value, residual in zip(transmitted, candidate.next_residual, strict=True)
+    ] == pytest.approx([100.0, 3.0, 0.5])
+
+    compressor.commit(candidate)
+    assert compressor.residual == pytest.approx(candidate.next_residual)
+    with pytest.raises(RuntimeError, match="stale or already committed"):
+        compressor.commit(candidate)
+
+
+def test_uncommitted_candidate_preserves_an_existing_residual():
+    compressor = ErrorFeedbackCompressor(
+        CompressionConfig(version=COMPRESSION_TOPK_EF_V1, top_k=1)
+    )
+    compressor.compress([1.0, 0.5])
+    before = compressor.residual
+
+    compressor.prepare([0.0, 0.25], quantization_scale=16)
+
+    assert compressor.residual == before
 
 
 def test_config_validation():

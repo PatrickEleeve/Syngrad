@@ -851,6 +851,15 @@ but they do not prove independent holders, WAN partition recovery, restart
 ordering, or threshold availability. Record those as unmeasured until a real
 multi-machine failure/soak run supplies evidence.
 
+Runtime spec 39 keeps FL protocol 6 and every existing SCALE/protobuf layout,
+but removes worker-selected norm telemetry from training/statistical rejection
+and audit selection. Stop new admission, settle already-selected audit and
+challenge windows, and deploy the spec-39 runtime plus spec-39 worker/verifier
+sidecars together; the Python client intentionally refuses older runtimes.
+Normal task-epoch maintenance drains legacy `CohortState` entries without
+acting on them. No storage reset is required for the 38→39 upgrade. See ADR
+0041.
+
 Runtime spec 38 keeps FL protocol 6 and the existing `TaskAssignments` SCALE
 element layout, but changes a complete schedule to three distinct accounts per
 shard. No migration can turn a legacy singleton assignment into the frozen
@@ -884,14 +893,19 @@ still run their leader/committee phase calls and can `settle_round` /
 incident response or runtime rollback: pause, let the chain quiesce, enact the
 WASM swap (`system.setCode` / `authorizeUpgrade`), confirm the head advances on
 the target `spec_version`, then unpause. This generic drain procedure does not
-make every version pair rollback-compatible. In particular, spec 34 / FL
-protocol 3, spec 35 / FL protocol 4, spec 36 / FL protocol 5, spec 37 / FL
+make every version pair rollback-compatible. In particular, spec 39 / FL
+protocol 6 changes the security meaning of the unchanged norm fields. A 39→38
+rollback is not supported while work is live: spec 38 would resume making
+decisions from attacker-controlled telemetry. Pause and drain first, ensure
+legacy cohort state is empty, and restart runtime and sidecars as one unit;
+reset a testnet if that condition cannot be established. Spec 34 / FL protocol
+3, spec 35 / FL protocol 4, spec 36 / FL protocol 5, spec 37 / FL
 protocol 6 and spec 38's assignment semantics require testnet resets and
 coordinated sidecar restarts; no mixed spec-33/spec-34 reward deployment, v3/v4
 live round, v4/v5 live audit, v5/v6 live unmask round, legacy-singleton/spec-38
-cohort task, 38→37 assignment rollback, 37→36 threshold-unmask rollback, 36→35
+cohort task, 39→38 semantic rollback, 38→37 assignment rollback, 37→36 threshold-unmask rollback, 36→35
 audit rollback, 35→34 data-plane rollback, or 34→33 reward rollback is
-supplied. The boundaries are documented in `docs/COMPAT.md` and ADRs 0034–0039.
+supplied. The boundaries are documented in `docs/COMPAT.md` and ADRs 0034–0041.
 Before mainnet, move Root behind a multisig+timelock
 with `set_paused` on a fast emergency track (see `docs/RELEASE.md` → "Emergency
 governance").

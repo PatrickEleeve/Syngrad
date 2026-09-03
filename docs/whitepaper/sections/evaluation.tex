@@ -55,9 +55,9 @@ timing.
 \subsection{Model Training Convergence}
 
 We study convergence under Byzantine workers using a small surrogate objective
-(a scalar quadratic loss with per-round DP noise and VSS-gated Byzantine
-filtering), \emph{not} a full LLM training run. This isolates the protocol
-question --- does VSS norm-bounding plus filtering preserve convergence when a
+(a scalar quadratic loss with per-round DP noise and a synthetic Byzantine
+filter), \emph{not} a full LLM training run. This isolates the exploratory
+question --- does this toy filtering rule preserve convergence when a
 fraction of workers submit adversarial updates? --- from the orthogonal
 engineering cost of training a large model. Table~\ref{tab:convergence}
 summarises the simulated run.
@@ -76,8 +76,8 @@ production accountant (\texttt{fl/flchain\_fl/dp.py}) tracks.
 \subsection{Secure Aggregation Overhead}
 
 Table~\ref{tab:secagg-overhead} gives the analytic per-worker \emph{control-plane}
-communication overhead of the semi-honest aggregation variant (enabled by VSS
-input pre-validation) versus a malicious-secure full-Bonawitz protocol. The
+communication overhead of the chosen semi-honest aggregation variant versus a
+malicious-secure full-Bonawitz protocol. The
 masked-vector payload itself is identical for both variants, so the comparison
 isolates the setup, secret-sharing, and consistency-check messages that the
 semi-honest simplification removes; the payload dominates total bytes for
@@ -102,14 +102,15 @@ scope of what we measured and simulated:
     is far from target, matching the on-chain integer-only law.
 
     \item \textbf{Byzantine resilience (surrogate)}: On the surrogate objective,
-    VSS norm-bounding plus filtering and Shapley-weighted aggregation preserve
+    vector-opening filtering and contribution-weighted aggregation preserve
     convergence as the Byzantine fraction rises toward the $1/3$ threshold, with
     slashing providing economic deterrence. Validating this at LLM scale is
     future work.
 
-    \item \textbf{Aggregation simplification}: The semi-honest secure-aggregation
-    variant enabled by VSS pre-validation removes a measurable slice of
-    control-plane communication relative to a malicious-secure protocol.
+    \item \textbf{Aggregation tradeoff}: The chosen semi-honest
+    secure-aggregation variant removes a measurable slice of control-plane
+    communication relative to a malicious-secure protocol, while leaving
+    malicious-input validity to separate controls and assumptions.
 \end{enumerate}
 
 \paragraph{Threats to validity.} The convergence and consensus results are

@@ -4,9 +4,11 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -56,7 +58,7 @@ from .chain_client import (
     _account_identity_bytes,
     _params_id_from_public_params,
 )
-from .config import FLConfig
+from .config import FLConfig, normalize_deployment_mode
 from .data_loader import TorchDataLoader
 from .dp import DifferentialPrivacy, RDPAccountant, derive_dp_noise_seed
 from .gradient_quantizer import quantize_vector
@@ -131,9 +133,283 @@ _THRESHOLD_KEY_BINDING_DOMAIN = b"FLCHAIN-THRESHOLD-KEY-BINDING-V1\x00"
 _THRESHOLD_EXCHANGE_DOMAIN = b"FLCHAIN-THRESHOLD-EXCHANGE-V1\x00"
 _THRESHOLD_PLAN_DOMAIN = b"FLCHAIN-THRESHOLD-UNMASK-PLAN-V1\x00"
 _THRESHOLD_REVEAL_DOMAIN = b"FLCHAIN-THRESHOLD-SHARE-REVEAL-V1\x00"
-_THRESHOLD_SELF_MASK_COMMITMENT_DOMAIN = (
-    b"FLCHAIN-SELF-MASK-COMMITMENT-V1\x00"
-)
+_THRESHOLD_SELF_MASK_COMMITMENT_DOMAIN = b"FLCHAIN-SELF-MASK-COMMITMENT-V1\x00"
+
+
+def _require_uint(value: int, *, bits: int, name: str, positive: bool = False) -> int:
+    """Validate an integer before it reaches protobuf/SCALE or durable state."""
+    lower = 1 if positive else 0
+    upper = (1 << bits) - 1
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not lower <= value <= upper
+    ):
+        qualifier = "positive " if positive else ""
+        raise ValueError(f"{name} must be a {qualifier}uint{bits}")
+    return value
+
+
+def _require_finite_number(
+    value: float, *, name: str, non_negative: bool = False
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be finite")
+    try:
+        normalized = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be finite") from exc
+    if not math.isfinite(normalized):
+        raise ValueError(f"{name} must be finite")
+    if non_negative and normalized < 0.0:
+        raise ValueError(f"{name} must be non-negative")
+    return normalized
+
+
+def _require_finite_vector(values: list[float], *, name: str) -> None:
+    try:
+        for value in values:
+            _require_finite_number(value, name=name)
+    except ValueError as exc:
+        raise FloatingPointError(f"{name} must contain only finite values") from exc
+
+
+def _configured_compression_mode() -> str:
+    raw = os.getenv("FLCHAIN_COMPRESSION", "none").strip().lower()
+    aliases = {
+        "none": "none",
+        "topk_ef": "topk_ef",
+        "topk-ef": "topk_ef",
+        "topk": "topk_ef",
+    }
+    try:
+        return aliases[raw]
+    except KeyError as exc:
+        raise ValueError("FLCHAIN_COMPRESSION must be one of: none, topk_ef") from exc
+
+
+def _normalize_v2_salts(
+    salts: list[bytes] | None, *, vector_length: int
+) -> list[bytes] | None:
+    if salts is None:
+        return None
+    if not isinstance(salts, (list, tuple)) or len(salts) != vector_length:
+        raise ValueError("salts and quantized_values must have the same length")
+    normalized: list[bytes] = []
+    for salt in salts:
+        if not isinstance(salt, (bytes, bytearray)) or len(salt) != 16:
+            raise ValueError("each coordinate salt must be exactly 16 bytes")
+        normalized.append(bytes(salt))
+    return normalized
+
+
+def _normalize_sketch_seed(sketch_seed: bytes | None) -> bytes | None:
+    if sketch_seed is None:
+        return None
+    if not isinstance(sketch_seed, (bytes, bytearray)) or len(sketch_seed) != 32:
+        raise ValueError("sketch_seed must be exactly 32 bytes")
+    return bytes(sketch_seed)
+
+
+def _normalize_local_transform(
+    local_transform: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if local_transform is None:
+        return None
+    if not isinstance(local_transform, Mapping) or any(
+        not isinstance(key, str) for key in local_transform
+    ):
+        raise ValueError("local_transform must be a mapping with string keys")
+    return dict(local_transform)
+
+
+def _normalize_transcript_meta(
+    transcript_meta: Mapping[str, Any] | None, *, num_steps: int
+) -> dict[str, Any] | None:
+    """Mirror the runtime's PoTT metadata checks before any durable side effect."""
+    if transcript_meta is None:
+        return None
+    if not isinstance(transcript_meta, Mapping):
+        raise ValueError("transcript_meta must be a mapping")
+    try:
+        training_commitment = transcript_meta["training_commitment"]
+        transcript_root = transcript_meta["transcript_root"]
+        num_leaves = transcript_meta["num_leaves"]
+        scale_log2 = transcript_meta["scale_log2"]
+    except KeyError as exc:
+        raise ValueError(f"transcript_meta is missing {exc.args[0]}") from exc
+    for name, value in (
+        ("training_commitment", training_commitment),
+        ("transcript_root", transcript_root),
+    ):
+        if (
+            not isinstance(value, (bytes, bytearray))
+            or len(value) != 32
+            or not any(value)
+        ):
+            raise ValueError(f"transcript_meta {name} must be a non-zero 32-byte hash")
+    num_leaves = _require_uint(
+        num_leaves, bits=32, name="transcript_meta num_leaves", positive=True
+    )
+    if num_leaves != num_steps:
+        raise ValueError("transcript_meta num_leaves must equal num_steps")
+    if (
+        isinstance(scale_log2, bool)
+        or not isinstance(scale_log2, int)
+        or not 8 <= scale_log2 <= 40
+    ):
+        raise ValueError("transcript_meta scale_log2 must be an integer in [8, 40]")
+    return {
+        "training_commitment": bytes(training_commitment),
+        "transcript_root": bytes(transcript_root),
+        "num_leaves": num_leaves,
+        "scale_log2": scale_log2,
+    }
+
+
+def _validate_v2_update_structure(
+    v2_update: Any, *, params_id: bytes
+) -> dict[str, Any]:
+    """Reject malformed V2 replay material before persistence or DP charge."""
+    if not isinstance(v2_update, dict):
+        raise ValueError("v2_update must be a mapping")
+    metadata = v2_update.get("commitment_metadata")
+    vector_meta = metadata.get("vector_meta") if isinstance(metadata, dict) else None
+    prepared = v2_update.get("prepared_payload")
+    values = v2_update.get("quantized_values")
+    salts = v2_update.get("salts")
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("verification_profile") != "V2Sketch"
+    ):
+        raise ValueError("v2_update must contain V2Sketch commitment metadata")
+    if not isinstance(vector_meta, dict):
+        raise ValueError("v2_update must contain vector commitment metadata")
+    if not isinstance(prepared, dict):
+        raise ValueError("v2_update must contain a prepared payload")
+    if not isinstance(values, (list, tuple)) or not values:
+        raise ValueError("v2_update quantized_values must not be empty")
+    coordinate_min = -(1 << (8 * DEFAULT_VECTOR_INT_BYTES - 1))
+    coordinate_max = (1 << (8 * DEFAULT_VECTOR_INT_BYTES - 1)) - 1
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not coordinate_min <= value <= coordinate_max
+        for value in values
+    ):
+        raise ValueError("v2_update coordinates must be signed 128-bit integers")
+    if (
+        not isinstance(salts, (list, tuple))
+        or len(salts) != len(values)
+        or any(
+            not isinstance(salt, (bytes, bytearray)) or len(salt) != 16
+            for salt in salts
+        )
+    ):
+        raise ValueError("v2_update must contain one 16-byte salt per coordinate")
+
+    def exact_bytes(value: Any, *, length: int, name: str) -> bytes:
+        if not isinstance(value, (bytes, bytearray)) or len(value) != length:
+            raise ValueError(f"v2_update {name} must be exactly {length} bytes")
+        return bytes(value)
+
+    update_root = exact_bytes(
+        v2_update.get("update_root"), length=32, name="update_root"
+    )
+    masked_hash = exact_bytes(
+        v2_update.get("masked_payload_hash"),
+        length=32,
+        name="masked_payload_hash",
+    )
+    exact_bytes(v2_update.get("sketch_seed"), length=32, name="sketch_seed")
+    if (
+        exact_bytes(metadata.get("update_root"), length=32, name="metadata update_root")
+        != update_root
+    ):
+        raise ValueError("v2_update update_root metadata does not match")
+    if (
+        exact_bytes(
+            metadata.get("masked_payload_hash"),
+            length=32,
+            name="metadata masked_payload_hash",
+        )
+        != masked_hash
+    ):
+        raise ValueError("v2_update masked_payload_hash metadata does not match")
+    if exact_bytes(metadata.get("params_id"), length=32, name="params_id") != bytes(
+        params_id
+    ):
+        raise ValueError("v2_update params_id does not match the worker parameters")
+    if _require_uint(
+        vector_meta.get("vector_len"), bits=64, name="vector_len", positive=True
+    ) != len(values):
+        raise ValueError("v2_update vector_len does not match its coordinates")
+    if (
+        _require_uint(
+            vector_meta.get("quantization_version"),
+            bits=32,
+            name="quantization_version",
+            positive=True,
+        )
+        != 1
+    ):
+        raise ValueError("v2_update uses an unsupported quantization_version")
+    chunks = prepared.get("chunks")
+    if (
+        not isinstance(chunks, (list, tuple))
+        or not chunks
+        or any(not isinstance(chunk, (bytes, bytearray)) for chunk in chunks)
+    ):
+        raise ValueError("v2_update prepared payload must contain byte chunks")
+    if _require_uint(
+        vector_meta.get("chunk_count"), bits=32, name="chunk_count", positive=True
+    ) != len(chunks):
+        raise ValueError("v2_update chunk_count does not match its prepared payload")
+    if (
+        _require_uint(
+            prepared.get("protocol_version"),
+            bits=32,
+            name="prepared protocol_version",
+            positive=True,
+        )
+        != PAYLOAD_PROTOCOL_VERSION
+    ):
+        raise ValueError("v2_update prepared payload protocol version is unsupported")
+    if _require_uint(
+        prepared.get("vector_length"),
+        bits=64,
+        name="prepared vector_length",
+        positive=True,
+    ) != len(values):
+        raise ValueError("v2_update prepared vector length does not match")
+    if _require_uint(
+        prepared.get("total_chunks"),
+        bits=32,
+        name="prepared total_chunks",
+        positive=True,
+    ) != len(chunks):
+        raise ValueError("v2_update prepared chunk count does not match")
+    payload_root = exact_bytes(
+        vector_meta.get("payload_root"), length=32, name="payload_root"
+    )
+    if (
+        exact_bytes(
+            prepared.get("payload_root"), length=32, name="prepared payload_root"
+        )
+        != payload_root
+    ):
+        raise ValueError("v2_update payload_root metadata does not match")
+    if (
+        exact_bytes(
+            prepared.get("masked_payload_hash"),
+            length=32,
+            name="prepared masked_payload_hash",
+        )
+        != masked_hash
+    ):
+        raise ValueError("v2_update prepared masked_payload_hash does not match")
+    _normalize_local_transform(v2_update.get("local_transform"))
+    return v2_update
 
 
 @dataclass(slots=True)
@@ -210,15 +486,14 @@ class AggregatorClient:
         self._sleep = time.sleep
         self._chain_client = chain_client
         production = (
-            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+            normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
             == "production"
         )
         self._production_mode = production
         self._worker_protocol_state = worker_protocol_state
         production_worker = production and worker_protocol_state
         self._threshold_unmask_enabled = worker_protocol_state and (
-            production
-            or os.getenv("FLCHAIN_THRESHOLD_UNMASK", "0").strip() == "1"
+            production or os.getenv("FLCHAIN_THRESHOLD_UNMASK", "0").strip() == "1"
         )
         configured_threshold_root = (
             str(threshold_state_dir)
@@ -284,18 +559,10 @@ class AggregatorClient:
         self._threshold_mask_keys: dict[
             tuple[str, int, int, int], tuple[object, bytes]
         ] = {}
-        self._threshold_relay_keys: dict[
-            tuple[str, int, int, int], RelayKeyPair
-        ] = {}
-        self._threshold_rounds: dict[
-            tuple[str, int, int, int], dict[str, Any]
-        ] = {}
-        self._dh_keypairs_by_epoch: dict[
-            tuple[str, int], tuple[object, bytes]
-        ] = {}
-        self._peer_public_keys_by_epoch: dict[
-            tuple[str, int], dict[str, bytes]
-        ] = {}
+        self._threshold_relay_keys: dict[tuple[str, int, int, int], RelayKeyPair] = {}
+        self._threshold_rounds: dict[tuple[str, int, int, int], dict[str, Any]] = {}
+        self._dh_keypairs_by_epoch: dict[tuple[str, int], tuple[object, bytes]] = {}
+        self._peer_public_keys_by_epoch: dict[tuple[str, int], dict[str, bytes]] = {}
         self._unmask_openings_by_round: dict[tuple[int, int], dict[str, bytes]] = {}
         # Signed receipts: ordinary protocol-5 chunk ACKs occupy a bounded
         # transport FIFO; protocol-6 full-payload completion evidence is
@@ -554,9 +821,7 @@ class AggregatorClient:
             if store is not None:
                 store.put_keys(
                     {
-                        private_name: DHMaskingProtocol.raw_private_bytes(
-                            keypair[0]
-                        ),
+                        private_name: DHMaskingProtocol.raw_private_bytes(keypair[0]),
                         public_name: bytes(keypair[1]),
                     }
                 )
@@ -753,9 +1018,8 @@ class AggregatorClient:
             raise RuntimeError(
                 "finalized threshold participant set is malformed"
             ) from exc
-        if (
-            not finalized_account_list
-            or len(finalized_account_list) != len(set(finalized_account_list))
+        if not finalized_account_list or len(finalized_account_list) != len(
+            set(finalized_account_list)
         ):
             raise RuntimeError(
                 "finalized threshold participant set is empty or duplicated"
@@ -792,9 +1056,7 @@ class AggregatorClient:
             raise RuntimeError(
                 "aggregator threshold plan contradicts the finalized participant set"
             )
-        if not hmac.compare_digest(
-            bytes(plan.finality_reference), finality_reference
-        ):
+        if not hmac.compare_digest(bytes(plan.finality_reference), finality_reference):
             raise RuntimeError(
                 "aggregator threshold plan uses a different finality reference"
             )
@@ -856,8 +1118,7 @@ class AggregatorClient:
 
         store = self._threshold_store(worker_id)
         setup_seed_name = (
-            "self-mask-seed-setup-"
-            f"{int(epoch)}-{int(task_id)}-{int(shard_index)}"
+            f"self-mask-seed-setup-{int(epoch)}-{int(task_id)}-{int(shard_index)}"
         )
         self_seed = (
             store.load().keys.get(setup_seed_name) if store is not None else None
@@ -902,8 +1163,7 @@ class AggregatorClient:
                 break
             if time.monotonic() >= deadline:
                 raise TimeoutError(
-                    "timed out waiting for threshold key roster: "
-                    f"{response.message}"
+                    f"timed out waiting for threshold key roster: {response.message}"
                 )
             self._sleep(max(0.01, float(poll_interval)))
 
@@ -996,9 +1256,7 @@ class AggregatorClient:
                 raise RuntimeError(
                     "aggregator threshold roster contradicts the finalized shard assignment"
                 )
-        participants_by_id = {
-            item["worker_id"]: item for item in participants
-        }
+        participants_by_id = {item["worker_id"]: item for item in participants}
         own = participants_by_id.get(worker_id)
         if own is None:
             raise RuntimeError("worker is missing from the frozen threshold roster")
@@ -1026,9 +1284,11 @@ class AggregatorClient:
         )
         if not hmac.compare_digest(expected_cohort_hash, bytes(response.cohort_hash)):
             raise RuntimeError("aggregator returned a forged threshold cohort hash")
-        expected_context_id = int.from_bytes(expected_cohort_hash[:8], "big") or int.from_bytes(
-            expected_cohort_hash[8:16], "big"
-        ) or 1
+        expected_context_id = (
+            int.from_bytes(expected_cohort_hash[:8], "big")
+            or int.from_bytes(expected_cohort_hash[8:16], "big")
+            or 1
+        )
         if int(response.context_id) != expected_context_id:
             raise RuntimeError("aggregator returned a malformed threshold context id")
         transport_context = UnmaskRoundContext(
@@ -1104,8 +1364,16 @@ class AggregatorClient:
             item["holder_id"] for item in participants if item["worker_id"] != worker_id
         ]
         secret_material = (
-            (int(worker_pb2.PAIRWISE_DH_SK), SecretKind.PAIRWISE_MASK_KEY, mask_private_raw),
-            (int(worker_pb2.SELF_MASK_SEED), SecretKind.SELF_MASK_SEED, bytes(self_seed)),
+            (
+                int(worker_pb2.PAIRWISE_DH_SK),
+                SecretKind.PAIRWISE_MASK_KEY,
+                mask_private_raw,
+            ),
+            (
+                int(worker_pb2.SELF_MASK_SEED),
+                SecretKind.SELF_MASK_SEED,
+                bytes(self_seed),
+            ),
         )
         stored_envelopes = store.load().envelopes if store is not None else {}
         expected_envelope_ids = {
@@ -1129,9 +1397,7 @@ class AggregatorClient:
         if not retained_batch:
             generated_batch: dict[str, Any] = {}
             for proto_kind, transport_kind, secret in secret_material:
-                unsigned = _rust_privacy.shamir_split_key(
-                    secret, threshold, holder_ids
-                )
+                unsigned = _rust_privacy.shamir_split_key(secret, threshold, holder_ids)
                 by_holder = {int(entry["holder_id"]): entry for entry in unsigned}
                 share_context = _threshold_share_context(
                     round_state, worker_id, proto_kind
@@ -1223,8 +1489,10 @@ class AggregatorClient:
                 )
             exchange = self._call_with_retry(
                 "exchange_threshold_shares",
-                lambda exchange_request=exchange_request: self._stub.ExchangeThresholdShares(
-                    exchange_request, **self._rpc_call_kwargs()
+                lambda exchange_request=exchange_request: (
+                    self._stub.ExchangeThresholdShares(
+                        exchange_request, **self._rpc_call_kwargs()
+                    )
                 ),
             )
             sent_uploads = True
@@ -1262,9 +1530,7 @@ class AggregatorClient:
                 share_context = _threshold_share_context(
                     round_state, dealer_id, proto_kind
                 )
-                share_payload = _threshold_share_payload(
-                    round_state, worker_id, share
-                )
+                share_payload = _threshold_share_payload(round_state, worker_id, share)
                 if not _rust_privacy.verify_key_share_v2(
                     share_context, share_payload, signature
                 ):
@@ -1465,9 +1731,7 @@ class AggregatorClient:
             "vector_length": len(quantized_values),
             "total_chunks": len(chunks),
             "threshold_context_id": (
-                int(threshold_state["context_id"])
-                if threshold_state is not None
-                else 0
+                int(threshold_state["context_id"]) if threshold_state is not None else 0
             ),
         }
 
@@ -1556,9 +1820,7 @@ class AggregatorClient:
                     # Legacy dropout recovery refreshes epoch-scoped peer keys
                     # until the first accepted submission.
                     peer_keys = self.share_key(worker_id, epoch)
-                    private_key, public_key = self._ensure_dh_keypair(
-                        epoch, worker_id
-                    )
+                    private_key, public_key = self._ensure_dh_keypair(epoch, worker_id)
                 round_id = (
                     int(threshold_state["context_id"])
                     if threshold_state is not None
@@ -1859,9 +2121,7 @@ class AggregatorClient:
                 leader_reader,
             )
         ):
-            raise RuntimeError(
-                "production completion receipt authority is unavailable"
-            )
+            raise RuntimeError("production completion receipt authority is unavailable")
         try:
             response_round = int(response.receipt_round_id)
             response_attempt = int(response.receipt_attempt)
@@ -1999,10 +2259,7 @@ class AggregatorClient:
         if self._secure_agg_protocol != "dh":
             raise RuntimeError("vector secure aggregation requires the DH protocol")
         if prepared_payload is None:
-            if (
-                os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
-                == "production"
-            ):
+            if self._production_mode:
                 raise RuntimeError(
                     "production upload requires payload prepared before the chain commitment"
                 )
@@ -2076,9 +2333,7 @@ class AggregatorClient:
                 bytes(prepare_response.cohort_hash),
                 bytes(prepared_payload.get("cohort_hash", b"")),
             ):
-                raise RuntimeError(
-                    "prepared payload cohort changed before replay"
-                )
+                raise RuntimeError("prepared payload cohort changed before replay")
             expected_peer_keys = {
                 str(peer_id): bytes(participant["dh_public_key"])
                 for peer_id, participant in threshold_state[
@@ -2091,9 +2346,7 @@ class AggregatorClient:
                 for peer_id, public_key in prepare_response.peer_public_keys.items()
             }
             if returned_peer_keys != expected_peer_keys:
-                raise RuntimeError(
-                    "prepared payload peer keys changed before replay"
-                )
+                raise RuntimeError("prepared payload peer keys changed before replay")
         if _env_flag("FLCHAIN_STREAMING"):
             return self._stream_v2_chunks(
                 worker_id=worker_id,
@@ -2453,12 +2706,8 @@ class AggregatorClient:
         )
         if getattr(response, "accepted", False) is not True:
             raise RuntimeError("aggregator did not durably accept the sketch opening")
-        completion_receipt = bool(
-            getattr(response, "completion_receipt", False)
-        )
-        response_protocol = int(
-            getattr(response, "receipt_protocol_version", 0) or 0
-        )
+        completion_receipt = bool(getattr(response, "completion_receipt", False))
+        response_protocol = int(getattr(response, "receipt_protocol_version", 0) or 0)
         response_root = bytes(getattr(response, "payload_root", b"") or b"")
         response_masked_hash = bytes(
             getattr(response, "masked_payload_hash", b"") or b""
@@ -2485,9 +2734,7 @@ class AggregatorClient:
                 or len(response_root) != 32
                 or len(response_masked_hash) != 32
                 or not hmac.compare_digest(response_root, expected_root)
-                or not hmac.compare_digest(
-                    response_masked_hash, expected_masked_hash
-                )
+                or not hmac.compare_digest(response_masked_hash, expected_masked_hash)
             ):
                 raise RuntimeError(
                     "aggregator completion receipt is bound to a different "
@@ -2780,9 +3027,7 @@ class AggregatorClient:
                 direct_self_seed=bytes(round_state["self_seed"]),
             )
         ]
-        for (dealer_id, proto_kind), package in sorted(
-            round_state["received"].items()
-        ):
+        for (dealer_id, proto_kind), package in sorted(round_state["received"].items()):
             authorized_kind = (
                 int(worker_pb2.PAIRWISE_DH_SK)
                 if dealer_id in dropped
@@ -2888,13 +3133,9 @@ class AggregatorClient:
         for store in self._threshold_stores.values():
             store.prune_rounds_through_epoch(cutoff)
 
-        for key in [
-            key for key in self._dh_keypairs_by_epoch if key[1] <= cutoff
-        ]:
+        for key in [key for key in self._dh_keypairs_by_epoch if key[1] <= cutoff]:
             self._dh_keypairs_by_epoch.pop(key, None)
-        for key in [
-            key for key in self._peer_public_keys_by_epoch if key[1] <= cutoff
-        ]:
+        for key in [key for key in self._peer_public_keys_by_epoch if key[1] <= cutoff]:
             self._peer_public_keys_by_epoch.pop(key, None)
         for round_key in [
             round_key
@@ -2903,9 +3144,7 @@ class AggregatorClient:
         ]:
             self._unmask_openings_by_round.pop(round_key, None)
         for round_key in [
-            round_key
-            for round_key in self._threshold_rounds
-            if round_key[2] <= cutoff
+            round_key for round_key in self._threshold_rounds if round_key[2] <= cutoff
         ]:
             self._threshold_rounds.pop(round_key, None)
         for context_key in [
@@ -2986,6 +3225,10 @@ class AggregatorClient:
 
 class FLWorker:
     def __init__(self, config: FLConfig, chain_client: Any) -> None:
+        config.chain.validate()
+        config.privacy.validate()
+        config.verification.validate()
+        config.worker.validate()
         self.config = config
         self.chain_client = chain_client
         self.dp = DifferentialPrivacy(
@@ -2996,8 +3239,23 @@ class FLWorker:
         # monotone across worker restarts / retries (state file is reloaded
         # via the conservative elementwise-max merge in load_state_dict).
         self._dp_state_file = os.getenv("FLCHAIN_DP_STATE_FILE") or None
-        deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+        deployment_mode = normalize_deployment_mode(
+            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+        )
         self._deployment_mode = deployment_mode
+        self._compression_mode = _configured_compression_mode()
+        if deployment_mode == "production" and self._compression_mode != "none":
+            raise RuntimeError(
+                "production top-k compression is disabled until its transform "
+                "metadata and error-feedback residual are protocol-bound and durable"
+            )
+        try:
+            self._compression_top_k = int(os.getenv("FLCHAIN_TOPK", "0"))
+        except ValueError as exc:
+            raise ValueError("FLCHAIN_TOPK must be a non-negative integer") from exc
+        if self._compression_top_k < 0:
+            raise ValueError("FLCHAIN_TOPK must be a non-negative integer")
+        self._compressors: dict[tuple[int, int, bool], tuple[tuple[Any, ...], Any]] = {}
         if deployment_mode == "production" and not self._dp_state_file:
             raise RuntimeError(
                 "FLCHAIN_DP_STATE_FILE is required in production so the tight "
@@ -3122,10 +3380,7 @@ class FLWorker:
     ) -> None:
         store = self._prepared_payload_store
         if store is None:
-            if (
-                os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
-                == "production"
-            ):
+            if self._deployment_mode == "production":
                 raise RuntimeError("production prepared payload store is unavailable")
             return
         prepared = v2_update.get("prepared_payload")
@@ -3425,9 +3680,7 @@ class FLWorker:
             store.transition_replay(
                 str(loaded["prepared_payload_path"]),
                 "committed",
-                submission_index=replay.get(
-                    "submission_index", "recovered-finalized"
-                ),
+                submission_index=replay.get("submission_index", "recovered-finalized"),
             )
             replay_state = "committed"
         replay["state"] = replay_state
@@ -3476,9 +3729,7 @@ class FLWorker:
         if delivery_rollover is not None:
             v2_update["replay_delivery_rollover"] = delivery_rollover
         return WorkerResult(
-            submission_index=str(
-                replay.get("submission_index", "recovered-finalized")
-            ),
+            submission_index=str(replay.get("submission_index", "recovered-finalized")),
             bundle=bundle,
             quantized_norm=int(replay["quantized_norm"]),
             epoch=int(epoch),
@@ -3525,8 +3776,7 @@ class FLWorker:
             {
                 contribution
                 for contribution in contexts
-                if (int(contribution[0]), int(contribution[1]))
-                in settled_task_epochs
+                if (int(contribution[0]), int(contribution[1])) in settled_task_epochs
             }
         )
 
@@ -4318,10 +4568,7 @@ class FLWorker:
             "p_min": p_min,
             "max_safe_clip": (p_min - 1) / (1 << bits),
         }
-        if (
-            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
-            == "production"
-        ):
+        if self._deployment_mode == "production":
             raise RuntimeError(
                 "DP/VSS range incoherent: MAX_GRADIENT_NORM * 2^quantization_bits "
                 f"= {ceiling} >= p_min {p_min}; noisy norm commits can overflow "
@@ -4333,9 +4580,7 @@ class FLWorker:
 
     def _project_privacy_spend(self, num_steps: int) -> float:
         """Fail before local preparation when a round cannot fit the budget."""
-        num_steps = int(num_steps)
-        if num_steps <= 0:
-            raise ValueError("num_steps must be positive for DP accounting")
+        num_steps = _require_uint(num_steps, bits=32, name="num_steps", positive=True)
         projected_epsilon = self.dp_accountant.projected_epsilon(
             additional_steps=num_steps,
             sigma=self.config.privacy.dp_sigma,
@@ -4378,10 +4623,7 @@ class FLWorker:
                 raise ValueError("chain beacon must be a non-zero 32-byte hash")
             return int(block_number), beacon
         except Exception as exc:
-            if (
-                os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
-                == "production"
-            ):
+            if self._deployment_mode == "production":
                 raise RuntimeError(
                     "could not obtain a finalized chain beacon for DP noise; "
                     "refusing production commitment"
@@ -4417,10 +4659,7 @@ class FLWorker:
                 raise RuntimeError("Rust DP VRF returned malformed output")
             return output, pre_output, proof
 
-        if (
-            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
-            == "production"
-        ):
+        if self._deployment_mode == "production":
             raise RuntimeError(
                 "production DP entropy requires the flchain_privacy sr25519 VRF"
             )
@@ -4452,37 +4691,39 @@ class FLWorker:
         v2_update: dict[str, Any] | None = None,
         transcript_meta: dict[str, Any] | None = None,
     ) -> WorkerResult:
+        _require_uint(shard_index, bits=16, name="shard_index")
+        if shard_index >= len(self.params.crt_primes):
+            raise ValueError("shard_index is outside the configured CRT shard set")
+        _require_uint(epoch, bits=32, name="epoch")
+        _require_uint(num_samples, bits=32, name="num_samples", positive=True)
+        raw_num_steps = (
+            num_steps if num_steps is not None else self.config.worker.local_steps
+        )
+        effective_num_steps = _require_uint(
+            raw_num_steps, bits=32, name="num_steps", positive=True
+        )
+        gradient_norm = _require_finite_number(
+            gradient_norm, name="gradient_norm", non_negative=True
+        )
+        loss = _require_finite_number(loss, name="loss")
+        transcript_meta = _normalize_transcript_meta(
+            transcript_meta, num_steps=effective_num_steps
+        )
+        if v2_update is not None:
+            v2_update = _validate_v2_update_structure(
+                v2_update, params_id=self.params_id
+            )
+
         reveal_key = self._audit_reveal_key(epoch, shard_index)
         # Defense in depth for direct callers: daemon-level reconciliation is
         # intentionally before training, but nobody may enter the DP-spend /
         # opening-overwrite section while an earlier submission is unresolved.
         self.require_round_submission_safe(epoch, shard_index)
-        # MED-10: an empty data loader yields num_samples == 0. Fail loudly
-        # and STOP this round instead of committing a zero gradient (which the
-        # chain rejects) or letting the daemon retry forever, and never spend
-        # DP budget on a round that trained nothing.
-        if int(num_samples) <= 0:
-            raise RuntimeError(
-                "training produced no samples (empty data loader); aborting round "
-                "without spending DP budget"
-            )
-        effective_num_steps = (
-            int(num_steps)
-            if num_steps is not None
-            else int(self.config.worker.local_steps)
-        )
         # The real charge stays after the durable ``prepared`` guard, but a
         # read-only budget preflight belongs before all round preparation. A
         # known exhausted budget must not strand a prepared opening that can
         # only be cleared by operator reconciliation.
         self._project_privacy_spend(effective_num_steps)
-        if v2_update is not None:
-            # The exact masked bytes must survive any crash after the chain
-            # commitment. Persist and fsync them before DP spend or submission
-            # intent advances; a storage failure releases nothing.
-            self._persist_prepared_v2_update(
-                v2_update, epoch=int(epoch), shard_index=int(shard_index)
-            )
         # Never evict an older opening to make room: its delayed selection may
         # still resolve in a later block. Refuse this commitment before the
         # bounded durable queue or local privacy journal advances.
@@ -4508,6 +4749,31 @@ class FLWorker:
         # Retain the DP audit material so this worker can answer a
         # probabilistic audit for this commitment (see flchain_fl.settlement).
         clipped_norm = max(0.0, min(gradient_norm, self.dp.max_gradient_norm))
+        proof_context = ProofContext(
+            task_id=self.config.chain.task_id,
+            epoch=epoch,
+            shard_index=shard_index,
+            worker=self.chain_client.proof_worker_bytes(self.config.worker.worker_id),
+            model_hash=_model_hash_bytes(self.config.chain.model_hash),
+        )
+        # Proving and all numeric/wire conversion stay before durable state or
+        # privacy spend. A deterministic proof/configuration failure must not
+        # consume a logical round that was never submitted.
+        bundle = self.prover.commit_and_prove(
+            gradient_norm=privatized_norm,
+            shard_index=shard_index,
+            dp_noise_seed=dp_seed,
+            dp_sigma=self.config.privacy.dp_sigma,
+            proof_context=proof_context,
+            dp_policy=self.dp_policy,
+        )
+        if v2_update is not None:
+            # The exact masked bytes must survive any crash after the chain
+            # commitment. Persist and fsync them before DP spend or submission
+            # intent advances; a storage failure releases nothing.
+            self._persist_prepared_v2_update(
+                v2_update, epoch=int(epoch), shard_index=int(shard_index)
+            )
         self._store_audit_reveal(
             reveal_key,
             {
@@ -4519,6 +4785,10 @@ class FLWorker:
                 "dp_vrf_pre_output": dp_vrf_pre_output,
                 "dp_vrf_proof": dp_vrf_proof,
                 "claimed_privatized_norm": privatized_norm,
+                # Historical protocol-6 field name. This is a worker-local
+                # copy, NOT verifier re-execution; spec 39 ignores it for
+                # security decisions and keeps it only for envelope/rollback
+                # compatibility.
                 "reexecuted_clipped_norm": clipped_norm,
                 "max_gradient_norm": self.dp.max_gradient_norm,
                 # This state is durable before any submission RPC is entered.
@@ -4533,21 +4803,6 @@ class FLWorker:
         # guard parks rather than automatically charging/retraining the same
         # logical round a second time.
         self._record_privacy_spend(effective_num_steps)
-        proof_context = ProofContext(
-            task_id=self.config.chain.task_id,
-            epoch=epoch,
-            shard_index=shard_index,
-            worker=self.chain_client.proof_worker_bytes(self.config.worker.worker_id),
-            model_hash=_model_hash_bytes(self.config.chain.model_hash),
-        )
-        bundle = self.prover.commit_and_prove(
-            gradient_norm=privatized_norm,
-            shard_index=shard_index,
-            dp_noise_seed=dp_seed,
-            dp_sigma=self.config.privacy.dp_sigma,
-            proof_context=proof_context,
-            dp_policy=self.dp_policy,
-        )
         payload = {
             "worker_id": self.config.worker.worker_id,
             "epoch": epoch,
@@ -4650,10 +4905,52 @@ class FLWorker:
         transcript_meta: dict[str, Any] | None = None,
         prepared_payload: dict[str, Any] | None = None,
         payload_preparer: Any = None,
+        local_transform: dict[str, Any] | None = None,
     ) -> WorkerResult:
-        self.require_round_submission_safe(epoch, shard_index)
+        _require_uint(shard_index, bits=16, name="shard_index")
+        if shard_index >= len(self.params.crt_primes):
+            raise ValueError("shard_index is outside the configured CRT shard set")
+        _require_uint(epoch, bits=32, name="epoch")
+        _require_uint(num_samples, bits=32, name="num_samples", positive=True)
+        effective_num_steps = _require_uint(
+            num_steps if num_steps is not None else self.config.worker.local_steps,
+            bits=32,
+            name="num_steps",
+            positive=True,
+        )
+        _require_finite_number(gradient_norm, name="gradient_norm", non_negative=True)
+        _require_finite_number(loss, name="loss")
+        transcript_meta = _normalize_transcript_meta(
+            transcript_meta, num_steps=effective_num_steps
+        )
+        local_transform = _normalize_local_transform(local_transform)
         if not quantized_values:
             raise ValueError("quantized_values must not be empty")
+        coordinate_min = -(1 << (8 * DEFAULT_VECTOR_INT_BYTES - 1))
+        coordinate_max = (1 << (8 * DEFAULT_VECTOR_INT_BYTES - 1)) - 1
+        for value in quantized_values:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not coordinate_min <= value <= coordinate_max
+            ):
+                raise ValueError(
+                    "quantized_values must contain only signed 128-bit integers"
+                )
+        salts = _normalize_v2_salts(salts, vector_length=len(quantized_values))
+        sketch_seed = _normalize_sketch_seed(sketch_seed)
+        if masked_payload is not None and not isinstance(
+            masked_payload, (bytes, bytearray)
+        ):
+            raise ValueError("masked_payload must be bytes")
+        if masked_payload is not None and (
+            prepared_payload is not None or payload_preparer is not None
+        ):
+            raise ValueError(
+                "masked_payload cannot be combined with a prepared payload"
+            )
+        self.require_round_submission_safe(epoch, shard_index)
+        self._project_privacy_spend(effective_num_steps)
         if prepared_payload is None and payload_preparer is not None:
             prepared_payload = payload_preparer(
                 quantized_values=list(quantized_values),
@@ -4674,6 +4971,7 @@ class FLWorker:
             sketch_dim=self.config.verification.sketch_dim,
             masked_payload=masked_payload,
             prepared_payload=prepared_payload,
+            local_transform=local_transform,
         )
         return self.process_round(
             gradient_norm=gradient_norm,
@@ -4758,12 +5056,23 @@ class FLWorker:
         shard_index: int,
         epoch: int,
     ) -> WorkerResult:
+        _require_uint(shard_index, bits=16, name="shard_index")
+        if shard_index >= len(self.params.crt_primes):
+            raise ValueError("shard_index is outside the configured CRT shard set")
+        _require_uint(epoch, bits=32, name="epoch")
+        planned_steps = _require_uint(
+            self.config.worker.local_steps,
+            bits=32,
+            name="local_steps",
+            positive=True,
+        )
         # This is deliberately before `_pott_begin`: beginning PoTT mutates the
         # loader/recorder, and training writes per-step state. Recovery must not
         # touch either when an earlier submission may already be live.
         self.require_round_submission_safe(epoch, shard_index)
+        self._project_privacy_spend(planned_steps)
         recorder = self._pott_begin(trainer, epoch)
-        train_result = trainer.train_steps(self.config.worker.local_steps)
+        train_result = trainer.train_steps(planned_steps)
         # Reconcile again before persisting the transcript or entering the DP
         # section, closing the window in which a previously ambiguous submit
         # becomes visible while this local training call is running.
@@ -4779,37 +5088,92 @@ class FLWorker:
             transcript_meta=transcript_meta,
         )
 
-    def _compress_delta(self, delta: list[float]) -> tuple[list[float], dict[str, int]]:
-        """M6 versioned compression with error-feedback residual carry.
+    def _compress_delta(
+        self,
+        delta: list[float],
+        *,
+        shard_index: int,
+        adapter_only: bool,
+    ) -> tuple[list[int], dict[str, int], Any | None, Any | None]:
+        """Prepare a shard-local wire vector without advancing residual state.
 
         ``FLCHAIN_COMPRESSION=topk_ef`` enables top-k + error feedback
         (``FLCHAIN_TOPK`` sets k; default 1% of coordinates, min 32). The
-        residual persists on this worker across rounds. Returns
-        ``(delta', metadata)`` where metadata carries the compression
-        version recorded in the update metadata / DA transcript."""
+        residual is committed only after a confirmed chain submission. This
+        mode is local/dev-only until residual state and transform metadata are
+        protocol-bound and durable.
+
+        Returns ``(quantized, metadata, compressor, candidate)``. The final two
+        entries are ``None`` for the dense path.
+        """
         from .compression import (
             COMPRESSION_NONE,
             COMPRESSION_TOPK_EF_V1,
+            CompressionCandidate,
             CompressionConfig,
             ErrorFeedbackCompressor,
         )
 
-        mode = os.getenv("FLCHAIN_COMPRESSION", "none").strip().lower()
-        if mode not in ("topk_ef", "topk-ef", "topk"):
-            return list(delta), {
-                "compression_version": COMPRESSION_NONE,
-                "compression_top_k": 0,
-            }
-        compressor = getattr(self, "_compressor", None)
-        if compressor is None:
-            top_k = int(os.getenv("FLCHAIN_TOPK", "0")) or max(32, len(delta) // 100)
+        scale = 1 << self.config.verification.v2_quantization_bits
+        if self._compression_mode == "none":
+            return (
+                quantize_vector(
+                    delta,
+                    scale=scale,
+                    clip_norm=self.config.verification.max_l2_norm,
+                ),
+                {
+                    "compression_version": COMPRESSION_NONE,
+                    "compression_top_k": 0,
+                },
+                None,
+                None,
+            )
+
+        top_k = self._compression_top_k or max(32, len(delta) // 100)
+        top_k = min(top_k, len(delta))
+        context_key = (
+            int(self.config.chain.task_id),
+            int(shard_index),
+            bool(adapter_only),
+        )
+        settings = (
+            len(delta),
+            COMPRESSION_TOPK_EF_V1,
+            top_k,
+            self.config.verification.v2_quantization_bits,
+            float(self.config.verification.max_l2_norm),
+        )
+        entry = self._compressors.get(context_key)
+        if entry is None:
             compressor = ErrorFeedbackCompressor(
                 CompressionConfig(
-                    version=COMPRESSION_TOPK_EF_V1, top_k=min(top_k, len(delta))
+                    version=COMPRESSION_TOPK_EF_V1,
+                    top_k=top_k,
                 )
             )
-            self._compressor = compressor
-        return compressor.compress(delta), compressor.metadata()
+            self._compressors[context_key] = (settings, compressor)
+        else:
+            prior_settings, compressor = entry
+            if prior_settings != settings:
+                raise RuntimeError(
+                    "compression layout or settings changed within a task/shard"
+                )
+        candidate = compressor.prepare(
+            delta,
+            max_output_norm=self.config.verification.max_l2_norm,
+            quantization_scale=scale,
+        )
+        if not isinstance(candidate, CompressionCandidate):
+            raise RuntimeError("compressor returned an invalid candidate")
+        if candidate.quantized_values is None:
+            raise RuntimeError("compressor did not produce a quantized candidate")
+        return (
+            list(candidate.quantized_values),
+            compressor.metadata(),
+            compressor,
+            candidate,
+        )
 
     def process_v2_training_round(
         self,
@@ -4827,20 +5191,31 @@ class FLWorker:
         on-chain: a nonzero coordinate Merkle root (`update_root`), the masked
         payload hash, and the task's `params_id`.
 
-        M6 extensions (all opt-in, replayed identically by auditors):
+        M6 extensions:
         * adapter-only updates — a trainer flagged ``adapter_only`` (the
           ``lora`` model family) commits ONLY the trainable-parameter
           flatten (deterministic ordering contract:
           ``model_vector.flatten_trainable_state``);
-        * versioned compression — ``FLCHAIN_COMPRESSION=topk_ef`` applies
-          top-k + error feedback before quantization (version recorded in
-          the update metadata);
+        * experimental local/dev compression — ``FLCHAIN_COMPRESSION=topk_ef``
+          applies shard-local top-k + error feedback. Production rejects this
+          mode until transform metadata and residual state are protocol-bound;
         * shard coordinate ranges — with ``FLCHAIN_SHARD_RANGES=1`` and a
           multi-shard task the worker commits/uploads ONLY its shard's
           fixed coordinate window (``vector_meta.vector_len`` = uniform
           window size ``ceil(len/num_shards)``, zero-padded last shard).
         """
+        _require_uint(shard_index, bits=16, name="shard_index")
+        if shard_index >= len(self.params.crt_primes):
+            raise ValueError("shard_index is outside the configured CRT shard set")
+        _require_uint(epoch, bits=32, name="epoch")
+        planned_steps = _require_uint(
+            self.config.worker.local_steps,
+            bits=32,
+            name="local_steps",
+            positive=True,
+        )
         self.require_round_submission_safe(epoch, shard_index)
+        self._project_privacy_spend(planned_steps)
         adapter_only = bool(getattr(trainer, "adapter_only", False))
         recorder = self._pott_begin(trainer, epoch)
         if adapter_only:
@@ -4849,14 +5224,29 @@ class FLWorker:
             before, _ = flatten_trainable_state(trainer.model)
         else:
             before, _ = flatten_state(trainer.model.state_dict())
-        train_result = trainer.train_steps(self.config.worker.local_steps)
+        train_result = trainer.train_steps(planned_steps)
         self.require_round_submission_safe(epoch, shard_index)
         if adapter_only:
             after, _ = flatten_trainable_state(trainer.model)
         else:
             after, _ = flatten_state(trainer.model.state_dict())
         delta = [a - b for a, b in zip(after, before, strict=True)]
-        delta, compression_meta = self._compress_delta(delta)
+        _require_finite_vector(delta, name="model delta")
+        num_shards = len(self.params.crt_primes)
+        if _env_flag("FLCHAIN_SHARD_RANGES") and num_shards > 1:
+            from .model_sharding import shard_slice
+
+            # Compression residuals are shard-local. Selecting top-k on the
+            # full model first would consume coordinates this shard can never
+            # submit and can turn an honest shard update into all zeros.
+            delta = shard_slice(delta, num_shards, int(shard_index), pad_value=0.0)
+        quantized, compression_meta, compressor, compression_candidate = (
+            self._compress_delta(
+                delta,
+                shard_index=shard_index,
+                adapter_only=adapter_only,
+            )
+        )
         # LOW-16: the aggregator dequantizes with ITS v2_quantization_bits, so
         # our bits must stay within the signed width of the 16-byte coordinate
         # encoding both ends exchange; a bits value beyond that could not
@@ -4869,16 +5259,6 @@ class FLWorker:
                 f"{max_bits} bits representable in {DEFAULT_VECTOR_INT_BYTES}-byte "
                 "quantized coordinates"
             )
-        quantized = quantize_vector(
-            delta,
-            scale=1 << self.config.verification.v2_quantization_bits,
-            clip_norm=self.config.verification.max_l2_norm,
-        )
-        num_shards = len(self.params.crt_primes)
-        if _env_flag("FLCHAIN_SHARD_RANGES") and num_shards > 1:
-            from .model_sharding import shard_slice
-
-            quantized = shard_slice(quantized, num_shards, int(shard_index))
         transcript_meta = self._pott_finish(recorder)
         result = self.process_v2_vector_round(
             gradient_norm=train_result.gradient_norm,
@@ -4890,10 +5270,13 @@ class FLWorker:
             loss=train_result.loss,
             transcript_meta=transcript_meta,
             payload_preparer=payload_preparer,
+            local_transform={
+                "compression": dict(compression_meta),
+                "adapter_only": adapter_only,
+            },
         )
-        if result.v2_update is not None:
-            result.v2_update["compression"] = dict(compression_meta)
-            result.v2_update["adapter_only"] = adapter_only
+        if compressor is not None:
+            compressor.commit(compression_candidate)
         return result
 
 
@@ -5026,7 +5409,7 @@ def _is_vrf_context_rejection(exc: BaseException) -> bool:
     """
 
     # Runtime pallet index 6 is FlPow and its current VrfProofInvalid variant
-    # is 35 (0x23). Python refuses pre-spec-38 runtimes, so this exact numeric
+    # is 35 (0x23). Python refuses pre-spec-39 runtimes, so this exact numeric
     # fallback is scoped to the same public runtime interface it supports.
     module_index = getattr(exc, "module_index", None)
     error_index = getattr(exc, "error_index", None)
@@ -5227,17 +5610,14 @@ def _validate_replay_commitment(
         or int(commitment.shard_index) != int(shard_index)
         or int(commitment.num_samples) != int(replay["num_samples"])
         or int(commitment.num_steps) != int(replay["num_steps"])
-        or int(commitment.gradient_norm_quantized)
-        != int(replay["quantized_norm"])
+        or int(commitment.gradient_norm_quantized) != int(replay["quantized_norm"])
         or str(commitment.model_hash) != str(replay["model_hash"])
         or int(commitment.verification_profile)
         != int(flchain_pb2.VERIFICATION_PROFILE_V2_SKETCH)
         or int(commitment.protocol_version) != PAYLOAD_PROTOCOL_VERSION
         or bytes(commitment.update_root) != bytes(loaded["update_root"])
-        or bytes(commitment.masked_payload_hash)
-        != bytes(loaded["masked_payload_hash"])
-        or bytes(commitment.vector_meta.payload_root)
-        != bytes(loaded["payload_root"])
+        or bytes(commitment.masked_payload_hash) != bytes(loaded["masked_payload_hash"])
+        or bytes(commitment.vector_meta.payload_root) != bytes(loaded["payload_root"])
         or int(commitment.vector_meta.vector_len) != int(loaded["vector_length"])
         or int(commitment.vector_meta.chunk_count) != int(loaded["total_chunks"])
         or len(bytes(commitment.params_id)) != 32
@@ -5455,15 +5835,27 @@ def _build_v2_update_metadata(
     masked_payload: bytes | None = None,
     chunk_size: int = 1024,
     prepared_payload: dict[str, Any] | None = None,
+    local_transform: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    local_transform = _normalize_local_transform(local_transform)
     if not quantized_values:
         raise ValueError("quantized_values must not be empty")
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
-    salts = salts or [os.urandom(16) for _ in quantized_values]
+    if salts is None:
+        salts = [os.urandom(16) for _ in quantized_values]
     if len(salts) != len(quantized_values):
         raise ValueError("salts and quantized_values must have the same length")
-    sketch_seed = sketch_seed or os.urandom(32)
+    if any(
+        not isinstance(salt, (bytes, bytearray)) or len(salt) != 16 for salt in salts
+    ):
+        raise ValueError("each coordinate salt must be exactly 16 bytes")
+    salts = [bytes(salt) for salt in salts]
+    if sketch_seed is None:
+        sketch_seed = os.urandom(32)
+    if not isinstance(sketch_seed, (bytes, bytearray)):
+        raise ValueError("sketch_seed must be 32 bytes")
+    sketch_seed = bytes(sketch_seed)
     if len(sketch_seed) != 32:
         raise ValueError("sketch_seed must be 32 bytes")
     if len(params_id) != 32:
@@ -5472,7 +5864,7 @@ def _build_v2_update_metadata(
     update_root = coordinate_merkle_root(quantized_values, salts)
     if prepared_payload is None:
         if (
-            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+            normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
             == "production"
         ):
             raise RuntimeError(
@@ -5585,6 +5977,10 @@ def _build_v2_update_metadata(
             "payload_root": prepared_manifest.root,
             "masked_payload_hash": masked_payload_hash,
         },
+        # Local/dev observability only. Production rejects non-dense
+        # compression until these fields and the residual transition are
+        # protocol-bound and durably journaled.
+        "local_transform": dict(local_transform or {}),
     }
 
 
@@ -5805,9 +6201,7 @@ def _threshold_plan_hash(
     return hashlib.sha256(out).digest()
 
 
-def _threshold_reveal_digest(
-    *, context_id: int, plan_hash: bytes, reveal
-) -> bytes:
+def _threshold_reveal_digest(*, context_id: int, plan_hash: bytes, reveal) -> bytes:
     out = bytearray(_THRESHOLD_REVEAL_DOMAIN)
     out.extend(THRESHOLD_UNMASK_PROTOCOL_VERSION.to_bytes(4, "big"))
     out.extend(int(context_id).to_bytes(8, "big"))
@@ -6189,9 +6583,7 @@ def _submit_v2_data_plane(
         epoch=epoch,
         opening=opening,
         payload_root=bytes(v2_update["prepared_payload"]["payload_root"]),
-        masked_payload_hash=bytes(
-            v2_update["prepared_payload"]["masked_payload_hash"]
-        ),
+        masked_payload_hash=bytes(v2_update["prepared_payload"]["masked_payload_hash"]),
     )
     if getattr(opening_response, "accepted", False) is not True:
         raise RuntimeError("aggregator did not durably accept the sketch opening")
@@ -6369,7 +6761,8 @@ def _public_params_from_proto(proto_params) -> PublicParams:
     # small demo group). The chain independently re-validates at submission, but
     # this fails fast rather than wasting a training round on degenerate params.
     allow_insecure_demo = (
-        os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() != "production"
+        normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))
+        != "production"
     )
     params.validate(allow_insecure_demo=allow_insecure_demo)
     return params
@@ -6444,6 +6837,127 @@ def _single_implicit_shard(assigned: list[int]) -> int | None:
     return unique[0]
 
 
+def _trainer_update_vector_length(trainer: Any) -> int:
+    """Count the exact V2 coordinate layout without materializing a vector."""
+    model = getattr(trainer, "model", None)
+    if model is None:
+        raise ValueError("trainer must expose its model for V2 shape validation")
+    if bool(getattr(trainer, "adapter_only", False)):
+        values = [
+            parameter
+            for _name, parameter in model.named_parameters()
+            if getattr(parameter, "requires_grad", True)
+        ]
+    else:
+        state = model.state_dict()
+        values = list(state.values())
+    total = 0
+    for value in values:
+        numel = getattr(value, "numel", None)
+        if not callable(numel):
+            raise TypeError("V2 model state must contain tensor-like values")
+        count = numel()
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("V2 model state returned an invalid coordinate count")
+        total += count
+    return _require_uint(total, bits=64, name="V2 model vector length", positive=True)
+
+
+def _validate_v2_model_shape(
+    trainer: Any,
+    *,
+    sketch_dim: int,
+    num_shards: int,
+    shard_ranges: bool,
+    model_name: str,
+) -> tuple[int, int]:
+    """Fail before training when one submitted vector cannot satisfy V2."""
+    sketch_dim = _require_uint(sketch_dim, bits=32, name="sketch_dim", positive=True)
+    num_shards = _require_uint(num_shards, bits=16, name="num_shards", positive=True)
+    if type(shard_ranges) is not bool:
+        raise ValueError("shard_ranges must be a boolean")
+    full_vector_length = _trainer_update_vector_length(trainer)
+    committed_vector_length = full_vector_length
+    if shard_ranges and num_shards > 1:
+        committed_vector_length = (full_vector_length + num_shards - 1) // num_shards
+    if committed_vector_length < sketch_dim:
+        raise RuntimeError(
+            "worker model is incompatible with the finalized task sketch: "
+            f"model={model_name!r}, full_vector_length={full_vector_length}, "
+            f"committed_vector_length={committed_vector_length}, "
+            f"sketch_dim={sketch_dim}"
+        )
+    return full_vector_length, committed_vector_length
+
+
+def _apply_authoritative_sketch_config(
+    config: FLConfig, active_params_id: bytes, sketch: Mapping[str, Any]
+) -> None:
+    """Pin worker vector encoding to the task policy read from chain state."""
+    if (
+        not isinstance(active_params_id, (bytes, bytearray))
+        or len(active_params_id) != 32
+    ):
+        raise ValueError("active public-parameter id must be exactly 32 bytes")
+    active_params_id = bytes(active_params_id)
+    if not any(active_params_id):
+        raise ValueError("active public-parameter id must be non-zero")
+    quantization_bits = _require_uint(
+        sketch.get("quantization_bits"),
+        bits=16,
+        name="task sketch quantization_bits",
+        positive=True,
+    )
+    max_l2_norm_quantized = _require_uint(
+        sketch.get("max_l2_norm_quantized"),
+        bits=128,
+        name="task sketch max_l2_norm_quantized",
+        positive=True,
+    )
+    params_id = sketch.get("params_id")
+    if not isinstance(params_id, (bytes, bytearray)) or len(params_id) != 32:
+        raise ValueError("task sketch params_id must be exactly 32 bytes")
+    params_id = bytes(params_id)
+    if not any(params_id):
+        raise ValueError("task sketch params_id must be non-zero")
+    if params_id != active_params_id:
+        raise RuntimeError(
+            "task sketch params_id differs from the active public parameters"
+        )
+    config.verification.v2_quantization_bits = quantization_bits
+    try:
+        max_l2_norm = max_l2_norm_quantized / (1 << quantization_bits)
+    except OverflowError as exc:
+        raise ValueError(
+            "task sketch max_l2_norm exceeds worker numeric support"
+        ) from exc
+    if int(round(max_l2_norm * (1 << quantization_bits))) != max_l2_norm_quantized:
+        raise ValueError(
+            "task sketch max_l2_norm is not exactly representable by the worker"
+        )
+    config.verification.max_l2_norm = max_l2_norm
+    config.verification.sketch_dim = _require_uint(
+        sketch.get("sketch_dim"),
+        bits=32,
+        name="task sketch sketch_dim",
+        positive=True,
+    )
+    config.verification.opened_coords_per_round = _require_uint(
+        sketch.get("opened_coords_per_round"),
+        bits=32,
+        name="task sketch opened_coords_per_round",
+        positive=True,
+    )
+    config.verification.min_worker_stake = _require_uint(
+        sketch.get("min_worker_stake"),
+        bits=128,
+        name="task sketch min_worker_stake",
+        positive=True,
+    )
+    config.verification.rsa_params_id = params_id.hex()
+    config.verification.validate()
+
+
 def _apply_privacy_env(config: FLConfig) -> None:
     """Apply and validate worker DP policy environment overrides."""
     config.privacy.max_gradient_norm = float(
@@ -6457,16 +6971,29 @@ def _apply_privacy_env(config: FLConfig) -> None:
     config.privacy.dp_sampling_rate = float(
         os.getenv("DP_SAMPLING_RATE", str(config.privacy.dp_sampling_rate))
     )
-    if config.privacy.max_gradient_norm <= 0:
-        raise ValueError("MAX_GRADIENT_NORM must be positive")
-    if config.privacy.dp_sigma <= 0:
-        raise ValueError("DP_SIGMA must be positive")
-    if config.privacy.dp_target_epsilon <= 0:
-        raise ValueError("DP_TARGET_EPSILON must be positive")
-    if not 0 < config.privacy.dp_delta < 1:
-        raise ValueError("DP_DELTA must be between 0 and 1")
-    if not 0 < config.privacy.dp_sampling_rate <= 1:
-        raise ValueError("DP_SAMPLING_RATE must be in (0, 1]")
+    if (
+        not math.isfinite(config.privacy.max_gradient_norm)
+        or config.privacy.max_gradient_norm <= 0
+    ):
+        raise ValueError("MAX_GRADIENT_NORM must be positive and finite")
+    if not math.isfinite(config.privacy.dp_sigma) or config.privacy.dp_sigma <= 0:
+        raise ValueError("DP_SIGMA must be positive and finite")
+    if (
+        not math.isfinite(config.privacy.dp_target_epsilon)
+        or config.privacy.dp_target_epsilon <= 0
+    ):
+        raise ValueError("DP_TARGET_EPSILON must be positive and finite")
+    if (
+        not math.isfinite(config.privacy.dp_delta)
+        or not 0 < config.privacy.dp_delta < 1
+    ):
+        raise ValueError("DP_DELTA must be finite and between 0 and 1")
+    if (
+        not math.isfinite(config.privacy.dp_sampling_rate)
+        or not 0 < config.privacy.dp_sampling_rate <= 1
+    ):
+        raise ValueError("DP_SAMPLING_RATE must be finite and in (0, 1]")
+    config.privacy.validate()
 
 
 def _build_chain_client(config: FLConfig, chain_backend: str):
@@ -6580,7 +7107,9 @@ def _build_worker_audit_reveal_store(
 def main() -> int:
     config = FLConfig()
     chain_backend = os.getenv("CHAIN_BACKEND", "memory").lower()
-    deployment_mode = os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+    deployment_mode = normalize_deployment_mode(
+        os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    )
 
     config.chain.rpc_url = os.getenv("CHAIN_RPC_URL", config.chain.rpc_url)
     if chain_backend == "substrate" and "TASK_ID" not in os.environ:
@@ -6598,6 +7127,10 @@ def main() -> int:
     config.worker.batch_size = int(
         os.getenv("BATCH_SIZE", str(config.worker.batch_size))
     )
+    # Reject malformed operator input before applying the Substrate minimum;
+    # otherwise a negative LOCAL_STEPS value would be silently repaired by
+    # max(50, value) and the original configuration error would disappear.
+    config.worker.validate()
     if chain_backend == "substrate":
         config.worker.local_steps = max(50, config.worker.local_steps)
 
@@ -6621,6 +7154,15 @@ def main() -> int:
         )
     )
     round_watchdog = RoundWatchdog(round_watchdog_seconds)
+
+    # Validate every configuration and wire identity before opening a network
+    # connection or starting any trainer/aggregator side effect.
+    config.chain.validate()
+    config.privacy.validate()
+    config.verification.validate()
+    config.worker.validate()
+    _require_uint(shard_index, bits=16, name="SHARD_INDEX")
+    _require_uint(initial_epoch, bits=32, name="EPOCH")
 
     chain_client = _build_chain_client(config, chain_backend)
     if hasattr(chain_client, "wait_until_ready"):
@@ -6655,22 +7197,48 @@ def main() -> int:
             worker.update_public_params(chain_params, params_id=chain_params_id)
         elif deployment_mode == "production":
             raise RuntimeError("production task public parameters are not configured")
-    # WORKER_MODEL selects what this worker actually trains (model_zoo):
-    # "demo" keeps the tiny regressor; "mnist-cnn" is the first real model.
+    # Submit with the profile the on-chain task actually requires. Runtimes with
+    # AllowV1Tasks=false only accept V2Sketch tasks, and fl-pow rejects any
+    # commitment whose profile differs from the task's. Substrate clients read
+    # the complete sketch policy from one finalized task snapshot; those chain
+    # values, not local defaults, drive vector encoding and openings.
+    task_profile = "V1Norm"
+    authoritative_sketch = None
+    if hasattr(chain_client, "get_task_sketch_config"):
+        authoritative_sketch = chain_client.get_task_sketch_config(config.chain.task_id)
+        if authoritative_sketch is not None:
+            task_profile = "V2Sketch"
+            _apply_authoritative_sketch_config(
+                config, worker.params_id, authoritative_sketch
+            )
+    elif hasattr(chain_client, "get_task_verification_profile"):
+        task_profile = chain_client.get_task_verification_profile(config.chain.task_id)
+    if (
+        deployment_mode == "production"
+        and task_profile == "V2Sketch"
+        and authoritative_sketch is None
+    ):
+        raise RuntimeError("production V2 worker requires finalized task sketch config")
+
+    # WORKER_MODEL selects what this worker actually trains (model_zoo).
+    # The default demo-v2 has 256 coordinates and satisfies the V2 sketch
+    # floor; the 9-coordinate "demo" fixture remains legacy/test-only.
     from .model_zoo import build_trainer as build_zoo_trainer
 
+    model_name = os.getenv("WORKER_MODEL", "demo-v2")
     trainer = build_zoo_trainer(
-        os.getenv("WORKER_MODEL", "demo"),
+        model_name,
         batch_size=config.worker.batch_size,
         max_grad_norm=config.privacy.max_gradient_norm,
     )
-
-    # Submit with the profile the on-chain task actually requires. Runtimes with
-    # AllowV1Tasks=false only accept V2Sketch tasks, and fl-pow rejects any
-    # commitment whose profile differs from the task's.
-    task_profile = "V1Norm"
-    if hasattr(chain_client, "get_task_verification_profile"):
-        task_profile = chain_client.get_task_verification_profile(config.chain.task_id)
+    if task_profile == "V2Sketch":
+        _validate_v2_model_shape(
+            trainer,
+            sketch_dim=config.verification.sketch_dim,
+            num_shards=len(worker.params.crt_primes),
+            shard_ranges=_env_flag("FLCHAIN_SHARD_RANGES"),
+            model_name=model_name,
+        )
 
     # Closed federated loop (docs/SOAK_M1_RESULTS.md §7.6): before each epoch,
     # pull the aggregator's accumulated global mean-delta and load

@@ -17,13 +17,13 @@
     \node[layer, fill=red!8] (l1) at (0, 0.2) {\textbf{Layer 1: Compute Nodes} \\ GPU workers $\cdot$ CPU workers $\cdot$ Edge devices $\cdot$ Storage};
     \node[layer, fill=purple!8] (l0) at (0, -1.4) {\textbf{Layer 0: Private Data Silos} \\ Data normally stays local; selected T1 records go to the audit committee};
 \end{tikzpicture}
-\caption{Five-layer architecture of \flchain{}. Data never leaves Layer~0; only gradient commitments and proofs flow upward through the stack.}
+\caption{Five-layer architecture of \flchain{}. Training data normally stays in Layer~0; selected T1 audit records may be disclosed to an authorized committee under the documented audit policy.}
 \label{fig:architecture}
 \end{figure}
 
 \subsection{Layer 0: Private Data Silos}
 
-The foundation of \flchain{} is the recognition that the most valuable training data cannot---and should not---be moved. Layer~0 represents the physical locations where data resides: hospital electronic health record systems, bank transaction databases, IoT sensor networks, and enterprise data warehouses. \flchain{} makes a hard architectural guarantee: \emph{raw data never crosses a Layer~0 boundary}. Only gradient updates, protected by differential privacy noise and masked by the secure aggregation protocol, leave the data silo.
+The foundation of \flchain{} is the recognition that the most valuable training data should normally remain at its origin. Layer~0 represents the physical locations where data resides: hospital electronic health record systems, bank transaction databases, IoT sensor networks, and enterprise data warehouses. Model updates leave the silo under secure-aggregation masking. Per-sample DP-SGD is an optional profile capability, not a default or chain-proven property. A selected T1 PoTT audit can disclose a bounded set of raw records to its authorized committee; deployments that cannot accept that channel must use a future T2/T3 profile, neither of which is admitted today.
 
 Each data silo runs a lightweight \flchain{} agent that handles local data loading, preprocessing, and privacy-preserving batch sampling. The agent exposes a standardized interface to the worker daemon at Layer~1, abstracting away the heterogeneity of underlying data storage systems.
 
@@ -47,7 +47,7 @@ The blockchain layer provides the trust anchor for the entire system. It is impl
 \begin{description}
     \item[\texttt{fl-pow}] Manages gradient commitment storage, on-chain NIZK verification ($\Rrange{}$ and $\Rmod{}$), adaptive difficulty adjustment, and VRF-based probabilistic audits.
     \item[\texttt{task-registry}] Handles the lifecycle of training tasks: creation, shard-to-worker assignment, progress tracking, and completion.
-    \item[\texttt{rewards}] Implements Shapley-weighted reward distribution, reputation scoring, and slashing execution.
+    \item[\texttt{rewards}] Implements per-commitment payouts scaled by a worker-local quality factor, reputation scoring, and slashing execution. A Shapley-style helper exists but is not used by current settlement.
     \item[\texttt{dpos}] Manages delegate election via stake-weighted voting, round-robin block authoring among the top 21 delegates, and epoch transitions.
 \end{description}
 
@@ -60,7 +60,7 @@ The coordination layer orchestrates the interaction between workers and the bloc
 \begin{description}
     \item[Task Scheduler] Assigns model shards to workers based on GPU memory capacity, network bandwidth, and on-chain reputation scores. The scheduler uses a capacity-aware algorithm that ensures each shard has sufficient redundancy (multiple workers per shard) for dropout tolerance.
 
-    \item[Secure Aggregator] Runs the four-phase Bonawitz secure aggregation protocol~\cite{bonawitz2017secure}: registration, key exchange, masked input collection, and unmasking. Because the VSS layer at Layer~2 has already validated all inputs, the aggregator operates under semi-honest assumptions without malicious-input consistency checks.
+    \item[Secure Aggregator] Runs the four-phase Bonawitz secure aggregation protocol~\cite{bonawitz2017secure}: registration, key exchange, masked input collection, and unmasking. Pairwise masking provides confidentiality under the documented semi-honest and threshold-collusion assumptions. The scalar VSS relation does not validate masked update vectors, so payload binding, sampled openings, robust filtering, and abort handling remain separate controls.
 
     \item[Validator Pool] Maintains the set of active validators that verify gradient commitments on-chain. Validators execute the NIZK verification pipeline (structural checks, $\Rrange{}$ verification, $\Rmod{}$ verification) and optionally perform probabilistic re-execution audits.
 \end{description}
@@ -77,7 +77,7 @@ The application layer exposes \flchain{}'s capabilities to end users through:
 
 \subsection{Cross-Layer Data Flow}
 
-The critical invariant of the architecture is the \emph{information gradient}: raw data flows only within Layer~0, gradient vectors (protected by DP noise and secure aggregation masks) flow between Layers~0--3, and only scalar commitments with cryptographic proofs reach the blockchain at Layer~2. This ensures that the on-chain verification burden is minimal ($\sim$50ms per commitment) while the privacy guarantees are maximal (no party sees any other party's raw gradients).
+The architecture deliberately separates data-plane confidentiality from on-chain proof scope. Masked model-update vectors flow between workers and the aggregator, while scalar and vector-root commitments plus narrow cryptographic proofs reach Layer~2. Optional Opacus profiles can add per-sample DP-SGD, but the chain does not prove that execution. Selected T1 audit records are a separate, explicitly bounded disclosure channel. The result keeps on-chain verification narrow without claiming end-to-end privacy beyond the controls that actually ran.
 
 \begin{table}[htbp]
 \centering

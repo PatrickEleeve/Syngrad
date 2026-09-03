@@ -1,7 +1,8 @@
-//! ContributionWeight computation (spec 14 rename of the former
-//! `shapley.rs` — the algorithm is still a Shapley-style permutation-sampling
-//! approximation over a concave coalition utility, hence
-//! "ContributionWeight (Shapley-style approximation)" in the docs).
+//! ContributionWeight helper (spec 14 rename of the former `shapley.rs`). It is
+//! a permutation-sampling approximation over a concave resource/quality
+//! utility, not coalition-model validation loss. Current
+//! `settle_epoch_rewards_batch` uses [`quality_factor_bps`] directly and does
+//! not use these normalized weights.
 //!
 //! ## Weighting-function properties (Sybil resistance)
 //!
@@ -10,18 +11,18 @@
 //! COALITION TOTAL, and shard coverage is a plain additive total — so
 //! splitting one identity's contribution across k Sybil identities never
 //! increases the grand-coalition utility, and the normalized weights always
-//! sum to (at most) one. Combined with the per-commitment sample cap applied
-//! at observer time (`Config::MaxSamplesPerCommitment`) and per-commitment
-//! pool funding, a Sybil split can never pay more in total than the merged
-//! identity (locked in by `sybil_split_does_not_increase_total_reward` and
-//! the proptest suite in `tests.rs`). No change to the base utility was
+//! sum to (at most) one. For callers of this helper, the per-commitment sample
+//! cap applied at observer time (`Config::MaxSamplesPerCommitment`) keeps a
+//! Sybil split from increasing the helper's combined normalized allocation
+//! (locked in by `sybil_split_does_not_increase_total_reward` and the proptest
+//! suite in `tests.rs`). No change to the base utility was
 //! needed for the Sybil property: it was already sqrt-concave; spec 14 only
 //! adds the per-identity multipliers below (which are split-neutral — a
 //! clone inherits the same factors).
 //!
 //! ## Scoring inputs (spec 14)
 //!
-//! On top of the Shapley-style marginal over (samples, steps, commitments,
+//! On top of the helper's marginal over (samples, steps, commitments,
 //! shard coverage, quality), each worker's marginal total is scaled by a
 //! per-identity multiplier folding in:
 //!
@@ -32,8 +33,8 @@
 //!   `WorkerCapabilities.reliability_bps`, mapped to `[0.5, 1.0]`;
 //! * **clipped loss delta** — the attestation committee's median
 //!   `report_round_loss` value for the epoch's finalized round, clipped to
-//!   `±max_loss_delta_milli` and mapped to a `[0.4, 1.6]` factor — the
-//!   α-dominant performance term of the reward formula (α = 0.6).
+//!   `±max_loss_delta_milli` and mapped to a `[0.4, 1.6]` factor. Worker
+//!   alignment turns the round-level delta into a per-worker signal.
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use scale_info::TypeInfo;
@@ -180,10 +181,10 @@ fn coalition_utility<AccountId>(
 }
 
 /// Per-identity multiplier folding audit pass rate, reliability and the
-/// clipped loss delta into the marginal weight (see module docs). Returned
-/// as a `(numerator, denominator)` fixed-point factor; only RATIOS between
-/// identities matter (weights are re-normalized), so no absolute scale is
-/// implied.
+/// clipped loss/alignment signal into a quality score (see module docs).
+/// Returned as a `(numerator, denominator)` fixed-point factor: the helper uses
+/// ratios between identities, while [`quality_factor_bps`] normalizes it
+/// against the maximum attainable value for live payout.
 fn score_multiplier<AccountId>(
     score: &ContributionScore<AccountId>,
     max_loss_delta_milli: u32,
@@ -195,8 +196,8 @@ fn score_multiplier<AccountId>(
     // Reliability in [0.5, 1.0]: 5_000 + reliability_bps / 2.
     let reliability_bps = 5_000u128 + (score.reliability_bps.min(10_000) as u128) / 2;
 
-    // Performance (α-dominant, α = 0.6): clipped delta mapped to
-    // [4_000, 16_000] bps. Positive delta = loss reduction = boost.
+    // Performance: clipped delta mapped to [4_000, 16_000] bps. Positive
+    // delta = loss reduction = boost.
     //
     // S5: the round delta says whether the ROUND helped; the alignment says
     // whether THIS worker pulled with it, and at what magnitude. Their
@@ -220,14 +221,9 @@ fn score_multiplier<AccountId>(
 /// This identity's OWN quality factor in bps (0..=10_000), independent of
 /// whoever else settles in the same batch.
 ///
-/// ContributionWeights are relative and re-normalized WITHIN a settlement
-/// batch, so a singleton batch always weights to `Perbill::one()`. Settling
-/// with `max_recipients = 1` therefore paid a worker its full base
-/// entitlement with no quality multiplier at all — and settlement is a
-/// permissionless crank, so anyone could choose that batching. Settlement
-/// caps each payout by this factor, which depends only on the worker's own
-/// audit record, reliability and loss delta, so splitting batches can never
-/// pay MORE than the honest full-batch computation would.
+/// This is the live settlement factor. It depends only on the worker's own
+/// audit record, reliability, and loss/alignment signal, so permissionless
+/// batch boundaries cannot change the worker's quality adjustment.
 pub fn quality_factor_bps<AccountId>(
     score: &ContributionScore<AccountId>,
     max_loss_delta_milli: u32,
@@ -247,9 +243,9 @@ pub fn quality_factor_bps<AccountId>(
     factor.min(10_000) as u32
 }
 
-/// Compute normalized ContributionWeights (Shapley-style approximation) for
-/// one settlement batch. `max_loss_delta_milli` is the loss-delta clip bound
-/// (`Config::MaxLossDeltaMilli`).
+/// Compute normalized ContributionWeights for callers that explicitly opt into
+/// the concave-utility permutation helper. Current payout settlement does not
+/// call this function. `max_loss_delta_milli` is the loss-delta clip bound.
 ///
 /// Renamed from `approximate_shapley_weights` in spec 14; the deprecated
 /// alias in the crate root forwards here for one release.

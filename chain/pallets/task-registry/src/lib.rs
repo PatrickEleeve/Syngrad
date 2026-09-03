@@ -2097,7 +2097,7 @@ pub mod pallet {
         /// `reliability_bps` was validated at registration and then thrown
         /// away — every worker sat at `InitialWorkerReliabilityBps` forever,
         /// so the "chain-maintained reliability" the rewards pallet folds
-        /// into its ContributionWeight was a constant and the scoring
+        /// into its worker-local payout quality factor was a constant and the scoring
         /// dimension was dead. An exponential moving average over audit
         /// verdicts (pass -> 10_000, fail -> 0, weight 1/8) makes it a real
         /// signal without letting a single verdict dominate.

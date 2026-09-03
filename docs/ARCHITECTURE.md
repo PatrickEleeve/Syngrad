@@ -7,7 +7,7 @@ architecture, component interactions, and design decisions.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `38` |
+| Runtime `spec_version` | `39` |
 | FL protocol version | `6` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -52,7 +52,7 @@ architecture, component interactions, and design decisions.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `38` |
+| Python min supported runtime spec | `39` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -112,7 +112,7 @@ chain/
 └── pallets/
     ├── fl-pow/             # FL contribution verification, PoTT audits, committee voting
     ├── task-registry/      # Training task lifecycle: create → assign → complete
-    ├── rewards/            # Token economics: ContributionWeight rewards + slashing + reputation
+    ├── rewards/            # Per-commitment rewards + quality factor + slashing/reputation
     ├── aggregation/        # Per-shard commit → opening → proposal → attestation rounds
     └── dpos/               # DPoS election + Session validator/key rotation
 ```
@@ -164,7 +164,7 @@ fl/flchain_fl/
 ├── gradient_quantizer.py  # float32 gradient norm → fixed-point integer S
 ├── secure_agg.py       # Bonawitz full-width modular masking (Z_2^k) + threshold unmask
 ├── dp.py               # scalar-norm DP + RDP accountant + optional Opacus DP-SGD (attach_dp_to_model)
-├── strategy.py         # FedAvgChain: contribution-weighted (Shapley-style) aggregation + IPFS upload
+├── strategy.py         # Legacy Flower simulation heuristic + checkpoint upload
 ├── model_sharding.py   # PipelineParallelism: layer partitioning + shard management
 ├── ipfs_client.py      # IPFS upload/download (falls back to LocalFileStorage)
 ├── data_loader.py      # Privacy-preserving batched data loading
@@ -199,7 +199,7 @@ TaskRegistry pallet                    (on-chain)
 Worker daemon                          (off-chain Python)
     │  1. Pull shard weights from IPFS (model_cid)
     │  2. Train k steps; per-sample DP-SGD is optional, not chain-enforced
-    │  3. Quantize gradient norm: S = int(‖∇‖ * 2^bits)
+    │  3. Quantize DP-noised per-step mean norm telemetry (not training proof)
     │  4. Lift: S_lifted = S + u * p_0
     │  5. Commit: C_S = g^S_lifted · h^r mod N
     │  6. Prove: π_range (Boudot), π_mod (Σ-protocol)
@@ -211,7 +211,7 @@ FL-PoW pallet                          (on-chain NIZK verification)
     │  Phase 2: verify π_range via Boudot sub-proofs
     │  Phase 3: verify π_mod via Σ-protocol equation
     │  Phase 4: delayed VRF audit selection (25% in the current manifest)
-    │  Phase 5: statistical anomaly check (norm deviation)
+    │  Phase 5: worker/VRF identity checks; norm telemetry has no security role
     │  → store in VerifiedCommitments[task_id]
     │  If selected: retain reward escrow; worker publishes an authenticated
     │  reveal; an exact 7/7 eligible committee votes in separate commit/reveal
@@ -230,9 +230,9 @@ Rewards pallet                         (on-chain)
     │  terminal; unresolved workers remain escrowed behind a bounded cursor
     │  Draw real creator escrow into the fl/rewar sovereign pot before
     │  recording the corresponding epoch-pool liability
-    │  ContributionWeight (Shapley-style approximation, permutation sampling)
-    │  × audit pass rate × reliability × clipped loss delta (spec 14)
-    │  R_i = 0.6·ΔL_i + 0.2·Rep_i + 0.2·Stake_i
+    │  BaseRewardPerCommitment × commitment count × worker-local quality
+    │  quality = audit pass rate × reliability × clipped
+    │  round-loss-delta/leave-one-out-alignment performance factor
     │  settle_epoch_rewards_batch → one-block-delayed PendingRewards
     │  mature_rewards (bounded crank) → ClaimableRewards
     │  claim_rewards (beneficiary signature) → real pot transfer
@@ -274,13 +274,13 @@ Two tracks run asynchronously and synchronise at **epoch** boundaries.
 > a block as settled. Earlier drafts that describe "no finality gadget" or
 > "GRANDPA future work" are superseded.
 
-### FL-PoW Track (compute verification)
+### FL-PoW Track (contribution checks and sampled audits)
 
 - **Participants**: all registered workers
 - **Cycle**: one round per epoch (~10 min = 200 DPoS blocks)
-- **Work**: `k` local SGD steps (adaptive, targeting 30 s/round)
-- **Proof**: VSS integer commitment + Σ-protocol NIZKs (on-chain verified)
-- **Purpose**: bind the submitted scalar/vector evidence and probabilistically
+- **Claimed work**: `k` local SGD steps (adaptive, targeting 30 s/round)
+- **Evidence**: VSS scalar commitment/NIZKs plus separate vector roots/openings
+- **Purpose**: check the submitted scalar/vector bindings and probabilistically
   check useful work by re-executing every selected step. This is an `m`-of-`k`
   spot check, not a cryptographic proof that all claimed training ran.
 
@@ -295,7 +295,7 @@ decoupling also means a stalled training task never halts block production.
 ## Cryptographic Stack
 
 ```
-Gradient norm (float)
+Worker-selected norm telemetry (float; untrusted by consensus)
     │  gradient_quantizer.py
     ▼
 Quantized integer S  (32-bit fixed-point)
@@ -311,7 +311,7 @@ Integer commitment  C_S = g^S_lifted · h^r mod N  (2048-bit RSA group)
 On-chain NIZK transcript
     │  chain/pallets/fl-pow/src/verification.rs
     ▼
-Verified commitment stored on-chain
+Verified scalar commitment stored on-chain (range/binding only)
 ```
 
 ---
@@ -377,11 +377,11 @@ Completing a single-host Compose rehearsal does not satisfy those gates.
 |---|---|---|
 | Blockchain | Substrate (Polkadot SDK) | Pallet modularity; WASM forkless upgrades; future parachain path |
 | Consensus | Aura + GRANDPA, DPoS-elected authorities | Fast tx ordering, BFT finality; session rotation keeps consensus keys aligned with the DPoS election |
-| VSS / NIZKs | Integer commitments over QR_N + Σ-protocols | No trusted setup per circuit; ~25x faster than EZKL/Groth16 |
-| FL framework | Custom gRPC strategy | ContributionWeight (Shapley-style) weighting; chain-aware filtering; avoids Flower's round-trip latency |
+| VSS / NIZKs | Integer commitments over QR_N + Σ-protocols | Bounds and binds public scalar telemetry without trusted setup per circuit; does not prove training provenance |
+| FL framework | Custom gRPC orchestration | Chain-aware round state and secure aggregation; the legacy Flower strategy is not the production aggregation path |
 | Training | PyTorch + DeepSpeed (optional) | Industry standard; GPU + CPU fallback |
-| DP | Custom scalar-norm DP + RDP accountant (Opacus DP-SGD available) | Worker commits a DP-noised gradient norm; the full Mironov RDP accountant tracks epsilon. Opacus per-sample DP-SGD is available via `dp.attach_dp_to_model` but is not the default worker path. |
-| Secure aggregation | Bonawitz protocol (semi-honest) | VSS pre-validation removes need for malicious-secure variant |
+| DP | Scalar telemetry noise + declared-policy RDP projection (Opacus DP-SGD available) | Worker commits a DP-noised telemetry scalar; the Python RDP accountant tracks the declared-policy epsilon projection. That projection is a DP guarantee only when the matching mechanism actually executes. Opacus per-sample DP-SGD is available via `dp.attach_dp_to_model` but is not the default worker path. |
+| Secure aggregation | Bonawitz protocol (semi-honest) | Lower-overhead confidentiality design; malicious-input validity remains a separate vector/audit concern |
 | Model storage | IPFS + local fallback | Content-addressed; decentralised; fallback for dev |
 | P2P networking | libp2p (Substrate built-in) | Battle-tested; supports multiple transports |
 | Serialization | SCALE (on-chain) + Protobuf (FL) | SCALE for deterministic on-chain encoding; Protobuf for gRPC |

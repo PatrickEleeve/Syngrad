@@ -2,15 +2,16 @@
 
 Decentralized compute network for Federated Learning training tasks. Aura and
 GRANDPA provide consensus over DPoS-elected session authorities; the separate
-FL-PoW path verifies and rewards worker contributions without participating in
-fork choice or block finality.
+FL-PoW path checks contribution commitments, schedules sampled audits, and gates
+rewards without participating in fork choice or block finality. These controls
+do not prove every claimed training step or the provenance of every update.
 
 **Cryptographic foundation**: Verifiable Secret Sharing over rings with Integer Commitments in RSA groups (QR_N), adapted from *"A Proof System for Rings"* (Chen, Guo, Liu — NYU Shanghai, 2025).
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `38` |
+| Runtime `spec_version` | `39` |
 | FL protocol version | `6` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -55,7 +56,7 @@ fork choice or block finality.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `38` |
+| Python min supported runtime spec | `39` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -65,6 +66,10 @@ fork choice or block finality.
 | Production unpriced tasks | `False` |
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
+
+The source tree above is the unreleased runtime spec 39 line. The currently
+published `v0.4.0` artifacts remain the frozen spec 38 release; ordinary-user
+setup continues to install those artifacts until the next signed release.
 
 ## Project Status
 
@@ -101,7 +106,7 @@ safer RPC defaults.
 >
 > **Security semantics, honestly stated** (see `docs/THREAT_MODEL.md`): the
 > V1Norm profile is a research prototype — its NIZKs prove range/consistency of
-> the committed scalar *norm* only, not the gradient vector and not training
+> worker-selected scalar telemetry only, not the gradient vector and not training
 > correctness (that is probabilistic audit + economics). The DP layer is a
 > policy *attestation* over the norm path, not enforced per-sample DP-SGD. A
 > V2 round record is an accountable claim by a bonded, leader-elected
@@ -168,8 +173,10 @@ safer RPC defaults.
 Two audit rounds plus follow-ups (see `CHANGELOG.md`) hardened the stack:
 
 - **Secure aggregation** now masks over the output group `Z_{2^k}` (default 64-bit, configurable) with full-width masks combined modulo `2^k`, so a single masked value is uniformly random to an honest-but-curious aggregator (previously 48-bit, non-modular).
-- **DP policy and budget are enforced on-chain; DP-SGD execution is not**: commitments bind sigma, sample rate, clip norm and accountant id, while `MinDpSigmaQuantized` plus the per-worker/task budget reject under-declared or exhausted policies. Selected audits verify the delayed chain beacon, immutable-key VRF and reproducible noise attestation. This protects the committed scalar-norm path; Opacus per-sample DP-SGD is available but is not automatically proven by the chain.
-- **Consensus safety**: length-safe parent-hash handling (no `on_initialize` panic), fresh workers without a calibrated baseline are forced into the audit set, and DPoS weights are declared via a benchmark-ready `WeightInfo` trait.
+- **Declared DP policy and budget are enforced on-chain; DP-SGD execution is not**: commitments bind sigma, sample rate, clip norm and accountant id, while `MinDpSigmaQuantized` plus the per-worker/task budget reject under-declared or exhausted policies. Selected audits verify disclosure consistency for the delayed chain beacon, immutable-key VRF and reproducible scalar-noise attestation. These checks do not prove that the model update used that noise or that Opacus per-sample DP-SGD ran.
+- **Consensus safety**: length-safe parent-hash handling (no `on_initialize`
+  panic), legacy norm-record sentinels are inert compatibility data under spec
+  39, and DPoS weights are declared via a benchmark-ready `WeightInfo` trait.
 - **Compose security defaults fail closed**: production mode keeps insecure
   gRPC and dev keys off, and the aggregator refuses plaintext public binds.
   These defaults are not a production-readiness claim; the remaining launch
@@ -267,9 +274,9 @@ chain/
   runtime/                     WASM runtime (construct_runtime! with 4 pallets)
   node/                        Substrate node binary (DPoS-gated dev consensus)
   pallets/
-    fl-pow/                    On-chain gradient commitment verification
+    fl-pow/                    On-chain contribution commitment checks and sampled audits
     task-registry/             Training task lifecycle & shard assignment
-    rewards/                   ContributionWeight rewards (Shapley-style), escalating slashing, EMA reputation
+    rewards/                   Per-commitment rewards, worker-local quality factor, slashing, EMA reputation
     dpos/                      Delegate election & slot rotation pallet
 fl/                            Python: FL worker, VSS prover, aggregator, DP, quantizer
 proto/                         Protobuf message definitions
@@ -550,7 +557,7 @@ worker health probe on top of the earlier non-root and localhost-bind changes.
 | Consensus | Aura slot authoring + GRANDPA finality over DPoS-elected session authorities; FL-PoW is a separate contribution-verification path |
 | Cryptography | Integer Commitments over QR_N, Σ-protocol NIZKs (Fiat-Shamir) |
 | FL Engine | Python: worker/aggregator with full-width modular secure aggregation (Bonawitz), optional Opacus DP-SGD |
-| Privacy | VSS input validation, differential privacy (RDP accountant + on-chain minimum-sigma), reproducible DP noise attestation |
+| Privacy | VSS scalar binding/range proofs, differential privacy (RDP accountant + on-chain minimum-sigma), reproducible DP noise attestation; vector validity uses separate controls |
 
 ## References
 

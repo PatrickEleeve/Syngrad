@@ -1,12 +1,13 @@
 //! Conservative on-chain DP budget accounting (M7).
 //!
-//! The chain enforces a coarse, provably conservative ceiling on the
-//! cumulative differential-privacy spend of each `(worker, task)` pair. The
-//! Python `RDPAccountant` remains the tight tracker (it exploits Poisson
-//! subsampling amplification and optimizes over Renyi orders); the on-chain
-//! formula deliberately ignores subsampling — amplification only ever
-//! *reduces* the true epsilon, so the chain's estimate is an upper bound for
-//! every declared `sample_rate_milli`.
+//! The chain enforces a coarse ceiling on the budget charge implied by each
+//! worker's declared Gaussian policy. The formula deliberately ignores
+//! subsampling amplification, so it upper-bounds the epsilon projection for a
+//! matching, actually executed mechanism at every declared
+//! `sample_rate_milli`. Neither this counter nor the policy commitment proves
+//! that the worker executed DP-SGD or applied the declared noise. The Python
+//! `RDPAccountant` provides a local RDP projection, potentially tighter when
+//! subsampling applies.
 //!
 //! Formula (documented in docs/PRIVACY.md "On-chain DP budget"):
 //!
@@ -51,12 +52,11 @@ fn isqrt_ceil(value: u128) -> u128 {
     if x * x >= value { x } else { x + 1 }
 }
 
-/// Conservative per-round epsilon estimate in milli-units for `num_steps`
-/// DP-SGD steps at quantized noise multiplier `dp_sigma_quantized`.
+/// Conservative per-round declared-policy charge in milli-epsilon units for
+/// `num_steps` Gaussian steps at quantized multiplier `dp_sigma_quantized`.
 ///
-/// Returns `u64::MAX` for a zero sigma (infinite privacy loss), so a chain
-/// with an enabled budget rejects noiseless submissions outright. Saturates
-/// instead of overflowing.
+/// Returns `u64::MAX` for a zero declared sigma, so a chain with an enabled
+/// budget rejects that policy outright. Saturates instead of overflowing.
 pub fn round_epsilon_milli(dp_sigma_quantized: u64, num_steps: u32) -> u64 {
     if num_steps == 0 {
         return 0;

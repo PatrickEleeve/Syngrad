@@ -3,12 +3,12 @@
 Runs N training rounds against a single on-chain task: each round submits
 V2Sketch commitments for the task's current epoch and then cranks the
 permissionless `advance_task_epoch` extrinsic (gated on-chain on the epoch
-having verified commitments). The model persists across rounds so the
-gradient norm genuinely evolves as it converges.
+having verified commitments). The model persists across rounds so model/loss
+behavior evolves; the displayed norm remains untrusted worker telemetry.
 
 Watch it live on the dashboard (``python3 scripts/dashboard.py``): the
-per-epoch commitment bars and the mean-gradient-norm curve fill in as rounds
-complete.
+per-epoch commitment bars and the explicitly labelled untrusted norm-telemetry
+curve fill in as rounds complete.
 
 Usage (against ``scripts/local_testnet.sh up``):
 
@@ -55,8 +55,7 @@ def _reexec_into_venv_if_needed() -> None:
             raise SystemExit(subprocess.call([str(venv_python), *sys.argv]))
         os.execv(str(venv_python), [str(venv_python), *sys.argv])
     raise SystemExit(
-        "missing Python dependencies (substrate-interface). "
-        "Run: bash scripts/setup.sh"
+        "missing Python dependencies (substrate-interface). Run: bash scripts/setup.sh"
     )
 
 
@@ -66,32 +65,64 @@ _reexec_into_venv_if_needed()
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rpc-url", default="ws://127.0.0.1:9944")
-    parser.add_argument("--rounds", type=int, default=5, help="training rounds (one task+epoch each)")
-    parser.add_argument("--local-steps", type=int, default=50, help="SGD steps per shard submission")
-    parser.add_argument("--shards", type=int, default=0, help="shards to submit per round (0 = all)")
-    parser.add_argument("--dp-sigma", type=float, default=0.3,
-                        help="DP noise multiplier on the committed norm (default lower than "
-                             "production so the convergence curve is visible through the noise)")
-    parser.add_argument("--dp-target-epsilon", type=float, default=0.0,
-                        help="override the RDP budget cap (0 = auto-size to fit all planned "
-                             "submissions at the chosen sigma; local demo only)")
-    parser.add_argument("--round-interval", type=float, default=0.0, help="seconds between rounds")
-    parser.add_argument("--v2-loop", action="store_true",
-                        help="drive the full V2 closed loop: masked vector chunks to the "
-                             "aggregator, delayed-seed sketch audit, FedAvg global model "
-                             "update, and redistribution to every worker each round")
-    parser.add_argument("--aggregator", default="127.0.0.1:8080",
-                        help="aggregator gRPC target (v2 loop only)")
-    parser.add_argument("--settle", action="store_true",
-                        help="run the economics each round: record contributions, resolve "
-                             "pending audits from worker-revealed DP material, settle the "
-                             "epoch (rewards/reputation/slashes), prune settled epochs")
-    parser.add_argument("--byzantine-shard", type=int, default=-1,
-                        help="corrupt this shard's revealed DP sigma so its audit fails "
-                             "and settlement slashes the worker (requires --settle)")
+    parser.add_argument(
+        "--rounds", type=int, default=5, help="training rounds (one task+epoch each)"
+    )
+    parser.add_argument(
+        "--local-steps", type=int, default=50, help="SGD steps per shard submission"
+    )
+    parser.add_argument(
+        "--shards", type=int, default=0, help="shards to submit per round (0 = all)"
+    )
+    parser.add_argument(
+        "--dp-sigma",
+        type=float,
+        default=0.3,
+        help="DP noise multiplier on the committed norm (default lower than "
+        "production so the convergence curve is visible through the noise)",
+    )
+    parser.add_argument(
+        "--dp-target-epsilon",
+        type=float,
+        default=0.0,
+        help="override the RDP budget cap (0 = auto-size to fit all planned "
+        "submissions at the chosen sigma; local demo only)",
+    )
+    parser.add_argument(
+        "--round-interval", type=float, default=0.0, help="seconds between rounds"
+    )
+    parser.add_argument(
+        "--v2-loop",
+        action="store_true",
+        help="drive the full V2 closed loop: masked vector chunks to the "
+        "aggregator, delayed-seed sketch audit, FedAvg global model "
+        "update, and redistribution to every worker each round",
+    )
+    parser.add_argument(
+        "--aggregator",
+        default="127.0.0.1:8080",
+        help="aggregator gRPC target (v2 loop only)",
+    )
+    parser.add_argument(
+        "--settle",
+        action="store_true",
+        help="run the economics each round: record contributions, resolve "
+        "pending audits from worker-revealed DP material, settle the "
+        "epoch (rewards/reputation/slashes), prune settled epochs",
+    )
+    parser.add_argument(
+        "--byzantine-shard",
+        type=int,
+        default=-1,
+        help="corrupt this shard's revealed DP sigma so its audit fails "
+        "and settlement slashes the worker (requires --settle)",
+    )
     parser.add_argument("--signer", default="//Alice")
-    parser.add_argument("--allow-dev-keys", action="store_true",
-                        help="set CHAIN_ALLOW_DEV_KEYS=1 (required for //Alice etc.)")
+    parser.add_argument(
+        "--allow-dev-keys",
+        action="store_true",
+        help="set CHAIN_ALLOW_DEV_KEYS=1 (required for //Alice etc.)",
+    )
     args = parser.parse_args()
 
     if args.allow_dev_keys:
@@ -108,7 +139,9 @@ def main() -> int:
     config.worker.worker_id = "experiment-0"
     config.worker.local_steps = max(50, args.local_steps)
 
-    num_shards_planned = len(config.privacy.crt_primes) if args.shards <= 0 else args.shards
+    num_shards_planned = (
+        len(config.privacy.crt_primes) if args.shards <= 0 else args.shards
+    )
     num_shards_planned = min(num_shards_planned, len(config.privacy.crt_primes))
     if args.dp_target_epsilon > 0:
         config.privacy.dp_target_epsilon = args.dp_target_epsilon
@@ -177,7 +210,12 @@ def main() -> int:
     else:
         _run_chain_only_rounds(args, config, worker, prepare_task, num_shards)
 
-    print(json.dumps({"done": True, "rounds": args.rounds, "shards_per_round": num_shards}), flush=True)
+    print(
+        json.dumps(
+            {"done": True, "rounds": args.rounds, "shards_per_round": num_shards}
+        ),
+        flush=True,
+    )
     return 0
 
 
@@ -185,8 +223,9 @@ def _run_chain_only_rounds(args, config, worker, prepare_task, num_shards) -> No
     """Original mode: chain commitments only, no aggregator round driver."""
     from flchain_fl.worker import build_demo_trainer
 
-    # One persistent model across all rounds: the gradient norm on the
-    # dashboard then shows real convergence, not independent cold starts.
+    # One persistent model across all rounds so the training trajectory is not
+    # a sequence of independent cold starts. The dashboard norm remains
+    # worker-reported telemetry, not convergence or security evidence.
     trainer = build_demo_trainer(
         batch_size=config.worker.batch_size,
         max_grad_norm=config.privacy.max_gradient_norm,
@@ -208,7 +247,7 @@ def _run_chain_only_rounds(args, config, worker, prepare_task, num_shards) -> No
                         "task_id": task_id,
                         "epoch": epoch,
                         "shard": shard,
-                        "quantized_norm": result.quantized_norm,
+                        "untrusted_quantized_norm_telemetry": result.quantized_norm,
                         "loss": round(result.loss, 6),
                         "num_steps": result.num_steps,
                     }
@@ -240,7 +279,11 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
     import torch
 
     from flchain_fl.model_vector import flatten_state, unflatten
-    from flchain_fl.worker import AggregatorClient, build_demo_trainer, build_sketch_opening
+    from flchain_fl.worker import (
+        AggregatorClient,
+        build_demo_trainer,
+        build_sketch_opening,
+    )
 
     actors = []
     for index in range(num_workers):
@@ -290,6 +333,7 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
         # Phase 1: local training + on-chain V2Sketch commitment per worker.
         results = []
         for index, actor in enumerate(actors):
+
             def prepare_payload(*, quantized_values, task_id, epoch, shard_index, **_):
                 return actor["client"].prepare_v2_payload(
                     worker_id=actor["worker_id"],
@@ -341,7 +385,10 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
                 sketch_dim=config.verification.sketch_dim,
             )
             actor["client"].submit_sketch_opening(
-                worker_id=actor["worker_id"], task_id=task_id, epoch=epoch, opening=opening
+                worker_id=actor["worker_id"],
+                task_id=task_id,
+                epoch=epoch,
+                opening=opening,
             )
 
         # Phase 4: the round is aggregated — report the new global state.
@@ -443,7 +490,9 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
             )
             chain.finalize_unattested(task_id)
             checkpoint = chain.get_canonical_checkpoint(task_id)
-            if checkpoint is None or int(checkpoint["round_id"]) != int(round_state["round_id"]):
+            if checkpoint is None or int(checkpoint["round_id"]) != int(
+                round_state["round_id"]
+            ):
                 raise RuntimeError(
                     f"canonical checkpoint missing/stale after finalizing round "
                     f"{round_state['round_id']} (epoch {epoch}): {checkpoint}"
@@ -455,7 +504,10 @@ def _run_v2_closed_loop(args, config, worker, prepare_task, num_workers) -> None
                 print(f"settle_round: {exc}", flush=True)
             print(
                 json.dumps(
-                    {"round_anchored": epoch, "chain_round": int(round_state["round_id"])}
+                    {
+                        "round_anchored": epoch,
+                        "chain_round": int(round_state["round_id"]),
+                    }
                 ),
                 flush=True,
             )
@@ -555,9 +607,7 @@ def _publish_round_da(
         checkpoint=checkpoint,
     )
     print(
-        _json.dumps(
-            {"da_published": round_id, "manifest_hash": digest.hex()}
-        ),
+        _json.dumps({"da_published": round_id, "manifest_hash": digest.hex()}),
         flush=True,
     )
     return digest, transcript_root_of(transcript)
@@ -621,7 +671,9 @@ def _wait_for_open_round(chain, task_id: int, timeout: float = 120.0):
         except Exception:
             pass  # interval/deadline not reached yet — retry
         time.sleep(2.0)
-    raise TimeoutError(f"no Open aggregation round for task {task_id} within {timeout}s")
+    raise TimeoutError(
+        f"no Open aggregation round for task {task_id} within {timeout}s"
+    )
 
 
 def _settle_round(args, worker, chain, task_id: int, epoch: int) -> None:
@@ -633,7 +685,9 @@ def _settle_round(args, worker, chain, task_id: int, epoch: int) -> None:
 
     auditor = AuditorDaemon(chain)
 
-    def selected_reveal(worker_id: str, selected_task: int, selected_epoch: int, shard: int):
+    def selected_reveal(
+        worker_id: str, selected_task: int, selected_epoch: int, shard: int
+    ):
         material = worker.consume_audit_reveal(
             worker_id, selected_task, selected_epoch, shard
         )

@@ -8,25 +8,31 @@ guarantee without breaking the others.
 
 ```
 Layer 4 — Probabilistic Audit          (computation integrity)
-Layer 3 — Verifiable Secret Sharing    (input validity)
+Layer 3 — Verifiable Secret Sharing    (scalar binding and range validity)
 Layer 2 — Secure Aggregation           (individual gradient confidentiality)
-Layer 1 — Differential Privacy         (individual data-point confidentiality)
+Layer 1 — Optional DP-SGD profile      (conditional data-point confidentiality)
 ```
 
 ### Layer 1: Differential Privacy
 
-Implemented in `fl/flchain_fl/dp.py` and enforced by `FLWorker`.
+Implemented in `fl/flchain_fl/dp.py` as two distinct paths whose guarantees
+must not be conflated:
 
-- Gradient norm clipping at `max_gradient_norm = C`
-- Calibrated Gaussian noise: `N(0, σ²C²I)` added before commitment/upload
-- Rényi Differential Privacy (RDP) accountant blocks rounds that would exceed
-  `dp_target_epsilon`. The accountant uses the full Mironov subsampled-Gaussian
-  binomial bound (not the leading-order term), so it does not under-count.
-- `dp_target_epsilon = 100.0`, `dp_delta = 1e-5`, `dp_sigma = 0.8` by default
-  in `PrivacyConfig` (the scalar norm-attestation path). `dp.py` also provides
-  an Opacus DP-SGD path (`attach_dp_to_model` + `DPConfig`, defaults
-  `max_grad_norm = 1.0`, `noise_multiplier = 1.1`, `target_epsilon = 8.0`) for
-  per-sample-clipping training.
+- The default `FLWorker` path clips and noises only a worker-selected public
+  scalar telemetry value before committing it. It also advances a
+  declared-policy RDP budget projection. This does **not** add noise to the
+  model-update vector, perform per-sample clipping, or establish example-level
+  DP for training.
+- `attach_dp_to_model` + `DPConfig` provides an optional Opacus DP-SGD path
+  (defaults `max_grad_norm = 1.0`, `noise_multiplier = 1.1`,
+  `target_epsilon = 8.0`). Only a deployment that explicitly wraps the actual
+  model, optimizer, and loader and executes that mechanism may interpret its
+  accountant as an `(ε, δ)` example-level DP guarantee. The chain does not
+  attest that execution.
+- `dp_target_epsilon = 100.0`, `dp_delta = 1e-5`, `dp_sigma = 0.8` are the
+  default declared scalar-policy settings. The RDP implementation uses the
+  full Mironov subsampled-Gaussian binomial bound rather than the leading-order
+  approximation.
 - Aggregator and FL-PoW both reject missing or all-zero `dp_noise_commitment`.
   The on-chain verifier additionally enforces a minimum quantized sigma
   (`dp_sigma_quantized >= MinDpSigmaQuantized`, else `DpSigmaTooLow`). The DP
@@ -43,7 +49,9 @@ clip_norm_quantized, accountant_id })`, verified non-degenerate on-chain:
 `accountant_id == 1` (the supported RDP accountant)), the attestation binds
 the FULL DP policy. Chains with an enabled on-chain DP budget require this
 policy-bound form; the legacy `None` form is accepted only when the budget is
-disabled for dev/local compatibility. Byte-level
+disabled for dev/local compatibility. Python encodes the sampling rate as
+`ceil(q × 1000)`, never rounding the declared rate below the locally accounted
+rate. Byte-level
 preimage (SHA-256; Python `flchain_fl.vss_prover._dp_noise_commitment`):
 
 ```text
@@ -55,9 +63,10 @@ policy-bound (M7):
          ‖ accountant_id(1B) )
 ```
 
-A worker that trains under a different sampling rate, clipping bound, sigma
-or accountant than it committed fails the attestation recomputation during
-audit re-execution.
+The hash detects a reveal whose sampling rate, clipping bound, sigma, or
+accountant differs from the on-chain declaration. It cannot detect a worker
+that reveals the committed declaration but actually trained under another
+policy (or did not run DP-SGD at all).
 
 **Delayed-beacon + registered-VRF noise seed.** Aggregation's opening seed is
 created only after commitments close, so it cannot honestly seed the DP value
@@ -110,7 +119,7 @@ Local POSIX is a trusted single-host rehearsal only; production acceptance
 still requires reviewed IAM/KMS/retention controls and multi-host failure
 evidence.
 
-**On-chain DP budget (conservative ceiling).** Each verified commitment
+**On-chain declared-policy budget (conservative ceiling).** Each verified commitment
 charges the `(worker, task)` pair `FlPow::DpBudgetSpentMilli` with a
 conservative per-round epsilon estimate; when the accumulated spend would
 exceed the active limit (`FlPow::DpBudgetLimit`, genesis-overridable from
@@ -124,13 +133,12 @@ rho_milli = ceil( 1000 · num_steps · S² / (2 · dp_sigma_quantized²) )   S =
 eps_round_milli = rho_milli + 2·ceil( sqrt(rho_milli · 11513) )         11513 ≥ 1000·ln(1e5)
 ```
 
-This is the zCDP composition bound `eps ≤ ρ + 2√(ρ·ln(1/δ))` for
-`num_steps` Gaussian-mechanism steps at noise multiplier σ, deliberately
+This is the zCDP composition bound `eps ≤ ρ + 2√(ρ·ln(1/δ))` projected for
+`num_steps` declared Gaussian-mechanism steps at noise multiplier σ, deliberately
 **ignoring Poisson subsampling amplification** — amplification only ever
-reduces the true epsilon, so the chain estimate upper-bounds the real spend
-for every declared `sample_rate_milli`. The Python `RDPAccountant` remains
-the tight tracker (full Mironov subsampled-Gaussian bound); the chain
-enforces the coarse ceiling.
+reduces the projected epsilon. The Python `RDPAccountant` is the tighter
+declared-policy tracker (full Mironov subsampled-Gaussian bound); the chain
+enforces the coarse ceiling. Neither counter proves the mechanism executed.
 
 The checked-in defaults are cross-layer consistent: sigma `0.8` and the
 minimum `50` steps cost about `81.5` epsilon under the conservative chain
@@ -148,8 +156,10 @@ rollback-proof; the on-chain `DpBudgetSpentMilli` map is the authoritative
 monotone budget gate. Docker workers mount a dedicated persistent volume for
 both files.
 
-**Threat**: an adversary observing the final aggregate learns nothing about any single
-training example beyond what follows from (ε, δ)-DP.
+**Conditional threat claim**: when the actual training path is wrapped by the
+supported Opacus profile and its assumptions hold, an adversary observing the
+released update is bounded by that profile's `(ε, δ)` accounting. The shipped
+default scalar-attestation path alone makes no example-level DP claim.
 
 ### Layer 2: Secure Aggregation
 
@@ -162,7 +172,7 @@ Protocol-6 phases per chain-bound `(task_id, epoch, shard, round, attempt)`:
    key, Ed25519 share-signing key, a separate relay X25519 key, and the
    domain-separated SHA-256 commitment to their independent self-mask seed.
    The setup signature, full roster and cohort hash all bind that commitment.
-   Runtime spec 38 schedules at least three distinct chain identities per
+   Runtime spec 39 schedules at least three distinct chain identities per
    shard, matching protocol 6's minimum viable threshold cohort; legacy
    singleton assignments fail before commitment admission. The same-shard
    cohort, threshold, canonical `1..255` holder IDs, and context
@@ -271,13 +281,18 @@ and generates two NIZK proofs:
 Both proofs use the Fiat-Shamir transform to produce non-interactive transcripts that
 are verified on-chain by the `fl-pow` pallet.
 
-**The scalar norm `S` is public by design — these are correctness proofs, not
-norm-hiding proofs.** The lifted quantized norm is published in the
-`GradientCommitment` as `gradient_norm_quantized` (a `pub` field) and consumed
-on-chain as the mod-proof `claimed_value` and for the statistical-anomaly
-(`avg_norm`/`std_norm`) and Shapley-contribution paths. `R_range` and `R_mod`
-therefore exist to prove the committed norm is *bounded* and *shard-consistent*,
-not to hide it. Consequently the intentionally unblinded square-root commitment
+**The scalar `S` is public, worker-selected telemetry — these are commitment
+correctness proofs, not training-correctness or norm-hiding proofs.** An honest
+worker reports the DP-noised, fixed-point arithmetic mean of its
+per-optimizer-step post-clipping gradient L2 norms in
+`gradient_norm_quantized`. The deployed protocol has no proof that training
+produced that mean. Since runtime spec 39 it is excluded from
+training/statistical admission, audit-selection, reward, reputation and
+slashing decisions; its own encoding and proofs must still be valid. `R_range`
+and `R_mod` prove only that the chosen scalar is *bounded* and
+*commitment/shard-consistent*.
+
+Consequently the intentionally unblinded square-root commitment
 `A = g^w` in the Boudot sub-proof (`privacy/src/nizk/range_proof.rs`) and the
 collapse of the CRT lift for small parameter sets are **not** confidentiality
 defects: recovering `S` from the proof reveals only what is already published on
@@ -296,13 +311,15 @@ valid proof across epochs, workers, shards, tasks, or model versions.
 residues mod safe-prime RSA modulus).  The Strong RSA assumption makes it computationally
 binding; statistical hiding follows from the size of the randomness space.
 
-**Key architectural property**: VSS decouples scalar norm validity from the rest of
-the aggregation protocol. In V1 this is a boundedness guarantee, not a complete
-input-validity guarantee for the full gradient vector. V2 extends the protocol
-with update Merkle roots and random sketch openings before rewards are finalized.
+**Key architectural property**: VSS establishes validity of the committed
+scalar representation, not provenance of that scalar or validity of the full
+gradient vector. V2 separately binds the submitted update through Merkle roots
+and random sketch openings before rewards are finalized.
 
-**Threat**: a worker cannot submit an out-of-range or shard-inconsistent gradient without
-producing a forged NIZK proof, which is computationally infeasible under Strong RSA.
+**Threat boundary**: a worker cannot make an out-of-range or shard-inconsistent
+*scalar commitment* verify without forging a NIZK proof. It can choose any
+in-range scalar independently of its training or update vector; downstream
+security logic must therefore ignore that telemetry. See ADR 0041.
 
 ### Layer 4: Probabilistic Audit
 
@@ -507,7 +524,7 @@ who leaked least.
 labelled, with `audit_disclosure_covered_by_epsilon: false`.
 
 **Why they are not summed, and will not be.** This is a design decision, not
-a missing feature. DP-SGD noise is a Gaussian mechanism and composes as one.
+a missing feature. When enabled, DP-SGD noise is a Gaussian mechanism and composes as one.
 An audit reveal is a *full disclosure of a subsample*: the committee sees the
 records themselves, in the clear, with Merkle paths proving they are the
 committed ones. There is no σ to charge. Folding a count into an ε would

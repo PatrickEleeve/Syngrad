@@ -141,7 +141,7 @@ def gen_secagg() -> None:
     rows_tex = "\n".join(lines)
     body = f"""\\begin{{table}}[htbp]
 \\centering
-\\caption{{Secure-aggregation control-plane overhead per worker (\\emph{{analytic}} model, \\texttt{{sim\\_secagg\\_overhead.py}}). Excludes the identical masked-vector payload; the semi-honest simplification is sound because VSS pre-validates inputs.}}
+\\caption{{Secure-aggregation control-plane overhead per worker (\\emph{{analytic}} model, \\texttt{{sim\\_secagg\\_overhead.py}}). Excludes the identical masked-vector payload; this measures a semi-honest design tradeoff and does not claim that scalar VSS proves malicious-input validity.}}
 \\label{{tab:secagg-overhead}}
 \\begin{{tabular}}{{@{{}}rrrr@{{}}}}
 \\toprule
@@ -164,7 +164,7 @@ def gen_convergence() -> None:
     accepted = sum(int(r["num_accepted"]) for r in rows)
     body = f"""\\begin{{table}}[htbp]
 \\centering
-\\caption{{Convergence under Byzantine workers (\\emph{{simulation}}, \\texttt{{sim\\_convergence.py}}; scalar quadratic toy objective with DP noise and VSS-gated Byzantine filtering --- \\emph{{not}} a 7B-parameter LLM run).}}
+\\caption{{Convergence under Byzantine workers (\\emph{{simulation}}, \\texttt{{sim\\_convergence.py}}; scalar quadratic toy objective with DP noise and a synthetic Byzantine filter --- \\emph{{not}} a deployed security proof or 7B-parameter LLM run).}}
 \\label{{tab:convergence}}
 \\begin{{tabular}}{{@{{}}lr@{{}}}}
 \\toprule
@@ -196,7 +196,9 @@ def gen_proof_perf() -> None:
     for r in rows:
         label = wanted.get(r["name"])
         if label:
-            lines.append(f"{label} & {float(r['mean_ms']):.2f} & {float(r['median_ms']):.2f} \\\\")
+            lines.append(
+                f"{label} & {float(r['mean_ms']):.2f} & {float(r['median_ms']):.2f} \\\\"
+            )
     if not lines:
         _placeholder("proof_perf.tex", "benchmark.csv (VSS rows)")
         return

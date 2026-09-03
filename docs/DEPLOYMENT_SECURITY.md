@@ -116,7 +116,7 @@ Production validation also requires:
   `FLCHAIN_DP_AUDIT_REVEAL_DIR` limited to an explicitly acknowledged
   `FLCHAIN_SINGLE_HOST_REHEARSAL=1`; do not export the POSIX mailbox as a
   production multi-host bridge.
-- Run runtime spec 38, FL protocol 6 workers, and a protocol-6 aggregator as
+- Run runtime spec 39, FL protocol 6 workers, and a protocol-6 aggregator as
   one coordinated deployment. The aggregator's unmask-plan provider must read
   one GRANDPA-finalized chain decision and persist the finality reference,
   exact survivor/dropped sets and plan hash. Best-head or timeout-local dropout

@@ -3,6 +3,7 @@ retry / replay."""
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import stat
@@ -89,11 +90,79 @@ def test_epsilon_monotone_under_record_step():
 def test_load_state_dict_rejects_incompatible_states():
     accountant = RDPAccountant()
     with pytest.raises(ValueError):
-        accountant.load_state_dict({"schema": "other", "alphas": [], "rdp_epsilons": []})
+        accountant.load_state_dict(
+            {"schema": "other", "alphas": [], "rdp_epsilons": []}
+        )
     with pytest.raises(ValueError):
         accountant.load_state_dict(
             {"alphas": [2.0, 3.0], "rdp_epsilons": [0.0, 0.0], "steps": 0}
         )
+
+
+@pytest.mark.parametrize(
+    "bad_value", [-1.0, float("nan"), float("inf"), True, False, "0.0"]
+)
+def test_load_state_rejects_invalid_rdp_values_without_partial_restore(bad_value):
+    accountant = RDPAccountant()
+    _spend(accountant, 2)
+    before = accountant.state_dict()
+    corrupted = copy.deepcopy(before)
+    corrupted["rdp_epsilons"][0] = bad_value
+
+    with pytest.raises(ValueError, match="RDP values"):
+        accountant.load_state_dict(corrupted)
+
+    assert accountant.state_dict() == before
+
+
+@pytest.mark.parametrize("bad_steps", [-1, 1.5, True])
+def test_load_state_rejects_invalid_steps_without_partial_restore(bad_steps):
+    accountant = RDPAccountant()
+    _spend(accountant, 2)
+    before = accountant.state_dict()
+    corrupted = copy.deepcopy(before)
+    corrupted["steps"] = bad_steps
+
+    with pytest.raises(ValueError, match="state steps"):
+        accountant.load_state_dict(corrupted)
+
+    assert accountant.state_dict() == before
+
+
+@pytest.mark.parametrize("bad_count", [-1, 1.5, True, float("nan")])
+def test_load_state_rejects_invalid_disclosure_without_partial_restore(bad_count):
+    accountant = RDPAccountant()
+    _spend(accountant, 2)
+    before = accountant.state_dict()
+    corrupted = copy.deepcopy(before)
+    corrupted["audit_disclosure"]["disclosed_records"] = bad_count
+
+    with pytest.raises(ValueError, match="disclosed record count"):
+        accountant.load_state_dict(corrupted)
+
+    assert accountant.state_dict() == before
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda state: state.pop("audit_disclosure"),
+        lambda state: state["audit_disclosure"].pop("disclosed_records"),
+        lambda state: state["audit_disclosure"].pop("audits"),
+    ],
+)
+def test_v2_state_rejects_missing_disclosure_fields_without_partial_restore(mutation):
+    accountant = RDPAccountant()
+    _spend(accountant, 2)
+    accountant.audit_disclosure.record_disclosure(3)
+    before = accountant.state_dict()
+    corrupted = copy.deepcopy(before)
+    mutation(corrupted)
+
+    with pytest.raises(ValueError, match="audit_disclosure"):
+        accountant.load_state_dict(corrupted)
+
+    assert accountant.state_dict() == before
 
 
 def test_save_state_is_atomic_json(tmp_path):

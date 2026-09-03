@@ -25,7 +25,10 @@ def _make_linear_problem(in_features=4, out_features=1, num_samples=64, batch_si
 
         def __iter__(self):
             for i in range(0, len(self.x), self.bs):
-                yield {"input": self.x[i : i + self.bs], "target": self.y[i : i + self.bs]}
+                yield {
+                    "input": self.x[i : i + self.bs],
+                    "target": self.y[i : i + self.bs],
+                }
 
     loader = _SimpleLoader(x, y, batch_size)
 
@@ -141,7 +144,7 @@ class TestGradientNormComputation:
         optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
         loader = [
             {"input": torch.tensor([1.0])},
-            {"input": torch.tensor([3.0])},
+            {"input": torch.tensor([1.0, 1.0, 1.0])},
         ]
         trainer = LocalTrainer(
             model=model,
@@ -152,7 +155,133 @@ class TestGradientNormComputation:
 
         result = trainer.train_steps(2)
 
+        # The two optimizer-step norms are 1 and 3. This deliberately uses
+        # unequal batch sizes to pin the telemetry contract to a per-step
+        # arithmetic mean (2.0), not a sample-weighted value (2.5).
         assert result.gradient_norm == pytest.approx(2.0)
+        assert result.num_samples == 4
+
+
+class TestNonFiniteTrainingFailsClosed:
+    @pytest.mark.parametrize("max_grad_norm", [True, "1.0"])
+    def test_trainer_config_requires_real_clip_norm(self, max_grad_norm):
+        with pytest.raises(ValueError, match="max_grad_norm"):
+            TrainerConfig(max_grad_norm=max_grad_norm)
+
+    @pytest.mark.parametrize("log_interval", [True, 1.5, -1])
+    def test_trainer_config_requires_non_negative_integer_log_interval(
+        self, log_interval
+    ):
+        with pytest.raises(ValueError, match="log_interval"):
+            TrainerConfig(log_interval=log_interval)
+
+    @pytest.mark.parametrize("steps", [True, 1.5, -1, 1 << 32])
+    def test_step_count_must_fit_protocol_integer(self, steps):
+        model, optimizer, loader, loss_fn = _make_linear_problem()
+        trainer = LocalTrainer(
+            model=model,
+            optimizer=optimizer,
+            data_loader=loader,
+            loss_fn=loss_fn,
+        )
+
+        with pytest.raises(ValueError, match="num_steps"):
+            trainer.train_steps(steps)
+
+    @pytest.mark.parametrize("bad_loss", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_loss_is_rejected_before_backward(self, bad_loss):
+        model, optimizer, loader, _loss_fn = _make_linear_problem()
+        trainer = LocalTrainer(
+            model=model,
+            optimizer=optimizer,
+            data_loader=loader,
+            loss_fn=lambda output, _batch: output.sum() * 0.0 + bad_loss,
+        )
+
+        with pytest.raises(FloatingPointError, match="loss is not finite"):
+            trainer.train_steps(1)
+
+    def test_non_finite_gradient_is_rejected_before_clipping(self):
+        model, optimizer, loader, loss_fn = _make_linear_problem()
+        first_parameter = next(model.parameters())
+        first_parameter.register_hook(lambda grad: torch.full_like(grad, float("nan")))
+        trainer = LocalTrainer(
+            model=model,
+            optimizer=optimizer,
+            data_loader=loader,
+            loss_fn=loss_fn,
+            config=TrainerConfig(max_grad_norm=1.0),
+        )
+
+        with pytest.raises(FloatingPointError, match="gradient"):
+            trainer.train_steps(1)
+
+    def test_optimizer_parameter_explosion_is_rejected(self):
+        model, optimizer, loader, loss_fn = _make_linear_problem()
+        real_step = optimizer.step
+
+        def exploding_step(*args, **kwargs):
+            result = real_step(*args, **kwargs)
+            with torch.no_grad():
+                next(model.parameters()).fill_(float("inf"))
+            return result
+
+        optimizer.step = exploding_step
+        trainer = LocalTrainer(
+            model=model,
+            optimizer=optimizer,
+            data_loader=loader,
+            loss_fn=loss_fn,
+        )
+
+        with pytest.raises(FloatingPointError, match="model state"):
+            trainer.train_steps(1)
+
+    def test_optimizer_state_explosion_is_rejected(self):
+        model, optimizer, loader, loss_fn = _make_linear_problem()
+        real_step = optimizer.step
+
+        def exploding_state_step(*args, **kwargs):
+            result = real_step(*args, **kwargs)
+            optimizer.state[next(model.parameters())]["bad_moment"] = torch.tensor(
+                float("nan")
+            )
+            return result
+
+        optimizer.step = exploding_state_step
+        trainer = LocalTrainer(
+            model=model,
+            optimizer=optimizer,
+            data_loader=loader,
+            loss_fn=loss_fn,
+        )
+
+        with pytest.raises(FloatingPointError, match="optimizer state"):
+            trainer.train_steps(1)
+
+    def test_non_scalar_loss_has_explicit_contract_error(self):
+        model, optimizer, loader, _loss_fn = _make_linear_problem()
+        trainer = LocalTrainer(
+            model=model,
+            optimizer=optimizer,
+            data_loader=loader,
+            loss_fn=lambda output, _batch: output.reshape(-1),
+        )
+
+        with pytest.raises(ValueError, match="scalar tensor"):
+            trainer.train_steps(1)
+
+    def test_single_element_vector_loss_is_not_a_scalar(self):
+        model, optimizer, loader, _loss_fn = _make_linear_problem()
+        trainer = LocalTrainer(
+            model=model,
+            optimizer=optimizer,
+            data_loader=loader,
+            loss_fn=lambda output, _batch: output.reshape(-1)[:1],
+        )
+
+        with pytest.raises(ValueError, match="scalar tensor"):
+            trainer.train_steps(1)
 
 
 class TestGradientClipping:
@@ -171,11 +300,10 @@ class TestGradientClipping:
         )
 
         result = trainer.train_steps(10)
-        # The gradient norm reported averages every step after clipping.
-        # Due to the optimizer step modifying parameters, we just verify it
-        # was produced and is finite.
+        # The public telemetry averages every step after clipping, so it must
+        # itself remain within the configured clip bound.
         assert result.gradient_norm >= 0.0
-        assert result.gradient_norm < float("inf")
+        assert result.gradient_norm <= max_norm + 1e-6
 
     def test_clipping_limits_gradient_norm(self):
         """Directly verify that clip_grad_norm_ is effective."""

@@ -24,7 +24,7 @@ torch = ["torch==2.10.0"]
 flower = ["flwr>=1.0"]
 substrate = ["substrate-interface>=1.0"]
 ipfs = ["ipfshttpclient>=0.8.0a2,<0.9"]
-privacy = ["opacus>=1.0"]
+privacy = ["opacus>=1.5,<1.6"]
 # M6 LoRA/adapter training path (WORKER_MODEL=lora)
 lora = ["torch==2.10.0", "transformers>=4.40", "peft>=0.10"]
 # M6 S3-compatible DA object store (FLCHAIN_OBJECT_STORE=s3)
@@ -44,7 +44,7 @@ all = [
     "grpcio-tools>=1.78",
     "hypothesis>=6.0",
     "ipfshttpclient>=0.8.0a2,<0.9",
-    "opacus>=1.0",
+    "opacus>=1.5,<1.6",
     "peft>=0.10",
     "pytest>=8.3",
     "substrate-interface>=1.0",

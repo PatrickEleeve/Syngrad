@@ -10,7 +10,7 @@ Production calibration is a two-phase campaign:
    confidence bound, not an in-sample rate.
 
 The current harness intentionally supports a narrow execution profile:
-CPU-only ``demo`` and ``mnist-cnn`` with the repository's deterministic
+CPU-only ``demo``, ``demo-v2`` and ``mnist-cnn`` with the repository's deterministic
 synthetic fixture. Reveal bundles contain raw calibration records and full
 model/optimizer states. They are written atomically with mode 0600, may be
 gzip-compressed, must never contain private silo data, and must never be
@@ -80,8 +80,8 @@ MAX_TRAINING_STEPS = 2**32 - 1
 
 
 def _current_audited_steps_per_round() -> int:
-    manifest_path = Path(__file__).resolve().parents[1] / "protocol" / (
-        "current-capabilities.json"
+    manifest_path = (
+        Path(__file__).resolve().parents[1] / "protocol" / ("current-capabilities.json")
     )
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -184,21 +184,15 @@ def read_json_artifact(path: str | Path) -> dict[str, Any]:
     artifact_path = Path(path)
     size_limit = _artifact_size_limit()
     if artifact_path.stat().st_size > size_limit:
-        raise ArtifactError(
-            f"artifact exceeds {size_limit} compressed/plain bytes"
-        )
+        raise ArtifactError(f"artifact exceeds {size_limit} compressed/plain bytes")
     raw = artifact_path.read_bytes()
     try:
         if raw.startswith(b"\x1f\x8b"):
             with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as zipped:
                 raw = zipped.read(size_limit + 1)
             if len(raw) > size_limit:
-                raise ArtifactError(
-                    f"artifact expands beyond {size_limit} bytes"
-                )
-        parsed = json.loads(
-            raw.decode("utf-8"), parse_constant=_reject_json_constant
-        )
+                raise ArtifactError(f"artifact expands beyond {size_limit} bytes")
+        parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except (
         EOFError,
         OSError,
@@ -260,9 +254,7 @@ def write_json_artifact(
                 pass
 
 
-def _preflight_output_paths(
-    paths: Sequence[str | Path], *, overwrite: bool
-) -> None:
+def _preflight_output_paths(paths: Sequence[str | Path], *, overwrite: bool) -> None:
     """Validate a related output set before replacing any member."""
     resolved = [Path(path).resolve(strict=False) for path in paths]
     if len(set(resolved)) != len(resolved):
@@ -289,9 +281,7 @@ def _ineligible_policy_tombstone(manifest: dict[str, Any]) -> dict[str, Any]:
             "schema_version": POLICY_SCHEMA_VERSION,
             "production_eligible": False,
             "campaign_id": manifest.get("campaign_id"),
-            "calibration_manifest_sha256": manifest[
-                "calibration_manifest_sha256"
-            ],
+            "calibration_manifest_sha256": manifest["calibration_manifest_sha256"],
             "policy": None,
             "blockers": blockers,
         },
@@ -314,9 +304,7 @@ def write_finalization_artifacts(
     error at either later step leaves a fail-closed policy, never an older
     eligible candidate paired with new evidence.
     """
-    _preflight_output_paths(
-        [manifest_path, policy_path], overwrite=overwrite
-    )
+    _preflight_output_paths([manifest_path, policy_path], overwrite=overwrite)
     write_json_artifact(
         policy_path,
         _ineligible_policy_tombstone(manifest),
@@ -344,9 +332,9 @@ def _normalise_model_name(model_name: str) -> str:
     name = (model_name or "").strip().lower()
     if name == "mnist":
         name = "mnist-cnn"
-    if name not in {"demo", "mnist-cnn"}:
+    if name not in {"demo", "demo-v2", "mnist-cnn"}:
         raise ValueError(
-            f"calibration supports CPU-only demo|mnist-cnn, got {model_name!r}; "
+            f"calibration supports CPU-only demo|demo-v2|mnist-cnn, got {model_name!r}; "
             "LoRA/GPU need a separately validated replay profile"
         )
     return name
@@ -367,11 +355,17 @@ def build(model_name: str, batch_size: int, max_grad_norm: float):
             max_grad_norm=max_grad_norm,
             data_dir=None,
         )
+    if name == "demo-v2":
+        from flchain_fl.model_zoo import build_trainer
+
+        return build_trainer(
+            name,
+            batch_size=batch_size,
+            max_grad_norm=max_grad_norm,
+        )
     from flchain_fl.worker import build_demo_trainer
 
-    return build_demo_trainer(
-        batch_size=batch_size, max_grad_norm=max_grad_norm
-    )
+    return build_demo_trainer(batch_size=batch_size, max_grad_norm=max_grad_norm)
 
 
 def _cpu_model() -> str:
@@ -379,9 +373,7 @@ def _cpu_model() -> str:
     cpuinfo = Path("/proc/cpuinfo")
     if cpuinfo.exists():
         try:
-            lines = cpuinfo.read_text(
-                encoding="utf-8", errors="replace"
-            ).splitlines()
+            lines = cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines()
             for line in lines:
                 if line.lower().startswith("model name") and ":" in line:
                     return line.split(":", 1)[1].strip()
@@ -418,9 +410,7 @@ def _host_fingerprint(host_id: str | None = None) -> dict[str, Any]:
         fingerprint["torch"] = _torch_facts()
     except Exception as exc:  # noqa: BLE001 - recorded as unavailable
         fingerprint["torch_error"] = type(exc).__name__
-    environment = {
-        key: value for key, value in fingerprint.items() if key != "host_id"
-    }
+    environment = {key: value for key, value in fingerprint.items() if key != "host_id"}
     fingerprint["environment_sha256"] = hashlib.sha256(
         canonical_json_bytes(environment)
     ).hexdigest()
@@ -583,9 +573,7 @@ def emit(
             "batch_size": batch_size,
             "num_steps": steps,
             "optimizer": type(trainer.optimizer).__name__,
-            "clip_norm": float(
-                getattr(trainer.config, "max_grad_norm", 0.0) or 0.0
-            ),
+            "clip_norm": float(getattr(trainer.config, "max_grad_norm", 0.0) or 0.0),
             "dp_sigma": 0.0,
             "dtype": str(next(trainer.model.parameters()).dtype),
             "scale_log2": scale_log2,
@@ -713,9 +701,7 @@ def _decode_record(encoded: Any) -> Any:
             encoded["value"], dict
         ):
             raise ArtifactError("encoded dict record has an invalid shape")
-        return {
-            key: _decode_record(value) for key, value in encoded["value"].items()
-        }
+        return {key: _decode_record(value) for key, value in encoded["value"].items()}
     if kind == "tensor":
         if set(encoded) != {"__kind__", "value", "dtype"}:
             raise ArtifactError("encoded tensor has an invalid shape")
@@ -792,10 +778,7 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
             raise ArtifactError(f"bundle {field} must be a positive integer")
     if bundle["training_steps_per_round"] > MAX_TRAINING_STEPS:
         raise ArtifactError("bundle training trajectory does not fit u32")
-    if (
-        bundle["steps_per_round"] * bundle["batch_size"]
-        > MAX_AUDIT_RECORDS_PER_ROUND
-    ):
+    if bundle["steps_per_round"] * bundle["batch_size"] > MAX_AUDIT_RECORDS_PER_ROUND:
         raise ArtifactError(
             "bundle audited steps * batch_size exceeds the transcript reveal limit"
         )
@@ -820,9 +803,10 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
         for key, value in host.items()
         if key not in {"host_id", "environment_sha256"}
     }
-    if host["environment_sha256"] != hashlib.sha256(
-        canonical_json_bytes(host_environment)
-    ).hexdigest():
+    if (
+        host["environment_sha256"]
+        != hashlib.sha256(canonical_json_bytes(host_environment)).hexdigest()
+    ):
         raise ArtifactError("bundle host environment fingerprint does not match")
     try:
         validate_runtime_profile(bundle.get("runtime_profile"))
@@ -835,8 +819,7 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
     if (
         profile.get("model") != model_name
         or profile.get("batch_size") != bundle["batch_size"]
-        or float(profile.get("max_grad_norm"))
-        != float(bundle["max_grad_norm"])
+        or float(profile.get("max_grad_norm")) != float(bundle["max_grad_norm"])
         or profile.get("scale_log2") != bundle["scale_log2"]
     ):
         raise ArtifactError(
@@ -900,7 +883,10 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
     )
     if round_indices != expected_round_indices:
         raise ArtifactError("round_indices do not match shard assignment")
-    if not isinstance(steps, list) or len(steps) != len(round_indices) * steps_per_round:
+    if (
+        not isinstance(steps, list)
+        or len(steps) != len(round_indices) * steps_per_round
+    ):
         raise ArtifactError("bundle step count does not match rounds x steps_per_round")
 
     audit_steps = bundle.get("audit_steps")
@@ -939,9 +925,8 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
                 raise ArtifactError(f"steps[{position}].{field} must be a list")
             for item in values:
                 _finite_number(item, field=f"steps[{position}].{field}")
-        if (
-            not entry["state_before"]
-            or len(entry["state_before"]) != len(entry["state_after"])
+        if not entry["state_before"] or len(entry["state_before"]) != len(
+            entry["state_after"]
         ):
             raise ArtifactError(
                 "state_before/state_after must be non-empty and equal length"
@@ -960,9 +945,7 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
         for record in entry["batch"]:
             _validate_encoded_record(record)
         if not isinstance(entry.get("hyper_params"), dict):
-            raise ArtifactError(
-                "every calibration step must contain hyper_params"
-            )
+            raise ArtifactError("every calibration step must contain hyper_params")
         if common_hyper is None:
             common_hyper = entry["hyper_params"]
         elif entry["hyper_params"] != common_hyper:
@@ -999,9 +982,7 @@ def _validate_encoded_record(encoded: Any, *, depth: int = 0) -> None:
         if set(encoded) != {"__kind__", "value", "dtype"}:
             raise ArtifactError("encoded tensor has unexpected fields")
         if encoded.get("dtype") not in SUPPORTED_TENSOR_DTYPES:
-            raise ArtifactError(
-                f"unsupported tensor dtype {encoded.get('dtype')!r}"
-            )
+            raise ArtifactError(f"unsupported tensor dtype {encoded.get('dtype')!r}")
         _validate_nested_tensor_values(encoded["value"], depth=depth + 1)
     elif kind == "scalar":
         if set(encoded) != {"__kind__", "value"}:
@@ -1047,9 +1028,9 @@ def _audit_with_context(
     audit_host = _host_fingerprint(audit_host_id)
 
     reexecutor = TorchStepReexecutor(
-        lambda: (
-            lambda trainer: (trainer.model, trainer.optimizer, trainer.loss_fn)
-        )(build(model_name, batch_size, max_grad_norm))
+        lambda: (lambda trainer: (trainer.model, trainer.optimizer, trainer.loss_fn))(
+            build(model_name, batch_size, max_grad_norm)
+        )
     )
     observations: list[dict[str, Any]] = []
     for entry in bundle["steps"]:
@@ -1068,9 +1049,7 @@ def _audit_with_context(
                 hyper_params=entry["hyper_params"],
             )
             if recomputed is None or len(recomputed) != len(entry["state_after"]):
-                observation["reason"] = (
-                    "reexecutor returned an incompatible state"
-                )
+                observation["reason"] = "reexecutor returned an incompatible state"
             else:
                 deviations = [
                     abs(float(actual) - float(claimed))
@@ -1083,9 +1062,7 @@ def _audit_with_context(
                     observation["status"] = "measured"
                     observation["deviation"] = deviation
                 else:
-                    observation["reason"] = (
-                        "reexecutor produced a non-finite value"
-                    )
+                    observation["reason"] = "reexecutor produced a non-finite value"
         except Exception as exc:  # noqa: BLE001 - infrastructure -> inconclusive
             observation["reason"] = f"{type(exc).__name__}: {str(exc)[:120]}"
         observations.append(observation)
@@ -1190,8 +1167,7 @@ def _binomial_cdf(failures: int, trials: int, probability: float) -> float:
     maximum = max(logs)
     return min(
         1.0,
-        math.exp(maximum)
-        * math.fsum(math.exp(value - maximum) for value in logs),
+        math.exp(maximum) * math.fsum(math.exp(value - maximum) for value in logs),
     )
 
 
@@ -1204,9 +1180,7 @@ def _round_results(
     results: list[dict[str, Any]] = []
     for round_index in sorted(grouped):
         entries = grouped[round_index]
-        inconclusive = [
-            entry for entry in entries if entry["status"] != "measured"
-        ]
+        inconclusive = [entry for entry in entries if entry["status"] != "measured"]
         if inconclusive:
             results.append(
                 {
@@ -1214,9 +1188,7 @@ def _round_results(
                     "status": "inconclusive",
                     "max_deviation": None,
                     "false_positive": None,
-                    "reason": str(
-                        inconclusive[0].get("reason", "re-execution failed")
-                    ),
+                    "reason": str(inconclusive[0].get("reason", "re-execution failed")),
                 }
             )
             continue
@@ -1239,11 +1211,7 @@ def _positive_int(value: Any, *, field: str) -> int:
 
 
 def _nonnegative_round(value: Any, *, field: str) -> int:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or not 0 <= value < 2**64
-    ):
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**64:
         raise ArtifactError(f"{field} must be an integer in 0..2^64-1")
     return value
 
@@ -1281,19 +1249,13 @@ def _validation_plan(
     max_fp: float,
 ) -> dict[str, Any]:
     if not 0 < round_count <= MAX_CAMPAIGN_ROUNDS:
-        raise ValueError(
-            f"validation round count must be in 1..{MAX_CAMPAIGN_ROUNDS}"
-        )
+        raise ValueError(f"validation round count must be in 1..{MAX_CAMPAIGN_ROUNDS}")
     if round_offset < 0 or round_offset + round_count > 2**64:
         raise ValueError("validation round range must fit unsigned 64-bit indices")
     if confidence < DEFAULT_CONFIDENCE or confidence >= 1:
-        raise ValueError(
-            f"validation confidence must be in [{DEFAULT_CONFIDENCE}, 1)"
-        )
+        raise ValueError(f"validation confidence must be in [{DEFAULT_CONFIDENCE}, 1)")
     if max_fp <= 0 or max_fp > DEFAULT_MAX_FP:
-        raise ValueError(
-            f"validation max_fp must be in (0, {DEFAULT_MAX_FP}]"
-        )
+        raise ValueError(f"validation max_fp must be in (0, {DEFAULT_MAX_FP}]")
     strata = [
         {
             "emit_environment_sha256": emit_environment,
@@ -1332,9 +1294,7 @@ def _validate_candidate_plan(candidate: dict[str, Any]) -> dict[str, Any]:
     if round_offset + round_count > 2**64:
         raise ArtifactError("epsilon candidate validation round range overflows u64")
     expected_indices_hash = hashlib.sha256(
-        canonical_json_bytes(
-            list(range(round_offset, round_offset + round_count))
-        )
+        canonical_json_bytes(list(range(round_offset, round_offset + round_count)))
     ).hexdigest()
     if plan.get("round_indices_sha256") != expected_indices_hash:
         raise ArtifactError("epsilon candidate validation round-plan hash mismatch")
@@ -1353,9 +1313,7 @@ def _validate_candidate_plan(candidate: dict[str, Any]) -> dict[str, Any]:
         or not isinstance(max_fp, (int, float))
         or not 0 < float(max_fp) <= DEFAULT_MAX_FP
     ):
-        raise ArtifactError(
-            f"validation plan max_fp must be <= {DEFAULT_MAX_FP}"
-        )
+        raise ArtifactError(f"validation plan max_fp must be <= {DEFAULT_MAX_FP}")
     strata = plan.get("environment_strata")
     if not isinstance(strata, list) or not strata:
         raise ArtifactError("epsilon candidate must precommit environment strata")
@@ -1446,10 +1404,7 @@ def validate_report(report: dict[str, Any]) -> None:
         audit_fingerprint = runtime_profile_fingerprint(audit_runtime_profile)
     except ValueError as exc:
         raise ArtifactError(f"report runtime profile is invalid: {exc}") from exc
-    if (
-        audited_steps * runtime_profile["batch_size"]
-        > MAX_AUDIT_RECORDS_PER_ROUND
-    ):
+    if audited_steps * runtime_profile["batch_size"] > MAX_AUDIT_RECORDS_PER_ROUND:
         raise ArtifactError(
             "report audited steps * batch_size exceeds the transcript reveal limit"
         )
@@ -1513,9 +1468,7 @@ def validate_report(report: dict[str, Any]) -> None:
     for position, round_index in enumerate(round_indices):
         _nonnegative_round(round_index, field=f"round_indices[{position}]")
     total_rounds = _positive_int(report.get("total_rounds"), field="total_rounds")
-    round_offset = _nonnegative_round(
-        report.get("round_offset"), field="round_offset"
-    )
+    round_offset = _nonnegative_round(report.get("round_offset"), field="round_offset")
     shard = report.get("shard")
     if not isinstance(shard, dict):
         raise ArtifactError("report shard must be an object")
@@ -1541,9 +1494,10 @@ def validate_report(report: dict[str, Any]) -> None:
         raise ArtifactError("report round_indices do not match shard metadata")
 
     observations = report.get("step_observations")
-    if not isinstance(observations, list) or len(observations) != len(
-        round_indices
-    ) * audited_steps:
+    if (
+        not isinstance(observations, list)
+        or len(observations) != len(round_indices) * audited_steps
+    ):
         raise ArtifactError("report step observations do not cover every audit step")
     expected_steps = {
         (round_index, step)
@@ -1563,7 +1517,9 @@ def validate_report(report: dict[str, Any]) -> None:
             raise ArtifactError(f"step_observations[{position}] must be an object")
         identity = (observation.get("round"), observation.get("step"))
         if identity not in expected_steps or identity in observed_steps:
-            raise ArtifactError(f"unexpected or duplicate step observation {identity!r}")
+            raise ArtifactError(
+                f"unexpected or duplicate step observation {identity!r}"
+            )
         observed_steps.add(identity)
         status = observation.get("status")
         if status == "measured":
@@ -1585,7 +1541,9 @@ def validate_report(report: dict[str, Any]) -> None:
             if observation.get("deviation") is not None or not isinstance(
                 observation.get("reason"), str
             ):
-                raise ArtifactError("inconclusive observations need a reason and no value")
+                raise ArtifactError(
+                    "inconclusive observations need a reason and no value"
+                )
             clean_observations.append(dict(observation))
         else:
             raise ArtifactError(f"step_observations[{position}] has invalid status")
@@ -1616,14 +1574,10 @@ def validate_report(report: dict[str, Any]) -> None:
     elif validation is not None:
         raise ArtifactError("calibration report must not contain validation data")
 
-    expected_round_results = _round_results(
-        clean_observations, epsilon=epsilon
-    )
+    expected_round_results = _round_results(clean_observations, epsilon=epsilon)
     if report.get("round_results") != expected_round_results:
         raise ArtifactError("report round_results disagree with step observations")
-    inconclusive = sum(
-        item["status"] != "measured" for item in expected_round_results
-    )
+    inconclusive = sum(item["status"] != "measured" for item in expected_round_results)
     if report.get("inconclusive_rounds") != inconclusive:
         raise ArtifactError("report inconclusive_rounds is inconsistent")
 
@@ -1635,9 +1589,7 @@ def validate_report(report: dict[str, Any]) -> None:
         if isinstance(margin, bool) or not isinstance(margin, (int, float)):
             raise ArtifactError("calibration selection margin is invalid")
         deviations = [
-            float(item["deviation"])
-            if item["status"] == "measured"
-            else float("inf")
+            float(item["deviation"]) if item["status"] == "measured" else float("inf")
             for item in clean_observations
         ]
         if selection != summarise(
@@ -1711,8 +1663,8 @@ def build_audit_report(
     max_fp: float,
     candidate: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    observations, local_profile, audit_host, local_fingerprint = (
-        _audit_with_context(bundle, audit_host_id=audit_host_id)
+    observations, local_profile, audit_host, local_fingerprint = _audit_with_context(
+        bundle, audit_host_id=audit_host_id
     )
     phase = str(bundle["phase"])
     candidate_sha256: str | None = None
@@ -1731,9 +1683,7 @@ def build_audit_report(
             "training_steps_per_round"
         ):
             raise ArtifactError("epsilon candidate training trajectory mismatch")
-        if candidate.get("audited_steps_per_round") != bundle.get(
-            "steps_per_round"
-        ):
+        if candidate.get("audited_steps_per_round") != bundle.get("steps_per_round"):
             raise ArtifactError("epsilon candidate audited-step count mismatch")
         plan = _validate_candidate_plan(candidate)
         if confidence != plan["family_wise_confidence"]:
@@ -1765,9 +1715,9 @@ def build_audit_report(
                 "validation bundle/auditor environment stratum was not precommitted"
             )
         frozen = float(Decimal(str(candidate["epsilon"])))
-        if evaluation_epsilon is not None and Decimal(str(evaluation_epsilon)) != Decimal(
-            str(candidate["epsilon"])
-        ):
+        if evaluation_epsilon is not None and Decimal(
+            str(evaluation_epsilon)
+        ) != Decimal(str(candidate["epsilon"])):
             raise ValueError("--epsilon does not match the frozen candidate")
         evaluation_epsilon = frozen
         # Preserve the candidate's canonical fixed-point identity. The float
@@ -1799,17 +1749,13 @@ def build_audit_report(
         margin=margin,
     )
     round_results = _round_results(observations, epsilon=evaluation_epsilon)
-    measured_rounds = [
-        item for item in round_results if item["status"] == "measured"
-    ]
+    measured_rounds = [item for item in round_results if item["status"] == "measured"]
     inconclusive_rounds = len(round_results) - len(measured_rounds)
 
     validation: dict[str, Any] | None = None
     if phase == "validation":
         if validation_epsilon_text is None:
-            validation_epsilon_text = format(
-                Decimal(str(evaluation_epsilon)), "f"
-            )
+            validation_epsilon_text = format(Decimal(str(evaluation_epsilon)), "f")
         failures = sum(bool(item["false_positive"]) for item in measured_rounds)
         upper = (
             exact_binomial_upper_bound(
@@ -1830,9 +1776,7 @@ def build_audit_report(
             "fp_upper_bound": upper,
             "max_fp": max_fp,
             "statistical_gate_passed": bool(
-                upper is not None
-                and upper < max_fp
-                and inconclusive_rounds == 0
+                upper is not None and upper < max_fp and inconclusive_rounds == 0
             ),
         }
 
@@ -1842,9 +1786,7 @@ def build_audit_report(
     cross_host = bool(
         emit_host_id and verifier_host_id and emit_host_id != verifier_host_id
     )
-    runtime_compatible = (
-        bundle["model_runtime_fingerprint"] == local_fingerprint
-    )
+    runtime_compatible = bundle["model_runtime_fingerprint"] == local_fingerprint
     report: dict[str, Any] = {
         "artifact": REPORT_ARTIFACT,
         "schema_version": REPORT_SCHEMA_VERSION,
@@ -1899,9 +1841,7 @@ def build_audit_report(
     return _attach_digest(report, "report_sha256")
 
 
-def quantize_epsilon(
-    epsilon: float | str | Decimal, *, scale: int
-) -> tuple[int, str]:
+def quantize_epsilon(epsilon: float | str | Decimal, *, scale: int) -> tuple[int, str]:
     """Ceiling-quantize epsilon so the on-chain value never rounds down."""
     if not 0 <= scale <= MAX_EPSILON_SCALE:
         raise ValueError(f"epsilon scale must be in 0..{MAX_EPSILON_SCALE}")
@@ -2007,8 +1947,7 @@ def validate_candidate(candidate: dict[str, Any]) -> None:
         )
     blockers = candidate.get("blockers")
     if not isinstance(blockers, list) or any(
-        not isinstance(blocker, str) or not blocker.strip()
-        for blocker in blockers
+        not isinstance(blocker, str) or not blocker.strip() for blocker in blockers
     ):
         raise ArtifactError("epsilon candidate blockers must be non-empty strings")
     if len(blockers) != len(set(blockers)):
@@ -2017,9 +1956,7 @@ def validate_candidate(candidate: dict[str, Any]) -> None:
     if not isinstance(selection_ready, bool):
         raise ArtifactError("epsilon candidate selection_ready must be boolean")
     if selection_ready is not (not blockers):
-        raise ArtifactError(
-            "epsilon candidate selection_ready disagrees with blockers"
-        )
+        raise ArtifactError("epsilon candidate selection_ready disagrees with blockers")
     _validate_candidate_plan(candidate)
 
 
@@ -2053,17 +1990,12 @@ def fit_calibration_candidate(
                 f"report {report.get('report_sha256')} does not have distinct host IDs"
             )
         if not report.get("runtime_compatible"):
-            blockers.append(
-                f"report {report.get('report_sha256')} runtime mismatch"
-            )
+            blockers.append(f"report {report.get('report_sha256')} runtime mismatch")
         if int(report.get("inconclusive_rounds", 0) or 0) > 0:
-            blockers.append(
-                f"report {report.get('report_sha256')} is inconclusive"
-            )
-        if (
-            (report.get("runtime_profile") or {}).get("numeric_environment")
-            != PRODUCTION_NUMERIC_ENVIRONMENT
-        ):
+            blockers.append(f"report {report.get('report_sha256')} is inconclusive")
+        if (report.get("runtime_profile") or {}).get(
+            "numeric_environment"
+        ) != PRODUCTION_NUMERIC_ENVIRONMENT:
             blockers.append(
                 "calibration runtime profile does not use the supported "
                 "production numerical environment"
@@ -2075,12 +2007,8 @@ def fit_calibration_candidate(
 
     campaigns = {report.get("campaign_id") for report in reports}
     models = {report.get("model") for report in reports}
-    fingerprints = {
-        report.get("model_runtime_fingerprint") for report in reports
-    }
-    training_steps = {
-        report.get("training_steps_per_round") for report in reports
-    }
+    fingerprints = {report.get("model_runtime_fingerprint") for report in reports}
+    training_steps = {report.get("training_steps_per_round") for report in reports}
     audited_steps = {report.get("steps_per_round") for report in reports}
     scale_log2_values = {report.get("scale_log2") for report in reports}
     container_images = {
@@ -2148,8 +2076,7 @@ def fit_calibration_candidate(
     recommendations = [
         Decimal(str(report["calibration_selection"]["recommended_epsilon"]))
         for report in reports
-        if report.get("phase") == "calibration"
-        and report.get("calibration_selection")
+        if report.get("phase") == "calibration" and report.get("calibration_selection")
     ]
     epsilon_quantized: int | None = None
     epsilon: str | None = None
@@ -2229,18 +2156,12 @@ def finalize_reports(
             f"AuditedStepsPerRound ({CURRENT_AUDITED_STEPS_PER_ROUND})"
         )
     if not DEFAULT_CONFIDENCE <= confidence < 1:
-        raise ValueError(
-            f"confidence must be in [{DEFAULT_CONFIDENCE}, 1)"
-        )
+        raise ValueError(f"confidence must be in [{DEFAULT_CONFIDENCE}, 1)")
     if not 0 < max_fp <= DEFAULT_MAX_FP:
         raise ValueError(f"max_fp must be in (0, {DEFAULT_MAX_FP}]")
 
-    calibration = [
-        report for report in reports if report.get("phase") == "calibration"
-    ]
-    validation = [
-        report for report in reports if report.get("phase") == "validation"
-    ]
+    calibration = [report for report in reports if report.get("phase") == "calibration"]
+    validation = [report for report in reports if report.get("phase") == "validation"]
     blockers: list[str] = []
     if not calibration:
         blockers.append("no calibration reports")
@@ -2249,12 +2170,8 @@ def finalize_reports(
 
     campaigns = {report.get("campaign_id") for report in reports}
     models = {report.get("model") for report in reports}
-    fingerprints = {
-        report.get("model_runtime_fingerprint") for report in reports
-    }
-    training_steps = {
-        report.get("training_steps_per_round") for report in reports
-    }
+    fingerprints = {report.get("model_runtime_fingerprint") for report in reports}
+    training_steps = {report.get("training_steps_per_round") for report in reports}
     audited_steps = {report.get("steps_per_round") for report in reports}
     scale_log2_values = {report.get("scale_log2") for report in reports}
     container_images = {
@@ -2282,33 +2199,24 @@ def finalize_reports(
             f"DEFAULT_SCALE_LOG2={DEFAULT_SCALE_LOG2}"
         )
     if len(container_images) != 1 or next(iter(container_images), None) is None:
-        blockers.append(
-            "reports are not bound to one immutable OCI calibration image"
-        )
+        blockers.append("reports are not bound to one immutable OCI calibration image")
     for report in reports:
         if not report.get("distinct_host_ids"):
             blockers.append(
                 f"report {report.get('report_sha256')} does not have distinct host IDs"
             )
         if not report.get("runtime_compatible"):
-            blockers.append(
-                f"report {report.get('report_sha256')} runtime mismatch"
-            )
+            blockers.append(f"report {report.get('report_sha256')} runtime mismatch")
         if int(report.get("inconclusive_rounds", 0) or 0) > 0:
-            blockers.append(
-                f"report {report.get('report_sha256')} is inconclusive"
-            )
-        if (
-            (report.get("runtime_profile") or {}).get("numeric_environment")
-            != PRODUCTION_NUMERIC_ENVIRONMENT
-        ):
+            blockers.append(f"report {report.get('report_sha256')} is inconclusive")
+        if (report.get("runtime_profile") or {}).get(
+            "numeric_environment"
+        ) != PRODUCTION_NUMERIC_ENVIRONMENT:
             blockers.append(
                 "reports do not use the supported production numerical environment"
             )
     if not independent_validation_attested:
-        blockers.append(
-            "independent held-out round trials were not operator-attested"
-        )
+        blockers.append("independent held-out round trials were not operator-attested")
     if not production_profile_scope_attested:
         blockers.append(
             "launch restriction to the calibrated model, data pipeline, "
@@ -2317,9 +2225,7 @@ def finalize_reports(
         )
 
     frozen_candidate = candidate
-    calibration_hashes = sorted(
-        report["report_sha256"] for report in calibration
-    )
+    calibration_hashes = sorted(report["report_sha256"] for report in calibration)
     if candidate.get("calibration_reports") != calibration_hashes:
         blockers.append(
             "finalization calibration reports do not match the frozen candidate"
@@ -2354,10 +2260,7 @@ def finalize_reports(
         candidate_ceiling = Decimal(str(candidate.get("epsilon_ceiling")))
     except InvalidOperation:
         requested_ceiling = candidate_ceiling = Decimal("NaN")
-    if (
-        not requested_ceiling.is_finite()
-        or requested_ceiling != candidate_ceiling
-    ):
+    if not requested_ceiling.is_finite() or requested_ceiling != candidate_ceiling:
         blockers.append("epsilon ceiling does not match the frozen candidate")
     quantized = frozen_candidate.get("epsilon_quantized")
     represented = frozen_candidate.get("epsilon")
@@ -2371,10 +2274,7 @@ def finalize_reports(
         expected_quantized, expected_represented = quantize_epsilon(
             max(recommendations), scale=int(candidate["epsilon_scale"])
         )
-        if (
-            quantized != expected_quantized
-            or represented != expected_represented
-        ):
+        if quantized != expected_quantized or represented != expected_represented:
             blockers.append(
                 "epsilon candidate was not derived from the finalized "
                 "calibration recommendations"
@@ -2516,13 +2416,9 @@ def finalize_reports(
     stratum_count = max(1, len(strata))
     per_stratum_confidence = 1.0 - (1.0 - confidence) / stratum_count
     for (emit_environment, audit_environment), trials in sorted(strata.items()):
-        determinate = [
-            trial for trial in trials if trial.get("status") == "measured"
-        ]
+        determinate = [trial for trial in trials if trial.get("status") == "measured"]
         inconclusive = len(trials) - len(determinate)
-        failures = sum(
-            bool(trial.get("false_positive")) for trial in determinate
-        )
+        failures = sum(bool(trial.get("false_positive")) for trial in determinate)
         upper = (
             exact_binomial_upper_bound(
                 failures, len(determinate), confidence=per_stratum_confidence
@@ -2530,9 +2426,7 @@ def finalize_reports(
             if determinate
             else None
         )
-        passed = bool(
-            upper is not None and upper < max_fp and inconclusive == 0
-        )
+        passed = bool(upper is not None and upper < max_fp and inconclusive == 0)
         if not passed:
             blockers.append(
                 "validation stratum does not establish the false-positive bound: "
@@ -2586,12 +2480,8 @@ def finalize_reports(
             next(iter(fingerprints)) if len(fingerprints) == 1 else None
         ),
         "runtime_profile": reports[0].get("runtime_profile"),
-        "training_steps_per_round": frozen_candidate.get(
-            "training_steps_per_round"
-        ),
-        "audited_steps_per_round": frozen_candidate.get(
-            "audited_steps_per_round"
-        ),
+        "training_steps_per_round": frozen_candidate.get("training_steps_per_round"),
+        "audited_steps_per_round": frozen_candidate.get("audited_steps_per_round"),
         "validation_plan": plan,
         "epsilon": represented,
         "epsilon_quantized": quantized,
@@ -2603,18 +2493,10 @@ def finalize_reports(
             "family_wise_confidence": confidence,
             "max_fp": max_fp,
             "bonferroni_strata": len(strata),
-            "independent_round_trials_attested": (
-                independent_validation_attested
-            ),
-            "complete_validation_corpus_attested": (
-                independent_validation_attested
-            ),
-            "distinct_physical_hosts_attested": (
-                independent_validation_attested
-            ),
-            "production_profile_scope_attested": (
-                production_profile_scope_attested
-            ),
+            "independent_round_trials_attested": (independent_validation_attested),
+            "complete_validation_corpus_attested": (independent_validation_attested),
+            "distinct_physical_hosts_attested": (independent_validation_attested),
+            "production_profile_scope_attested": (production_profile_scope_attested),
             "strata": stratum_results,
         },
         "data_policy": {
@@ -2644,16 +2526,10 @@ def finalize_reports(
             "schema_version": POLICY_SCHEMA_VERSION,
             "production_eligible": True,
             "campaign_id": manifest["campaign_id"],
-            "calibration_manifest_sha256": manifest[
-                "calibration_manifest_sha256"
-            ],
+            "calibration_manifest_sha256": manifest["calibration_manifest_sha256"],
             "epsilon_candidate_sha256": frozen_candidate["candidate_sha256"],
-            "training_steps_per_round": frozen_candidate[
-                "training_steps_per_round"
-            ],
-            "audited_steps_per_round": frozen_candidate[
-                "audited_steps_per_round"
-            ],
+            "training_steps_per_round": frozen_candidate["training_steps_per_round"],
+            "audited_steps_per_round": frozen_candidate["audited_steps_per_round"],
             "validation_plan": plan,
             "policy": policy,
             "verifier_runtime_profile": manifest["runtime_profile"],
@@ -2698,7 +2574,7 @@ def main() -> int:
         nargs="+",
         help="combine calibration and held-out validation reports",
     )
-    parser.add_argument("--model", default="demo", help="demo | mnist-cnn")
+    parser.add_argument("--model", default="demo-v2", help="demo | demo-v2 | mnist-cnn")
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument(
         "--steps",
@@ -2805,9 +2681,7 @@ def main() -> int:
 
     try:
         if not DEFAULT_CONFIDENCE <= args.confidence < 1:
-            raise ValueError(
-                f"--confidence must be in [{DEFAULT_CONFIDENCE}, 1)"
-            )
+            raise ValueError(f"--confidence must be in [{DEFAULT_CONFIDENCE}, 1)")
         if not 0 < args.max_fp <= DEFAULT_MAX_FP:
             raise ValueError(f"--max-fp must be in (0, {DEFAULT_MAX_FP}]")
         if args.margin < 1:
@@ -2854,9 +2728,7 @@ def main() -> int:
 
         if args.audit_reveals:
             bundle = read_json_artifact(args.audit_reveals)
-            candidate = (
-                read_json_artifact(args.candidate) if args.candidate else None
-            )
+            candidate = read_json_artifact(args.candidate) if args.candidate else None
             report = build_audit_report(
                 bundle,
                 audit_host_id=args.host_id,
@@ -2891,16 +2763,13 @@ def main() -> int:
 
         if args.fit_calibration_reports:
             if not args.candidate_out:
-                raise ValueError(
-                    "--fit-calibration-reports requires --candidate-out"
-                )
+                raise ValueError("--fit-calibration-reports requires --candidate-out")
             if args.validation_rounds is None:
                 raise ValueError(
                     "--fit-calibration-reports requires --validation-rounds"
                 )
             reports = [
-                _load_verified_report(path)
-                for path in args.fit_calibration_reports
+                _load_verified_report(path) for path in args.fit_calibration_reports
             ]
             candidate = fit_calibration_candidate(
                 reports,
@@ -2927,9 +2796,7 @@ def main() -> int:
                 raise ValueError("--finalize-reports requires --policy-out")
             if not args.candidate:
                 raise ValueError("--finalize-reports requires --candidate")
-            reports = [
-                _load_verified_report(path) for path in args.finalize_reports
-            ]
+            reports = [_load_verified_report(path) for path in args.finalize_reports]
             manifest, policy = finalize_reports(
                 reports,
                 candidate=read_json_artifact(args.candidate),
@@ -2937,9 +2804,7 @@ def main() -> int:
                 min_reexecuted_steps=args.min_reexecuted_steps,
                 confidence=args.confidence,
                 max_fp=args.max_fp,
-                independent_validation_attested=(
-                    args.attest_independent_validation
-                ),
+                independent_validation_attested=(args.attest_independent_validation),
                 production_profile_scope_attested=(
                     args.attest_production_profile_scope
                 ),
@@ -2967,9 +2832,7 @@ def main() -> int:
             host_id=args.host_id,
             audited_steps=args.audited_steps,
         )
-        report = summarise(
-            deviations, scale_log2=args.scale_log2, margin=args.margin
-        )
+        report = summarise(deviations, scale_log2=args.scale_log2, margin=args.margin)
         report.update(
             {
                 "model": _normalise_model_name(args.model),
