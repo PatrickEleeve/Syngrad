@@ -6,6 +6,16 @@ Version tags use the `vX.Y.Z` format.
 
 ## [Unreleased]
 
+### Research
+
+- Add a source-pinned, local CPU audit campaign with complete-round costs,
+  controlled skip/splice/fault fixtures, private reveal replay, and public
+  evidence-integrity checks. The initial 20-round honest pilot and 16-case
+  counterexample smoke are L0 evidence only. The baseline auditor accepts
+  locally valid spliced trajectories even with their adjacent steps selected;
+  seven explicit expected-failure contracts remain open, not fixed by this
+  research addition. See `reports/audit_campaign_v1/README.md`.
+
 ### Security
 
 - Runtime spec 39 reclassifies `gradient_norm_quantized` as untrusted

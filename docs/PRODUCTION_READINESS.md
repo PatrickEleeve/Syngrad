@@ -84,6 +84,14 @@ verifies and the chain binds via the spec-16 `params_id`. **Class
 Groups remain NOT required** (research upgrade).
 
 ### A4. FL-PoW training-correctness verification
+**2026-09-10 research correction:** the local `aeb4faa` campaign reproduced
+auditor-side parameter/optimizer-splice acceptance with valid Merkle paths,
+including an adjacent-step diagnostic control. This reopens trajectory binding
+as a research/security gate; the earlier closure classification below does not
+establish continuous training or final-update correctness. See
+[`reports/audit_campaign_v1/README.md`](../reports/audit_campaign_v1/README.md).
+No protocol repair or live-chain exploit confirmation is included in that campaign.
+
 **Status: core verification mechanism CLOSED in code (spec 24–36); fleet
 measurement and remote-publication acceptance remain launch blockers — see B4
 and A5.**

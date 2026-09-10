@@ -190,6 +190,16 @@ jobs:
             fl/tests/test_rdp_accountant.py::TestSubsampledRdpIsConservative::test_at_least_as_conservative_as_opacus \
             -v
 
+      - name: Local audit campaign controls and public evidence integrity
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          python -m pytest experiments/audit_campaign/test_campaign.py -q -ra
+          python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e0-20260910
+          python -m experiments.audit_campaign.summarize reports/audit_campaign_v1/e2-20260910
+
   # ─── Privacy PyO3 wheel: production VSS path ─────────────────────────────────
   # The production deployment gate requires USE_RUST_VSS=1, i.e. the Rust-backed
   # flchain_privacy wheel. The `python` job above runs without the wheel, so the
