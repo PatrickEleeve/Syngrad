@@ -1,0 +1,535 @@
+{
+  "evidence_level": "L0",
+  "phase": "e2",
+  "rounds": 16,
+  "verdicts": {
+    "PASS": 11,
+    "INCONCLUSIVE": 5
+  },
+  "all_audits_forced": true,
+  "overall_detection_rate": null,
+  "production_eligible": false,
+  "source_sha": "aeb4faa48bab8352c50f8a11598d7ddbe970a779",
+  "image_digest": null,
+  "manifest_sha256": "409b1f043d2dacd46cc94c02a77110038f394204fcd23f7cfc663130495d79c1",
+  "limitations": [
+    "one native CPU host",
+    "synthetic fresh-state fixture",
+    "simulated chain and sampling",
+    "unfitted epsilon",
+    "pilot and counterexamples excluded from held-out inference",
+    "one verifier measured; seven-verifier costs are extrapolations"
+  ],
+  "costs": {
+    "total_wall_s": {
+      "n": 16,
+      "mean": 16.120699747374942,
+      "median": 14.602289291499801,
+      "min": 12.17352262500026,
+      "max": 24.016800875000627,
+      "sum": 257.9311959579991
+    },
+    "total_cpu_s": {
+      "n": 16,
+      "mean": 15.185635187499999,
+      "median": 14.1180855,
+      "min": 11.618139000000001,
+      "max": 23.343424,
+      "sum": 242.97016299999999
+    },
+    "subprocess_wall_s": {
+      "n": 16,
+      "mean": 17.40556022399994,
+      "median": 15.68975427100031,
+      "min": 13.424516750001203,
+      "max": 25.123335915999633,
+      "sum": 278.48896358399907
+    },
+    "process_peak_rss_bytes": {
+      "n": 16,
+      "mean": 1584349184,
+      "median": 1665228800.0,
+      "min": 937574400,
+      "max": 1903378432,
+      "sum": 25349586944
+    },
+    "retained_state_bytes": {
+      "n": 16,
+      "mean": 310986931.6875,
+      "median": 314546612.0,
+      "min": 263975468,
+      "max": 316736994,
+      "sum": 4975790907
+    },
+    "payload_bytes": {
+      "n": 16,
+      "mean": 21074463.0625,
+      "median": 19404248.0,
+      "min": 17245275,
+      "max": 35712364,
+      "sum": 337191409
+    },
+    "compressed_bytes": {
+      "n": 16,
+      "mean": 9778928.3125,
+      "median": 9012181.0,
+      "min": 8010478,
+      "max": 16490937,
+      "sum": 156462853
+    },
+    "attack_construction_cpu_s": {
+      "n": 2,
+      "mean": 6.786011500000001,
+      "median": 6.786011500000001,
+      "min": 6.590291000000001,
+      "max": 6.981732000000001,
+      "sum": 13.572023000000002
+    },
+    "attack_construction_wall_s": {
+      "n": 2,
+      "mean": 7.004450666498997,
+      "median": 7.004450666498997,
+      "min": 6.657660249999026,
+      "max": 7.351241082998968,
+      "sum": 14.008901332997993
+    },
+    "build_reveal_cpu_s": {
+      "n": 16,
+      "mean": 2.531074875,
+      "median": 2.4455774999999997,
+      "min": 2.064117999999999,
+      "max": 3.374937000000001,
+      "sum": 40.497198
+    },
+    "build_reveal_wall_s": {
+      "n": 16,
+      "mean": 2.644792468624928,
+      "median": 2.467111271000249,
+      "min": 2.0782160830003704,
+      "max": 4.3390472089995455,
+      "sum": 42.31667949799885
+    },
+    "commit_persist_cpu_s": {
+      "n": 16,
+      "mean": 4.3893635,
+      "median": 4.292489999999999,
+      "min": 3.568714999999999,
+      "max": 5.443236,
+      "sum": 70.229816
+    },
+    "commit_persist_wall_s": {
+      "n": 16,
+      "mean": 4.648172211062274,
+      "median": 4.359409499999856,
+      "min": 3.6254511250008363,
+      "max": 7.024893041998439,
+      "sum": 74.37075537699639
+    },
+    "edge_control_verifier_cpu_s": {
+      "n": 2,
+      "mean": 0.3849499999999999,
+      "median": 0.3849499999999999,
+      "min": 0.3608039999999981,
+      "max": 0.4090960000000017,
+      "sum": 0.7698999999999998
+    },
+    "edge_control_verifier_wall_s": {
+      "n": 2,
+      "mean": 0.3874046665005153,
+      "median": 0.3874046665005153,
+      "min": 0.36292649999995774,
+      "max": 0.41188283300107287,
+      "sum": 0.7748093330010306
+    },
+    "prepare_cpu_s": {
+      "n": 16,
+      "mean": 0.58077325,
+      "median": 0.537947,
+      "min": 0.4965639999999999,
+      "max": 1.029445,
+      "sum": 9.292372
+    },
+    "prepare_wall_s": {
+      "n": 16,
+      "mean": 0.7858152682500759,
+      "median": 0.6909921040005429,
+      "min": 0.6006003329985106,
+      "max": 1.6037806250005815,
+      "sum": 12.573044292001214
+    },
+    "serialize_persist_cpu_s": {
+      "n": 16,
+      "mean": 0.43643387499999997,
+      "median": 0.3940745000000012,
+      "min": 0.3533039999999996,
+      "max": 0.703399000000001,
+      "sum": 6.9829419999999995
+    },
+    "serialize_persist_wall_s": {
+      "n": 16,
+      "mean": 0.4491483045625273,
+      "median": 0.4009897500000079,
+      "min": 0.3565122079999128,
+      "max": 0.71047633300077,
+      "sum": 7.186372873000437
+    },
+    "training_recording_cpu_s": {
+      "n": 16,
+      "mean": 5.4463474375,
+      "median": 5.362348000000001,
+      "min": 4.4054150000000005,
+      "max": 6.258725,
+      "sum": 87.141559
+    },
+    "training_recording_wall_s": {
+      "n": 16,
+      "mean": 5.6812188385623585,
+      "median": 5.451746208499571,
+      "min": 4.598422582999774,
+      "max": 7.145643874999223,
+      "sum": 90.89950141699774
+    },
+    "verifier_cpu_s": {
+      "n": 16,
+      "mean": 0.45890462500000007,
+      "median": 0.5128455000000001,
+      "min": 0.09528500000000051,
+      "max": 0.7042580000000012,
+      "sum": 7.342474000000001
+    },
+    "verifier_wall_s": {
+      "n": 16,
+      "mean": 0.49288747137529754,
+      "median": 0.5258925420002925,
+      "min": 0.09563862499999232,
+      "max": 0.8391392920002545,
+      "sum": 7.886199542004761
+    }
+  },
+  "cases": [
+    {
+      "round_id": 2000,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        10,
+        17,
+        31
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2001,
+      "attack_type": "wrong_task_label",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        0,
+        5,
+        29
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2002,
+      "attack_type": "wrong_epoch_label",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        1,
+        30,
+        34
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2003,
+      "attack_type": "wrong_shard_label",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        0,
+        20,
+        32
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2004,
+      "attack_type": "wrong_api_scope",
+      "attack_strength": 0,
+      "verdict": "INCONCLUSIVE",
+      "reason": [
+        "no_dataset_commitment"
+      ],
+      "audited_steps": [
+        22,
+        45,
+        48
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": null,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2005,
+      "attack_type": "replay_new_epoch",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        5,
+        12,
+        33
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2006,
+      "attack_type": "final_update_mismatch",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        14,
+        28,
+        41
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2007,
+      "attack_type": "parameter_splice",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        4,
+        26,
+        48
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": {
+        "claimed_compute_savings": false,
+        "forged_step": 1,
+        "optimizer_reset": false,
+        "parameter_boundary_broken": true,
+        "post_hoc_replay_steps": 1
+      },
+      "edge_control": {
+        "finding_details": [],
+        "independent_trial": false,
+        "max_deviation": 0.0,
+        "reason": [],
+        "steps": [
+          0,
+          1,
+          2
+        ],
+        "steps_checked": 3,
+        "steps_reexecuted": 3,
+        "verdict": "PASS"
+      }
+    },
+    {
+      "round_id": 2008,
+      "attack_type": "optimizer_splice",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        16,
+        18,
+        20
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": {
+        "claimed_compute_savings": false,
+        "forged_step": 1,
+        "optimizer_reset": true,
+        "parameter_boundary_broken": false,
+        "post_hoc_replay_steps": 1
+      },
+      "edge_control": {
+        "finding_details": [],
+        "independent_trial": false,
+        "max_deviation": 0.0,
+        "reason": [],
+        "steps": [
+          0,
+          1,
+          2
+        ],
+        "steps_checked": 3,
+        "steps_reexecuted": 3,
+        "verdict": "PASS"
+      }
+    },
+    {
+      "round_id": 2009,
+      "attack_type": "missing_reveal",
+      "attack_strength": 0,
+      "verdict": "INCONCLUSIVE",
+      "reason": [
+        "no_reveal"
+      ],
+      "audited_steps": [
+        1,
+        4,
+        14
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": null,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2010,
+      "attack_type": "reexecutor_exception",
+      "attack_strength": 0,
+      "verdict": "INCONCLUSIVE",
+      "reason": [
+        "not_reexecutable",
+        "not_reexecutable",
+        "not_reexecutable"
+      ],
+      "audited_steps": [
+        14,
+        16,
+        38
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": null,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2011,
+      "attack_type": "nonfinite_reexecutor",
+      "attack_strength": 0,
+      "verdict": "INCONCLUSIVE",
+      "reason": [
+        "not_reexecutable",
+        "not_reexecutable",
+        "not_reexecutable"
+      ],
+      "audited_steps": [
+        15,
+        24,
+        47
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": null,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2012,
+      "attack_type": "incompatible_profile",
+      "attack_strength": 0,
+      "verdict": "INCONCLUSIVE",
+      "reason": [
+        "not_reexecutable"
+      ],
+      "audited_steps": [
+        23,
+        35,
+        48
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": null,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2013,
+      "attack_type": "skip_sgd_1",
+      "attack_strength": 1,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        6,
+        12,
+        20
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 49,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2014,
+      "attack_type": "skip_sgd_5",
+      "attack_strength": 5,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        9,
+        31,
+        40
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 45,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 2015,
+      "attack_type": "skip_sgd_25",
+      "attack_strength": 25,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        42,
+        47,
+        48
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 25,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    }
+  ]
+}

@@ -1,0 +1,540 @@
+{
+  "evidence_level": "L0",
+  "phase": "e0",
+  "rounds": 20,
+  "verdicts": {
+    "PASS": 20
+  },
+  "all_audits_forced": true,
+  "overall_detection_rate": null,
+  "production_eligible": false,
+  "source_sha": "aeb4faa48bab8352c50f8a11598d7ddbe970a779",
+  "image_digest": null,
+  "manifest_sha256": "e2caff56adf38d5a82c3dc63ddc871a0f01203ac69e06b5e6738fe340c6d63ca",
+  "limitations": [
+    "one native CPU host",
+    "synthetic fresh-state fixture",
+    "simulated chain and sampling",
+    "unfitted epsilon",
+    "pilot and counterexamples excluded from held-out inference",
+    "one verifier measured; seven-verifier costs are extrapolations"
+  ],
+  "costs": {
+    "total_wall_s": {
+      "n": 20,
+      "mean": 13.88615499990019,
+      "median": 13.835338708000563,
+      "min": 13.54691104199992,
+      "max": 14.401836125000045,
+      "sum": 277.7230999980038
+    },
+    "total_cpu_s": {
+      "n": 20,
+      "mean": 13.5947732,
+      "median": 13.562339999999999,
+      "min": 13.311574,
+      "max": 13.912893,
+      "sum": 271.895464
+    },
+    "subprocess_wall_s": {
+      "n": 20,
+      "mean": 14.874781875050212,
+      "median": 14.834002062500076,
+      "min": 14.470055625000896,
+      "max": 15.469580416000099,
+      "sum": 297.49563750100424
+    },
+    "process_peak_rss_bytes": {
+      "n": 20,
+      "mean": 1594103398.4,
+      "median": 1590140928.0,
+      "min": 1163689984,
+      "max": 1822146560,
+      "sum": 31882067968
+    },
+    "retained_state_bytes": {
+      "n": 20,
+      "mean": 314855772.05,
+      "median": 314954190.5,
+      "min": 312840504,
+      "max": 316007324,
+      "sum": 6297115441
+    },
+    "payload_bytes": {
+      "n": 20,
+      "mean": 19195053.9,
+      "median": 19481667.5,
+      "min": 17160413,
+      "max": 19757327,
+      "sum": 383901078
+    },
+    "compressed_bytes": {
+      "n": 20,
+      "mean": 8918075.9,
+      "median": 9063867.5,
+      "min": 7963738,
+      "max": 9222439,
+      "sum": 178361518
+    },
+    "b0_training_cpu_s": {
+      "n": 20,
+      "mean": 0.08436610000000003,
+      "median": 0.08368599999999998,
+      "min": 0.07970200000000005,
+      "max": 0.0944710000000002,
+      "sum": 1.6873220000000004
+    },
+    "b0_training_wall_s": {
+      "n": 20,
+      "mean": 0.08927476660019237,
+      "median": 0.0869589170006293,
+      "min": 0.08146225000018603,
+      "max": 0.1223628749994532,
+      "sum": 1.7854953320038476
+    },
+    "build_reveal_cpu_s": {
+      "n": 20,
+      "mean": 2.42527445,
+      "median": 2.421274499999999,
+      "min": 2.3702450000000006,
+      "max": 2.5951780000000007,
+      "sum": 48.505489
+    },
+    "build_reveal_wall_s": {
+      "n": 20,
+      "mean": 2.4450830999499886,
+      "median": 2.430257146000258,
+      "min": 2.3748725000004924,
+      "max": 2.777160333000211,
+      "sum": 48.90166199899977
+    },
+    "commit_persist_cpu_s": {
+      "n": 20,
+      "mean": 4.2922509,
+      "median": 4.2841865,
+      "min": 4.206443,
+      "max": 4.392855000000001,
+      "sum": 85.84501800000001
+    },
+    "commit_persist_wall_s": {
+      "n": 20,
+      "mean": 4.39068122280014,
+      "median": 4.356485041499582,
+      "min": 4.239141707999806,
+      "max": 4.670549749998827,
+      "sum": 87.8136244560028
+    },
+    "prepare_cpu_s": {
+      "n": 20,
+      "mean": 0.4839328,
+      "median": 0.4821835,
+      "min": 0.473925,
+      "max": 0.5005809999999999,
+      "sum": 9.678656
+    },
+    "prepare_wall_s": {
+      "n": 20,
+      "mean": 0.61171809569978,
+      "median": 0.5928113745003429,
+      "min": 0.5687874590003048,
+      "max": 0.6919492919987533,
+      "sum": 12.234361913995599
+    },
+    "serialize_persist_cpu_s": {
+      "n": 20,
+      "mean": 0.38458284999999987,
+      "median": 0.38867399999999996,
+      "min": 0.3411799999999996,
+      "max": 0.40817700000000023,
+      "sum": 7.6916569999999975
+    },
+    "serialize_persist_wall_s": {
+      "n": 20,
+      "mean": 0.39090141059996314,
+      "median": 0.3902088750000985,
+      "min": 0.34325395800078695,
+      "max": 0.459872292,
+      "sum": 7.818028211999263
+    },
+    "training_recording_cpu_s": {
+      "n": 20,
+      "mean": 5.2385984,
+      "median": 5.260144,
+      "min": 5.0415220000000005,
+      "max": 5.389882,
+      "sum": 104.771968
+    },
+    "training_recording_wall_s": {
+      "n": 20,
+      "mean": 5.2418159207999455,
+      "median": 5.261734124999748,
+      "min": 5.046747665999646,
+      "max": 5.392461249999542,
+      "sum": 104.8363184159989
+    },
+    "verifier_cpu_s": {
+      "n": 20,
+      "mean": 0.5313664000000001,
+      "median": 0.5289955000000006,
+      "min": 0.4822790000000001,
+      "max": 0.5908309999999997,
+      "sum": 10.627328000000002
+    },
+    "verifier_wall_s": {
+      "n": 20,
+      "mean": 0.5452656625499912,
+      "median": 0.5428892919990176,
+      "min": 0.496370292001302,
+      "max": 0.6144990829998278,
+      "sum": 10.905313250999825
+    }
+  },
+  "planning_estimate": {
+    "method": "worker CPU always + q * (reveal/serialization CPU + 7 * one-verifier CPU)",
+    "expected_participant_cpu_seconds_per_round": 11.647137625,
+    "cpu_hours_400_plus_300_audited_rounds_with_30pct_margin": 4.1820071727777774,
+    "warning": "extrapolated; excludes network, real chain, contention and retries; calibration audits every emitted round"
+  },
+  "cases": [
+    {
+      "round_id": 1000,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        5,
+        32,
+        35
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1001,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        16,
+        25,
+        32
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1002,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        22,
+        41,
+        42
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1003,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        0,
+        8,
+        36
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1004,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        18,
+        25,
+        29
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1005,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        16,
+        17,
+        49
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1006,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        19,
+        30,
+        35
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1007,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        12,
+        27,
+        31
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1008,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        6,
+        45,
+        48
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1009,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        0,
+        2,
+        40
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1010,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        36,
+        40,
+        41
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1011,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        2,
+        23,
+        48
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1012,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        3,
+        4,
+        13
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1013,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        6,
+        16,
+        25
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1014,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        7,
+        25,
+        47
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1015,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        14,
+        16,
+        40
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1016,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        4,
+        24,
+        38
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1017,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        1,
+        15,
+        34
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1018,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        33,
+        34,
+        44
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    },
+    {
+      "round_id": 1019,
+      "attack_type": "honest",
+      "attack_strength": 0,
+      "verdict": "PASS",
+      "reason": [],
+      "audited_steps": [
+        23,
+        25,
+        33
+      ],
+      "selected_bad_steps": [],
+      "actual_sgd_steps": 50,
+      "max_deviation": 0.0,
+      "mutation": null,
+      "edge_control": null
+    }
+  ]
+}

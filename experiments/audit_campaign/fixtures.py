@@ -1,0 +1,315 @@
+"""Thin adapters around the locked trainer, recorder and TranscriptAuditor.
+
+The chain is explicitly simulated. These counterexamples test the auditor API,
+not admission, authenticated remote envelopes, finality or settlement.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import calibrate_audit_epsilon as cal
+from flchain_fl.data_loader import PrfIndexLoader, _default_collate
+from flchain_fl.pott import (
+    derive_audit_steps,
+    merkle_root,
+    state_hash,
+    transcript_leaf,
+)
+from flchain_fl.pott_session import PottConfig, PottSession
+from flchain_fl.step_reexec import TorchStepReexecutor
+from flchain_fl.trainer import LocalTrainer
+from flchain_fl.transcript_audit import TranscriptAuditor
+
+
+def seed_for(config: dict, round_id: int, purpose: str) -> bytes:
+    return hashlib.sha256(
+        cal.canonical_json_bytes([config["seed_namespace"], round_id, purpose])
+    ).digest()
+
+
+@dataclass
+class LocalChainContext:
+    task_id: int
+    epoch: int
+    shard_index: int
+    worker: str
+    data_root: bytes
+    n_records: int
+    metadata: dict[str, Any]
+
+    def dataset_commitment_at(self, task_id, epoch, worker):
+        if (task_id, epoch, worker) != (self.task_id, self.epoch, self.worker):
+            return None
+        return self.data_root, self.n_records
+
+    def get_commitment_transcript_meta(self, task_id, worker, epoch, shard_index):
+        if (task_id, worker, epoch, shard_index) != (
+            self.task_id,
+            self.worker,
+            self.epoch,
+            self.shard_index,
+        ):
+            return None
+        return self.metadata
+
+
+def build_trainer(config):
+    return cal.build(config["model"], config["batch_size"], config["max_grad_norm"])
+
+
+def reexecutor(config):
+    def factory():
+        trainer = build_trainer(config)
+        return trainer.model, trainer.optimizer, trainer.loss_fn
+
+    return TorchStepReexecutor(factory)
+
+
+def prepare(config, round_id, state_dir):
+    trainer = build_trainer(config)
+    session = PottSession(
+        PottConfig(
+            task_id=1,
+            shard_index=0,
+            worker_id="local-research-worker",
+            state_dir=str(state_dir),
+            scale_log2=config["scale_log2"],
+        )
+    )
+    # Public synthetic fixture salt. It is not a worker credential.
+    Path(session.salt_path).write_text(
+        '{"salt":"' + seed_for(config, round_id, "dataset-salt").hex() + '"}'
+    )
+    recorder = session.begin_round(
+        trainer,
+        epoch=round_id,
+        beacon=seed_for(config, round_id, "training-beacon"),
+        num_steps=config["k"],
+        dp_sigma=0.0,
+    )
+    if not recorder.retains_states:
+        raise RuntimeError(
+            "the requested trajectory exceeds the existing retention budget"
+        )
+    return trainer, session, recorder
+
+
+class _OneBatch:
+    def __init__(self, loader, index):
+        self.dataset = loader.dataset
+        self.indices = loader.indices_for_step(index)
+
+    def indices_for_step(self, _index):
+        return self.indices
+
+    def __iter__(self):
+        yield _default_collate([self.dataset[i] for i in self.indices])
+
+
+class _OffsetRecorder:
+    def __init__(self, recorder, index):
+        self.recorder, self.index = recorder, index
+        self.transcript = recorder.transcript
+
+    def record_step(self, **kwargs):
+        kwargs["index"] = self.index
+        return self.recorder.record_step(**kwargs)
+
+
+def train_with_skips(trainer, recorder, k, skipped_steps):
+    """Skip forward, backward and optimizer work at preselected indices.
+
+    Every other transition calls the existing LocalTrainer, with only batch
+    and transcript indices adapted. No post-hoc corruption is called savings.
+    """
+    loader = trainer.data_loader
+    skipped = set(skipped_steps)
+    for index in range(k):
+        if index in skipped:
+            state = LocalTrainer.flatten_parameters(trainer.model)
+            recorder.record_step(
+                index=index,
+                state_before=state,
+                optimizer_before=LocalTrainer.flatten_optimizer_state(
+                    trainer.optimizer
+                ),
+                state_after=state,
+                grad_norm_quantized=0,
+                batch_indices=loader.indices_for_step(index),
+            )
+        else:
+            trainer.data_loader = _OneBatch(loader, index)
+            trainer.transcript_recorder = _OffsetRecorder(recorder, index)
+            trainer.train_steps(1)
+    trainer.data_loader, trainer.transcript_recorder = loader, recorder
+
+
+def commit_context(config, round_id, session, recorder):
+    metadata = session.finish_round(recorder)
+    if metadata is None:
+        raise RuntimeError("no retained transcript metadata")
+    root, count = session.compute_data_root(
+        # The records are already the public fixed fixture; no new data source.
+        PrfIndexLoader(
+            session._records,
+            seed=recorder.transcript.seed,
+            batch_size=config["batch_size"],
+        )
+    )
+    return LocalChainContext(
+        1, round_id, 0, "local-research-worker", root, count, metadata
+    )
+
+
+def selected_steps(config, round_id):
+    # Deterministic *simulated* delayed beacon, derived only after commitment.
+    # Its public derivation is reproducibility machinery, not unpredictability evidence.
+    return derive_audit_steps(
+        seed_for(config, round_id, "audit-beacon"), config["k"], config["m"]
+    )
+
+
+def splice(config, session, recorder, chain, round_id, *, optimizer=False):
+    """Forge leaf 1 BEFORE sampling; rebuild a correct Merkle commitment.
+
+    A malicious worker need not use the honest recorder's continuity guard.
+    The changed step genuinely re-executes; its surrounding states do not join.
+    """
+    index = 1
+    states = session._states.load(chain.task_id, round_id, chain.shard_index)
+    entry = states[index]
+    previous_after = list(states[index - 1]["state_after"])
+    if optimizer:
+        if not entry["optimizer_before"]:
+            raise ValueError(
+                "optimizer-splice fixture requires a populated optimizer state"
+            )
+        entry["optimizer_before"] = []
+    else:
+        entry["state_before"][0] += 0.25
+    batch_indices = recorder.transcript.steps[index]["batch_indices"]
+    entry["state_after"] = reexecutor(config).step(
+        state_before=entry["state_before"],
+        optimizer_before=entry["optimizer_before"],
+        batch=[session._records[i] for i in batch_indices],
+        hyper_params=recorder.transcript.hyper_params,
+    )
+    session._states._steps = states
+    session._states.flush(chain.task_id, round_id, chain.shard_index)
+    leaves = recorder.transcript.leaves
+    leaves[index] = transcript_leaf(
+        index,
+        state_hash(entry["state_before"], scale_log2=config["scale_log2"]),
+        state_hash(entry["optimizer_before"], scale_log2=config["scale_log2"]),
+        state_hash(entry["state_after"], scale_log2=config["scale_log2"]),
+        recorder.transcript.steps[index]["grad_norm_quantized"],
+    )
+    session._store.put(recorder.transcript)
+    chain.metadata = dict(chain.metadata, transcript_root=merkle_root(leaves))
+    return {
+        "forged_step": index,
+        "parameter_boundary_broken": previous_after != entry["state_before"],
+        "optimizer_reset": optimizer,
+        "post_hoc_replay_steps": 1,
+        "claimed_compute_savings": False,
+    }
+
+
+def policy(config, fingerprint):
+    def resolve(**_scope):
+        # Exercise the existing policy path, labelled as a simulated snapshot.
+        trainer = build_trainer(config)
+        local = cal._runtime_profile(
+            trainer,
+            model_name=config["model"],
+            batch_size=config["batch_size"],
+            max_grad_norm=config["max_grad_norm"],
+            scale_log2=config["scale_log2"],
+        )
+        if cal.runtime_profile_fingerprint(local) != fingerprint:
+            from flchain_fl.transcript_audit import AuditPolicyIncompatible
+
+            raise AuditPolicyIncompatible("local runtime fingerprint differs")
+        return {
+            "policy_id": 1,
+            "epsilon": config["epsilon"],
+            "min_reexecuted_steps": config["m"],
+        }
+
+    return resolve
+
+
+def audit(config, chain, reveal, steps, fingerprint, case="honest"):
+    chain = copy.deepcopy(chain)
+    payload = copy.deepcopy(reveal)
+    backend = reexecutor(config)
+    scope = {
+        "worker": chain.worker,
+        "task_id": chain.task_id,
+        "epoch": chain.epoch,
+        "shard_index": chain.shard_index,
+    }
+    provider = policy(config, fingerprint)
+    if case.startswith("wrong_") and case.endswith("_label"):
+        key = {
+            "wrong_task_label": "task_id",
+            "wrong_epoch_label": "epoch",
+            "wrong_shard_label": "shard_index",
+        }[case]
+        payload[key] += 1
+    elif case == "wrong_api_scope":
+        scope["epoch"] += 1
+    elif case == "replay_new_epoch":
+        chain.epoch += 1
+        scope["epoch"] = chain.epoch
+        payload["epoch"] = chain.epoch
+        # Recommitted old roots in a new scoped simulated chain record.
+        # Chain admission of this record is not exercised here.
+    elif case == "final_update_mismatch":
+        # A distinct submitted root exists in context, but the locked auditor
+        # API never reads or compares this field to the trajectory's delta.
+        chain.metadata["update_root"] = b"\x91" * 32
+        payload["update_root"] = (b"\x92" * 32).hex()
+    elif case == "missing_reveal":
+        payload = None
+    elif case in {"reexecutor_exception", "nonfinite_reexecutor"}:
+
+        class Fault:
+            def step(self, **kwargs):
+                if case == "reexecutor_exception":
+                    raise RuntimeError("injected verifier failure")
+                return [float("nan")] * len(kwargs["state_before"])
+
+        backend = Fault()
+    elif case == "incompatible_profile":
+        provider = policy(config, "00" * 32)
+    return TranscriptAuditor(chain, reexecutor=backend, epsilon=provider).audit(
+        **scope,
+        reveal=payload,
+        steps=steps,
+    )
+
+
+def encode_reveal(reveal):
+    """Use existing lossless record codec without expanding every state scalar."""
+    encoded = copy.deepcopy(reveal)
+    for entry in encoded["steps"]:
+        for opened in entry["batch"]:
+            opened["record"] = cal._encode_record(opened["record"])
+    return encoded
+
+
+def decode_reveal(reveal):
+    decoded = copy.deepcopy(reveal)
+    for entry in decoded["steps"]:
+        for opened in entry["batch"]:
+            opened["record"] = cal._decode_record(opened["record"])
+    return decoded

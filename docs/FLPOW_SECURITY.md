@@ -1,5 +1,16 @@
 # FL-PoW Security Analysis and Remediation Design
 
+**Local research finding (2026-09-10):** the source-pinned CPU campaign at
+`aeb4faa` reproduced an auditor-side trajectory-binding gap: a malicious worker
+can rebuild a valid Merkle tree containing a locally correct spliced step, and
+the auditor still returns PASS when that step and its neighbors are selected.
+The honest recorder's continuity guard is not an adversarial verification
+boundary. This is local auditor evidence, not a demonstrated live-chain
+settlement exploit; production admission/envelope checks need separate tests.
+Treat broad mechanism-closure statements below as subject to this finding.
+See the [campaign report](../reports/audit_campaign_v1/README.md) and
+[separate repair review scope](research/audit_binding_followup.md).
+
 Status: **implemented through S6b and S7's structural half; T2/T3 verifiers
 (P6) remain. Runtime spec 39 also retires the S4 norm detector because its
 input is not training-proven.** Every active phase
