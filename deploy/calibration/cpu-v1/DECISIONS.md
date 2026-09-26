@@ -513,3 +513,30 @@ itself.
 - The voided `e6d6919` reports and candidate were removed from this directory
   before the rerun so they cannot mix with the new corpus; they stay in git
   history.
+
+### Calibration corpus on `c9d132b`
+
+Image `@sha256:216f0f2991e915448bcbe696cf185e2b53a331a2fda4b09e61a0750b28b608e4`.
+Before `calibrate`, both hosts were checked to derive the same runtime
+fingerprint.
+
+All 40 cross-audited reports (20 per direction, 2,400 step observations):
+`runtime_compatible`, `production_evidence_ready` and `distinct_host_ids`
+true 40/40, 0 inconclusive rounds, a single model fingerprint. The largest
+per-shard deviation is **1.788e-7**; the round 88 / step 19 outlier is gone.
+Every report recommends the `8·2^-16` floor, 1.2207e-4.
+
+### `fit` passed
+
+```
+epsilon          0.000123   (ceil(1.2207e-4 × 10^6), epsilon_scale 6)
+epsilon_ceiling  0.0005
+selection_ready  true
+blockers         []
+validation plan  3,688 rounds × 2 directed strata, offset 100000
+```
+
+The frozen ε is ~4× below the pre-committed ceiling and ~28× below the
+weakest genuine single-step update (3.43e-3). The ceiling was fixed before
+any data existed and was never changed. `validate` started against this
+frozen candidate.
