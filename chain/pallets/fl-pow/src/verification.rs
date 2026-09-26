@@ -1,7 +1,6 @@
 use codec::Encode;
 use flchain_privacy::{
-    AuxiliaryCommitment, IntegerCommitment, ModProof, ProofContext, PublicParams, RangeProof,
-    SquareProof, verify_mod_proof_with_context, verify_range_proof_with_context,
+    AuxiliaryCommitment, IntegerCommitment, ModProof, PublicParams, RangeProof, SquareProof,
 };
 use flchain_task_registry::{TrainingTaskData, VerificationProfile};
 use num_bigint::BigUint;
@@ -56,10 +55,13 @@ pub enum VerificationError {
     UnknownShard,
     #[error("range proof value does not match commitment metadata")]
     RangeProofMismatch,
+    /// Retained for stable pallet metadata. Spec 40 no longer verifies the
+    /// VSS NIZKs on chain (ADR 0047), so this is never returned.
     #[error("range proof failed")]
     RangeProofInvalid,
     #[error("mod proof value does not match commitment metadata")]
     ModProofMismatch,
+    /// Retained for stable pallet metadata; never returned since spec 40.
     #[error("mod proof failed")]
     ModProofInvalid,
     #[error("public gradient norm lies outside Z_p0")]
@@ -96,7 +98,9 @@ where
     Primes: AsRef<[u64]>,
 {
     let params = build_public_params(params_payload, task)?;
-    let privacy_commitment = IntegerCommitment {
+    // Decoded only to reject malformed encodings; spec 40 does not verify
+    // the NIZKs against it on chain (ADR 0047).
+    let _privacy_commitment = IntegerCommitment {
         value: decode_biguint(&commitment.gradient_commitment.value)?,
     };
     let range_proof = RangeProof {
@@ -213,17 +217,15 @@ where
     if range_proof.claimed_value != expected_value {
         return Err(VerificationError::RangeProofMismatch);
     }
-    let proof_context = ProofContext::new(
-        context.task_id,
-        commitment.epoch,
-        commitment.shard_index,
-        commitment.worker.encode(),
-        task.model_hash,
-    );
-    if !verify_range_proof_with_context(&params, &privacy_commitment, &range_proof, &proof_context)
-    {
-        return Err(VerificationError::RangeProofInvalid);
-    }
+    // Spec 40 (ADR 0047): the VSS range/mod NIZKs are NOT verified on chain.
+    // At the production 2048-bit width one submission's verification costs
+    // ~1.25 s of wasm32 execution, more than the whole normal-class block
+    // budget, and since spec 39 the scalar they bind is untrusted telemetry
+    // that no admission, audit, reward or slashing decision reads. The proof
+    // bytes keep their SCALE layout and are still decoded (malformed
+    // encodings are rejected above), and the cheap claim-consistency checks
+    // below keep the payload self-consistent. Anyone may verify the proofs
+    // off chain; nothing on chain depends on the result.
 
     let expected_secret_residue = commitment.gradient_norm_quantized as u64;
     if public_mod_proof.claimed_value != expected_value
@@ -232,20 +234,9 @@ where
     {
         return Err(VerificationError::ModProofMismatch);
     }
-    if !verify_mod_proof_with_context(
-        &params,
-        &privacy_commitment,
-        &public_mod_proof,
-        &proof_context,
-    ) {
-        return Err(VerificationError::ModProofInvalid);
-    }
 
     if mod_proof.claimed_value != expected_value || mod_proof.shard_prime != shard_prime {
         return Err(VerificationError::ModProofMismatch);
-    }
-    if !verify_mod_proof_with_context(&params, &privacy_commitment, &mod_proof, &proof_context) {
-        return Err(VerificationError::ModProofInvalid);
     }
 
     let worker_record = context

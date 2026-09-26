@@ -6,21 +6,27 @@
 //! `frame-benchmarking`-generated constants once benchmarks run on target
 //! hardware (see `docs/BENCHMARKING.md`). Tests use the `()` implementation.
 //!
-//! The dominant cost is [`WeightInfo::submit_commitment`], which runs the VSS
-//! NIZK verification: a Boudot range proof (8 auxiliary square sub-proofs, each
-//! several modular exponentiations over the RSA modulus) plus a shifted-base
-//! mod proof. That is tens of 2048-bit modexps in the WASM runtime, so the
-//! previous hardcoded 2 ms `ref_time` grossly under-counted it and let a worker
-//! stuff blocks with expensive verifications. The bound below is a conservative
+//! [`WeightInfo::submit_commitment`] used to be dominated by on-chain VSS
+//! NIZK verification (tens of 2048-bit modexps, ~1.25 s in wasm32, more than
+//! the normal-class block budget). Spec 40 removed that verification
+//! (ADR 0047); the submission now decodes and structurally validates the
+//! proof payload and verifies the VRF. The bound below is a conservative
 //! over-estimate pending on-hardware benchmarking.
 
 use core::marker::PhantomData;
 use frame_support::traits::Get;
 use frame_support::weights::Weight;
 
-/// Conservative `ref_time` (in ps; 1 s = 1e12) for one full VSS NIZK
-/// verification. ~120 ms upper bound for tens of 2048-bit WASM modexps.
-const NIZK_VERIFY_REF_TIME: u64 = 120_000_000_000;
+/// `ref_time` (in ps; 1 s = 1e12) charged for the non-storage work of one
+/// `submit_commitment`.
+///
+/// Since spec 40 (ADR 0047) the runtime no longer verifies the VSS NIZKs
+/// (measured ~1.25 s in wasm32 at 2048 bits, more than the block budget). What
+/// remains is decoding the 2048-bit parameters/proofs and validating their
+/// structure (measured ~1.1 ms in wasm32, `privacy/examples/verify_cost.rs`),
+/// two sr25519 VRF evaluations and the transcript/DP policy checks. 20 ms is a
+/// deliberate over-estimate of that work pending on-hardware benchmarks.
+const SUBMIT_VERIFY_REF_TIME: u64 = 20_000_000_000;
 
 /// PoV/proof-size allowance (bytes) for a commitment submission: the bounded
 /// commitment payload plus the storage proof it reads/writes.
@@ -72,10 +78,13 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
         // Writes: pending audits, audit selections and both reward-escrow
         // counters, the task-level completion counter, verified commitments,
         // the lightweight V2 shard index, dedup key, epoch range and DP
-        // spend. Plus the NIZK verification ref_time and proof size.
+        // spend. Plus the decode/VRF verification ref_time and proof size.
         T::DbWeight::get()
             .reads_writes(12, 10)
-            .saturating_add(Weight::from_parts(NIZK_VERIFY_REF_TIME, SUBMIT_PROOF_SIZE))
+            .saturating_add(Weight::from_parts(
+                SUBMIT_VERIFY_REF_TIME,
+                SUBMIT_PROOF_SIZE,
+            ))
     }
 
     fn register_vrf_key() -> Weight {
@@ -270,7 +279,7 @@ impl WeightInfo for () {
         Weight::from_parts(10_000_000, 0)
     }
     fn submit_commitment() -> Weight {
-        Weight::from_parts(NIZK_VERIFY_REF_TIME, SUBMIT_PROOF_SIZE)
+        Weight::from_parts(SUBMIT_VERIFY_REF_TIME, SUBMIT_PROOF_SIZE)
     }
     fn register_vrf_key() -> Weight {
         Weight::from_parts(10_000_000, 0)

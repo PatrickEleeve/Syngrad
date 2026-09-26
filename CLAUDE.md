@@ -230,7 +230,7 @@ through on-chain state transitions:
 | Cycle time | ~3 seconds (block) | ~30 seconds (training round) |
 | Participants | 21 elected delegates | All registered workers |
 | Finality | GRANDPA (voter set rotated per session from the DPoS election via pallet-session) | Per-epoch aggregation |
-| Output | Authored block | Admitted commitment with verified scalar proofs |
+| Output | Authored block | Admitted commitment (proofs decoded and claim-checked; NIZKs not verified on chain since spec 40) |
 
 ### Epoch Lifecycle
 
@@ -241,7 +241,7 @@ Epoch N (10 minutes)
 ├── [FL-PoW] Task scheduler assigns model shards to workers
 ├── [FL-PoW] Workers claim k local SGD steps and prepare commitments/evidence
 ├── [FL-PoW] Workers submit gradient commitments (VSS integer commit + NIZK proofs)
-├── [FL-PoW] On-chain verification: structural/policy checks plus R_range/R_mod on a worker-selected scalar
+├── [FL-PoW] On-chain verification: structural/policy checks; R_range/R_mod proofs decoded and claim-checked but NOT verified (spec 40, ADR 0047)
 ├── [FL-PoW] Probabilistic audit: 25% selected; every chosen PoTT step re-executed
 ├── [FL-PoW] Protocol-admitted commitments recorded in DPoS blocks
 ├── [Aggregation] Secure aggregation of admitted masked updates
@@ -377,6 +377,13 @@ pub struct GradientCommitment<AccountId, BlockNumber> {
 ```
 
 ### FL-PoW Verification Algorithm
+
+> **Spec 40 (ADR 0047):** the runtime no longer runs Phase 2/3 below. At the
+> production 2048-bit width the three NIZK verifications cost ~1.25 s in
+> wasm32, more than the 750 ms normal-class block budget, and they bind only
+> the spec-39 telemetry scalar. The proofs are still decoded and claim-checked;
+> `scripts/check_protocol_manifest.py` fails if `verify_commitment` calls a
+> NIZK verifier again. The snippet is kept as the original design.
 
 The verification pipeline uses the VSS scheme's NIZK proofs (Σ-protocol + Fiat-Shamir)
 instead of Groth16 circuits. This is cheaper (no trusted setup, no pairing operations),
@@ -661,7 +668,7 @@ Groups of imaginary quadratic fields (transparent, no trusted setup — see Futu
 |---|---|---|
 | Worker | Own data, own gradient | Potentially malicious; VSS proves only scalar range/consistency |
 | Aggregator | Sum of masked gradients only | Semi-honest confidentiality assumption; input validity is separate |
-| Blockchain | Commitments + NIZK proofs | Trustless (Σ-protocol verification on-chain) |
+| Blockchain | Commitments + NIZK proofs | Trustless for what it checks; Σ-protocol NIZKs are verifiable off chain only (spec 40, ADR 0047) |
 | Other workers | Nothing about peer data | No trust required |
 
 ### VSS Commitment & Proof Generation (Python Worker Side)
@@ -951,7 +958,7 @@ Worker daemon lifecycle:
   4. Train on local data for k steps (DP-SGD only in an explicitly wrapped profile)
   5. Quantize gradient norm to fixed-point integer
   6. Generate VSS integer commitment + NIZK proofs (range + mod consistency)
-  7. Submit gradient commitment to chain (on-chain verification of NIZKs)
+  7. Submit gradient commitment to chain (proofs carried, not verified on chain since spec 40)
   8. Apply secure aggregation mask (confidentiality; input checks are separate)
   9. Wait for epoch completion, receive rewards
 """
@@ -1004,7 +1011,7 @@ class FLWorker:
             dp_noise_commitment=vss_result["dp_noise_commitment"],
         )
 
-        # 6. Submit to chain (validators verify NIZKs on-chain)
+        # 6. Submit to chain (spec 40: NIZKs carried but not verified on chain)
         await self.chain_client.submit_commitment(commitment)
 
         # 7. Participate in secure aggregation (confidentiality model only)
@@ -1375,7 +1382,7 @@ cd fl && pytest tests/test_vss_prover.py tests/test_dh_secure_agg.py \
 
 3. **VSS with Integer Commitments over EZKL/Groth16**: Based on "A Proof System for Rings" (Chen, Guo, Liu, NYU Shanghai 2025). Integer commitments avoid a finite-field encoding step and require no per-circuit trusted setup. The deployed relation binds and range-checks a scalar only; it does not establish update-vector validity or training provenance. Performance figures remain benchmark targets, not a substitute for those missing relations.
 
-4. **Σ-protocols (Fiat-Shamir) over Groth16/Plonk for on-chain verification**: Trade-off: proofs are larger (~2-4 KB vs 128 bytes) but verification is faster (~50ms modular exponentiation vs ~200ms pairing). No trusted setup per circuit — critical for a network where model architectures change frequently. The Strong RSA assumption is well-studied and conservative. Future migration path: Class Groups eliminate even the RSA trusted setup.
+4. **Σ-protocols (Fiat-Shamir) over Groth16/Plonk** (on-chain verification removed in spec 40 — measured ~1.25 s/commitment in wasm32 at 2048 bits, over the block budget; ADR 0047): Trade-off: proofs are larger (~2-4 KB vs 128 bytes) but verification is faster (~50ms modular exponentiation vs ~200ms pairing). No trusted setup per circuit — critical for a network where model architectures change frequently. The Strong RSA assumption is well-studied and conservative. Future migration path: Class Groups eliminate even the RSA trusted setup.
 
 5. **Bonawitz Secure Aggregation (semi-honest confidentiality model)**: Pairwise masking hides individual updates under the documented non-collusion and threshold assumptions. The scalar VSS relation does not make masked vectors well formed, so payload-root binding, sampled opened-coordinate checks, robust filtering and abort handling remain necessary. The protocol has O(n²) key exchange and O(n) masked-input traffic.
 

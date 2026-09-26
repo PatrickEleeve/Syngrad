@@ -136,15 +136,17 @@ def test_manifest_declares_the_live_runtime_capabilities():
     } <= set(manifest["receipt_domain_separators"])
 
 
-def test_spec39_runtime_and_python_floor_keep_protocol_v6():
+def test_spec40_runtime_and_python_floor_keep_protocol_v6():
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert (
         manifest["runtime_spec_version"],
         manifest["fl_protocol_version"],
         manifest["python_min_supported_runtime_spec"],
         manifest["python_max_supported_runtime_spec"],
-    ) == (39, 6, 39, 39)
+    ) == (40, 6, 40, 40)
     assert manifest["min_workers_per_shard"] == 3
+    # ADR 0047: the VSS NIZKs are no longer verified on chain.
+    assert manifest["vss_nizk_onchain_verification"] is False
 
 
 def _descriptor_protocol_version_fields() -> list[dict[str, object]]:
