@@ -154,12 +154,45 @@ the checkpoint-lifecycle item above as an open gap rather than a cleared one.
 
 ---
 
-## 3. Build-plumbing fixes — now upstream, no local deviation
+## 3. Local deviations from the checked-in script
+
+### 3a. `ssh_vm` runs detached and polls — ACTIVE local patch
+
+**This is a live local deviation with no upstream equivalent.** It must be
+disclosed with any artifact this campaign produces.
+
+The checked-in `ssh_vm` holds one `gcloud compute ssh --command` open for a
+whole phase. An emit phase runs for tens of minutes (validation: hours), and
+the IAP tunnel does not survive that: the first `calibrate` attempt died with
+`client_loop: send disconnect: Broken pipe` → `return code 255`.
+
+Critically, that was **not** a calibration failure. The remote `xargs`/docker
+processes are detached from the SSH session and kept running — 12 of 20
+shards were already on disk and still growing when the client gave up. The
+orchestration lost the exit status of work that was in fact succeeding, and
+would then skip the relay and audit steps.
+
+The patch writes the command to a remote file, launches it under
+`nohup setsid`, polls for a sentinel exit code, then returns that code and
+the captured log. The command is shipped **base64-encoded**, so it is not
+requoted anywhere: the `calibrate_audit_epsilon.py` invocation executed inside
+the image is byte-identical to the unpatched script's. It changes only how the
+operator learns the command finished — not what runs, not what is measured,
+not the runtime fingerprint.
+
+Verified before use on a real phase: normal output and embedded quoting
+survive intact with rc 0, and a remote `exit 7` propagates back as 7 (so a
+genuinely failed shard still stops the phase, as the runbook requires).
+
+Recommended upstream fix: make remote execution detached-and-polled in the
+repository script, since no long phase can rely on a single IAP SSH pipe.
+
+### 3b. Build plumbing — fixed upstream, no longer a deviation
 
 Two build-plumbing problems blocked Cloud Build on the first attempt. They
 were worked around locally then, and `2431d07` has since **upstreamed both**
-as parameters, so the campaign now runs the checked-in script with **no local
-modification** (verified: clean working tree at the restart).
+as parameters, so these two are no longer local modifications (the working
+tree was clean at the restart, before the §3a patch was applied).
 
 - `BUILD_MACHINE_TYPE`, default empty → the default build pool.
 - `BUILD_TARGETARCH`, default `amd64` → passed as `--build-arg TARGETARCH=`.
