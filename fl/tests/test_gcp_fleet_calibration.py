@@ -121,3 +121,19 @@ def test_image_build_uses_the_default_pool_and_sets_targetarch(tmp_path):
 def test_image_build_machine_type_is_opt_in(tmp_path):
     config = _rendered_build_config(tmp_path, BUILD_MACHINE_TYPE="E2_HIGHCPU_8")
     assert "options:\n  machineType: E2_HIGHCPU_8\n" in config
+
+
+def test_a_rerun_phase_skips_completed_shards_and_reports(tmp_path):
+    # The tool refuses to overwrite an artifact, so a phase resumed after a
+    # dropped operator connection must skip what already exists.
+    out = _run("calibrate", tmp_path).stdout.replace("\\", "")
+    assert "test -s /home/flchain-cal/cpu-v1/private/calibration-a/host-a-{}.json.gz || exec" in out
+    assert "test -s /home/flchain-cal/cpu-v1/reports/calibration/$name.report.json || exec" in out
+
+
+def test_plan_estimate_uses_the_smaller_hosts_vcpus(tmp_path):
+    out = _run(
+        "plan", tmp_path, MACHINE_A="n2-standard-4", MACHINE_B="n2d-standard-4"
+    ).stdout
+    assert "4 vCPUs per host" in out
+    assert "16 vCPUs" not in out

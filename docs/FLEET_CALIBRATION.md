@@ -175,6 +175,11 @@ the evidence rules of this runbook:
   the two attestations itself: the operator sets them only when the stated
   facts hold.
 - A failed shard stops the phase. Rerun it; never drop it.
+- Remote phases run detached on the VM and are polled with short SSH calls,
+  because an IAP SSH session does not survive a multi-hour phase. Rerunning a
+  phase skips shards and reports that already exist (they are written
+  atomically), so an interrupted phase resumes instead of failing on the
+  tool's refusal to overwrite.
 
 GCE VMs in different zones are separate physical hosts, but the provider is a
 single operator. The manifest records that as the campaign's host scope; it

@@ -24,6 +24,12 @@
 # states. They move host→host only through two IAP-tunnelled SSH legs relayed
 # by the operator, are never written to the operator's disk, and are destroyed
 # with the VMs by `down`.
+#
+# Remote phases run for hours, longer than an IAP SSH session survives. Every
+# remote command is therefore started detached on the VM and polled with short
+# SSH calls; a dropped poll is retried. Rerunning a phase skips shards and
+# reports that already exist (the tool writes them atomically and refuses to
+# overwrite), so a phase interrupted on the operator's side resumes.
 
 set -euo pipefail
 
@@ -63,6 +69,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 : "${MAX_FP:=0.001}"
 : "${ATTEST_INDEPENDENT_VALIDATION:=0}"
 : "${ATTEST_PRODUCTION_PROFILE_SCOPE:=0}"
+: "${POLL_SECONDS:=30}"
 : "${DRY_RUN:=0}"
 : "${STATE_DIR:=$REPO_ROOT/deploy/calibration/$CAMPAIGN_ID}"
 
@@ -118,10 +125,47 @@ check_digest() {
     || die "calibration image must be pinned by digest, got: $ref"
 }
 
+iap_ssh() {
+  local vm="$1" zone="$2"; shift 2
+  gcloud compute ssh "$vm" --project "$GCP_PROJECT" --zone "$zone" \
+    --tunnel-through-iap --quiet --command "$*"
+}
+
+# Run a shell command on a VM without holding a connection open for its whole
+# duration. The command is shipped base64-encoded (no re-quoting), started
+# detached, and polled until it writes its exit status.
 ssh_vm() {
   local vm="$1" zone="$2"; shift 2
-  run gcloud compute ssh "$vm" --project "$GCP_PROJECT" --zone "$zone" \
-    --tunnel-through-iap --quiet --command "$*"
+  local cmd="$*"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    run gcloud compute ssh "$vm" --project "$GCP_PROJECT" --zone "$zone" \
+      --tunnel-through-iap --quiet --command "$cmd"
+    return
+  fi
+  local job dir='$HOME/flchain-jobs' b64 rc="" misses=0
+  job="job-$(date +%s)-$$-$RANDOM"
+  b64="$(printf '%s' "$cmd" | base64 | tr -d '\n')"
+  echo "+ [$vm] $job started detached (log: ~/flchain-jobs/$job.log)"
+  iap_ssh "$vm" "$zone" "mkdir -p $dir && echo $b64 | base64 -d > $dir/$job.sh && \
+    (setsid nohup bash -c 'bash $dir/$job.sh > $dir/$job.log 2>&1; \
+      echo \$? > $dir/$job.rc.tmp && mv $dir/$job.rc.tmp $dir/$job.rc' \
+      </dev/null >/dev/null 2>&1 &)" \
+    || die "$vm: could not start $job"
+  while :; do
+    sleep "$POLL_SECONDS"
+    if rc="$(iap_ssh "$vm" "$zone" "cat $dir/$job.rc 2>/dev/null || echo PENDING" 2>/dev/null)"; then
+      misses=0
+      rc="$(printf '%s' "$rc" | tr -d '\r' | tail -n 1)"
+      [[ "$rc" == PENDING ]] || break
+    else
+      misses=$((misses + 1))
+      (( misses < 10 )) \
+        || die "$vm: lost contact while polling $job; it may still be running (~/flchain-jobs/$job.log)"
+    fi
+  done
+  iap_ssh "$vm" "$zone" "tail -n 200 $dir/$job.log" || true
+  [[ "$rc" =~ ^[0-9]+$ ]] || die "$vm: $job wrote an unreadable status: $rc"
+  (( rc == 0 )) || die "$vm: $job failed with status $rc"
 }
 
 zone_of() { [[ "$1" == "$VM_A" ]] && echo "$GCP_ZONE_A" || echo "$GCP_ZONE_B"; }
@@ -150,7 +194,8 @@ remote_emit() {
   ssh_vm "$vm" "$(zone_of "$vm")" \
     "sudo mkdir -p $REMOTE_DIR/private/$out && sudo chown -R 10001:10001 $REMOTE_DIR && \
      docker-credential-gcr configure-docker --registries=${GCP_REGION}-docker.pkg.dev >/dev/null 2>&1; \
-     seq 0 $((shards - 1)) | xargs -P \$(nproc) -I{} \
+     seq 0 $((shards - 1)) | xargs -P \$(nproc) -I{} sh -c '\
+       test -s $REMOTE_DIR/private/$out/${host_id}-{}.json.gz || exec \
        docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev \
          --user 10001:10001 \
          -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
@@ -161,7 +206,7 @@ remote_emit() {
            --model $CAL_MODEL --rounds $rounds --round-offset $offset \
            --steps $CAL_STEPS --audited-steps $CAL_AUDITED_STEPS \
            --shard-count $shards --shard-index {} \
-           --emit-reveals $REMOTE_DIR/private/$out/${host_id}-{}.json.gz"
+           --emit-reveals $REMOTE_DIR/private/$out/${host_id}-{}.json.gz'"
 }
 
 # Audit every bundle in a directory concurrently; extra args bind the candidate.
@@ -172,8 +217,10 @@ remote_audit() {
   ssh_vm "$vm" "$(zone_of "$vm")" \
     "sudo mkdir -p $REMOTE_DIR/reports/$out && sudo chown -R 10001:10001 $REMOTE_DIR && \
      docker-credential-gcr configure-docker --registries=${GCP_REGION}-docker.pkg.dev >/dev/null 2>&1; \
-     ls $REMOTE_DIR/private/$in/*.json.gz | xargs -P \$(nproc) -I{} sh -c '\
+     sudo find $REMOTE_DIR/private/$in -maxdepth 1 -name '*.json.gz' | sort \
+     | xargs -P \$(nproc) -I{} sh -c '\
        name=\$(basename {} .json.gz); \
+       test -s $REMOTE_DIR/reports/$out/\$name.report.json || exec \
        docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev \
          --user 10001:10001 \
          -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
@@ -199,6 +246,14 @@ relay() {
       --command "sudo mkdir -p $REMOTE_DIR && sudo tar -C $REMOTE_DIR -xf - && sudo chown -R 10001:10001 $REMOTE_DIR"
 }
 
+# Shards run one per vCPU; the smaller host bounds the pace. Read from the
+# machine-type suffix (n2-standard-16 -> 16).
+vcpus() {
+  local a="${MACHINE_A##*-}" b="${MACHINE_B##*-}"
+  [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || { echo 16; return; }
+  echo $(( a < b ? a : b ))
+}
+
 cmd_plan() {
   local vrounds directions=2
   vrounds="$(validation_rounds)"
@@ -213,9 +268,8 @@ validation      $vrounds rounds x $directions directions, offset $VALIDATION_OFF
 strata          $([[ "${MACHINE_A%%-*}" == "${MACHINE_B%%-*}" ]] && echo "1 (same machine family)" || echo "2 directed (different machine families; Bonferroni)")
 gate            confidence=$CONFIDENCE max_fp=$MAX_FP epsilon_scale=$EPSILON_SCALE ceiling=${EPSILON_CEILING:-<unset: required by fit>}
 estimate        ~$(( (CAL_ROUNDS + vrounds) * directions )) emitted rounds; at ~10 CPU-s/round on
-                16 vCPUs per host that is roughly $(( (CAL_ROUNDS + vrounds) * 10 / 16 / 60 + 1 )) min of emit per direction,
-                plus audit and transfer. Two 16-vCPU VMs cost on the order of
-                US\$1.5/hour on demand; check current GCE pricing for your region.
+                $(vcpus) vCPUs per host that is roughly $(( (CAL_ROUNDS + vrounds) * 10 / $(vcpus) / 60 + 1 )) min of emit per direction,
+                plus audit and transfer. Check current GCE pricing for your region.
 EOF
 }
 
