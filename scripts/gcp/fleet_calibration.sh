@@ -39,6 +39,13 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 : "${MACHINE_A:=n2-standard-16}"
 : "${MACHINE_B:=n2d-standard-16}"
 : "${AR_REPO:=flchain}"
+# Cloud Build worker pool machine type. Empty = the default pool; new projects
+# often have no quota for the larger types (FAILED_PRECONDITION). The build
+# machine affects only build speed, never the image content.
+: "${BUILD_MACHINE_TYPE:=}"
+# The classic builder does not set TARGETARCH, which Dockerfile.worker needs to
+# pick the torch wheel. Both calibration hosts are x86_64.
+: "${BUILD_TARGETARCH:=amd64}"
 : "${CAMPAIGN_ID:=cpu-v1}"
 : "${FLCHAIN_REF:=}"
 : "${FLCHAIN_CAL_IMAGE:=}"
@@ -229,13 +236,16 @@ cmd_image() {
   local src
   src="$(mktemp -d)"
   run git -C "$REPO_ROOT" archive --format=tar.gz -o "$src/src.tar.gz" "$FLCHAIN_REF"
+  local build_options=""
+  if [[ -n "$BUILD_MACHINE_TYPE" ]]; then
+    build_options=$'options:\n  machineType: '"$BUILD_MACHINE_TYPE"
+  fi
   cat >"$src/cloudbuild.yaml" <<EOF
 steps:
 - name: gcr.io/cloud-builders/docker
   entrypoint: bash
-  args: ['-c', 'mkdir ctx && tar -xzf src.tar.gz -C ctx && docker build ctx -f ctx/docker/Dockerfile.worker --build-arg DEBIAN_MIRROR=https://deb.debian.org/debian --build-arg DEBIAN_SECURITY_MIRROR=https://deb.debian.org/debian-security -t $tag && docker push $tag']
-options:
-  machineType: E2_HIGHCPU_32
+  args: ['-c', 'mkdir ctx && tar -xzf src.tar.gz -C ctx && docker build ctx -f ctx/docker/Dockerfile.worker --build-arg TARGETARCH=$BUILD_TARGETARCH --build-arg DEBIAN_MIRROR=https://deb.debian.org/debian --build-arg DEBIAN_SECURITY_MIRROR=https://deb.debian.org/debian-security -t $tag && docker push $tag']
+${build_options}
 timeout: 7200s
 EOF
   run gcloud builds submit "$src" --project "$GCP_PROJECT" --region "$GCP_REGION" \

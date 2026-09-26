@@ -18,6 +18,20 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- **Runtime spec 40: the VSS range/mod NIZKs are no longer verified on
+  chain (ADR 0047).** Measured at the production 2048-bit width, one
+  submission's verification took ~1.25 s in wasm32 against a 120 ms weight and
+  a 750 ms normal-class block budget. That was a launch blocker in either
+  direction: under-charged it lets any worker stall blocks, and charged
+  honestly no commitment fits a block. The proofs bind only the spec-39
+  telemetry scalar that no security or reward decision reads, so removing the
+  check loses nothing. Proof bytes, SCALE layout, call indices and error
+  variants are unchanged. Proofs are still decoded and claim-checked, and the
+  `submit_commitment` non-storage weight drops to 20 ms. Python clients now
+  accept exactly spec 40. The protocol manifest records
+  `vss_nizk_onchain_verification: false` and fails CI if verification returns.
+  Existing ε calibration artifacts must be regenerated on the spec-40 image.
+
 - PoTT audits now check trajectory continuity (ADR 0042). A worker's
   transcript opening (reveal v2) carries the hash-only preimage of every
   committed leaf. The auditor rebuilds `transcript_root` from it and requires

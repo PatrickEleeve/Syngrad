@@ -114,8 +114,8 @@ the task profile, because it changes what the network promises data owners.
 
 | Claim | Verified on-chain? | Reality |
 |---|---|---|
-| The committed scalar is in `[0, P_min)` | **Yes** — `R_range` NIZK | Format/binding property only: bounds a number the worker picked; spec 39 excludes it from security decisions |
-| The scalar's shard residue matches the commitment | **Yes** — `R_mod` NIZK | Prevents commitment/proof inconsistency, says nothing about training or the submitted vector |
+| The committed scalar is in `[0, P_min)` | **No since spec 40** — `R_range` NIZK is carried and claim-checked but verified only off chain (ADR 0047: ~1.25 s in wasm32, over the block budget) | Format/binding property only: bounds a number the worker picked; spec 39 excludes it from security decisions |
+| The scalar's shard residue matches the commitment | **No since spec 40** — `R_mod` NIZK, as above | Would prevent commitment/proof inconsistency, says nothing about training or the submitted vector |
 | The opened coordinates match the committed update vector | **Yes** — spec 12 Merkle openings at chain-derived indices | Real and valuable: binds the *submitted vector* |
 | Each accepted masked upload chunk belongs to the committed payload | **Yes in protocol 4** — context-bound payload Merkle path plus exact finalized commitment lookup | Binds transport bytes/root/index/count to the chain commitment; it does not reveal or prove the private update by itself |
 | The aggregate equals the sum of committed updates | **Yes** — on-chain sketch recomputation | Real; catches a lying leader |
