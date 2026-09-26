@@ -154,38 +154,48 @@ the checkpoint-lifecycle item above as an open gap rather than a cleared one.
 
 ---
 
-## 3. Local deviations from the checked-in script
+## 3. Script version change mid-campaign — no local deviation remains
 
-### 3a. `ssh_vm` runs detached and polls — ACTIVE local patch
+### 3a. Switched to `f35741d` partway through the campaign
 
-**This is a live local deviation with no upstream equivalent.** It must be
-disclosed with any artifact this campaign produces.
+The campaign started on the `2431d07` version of
+`scripts/gcp/fleet_calibration.sh` and was moved mid-flight to the version from
+**`f35741d`** ("move private bundles VM→VM through a staging bucket").
 
-The checked-in `ssh_vm` holds one `gcloud compute ssh --command` open for a
-whole phase. An emit phase runs for tens of minutes (validation: hours), and
-the IAP tunnel does not survive that: the first `calibrate` attempt died with
-`client_loop: send disconnect: Broken pipe` → `return code 255`.
+Two reasons, both encountered in this campaign rather than anticipated:
 
-Critically, that was **not** a calibration failure. The remote `xargs`/docker
-processes are detached from the SSH session and kept running — 12 of 20
-shards were already on disk and still growing when the client gave up. The
-orchestration lost the exit status of work that was in fact succeeding, and
-would then skip the relay and audit steps.
+1. **A single IAP SSH session does not survive a phase.** The first
+   `calibrate` attempt died with `client_loop: send disconnect: Broken pipe`
+   → `return code 255`. That was not a calibration failure: the detached
+   remote work kept running, and 12 of 20 shards were already on disk. Worse,
+   the orphaned process group was later reaped by sshd, so VM A silently
+   stalled at 16/20 — an interrupted phase could look finished while being
+   incomplete.
+2. **The operator asked that private data not consume local resources.** The
+   old `relay()` streamed every private bundle VM → operator workstation → VM.
+   At validation size that is ~30 GB per direction, and this workstation
+   repeatedly killed processes under memory pressure during the campaign.
 
-The patch writes the command to a remote file, launches it under
-`nohup setsid`, polls for a sentinel exit code, then returns that code and
-the captured log. The command is shipped **base64-encoded**, so it is not
-requoted anywhere: the `calibrate_audit_epsilon.py` invocation executed inside
-the image is byte-identical to the unpatched script's. It changes only how the
-operator learns the command finished — not what runs, not what is measured,
-not the runtime fingerprint.
+`f35741d` addresses both: remote commands run detached with short polling SSH
+calls and a dropped poll is retried, and private bundles move VM→VM through a
+private campaign-scoped Cloud Storage bucket (uniform access, public access
+prevention, `objectAdmin` to the VM identity on that bucket only). The sender
+publishes a SHA-256 list, the receiver verifies every file, restores mode
+0600, and deletes the staged objects; a failed check keeps them for retry and
+a verified directory is skipped on rerun. `down` deletes the bucket, and a
+3-day lifecycle rule covers a missed `down`.
 
-Verified before use on a real phase: normal output and embedded quoting
-survive intact with rc 0, and a remote `exit 7` propagates back as 7 (so a
-genuinely failed shard still stops the phase, as the runbook requires).
+Consequences for this record:
 
-Recommended upstream fix: make remote execution detached-and-polled in the
-repository script, since no long phase can rely on a single IAP SSH pipe.
+- The interim local `ssh_vm` patch described in earlier versions of this file
+  has been **discarded**; `f35741d` supersedes it. There is now **no local
+  modification** to the campaign script.
+- The transport change is an official runbook change (`docs/FLEET_CALIBRATION.md`
+  is updated in the same commit), not an operator deviation.
+- Private bundles already moved by the old operator relay were **re-transferred
+  through the bucket and SHA-256 verified**, so every bundle used as evidence
+  travelled the documented path. Re-running skips completed shards and reports
+  (`test -s` guards), so no measurement was redone.
 
 ### 3b. Build plumbing — fixed upstream, no longer a deviation
 
