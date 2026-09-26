@@ -18,6 +18,20 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- Step replay enumerates near-tied max-pool winners (ADR 0048). A window
+  whose top two inputs are a few float32 ulps apart can pick a different
+  winner on AVX-512 and AVX2 hosts. This made one honest step in the first
+  fleet calibration deviate by 2.3e-4 against at most 1.8e-7 for the others,
+  which blocked ε. The auditor and the calibration harness now accept the
+  closest genuine branch. Positions equal in every channel (flat background)
+  are not ties. Past the cap the coordinates upstream of the tied pools
+  abstain (invariant 5), while every branch-independent coordinate must
+  still match, so a fabricated step still FAILs. Runtime fingerprints
+  change; recalibrate.
+- The runtime fingerprint no longer hashes torch's host-detected
+  `CPU capability usage` line, so one image fingerprints identically on
+  Intel and AMD hosts.
+
 - **Runtime spec 40: the VSS range/mod NIZKs are no longer verified on
   chain (ADR 0047).** Measured at the production 2048-bit width, one
   submission's verification took ~1.25 s in wasm32 against a 120 ms weight and

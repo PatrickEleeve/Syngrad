@@ -28,7 +28,48 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
-__all__ = ["TorchStepReexecutor"]
+__all__ = [
+    "MAX_TIE_BRANCHES",
+    "MAX_TIE_WINDOWS",
+    "TIE_RELATIVE_GAP",
+    "TieOverflowError",
+    "TorchStepReexecutor",
+]
+
+#: A max-pool window is a *near-tie* when its runner-up is within this
+#: fraction of the winner (2^-20, about 8 float32 ulps). Hosts with different
+#: SIMD kernels (AVX-512 vs AVX2) sum convolutions in different orders, so a
+#: window this close can pick a different winner on each host. That routes the
+#: gradient to a different position and moves the parameters by a
+#: learning-rate-sized amount, not a rounding-sized one: the first fleet
+#: calibration saw exactly one such window (gap 1.3e-8) produce a 2.3e-4
+#: deviation, against 1.8e-7 for every other step.
+TIE_RELATIVE_GAP = 2.0**-20
+
+#: Re-executing every winner assignment costs one step per combination of
+#: near-tied positions. Honest steps almost never have more than one tied
+#: window. Beyond this cap the honest branch cannot be determined, so the
+#: step raises `TieOverflowError` (see there for how the auditor keeps that
+#: from becoming an abstention a worker can buy).
+MAX_TIE_WINDOWS = 4
+MAX_TIE_BRANCHES = 16
+
+
+class TieOverflowError(RuntimeError):
+    """More near-tied max-pool branches than the auditor will enumerate.
+
+    A max-pool winner decides only where the gradient flows *into* the pool,
+    so the branch choice can move only parameters upstream of a tied pool.
+    ``routed[i]`` is True for exactly those coordinates. Everything else in
+    ``primary`` is branch-independent and still has to match: a worker that
+    fabricated its step fails there, so a degenerate all-ties model cannot
+    turn an audit into an abstention without doing the work.
+    """
+
+    def __init__(self, message: str, *, primary: list[float], routed: list[bool]):
+        super().__init__(message)
+        self.primary = primary
+        self.routed = routed
 
 
 class TorchStepReexecutor:
@@ -52,9 +93,20 @@ class TorchStepReexecutor:
         batch: Sequence[Any],
         hyper_params: dict[str, Any],
     ) -> list[float] | None:
+        return self._run(state_before, optimizer_before, batch, hyper_params)
+
+    @staticmethod
+    def _execute(
+        model: Any,
+        optimizer: Any,
+        loss_fn: Any,
+        state_before: Sequence[float],
+        optimizer_before: Sequence[float],
+        batch: Sequence[Any],
+        hyper_params: dict[str, Any],
+    ) -> list[float]:
         import torch
 
-        model, optimizer, loss_fn = self._factory()
         _load_flat(model, state_before)
         _prime_optimizer_state(model, optimizer, optimizer_before)
 
@@ -76,6 +128,138 @@ class TorchStepReexecutor:
 
         return LocalTrainer.flatten_parameters(model)
 
+    def step_candidates(
+        self,
+        *,
+        state_before: Sequence[float],
+        optimizer_before: Sequence[float],
+        batch: Sequence[Any],
+        hyper_params: dict[str, Any],
+    ) -> list[list[float]]:
+        """Every honest result of this step, primary first.
+
+        A max-pool window whose top two inputs are within `TIE_RELATIVE_GAP`
+        has no host-independent winner. This re-executes the step once per
+        winner assignment of those windows; an honest worker's state matches
+        one of them. Each candidate is a genuine execution of the revealed
+        step, so accepting the closest one lets a worker choose only among
+        honest outcomes: a skipped or fabricated step matches none of them.
+        """
+        import itertools
+
+        ties: list[tuple[int, int, tuple[int, ...]]] = []
+        primary = self._run(
+            state_before, optimizer_before, batch, hyper_params, record_ties=ties
+        )
+        if primary is None or not ties:
+            return [] if primary is None else [primary]
+        branches = 1
+        for _layer, _window, positions in ties:
+            branches *= len(positions)
+        if len(ties) > MAX_TIE_WINDOWS or branches > MAX_TIE_BRANCHES:
+            raise TieOverflowError(
+                f"{len(ties)} near-tied max-pool windows ({branches} branches) "
+                f"exceed the replay cap of {MAX_TIE_WINDOWS} windows / "
+                f"{MAX_TIE_BRANCHES} branches",
+                primary=primary,
+                routed=self._routed_mask(
+                    state_before, batch, sorted({layer for layer, *_ in ties})
+                ),
+            )
+        # Force every combination of tied winners. Which position the pool
+        # itself picks on a tie is an implementation detail, so the primary
+        # run is kept as well rather than assumed to be one of the forced ones.
+        candidates = [primary]
+        for winners in itertools.product(*(positions for *_, positions in ties)):
+            forced = [
+                (layer, window, winner)
+                for (layer, window, _positions), winner in zip(ties, winners, strict=True)
+            ]
+            candidate = self._run(
+                state_before, optimizer_before, batch, hyper_params, flips=forced
+            )
+            if candidate is not None:
+                candidates.append(candidate)
+        return candidates
+
+    def _run(
+        self,
+        state_before: Sequence[float],
+        optimizer_before: Sequence[float],
+        batch: Sequence[Any],
+        hyper_params: dict[str, Any],
+        *,
+        record_ties: list[tuple[int, int, tuple[int, ...]]] | None = None,
+        flips: Sequence[tuple[int, int, int]] = (),
+    ) -> list[float] | None:
+        import torch
+
+        model, optimizer, loss_fn = self._factory()
+        pools = [
+            module
+            for module in model.modules()
+            if isinstance(module, torch.nn.MaxPool2d) and _tileable(module)
+        ]
+        handles = []
+        for layer, pool in enumerate(pools):
+            if record_ties is not None:
+                handles.append(
+                    pool.register_forward_pre_hook(
+                        _tie_recorder(layer, pool, record_ties)
+                    )
+                )
+            layer_flips = [(window, runner) for (lyr, window, runner) in flips if lyr == layer]
+            if layer_flips:
+                handles.append(
+                    pool.register_forward_pre_hook(_tie_flipper(pool, layer_flips))
+                )
+        try:
+            return self._execute(
+                model, optimizer, loss_fn, state_before, optimizer_before, batch, hyper_params
+            )
+        finally:
+            for handle in handles:
+                handle.remove()
+
+    def _routed_mask(
+        self, state_before: Sequence[float], batch: Sequence[Any], layers: list[int]
+    ) -> list[bool]:
+        """Flat mask of the parameters that feed any of the given pools."""
+        import torch
+
+        model, _optimizer, _loss_fn = self._factory()
+        _load_flat(model, state_before)
+        pools = [
+            module
+            for module in model.modules()
+            if isinstance(module, torch.nn.MaxPool2d) and _tileable(module)
+        ]
+        captured: list[Any] = []
+        handles = [
+            pools[layer].register_forward_pre_hook(
+                lambda _m, args: captured.append(args[0])
+            )
+            for layer in layers
+        ]
+        try:
+            collated = _collate(batch)
+            model(**collated) if isinstance(collated, dict) else model(collated)
+        finally:
+            for handle in handles:
+                handle.remove()
+        params = [param for _name, param in model.named_parameters()]
+        feeds = [False] * len(params)
+        for pool_input in captured:
+            grads = torch.autograd.grad(
+                pool_input.sum(), params, retain_graph=True, allow_unused=True
+            )
+            feeds = [f or g is not None for f, g in zip(feeds, grads, strict=True)]
+        return [
+            flag
+            for flag, param in zip(feeds, params, strict=True)
+            for _ in range(param.numel())
+        ]
+
     def parameter_layouts(self) -> dict[str, Any]:
         """This verifier's own model layout, for the ADR 0045 update binding.
 
@@ -87,6 +271,122 @@ class TorchStepReexecutor:
 
         model, _optimizer, _loss_fn = self._factory()
         return model_layouts(model)
+
+
+def _tileable(pool: Any) -> bool:
+    """Non-overlapping windows only (kernel == stride, no padding/dilation)."""
+
+    def pair(value: Any) -> tuple[int, int]:
+        return tuple(value) if isinstance(value, (tuple, list)) else (value, value)
+
+    return (
+        pair(pool.kernel_size) == pair(pool.stride or pool.kernel_size)
+        and pair(pool.padding) == (0, 0)
+        and pair(pool.dilation) == (1, 1)
+        and not pool.ceil_mode
+    )
+
+
+def _windows(pool: Any, h: Any) -> Any:
+    """View a pool input as (windows, kernel_area); None when it does not tile."""
+    kh, kw = (
+        tuple(pool.kernel_size)
+        if isinstance(pool.kernel_size, (tuple, list))
+        else (pool.kernel_size, pool.kernel_size)
+    )
+    if h.dim() != 4 or h.shape[2] % kh or h.shape[3] % kw:
+        return None
+    n, c, height, width = h.shape
+    return (
+        h.reshape(n, c, height // kh, kh, width // kw, kw)
+        .permute(0, 1, 2, 4, 3, 5)
+        .reshape(-1, kh * kw)
+    )
+
+
+def _unwindow(pool: Any, windows: Any, like: Any) -> Any:
+    kh, kw = (
+        tuple(pool.kernel_size)
+        if isinstance(pool.kernel_size, (tuple, list))
+        else (pool.kernel_size, pool.kernel_size)
+    )
+    n, c, height, width = like.shape
+    return (
+        windows.reshape(n, c, height // kh, width // kw, kh, kw)
+        .permute(0, 1, 2, 4, 3, 5)
+        .reshape(n, c, height, width)
+    )
+
+
+def _tie_recorder(
+    layer: int, pool: Any, ties: list[tuple[int, int, tuple[int, ...]]]
+) -> Any:
+    """Forward pre-hook: note windows whose winner is not host-independent.
+
+    A window is tied when positions within `TIE_RELATIVE_GAP` of its maximum
+    lead to different branches. Two positions lead to the same branch only
+    when they are the same point of the computation, which shows as equal
+    values in *every* channel (flat image background). Bit-equality in the
+    pooled channel alone is not enough: distinct patches can round to the
+    same float32 value on one host and apart on another. One representative
+    per distinct channel vector is recorded as a possible winner.
+    """
+    import torch
+
+    def hook(_module: Any, args: tuple[Any, ...]) -> None:
+        h = args[0]
+        with torch.no_grad():
+            windows = _windows(pool, h)
+            if windows is None or windows.shape[1] < 2:
+                return
+            n, c = h.shape[0], h.shape[1]
+            area = windows.shape[1]
+            spatial = windows.shape[0] // (n * c)
+            # (n, spatial, c, area): every channel of each window position.
+            positions = windows.reshape(n, c, spatial, area).permute(0, 2, 1, 3)
+            same = (
+                positions.unsqueeze(-1) == positions.unsqueeze(-2)
+            ).all(dim=2)  # (n, spatial, area, area): same point of the net
+            same_rows = (
+                same.unsqueeze(1).expand(n, c, spatial, area, area).reshape(-1, area, area)
+            )
+            top, arg = windows.max(dim=1)
+            close = windows >= (top - TIE_RELATIVE_GAP * top.abs()).unsqueeze(1)
+            differs = ~same_rows[torch.arange(windows.shape[0]), arg]
+            # A window whose maximum is <= 0 sits behind a ReLU that passes no
+            # gradient, so which position wins cannot change the update.
+            tied = (top > 0) & (close & differs).any(dim=1)
+            for window in tied.nonzero().flatten().tolist():
+                chosen: list[int] = []
+                for position in close[window].nonzero().flatten().tolist():
+                    if not any(bool(same_rows[window, position, kept]) for kept in chosen):
+                        chosen.append(position)
+                ties.append((layer, int(window), tuple(chosen)))
+
+    return hook
+
+
+def _tie_flipper(pool: Any, flips: Sequence[tuple[int, int]]) -> Any:
+    """Forward pre-hook: make a chosen tied position win its window.
+
+    The position is raised just past the window maximum, a change no larger
+    than the tie gap itself, so forward values move by float noise while the
+    gradient takes that position's branch.
+    """
+    import torch
+
+    def hook(_module: Any, args: tuple[Any, ...]) -> tuple[Any, ...]:
+        h = args[0]
+        with torch.no_grad():
+            windows = _windows(pool, h)
+            bump = torch.zeros_like(windows)
+            for window, position in flips:
+                top = windows[window].max()
+                lift = top - windows[window, position]
+                bump[window, position] = lift + TIE_RELATIVE_GAP * top.abs() / 4
+        return (h + _unwindow(pool, bump, h),)
+
+    return hook
 
 
 def _move_to_device(value: Any, device: Any) -> Any:

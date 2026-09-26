@@ -1011,6 +1011,7 @@ def _audit_with_context(
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any], str]:
     """Validate and re-execute each step, preserving inconclusive outcomes."""
     from flchain_fl.step_reexec import TorchStepReexecutor
+    from flchain_fl.transcript_audit import recompute_candidates
 
     validate_bundle(bundle)
     model_name = str(bundle["model"])
@@ -1042,22 +1043,33 @@ def _audit_with_context(
         }
         try:
             batch = [_decode_record(record) for record in entry["batch"]]
-            recomputed = reexecutor.step(
+            candidates = recompute_candidates(
+                reexecutor,
                 state_before=entry["state_before"],
                 optimizer_before=entry["optimizer_before"],
                 batch=batch,
                 hyper_params=entry["hyper_params"],
             )
-            if recomputed is None or len(recomputed) != len(entry["state_after"]):
+            if not candidates or any(
+                len(candidate) != len(entry["state_after"]) for candidate in candidates
+            ):
                 observation["reason"] = "reexecutor returned an incompatible state"
             else:
-                deviations = [
-                    abs(float(actual) - float(claimed))
-                    for actual, claimed in zip(
-                        recomputed, entry["state_after"], strict=True
+                # Same rule as the production auditor: the closest genuine
+                # execution (near-tied max-pool branches enumerated).
+                deviation = min(
+                    max(
+                        (
+                            abs(float(actual) - float(claimed))
+                            for actual, claimed in zip(
+                                candidate, entry["state_after"], strict=True
+                            )
+                        ),
+                        default=0.0,
                     )
-                ]
-                deviation = max(deviations, default=0.0)
+                    for candidate in candidates
+                )
+                observation["tie_candidates"] = len(candidates)
                 if math.isfinite(deviation):
                     observation["status"] = "measured"
                     observation["deviation"] = deviation
