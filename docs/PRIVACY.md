@@ -368,7 +368,7 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 |---|---|---|
 | Worker | Own data, own gradient | Untrusted; scalar VSS/policy checks + probabilistic/economic audit |
 | Aggregator | Sum of masked gradients; encrypted share envelopes and authorized reveal material | May be malicious for relay/unmask scheduling; confidentiality relies on AEAD, immutable finalized plans, one-secret-class enforcement and fewer than threshold colluding holders. V2 openings/committee attest aggregate consistency |
-| Blockchain | Commitments + NIZK transcripts | Trustless (Σ-protocol verification on-chain) |
+| Blockchain | Commitments + NIZK transcripts | Trustless for what it checks; the Σ-protocol NIZKs are carried but verified only off chain since spec 40 (ADR 0047) |
 | Other workers | Their encrypted dealer-to-holder shares; plan-authorized plaintext only at reveal | Fewer than the reconstruction threshold may collude with the aggregator; holder state must be private and durable |
 
 ---

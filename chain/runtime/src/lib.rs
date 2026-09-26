@@ -86,7 +86,12 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // only. Its existing proof still establishes range/commitment consistency,
     // but the scalar no longer drives rejection, cohort audit selection,
     // rewards, or slashing because no proof binds it to the training run.
-    spec_version: 39,
+    // 40: `submit_commitment` no longer verifies the VSS range/mod NIZKs on
+    // chain (ADR 0047). They cost ~1.25 s of wasm32 execution at 2048 bits,
+    // more than the normal-class block budget, and bound only the spec-39
+    // telemetry scalar. Proof bytes keep their SCALE layout and are still
+    // decoded and claim-checked; the submission weight drops accordingly.
+    spec_version: 40,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,

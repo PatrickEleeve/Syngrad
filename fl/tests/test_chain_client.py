@@ -1707,17 +1707,17 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_protocol_v6_chain_client_requires_runtime_spec_39():
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 39
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 39
+def test_protocol_v6_chain_client_requires_runtime_spec_40():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 40
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 40
 
 
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (38, "older than"),
-        (39, None),
-        (40, "newer than"),
+        (39, "older than"),
+        (40, None),
+        (41, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(

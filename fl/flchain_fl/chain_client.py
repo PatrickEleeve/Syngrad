@@ -1733,11 +1733,15 @@ class SubstrateRPCClient:
     #: unproven public norm from admission and audit selection; accepting an
     #: older runtime would reintroduce a security decision based on
     #: worker-selected telemetry.
-    MIN_SUPPORTED_SPEC_VERSION = 39
+    #: Spec 40 stops verifying the VSS NIZKs on chain (ADR 0047). The
+    #: submission layout is unchanged, but an older runtime spends ~1.25 s of
+    #: block execution per commitment while charging 120 ms, which a
+    #: production block cannot sustain.
+    MIN_SUPPORTED_SPEC_VERSION = 40
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 39
+    MAX_SUPPORTED_SPEC_VERSION = 40
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))

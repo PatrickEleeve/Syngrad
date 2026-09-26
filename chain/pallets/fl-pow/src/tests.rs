@@ -2320,6 +2320,83 @@ fn dp_policy_bound_commitment_accepted_and_degenerate_rejected() {
     }
 }
 
+// === ADR 0047: VSS NIZKs are not verified on chain (spec 40) ===
+
+#[test]
+fn spec40_skips_onchain_nizk_verification_but_keeps_encoding_and_claim_checks() {
+    let params = PublicParams::demo(4, 3);
+    let task = task(&params);
+    let worker = b"worker-1".to_vec();
+    let bundle = prove_for(&params, &task, &worker, 0, task.epoch, 12_345, 19);
+    let vrf_pair = test_vrf_keypair();
+    let vrf_data = make_vrf_output(&vrf_pair, task.id, task.epoch, 0, &[9u8; 32]);
+    let commitment = encode_commitment(&task, &bundle, worker, 0, 60, vrf_data);
+    let context = VerificationContext {
+        worker_record: Some(WorkerRecord {
+            avg_norm_quantized: 12_300,
+            std_norm_quantized: 100,
+            vrf_public_key: Some(vrf_pair.public().0),
+        }),
+        task_id: task.id,
+        ..VerificationContext::default()
+    };
+    let payload = encode_public_params(&params);
+    assert!(verify_commitment(&commitment, &task, &payload, &context).is_ok());
+
+    // A well-formed but cryptographically invalid proof is admitted: the
+    // runtime no longer spends block time on it, and nothing on chain reads
+    // the scalar it binds (spec 39 telemetry).
+    let mut forged = commitment.clone();
+    for byte in forged.mod_proof.response_zk.iter_mut() {
+        *byte ^= 0x5A;
+    }
+    for byte in forged.public_mod_proof.response_zr.iter_mut() {
+        *byte ^= 0xA5;
+    }
+    if let Some(byte) = forged.range_proof.lower[0].value.iter_mut().last() {
+        *byte ^= 0x01;
+    }
+    assert!(verify_commitment(&forged, &task, &payload, &context).is_ok());
+
+    // Malformed encodings are still rejected.
+    let mut malformed = commitment.clone();
+    malformed.mod_proof.response_zk = Default::default();
+    assert_eq!(
+        verify_commitment(&malformed, &task, &payload, &context).unwrap_err(),
+        VerificationError::InvalidBigUintEncoding,
+    );
+
+    // Claim-consistency checks still bind the proofs to the public fields.
+    let mut mismatched = commitment.clone();
+    mismatched.range_proof.claimed_value ^= 1;
+    assert_eq!(
+        verify_commitment(&mismatched, &task, &payload, &context).unwrap_err(),
+        VerificationError::RangeProofMismatch,
+    );
+    let mut mismatched = commitment.clone();
+    mismatched.mod_proof.shard_prime ^= 1;
+    assert_eq!(
+        verify_commitment(&mismatched, &task, &payload, &context).unwrap_err(),
+        VerificationError::ModProofMismatch,
+    );
+}
+
+#[test]
+fn spec40_submit_commitment_weight_fits_many_times_per_block() {
+    use crate::weights::WeightInfo;
+    // The normal-class budget is 75% of the 1 s default block ref_time.
+    let normal_budget = 750_000_000_000u64;
+    let per_submit = <() as WeightInfo>::submit_commitment().ref_time();
+    assert!(
+        per_submit >= 20_000_000_000,
+        "must still over-charge the residual work"
+    );
+    assert!(
+        per_submit.saturating_mul(10) <= normal_budget,
+        "a block must fit at least ten commitment submissions"
+    );
+}
+
 // === M7: on-chain DP budget ===
 
 /// Full extrinsic-path setup shared by the DP budget tests: registered

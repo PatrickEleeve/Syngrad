@@ -1,5 +1,10 @@
 //! On-chain VSS verification cost at production modulus width (B1).
 //!
+//! Since spec 40 (ADR 0047) the runtime no longer runs these NIZK
+//! verifications; it only decodes the parameters/proofs and validates the
+//! parameter structure (the "residual" line below). The NIZK numbers remain
+//! the measurement that decision rests on.
+//!
 //! An example rather than a test so the SAME code runs natively and in
 //! WebAssembly, the environment the runtime actually verifies in.
 //!
@@ -37,6 +42,21 @@ fn main() {
     let shard_proof = &bundle.mod_proofs[1];
 
     let runs = 5;
+    let modulus_bytes = params.rsa_modulus.to_bytes_be();
+    let g_bytes = params.generator_g.to_bytes_be();
+    let h_bytes = params.generator_h.to_bytes_be();
+    let mut residual_ms = f64::MAX;
+    for _ in 0..runs {
+        // What verify_commitment still does per submission: decode the
+        // 2048-bit parameters and validate their structure (gcd checks).
+        let start = Instant::now();
+        let mut decoded = params.clone();
+        decoded.rsa_modulus = BigUint::from_bytes_be(&modulus_bytes);
+        decoded.generator_g = BigUint::from_bytes_be(&g_bytes);
+        decoded.generator_h = BigUint::from_bytes_be(&h_bytes);
+        assert!(decoded.validate_structure().is_ok());
+        residual_ms = residual_ms.min(start.elapsed().as_secs_f64() * 1e3);
+    }
     let mut range_ms = f64::MAX;
     let mut public_mod_ms = f64::MAX;
     let mut shard_mod_ms = f64::MAX;
@@ -71,7 +91,8 @@ fn main() {
     let total = range_ms + public_mod_ms + shard_mod_ms;
     println!(
         "{} best-of-{runs}: range {range_ms:.2} ms, public mod {public_mod_ms:.2} ms, \
-         shard mod {shard_mod_ms:.2} ms, total {total:.2} ms (modulus {} bits)",
+         shard mod {shard_mod_ms:.2} ms, total {total:.2} ms; \
+         residual decode+validate {residual_ms:.3} ms (modulus {} bits)",
         if cfg!(target_family = "wasm") {
             "wasm"
         } else {

@@ -7,7 +7,7 @@ architecture, component interactions, and design decisions.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `39` |
+| Runtime `spec_version` | `40` |
 | FL protocol version | `6` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -52,7 +52,7 @@ architecture, component interactions, and design decisions.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `39` |
+| Python min supported runtime spec | `40` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -144,8 +144,9 @@ privacy/python/             # PyO3 / maturin bindings (exposes PublicParams,
                             # prove_secret, verify_commitment to Python)
 ```
 
-The `fl-pow` pallet links against `privacy` at compile time to run on-chain NIZK
-verification. The Python worker loads `privacy/python` at runtime through the
+The `fl-pow` pallet links against `privacy` at compile time to decode and
+claim-check the NIZK payload; since spec 40 it no longer verifies the NIZKs on
+chain (ADR 0047). The Python worker loads `privacy/python` at runtime through the
 `flchain_privacy` wheel. Release CI builds that wheel with `maturin`; ordinary
 v0.4.0 installations select and verify the prebuilt wheel from
 `release-manifest.json` and do not carry a Rust toolchain.
@@ -206,10 +207,10 @@ Worker daemon                          (off-chain Python)
     │  7. submit_commitment(C_S, π_range, π_mod, S_lifted, ...) → on-chain
     │  8. submit_masked_gradient(g_i + mask) → aggregator gRPC
     ▼
-FL-PoW pallet                          (on-chain NIZK verification)
+FL-PoW pallet                          (commitment admission checks)
     │  Phase 1: structural checks (model hash, num_steps)
-    │  Phase 2: verify π_range via Boudot sub-proofs
-    │  Phase 3: verify π_mod via Σ-protocol equation
+    │  Phase 2: decode π_range, check its claimed value (not verified, spec 40)
+    │  Phase 3: decode π_mod, check prime/residue claims (not verified, spec 40)
     │  Phase 4: delayed VRF audit selection (25% in the current manifest)
     │  Phase 5: worker/VRF identity checks; norm telemetry has no security role
     │  → store in VerifiedCommitments[task_id]
@@ -308,10 +309,10 @@ Integer commitment  C_S = g^S_lifted · h^r mod N  (2048-bit RSA group)
     │  privacy/src/nizk/range_proof.rs    →  π_range
     │  privacy/src/nizk/mod_proof.rs      →  π_mod
     ▼
-On-chain NIZK transcript
+On-chain NIZK transcript (carried; verified off chain only since spec 40)
     │  chain/pallets/fl-pow/src/verification.rs
     ▼
-Verified scalar commitment stored on-chain (range/binding only)
+Scalar commitment stored on-chain (telemetry; ADR 0047)
 ```
 
 ---

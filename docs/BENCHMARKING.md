@@ -35,6 +35,12 @@ pluggable and benchmark-ready.
 
 ## Measured: on-chain VSS verification exceeds the block (2026-09-26)
 
+**Resolved in spec 40 (ADR 0047):** the runtime no longer runs these
+verifications. What `submit_commitment` still does with the proofs, decoding
+and structural validation, measures ~0.5 ms native and ~1.1 ms in wasm32 (the
+"residual" line of the same example). The non-storage weight is now 20 ms.
+The measurement below is kept as the basis for that decision.
+
 `submit_commitment` verifies one range proof and two mod proofs. Measured at
 the production 2048-bit modulus width with
 `privacy/examples/verify_cost.rs`:
@@ -61,8 +67,8 @@ The weight charges `NIZK_VERIFY_REF_TIME` = **120 ms**. The runtime uses
 * **The live smoke never exercised this.** It runs the insecure 143-bit demo
   parameters, whose modexps are orders of magnitude cheaper.
 
-This is a launch blocker and needs a design decision (verification cost vs.
-block budget), not just a weight update. See PRODUCTION_READINESS §B1.
+This was a launch blocker that needed a design decision, not just a weight
+update. Spec 40 removed the on-chain verification (ADR 0047).
 
 Reproduce:
 

@@ -9,7 +9,7 @@ training step. This document specifies both tracks and their interaction.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `39` |
+| Runtime `spec_version` | `40` |
 | FL protocol version | `6` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -54,7 +54,7 @@ training step. This document specifies both tracks and their interaction.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `39` |
+| Python min supported runtime spec | `40` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -117,8 +117,9 @@ Session epoch N / task training epoch E
 │       - DP noise attestation H(seed ‖ σ) and committed dp_sigma_quantized
 │       - VRF output (for audit selection)
 │
-├─ [FL-PoW] On-chain NIZK verification
-│     verify_commitment() runs five phases (see below).
+├─ [FL-PoW] On-chain commitment checks
+│     verify_commitment() runs the phases below; since spec 40 the NIZKs of
+│     Phases 2–3 are decoded and claim-checked but not verified (ADR 0047).
 │     Accepted commitments stored in VerifiedCommitments[task_id].
 │
 ├─ [FL-PoW] Probabilistic audit
@@ -197,6 +198,13 @@ Round):
 
 The five-phase verification pipeline in `chain/pallets/fl-pow/src/verification.rs`:
 
+> **Spec 40 (ADR 0047):** Phases 2 and 3 describe the proof relations, which
+> the runtime no longer evaluates. At the production 2048-bit width they cost
+> ~1.25 s in wasm32, more than the 750 ms normal-class block budget, and they
+> bind only spec-39 telemetry. The runtime decodes the proofs and enforces the
+> claim checks (`PublicValueOutOfRange`, `RangeProofMismatch`,
+> `ModProofMismatch`); anyone can verify the equations off chain.
+
 ### Phase 1 — Structural Checks (O(1), always)
 
 ```
@@ -232,7 +240,9 @@ Challenge: `e = H(domain ‖ proof_context ‖ N ‖ g ‖ h ‖ E ‖ A ‖ T_a
 (Fiat-Shamir, SHA-256), where `proof_context = (task_id, epoch, shard_index,
 worker identity bytes, model_hash)`.
 
-Error: `RangeProofInvalid`
+Error: `RangeProofInvalid` (never returned since spec 40: the runtime no
+longer evaluates these equations, ADR 0047; only the claim-consistency check
+`RangeProofMismatch` remains on chain)
 
 ### Phase 3 — Modular Consistency Proof (O(1), always, ~30 ms)
 
@@ -551,4 +561,5 @@ DP-SGD + secure aggregation stack provides distinct, conditional properties:
   supported Opacus DP-SGD profile; the chain binds declarations but does not
   prove that execution
 - Semantic security for individual gradient vectors (secure aggregation)
-- Soundness only for the stated scalar commitment relations (VSS NIZKs)
+- Soundness only for the stated scalar commitment relations (VSS NIZKs), and
+  since spec 40 only for a party that verifies them off chain (ADR 0047)

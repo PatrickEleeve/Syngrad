@@ -97,3 +97,27 @@ def test_private_bundles_never_leave_the_vms(tmp_path):
     # Bundles move only VM->VM through the relay, both directions.
     assert "relay flchain-cal-cpu-v1-a:" in calibrate
     assert "relay flchain-cal-cpu-v1-b:" in calibrate
+
+
+def _rendered_build_config(tmp_path: Path, **env: str) -> str:
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    result = _run(
+        "image", tmp_path, FLCHAIN_CAL_IMAGE="", FLCHAIN_REF="a" * 40, TMPDIR=str(tmp), **env
+    )
+    assert result.returncode == 0, result.stderr
+    (config,) = tmp.glob("*/cloudbuild.yaml")
+    return config.read_text()
+
+
+def test_image_build_uses_the_default_pool_and_sets_targetarch(tmp_path):
+    # New projects have no quota for large Cloud Build machine types, and the
+    # classic builder leaves TARGETARCH unset (Dockerfile.worker needs it).
+    config = _rendered_build_config(tmp_path)
+    assert "machineType" not in config
+    assert "--build-arg TARGETARCH=amd64" in config
+
+
+def test_image_build_machine_type_is_opt_in(tmp_path):
+    config = _rendered_build_config(tmp_path, BUILD_MACHINE_TYPE="E2_HIGHCPU_8")
+    assert "options:\n  machineType: E2_HIGHCPU_8\n" in config
