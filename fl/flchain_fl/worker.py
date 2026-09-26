@@ -6863,6 +6863,94 @@ def _trainer_update_vector_length(trainer: Any) -> int:
     return _require_uint(total, bits=64, name="V2 model vector length", positive=True)
 
 
+
+#: `scripts/check_prod_spec.py::SEED_MODEL_RUNTIME_FINGERPRINT` — the
+#: public-testnet placeholder, never a real runtime's fingerprint.
+_SEED_POLICY_FINGERPRINT = b"\x01" * 32
+
+
+def preflight_execution_profile(
+    chain_client: Any,
+    *,
+    task_id: int,
+    trainer: Any,
+    model_name: str,
+    batch_size: int,
+    max_grad_norm: float,
+    scale_log2: int,
+    deployment_mode: str,
+) -> dict[str, Any]:
+    """Refuse to train a profile the task's chain audit policy did not pin.
+
+    The policy's `model_runtime_fingerprint` commits to the whole execution
+    profile (model, optimizer groups, dtype, batch size, clipping, scale,
+    image and replay source), and it is immutable once the task is assigned.
+    A fingerprint-matched verifier treats a transcript whose hyperparameters
+    leave that profile as a worker FAIL (ADR 0044), so an honest worker must
+    find out here, before it trains or commits anything. Production refuses to
+    start; development logs the mismatch and continues.
+    """
+    reader = getattr(chain_client, "task_audit_policy", None)
+    policy = None
+    error = None
+    if callable(reader):
+        try:
+            policy = reader(int(task_id))
+        except Exception as exc:  # noqa: BLE001 - reported below
+            error = str(exc)[:200]
+    if not policy:
+        detail = error or "chain has no audit-execution policy for this task"
+        if deployment_mode == "production":
+            raise RuntimeError(
+                f"execution-profile preflight failed: {detail}; refusing to train "
+                "a round whose audit profile is unknown"
+            )
+        return {"event": "execution_profile_unchecked", "detail": detail}
+
+    expected = bytes(policy.get("model_runtime_fingerprint") or b"")
+    if expected == _SEED_POLICY_FINGERPRINT:
+        # The checked-in public-testnet seed policy calibrates nothing: no
+        # verifier runtime can match it, so every audit abstains and none can
+        # FAIL this worker. Refusing would only halt an uncalibrated testnet.
+        return {
+            "event": "execution_profile_uncalibrated_seed_policy",
+            "policy_id": policy.get("policy_id"),
+        }
+
+    from .runtime_profile import build_runtime_profile, runtime_profile_fingerprint
+
+    local = bytes.fromhex(
+        runtime_profile_fingerprint(
+            build_runtime_profile(
+                trainer,
+                model_name=model_name,
+                batch_size=batch_size,
+                max_grad_norm=max_grad_norm,
+                scale_log2=scale_log2,
+            )
+        )
+    )
+    if local != expected:
+        if deployment_mode == "production":
+            raise RuntimeError(
+                "execution-profile preflight failed: this worker's runtime "
+                f"fingerprint {local.hex()[:16]}… does not match the task's chain "
+                f"policy {expected.hex()[:16]}…; an audit would FAIL this "
+                "profile. Run the calibrated image with the calibrated "
+                "WORKER_MODEL/BATCH_SIZE/MAX_GRADIENT_NORM"
+            )
+        return {
+            "event": "execution_profile_mismatch",
+            "local_fingerprint": local.hex(),
+            "policy_fingerprint": expected.hex(),
+            "policy_id": policy.get("policy_id"),
+        }
+    return {
+        "event": "execution_profile_verified",
+        "fingerprint": local.hex(),
+        "policy_id": policy.get("policy_id"),
+    }
+
 def _validate_v2_model_shape(
     trainer: Any,
     *,
@@ -7326,6 +7414,21 @@ def main() -> int:
 
     if pott_enabled():
         session = worker.enable_pott(int(shard_index))
+        print(
+            json.dumps(
+                preflight_execution_profile(
+                    chain_client,
+                    task_id=int(config.chain.task_id),
+                    trainer=trainer,
+                    model_name=model_name,
+                    batch_size=int(config.worker.batch_size),
+                    max_grad_norm=float(config.privacy.max_gradient_norm),
+                    scale_log2=int(session._config.scale_log2),
+                    deployment_mode=deployment_mode,
+                )
+            ),
+            flush=True,
+        )
         try:
             print(
                 json.dumps(

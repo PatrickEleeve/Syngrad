@@ -323,6 +323,10 @@ def build_audit_voter(chain):
             "num_steps": training_steps,
             "scale_log2": scale_log2,
         }
+        # Derived from a runtime whose fingerprint equals the chain policy's,
+        # so a worker whose revealed profile differs left the chain-pinned
+        # profile: the auditor may FAIL it instead of abstaining (ADR 0044).
+        resolved["expected_hyper_params_chain_bound"] = True
         if epsilon_raw and dev_epsilon_override:
             resolved["epsilon"] = float(epsilon_raw)
         return resolved

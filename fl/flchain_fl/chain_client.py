@@ -517,6 +517,10 @@ class InMemoryChainClient:
             "calibration_manifest_hash": b"\x02" * 32,
         }
 
+    def task_audit_policy(self, task_id: int) -> dict[str, Any] | None:
+        """In-memory twin of the task-level audit policy lookup."""
+        return getattr(self, "task_audit_policies", {}).get(int(task_id))
+
     def audit_execution_policy_epsilon(
         self, task_id: int, worker: str, epoch: int, shard_index: int
     ) -> float | None:
@@ -3520,6 +3524,24 @@ class SubstrateRPCClient:
         )
         if policy_id is None:
             return None
+        return self._read_audit_policy(policy_id)
+
+    def task_audit_policy(self, task_id: int) -> dict[str, Any] | None:
+        """The audit-execution policy that WILL govern `task_id`'s audits.
+
+        `TaskAuditPolicies[task]`, else the genesis `DefaultAuditPolicy` —
+        the same resolution the pallet snapshots at audit selection. A worker
+        reads it before training so it can refuse to run a profile the chain
+        has not calibrated (the audit would otherwise FAIL it).
+        """
+        policy_id = self._query_value("FlPow", "TaskAuditPolicies", [int(task_id)])
+        if policy_id is None:
+            policy_id = self._query_value("FlPow", "DefaultAuditPolicy", [])
+        if policy_id is None:
+            return None
+        return self._read_audit_policy(policy_id)
+
+    def _read_audit_policy(self, policy_id: Any) -> dict[str, Any] | None:
         policy = self._query_value("FlPow", "AuditPolicies", [policy_id])
         if not policy:
             return None

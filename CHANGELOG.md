@@ -34,6 +34,19 @@ Version tags use the `vX.Y.Z` format.
   validated chain beacon. An old round's transcript re-committed for a new
   epoch now fails, which closes the campaign's `replay_new_epoch`
   counterexample.
+- Training off the chain-pinned execution profile is now slashable
+  (ADR 0044). Before, a self-consistent transcript with cheaper
+  hyperparameters (for example a smaller batch) made verifiers abstain, so it
+  was never slashed and was paid whenever unaudited. A fingerprint-matched
+  verifier now returns FAIL, and a production worker refuses to start when
+  its runtime fingerprint differs from the task's chain policy.
+
+### Operations
+
+- `scripts/gcp/fleet_calibration.sh` automates the two-host ε calibration
+  campaign (B4) on Google Compute Engine: an Intel/AMD host pair, both
+  directions, a digest-pinned image, IAP-only VMs with a pull-only service
+  account, and private bundles that never leave the VMs.
 - Runtime spec 39 reclassifies `gradient_norm_quantized` as untrusted
   worker telemetry. Its existing VSS proofs still bind and bound the chosen
   scalar, but FlPow no longer uses it for self-history rejection, cohort audit

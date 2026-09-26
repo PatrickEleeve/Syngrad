@@ -111,6 +111,9 @@ FINDING_TRAJECTORY_DISCONTINUITY = "trajectory_discontinuity"
 #: PASS, never worker FAIL on its own (see `_SOFT_FINDINGS`).
 FINDING_TRAJECTORY_UNAVAILABLE = "trajectory_unavailable"
 FINDING_SEED_MISMATCH = "round_seed_mismatch"
+#: The committed hyperparameters leave the execution profile that the task's
+#: chain policy fingerprint pinned before the task was assigned (ADR 0044).
+FINDING_EXECUTION_PROFILE_MISMATCH = "execution_profile_mismatch"
 #: The reveal does not open the seed's beacon (pre-ADR-0043 worker), so the
 #: seed cannot be tied to the audited epoch. Soft, like the above.
 FINDING_SEED_UNBOUND = "round_seed_unbound"
@@ -504,6 +507,7 @@ class TranscriptAuditor:
                 policy_id,
                 min_reexecuted_steps,
                 expected_hyper_params,
+                profile_chain_bound,
             ) = self._resolve_policy(
                 worker=worker,
                 task_id=task_id,
@@ -529,6 +533,28 @@ class TranscriptAuditor:
         profile_mismatch = _execution_profile_mismatch(
             hyper_params, expected_hyper_params
         )
+        if profile_mismatch is not None and profile_chain_bound:
+            # The chain pinned this profile (policy fingerprint) before the
+            # task was assigned, the worker preflight refuses to run any
+            # other, and `training_commitment` binds the worker to the
+            # hyperparameters it revealed. Training something cheaper than
+            # the calibrated profile is exactly what an audit must slash;
+            # abstaining here would make it free (ADR 0044).
+            findings.append(
+                AuditFinding(
+                    FINDING_EXECUTION_PROFILE_MISMATCH,
+                    detail=f"committed hyperparameters leave the chain profile: {profile_mismatch}",
+                )
+            )
+            return TranscriptAuditResult(
+                passed=False,
+                score_bps=0,
+                findings=findings,
+                verdict=AuditVerdict.FAIL,
+                expected_steps=len(expected_steps),
+                policy_id=policy_id,
+                min_reexecuted_steps=min_reexecuted_steps,
+            )
         if profile_mismatch is not None:
             findings.append(
                 AuditFinding(
@@ -734,7 +760,7 @@ class TranscriptAuditor:
         epoch: int,
         shard_index: int,
         fallback: float,
-    ) -> tuple[float, int | None, int, dict[str, Any] | None]:
+    ) -> tuple[float, int | None, int, dict[str, Any] | None, bool]:
         """Resolve ε and policy identity without trusting a local default.
 
         A fixed float remains supported for deterministic tests and legacy
@@ -745,6 +771,10 @@ class TranscriptAuditor:
         """
         epsilon = self._epsilon
         expected_hyper_params: dict[str, Any] | None = None
+        # True only when the provider derived `expected_hyper_params` from a
+        # runtime whose fingerprint equals the chain policy's. Only then is
+        # a mismatch the worker's deviation rather than this verifier's.
+        chain_bound = False
         if callable(epsilon):
             try:
                 policy = epsilon(
@@ -777,6 +807,10 @@ class TranscriptAuditor:
                     ):
                         raise TypeError("expected_hyper_params must be an object")
                     expected_hyper_params = raw_expected
+                    chain_bound = (
+                        raw_expected is not None
+                        and policy.get("expected_hyper_params_chain_bound") is True
+                    )
                 except (KeyError, TypeError, ValueError) as exc:
                     raise AuditPolicyUnavailable(
                         "malformed chain audit-policy snapshot"
@@ -789,7 +823,7 @@ class TranscriptAuditor:
             policy_id = None
             min_steps = 1
         if epsilon is None:
-            return fallback, policy_id, min_steps, expected_hyper_params
+            return fallback, policy_id, min_steps, expected_hyper_params, chain_bound
         try:
             resolved = float(epsilon)
         except (TypeError, ValueError):
@@ -798,7 +832,7 @@ class TranscriptAuditor:
             raise AuditPolicyUnavailable(
                 "audit epsilon must be finite and positive"
             )
-        return resolved, policy_id, min_steps, expected_hyper_params
+        return resolved, policy_id, min_steps, expected_hyper_params, chain_bound
 
     def _chain_data_root(
         self, task_id: int, worker: str, epoch: int

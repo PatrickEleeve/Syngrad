@@ -116,6 +116,17 @@ should regenerate rather than copying those values into another manifest.
   INCONCLUSIVE. Persisted transcripts gain an optional `beacon` field; older
   files load with `beacon = None`. `InMemoryChainClient.get_dp_noise_beacon`
   now returns a per-task constant, like production's immutable-key beacon.
+- **Chain-pinned execution profile is enforced at audit** (ADR 0044; no
+  runtime or protocol bump). Verifier policy providers may set
+  `expected_hyper_params_chain_bound: True`; `scripts/verifier_loop.py` does
+  so only when its runtime fingerprint equals the chain policy's. A committed
+  profile outside it is then `execution_profile_mismatch` (FAIL) instead of an
+  abstention. New client read `task_audit_policy(task_id)`
+  (`TaskAuditPolicies` → `DefaultAuditPolicy` → `AuditPolicies`). With PoTT
+  on, the worker runs a startup preflight: production refuses a fingerprint
+  mismatch or a missing task policy, while `local`/`devnet` and the
+  `[1;32]` seed placeholder only log. Rollout: deploy verifiers and workers
+  together from the calibrated image.
 
 - Runtime `spec_version`: **38** (`chain/runtime/src/lib.rs`, historical
   boundary).

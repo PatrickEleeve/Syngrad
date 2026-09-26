@@ -18,6 +18,7 @@ from flchain_fl.transcript_audit import (
     FINDING_BATCH_MISMATCH,
     FINDING_COMMITMENT_MISMATCH,
     FINDING_CONTEXT_MISMATCH,
+    FINDING_EXECUTION_PROFILE_MISMATCH,
     FINDING_LEAF_PATH_INVALID,
     FINDING_MALFORMED,
     FINDING_NO_DATASET_COMMITMENT,
@@ -1085,3 +1086,56 @@ def test_a_reveal_without_the_seed_beacon_is_never_a_pass(honest_round):
     result = _audit(honest_round, reveal=reveal)
     assert result.verdict is AuditVerdict.INCONCLUSIVE
     assert [f.kind for f in result.findings] == [FINDING_SEED_UNBOUND]
+
+
+# --- chain-pinned execution profile (ADR 0044) ---------------------------
+
+
+def _profile_policy(expected, *, chain_bound):
+    def policy(**_scope):
+        return {
+            "policy_id": 9,
+            "epsilon": default_epsilon(DEFAULT_SCALE_LOG2),
+            "min_reexecuted_steps": 3,
+            "expected_hyper_params": expected,
+            "expected_hyper_params_chain_bound": chain_bound,
+        }
+
+    return policy
+
+
+def test_leaving_the_chain_pinned_profile_is_a_worker_failure(honest_round):
+    # The honest round trained batch_size=2; the chain-pinned profile is 8.
+    # A fingerprint-matched verifier knows the worker deviated from what the
+    # chain published before the task started: cheaper training, same pay.
+    result = _audit(
+        honest_round,
+        epsilon=_profile_policy({"batch_size": 8}, chain_bound=True),
+    )
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_EXECUTION_PROFILE_MISMATCH]
+    assert result.policy_id == 9
+    assert result.evidence is not None
+
+
+def test_the_chain_pinned_profile_passes_when_it_matches(honest_round):
+    reveal_hyper = honest_round["reveal"]["hyper_params"]
+    expected = {
+        key: reveal_hyper[key]
+        for key in ("batch_size", "clip_norm", "optimizer", "dtype", "learning_rate")
+    }
+    result = _audit(
+        honest_round, epsilon=_profile_policy(expected, chain_bound=True)
+    )
+    assert result.verdict is AuditVerdict.PASS, result.findings
+
+
+@pytest.mark.parametrize("flag", [False, None, "true", 1])
+def test_an_unanchored_expected_profile_still_abstains(honest_round, flag):
+    # Only an explicit True from a fingerprint-matched provider may turn a
+    # profile mismatch into worker guilt.
+    result = _audit(honest_round, epsilon=_profile_policy({"batch_size": 8}, chain_bound=flag))
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert not any(
+        f.kind == FINDING_EXECUTION_PROFILE_MISMATCH for f in result.findings
+    )

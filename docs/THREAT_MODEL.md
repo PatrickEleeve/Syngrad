@@ -296,13 +296,15 @@ struck-through because the RESIDUALS under each are the part that still
    attestations. Artifact hashes prove content integrity, not that labels are
    distinct physical machines or that an unapproved host never joined;
    *(h)* task/commitment admission does not chain-enforce every calibrated
-   hyperparameter. An off-profile but self-consistent worker transcript causes
-   the verifier to abstain (correctly, because mismatch is not proof of
-   cheating). A terminal inconclusive audit now withholds that task component
-   without worker punishment, so it cannot collect the neutral unaudited
-   multiplier; permissioned profile admission is still a first-launch
-   assumption because off-profile traffic can waste bounded audit capacity.
-   Open worker admission remains blocked on an on-chain profile binding;
+   hyperparameter, but the task's policy fingerprint pins the whole execution
+   profile before training. A fingerprint-matched verifier FAILs a transcript
+   whose committed profile leaves it (ADR 0044), and a production worker
+   preflight refuses to run off-profile. Off-profile work is therefore
+   slashable when audited, not a free abstention. It is still *paid when
+   unaudited*, like any other undetected cheat priced by S8. Admission-time
+   rejection would stop that and let open admission reject honest
+   misconfiguration without spending an audit. It remains a next-protocol
+   candidate, and permissioned admission remains a first-launch assumption;
    *(i)* protocol 5 anchors one exact worker-signed v3 envelope digest on chain
    and conditionally creates a role-scoped, SSE-KMS S3 object. It prevents
    cross-context replay and post-anchor byte substitution, but has no signed
