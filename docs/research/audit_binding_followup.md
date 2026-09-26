@@ -5,9 +5,11 @@
 更新（ADR 0042）：参数轨迹连续性已在代码层实现为 reveal v2。worker 公开全部
 `k` 个叶的纯哈希原像，auditor 重建 `transcript_root`，并逐步检查
 `H(θ)` 首尾相接。两个 Merkle 拼接反例在相邻 `[0,1,2]` 和有间隔的抽样下
-均返回 FAIL。reveal 自身的 task/epoch/shard 标签不符也会 FAIL。协议版本、
-叶格式、SCALE 和签名域均未改变。以下仍未关闭：优化器状态连续性、旧轮次
-重提交（种子未绑定链上可重算的 beacon）、结束状态与提交更新的绑定，以及
+均返回 FAIL。reveal 自身的 task/epoch/shard 标签不符也会 FAIL。ADR 0043
+进一步公开种子的 beacon：auditor 按被审计的 task/epoch/shard 重算种子，并要求
+该 beacon 与 DP 信封中已验证的链 beacon 相同，旧轮次重提交因此 FAIL。协议
+版本、叶格式、SCALE 和签名域均未改变。以下仍未关闭：优化器状态连续性、
+`model_root` 与本轮规范 checkpoint 的绑定、结束状态与提交更新的绑定，以及
 下文要求的真实 admission / V5 envelope / 开发链证据。因此外部安全结论仍不扩大。
 
 ## 要解决的具体问题

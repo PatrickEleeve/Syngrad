@@ -26,8 +26,14 @@ Version tags use the `vX.Y.Z` format.
   even with adjacent steps audited, for every sampled step set. Mislabelled
   reveals now fail once the chain binding matched. A pre-v2 reveal can no
   longer PASS; it is INCONCLUSIVE. Leaf format, roots, runtime spec 39 and FL
-  protocol 6 are unchanged. Cross-epoch replay, final-state/update binding
-  and optimizer-state continuity remain open.
+  protocol 6 are unchanged. Final-state/update binding and optimizer-state
+  continuity remain open.
+- The PoTT round seed is now bound to the audited epoch (ADR 0043). The
+  reveal opens the seed's beacon; the auditor recomputes the seed for the
+  audited task/epoch/shard and requires the beacon to equal the DP envelope's
+  validated chain beacon. An old round's transcript re-committed for a new
+  epoch now fails, which closes the campaign's `replay_new_epoch`
+  counterexample.
 - Runtime spec 39 reclassifies `gradient_norm_quantized` as untrusted
   worker telemetry. Its existing VSS proofs still bind and bound the chosen
   scalar, but FlPow no longer uses it for self-history rejection, cohort audit

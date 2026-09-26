@@ -146,6 +146,7 @@ PottSession 成本作为该工具的已测性能。
 
 ADR 0042 在当前代码上加入了 reveal v2 轨迹连续性检查。本报告的两个
 splice 契约和三个错误标签契约在 `test_campaign.py` 中改为常规回归测试。
-旧 epoch 重提交和 update_root 不一致仍是严格 xfail。上面的 L0 数据仍只
+ADR 0043 把种子绑定到被审计的 epoch，旧 epoch 重提交也改为常规回归测试。
+只有 update_root 不一致仍是严格 xfail。上面的 L0 数据仍只
 对应锁定的 `aeb4faa` 基线，`run.py` 的基线校验会拒绝在修改后的核心代码
 上重跑本次活动。

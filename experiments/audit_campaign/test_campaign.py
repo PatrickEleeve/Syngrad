@@ -196,15 +196,9 @@ def test_security_contract_rejects_mislabelled_reveal(config, trained, case):
     assert [finding.kind for finding in result.findings] == ["reveal_context_mismatch"]
 
 
-@pytest.mark.parametrize("case", ["replay_new_epoch", "final_update_mismatch"])
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "open: the round seed and the final state are not yet bound to "
-        "chain-known epoch/update values; needs a protocol change"
-    ),
-)
-def test_security_contract_rejects_inconsistent_context(config, trained, case):
+def test_security_contract_rejects_replay_into_a_new_epoch(config, trained):
+    # ADR 0043: the reveal opens the seed's beacon, so an old round's seed no
+    # longer derives for the relabelled epoch.
     _, session, _, chain, fingerprint = trained
     result = f.audit(
         config,
@@ -212,7 +206,28 @@ def test_security_contract_rejects_inconsistent_context(config, trained, case):
         session.build_audit_reveal(500, [0, 1, 2]),
         [0, 1, 2],
         fingerprint,
-        case,
+        "replay_new_epoch",
+    )
+    assert result.verdict.value == "fail"
+    assert [finding.kind for finding in result.findings] == ["round_seed_mismatch"]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "open: the final trajectory state is not yet bound to the submitted "
+        "update root; needs a protocol change"
+    ),
+)
+def test_security_contract_rejects_final_update_mismatch(config, trained):
+    _, session, _, chain, fingerprint = trained
+    result = f.audit(
+        config,
+        chain,
+        session.build_audit_reveal(500, [0, 1, 2]),
+        [0, 1, 2],
+        fingerprint,
+        "final_update_mismatch",
     )
     assert result.verdict.value == "fail"
 

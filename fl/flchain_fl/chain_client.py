@@ -1413,14 +1413,16 @@ class InMemoryChainClient:
         )
 
     def get_dp_noise_beacon(self, task_id: int) -> tuple[int, bytes]:
-        """Synthetic non-zero chain beacon for in-memory worker tests."""
-        state = self.rounds.get((int(task_id), 0)) or {}
-        task = self._require_task(task_id)
-        material = (
-            f"in-memory-dp-beacon:{task_id}:{task.epoch}:"
-            f"{state.get('round_id', 0)}:{state.get('attempt', 0)}"
-        ).encode()
-        return task.epoch, hashlib.sha256(material).digest()
+        """Synthetic non-zero chain beacon for in-memory worker tests.
+
+        Stable across calls, like production's immutable-key delayed beacon
+        (`VrfKeyBeaconBlock`): the PoTT round seed and the DP entropy of one
+        round are both derived from it, and an auditor requires them to agree.
+        Per-round freshness comes from the epoch/shard mixed into each seed.
+        """
+        self._require_task(task_id)
+        material = f"in-memory-dp-beacon:{int(task_id)}".encode()
+        return 0, hashlib.sha256(material).digest()
 
     def validate_dp_noise_beacon(
         self,

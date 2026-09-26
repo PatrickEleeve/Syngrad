@@ -290,6 +290,7 @@ class PottSession:
             scale_log2=self._config.scale_log2,
             state_sink=self._states if self.last_round_retained_states else None,
             hyper_params=hyper_params,
+            beacon=beacon,
         )
         # Mutate the trainer LAST, after everything that can raise. A partial
         # swap would leave the loader on a seed the recorder never saw.
@@ -436,6 +437,12 @@ class PottSession:
             # recompute the committed record hashes.
             "dataset_salt": salt.hex(),
             "seed": transcript.seed.hex(),
+            # The seed's preimage (ADR 0043): the auditor recomputes
+            # `derive_round_seed(beacon, task, epoch, shard)`, so an old
+            # round's transcript cannot be re-committed for a new epoch.
+            "training_beacon": (
+                transcript.beacon.hex() if transcript.beacon is not None else None
+            ),
             "model_root": transcript.model_root.hex(),
             # The PREIMAGE, not the hash: the auditor recomputes `hyper_hash`
             # from this and folds it into `training_commitment`, so a worker

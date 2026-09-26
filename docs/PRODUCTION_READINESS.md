@@ -91,6 +91,13 @@ as a research/security gate; the earlier closure classification below does not
 establish continuous training or final-update correctness. See
 [`reports/audit_campaign_v1/README.md`](../reports/audit_campaign_v1/README.md).
 No protocol repair or live-chain exploit confirmation is included in that campaign.
+**Follow-up (ADR 0042/0043, off-chain reveal v2):** the auditor now checks
+parameter-hash continuity across all committed steps and binds the round seed
+to the audited epoch. This closes the splice and cross-epoch replay
+counterexamples at the auditor API. Still open: optimizer-state continuity,
+starting-model (`model_root`) and final-state ↔ update binding, plus the
+real-chain admission / V5 envelope evidence named in
+`docs/research/audit_binding_followup.md`.
 
 **Status: core verification mechanism CLOSED in code (spec 24–36); fleet
 measurement and remote-publication acceptance remain launch blockers — see B4

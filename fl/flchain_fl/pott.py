@@ -74,8 +74,10 @@ POTT_VERSION = 1
 #: Version of the transcript-opening JSON a worker publishes under audit.
 #: v2 adds the hash-only `trajectory` skeleton (every committed leaf's
 #: preimage) so the auditor can check parameter continuity across ALL `k`
-#: steps, not only the `m` it re-executes. The leaf format, `transcript_root`
-#: and every on-chain encoding are unchanged; see ADR 0042.
+#: steps, not only the `m` it re-executes (ADR 0042), and the
+#: `training_beacon` that lets it recompute the round seed for the audited
+#: epoch (ADR 0043). The leaf format, `transcript_root` and every on-chain
+#: encoding are unchanged.
 AUDIT_REVEAL_VERSION = 2
 #: Fixed-point exponent for state hashing. Bound into `hyper_hash`, so it is
 #: part of the commitment rather than a local convention.
@@ -505,6 +507,10 @@ class TrainingTranscript:
     #: committed to — `hyper` is opaque, and taking `batch_size` from the
     #: reveal alone would be trusting the party under audit.
     hyper_params: dict[str, Any] = field(default_factory=dict)
+    #: Chain beacon the round seed was derived from. Opened under audit so
+    #: the auditor can recompute `seed` for THIS task/epoch/shard; `None` for
+    #: transcripts persisted before ADR 0043 (unbindable, never PASS).
+    beacon: bytes | None = None
 
     def root(self) -> bytes:
         return merkle_root(self.leaves)
@@ -533,6 +539,7 @@ class TrainingTranscript:
             "leaves": [leaf.hex() for leaf in self.leaves],
             "steps": self.steps,
             "hyper_params": self.hyper_params,
+            "beacon": self.beacon.hex() if self.beacon is not None else None,
         }
 
     @classmethod
@@ -549,6 +556,7 @@ class TrainingTranscript:
             leaves=[bytes.fromhex(leaf) for leaf in obj.get("leaves", [])],
             steps=list(obj.get("steps", [])),
             hyper_params=dict(obj.get("hyper_params", {})),
+            beacon=bytes.fromhex(obj["beacon"]) if obj.get("beacon") else None,
         )
         declared = obj.get("transcript_root")
         if declared and bytes.fromhex(declared) != transcript.root():
@@ -580,6 +588,7 @@ class TranscriptRecorder:
         keep_step_material: bool = True,
         state_sink: Any = None,
         hyper_params: dict[str, Any] | None = None,
+        beacon: bytes | None = None,
     ) -> None:
         self._transcript = TrainingTranscript(
             task_id=int(task_id),
@@ -591,6 +600,7 @@ class TranscriptRecorder:
             model_root=bytes(model_root),
             hyper=bytes(hyper),
             hyper_params=dict(hyper_params or {}),
+            beacon=bytes(beacon) if beacon is not None else None,
         )
         self._keep = bool(keep_step_material)
         #: Optional `RoundStateStore`. Without one this round is UNAUDITABLE:

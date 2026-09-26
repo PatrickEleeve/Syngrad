@@ -23,6 +23,8 @@ from flchain_fl.transcript_audit import (
     FINDING_NO_DATASET_COMMITMENT,
     FINDING_NO_REVEAL,
     FINDING_NOT_REEXECUTABLE,
+    FINDING_SEED_MISMATCH,
+    FINDING_SEED_UNBOUND,
     FINDING_STEP_MISMATCH,
     FINDING_TRAJECTORY_DISCONTINUITY,
     FINDING_TRAJECTORY_ROOT_MISMATCH,
@@ -601,7 +603,9 @@ def test_selected_reveal_transport_preserves_transcript_for_reexecution(
             "dp_noise_seed": b"n" * 32,
             "dp_sigma": 1.1,
             "local_entropy": b"l" * 32,
-            "chain_beacon": b"b" * 32,
+            # The honest worker derives the PoTT seed and DP entropy from
+            # the same canonical beacon (ADR 0043).
+            "chain_beacon": b"\x07" * 32,
             "beacon_block": 10,
             "dp_vrf_pre_output": b"p" * 32,
             "dp_vrf_proof": b"v" * 64,
@@ -1013,3 +1017,71 @@ def test_a_v2_reveal_must_label_its_round(honest_round):
     result = _audit(honest_round, reveal=reveal)
     assert result.verdict is AuditVerdict.FAIL
     assert [f.kind for f in result.findings] == [FINDING_CONTEXT_MISMATCH]
+
+
+# --- round-seed binding (ADR 0043) ---------------------------------------
+
+
+def test_the_reveal_opens_the_seed_beacon_for_this_round(honest_round):
+    from flchain_fl.pott import derive_round_seed
+
+    reveal = honest_round["reveal"]
+    assert reveal["training_beacon"] == ("07" * 32)
+    assert derive_round_seed(b"\x07" * 32, TASK, EPOCH, 0).hex() == reveal["seed"]
+
+
+def test_an_old_transcript_recommitted_for_a_new_epoch_fails(honest_round):
+    # The replay counterexample: the same roots and seed are committed again
+    # (the fixture's chain answers for any epoch) and the reveal relabelled
+    # for a later epoch. Everything but the seed derivation is valid.
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    result = TranscriptAuditor(
+        honest_round["chain"],
+        reexecutor=TorchStepReexecutor(_factory(honest_round["torch"])),
+    ).audit(
+        worker="",
+        task_id=TASK,
+        epoch=EPOCH + 1,
+        shard_index=0,
+        steps=honest_round["steps"],
+        reveal=dict(honest_round["reveal"], epoch=EPOCH + 1),
+    )
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_SEED_MISMATCH]
+
+
+@pytest.mark.parametrize(
+    ("beacon", "kind"),
+    [
+        ("08" * 32, FINDING_SEED_MISMATCH),
+        ("07" * 31, FINDING_MALFORMED),
+        ("zz", FINDING_MALFORMED),
+    ],
+    ids=["other-beacon", "short", "bad-hex"],
+)
+def test_a_seed_not_derived_from_the_opened_beacon_fails(honest_round, beacon, kind):
+    reveal = dict(honest_round["reveal"], training_beacon=beacon)
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert any(f.kind == kind for f in result.findings)
+
+
+def test_the_training_beacon_must_be_the_dp_chain_beacon(honest_round):
+    enveloped = {
+        "chain_beacon": b"\x08" * 32,
+        "transcript": honest_round["reveal"],
+    }
+    result = _audit(honest_round, reveal=enveloped)
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_SEED_MISMATCH]
+    enveloped["chain_beacon"] = b"\x07" * 32
+    assert _audit(honest_round, reveal=enveloped).verdict is AuditVerdict.PASS
+
+
+def test_a_reveal_without_the_seed_beacon_is_never_a_pass(honest_round):
+    reveal = dict(honest_round["reveal"])
+    reveal.pop("training_beacon")
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert [f.kind for f in result.findings] == [FINDING_SEED_UNBOUND]

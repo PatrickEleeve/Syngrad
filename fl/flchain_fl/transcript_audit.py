@@ -67,6 +67,7 @@ from .pott import (
     MAX_AUDIT_RECORDS_PER_ROUND,
     dataset_leaf,
     derive_batch_indices,
+    derive_round_seed,
     hyper_hash,
     merkle_root,
     state_hash,
@@ -109,10 +110,16 @@ FINDING_TRAJECTORY_DISCONTINUITY = "trajectory_discontinuity"
 #: A pre-v2 reveal carries no skeleton, so continuity is undetermined. Never
 #: PASS, never worker FAIL on its own (see `_SOFT_FINDINGS`).
 FINDING_TRAJECTORY_UNAVAILABLE = "trajectory_unavailable"
+FINDING_SEED_MISMATCH = "round_seed_mismatch"
+#: The reveal does not open the seed's beacon (pre-ADR-0043 worker), so the
+#: seed cannot be tied to the audited epoch. Soft, like the above.
+FINDING_SEED_UNBOUND = "round_seed_unbound"
 
 #: Findings that describe what the verifier could not determine rather than
 #: what the worker did. Alone they yield INCONCLUSIVE, never FAIL.
-_SOFT_FINDINGS = frozenset({FINDING_NOT_REEXECUTABLE, FINDING_TRAJECTORY_UNAVAILABLE})
+_SOFT_FINDINGS = frozenset(
+    {FINDING_NOT_REEXECUTABLE, FINDING_TRAJECTORY_UNAVAILABLE, FINDING_SEED_UNBOUND}
+)
 
 #: Reveal labels that must name the audited scope when present (v1 reveals
 #: already carried them; v2 requires them).
@@ -328,9 +335,13 @@ class TranscriptAuditor:
         payload = (
             reveal if isinstance(reveal, dict) else getattr(reveal, "__dict__", None)
         )
+        envelope_beacon: Any = None
         if isinstance(payload, dict) and "transcript" in payload:
             # The worker publishes ONE reveal envelope carrying both the DP
             # material (M7) and the transcript opening (P2b); unwrap ours.
+            # The DP half's `chain_beacon` is validated as canonical by the
+            # DP evaluator, so the round seed must come from the same one.
+            envelope_beacon = payload.get("chain_beacon")
             payload = payload.get("transcript")
         if not isinstance(payload, dict) or "steps" not in payload:
             return TranscriptAuditResult(False, 0, [AuditFinding(FINDING_MALFORMED)])
@@ -458,6 +469,18 @@ class TranscriptAuditor:
                 AuditFinding(FINDING_CONTEXT_MISMATCH, detail=context_error)
             )
             return TranscriptAuditResult(False, 0, findings)
+
+        # --- seed: derived from the beacon for THIS task/epoch/shard -----
+        findings.extend(
+            _seed_findings(
+                payload.get("training_beacon"),
+                envelope_beacon,
+                seed=seed,
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=shard_index,
+            )
+        )
 
         # --- continuity: every step starts where the previous one ended ---
         # Findings accumulate rather than return, so the per-step checks
@@ -837,6 +860,71 @@ def _context_mismatch(payload: dict[str, Any], scope: dict[str, int]) -> str | N
         if value != int(scope[key]):
             return f"{key}={value} but audit scope is {int(scope[key])}"
     return None
+
+
+def _beacon_bytes(value: Any) -> bytes:
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+    elif isinstance(value, str):
+        raw = bytes.fromhex(value[2:] if value.startswith("0x") else value)
+    else:
+        raise TypeError("beacon must be bytes or hex")
+    if len(raw) != 32:
+        raise ValueError("beacon must be 32 bytes")
+    return raw
+
+
+def _seed_findings(
+    training_beacon: Any,
+    envelope_beacon: Any,
+    *,
+    seed: bytes,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+) -> list[AuditFinding]:
+    """Tie the revealed batch seed to the audited round (ADR 0043).
+
+    `training_commitment` binds only `H(seed)`, and nothing on chain binds
+    the seed to an epoch, so without this a worker could re-commit an old
+    round's transcript (roots and all) for a new epoch. Recomputing
+    `derive_round_seed(beacon, task, epoch, shard)` makes that a preimage
+    problem. Requiring the beacon to equal the envelope's DP `chain_beacon`
+    (which the DP evaluator checks is the worker's canonical delayed beacon)
+    stops the worker grinding beacons for a convenient batch sequence.
+    """
+    if training_beacon is None:
+        return [
+            AuditFinding(
+                FINDING_SEED_UNBOUND,
+                detail="reveal does not open the round seed's beacon",
+            )
+        ]
+    try:
+        beacon = _beacon_bytes(training_beacon)
+    except (TypeError, ValueError) as exc:
+        return [AuditFinding(FINDING_MALFORMED, detail=f"training_beacon: {exc}")]
+    if derive_round_seed(beacon, task_id, epoch, shard_index) != seed:
+        return [
+            AuditFinding(
+                FINDING_SEED_MISMATCH,
+                detail="seed is not derived for this task/epoch/shard",
+            )
+        ]
+    if envelope_beacon is not None:
+        try:
+            dp_beacon = _beacon_bytes(envelope_beacon)
+        except (TypeError, ValueError):
+            # The DP evaluator owns the verdict on malformed DP material.
+            return []
+        if dp_beacon != beacon:
+            return [
+                AuditFinding(
+                    FINDING_SEED_MISMATCH,
+                    detail="training beacon differs from the DP chain beacon",
+                )
+            ]
+    return []
 
 
 def _trajectory_findings(

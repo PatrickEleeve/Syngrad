@@ -108,6 +108,14 @@ should regenerate rather than copying those values into another manifest.
   being audited but cannot earn PASS until they upgrade, and old verifiers
   ignore the extra field. No storage migration or reset. A later protocol bump
   should make the skeleton mandatory. See ADR 0042.
+  The same v2 opening carries `training_beacon`, the hex beacon the round
+  seed was derived from (ADR 0043). The auditor requires
+  `derive_round_seed(training_beacon, task, epoch, shard) == seed`, and, when
+  the envelope carries the DP `chain_beacon`, equality with it
+  (`round_seed_mismatch` → FAIL). A missing beacon is `round_seed_unbound` →
+  INCONCLUSIVE. Persisted transcripts gain an optional `beacon` field; older
+  files load with `beacon = None`. `InMemoryChainClient.get_dp_noise_beacon`
+  now returns a per-task constant, like production's immutable-key beacon.
 
 - Runtime `spec_version`: **38** (`chain/runtime/src/lib.rs`, historical
   boundary).

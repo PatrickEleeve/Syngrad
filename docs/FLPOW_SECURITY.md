@@ -426,8 +426,11 @@ commit to individually valid steps that do not form one run (a *splice*), and
 pass every re-execution. The local campaign demonstrated this against the
 pre-v2 auditor, including an audit of steps `[0,1,2]`. A reveal without the
 skeleton is `INCONCLUSIVE`, never `PASS`. The reveal's round labels must match
-the audited scope. Still open: optimizer-state continuity, cross-epoch replay
-of a transcript (the round seed is not chain-recomputable), and binding the
+the audited scope. The reveal also opens the seed's beacon (ADR 0043). The
+auditor recomputes the seed for the audited task/epoch/shard, and requires the
+beacon to equal the DP envelope's validated chain beacon, so an old round
+cannot be replayed into a new epoch. Still open: optimizer-state continuity,
+binding `model_root` to the round's canonical checkpoint, and binding the
 final state to the submitted update.
 
 **Verdict.** `TranscriptAuditor` runs checks 0–4 and returns a three-state
