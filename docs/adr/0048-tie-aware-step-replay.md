@@ -33,9 +33,9 @@ cover them would give up detecting single skipped steps.
 ## Decision
 
 `TorchStepReexecutor.step_candidates` runs the step once, recording every
-max-pool window (non-overlapping kernels) whose runner-up is within
-`TIE_RELATIVE_GAP` = 2^-20 (about 8 float32 ulps) of the winner but not
-equal to it. It then re-runs the step once per combination of tied winners,
+max-pool window (non-overlapping kernels) with positions within
+`TIE_RELATIVE_GAP` = 2^-20 (about 8 float32 ulps) of the winner that are
+different points of the computation. It then re-runs the step once per combination of tied winners,
 each forced by raising the chosen position just past the window maximum.
 That changes forward values by no more than the tie gap. The auditor (check
 4) and the calibration harness accept the closest candidate.
@@ -44,15 +44,23 @@ That changes forward values by no more than the tie gap. The auditor (check
   on the revealed batch, so a worker can at most choose among honest
   outcomes. A skipped or fabricated step matches none of them (the round-88
   replay: 1e-2 to 5e-2 against every candidate).
-- **Exact equality is not a tie.** Positions whose values are bit-identical
-  come from identical inputs (flat image background). They are computed
-  identically everywhere and route the same gradient whichever wins.
-  Counting them would exceed the cap on every real image.
-- **The cap never abstains.** Beyond `MAX_TIE_WINDOWS` = 4 windows or
-  `MAX_TIE_BRANCHES` = 16 branches, the step is judged against the primary
-  execution alone, exactly as before. Otherwise a worker could train a
-  degenerate model whose windows are all near-ties and turn every audit into
-  an unslashable INCONCLUSIVE.
+- **Same point, not same value.** Positions with equal values in *every*
+  channel of the pool input are the same point of the computation (flat
+  image background). They are computed identically everywhere and route
+  the same gradient whichever wins, so they are not ties. Counting them
+  would exceed the cap on every real image. Equality in the pooled channel
+  alone is not enough, because distinct patches can round to the same value
+  on one host and apart on another, so such positions are replayed.
+- **Over the cap: abstain on what cannot be decided, and nothing else.**
+  Beyond `MAX_TIE_WINDOWS` = 4 windows or `MAX_TIE_BRANCHES` = 16 branches
+  the honest branch cannot be determined, so by invariant 5 the step cannot
+  FAIL on it. A max-pool winner only decides where the gradient flows into
+  the pool, so only parameters upstream of a tied pool depend on it (found
+  with autograd, `TieOverflowError.routed`). The auditor still compares
+  every other coordinate against ε: a mismatch there is a FAIL, and a match
+  abstains. A worker cannot turn audits into abstentions by training a
+  degenerate all-ties model without doing the step's work (for `mnist-cnn`
+  about 97% of the parameters sit downstream of both pools).
 - **Cost.** One extra step per branch on the rare steps that have a
   near-tie; none otherwise.
 
@@ -62,6 +70,8 @@ That changes forward values by no more than the tie gap. The auditor (check
   appeared in the 2,400 observations: the smallest ReLU margins were about
   5e-6, and a ReLU flip moves one unit's contribution, not a whole window's.
   It is left to calibration evidence rather than enumerated.
-- Two positions with different inputs that happen to round to the same value
-  on the auditor are treated as equal. That residual is the same as before
-  this change.
+- Two different points whose values coincide in every channel are treated
+  as the same point. That needs all channels to collide at once.
+- With gradient clipping active, a branch flip changes the global norm and so
+  slightly rescales branch-independent coordinates. That matters only over
+  the cap, which honest steps essentially never reach.

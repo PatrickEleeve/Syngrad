@@ -79,6 +79,7 @@ from .pott import (
     transcript_leaf,
     verify_merkle_path,
 )
+from .step_reexec import TieOverflowError
 
 __all__ = [
     "MAX_AUDIT_RECORDS_PER_ROUND",
@@ -746,6 +747,13 @@ class TranscriptAuditor:
                     batch=[opened["record"] for opened in batch],
                     hyper_params=hyper_params,
                 )
+            except TieOverflowError as overflow:
+                findings.append(
+                    tie_overflow_finding(
+                        overflow, entry["state_after"], epsilon=epsilon, step=step
+                    )
+                )
+                continue
             except Exception as exc:  # noqa: BLE001
                 findings.append(
                     AuditFinding(
@@ -1278,6 +1286,39 @@ def _trajectory_findings(
                 )
             )
     return findings
+
+
+def tie_overflow_finding(
+    overflow: Any, claimed: Sequence[float], *, epsilon: float, step: int
+) -> "AuditFinding":
+    """Verdict for a step with more near-tied max-pool branches than replayed.
+
+    The coordinates upstream of the tied pools cannot be decided, so they
+    abstain (invariant 5: undecidable is INCONCLUSIVE, never FAIL). Every
+    other coordinate is branch-independent and still decides: a fabricated
+    step fails there, so an all-ties model does not buy an abstention.
+    """
+    if len(overflow.primary) != len(claimed) or len(overflow.routed) != len(claimed):
+        return AuditFinding(FINDING_NOT_REEXECUTABLE, step=step)
+    branch_free = max(
+        (
+            abs(float(actual) - float(value))
+            for actual, value, routed in zip(
+                overflow.primary, claimed, overflow.routed, strict=True
+            )
+            if not routed
+        ),
+        default=0.0,
+    )
+    if not math.isfinite(branch_free):
+        return AuditFinding(FINDING_NOT_REEXECUTABLE, step=step)
+    if branch_free > epsilon:
+        return AuditFinding(
+            FINDING_STEP_MISMATCH,
+            step=step,
+            detail=f"branch-independent linf={branch_free:.3e}>eps={epsilon:.3e}",
+        )
+    return AuditFinding(FINDING_NOT_REEXECUTABLE, step=step, detail=str(overflow)[:120])
 
 
 def recompute_candidates(reexecutor: Any, **step: Any) -> list[Any]:

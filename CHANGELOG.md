@@ -23,9 +23,11 @@ Version tags use the `vX.Y.Z` format.
   winner on AVX-512 and AVX2 hosts. This made one honest step in the first
   fleet calibration deviate by 2.3e-4 against at most 1.8e-7 for the others,
   which blocked ε. The auditor and the calibration harness now accept the
-  closest genuine branch. Bit-identical positions are not ties, and past the
-  cap the step is judged on the primary execution alone, so no new
-  abstention path exists. Runtime fingerprints change; recalibrate.
+  closest genuine branch. Positions equal in every channel (flat background)
+  are not ties. Past the cap the coordinates upstream of the tied pools
+  abstain (invariant 5), while every branch-independent coordinate must
+  still match, so a fabricated step still FAILs. Runtime fingerprints
+  change; recalibrate.
 - The runtime fingerprint no longer hashes torch's host-detected
   `CPU capability usage` line, so one image fingerprints identically on
   Intel and AMD hosts.
