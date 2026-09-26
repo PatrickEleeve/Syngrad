@@ -17,11 +17,16 @@ from flchain_fl.pott_session import PottConfig, PottSession
 from flchain_fl.transcript_audit import (
     FINDING_BATCH_MISMATCH,
     FINDING_COMMITMENT_MISMATCH,
+    FINDING_CONTEXT_MISMATCH,
     FINDING_LEAF_PATH_INVALID,
+    FINDING_MALFORMED,
     FINDING_NO_DATASET_COMMITMENT,
     FINDING_NO_REVEAL,
     FINDING_NOT_REEXECUTABLE,
     FINDING_STEP_MISMATCH,
+    FINDING_TRAJECTORY_DISCONTINUITY,
+    FINDING_TRAJECTORY_ROOT_MISMATCH,
+    FINDING_TRAJECTORY_UNAVAILABLE,
     AuditVerdict,
     TranscriptAuditor,
     TranscriptAuditResult,
@@ -867,3 +872,144 @@ def test_a_reveal_inside_the_budget_is_not_flagged_for_size():
         task_id=1, worker="w", epoch=1, shard_index=0, reveal=reveal, steps=[0]
     )
     assert FINDING_REVEAL_TOO_LARGE not in [f.kind for f in result.findings]
+
+
+# --- trajectory continuity and reveal context (ADR 0042) -----------------
+
+
+def _splice(fixture, forged: int, audited: list[int]):
+    """A CONSISTENT splice: the worker builds its own tree around a step that
+    genuinely re-executes from a state the previous step never produced.
+
+    Every revealed leaf opens, every re-execution matches, and the skeleton
+    rebuilds the committed root; only the join between steps is wrong. This
+    is the counterexample reports/audit_campaign_v1 found against v1.
+    """
+    import copy
+
+    from flchain_fl.pott import merkle_path, merkle_root, state_hash, transcript_leaf
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    session = fixture["session"]
+    full = copy.deepcopy(
+        session.build_audit_reveal(EPOCH, list(range(fixture["meta"]["num_leaves"])))
+    )
+    scale = full["scale_log2"]
+    entry = full["steps"][forged]
+    entry["state_before"] = [entry["state_before"][0] + 0.25, *entry["state_before"][1:]]
+    entry["state_after"] = TorchStepReexecutor(_factory(fixture["torch"])).step(
+        state_before=entry["state_before"],
+        optimizer_before=entry["optimizer_before"],
+        batch=[opened["record"] for opened in entry["batch"]],
+        hyper_params=full["hyper_params"],
+    )
+    full["trajectory"][forged] = dict(
+        full["trajectory"][forged],
+        state_before=state_hash(entry["state_before"], scale_log2=scale).hex(),
+        state_after=state_hash(entry["state_after"], scale_log2=scale).hex(),
+    )
+    leaves = [
+        transcript_leaf(
+            index,
+            bytes.fromhex(item["state_before"]),
+            bytes.fromhex(item["optimizer_before"]),
+            bytes.fromhex(item["state_after"]),
+            item["grad_norm_quantized"],
+        )
+        for index, item in enumerate(full["trajectory"])
+    ]
+    root = merkle_root(leaves)
+    full["transcript_root"] = root.hex()
+    for item in full["steps"]:
+        item["leaf_path"] = [node.hex() for node in merkle_path(leaves, item["index"])]
+    full["steps"] = [item for item in full["steps"] if item["index"] in audited]
+    chain = fixture["chain"]
+    chain.commitment_meta = dict(chain.commitment_meta, transcript_root=root)
+    return full
+
+
+@pytest.mark.parametrize(
+    "audited",
+    [[0, 1, 2], [1, 2, 3], [0, 2, 3], [3]],
+    ids=["adjacent-before", "adjacent-after", "forged-step-unsampled", "far"],
+)
+def test_a_spliced_trajectory_fails_whichever_steps_are_sampled(
+    honest_round, audited
+):
+    reveal = _splice(honest_round, forged=1, audited=audited)
+    result = _audit(honest_round, reveal=reveal, steps=audited)
+    assert result.verdict is AuditVerdict.FAIL, result.findings
+    discontinuities = [
+        f for f in result.findings if f.kind == FINDING_TRAJECTORY_DISCONTINUITY
+    ]
+    # Both joins around the forged step are broken, and the auditor sees
+    # them without re-executing either neighbour.
+    assert {f.step for f in discontinuities} == {1, 2}
+    # The forged step itself re-executes cleanly — which is exactly why the
+    # re-execution check alone could not catch it.
+    assert not any(f.kind == FINDING_STEP_MISMATCH for f in result.findings)
+
+
+def test_a_v1_reveal_without_a_skeleton_is_never_a_pass(honest_round):
+    reveal = dict(honest_round["reveal"], version=1)
+    reveal.pop("trajectory")
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert [f.kind for f in result.findings] == [FINDING_TRAJECTORY_UNAVAILABLE]
+    # Every selected step still re-executed; only continuity is unknown.
+    assert result.steps_reexecuted == len(honest_round["steps"])
+
+
+def test_a_v1_reveal_still_fails_on_a_worker_fault(honest_round):
+    # Omitting the skeleton must not soften a fault the v1 checks can see.
+    reveal = dict(honest_round["reveal"], version=1)
+    reveal.pop("trajectory")
+    reveal["steps"] = reveal["steps"][:1]
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+
+
+def test_a_skeleton_that_does_not_rebuild_the_root_fails(honest_round):
+    reveal = honest_round["reveal"]
+    reveal["trajectory"][0]["grad_norm_quantized"] += 1
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert any(f.kind == FINDING_TRAJECTORY_ROOT_MISMATCH for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda t: t.pop(),
+        lambda t: t.append(dict(t[-1])),
+        lambda t: t[0].update(state_before="zz"),
+        lambda t: t[0].update(state_after="00"),
+        lambda t: t[0].update(grad_norm_quantized=True),
+        lambda t: t[0].update(grad_norm_quantized=-1),
+        lambda t: t[0].pop("optimizer_before"),
+    ],
+    ids=["short", "long", "bad-hex", "short-hash", "bool", "negative", "missing"],
+)
+def test_a_malformed_skeleton_is_a_worker_failure(honest_round, mutate):
+    reveal = honest_round["reveal"]
+    mutate(reveal["trajectory"])
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert any(f.kind == FINDING_MALFORMED for f in result.findings)
+
+
+@pytest.mark.parametrize("label", ["task_id", "epoch", "shard_index"])
+def test_a_reveal_labelled_for_another_round_fails(honest_round, label):
+    reveal = dict(honest_round["reveal"])
+    reveal[label] += 1
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_CONTEXT_MISMATCH]
+
+
+def test_a_v2_reveal_must_label_its_round(honest_round):
+    reveal = dict(honest_round["reveal"])
+    reveal.pop("epoch")
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_CONTEXT_MISMATCH]

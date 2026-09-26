@@ -66,9 +66,17 @@ __all__ = [
     "TranscriptRecorder",
     "TranscriptStateStore",
     "TrainingTranscript",
+    "AUDIT_REVEAL_VERSION",
+    "trajectory_skeleton",
 ]
 
 POTT_VERSION = 1
+#: Version of the transcript-opening JSON a worker publishes under audit.
+#: v2 adds the hash-only `trajectory` skeleton (every committed leaf's
+#: preimage) so the auditor can check parameter continuity across ALL `k`
+#: steps, not only the `m` it re-executes. The leaf format, `transcript_root`
+#: and every on-chain encoding are unchanged; see ADR 0042.
+AUDIT_REVEAL_VERSION = 2
 #: Fixed-point exponent for state hashing. Bound into `hyper_hash`, so it is
 #: part of the commitment rather than a local convention.
 DEFAULT_SCALE_LOG2 = 16
@@ -431,6 +439,48 @@ def derive_audit_steps(beacon: bytes, num_leaves: int, count: int) -> list[int]:
         if counter > 4 * num_leaves + 64:  # pathological guard
             break
     return sorted(picked)
+
+
+def trajectory_skeleton(transcript: "TrainingTranscript") -> list[dict[str, Any]]:
+    """The hash-only preimage of every committed leaf, in step order.
+
+    Each entry carries exactly the four fields `transcript_leaf` hashes (the
+    index is the list position). It reveals no state vector and no record;
+    the extra disclosure over a v1 reveal is the per-step clipped gradient
+    norm, which the committee could already bound from the audited steps.
+
+    Raises `LookupError` when the retained per-step hashes do not rebuild the
+    committed leaves: a worker must not publish a skeleton that disagrees
+    with its own root, because that reads as an admission, not an answer.
+    """
+    steps = transcript.steps
+    if len(steps) != len(transcript.leaves):
+        raise LookupError(
+            f"transcript retains {len(steps)} step hash records for "
+            f"{len(transcript.leaves)} leaves; the trajectory cannot be opened"
+        )
+    skeleton: list[dict[str, Any]] = []
+    for index, (step, leaf) in enumerate(zip(steps, transcript.leaves)):
+        entry = {
+            "state_before": str(step["state_before_hash"]),
+            "optimizer_before": str(step["optimizer_before_hash"]),
+            "state_after": str(step["state_after_hash"]),
+            "grad_norm_quantized": int(step["grad_norm_quantized"]),
+        }
+        rebuilt = transcript_leaf(
+            index,
+            bytes.fromhex(entry["state_before"]),
+            bytes.fromhex(entry["optimizer_before"]),
+            bytes.fromhex(entry["state_after"]),
+            entry["grad_norm_quantized"],
+        )
+        if int(step.get("index", index)) != index or rebuilt != leaf:
+            raise LookupError(
+                f"retained hashes for step {index} do not rebuild its "
+                "committed leaf; the trajectory cannot be opened"
+            )
+        skeleton.append(entry)
+    return skeleton
 
 
 @dataclass(slots=True)

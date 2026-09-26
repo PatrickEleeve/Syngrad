@@ -18,6 +18,16 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- PoTT audits now check trajectory continuity (ADR 0042). A worker's
+  transcript opening (reveal v2) carries the hash-only preimage of every
+  committed leaf. The auditor rebuilds `transcript_root` from it and requires
+  each step to start from the previous step's committed parameter state. This
+  closes the campaign's Merkle-splice counterexamples, which previously passed
+  even with adjacent steps audited, for every sampled step set. Mislabelled
+  reveals now fail once the chain binding matched. A pre-v2 reveal can no
+  longer PASS; it is INCONCLUSIVE. Leaf format, roots, runtime spec 39 and FL
+  protocol 6 are unchanged. Cross-epoch replay, final-state/update binding
+  and optimizer-state continuity remain open.
 - Runtime spec 39 reclassifies `gradient_norm_quantized` as untrusted
   worker telemetry. Its existing VSS proofs still bind and bound the chosen
   scalar, but FlPow no longer uses it for self-history rejection, cohort audit

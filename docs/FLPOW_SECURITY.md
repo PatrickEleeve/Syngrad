@@ -418,6 +418,18 @@ would cut it to `|θ|·k/C` at the cost of requiring bit-exact replay on the
 worker's own machine; not built, and the budget refusal is what keeps the
 gap visible rather than silent.
 
+**Continuity (reveal v2, ADR 0042).** The reveal also carries the
+hash-only preimage of all `k` leaves. The auditor rebuilds `transcript_root`
+from it and requires `H(θ)` to join at every step boundary and step 0 to start
+at `model_root`. Without this, a worker that builds its own Merkle tree could
+commit to individually valid steps that do not form one run (a *splice*), and
+pass every re-execution. The local campaign demonstrated this against the
+pre-v2 auditor, including an audit of steps `[0,1,2]`. A reveal without the
+skeleton is `INCONCLUSIVE`, never `PASS`. The reveal's round labels must match
+the audited scope. Still open: optimizer-state continuity, cross-epoch replay
+of a transcript (the round seed is not chain-recomputable), and binding the
+final state to the submitted update.
+
 **Verdict.** `TranscriptAuditor` runs checks 0–4 and returns a three-state
 `AuditVerdict`: `PASS` only when every selected step was re-executed within
 the chain audit policy ε; `FAIL` for explicit reveal/proof/batch/state

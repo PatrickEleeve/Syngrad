@@ -21,6 +21,20 @@ last — a fabrication usually dies before the expensive step):
 4. one optimizer step is re-executed from `θ_{i-1}` and
    `‖θ_i^recomputed − θ_i‖_∞ ≤ ε`.
 
+Two context checks bracket them (ADR 0042):
+
+* the reveal's own `task_id`/`epoch`/`shard_index` labels must name the
+  scope being audited — a reveal that describes another round is not an
+  answer to this one;
+* **trajectory continuity.** A v2 reveal carries the hash-only preimage of
+  every leaf. The auditor rebuilds `transcript_root` from it, anchors step 0
+  at `model_root`, and requires `H(θ_i)` of step `i` to equal `H(θ_i)` input
+  of step `i+1` for EVERY `i`. Without this a worker that builds its own
+  Merkle tree can commit to individually-valid steps that do not join — a
+  "splice" — and pass every re-execution, including one of adjacent steps.
+  A reveal without the skeleton can never PASS; it is INCONCLUSIVE because
+  pre-v2 workers still run the same FL protocol.
+
 **Why check 4 is tolerant and check 1 is not.** Floating-point reassociation
 makes bit-exact reproduction impossible across hardware, so the recomputation
 is compared with a tolerance. The *claimed* state is still pinned exactly by
@@ -48,11 +62,13 @@ from enum import Enum
 from typing import Any, Sequence
 
 from .pott import (
+    AUDIT_REVEAL_VERSION,
     DEFAULT_SCALE_LOG2,
     MAX_AUDIT_RECORDS_PER_ROUND,
     dataset_leaf,
     derive_batch_indices,
     hyper_hash,
+    merkle_root,
     state_hash,
     training_commitment,
     transcript_leaf,
@@ -87,6 +103,20 @@ FINDING_STEP_MISMATCH = "reexecution_mismatch"
 FINDING_MISSING_STEP = "missing_audited_step"
 FINDING_NOT_REEXECUTABLE = "not_reexecutable"
 FINDING_REVEAL_TOO_LARGE = "reveal_exceeds_privacy_budget"
+FINDING_CONTEXT_MISMATCH = "reveal_context_mismatch"
+FINDING_TRAJECTORY_ROOT_MISMATCH = "trajectory_root_mismatch"
+FINDING_TRAJECTORY_DISCONTINUITY = "trajectory_discontinuity"
+#: A pre-v2 reveal carries no skeleton, so continuity is undetermined. Never
+#: PASS, never worker FAIL on its own (see `_SOFT_FINDINGS`).
+FINDING_TRAJECTORY_UNAVAILABLE = "trajectory_unavailable"
+
+#: Findings that describe what the verifier could not determine rather than
+#: what the worker did. Alone they yield INCONCLUSIVE, never FAIL.
+_SOFT_FINDINGS = frozenset({FINDING_NOT_REEXECUTABLE, FINDING_TRAJECTORY_UNAVAILABLE})
+
+#: Reveal labels that must name the audited scope when present (v1 reveals
+#: already carried them; v2 requires them).
+_CONTEXT_LABELS = ("task_id", "epoch", "shard_index")
 
 
 def default_epsilon(scale_log2: int = DEFAULT_SCALE_LOG2) -> float:
@@ -414,6 +444,33 @@ class TranscriptAuditor:
             )
             return TranscriptAuditResult(False, 0, findings)
 
+        # --- context: the reveal must describe THIS audit's round ---------
+        # Deliberately AFTER the chain binding resolved and matched: a
+        # verifier that scoped its query wrongly never gets this far (it
+        # abstains above), so a mismatch here is the worker describing the
+        # committed transcript as some other round's.
+        context_error = _context_mismatch(
+            payload,
+            {"task_id": task_id, "epoch": epoch, "shard_index": shard_index},
+        )
+        if context_error is not None:
+            findings.append(
+                AuditFinding(FINDING_CONTEXT_MISMATCH, detail=context_error)
+            )
+            return TranscriptAuditResult(False, 0, findings)
+
+        # --- continuity: every step starts where the previous one ended ---
+        # Findings accumulate rather than return, so the per-step checks
+        # below still report WHICH audited steps were also wrong.
+        findings.extend(
+            _trajectory_findings(
+                payload.get("trajectory"),
+                num_leaves=chain_num_leaves,
+                model_root=model_root,
+                transcript_root=transcript_root,
+            )
+        )
+
         batch_size = int(hyper_params.get("batch_size", 0))
         checked = 0
         reexecuted = 0
@@ -606,7 +663,7 @@ class TranscriptAuditor:
 
         expected_checked = len(expected_steps)
         hard_findings = [
-            finding for finding in findings if finding.kind != FINDING_NOT_REEXECUTABLE
+            finding for finding in findings if finding.kind not in _SOFT_FINDINGS
         ]
         if hard_findings:
             verdict = AuditVerdict.FAIL
@@ -756,6 +813,95 @@ class TranscriptAuditor:
             return reader(task_id, worker, epoch, shard_index)
         except Exception:  # noqa: BLE001
             return None
+
+
+def _context_mismatch(payload: dict[str, Any], scope: dict[str, int]) -> str | None:
+    """Describe how the reveal's self-labels disagree with the audit scope.
+
+    A v1 reveal may omit a label; from v2 on every label is required. The
+    labels are the worker's own description of the round, so a mismatch is
+    attributable to the worker, not to the verifier.
+    """
+    try:
+        version = int(payload.get("version", 1))
+    except (TypeError, ValueError):
+        return "version"
+    for key in _CONTEXT_LABELS:
+        if key not in payload:
+            if version >= AUDIT_REVEAL_VERSION:
+                return f"{key} missing"
+            continue
+        value = payload[key]
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f"{key} is not an integer"
+        if value != int(scope[key]):
+            return f"{key}={value} but audit scope is {int(scope[key])}"
+    return None
+
+
+def _trajectory_findings(
+    trajectory: Any,
+    *,
+    num_leaves: int,
+    model_root: bytes,
+    transcript_root: bytes,
+) -> list[AuditFinding]:
+    """Check the v2 hash-only skeleton against the committed root.
+
+    Exact hash comparisons only: every quantity here is a digest the worker
+    itself committed, so there is no floating-point tolerance to extend.
+    """
+    if trajectory is None:
+        return [
+            AuditFinding(
+                FINDING_TRAJECTORY_UNAVAILABLE,
+                detail="reveal carries no trajectory skeleton; continuity unchecked",
+            )
+        ]
+    if not isinstance(trajectory, list) or len(trajectory) != num_leaves:
+        return [
+            AuditFinding(
+                FINDING_MALFORMED,
+                detail=f"trajectory must list all {num_leaves} committed steps",
+            )
+        ]
+    parsed: list[tuple[bytes, bytes, bytes, int]] = []
+    try:
+        for entry in trajectory:
+            grad_norm = entry["grad_norm_quantized"]
+            if isinstance(grad_norm, bool) or not isinstance(grad_norm, int):
+                raise TypeError("grad_norm_quantized must be an integer")
+            hashes = tuple(
+                bytes.fromhex(entry[key])
+                for key in ("state_before", "optimizer_before", "state_after")
+            )
+            if any(len(digest) != 32 for digest in hashes):
+                raise ValueError("trajectory hashes must be 32 bytes")
+            parsed.append((*hashes, grad_norm))
+        leaves = [
+            transcript_leaf(index, before, optimizer, after, grad_norm)
+            for index, (before, optimizer, after, grad_norm) in enumerate(parsed)
+        ]
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
+        return [
+            AuditFinding(FINDING_MALFORMED, detail=f"trajectory: {str(exc)[:100]}")
+        ]
+    if merkle_root(leaves) != transcript_root:
+        return [AuditFinding(FINDING_TRAJECTORY_ROOT_MISMATCH)]
+
+    findings: list[AuditFinding] = []
+    if parsed and parsed[0][0] != model_root:
+        findings.append(AuditFinding(FINDING_MODEL_ROOT_MISMATCH, step=0))
+    for index in range(1, len(parsed)):
+        if parsed[index][0] != parsed[index - 1][2]:
+            findings.append(
+                AuditFinding(
+                    FINDING_TRAJECTORY_DISCONTINUITY,
+                    step=index,
+                    detail="state_before differs from the previous state_after",
+                )
+            )
+    return findings
 
 
 def _max_abs_difference(left: Sequence[float], right: Sequence[float]) -> float:

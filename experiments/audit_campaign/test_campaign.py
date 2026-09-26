@@ -156,37 +156,53 @@ def test_splice_is_really_discontinuous_and_has_valid_merkle_paths(
         )
 
 
+# The measured v1 campaign ran against the locked `aeb4faa` baseline, where
+# the next two contracts were strict expected failures. ADR 0042 (reveal v2)
+# closes them at the auditor API; that is a code-level regression only, not
+# the dev-chain/admission closure docs/research/audit_binding_followup.md asks
+# for, and it does not re-grade the archived L0 results.
+@pytest.mark.parametrize("audited", [[0, 1, 2], [0, 2, 3]], ids=["adjacent", "gap"])
 @pytest.mark.parametrize("optimizer", [False, True])
-@pytest.mark.xfail(
-    strict=True,
-    reason="P0 baseline lacks auditor-side trajectory continuity; local evidence only",
-)
-def test_security_contract_rejects_spliced_trajectory(config, trained, optimizer):
+def test_security_contract_rejects_spliced_trajectory(
+    config, trained, optimizer, audited
+):
     _, session, recorder, chain, fingerprint = trained
     f.splice(config, session, recorder, chain, 500, optimizer=optimizer)
+    result = f.audit(
+        config,
+        chain,
+        session.build_audit_reveal(500, audited),
+        audited,
+        fingerprint,
+    )
+    assert result.verdict.value == "fail"
+    assert "trajectory_discontinuity" in [finding.kind for finding in result.findings]
+
+
+@pytest.mark.parametrize(
+    "case", ["wrong_task_label", "wrong_epoch_label", "wrong_shard_label"]
+)
+def test_security_contract_rejects_mislabelled_reveal(config, trained, case):
+    _, session, _, chain, fingerprint = trained
     result = f.audit(
         config,
         chain,
         session.build_audit_reveal(500, [0, 1, 2]),
         [0, 1, 2],
         fingerprint,
+        case,
     )
     assert result.verdict.value == "fail"
+    assert [finding.kind for finding in result.findings] == ["reveal_context_mismatch"]
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "wrong_task_label",
-        "wrong_epoch_label",
-        "wrong_shard_label",
-        "replay_new_epoch",
-        "final_update_mismatch",
-    ],
-)
+@pytest.mark.parametrize("case", ["replay_new_epoch", "final_update_mismatch"])
 @pytest.mark.xfail(
     strict=True,
-    reason="auditor API binding gap; production transport/admission not tested",
+    reason=(
+        "open: the round seed and the final state are not yet bound to "
+        "chain-known epoch/update values; needs a protocol change"
+    ),
 )
 def test_security_contract_rejects_inconsistent_context(config, trained, case):
     _, session, _, chain, fingerprint = trained

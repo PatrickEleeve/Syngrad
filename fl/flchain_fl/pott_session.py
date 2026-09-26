@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 from .pott import (
+    AUDIT_REVEAL_VERSION,
     DEFAULT_SCALE_LOG2,
     MAX_AUDIT_RECORDS_PER_ROUND,
     RoundStateStore,
@@ -40,6 +41,7 @@ from .pott import (
     hyper_hash,
     merkle_path,
     state_hash,
+    trajectory_skeleton,
 )
 
 __all__ = ["PottSession", "PottConfig", "pott_enabled"]
@@ -384,6 +386,11 @@ class PottSession:
                 "AuditedStepsPerRound or the training batch size"
             )
 
+        # Built before any record is touched: a transcript whose retained
+        # hashes cannot rebuild its own leaves is unanswerable, and must not
+        # half-publish batch records on the way to finding that out.
+        trajectory = trajectory_skeleton(transcript)
+
         revealed: list[dict[str, Any]] = []
         for step in steps:
             step = int(step)
@@ -420,7 +427,7 @@ class PottSession:
             )
 
         return {
-            "version": 1,
+            "version": AUDIT_REVEAL_VERSION,
             "task_id": self._config.task_id,
             "epoch": int(epoch),
             "shard_index": self._config.shard_index,
@@ -439,6 +446,11 @@ class PottSession:
             "batch_size": batch_size,
             "n_records": len(self._records),
             "steps": revealed,
+            # Hash-only preimage of EVERY leaf (v2). The auditor rebuilds
+            # `transcript_root` from it and checks that each step starts
+            # where the previous one ended, which the m re-executed steps
+            # alone cannot establish (ADR 0042).
+            "trajectory": trajectory,
         }
 
     def _remember_epoch(self, epoch: int) -> None:

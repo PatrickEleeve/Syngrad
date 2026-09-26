@@ -89,6 +89,26 @@ should regenerate rather than copying those values into another manifest.
   verify legacy cohort state is empty, and restart the whole fleet, or reset a
   testnet if that cannot be established. See ADR 0041.
 
+- **Off-chain PoTT transcript opening v2** (no runtime or protocol bump;
+  spec stays **39**, `FL_PROTOCOL_VERSION` stays **6**). The JSON a worker
+  places under the reveal envelope's `transcript` key now has `version: 2`
+  and a `trajectory` list: for each of the `num_leaves` committed steps, the
+  hex `state_before`/`optimizer_before`/`state_after` digests and the integer
+  `grad_norm_quantized` that `transcript_leaf` hashes. The leaf bytes,
+  `transcript_root`, `training_commitment`, V5 envelope schema and
+  signature/digest domains are unchanged, so exact signed envelope bytes differ
+  only because the payload content differs. `TranscriptAuditor` rebuilds the
+  root from the skeleton and requires parameter-hash continuity across every
+  step (`trajectory_root_mismatch` / `trajectory_discontinuity` / malformed →
+  FAIL), and requires the reveal's `task_id`/`epoch`/`shard_index` labels to
+  match the audited scope once the chain binding matched
+  (`reveal_context_mismatch` → FAIL). A v1 opening without a skeleton is
+  `trajectory_unavailable` → INCONCLUSIVE (the committee abstains; never
+  PASS). Rollout: upgrade verifiers and workers together. Old workers keep
+  being audited but cannot earn PASS until they upgrade, and old verifiers
+  ignore the extra field. No storage migration or reset. A later protocol bump
+  should make the skeleton mandatory. See ADR 0042.
+
 - Runtime `spec_version`: **38** (`chain/runtime/src/lib.rs`, historical
   boundary).
   `FL_PROTOCOL_VERSION` remains **6**. `TaskAssignments` now contains exactly

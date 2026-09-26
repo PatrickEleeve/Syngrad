@@ -205,12 +205,21 @@ def splice(config, session, recorder, chain, round_id, *, optimizer=False):
     session._states._steps = states
     session._states.flush(chain.task_id, round_id, chain.shard_index)
     leaves = recorder.transcript.leaves
+    hashes = {
+        key: state_hash(entry[key], scale_log2=config["scale_log2"])
+        for key in ("state_before", "optimizer_before", "state_after")
+    }
     leaves[index] = transcript_leaf(
         index,
-        state_hash(entry["state_before"], scale_log2=config["scale_log2"]),
-        state_hash(entry["optimizer_before"], scale_log2=config["scale_log2"]),
-        state_hash(entry["state_after"], scale_log2=config["scale_log2"]),
+        hashes["state_before"],
+        hashes["optimizer_before"],
+        hashes["state_after"],
         recorder.transcript.steps[index]["grad_norm_quantized"],
+    )
+    # A self-consistent forger also rewrites its retained per-step hashes, so
+    # a v2 reveal's trajectory skeleton rebuilds the forged root (ADR 0042).
+    recorder.transcript.steps[index].update(
+        {f"{key}_hash": digest.hex() for key, digest in hashes.items()}
     )
     session._store.put(recorder.transcript)
     chain.metadata = dict(chain.metadata, transcript_root=merkle_root(leaves))
