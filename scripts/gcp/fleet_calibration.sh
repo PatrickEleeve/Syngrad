@@ -446,18 +446,40 @@ cmd_up() {
   done
 }
 
+# Run two remote phases, one per host, at the same time. The hosts are
+# independent until the transfer, so running them one after the other only
+# doubles the wall time (validation emit is ~11 h per host). Each phase is
+# detached and polled on its own; both must succeed. DRY_RUN stays sequential
+# so the printed plan is deterministic.
+on_both_hosts() {
+  local first="$1" second="$2"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    eval "$first"
+    eval "$second"
+    return
+  fi
+  local a b status=0
+  ( eval "$first" ) & a=$!
+  ( eval "$second" ) & b=$!
+  wait "$a" || status=1
+  wait "$b" || status=1
+  (( status == 0 )) || die "a per-host phase failed; rerun it (completed shards are skipped)"
+}
+
 cmd_calibrate() {
   require_project
   check_digest
   # Direction A→B, then B→A. Same round range in each: the two directions are
   # distinct (emit, audit) environment strata.
-  remote_emit "$VM_A" host-a calibration "$CAL_ROUNDS" 0 "$CAL_SHARDS" calibration-a
-  remote_emit "$VM_B" host-b calibration "$CAL_ROUNDS" 0 "$CAL_SHARDS" calibration-b
+  on_both_hosts \
+    'remote_emit "$VM_A" host-a calibration "$CAL_ROUNDS" 0 "$CAL_SHARDS" calibration-a' \
+    'remote_emit "$VM_B" host-b calibration "$CAL_ROUNDS" 0 "$CAL_SHARDS" calibration-b'
   ensure_bucket
   transfer "$VM_A" "$VM_B" private/calibration-a
   transfer "$VM_B" "$VM_A" private/calibration-b
-  remote_audit "$VM_B" host-b calibration-a calibration
-  remote_audit "$VM_A" host-a calibration-b calibration
+  on_both_hosts \
+    'remote_audit "$VM_B" host-b calibration-a calibration' \
+    'remote_audit "$VM_A" host-a calibration-b calibration'
   relay "$VM_A" "$VM_B" reports/calibration
 }
 
@@ -481,14 +503,16 @@ cmd_validate() {
   check_digest
   local vrounds
   vrounds="$(validation_rounds)"
-  remote_emit "$VM_A" host-a validation "$vrounds" "$VALIDATION_OFFSET" "$VALIDATION_SHARDS" validation-a
-  remote_emit "$VM_B" host-b validation "$vrounds" "$VALIDATION_OFFSET" "$VALIDATION_SHARDS" validation-b
+  on_both_hosts \
+    'remote_emit "$VM_A" host-a validation "$vrounds" "$VALIDATION_OFFSET" "$VALIDATION_SHARDS" validation-a' \
+    'remote_emit "$VM_B" host-b validation "$vrounds" "$VALIDATION_OFFSET" "$VALIDATION_SHARDS" validation-b'
   ensure_bucket
   transfer "$VM_A" "$VM_B" private/validation-a
   transfer "$VM_B" "$VM_A" private/validation-b
   local bind="--candidate $REMOTE_DIR/epsilon-candidate.json --confidence $CONFIDENCE --max-fp $MAX_FP"
-  remote_audit "$VM_B" host-b validation-a validation $bind
-  remote_audit "$VM_A" host-a validation-b validation $bind
+  on_both_hosts \
+    'remote_audit "$VM_B" host-b validation-a validation $bind' \
+    'remote_audit "$VM_A" host-a validation-b validation $bind'
   relay "$VM_A" "$VM_B" reports/validation
 }
 
