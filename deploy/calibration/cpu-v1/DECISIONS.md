@@ -362,6 +362,31 @@ uncharacterised — it may be worse.
    relative to this corpus. The honest form is a fresh pre-committed ceiling
    and a fresh validation corpus, recorded as such.
 
+### Resolution (`c9d132b`, ADR 0048) — none of the four options was needed
+
+The round 88 / step 19 outlier was traced to a **near-tied max-pool window**
+in the second pooling layer: the two largest values in one window differed by
+only 1.3e-8, and the Intel (AVX512) and AMD (AVX2) hosts picked different
+winners, so the gradient flowed through different paths. That is an honest
+branch point, not numerical drift that ε should absorb.
+
+`c9d132b` (PR #92, ADR 0048) makes audit re-execution replay **every** winner
+of such a near-tied window and take the closest honest result. The fix lives
+entirely on the audit side (`step_reexec.py`, `transcript_audit.py`,
+`calibrate_audit_epsilon.py`); training (`model_zoo`, `trainer`,
+`data_loader`, `pott`) is untouched.
+
+The §1 ceiling of `0.0005` is kept unchanged. The weakest genuine single-step
+update is still 3.43e-3, and a skipped step differs from *every* honest replay
+branch by roughly a full step update, so taking the closest branch cannot pull
+a skipped step inside the tolerance.
+
+**The 40 reports and blocked candidate from `e6d6919` above are void.**
+`step_reexec.py` and `transcript_audit.py` are in `RUNTIME_SOURCE_FILES`, so
+`c9d132b` moves the runtime fingerprint and that corpus cannot be reused. They
+remain in git history as the record of how the outlier was found; the
+campaign was rerun from `up` on `c9d132b` (§7).
+
 ### Teardown
 
 `fetch` saved the public artifacts (40 reports + the blocked
@@ -470,3 +495,21 @@ Other changed files in fingerprint scope: none beyond `chain_client.py`. The
 remaining 24 files are chain-side Rust (`fl-pow` verification, runtime,
 weights), docs/ADR, protocol manifest, tests, and the calibration script
 itself.
+
+---
+
+## 7. Rerun on `c9d132b`
+
+`FLCHAIN_REF=c9d132b3d3ec49aed396d7c2f62966141dab02a1`. n2 + n2d kept,
+`EPSILON_CEILING=0.0005` kept. Rerun from `up`.
+
+- VM A came up in `us-central1-a`. VM B's `n2d-standard-4` hit
+  `ZONE_RESOURCE_POOL_EXHAUSTED` in `us-central1-b` (a GCE stockout), so VM B
+  was created in **`us-central1-c`** with the identical flags `cmd_up` uses,
+  and `GCP_ZONE_B=us-central1-c` is set for every later phase (see
+  `campaign.env`). Zone choice does not affect the evidence: the hosts remain
+  in different zones, hence distinct physical hosts, and the machine families
+  and strata are unchanged.
+- The voided `e6d6919` reports and candidate were removed from this directory
+  before the rerun so they cannot mix with the new corpus; they stay in git
+  history.
