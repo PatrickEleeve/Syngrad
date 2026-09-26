@@ -1,0 +1,154 @@
+"""Near-tied max-pool windows: replay every honest branch, accept none else.
+
+Hosts with different SIMD kernels (AVX-512 vs AVX2) sum a convolution in a
+different order, so a max-pool window whose top two inputs are within a few
+float32 ulps can pick a different winner on each host. The gradient then
+flows to a different position and the step moves the parameters by a
+learning-rate-sized amount. The first fleet calibration hit exactly this
+(round 88, step 19: gap 1.3e-8, deviation 2.35e-4 against <= 1.8e-7 for
+every other step).
+"""
+
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from flchain_fl.step_reexec import (  # noqa: E402
+    MAX_TIE_WINDOWS,
+    TorchStepReexecutor,
+)
+from flchain_fl.trainer import LocalTrainer  # noqa: E402
+from flchain_fl.transcript_audit import recompute_candidates  # noqa: E402
+
+
+class _PoolNet(torch.nn.Module):
+    """1x1 conv over two channels, then 2x2 max-pool, then a linear head."""
+
+    def __init__(self, windows: int = 1) -> None:
+        super().__init__()
+        self.conv = torch.nn.Conv2d(2, 1, kernel_size=1, bias=False)
+        self.pool = torch.nn.MaxPool2d(2)
+        self.head = torch.nn.Linear(windows, 1, bias=False)
+        with torch.no_grad():
+            self.conv.weight.fill_(1.0)
+            self.head.weight.fill_(1.0)
+
+    def forward(self, input, target=None):  # noqa: A002 - matches record keys
+        return self.head(self.pool(self.conv(input)).flatten(1))
+
+
+def _factory(windows: int = 1):
+    def build():
+        model = _PoolNet(windows)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+        def loss_fn(output, batch):
+            return ((output.squeeze(1) - batch["target"]) ** 2).mean()
+
+        return model, optimizer, loss_fn
+
+    return build
+
+
+def _tied_image(windows: int = 1):
+    # Each window: position (0,0) is 0.5 + 0.25 = 0.75 and position (0,1) is
+    # 0.25 + (0.5 - 2^-23) -- one float32 ulp below: a near-tie between
+    # positions whose channel inputs differ, so the conv-weight gradient
+    # depends on which one a host rounds into the lead.
+    image = torch.zeros(2, 2, 2 * windows)
+    for w in range(windows):
+        image[0, 0, 2 * w], image[1, 0, 2 * w] = 0.5, 0.25
+        image[0, 0, 2 * w + 1], image[1, 0, 2 * w + 1] = 0.25, 0.5 - 2.0**-23
+    return image
+
+
+def _step(windows: int = 1, image=None):
+    model, _optimizer, _loss = _factory(windows)()
+    return {
+        "state_before": LocalTrainer.flatten_parameters(model),
+        "optimizer_before": [],
+        "batch": [{"input": _tied_image(windows) if image is None else image, "target": 0.0}],
+        "hyper_params": {},
+    }
+
+
+def _linf(a, b):
+    return max(abs(float(x) - float(y)) for x, y in zip(a, b, strict=True))
+
+
+def test_a_near_tie_yields_both_honest_branches():
+    replay = TorchStepReexecutor(_factory())
+    candidates = replay.step_candidates(**_step())
+    # The pool's own pick, then each tied position forced to win.
+    assert len(candidates) == 3
+    # The primary candidate is exactly what step() returns.
+    assert candidates[0] == replay.step(**_step())
+    # The branches differ by a learning-rate-sized amount, far above noise:
+    # without enumeration an honest host that broke the tie the other way
+    # would be judged against the wrong branch.
+    assert _linf(candidates[1], candidates[2]) > 1e-2
+    # Forcing a winner nudges forward values by at most the tie gap, so the
+    # pool's own pick agrees with one forced branch to float noise.
+    assert min(_linf(candidates[0], c) for c in candidates[1:]) < 1e-6
+
+
+def test_the_other_hosts_honest_result_matches_a_candidate():
+    replay = TorchStepReexecutor(_factory())
+    candidates = replay.step_candidates(**_step())
+    primary = candidates[0]
+    # The host that broke the tie the other way committed the other branch.
+    (other_host,) = [c for c in candidates[1:] if _linf(c, primary) > 1e-2]
+    assert min(_linf(candidate, other_host) for candidate in candidates) == 0.0
+
+
+def test_a_skipped_step_still_matches_no_candidate():
+    step = _step()
+    candidates = TorchStepReexecutor(_factory()).step_candidates(**step)
+    # A worker that skipped the step claims state_after == state_before.
+    assert min(_linf(c, step["state_before"]) for c in candidates) > 1e-2
+
+
+def test_without_a_tie_there_is_exactly_one_candidate():
+    image = _tied_image()
+    image[0, 0, 0] = 0.9  # position (0,0) now wins by 0.4
+    replay = TorchStepReexecutor(_factory())
+    candidates = replay.step_candidates(**_step(image=image))
+    assert candidates == [replay.step(**_step(image=image))]
+
+
+def test_beyond_the_cap_only_the_primary_execution_counts():
+    # A degenerate model whose windows are all near-ties must not buy an
+    # abstention: past the cap the step is judged exactly as without replay.
+    windows = MAX_TIE_WINDOWS + 1
+    replay = TorchStepReexecutor(_factory(windows))
+    assert replay.step_candidates(**_step(windows)) == [replay.step(**_step(windows))]
+
+
+def test_exactly_equal_positions_are_not_ties():
+    # Flat regions (MNIST background) give bit-identical window values from
+    # identical inputs: host-independent, and the same gradient whichever
+    # position wins. Counting them would blow the cap on every real image.
+    image = torch.zeros(2, 2, 2)
+    image[0].fill_(0.5)
+    replay = TorchStepReexecutor(_factory())
+    assert len(replay.step_candidates(**_step(image=image))) == 1
+
+
+def test_up_to_the_cap_every_branch_combination_is_replayed():
+    replay = TorchStepReexecutor(_factory(2))
+    assert len(replay.step_candidates(**_step(2))) == 1 + 4
+
+
+def test_backends_without_enumeration_fall_back_to_one_step():
+    class Plain:
+        def step(self, **_kwargs):
+            return [1.0, 2.0]
+
+    class Broken:
+        def step(self, **_kwargs):
+            return None
+
+    assert recompute_candidates(Plain(), state_before=[]) == [[1.0, 2.0]]
+    assert recompute_candidates(Broken(), state_before=[]) == []

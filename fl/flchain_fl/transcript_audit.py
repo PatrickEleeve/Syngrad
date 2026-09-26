@@ -739,7 +739,8 @@ class TranscriptAuditor:
             if self._reexecutor is None:
                 continue
             try:
-                recomputed = self._reexecutor.step(
+                candidates = recompute_candidates(
+                    self._reexecutor,
                     state_before=entry["state_before"],
                     optimizer_before=entry["optimizer_before"],
                     batch=[opened["record"] for opened in batch],
@@ -752,10 +753,16 @@ class TranscriptAuditor:
                     )
                 )
                 continue
-            if recomputed is None:
+            if not candidates:
                 findings.append(AuditFinding(FINDING_NOT_REEXECUTABLE, step=step))
                 continue
-            deviation = _max_abs_difference(recomputed, entry["state_after"])
+            # Every candidate is a genuine execution of this step (the primary
+            # one, plus one per winner assignment of near-tied max-pool
+            # windows); an honest worker's state matches one of them.
+            deviation = min(
+                _max_abs_difference(candidate, entry["state_after"])
+                for candidate in candidates
+            )
             if not math.isfinite(deviation):
                 # A verifier-side NaN/Inf or incompatible model length cannot
                 # prove worker misconduct. It also can never satisfy PASS:
@@ -1271,6 +1278,16 @@ def _trajectory_findings(
                 )
             )
     return findings
+
+
+def recompute_candidates(reexecutor: Any, **step: Any) -> list[Any]:
+    """Every honest result of one step: `step_candidates` when the backend
+    enumerates near-tie branches, else its single `step` result."""
+    enumerate_candidates = getattr(reexecutor, "step_candidates", None)
+    if callable(enumerate_candidates):
+        return list(enumerate_candidates(**step))
+    recomputed = reexecutor.step(**step)
+    return [] if recomputed is None else [recomputed]
 
 
 def _max_abs_difference(left: Sequence[float], right: Sequence[float]) -> float:
