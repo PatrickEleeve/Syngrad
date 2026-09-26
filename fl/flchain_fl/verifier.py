@@ -191,6 +191,8 @@ class RoundVerifier:
         self._loss_evaluator = loss_evaluator
         # (round_id, attempt) already voted on — idempotent across passes.
         self._voted: set[tuple[int, int]] = set()
+        #: Round attempts whose committee loss report the chain accepted.
+        self._loss_reported: set[tuple[int, int]] = set()
 
     def _check_da(
         self, round_id: int, attempt: int, proposal: dict[str, Any]
@@ -676,13 +678,24 @@ class RoundVerifier:
         once per round attempt; abstentions submit nothing). When the
         loss-delta evaluation yields a value (checkpoint loss evaluation
         enabled and a v2 DA checkpoint is fetchable), an approving verifier
-        also submits a ``report_round_loss`` alongside its vote."""
+        also submits a ``report_round_loss`` — before its vote, while the
+        round is still inside the chain's report window."""
         verdict = self.check_round()
         if verdict is None or verdict.approve is None:
             return verdict
         key = (verdict.round_id, verdict.attempt)
         if key in self._voted:
             return verdict
+        # Report the loss BEFORE voting. The chain accepts a report only
+        # while the round is live-Attesting or its outcome is still
+        # Finalized, and this vote may itself complete quorum and finalize
+        # the round — after which the permissionless operator settles it on
+        # its next pass and the window closes. Evaluating after the vote
+        # therefore raced settlement: under load the DA fetch + model eval
+        # lost, the report was silently refused and never retried, and the
+        # round settled with no committee loss (nightly shard-ranges smoke,
+        # 2026-09-22). Pre-vote, the round is provably still Attesting.
+        retry_report = verdict.approve and self._report_round_loss(key)
         try:
             vote_result = self._chain.attest_round(
                 self._task_id, verdict.proposal_hash, verdict.approve
@@ -707,28 +720,60 @@ class RoundVerifier:
         # left to an event indexer rather than inferred from racy post-state.
         if not verdict.approve and vote_result == "challenged":
             self._ops_report.increment("round_challenges")
-        if verdict.approve:
-            evaluation = self.evaluate_loss_delta(expect=key)
-            if evaluation is not None and hasattr(self._chain, "report_round_loss"):
-                loss_delta_milli, validation_set_hash = evaluation
-                try:
-                    self._chain.report_round_loss(
-                        self._task_id,
-                        verdict.round_id,
-                        int(loss_delta_milli),
-                        validation_set_hash,
-                    )
-                except Exception:
-                    # Deterministic rejections (duplicate report, window
-                    # closed after a race) are expected and non-fatal.
-                    pass
-                else:
-                    self._ops_report.increment("loss_reports_submitted")
+        if retry_report:
+            # Fallback only: the pre-vote submission itself failed.
+            self._report_round_loss(key)
         self._voted.add(key)
         # Bounded memory across long runs.
         if len(self._voted) > 1024:
             self._voted = set(sorted(self._voted)[-512:])
+        if len(self._loss_reported) > 1024:
+            self._loss_reported = set(sorted(self._loss_reported)[-512:])
         return verdict
+
+    def _report_round_loss(self, key: tuple[int, int]) -> bool:
+        """Best-effort committee loss report for one round attempt.
+
+        Never raises: the report must not block the vote path. Returns
+        ``True`` only when the SUBMISSION failed, i.e. a retry could still
+        help; an absent evaluation (no evaluator, v1 checkpoint, DA failure)
+        or an accepted/duplicate report returns ``False``."""
+        if key in self._loss_reported or not hasattr(
+            self._chain, "report_round_loss"
+        ):
+            return False
+        evaluation = self.evaluate_loss_delta(expect=key)
+        if evaluation is None:
+            return False
+        loss_delta_milli, validation_set_hash = evaluation
+        try:
+            self._chain.report_round_loss(
+                self._task_id,
+                key[0],
+                int(loss_delta_milli),
+                validation_set_hash,
+            )
+        except Exception as exc:  # noqa: BLE001 - never block the vote path
+            message = str(exc).lower()
+            if "duplicatelossreport" in message:
+                self._loss_reported.add(key)  # already on chain (restart)
+                return False
+            print(
+                json.dumps(
+                    {
+                        "event": "verifier_loss_report_error",
+                        "task_id": self._task_id,
+                        "round_id": key[0],
+                        "attempt": key[1],
+                        "error": str(exc)[:200],
+                    }
+                ),
+                flush=True,
+            )
+            return True
+        self._loss_reported.add(key)
+        self._ops_report.increment("loss_reports_submitted")
+        return False
 
 
 def _as_bytes32(value: Any) -> bytes:
