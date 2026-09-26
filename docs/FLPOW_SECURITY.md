@@ -418,6 +418,29 @@ would cut it to `|θ|·k/C` at the cost of requiring bit-exact replay on the
 worker's own machine; not built, and the budget refusal is what keeps the
 gap visible rather than silent.
 
+**Continuity (reveal v2, ADR 0042).** The reveal also carries the
+hash-only preimage of all `k` leaves. The auditor rebuilds `transcript_root`
+from it and requires `H(θ)` to join at every step boundary and step 0 to start
+at `model_root`. Without this, a worker that builds its own Merkle tree could
+commit to individually valid steps that do not form one run (a *splice*), and
+pass every re-execution. The local campaign demonstrated this against the
+pre-v2 auditor, including an audit of steps `[0,1,2]`. A reveal without the
+skeleton is `INCONCLUSIVE`, never `PASS`. The reveal's round labels must match
+the audited scope. The reveal also opens the seed's beacon (ADR 0043). The
+auditor recomputes the seed for the audited task/epoch/shard, and requires the
+beacon to equal the DP envelope's validated chain beacon, so an old round
+cannot be replayed into a new epoch. PoTT v2 (ADR 0045) makes state hashes
+coordinate-openable. The reveal opens 16 beacon-selected coordinates of the
+committed update and of the start/final states, and the auditor requires
+`update ≈ clip · (θ_k − θ_0)` there, so the submitted update must be this
+trajectory's result. For v2 transcripts every one of these openings is
+mandatory (a missing one is FAIL), and the chain-pinned profile makes a v1
+transcript off-profile. The round's start state must also be the
+chain-canonical global model (ADR 0046). Workers rebuild it from
+`FinalizedEpochRounds` and the DA hash chain rather than trusting the
+aggregator, and the auditor compares the opened `θ_0` coordinates with it.
+Still open: optimizer-state continuity.
+
 **Verdict.** `TranscriptAuditor` runs checks 0–4 and returns a three-state
 `AuditVerdict`: `PASS` only when every selected step was re-executed within
 the chain audit policy ε; `FAIL` for explicit reveal/proof/batch/state

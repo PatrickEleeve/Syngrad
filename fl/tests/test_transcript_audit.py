@@ -17,11 +17,23 @@ from flchain_fl.pott_session import PottConfig, PottSession
 from flchain_fl.transcript_audit import (
     FINDING_BATCH_MISMATCH,
     FINDING_COMMITMENT_MISMATCH,
+    FINDING_CONTEXT_MISMATCH,
+    FINDING_EXECUTION_PROFILE_MISMATCH,
+    FINDING_GLOBAL_MODEL_UNAVAILABLE,
     FINDING_LEAF_PATH_INVALID,
+    FINDING_MALFORMED,
     FINDING_NO_DATASET_COMMITMENT,
     FINDING_NO_REVEAL,
     FINDING_NOT_REEXECUTABLE,
+    FINDING_SEED_MISMATCH,
+    FINDING_SEED_UNBOUND,
+    FINDING_START_STATE_MISMATCH,
     FINDING_STEP_MISMATCH,
+    FINDING_TRAJECTORY_DISCONTINUITY,
+    FINDING_TRAJECTORY_ROOT_MISMATCH,
+    FINDING_TRAJECTORY_UNAVAILABLE,
+    FINDING_UPDATE_BINDING_MISMATCH,
+    FINDING_UPDATE_BINDING_UNAVAILABLE,
     AuditVerdict,
     TranscriptAuditor,
     TranscriptAuditResult,
@@ -83,10 +95,21 @@ def _factory(torch):
     return build
 
 
-@pytest.fixture
-def honest_round(tmp_path):
-    """A real PoTT round: chain state, reveal payload, and the audited steps."""
+#: The committed update's quantization (task `sketch_config.quantization_bits`)
+#: and clip bound (`max_l2_norm`) for the fixture's simulated worker.
+UPDATE_BITS = 24
+UPDATE_CLIP = 1.0
+AUDIT_BEACON = b"\x99" * 32
+
+
+def _make_round(tmp_path, *, pott_version=None, clip=UPDATE_CLIP):
+    """A real PoTT round plus the worker's committed V2 update (ADR 0045)."""
     torch = pytest.importorskip("torch")
+    import flchain_fl.pott_session as pott_session_module
+    from flchain_fl.gradient_quantizer import quantize_vector
+    from flchain_fl.model_vector import flatten_state
+    from flchain_fl.pott import UPDATE_BINDING_COORDS, derive_update_coordinates
+    from flchain_fl.sketch import coordinate_merkle_root
     from flchain_fl.trainer import LocalTrainer, TrainerConfig
 
     torch.manual_seed(0)
@@ -112,12 +135,35 @@ def honest_round(tmp_path):
     )
     session.ensure_dataset_committed(chain, trainer.data_loader)
 
-    recorder = session.begin_round(
-        trainer, epoch=EPOCH, beacon=b"\x07" * 32, num_steps=STEPS, dp_sigma=1.1
-    )
+    original_version = pott_session_module.POTT_VERSION_CURRENT
+    if pott_version is not None:
+        pott_session_module.POTT_VERSION_CURRENT = pott_version
+    try:
+        recorder = session.begin_round(
+            trainer, epoch=EPOCH, beacon=b"\x07" * 32, num_steps=STEPS, dp_sigma=1.1
+        )
+    finally:
+        pott_session_module.POTT_VERSION_CURRENT = original_version
+    before, _ = flatten_state(trainer.model.state_dict())
     trainer.train_steps(STEPS)
+    after, _ = flatten_state(trainer.model.state_dict())
     meta = session.finish_round(recorder)
     assert meta is not None
+
+    # The worker's dense V2 path: clip, quantize, commit per-coordinate.
+    delta = [a - b for a, b in zip(after, before, strict=True)]
+    norm = sum(d * d for d in delta) ** 0.5
+    clip_scale = 1.0 if norm <= clip or norm == 0.0 else clip / norm
+    quantized = quantize_vector(delta, scale=1 << UPDATE_BITS, clip_norm=clip)
+    salts = [bytes([i + 1]) * 16 for i in range(len(quantized))]
+    update_root = coordinate_merkle_root(quantized, salts)
+    session.record_update(
+        EPOCH,
+        quantized_values=quantized,
+        salts=salts,
+        clip_scale=clip_scale,
+        num_shards=1,
+    )
 
     # The dataset commitment takes effect at the task's NEXT epoch, and the
     # audited round must be covered by it.
@@ -135,17 +181,53 @@ def honest_round(tmp_path):
         "scale_log2": meta["scale_log2"],
     }
     chain.get_commitment_transcript_meta = lambda *_a, **_k: chain.commitment_meta
+    chain.tasks[TASK].submissions.append(
+        {
+            "worker": "",
+            "epoch": EPOCH,
+            "shard_index": 0,
+            "update_root": update_root,
+            "vector_meta": {"vector_len": len(quantized)},
+        }
+    )
+    chain.update_binding_params = {
+        TASK: {"quantization_bits": UPDATE_BITS, "num_shards": 1}
+    }
+    chain.audit_beacons[(TASK, "", EPOCH, 0)] = (AUDIT_BEACON, meta["num_leaves"])
 
-    steps = derive_audit_steps(b"\x99" * 32, meta["num_leaves"], 3)
-    reveal = session.build_audit_reveal(EPOCH, steps)
+    steps = derive_audit_steps(AUDIT_BEACON, meta["num_leaves"], 3)
+    coordinates = derive_update_coordinates(
+        AUDIT_BEACON, len(quantized), UPDATE_BINDING_COORDS
+    )
+    reveal = session.build_audit_reveal(EPOCH, steps, update_coordinates=coordinates)
     return {
         "chain": chain,
         "session": session,
         "reveal": reveal,
         "steps": steps,
+        "coordinates": coordinates,
         "meta": meta,
         "torch": torch,
+        "quantized": quantized,
+        "salts": salts,
+        "update_root": update_root,
+        # θ_0 in update order: what the chain-canonical global model must be.
+        "start_state": before,
     }
+
+
+@pytest.fixture
+def honest_round(tmp_path):
+    """A real PoTT v2 round: chain state, reveal payload, audited steps."""
+    return _make_round(tmp_path)
+
+
+@pytest.fixture
+def honest_v1_round(tmp_path):
+    """The same round committed by a pre-ADR-0045 (PoTT v1) worker."""
+    round_ = _make_round(tmp_path, pott_version=1)
+    round_["reveal"].pop("update_binding", None)
+    return round_
 
 
 #: Distinguishes "use the fixture's value" from an explicit `None`, which
@@ -210,11 +292,18 @@ def test_a_fabricated_step_is_caught(honest_round):
     # in place would be catching the wrong thing (check 1, not check 4).
     transcript = session._store.get(TASK, EPOCH, 0)
     leaves = list(transcript.leaves)
+    version = reveal["hyper_params"]["pott_version"]
     leaves[victim["index"]] = transcript_leaf(
         victim["index"],
-        state_hash(victim["state_before"], scale_log2=reveal["scale_log2"]),
-        state_hash(victim["optimizer_before"], scale_log2=reveal["scale_log2"]),
-        state_hash(victim["state_after"], scale_log2=reveal["scale_log2"]),
+        state_hash(
+            victim["state_before"], scale_log2=reveal["scale_log2"], version=version
+        ),
+        state_hash(
+            victim["optimizer_before"], scale_log2=reveal["scale_log2"], version=version
+        ),
+        state_hash(
+            victim["state_after"], scale_log2=reveal["scale_log2"], version=version
+        ),
         victim["grad_norm_quantized"],
     )
     from flchain_fl.pott import merkle_root
@@ -596,7 +685,9 @@ def test_selected_reveal_transport_preserves_transcript_for_reexecution(
             "dp_noise_seed": b"n" * 32,
             "dp_sigma": 1.1,
             "local_entropy": b"l" * 32,
-            "chain_beacon": b"b" * 32,
+            # The honest worker derives the PoTT seed and DP entropy from
+            # the same canonical beacon (ADR 0043).
+            "chain_beacon": b"\x07" * 32,
             "beacon_block": 10,
             "dp_vrf_pre_output": b"p" * 32,
             "dp_vrf_proof": b"v" * 64,
@@ -867,3 +958,455 @@ def test_a_reveal_inside_the_budget_is_not_flagged_for_size():
         task_id=1, worker="w", epoch=1, shard_index=0, reveal=reveal, steps=[0]
     )
     assert FINDING_REVEAL_TOO_LARGE not in [f.kind for f in result.findings]
+
+
+# --- trajectory continuity and reveal context (ADR 0042) -----------------
+
+
+def _splice(fixture, forged: int, audited: list[int]):
+    """A CONSISTENT splice: the worker builds its own tree around a step that
+    genuinely re-executes from a state the previous step never produced.
+
+    Every revealed leaf opens, every re-execution matches, and the skeleton
+    rebuilds the committed root; only the join between steps is wrong. This
+    is the counterexample reports/audit_campaign_v1 found against v1.
+    """
+    import copy
+
+    from flchain_fl.pott import merkle_path, merkle_root, state_hash, transcript_leaf
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    session = fixture["session"]
+    full = copy.deepcopy(
+        session.build_audit_reveal(EPOCH, list(range(fixture["meta"]["num_leaves"])))
+    )
+    scale = full["scale_log2"]
+    entry = full["steps"][forged]
+    entry["state_before"] = [entry["state_before"][0] + 0.25, *entry["state_before"][1:]]
+    entry["state_after"] = TorchStepReexecutor(_factory(fixture["torch"])).step(
+        state_before=entry["state_before"],
+        optimizer_before=entry["optimizer_before"],
+        batch=[opened["record"] for opened in entry["batch"]],
+        hyper_params=full["hyper_params"],
+    )
+    full["trajectory"][forged] = dict(
+        full["trajectory"][forged],
+        state_before=state_hash(entry["state_before"], scale_log2=scale).hex(),
+        state_after=state_hash(entry["state_after"], scale_log2=scale).hex(),
+    )
+    leaves = [
+        transcript_leaf(
+            index,
+            bytes.fromhex(item["state_before"]),
+            bytes.fromhex(item["optimizer_before"]),
+            bytes.fromhex(item["state_after"]),
+            item["grad_norm_quantized"],
+        )
+        for index, item in enumerate(full["trajectory"])
+    ]
+    root = merkle_root(leaves)
+    full["transcript_root"] = root.hex()
+    for item in full["steps"]:
+        item["leaf_path"] = [node.hex() for node in merkle_path(leaves, item["index"])]
+    full["steps"] = [item for item in full["steps"] if item["index"] in audited]
+    chain = fixture["chain"]
+    chain.commitment_meta = dict(chain.commitment_meta, transcript_root=root)
+    return full
+
+
+@pytest.mark.parametrize(
+    "audited",
+    [[0, 1, 2], [1, 2, 3], [0, 2, 3], [3]],
+    ids=["adjacent-before", "adjacent-after", "forged-step-unsampled", "far"],
+)
+def test_a_spliced_trajectory_fails_whichever_steps_are_sampled(
+    honest_round, audited
+):
+    reveal = _splice(honest_round, forged=1, audited=audited)
+    result = _audit(honest_round, reveal=reveal, steps=audited)
+    assert result.verdict is AuditVerdict.FAIL, result.findings
+    discontinuities = [
+        f for f in result.findings if f.kind == FINDING_TRAJECTORY_DISCONTINUITY
+    ]
+    # Both joins around the forged step are broken, and the auditor sees
+    # them without re-executing either neighbour.
+    assert {f.step for f in discontinuities} == {1, 2}
+    # The forged step itself re-executes cleanly — which is exactly why the
+    # re-execution check alone could not catch it.
+    assert not any(f.kind == FINDING_STEP_MISMATCH for f in result.findings)
+
+
+def test_a_v1_transcript_without_a_skeleton_is_never_a_pass(honest_v1_round):
+    # A PoTT v1 worker predates the skeleton, the beacon opening and the
+    # update binding; its round is undetermined, never PASS, never FAIL.
+    reveal = dict(honest_v1_round["reveal"], version=1)
+    reveal.pop("trajectory")
+    reveal.pop("training_beacon")
+    result = _audit(honest_v1_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert sorted(f.kind for f in result.findings) == sorted(
+        [FINDING_TRAJECTORY_UNAVAILABLE, FINDING_SEED_UNBOUND]
+    )
+    # Every selected step still re-executed; only continuity is unknown.
+    assert result.steps_reexecuted == len(honest_v1_round["steps"])
+
+
+def test_a_v1_transcript_still_fails_on_a_worker_fault(honest_v1_round):
+    # Omitting the skeleton must not soften a fault the v1 checks can see.
+    reveal = dict(honest_v1_round["reveal"], version=1)
+    reveal.pop("trajectory")
+    reveal["steps"] = reveal["steps"][:1]
+    result = _audit(honest_v1_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+
+
+@pytest.mark.parametrize("field", ["trajectory", "training_beacon", "update_binding"])
+def test_a_v2_transcript_must_carry_every_v2_opening(honest_round, field):
+    # The worker committed to PoTT v2 before it knew it would be audited.
+    # Leaving out a v2 opening is its choice, so it cannot buy an abstention
+    # (which would keep the 75% of unaudited rounds paid and this one safe).
+    reveal = dict(honest_round["reveal"])
+    reveal.pop(field)
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert any(
+        f.kind == FINDING_MALFORMED and "missing" in f.detail for f in result.findings
+    )
+
+
+def test_a_skeleton_that_does_not_rebuild_the_root_fails(honest_round):
+    reveal = honest_round["reveal"]
+    reveal["trajectory"][0]["grad_norm_quantized"] += 1
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert any(f.kind == FINDING_TRAJECTORY_ROOT_MISMATCH for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda t: t.pop(),
+        lambda t: t.append(dict(t[-1])),
+        lambda t: t[0].update(state_before="zz"),
+        lambda t: t[0].update(state_after="00"),
+        lambda t: t[0].update(grad_norm_quantized=True),
+        lambda t: t[0].update(grad_norm_quantized=-1),
+        lambda t: t[0].pop("optimizer_before"),
+    ],
+    ids=["short", "long", "bad-hex", "short-hash", "bool", "negative", "missing"],
+)
+def test_a_malformed_skeleton_is_a_worker_failure(honest_round, mutate):
+    reveal = honest_round["reveal"]
+    mutate(reveal["trajectory"])
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert any(f.kind == FINDING_MALFORMED for f in result.findings)
+
+
+@pytest.mark.parametrize("label", ["task_id", "epoch", "shard_index"])
+def test_a_reveal_labelled_for_another_round_fails(honest_round, label):
+    reveal = dict(honest_round["reveal"])
+    reveal[label] += 1
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_CONTEXT_MISMATCH]
+
+
+def test_a_v2_reveal_must_label_its_round(honest_round):
+    reveal = dict(honest_round["reveal"])
+    reveal.pop("epoch")
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_CONTEXT_MISMATCH]
+
+
+# --- round-seed binding (ADR 0043) ---------------------------------------
+
+
+def test_the_reveal_opens_the_seed_beacon_for_this_round(honest_round):
+    from flchain_fl.pott import derive_round_seed
+
+    reveal = honest_round["reveal"]
+    assert reveal["training_beacon"] == ("07" * 32)
+    assert derive_round_seed(b"\x07" * 32, TASK, EPOCH, 0).hex() == reveal["seed"]
+
+
+def test_an_old_transcript_recommitted_for_a_new_epoch_fails(honest_round):
+    # The replay counterexample: the same roots and seed are committed again
+    # (the fixture's chain answers for any epoch) and the reveal relabelled
+    # for a later epoch. Everything but the seed derivation is valid.
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    result = TranscriptAuditor(
+        honest_round["chain"],
+        reexecutor=TorchStepReexecutor(_factory(honest_round["torch"])),
+    ).audit(
+        worker="",
+        task_id=TASK,
+        epoch=EPOCH + 1,
+        shard_index=0,
+        steps=honest_round["steps"],
+        reveal=dict(honest_round["reveal"], epoch=EPOCH + 1),
+    )
+    assert result.verdict is AuditVerdict.FAIL
+    assert FINDING_SEED_MISMATCH in [f.kind for f in result.findings]
+
+
+@pytest.mark.parametrize(
+    ("beacon", "kind"),
+    [
+        ("08" * 32, FINDING_SEED_MISMATCH),
+        ("07" * 31, FINDING_MALFORMED),
+        ("zz", FINDING_MALFORMED),
+    ],
+    ids=["other-beacon", "short", "bad-hex"],
+)
+def test_a_seed_not_derived_from_the_opened_beacon_fails(honest_round, beacon, kind):
+    reveal = dict(honest_round["reveal"], training_beacon=beacon)
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert any(f.kind == kind for f in result.findings)
+
+
+def test_the_training_beacon_must_be_the_dp_chain_beacon(honest_round):
+    enveloped = {
+        "chain_beacon": b"\x08" * 32,
+        "transcript": honest_round["reveal"],
+    }
+    result = _audit(honest_round, reveal=enveloped)
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_SEED_MISMATCH]
+    enveloped["chain_beacon"] = b"\x07" * 32
+    assert _audit(honest_round, reveal=enveloped).verdict is AuditVerdict.PASS
+
+
+def test_a_v1_reveal_without_the_seed_beacon_is_never_a_pass(honest_v1_round):
+    reveal = dict(honest_v1_round["reveal"])
+    reveal.pop("training_beacon")
+    result = _audit(honest_v1_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert [f.kind for f in result.findings] == [FINDING_SEED_UNBOUND]
+
+
+# --- chain-pinned execution profile (ADR 0044) ---------------------------
+
+
+def _profile_policy(expected, *, chain_bound):
+    def policy(**_scope):
+        return {
+            "policy_id": 9,
+            "epsilon": default_epsilon(DEFAULT_SCALE_LOG2),
+            "min_reexecuted_steps": 3,
+            "expected_hyper_params": expected,
+            "expected_hyper_params_chain_bound": chain_bound,
+        }
+
+    return policy
+
+
+def test_leaving_the_chain_pinned_profile_is_a_worker_failure(honest_round):
+    # The honest round trained batch_size=2; the chain-pinned profile is 8.
+    # A fingerprint-matched verifier knows the worker deviated from what the
+    # chain published before the task started: cheaper training, same pay.
+    result = _audit(
+        honest_round,
+        epsilon=_profile_policy({"batch_size": 8}, chain_bound=True),
+    )
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_EXECUTION_PROFILE_MISMATCH]
+    assert result.policy_id == 9
+    assert result.evidence is not None
+
+
+def test_the_chain_pinned_profile_passes_when_it_matches(honest_round):
+    reveal_hyper = honest_round["reveal"]["hyper_params"]
+    expected = {
+        key: reveal_hyper[key]
+        for key in ("batch_size", "clip_norm", "optimizer", "dtype", "learning_rate")
+    }
+    result = _audit(
+        honest_round, epsilon=_profile_policy(expected, chain_bound=True)
+    )
+    assert result.verdict is AuditVerdict.PASS, result.findings
+
+
+@pytest.mark.parametrize("flag", [False, None, "true", 1])
+def test_an_unanchored_expected_profile_still_abstains(honest_round, flag):
+    # Only an explicit True from a fingerprint-matched provider may turn a
+    # profile mismatch into worker guilt.
+    result = _audit(honest_round, epsilon=_profile_policy({"batch_size": 8}, chain_bound=flag))
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert not any(
+        f.kind == FINDING_EXECUTION_PROFILE_MISMATCH for f in result.findings
+    )
+
+
+# --- final state <-> committed update (ADR 0045) -------------------------
+
+
+def _recommit_update(fixture, values):
+    """The worker trains honestly, then commits `values` instead of its delta.
+
+    Everything a real cheater controls is kept consistent: fresh salts, a
+    correct `update_root` on chain, a recorded update and a rebuilt reveal.
+    """
+    from flchain_fl.sketch import coordinate_merkle_root
+
+    session = fixture["session"]
+    salts = [bytes([0x40 + i]) * 16 for i in range(len(values))]
+    root = coordinate_merkle_root(values, salts)
+    record_path = session._update_path(EPOCH)
+    import json
+
+    with open(record_path) as handle:
+        record = json.load(handle)
+    session.record_update(
+        EPOCH,
+        quantized_values=values,
+        salts=salts,
+        clip_scale=record["clip_scale"],
+        num_shards=1,
+    )
+    submission = fixture["chain"].tasks[TASK].submissions[-1]
+    submission["update_root"] = root
+    return session.build_audit_reveal(
+        EPOCH, fixture["steps"], update_coordinates=fixture["coordinates"]
+    )
+
+
+@pytest.mark.parametrize(
+    "forge",
+    [
+        lambda q: [0 for _ in q],
+        lambda q: [2 * v for v in q],
+        lambda q: [v + (1 << 20) for v in q],
+    ],
+    ids=["zero-update", "doubled", "shifted"],
+)
+def test_an_update_unrelated_to_the_trajectory_fails(honest_round, forge):
+    reveal = _recommit_update(honest_round, forge(honest_round["quantized"]))
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_UPDATE_BINDING_MISMATCH]
+
+
+def test_a_clipped_honest_update_still_binds(tmp_path):
+    # A tiny clip bound forces clip_scale < 1; the audit must scale with it.
+    fixture = _make_round(tmp_path, clip=1e-4)
+    assert fixture["reveal"]["update_binding"]["clip_scale"] < 1.0
+    result = _audit(fixture)
+    assert result.verdict is AuditVerdict.PASS, result.findings
+
+
+@pytest.mark.parametrize("clip_scale", [0.5, 0.0, 1.5, float("nan"), True])
+def test_a_misreported_clip_scale_fails(honest_round, clip_scale):
+    reveal = dict(honest_round["reveal"])
+    reveal["update_binding"] = dict(reveal["update_binding"], clip_scale=clip_scale)
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+
+
+def test_tampered_state_openings_fail(honest_round):
+    import copy
+
+    reveal = copy.deepcopy(honest_round["reveal"])
+    entry = reveal["update_binding"]["coordinates"][0]
+    entry["final"]["values"][0] += 1
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_UPDATE_BINDING_MISMATCH]
+
+
+def test_opening_other_coordinates_than_the_beacon_selected_fails(honest_round):
+    import copy
+
+    reveal = copy.deepcopy(honest_round["reveal"])
+    reveal["update_binding"]["coordinates"] = reveal["update_binding"][
+        "coordinates"
+    ][:-1]
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_UPDATE_BINDING_MISMATCH]
+
+
+def test_a_verifier_without_the_binding_context_abstains(honest_round):
+    # Missing chain facts are the verifier's problem, never worker guilt.
+    honest_round["chain"].update_binding_params = {}
+    result = _audit(honest_round)
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert [f.kind for f in result.findings] == [FINDING_UPDATE_BINDING_UNAVAILABLE]
+
+
+def test_a_v1_transcript_is_off_a_chain_pinned_v2_profile(honest_v1_round):
+    # The chain fingerprint pins the PoTT source, so declaring v1 to dodge
+    # the mandatory v2 openings leaves the calibrated profile: FAIL.
+    hyper = honest_v1_round["reveal"]["hyper_params"]
+    expected = {
+        "batch_size": hyper["batch_size"],
+        "pott_version": 2,
+    }
+    result = _audit(
+        honest_v1_round, epsilon=_profile_policy(expected, chain_bound=True)
+    )
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_EXECUTION_PROFILE_MISMATCH]
+
+
+def test_a_norm_only_commitment_has_no_update_to_bind(honest_round):
+    # V1 (norm-only) tasks commit a transcript but no update vector.
+    honest_round["chain"].tasks[TASK].submissions[-1].pop("vector_meta")
+    reveal = dict(honest_round["reveal"])
+    reveal.pop("update_binding")
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.PASS, result.findings
+
+
+def test_a_missing_binding_with_an_unreadable_context_abstains(honest_round):
+    honest_round["chain"].update_binding_params = {}
+    reveal = dict(honest_round["reveal"])
+    reveal.pop("update_binding")
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+
+
+
+# --- the round starts from the chain-canonical global model (ADR 0046) ---
+
+
+def _global_provider(values=None, *, error=None):
+    def provider(**_scope):
+        if error is not None:
+            raise error
+        return values
+
+    return provider
+
+
+def test_a_round_started_from_the_canonical_global_model_passes(honest_round):
+    from flchain_fl.global_model import global_start_state
+
+    canonical = global_start_state(
+        honest_round["start_state"], [0.0] * len(honest_round["start_state"])
+    )
+    result = _audit(honest_round, global_model=_global_provider(canonical))
+    assert result.verdict is AuditVerdict.PASS, result.findings
+
+
+def test_a_round_started_from_another_model_fails(honest_round):
+    # E.g. a stale local model, or one an aggregator fed the worker: the
+    # trajectory, the update and the binding are all self-consistent.
+    other = [value + 0.05 for value in honest_round["start_state"]]
+    result = _audit(honest_round, global_model=_global_provider(other))
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_START_STATE_MISMATCH]
+
+
+def test_an_unavailable_global_model_abstains(honest_round):
+    from flchain_fl.global_model import GlobalModelUnavailable
+
+    result = _audit(
+        honest_round,
+        global_model=_global_provider(error=GlobalModelUnavailable("DA offline")),
+    )
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert [f.kind for f in result.findings] == [FINDING_GLOBAL_MODEL_UNAVAILABLE]

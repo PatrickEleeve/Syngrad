@@ -18,6 +18,53 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- PoTT audits now check trajectory continuity (ADR 0042). A worker's
+  transcript opening (reveal v2) carries the hash-only preimage of every
+  committed leaf. The auditor rebuilds `transcript_root` from it and requires
+  each step to start from the previous step's committed parameter state. This
+  closes the campaign's Merkle-splice counterexamples, which previously passed
+  even with adjacent steps audited, for every sampled step set. Mislabelled
+  reveals now fail once the chain binding matched. A pre-v2 reveal can no
+  longer PASS; it is INCONCLUSIVE. Leaf format, roots, runtime spec 39 and FL
+  protocol 6 are unchanged. Final-state/update binding and optimizer-state
+  continuity remain open.
+- The PoTT round seed is now bound to the audited epoch (ADR 0043). The
+  reveal opens the seed's beacon; the auditor recomputes the seed for the
+  audited task/epoch/shard and requires the beacon to equal the DP envelope's
+  validated chain beacon. An old round's transcript re-committed for a new
+  epoch now fails, which closes the campaign's `replay_new_epoch`
+  counterexample.
+- Training off the chain-pinned execution profile is now slashable
+  (ADR 0044). Before, a self-consistent transcript with cheaper
+  hyperparameters (for example a smaller batch) made verifiers abstain, so it
+  was never slashed and was paid whenever unaudited. A fingerprint-matched
+  verifier now returns FAIL, and a production worker refuses to start when
+  its runtime fingerprint differs from the task's chain policy.
+
+- The submitted update is now bound to the audited trajectory (PoTT v2,
+  ADR 0045). State hashes become coordinate-openable, and an audit opens 16
+  beacon-selected coordinates of the committed update and of the start/final
+  states, then checks `update ≈ clip · (θ_k − θ_0)`. An honestly trained worker
+  that submits a different update now fails the audit, which closes the
+  campaign's last open contract (`final_update_mismatch`). For v2 transcripts
+  a missing skeleton, beacon or update opening is a FAIL, not an abstention,
+  and a v1 transcript under a calibrated policy is off-profile.
+
+- Workers no longer take the global model on the aggregator's word
+  (ADR 0046). Each epoch's starting model is rebuilt from the chain
+  (`FinalizedEpochRounds`, round outcome, DA manifest hash chain) and loaded
+  as `init + verified delta`. Production skips an epoch it cannot verify.
+  Audits now FAIL a round whose opened start state is not the canonical
+  global model, so starting from a stale or poisoned base model is no longer
+  a way to pass. New production settings: `FLCHAIN_GLOBAL_DA_URL|DIR` for
+  workers; `VERIFIER_DA_*` is now also required for PoTT verifiers.
+
+### Operations
+
+- `scripts/gcp/fleet_calibration.sh` automates the two-host ε calibration
+  campaign (B4) on Google Compute Engine: an Intel/AMD host pair, both
+  directions, a digest-pinned image, IAP-only VMs with a pull-only service
+  account, and private bundles that never leave the VMs.
 - Runtime spec 39 reclassifies `gradient_norm_quantized` as untrusted
   worker telemetry. Its existing VSS proofs still bind and bound the chosen
   scalar, but FlPow no longer uses it for self-history rejection, cohort audit

@@ -89,6 +89,80 @@ should regenerate rather than copying those values into another manifest.
   verify legacy cohort state is empty, and restart the whole fleet, or reset a
   testnet if that cannot be established. See ADR 0041.
 
+- **Off-chain PoTT transcript opening v2** (no runtime or protocol bump;
+  spec stays **39**, `FL_PROTOCOL_VERSION` stays **6**). The JSON a worker
+  places under the reveal envelope's `transcript` key now has `version: 2`
+  and a `trajectory` list: for each of the `num_leaves` committed steps, the
+  hex `state_before`/`optimizer_before`/`state_after` digests and the integer
+  `grad_norm_quantized` that `transcript_leaf` hashes. The leaf bytes,
+  `transcript_root`, `training_commitment`, V5 envelope schema and
+  signature/digest domains are unchanged, so exact signed envelope bytes differ
+  only because the payload content differs. `TranscriptAuditor` rebuilds the
+  root from the skeleton and requires parameter-hash continuity across every
+  step (`trajectory_root_mismatch` / `trajectory_discontinuity` / malformed →
+  FAIL), and requires the reveal's `task_id`/`epoch`/`shard_index` labels to
+  match the audited scope once the chain binding matched
+  (`reveal_context_mismatch` → FAIL). A v1 opening without a skeleton is
+  `trajectory_unavailable` → INCONCLUSIVE (the committee abstains; never
+  PASS). Rollout: upgrade verifiers and workers together. Old workers keep
+  being audited but cannot earn PASS until they upgrade, and old verifiers
+  ignore the extra field. No storage migration or reset. A later protocol bump
+  should make the skeleton mandatory. See ADR 0042.
+  The same v2 opening carries `training_beacon`, the hex beacon the round
+  seed was derived from (ADR 0043). The auditor requires
+  `derive_round_seed(training_beacon, task, epoch, shard) == seed`, and, when
+  the envelope carries the DP `chain_beacon`, equality with it
+  (`round_seed_mismatch` → FAIL). A missing beacon is `round_seed_unbound` →
+  INCONCLUSIVE. Persisted transcripts gain an optional `beacon` field; older
+  files load with `beacon = None`. `InMemoryChainClient.get_dp_noise_beacon`
+  now returns a per-task constant, like production's immutable-key beacon.
+- **Chain-pinned execution profile is enforced at audit** (ADR 0044; no
+  runtime or protocol bump). Verifier policy providers may set
+  `expected_hyper_params_chain_bound: True`; `scripts/verifier_loop.py` does
+  so only when its runtime fingerprint equals the chain policy's. A committed
+  profile outside it is then `execution_profile_mismatch` (FAIL) instead of an
+  abstention. New client read `task_audit_policy(task_id)`
+  (`TaskAuditPolicies` → `DefaultAuditPolicy` → `AuditPolicies`). With PoTT
+  on, the worker runs a startup preflight: production refuses a fingerprint
+  mismatch or a missing task policy, while `local`/`devnet` and the
+  `[1;32]` seed placeholder only log. Rollout: deploy verifiers and workers
+  together from the calibrated image.
+- **PoTT v2 transcript format** (ADR 0045; no runtime or protocol bump,
+  versioned in-band). Worker hyper preimages carry `"pott_version": 2`, which
+  `hyper_hash` folds into `"version"`; v1 preimages are unchanged byte for
+  byte. v2 parameter/optimizer state hashes are a `STATE_CHUNK = 16` chunked
+  Merkle root bound to the vector length (`pott.state_hash(..., version=2)`),
+  so every `transcript_root` and `training_commitment` a v2 worker commits
+  differs from what a v1 worker would commit for the same run. The reveal gains
+  `update_binding = {clip_scale, coordinates: [{index, value, salt, proof,
+  start, final}]}` for the 16 coordinates `derive_update_coordinates(beacon,
+  vector_len, 16)` selects. For v2, a missing `trajectory`, `training_beacon`
+  or `update_binding` is FAIL. The chain-bound expected profile includes
+  `pott_version: 2`, so a v1 transcript under a calibrated policy is
+  `execution_profile_mismatch`. New client reads: `audit_beacon_for` and
+  `update_binding_context` (beacon and `update_root` from the finalized v5
+  context, `vector_meta.vector_len`, task `quantization_bits` and shard
+  count; `{"has_update": False}` for a norm-only V1 commitment, which has
+  nothing to bind); new `TorchStepReexecutor.parameter_layouts()`. PoTT now
+  refuses non-dense (`FLCHAIN_COMPRESSION`) updates.
+- **Verified global model** (ADR 0046; no runtime or protocol bump). New
+  client read `get_finalized_epoch_rounds(task, epoch)` →
+  `Aggregation.FinalizedEpochRounds` at the finalized head (`None` = never
+  written). New `flchain_fl.global_model` and module-level
+  `verifier.fetch_verified_checkpoint` / `fetch_manifest_checkpoint` /
+  `checkpoint_window_is_shards`; `RoundVerifier` delegates to them with
+  unchanged behaviour. New worker env `FLCHAIN_GLOBAL_DA_URL|DIR|BACKEND`,
+  required for calibrated production workers, which also cannot disable
+  `FLCHAIN_PULL_GLOBAL`. Production PoTT verifiers require `VERIFIER_DA_*`.
+  `TranscriptAuditor(global_model=...)` adds `start_state_not_global` (FAIL)
+  and `global_model_unavailable` (soft). `global_model.py` joins the
+  runtime-fingerprint sources. Rollout: provision the worker DA replica
+  before upgrading; a worker that cannot verify its base model sits out
+  epochs.
+  `fl/flchain_fl/update_binding.py` joins the runtime-fingerprint sources.
+  Rollout: upgrade workers and verifiers together and regenerate calibration
+  artifacts (the source digest changed).
+
 - Runtime `spec_version`: **38** (`chain/runtime/src/lib.rs`, historical
   boundary).
   `FL_PROTOCOL_VERSION` remains **6**. `TaskAssignments` now contains exactly

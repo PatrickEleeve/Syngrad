@@ -76,6 +76,18 @@ class TorchStepReexecutor:
 
         return LocalTrainer.flatten_parameters(model)
 
+    def parameter_layouts(self) -> dict[str, Any]:
+        """This verifier's own model layout, for the ADR 0045 update binding.
+
+        Derived from the rebuilt architecture, never from the reveal: the
+        mapping between update and state coordinates must not be something
+        the audited worker gets to describe.
+        """
+        from .update_binding import model_layouts
+
+        model, _optimizer, _loss_fn = self._factory()
+        return model_layouts(model)
+
 
 def _move_to_device(value: Any, device: Any) -> Any:
     """Recursively place a revealed batch on the reconstructed model device."""

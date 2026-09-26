@@ -542,6 +542,17 @@ For silos that cannot accept this at all, the answer is not a smaller
 number: it is T2 (enclave) or T3 (ZK), both declared in `PrivacyTier` and
 both rejected by `create_task` today because neither has a verifier.
 
+**The update binding discloses part of the audited worker's update**
+(PoTT v2, ADR 0045). To prove that the submitted update is the audited
+trajectory's result, the reveal opens 16 beacon-selected update coordinates
+and the `STATE_CHUNK = 16`-coordinate chunks holding them in the start and
+final model states. The committee therefore sees up to 256 coordinates of
+the worker's unclipped delta, at the `2^-scale_log2` state resolution, in
+every audited round. This bypasses secure aggregation for those coordinates,
+toward the same authorized committee that already receives up to 256 raw
+records. It is counted in neither the record ledger nor ε, for the reason
+above.
+
 ---
 
 ## References

@@ -1,7 +1,20 @@
 # 审计轨迹绑定修复的独立评审范围
 
-状态：针对锁定 `aeb4faa` 实验线的后续评审说明，不是已实施的协议升级。
-实验适配器不修改核心审计器、协议版本、签名域、SCALE、共识或奖励。
+状态：针对锁定 `aeb4faa` 实验线的后续评审说明。
+
+更新（ADR 0042）：参数轨迹连续性已在代码层实现为 reveal v2。worker 公开全部
+`k` 个叶的纯哈希原像，auditor 重建 `transcript_root`，并逐步检查
+`H(θ)` 首尾相接。两个 Merkle 拼接反例在相邻 `[0,1,2]` 和有间隔的抽样下
+均返回 FAIL。reveal 自身的 task/epoch/shard 标签不符也会 FAIL。ADR 0043
+进一步公开种子的 beacon：auditor 按被审计的 task/epoch/shard 重算种子，并要求
+该 beacon 与 DP 信封中已验证的链 beacon 相同，旧轮次重提交因此 FAIL。协议
+版本、叶格式、SCALE 和签名域均未改变。ADR 0045（PoTT v2）把状态承诺改为
+可按坐标打开的分块 Merkle 根。审计从 beacon 选出 16 个坐标，要求提交的更新
+满足 `update ≈ clip·(θ_k − θ_0)`，结束状态与提交更新因此被绑定。v2 下缺少
+任一打开材料都是 FAIL。ADR 0046 让 worker 从链上 `FinalizedEpochRounds` 和
+DA 哈希链重建每个 epoch 的起始全局模型，不再信任聚合器的副本；审计也把
+打开的 `θ_0` 坐标与之比对。以下仍未关闭：优化器状态连续性，以及下文要求的
+真实 admission / V5 envelope / 开发链证据。因此外部安全结论仍不扩大。
 
 ## 要解决的具体问题
 

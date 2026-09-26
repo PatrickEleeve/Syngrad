@@ -400,6 +400,7 @@ def _valid_calibrated_profile_env(tmp_path: Path) -> dict[str, str]:
         "FLCHAIN_CALIBRATION_MANIFEST": str(manifest_path),
         "FLCHAIN_POTT": "1",
         "VERIFIER_POTT": "1",
+        "FLCHAIN_GLOBAL_DA_URL": "https://replica.example/flchain-da",
         "WORKER_MODEL": "mnist-cnn",
         "VERIFIER_EVAL_MODEL": "mnist-cnn",
         "LOCAL_STEPS": "50",
@@ -1633,3 +1634,28 @@ def test_audit_reveal_s3_offline_preflight_disclaims_fleet_acceptance():
     assert "base and per-worker policy templates" in result.stdout
     assert "Custom S3-compatible endpoints" in result.stdout
     assert "not AWS S3 equivalence evidence" in result.stdout
+
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected"),
+    [
+        ({"FLCHAIN_GLOBAL_DA_URL": ""}, "FLCHAIN_GLOBAL_DA_URL"),
+        ({"FLCHAIN_PULL_GLOBAL": "0"}, "FLCHAIN_PULL_GLOBAL"),
+    ],
+)
+def test_production_workers_must_verify_the_global_model(tmp_path, mutation, expected):
+    # ADR 0046: an audit FAILs a round not started from the chain-anchored
+    # global model, so the deployment must let the worker verify it.
+    env = _valid_calibrated_profile_env(tmp_path)
+    env.update(mutation)
+    assert any(expected in finding for finding in calibrated_profile_findings(env))
+
+
+def test_a_global_model_directory_also_satisfies_the_worker(tmp_path):
+    env = _valid_calibrated_profile_env(tmp_path)
+    env["FLCHAIN_GLOBAL_DA_URL"] = ""
+    env["FLCHAIN_GLOBAL_DA_DIR"] = "/da-mirror"
+    assert not any(
+        "FLCHAIN_GLOBAL_DA" in finding for finding in calibrated_profile_findings(env)
+    )

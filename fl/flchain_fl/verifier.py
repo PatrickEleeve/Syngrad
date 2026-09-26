@@ -58,6 +58,9 @@ __all__ = [
     "VerifierVerdict",
     "RoundVerifier",
     "DAFetcher",
+    "checkpoint_window_is_shards",
+    "fetch_manifest_checkpoint",
+    "fetch_verified_checkpoint",
     "participant_root_from_accounts",
 ]
 
@@ -297,64 +300,14 @@ class RoundVerifier:
     def _fetch_manifest_checkpoint(
         self, manifest: Any, round_id: int, attempt: int
     ) -> tuple[bytes | None, str]:
-        """Fetch + hash-verify the manifest's checkpoint payload.
-
-        Returns ``(payload, "ok")``, ``(None, "unavailable")`` (fetch
-        failure — the store may be syncing) or ``(None, "mismatch")``
-        (bytes present but hashes disagree — a DA fault). Chunked payloads
-        (kind ``"chunks"``, cids in lexicographic reassembly order) are
-        verified part-by-part before the whole is checked against the
-        ``"checkpoint"`` entry."""
-        from .da_manifest import entry_key
-
-        entry = manifest.entry("checkpoint")
-        if entry is None:
-            return None, "unavailable"
-        chunk_entries = sorted(
-            (e for e in manifest.entries if e.kind == "chunks"),
-            key=lambda e: e.cid,
+        return fetch_manifest_checkpoint(
+            self._da_fetcher,
+            manifest,
+            task_id=self._task_id,
+            round_id=round_id,
+            attempt=attempt,
+            shard_index=self._shard_index,
         )
-        if chunk_entries:
-            parts: list[bytes] = []
-            for chunk in chunk_entries:
-                try:
-                    part = self._da_fetcher.fetch(
-                        entry_key(
-                            self._task_id,
-                            round_id,
-                            attempt,
-                            "chunks",
-                            chunk.cid,
-                            shard_index=self._shard_index,
-                        )
-                    )
-                except Exception:
-                    return None, "unavailable"
-                if hashlib.sha256(part).hexdigest() != chunk.sha256:
-                    return None, "mismatch"
-                if len(part) != int(chunk.size):
-                    return None, "mismatch"
-                parts.append(part)
-            payload = b"".join(parts)
-        else:
-            try:
-                payload = self._da_fetcher.fetch(
-                    entry_key(
-                        self._task_id,
-                        round_id,
-                        attempt,
-                        "checkpoint",
-                        "checkpoint.json",
-                        shard_index=self._shard_index,
-                    )
-                )
-            except Exception:
-                return None, "unavailable"
-        if hashlib.sha256(payload).hexdigest() != entry.sha256:
-            return None, "mismatch"
-        if len(payload) != int(entry.size):
-            return None, "mismatch"
-        return payload, "ok"
 
     def _check_transcript_root(
         self,
@@ -592,71 +545,20 @@ class RoundVerifier:
     def _fetch_verified_checkpoint(
         self, round_id: int, attempt: int, declared_manifest_hash: bytes
     ) -> Any | None:
-        """Fetch the round's DA checkpoint through the manifest hash chain:
-        manifest blake2b must match the proposal, the payload sha256/size
-        must match the manifest entry. Returns ``None`` on any failure."""
-        from .da_checkpoint import RoundCheckpoint
-        from .da_manifest import DataAvailabilityManifest, manifest_key
-
-        try:
-            raw = self._da_fetcher.fetch(
-                manifest_key(
-                    self._task_id, round_id, attempt, shard_index=self._shard_index
-                )
-            )
-        except Exception:
-            return None
-        if hashlib.blake2b(raw, digest_size=32).digest() != declared_manifest_hash:
-            return None
-        try:
-            manifest = DataAvailabilityManifest.from_json(raw)
-        except Exception:
-            return None
-        if int(getattr(manifest, "shard_index", 0)) != self._shard_index:
-            return None
-        # Single object or chunked — the helper verifies every stored byte.
-        payload, status = self._fetch_manifest_checkpoint(manifest, round_id, attempt)
-        if status != "ok" or payload is None:
-            return None
-        try:
-            checkpoint = RoundCheckpoint.from_json(payload)
-        except Exception:
-            return None
-        # Per-shard rounds (phase 5): the (hash-chain-verified) checkpoint
-        # must belong to THIS shard's round; from_json already enforced the
-        # window-confinement invariant on windowed payloads.
-        if int(getattr(checkpoint, "shard_index", 0)) != self._shard_index:
-            return None
-        # ...but confinement is only enforced on payloads that DECLARE a
-        # window, so a shard round could publish an unwindowed (or
-        # foreign-range) checkpoint and move coordinates belonging to other
-        # shards — precisely the guarantee docs/PER_SHARD_ROUNDS.md claims
-        # verifiers uphold. Require the window, and require it to be THIS
-        # shard's slice.
-        if self._shard_index and not self._window_is_this_shards(checkpoint):
-            return None
-        return checkpoint
+        return fetch_verified_checkpoint(
+            self._da_fetcher,
+            task_id=self._task_id,
+            round_id=round_id,
+            attempt=attempt,
+            shard_index=self._shard_index,
+            manifest_hash=declared_manifest_hash,
+            num_shards=self._task_num_shards() if self._shard_index else 0,
+        )
 
     def _window_is_this_shards(self, checkpoint: Any) -> bool:
-        """Does a shard round's checkpoint declare ITS OWN coordinate window?
-
-        The slice width is derived from the checkpoint's own
-        ``vector_length`` and the task's shard count; the last shard's window
-        may be shorter (the tail is clamped, not padded)."""
-        length = int(getattr(checkpoint, "window_length", 0) or 0)
-        offset = int(getattr(checkpoint, "window_offset", 0) or 0)
-        vector_length = int(getattr(checkpoint, "vector_length", 0) or 0)
-        if length <= 0 or offset < 0 or (vector_length and offset + length > vector_length):
-            return False
-        num_shards = self._task_num_shards()
-        if not num_shards or not vector_length:
-            # Cannot derive the expected slice — a declared, in-range window
-            # is the strongest check available.
-            return True
-        slice_width = -(-vector_length // num_shards)  # ceil
-        expected_offset = self._shard_index * slice_width
-        expected_length = min(slice_width, max(0, vector_length - expected_offset))
-        return offset == expected_offset and length == expected_length
+        return checkpoint_window_is_shards(
+            checkpoint, self._shard_index, self._task_num_shards()
+        )
 
     def _task_num_shards(self) -> int:
         """The task's shard count from chain state (0 when unavailable)."""
@@ -729,6 +631,161 @@ class RoundVerifier:
         if len(self._voted) > 1024:
             self._voted = set(sorted(self._voted)[-512:])
         return verdict
+
+
+def fetch_manifest_checkpoint(
+    fetcher: Any,
+    manifest: Any,
+    *,
+    task_id: int,
+    round_id: int,
+    attempt: int,
+    shard_index: int,
+) -> tuple[bytes | None, str]:
+    """Fetch + hash-verify a DA manifest's checkpoint payload.
+
+    Returns ``(payload, "ok")``, ``(None, "unavailable")`` (fetch
+    failure — the store may be syncing) or ``(None, "mismatch")``
+    (bytes present but hashes disagree — a DA fault). Chunked payloads
+    (kind ``"chunks"``, cids in lexicographic reassembly order) are
+    verified part-by-part before the whole is checked against the
+    ``"checkpoint"`` entry."""
+    from .da_manifest import entry_key
+
+    entry = manifest.entry("checkpoint")
+    if entry is None:
+        return None, "unavailable"
+    chunk_entries = sorted(
+        (e for e in manifest.entries if e.kind == "chunks"),
+        key=lambda e: e.cid,
+    )
+    if chunk_entries:
+        parts: list[bytes] = []
+        for chunk in chunk_entries:
+            try:
+                part = fetcher.fetch(
+                    entry_key(
+                        task_id,
+                        round_id,
+                        attempt,
+                        "chunks",
+                        chunk.cid,
+                        shard_index=shard_index,
+                    )
+                )
+            except Exception:
+                return None, "unavailable"
+            if hashlib.sha256(part).hexdigest() != chunk.sha256:
+                return None, "mismatch"
+            if len(part) != int(chunk.size):
+                return None, "mismatch"
+            parts.append(part)
+        payload = b"".join(parts)
+    else:
+        try:
+            payload = fetcher.fetch(
+                entry_key(
+                    task_id,
+                    round_id,
+                    attempt,
+                    "checkpoint",
+                    "checkpoint.json",
+                    shard_index=shard_index,
+                )
+            )
+        except Exception:
+            return None, "unavailable"
+    if hashlib.sha256(payload).hexdigest() != entry.sha256:
+        return None, "mismatch"
+    if len(payload) != int(entry.size):
+        return None, "mismatch"
+    return payload, "ok"
+
+
+def checkpoint_window_is_shards(
+    checkpoint: Any, shard_index: int, num_shards: int
+) -> bool:
+    """Does a shard round's checkpoint declare ITS OWN coordinate window?
+
+    The slice width is derived from the checkpoint's own ``vector_length``
+    and the task's shard count; the last shard's window may be shorter (the
+    tail is clamped, not padded). ``num_shards <= 0`` means unknown: a
+    declared, in-range window is then the strongest check available."""
+    length = int(getattr(checkpoint, "window_length", 0) or 0)
+    offset = int(getattr(checkpoint, "window_offset", 0) or 0)
+    vector_length = int(getattr(checkpoint, "vector_length", 0) or 0)
+    if length <= 0 or offset < 0 or (vector_length and offset + length > vector_length):
+        return False
+    if num_shards <= 0 or not vector_length:
+        return True
+    slice_width = -(-vector_length // num_shards)  # ceil
+    expected_offset = int(shard_index) * slice_width
+    expected_length = min(slice_width, max(0, vector_length - expected_offset))
+    return offset == expected_offset and length == expected_length
+
+
+def fetch_verified_checkpoint(
+    fetcher: Any,
+    *,
+    task_id: int,
+    round_id: int,
+    attempt: int,
+    shard_index: int,
+    manifest_hash: bytes,
+    num_shards: int = 0,
+) -> Any | None:
+    """Fetch one round's DA checkpoint through the chain-anchored hash chain.
+
+    The manifest's blake2b must equal the proposal's ``da_manifest_hash``,
+    and the payload's sha256/size must match the manifest entry. A non-zero
+    shard's checkpoint must declare exactly its own coordinate window.
+    Returns ``None`` on any failure: callers treat that as unavailable,
+    never as evidence either way."""
+    from .da_checkpoint import RoundCheckpoint
+    from .da_manifest import DataAvailabilityManifest, manifest_key
+
+    try:
+        raw = fetcher.fetch(
+            manifest_key(task_id, round_id, attempt, shard_index=shard_index)
+        )
+    except Exception:
+        return None
+    if hashlib.blake2b(raw, digest_size=32).digest() != bytes(manifest_hash):
+        return None
+    try:
+        manifest = DataAvailabilityManifest.from_json(raw)
+    except Exception:
+        return None
+    if int(getattr(manifest, "shard_index", 0)) != int(shard_index):
+        return None
+    payload, status = fetch_manifest_checkpoint(
+        fetcher,
+        manifest,
+        task_id=task_id,
+        round_id=round_id,
+        attempt=attempt,
+        shard_index=shard_index,
+    )
+    if status != "ok" or payload is None:
+        return None
+    try:
+        checkpoint = RoundCheckpoint.from_json(payload)
+    except Exception:
+        return None
+    # Per-shard rounds (phase 5): the (hash-chain-verified) checkpoint must
+    # belong to THIS shard's round; from_json already enforced the
+    # window-confinement invariant on windowed payloads. Confinement is only
+    # enforced on payloads that DECLARE a window, so a shard round could
+    # publish an unwindowed (or foreign-range) checkpoint and move
+    # coordinates belonging to other shards: require the window, and require
+    # it to be THIS shard's slice.
+    if int(getattr(checkpoint, "shard_index", 0)) != int(shard_index):
+        return None
+    if int(shard_index) and not checkpoint_window_is_shards(
+        checkpoint, int(shard_index), int(num_shards)
+    ):
+        return None
+    return checkpoint
 
 
 def _as_bytes32(value: Any) -> bytes:

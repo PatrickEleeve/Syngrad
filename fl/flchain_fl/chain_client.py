@@ -336,6 +336,10 @@ class InMemoryChainClient:
         # per (task, shard). Legacy single-shard flows are shard 0.
         self.rounds: dict[tuple[int, int], dict[str, Any]] = {}
         self.round_outcomes: dict[tuple[int, int, int], dict[str, Any]] = {}
+        # Twin of `Aggregation.FinalizedEpochRounds`: (task, epoch) ->
+        # [(shard, round_id), ...], written when the epoch barrier completes.
+        self.finalized_epoch_rounds: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        self._epoch_shard_rounds: dict[tuple[int, int], dict[int, int]] = {}
         self.canonical_checkpoints: dict[tuple[int, int], dict[str, Any]] = {}
         # Epoch barrier, keyed by (task_id, training_epoch) like the
         # spec-23 pallet: shards that OPENED a round this task epoch, and
@@ -516,6 +520,64 @@ class InMemoryChainClient:
             ),
             "calibration_manifest_hash": b"\x02" * 32,
         }
+
+    def audit_beacon_for(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> bytes | None:
+        """In-memory twin of the pinned audit beacon read."""
+        stored = self.audit_beacons.get(
+            (int(task_id), str(worker), int(epoch), int(shard_index))
+        )
+        if stored is None:
+            return None
+        beacon, _num_leaves = _decode_audit_beacon(stored)
+        return beacon
+
+    def update_binding_context(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> dict[str, Any] | None:
+        """In-memory twin: beacon + committed update facts for one audit.
+
+        Tests set ``update_binding_params[task_id]`` to
+        ``{"quantization_bits": .., "num_shards": ..}``; without it the
+        binding is unavailable, exactly like a chain that cannot supply it.
+        """
+        params = getattr(self, "update_binding_params", {}).get(int(task_id))
+        beacon = self.audit_beacon_for(task_id, worker, epoch, shard_index)
+        if params is None or beacon is None:
+            return None
+        for payload in self.list_commitments(int(task_id)):
+            if (
+                int(payload.get("epoch", -1)) == int(epoch)
+                and int(payload.get("shard_index", -1)) == int(shard_index)
+                and str(payload.get("worker", payload.get("worker_id", "")))
+                == str(worker)
+            ):
+                meta = payload.get("vector_meta")
+                if meta is None:
+                    return {"has_update": False}
+                if "vector_len" not in meta or payload.get("update_root") is None:
+                    return None
+                return {
+                    "has_update": True,
+                    "beacon": beacon,
+                    "update_root": bytes(payload["update_root"]),
+                    "vector_len": int(meta["vector_len"]),
+                    "quantization_bits": int(params["quantization_bits"]),
+                    "num_shards": int(params["num_shards"]),
+                }
+        return None
+
+    def get_finalized_epoch_rounds(
+        self, task_id: int, epoch: int
+    ) -> list[tuple[int, int]] | None:
+        """In-memory twin of `Aggregation.FinalizedEpochRounds`."""
+        rounds = self.finalized_epoch_rounds.get((int(task_id), int(epoch)))
+        return None if rounds is None else list(rounds)
+
+    def task_audit_policy(self, task_id: int) -> dict[str, Any] | None:
+        """In-memory twin of the task-level audit policy lookup."""
+        return getattr(self, "task_audit_policies", {}).get(int(task_id))
 
     def audit_execution_policy_epsilon(
         self, task_id: int, worker: str, epoch: int, shard_index: int
@@ -1060,7 +1122,11 @@ class InMemoryChainClient:
         active = self.epoch_active_shards.get(barrier_key, {int(shard_index)})
         progress = self.epoch_shard_progress.setdefault(barrier_key, set())
         progress.add(int(shard_index))
+        rounds = self._epoch_shard_rounds.setdefault(barrier_key, {})
+        rounds[int(shard_index)] = int(state["round_id"])
         if active <= progress:
+            self.finalized_epoch_rounds[barrier_key] = sorted(rounds.items())
+            self._epoch_shard_rounds.pop(barrier_key, None)
             task.epoch += 1
             self.epoch_active_shards.pop(barrier_key, None)
             self.epoch_shard_progress.pop(barrier_key, None)
@@ -1413,14 +1479,16 @@ class InMemoryChainClient:
         )
 
     def get_dp_noise_beacon(self, task_id: int) -> tuple[int, bytes]:
-        """Synthetic non-zero chain beacon for in-memory worker tests."""
-        state = self.rounds.get((int(task_id), 0)) or {}
-        task = self._require_task(task_id)
-        material = (
-            f"in-memory-dp-beacon:{task_id}:{task.epoch}:"
-            f"{state.get('round_id', 0)}:{state.get('attempt', 0)}"
-        ).encode()
-        return task.epoch, hashlib.sha256(material).digest()
+        """Synthetic non-zero chain beacon for in-memory worker tests.
+
+        Stable across calls, like production's immutable-key delayed beacon
+        (`VrfKeyBeaconBlock`): the PoTT round seed and the DP entropy of one
+        round are both derived from it, and an auditor requires them to agree.
+        Per-round freshness comes from the epoch/shard mixed into each seed.
+        """
+        self._require_task(task_id)
+        material = f"in-memory-dp-beacon:{int(task_id)}".encode()
+        return 0, hashlib.sha256(material).digest()
 
     def validate_dp_noise_beacon(
         self,
@@ -3270,6 +3338,35 @@ class SubstrateRPCClient:
             return {"round_id": int(result[0]), "checkpoint_cid": result[1]}
         return dict(result) if isinstance(result, dict) else {"value": result}
 
+    def get_finalized_epoch_rounds(
+        self, task_id: int, epoch: int
+    ) -> list[tuple[int, int]] | None:
+        """`Aggregation.FinalizedEpochRounds[(task, epoch)]` at the finalized head.
+
+        ``[(shard_index, round_id), ...]`` for the rounds whose all-shards
+        barrier completed `epoch`; ``None`` when the key was never written
+        (V2 epochs advance ONLY through that barrier, so `epoch` then
+        precedes the task's first epoch). An empty list means the entries
+        were pruned with their rounds.
+        """
+        finalized_hash = self._get_finalized_head_hash()
+        result = self._query_value(
+            "Aggregation",
+            "FinalizedEpochRounds",
+            [int(task_id), int(epoch)],
+            block_hash=finalized_hash,
+        )
+        if result is None:
+            return None
+        rounds: list[tuple[int, int]] = []
+        for entry in result:
+            if isinstance(entry, dict):
+                shard, round_id = entry.get("col0"), entry.get("col1")
+            else:
+                shard, round_id = entry
+            rounds.append((int(shard), int(round_id)))
+        return rounds
+
     def list_pending_audits(self, task_id: int) -> list[dict[str, Any]]:
         """Pending probabilistic-audit requests for a task."""
         result = self._query_value("FlPow", "PendingAudits", [task_id])
@@ -3505,6 +3602,69 @@ class SubstrateRPCClient:
         count = int(self._constant("FlPow", "AuditedStepsPerRound", default=3))
         return derive_audit_steps(bytes(_hash32_bytes(beacon)), num_leaves, count)
 
+    def audit_beacon_for(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> bytes | None:
+        """The pinned delayed beacon of one audit (`FlPow.AuditBeacons`).
+
+        The same value `audit_steps_for` derives steps from; ADR 0045 also
+        derives the bound update coordinates from it.
+        """
+        key = self._audit_key(task_id, worker, epoch, shard_index)
+        stored = self._query_value("FlPow", "AuditBeacons", ["0x" + key.hex()])
+        if not stored:
+            return None
+        beacon, _num_leaves = _decode_audit_beacon(stored)
+        return beacon
+
+    def update_binding_context(
+        self, task_id: int, worker: str, epoch: int, shard_index: int
+    ) -> dict[str, Any] | None:
+        """Chain facts an audit needs to bind the update to the transcript.
+
+        Everything comes from one finalized state: the audit beacon and the
+        commitment's `update_root` (via the v5 reveal context), the
+        committed `vector_meta.vector_len`, and the task's quantization bits
+        and shard count. `None` = not available; the auditor abstains.
+        """
+        context = self.get_audit_reveal_context(task_id, worker, epoch, shard_index)
+        if context is None:
+            return None
+        commitment = _find_audit_reveal_commitment(
+            self.list_commitments(int(task_id), block_hash=context.finalized_block_hash),
+            worker=worker,
+            worker_account=context.worker_account,
+            epoch=int(epoch),
+            shard_index=int(shard_index),
+        )
+        if commitment is None:
+            return None
+        vector_meta = _field_value(commitment, "vector_meta", "vectorMeta")
+        if vector_meta is None:
+            # A norm-only (V1) commitment: there is no update to bind.
+            return {"has_update": False}
+        task = self._query_value(
+            "TaskRegistry",
+            "Tasks",
+            [int(task_id)],
+            block_hash=context.finalized_block_hash,
+        )
+        if not isinstance(task, dict):
+            return None
+        sketch = task.get("sketch_config")
+        if isinstance(sketch, dict) and set(sketch) == {"Some"}:
+            sketch = sketch["Some"]
+        if not isinstance(sketch, dict):
+            return None
+        return {
+            "has_update": True,
+            "beacon": bytes(context.beacon),
+            "update_root": bytes(context.update_root),
+            "vector_len": int(_field_value(vector_meta, "vector_len", "vectorLen")),
+            "quantization_bits": int(sketch["quantization_bits"]),
+            "num_shards": len(list(_mapping_get(task, "crt_primes"))),
+        }
+
     def audit_execution_policy(
         self, task_id: int, worker: str, epoch: int, shard_index: int
     ) -> dict[str, Any] | None:
@@ -3518,6 +3678,24 @@ class SubstrateRPCClient:
         )
         if policy_id is None:
             return None
+        return self._read_audit_policy(policy_id)
+
+    def task_audit_policy(self, task_id: int) -> dict[str, Any] | None:
+        """The audit-execution policy that WILL govern `task_id`'s audits.
+
+        `TaskAuditPolicies[task]`, else the genesis `DefaultAuditPolicy` —
+        the same resolution the pallet snapshots at audit selection. A worker
+        reads it before training so it can refuse to run a profile the chain
+        has not calibrated (the audit would otherwise FAIL it).
+        """
+        policy_id = self._query_value("FlPow", "TaskAuditPolicies", [int(task_id)])
+        if policy_id is None:
+            policy_id = self._query_value("FlPow", "DefaultAuditPolicy", [])
+        if policy_id is None:
+            return None
+        return self._read_audit_policy(policy_id)
+
+    def _read_audit_policy(self, policy_id: Any) -> dict[str, Any] | None:
         policy = self._query_value("FlPow", "AuditPolicies", [policy_id])
         if not policy:
             return None
