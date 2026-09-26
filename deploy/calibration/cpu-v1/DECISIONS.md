@@ -1,9 +1,12 @@
 # Campaign `cpu-v1` — operator decision record
 
-Status: **PAUSED before the `up` phase.** No VMs were ever created. See
-"Halt" below. The ε ceiling derivation in §1 is complete and pre-committed;
-it is recorded here so it survives the pause and can be reused verbatim by
-the re-run, which must restart from the `image` phase on a new commit.
+Status: **RUNNING on `2431d07`** (spec 40 / ADR 0047, "stop verifying VSS
+NIZKs on chain"). The campaign was paused before `up` on the earlier commit
+`985971e` and restarted from the `image` phase on `2431d07`; see §4 for that
+halt and §5 for the restart.
+
+`EPSILON_CEILING = 0.0005` was pre-committed during the paused attempt, before
+any validation round existed anywhere, and is reused verbatim (§1, §5).
 
 Campaign: `cpu-v1` · profile `mnist-cnn`, k=50, m=3, batch=8, clip=10.0,
 `scale_log2`=16 · gate `confidence=0.95`, `max_fp=0.001`, `epsilon_scale=6`.
@@ -151,14 +154,17 @@ the checkpoint-lifecycle item above as an open gap rather than a cleared one.
 
 ---
 
-## 3. Local deviations from the checked-in script
+## 3. Build-plumbing fixes — now upstream, no local deviation
 
-Two build-plumbing edits to `scripts/gcp/fleet_calibration.sh` were needed to
-get Cloud Build to run. Both are **local and uncommitted**, and both are
-deliberately still present in the working tree at the halt, because the re-run
-needs them. Neither is part of this directory's artifacts and neither is
-committed to the campaign branch. They should be either upstreamed as a
-proper fix or dropped once the campaign is done.
+Two build-plumbing problems blocked Cloud Build on the first attempt. They
+were worked around locally then, and `2431d07` has since **upstreamed both**
+as parameters, so the campaign now runs the checked-in script with **no local
+modification** (verified: clean working tree at the restart).
+
+- `BUILD_MACHINE_TYPE`, default empty → the default build pool.
+- `BUILD_TARGETARCH`, default `amd64` → passed as `--build-arg TARGETARCH=`.
+
+The original failures, for the record:
 
 1. **Removed `options: machineType: E2_HIGHCPU_32`.** Cloud Build returned
    `FAILED_PRECONDITION: due to quota restrictions, Cloud Build cannot run
@@ -173,7 +179,7 @@ proper fix or dropped once the campaign is done.
    and it selects the CPU `torch==2.10.0` wheel the documented profile
    requires.
 
-Both affect only how the image is built, not what goes into it: the image is
+Neither affects what goes into the image, only how it is built: the image is
 still built from `git archive <ref>` with the same Dockerfile and the same
 Debian mirror build args, and every phase still consumes it by `@sha256`
 digest. Neither changes the runtime fingerprint, which is computed inside the
@@ -217,3 +223,41 @@ State at the halt:
   scale, re-run the §1 measurement first.
 
 Re-run: set `FLCHAIN_REF` to the new commit and start again from `image`.
+
+---
+
+## 5. Restart on `2431d07`
+
+`FLCHAIN_REF=2431d072bd7f34d4d528d5de958e802b96ba3c76` — "stop verifying VSS
+NIZKs on chain (spec 40, ADR 0047)". Restarted from the `image` phase, as the
+fingerprint rule in §4 requires.
+
+### Why the §1 ceiling is reused rather than re-measured
+
+§1 states the condition for re-measurement: the derivation depends only on
+training dynamics, so it must be redone if the commit changes `model_zoo.py`,
+`trainer.py`, `data_loader.py`, or the `pott.py` quantization scale.
+
+Checked `git diff --name-only 985971e 2431d07` (25 files). **None of those
+files is touched**, and neither are `step_reexec.py`, `model_vector.py` or
+`transcript_audit.py` — so the audit metric, the re-execution path and the
+per-step update magnitudes are all unchanged. `EPSILON_CEILING = 0.0005` is
+therefore reused exactly, still pre-committed relative to every validation
+round that will be emitted.
+
+Spec 40 removes on-chain VSS NIZK verification, which is a separate control
+from PoTT transcript re-execution; it does not touch what check 4 compares or
+the tolerance it compares against.
+
+### What did change, and why a rebuild was still mandatory
+
+`fl/flchain_fl/chain_client.py` is in `RUNTIME_SOURCE_FILES`, so its new
+SHA-256 changes `model_runtime_fingerprint`. The candidate and manifest freeze
+that fingerprint and production verifiers re-derive it locally, so evidence
+from `985971e` would not match the deployed commit. The image and all evidence
+are rebuilt from `2431d07`; nothing is carried over.
+
+Other changed files in fingerprint scope: none beyond `chain_client.py`. The
+remaining 24 files are chain-side Rust (`fl-pow` verification, runtime,
+weights), docs/ADR, protocol manifest, tests, and the calibration script
+itself.
