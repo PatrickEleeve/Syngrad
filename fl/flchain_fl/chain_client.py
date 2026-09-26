@@ -336,6 +336,10 @@ class InMemoryChainClient:
         # per (task, shard). Legacy single-shard flows are shard 0.
         self.rounds: dict[tuple[int, int], dict[str, Any]] = {}
         self.round_outcomes: dict[tuple[int, int, int], dict[str, Any]] = {}
+        # Twin of `Aggregation.FinalizedEpochRounds`: (task, epoch) ->
+        # [(shard, round_id), ...], written when the epoch barrier completes.
+        self.finalized_epoch_rounds: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        self._epoch_shard_rounds: dict[tuple[int, int], dict[int, int]] = {}
         self.canonical_checkpoints: dict[tuple[int, int], dict[str, Any]] = {}
         # Epoch barrier, keyed by (task_id, training_epoch) like the
         # spec-23 pallet: shards that OPENED a round this task epoch, and
@@ -563,6 +567,13 @@ class InMemoryChainClient:
                     "num_shards": int(params["num_shards"]),
                 }
         return None
+
+    def get_finalized_epoch_rounds(
+        self, task_id: int, epoch: int
+    ) -> list[tuple[int, int]] | None:
+        """In-memory twin of `Aggregation.FinalizedEpochRounds`."""
+        rounds = self.finalized_epoch_rounds.get((int(task_id), int(epoch)))
+        return None if rounds is None else list(rounds)
 
     def task_audit_policy(self, task_id: int) -> dict[str, Any] | None:
         """In-memory twin of the task-level audit policy lookup."""
@@ -1111,7 +1122,11 @@ class InMemoryChainClient:
         active = self.epoch_active_shards.get(barrier_key, {int(shard_index)})
         progress = self.epoch_shard_progress.setdefault(barrier_key, set())
         progress.add(int(shard_index))
+        rounds = self._epoch_shard_rounds.setdefault(barrier_key, {})
+        rounds[int(shard_index)] = int(state["round_id"])
         if active <= progress:
+            self.finalized_epoch_rounds[barrier_key] = sorted(rounds.items())
+            self._epoch_shard_rounds.pop(barrier_key, None)
             task.epoch += 1
             self.epoch_active_shards.pop(barrier_key, None)
             self.epoch_shard_progress.pop(barrier_key, None)
@@ -3322,6 +3337,35 @@ class SubstrateRPCClient:
         if isinstance(result, (list, tuple)) and len(result) == 2:
             return {"round_id": int(result[0]), "checkpoint_cid": result[1]}
         return dict(result) if isinstance(result, dict) else {"value": result}
+
+    def get_finalized_epoch_rounds(
+        self, task_id: int, epoch: int
+    ) -> list[tuple[int, int]] | None:
+        """`Aggregation.FinalizedEpochRounds[(task, epoch)]` at the finalized head.
+
+        ``[(shard_index, round_id), ...]`` for the rounds whose all-shards
+        barrier completed `epoch`; ``None`` when the key was never written
+        (V2 epochs advance ONLY through that barrier, so `epoch` then
+        precedes the task's first epoch). An empty list means the entries
+        were pruned with their rounds.
+        """
+        finalized_hash = self._get_finalized_head_hash()
+        result = self._query_value(
+            "Aggregation",
+            "FinalizedEpochRounds",
+            [int(task_id), int(epoch)],
+            block_hash=finalized_hash,
+        )
+        if result is None:
+            return None
+        rounds: list[tuple[int, int]] = []
+        for entry in result:
+            if isinstance(entry, dict):
+                shard, round_id = entry.get("col0"), entry.get("col1")
+            else:
+                shard, round_id = entry
+            rounds.append((int(shard), int(round_id)))
+        return rounds
 
     def list_pending_audits(self, task_id: int) -> list[dict[str, Any]]:
         """Pending probabilistic-audit requests for a task."""

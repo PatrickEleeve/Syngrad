@@ -145,6 +145,20 @@ should regenerate rather than copying those values into another manifest.
   count; `{"has_update": False}` for a norm-only V1 commitment, which has
   nothing to bind); new `TorchStepReexecutor.parameter_layouts()`. PoTT now
   refuses non-dense (`FLCHAIN_COMPRESSION`) updates.
+- **Verified global model** (ADR 0046; no runtime or protocol bump). New
+  client read `get_finalized_epoch_rounds(task, epoch)` →
+  `Aggregation.FinalizedEpochRounds` at the finalized head (`None` = never
+  written). New `flchain_fl.global_model` and module-level
+  `verifier.fetch_verified_checkpoint` / `fetch_manifest_checkpoint` /
+  `checkpoint_window_is_shards`; `RoundVerifier` delegates to them with
+  unchanged behaviour. New worker env `FLCHAIN_GLOBAL_DA_URL|DIR|BACKEND`,
+  required for calibrated production workers, which also cannot disable
+  `FLCHAIN_PULL_GLOBAL`. Production PoTT verifiers require `VERIFIER_DA_*`.
+  `TranscriptAuditor(global_model=...)` adds `start_state_not_global` (FAIL)
+  and `global_model_unavailable` (soft). `global_model.py` joins the
+  runtime-fingerprint sources. Rollout: provision the worker DA replica
+  before upgrading; a worker that cannot verify its base model sits out
+  epochs.
   `fl/flchain_fl/update_binding.py` joins the runtime-fingerprint sources.
   Rollout: upgrade workers and verifiers together and regenerate calibration
   artifacts (the source digest changed).

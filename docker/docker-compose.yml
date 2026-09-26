@@ -111,6 +111,11 @@ x-worker-env: &worker-env
   # audit the worker cannot answer, which scores as a failed audit.
   FLCHAIN_POTT: ${FLCHAIN_POTT:-0}
   FLCHAIN_POTT_DIR: /var/lib/flchain/pott
+  # ADR 0046: chain-anchored global-model checkpoints (required in production).
+  FLCHAIN_PULL_GLOBAL: ${FLCHAIN_PULL_GLOBAL:-1}
+  FLCHAIN_GLOBAL_DA_URL: ${FLCHAIN_GLOBAL_DA_URL:-}
+  FLCHAIN_GLOBAL_DA_DIR: ${FLCHAIN_GLOBAL_DA_DIR:-}
+  FLCHAIN_GLOBAL_DA_BACKEND: ${FLCHAIN_GLOBAL_DA_BACKEND:-}
   MAX_ROUNDS: ${MAX_ROUNDS:-0}
   ROUND_INTERVAL_SECONDS: ${ROUND_INTERVAL_SECONDS:-5}
   HOME: /tmp/flchain

@@ -124,6 +124,10 @@ FINDING_UPDATE_BINDING_MISMATCH = "update_binding_mismatch"
 #: The verifier cannot evaluate the binding (chain context, model layout, or
 #: every sampled coordinate outside the modelled layout). Soft.
 FINDING_UPDATE_BINDING_UNAVAILABLE = "update_binding_unavailable"
+#: The round did not start from the chain-canonical global model (ADR 0046).
+FINDING_START_STATE_MISMATCH = "start_state_not_global"
+#: The canonical global model could not be established. Soft.
+FINDING_GLOBAL_MODEL_UNAVAILABLE = "global_model_unavailable"
 #: The reveal does not open the seed's beacon (pre-ADR-0043 worker), so the
 #: seed cannot be tied to the audited epoch. Soft, like the above.
 FINDING_SEED_UNBOUND = "round_seed_unbound"
@@ -136,6 +140,7 @@ _SOFT_FINDINGS = frozenset(
         FINDING_TRAJECTORY_UNAVAILABLE,
         FINDING_SEED_UNBOUND,
         FINDING_UPDATE_BINDING_UNAVAILABLE,
+        FINDING_GLOBAL_MODEL_UNAVAILABLE,
     }
 )
 
@@ -286,10 +291,16 @@ class TranscriptAuditor:
         *,
         reexecutor: Any = None,
         epsilon: float | None = None,
+        global_model: Any = None,
     ) -> None:
         self._chain = chain
         self._reexecutor = reexecutor
         self._epsilon = epsilon
+        #: Optional `(task_id=, epoch=, shard_index=) -> list[float]`: the
+        #: float32 model a round of that epoch must start from, in update
+        #: order (ADR 0046). Production verifiers configure it; without it
+        #: the start state is not compared.
+        self._global_model = global_model
 
     def audit(
         self,
@@ -867,7 +878,23 @@ class TranscriptAuditor:
             return unavailable(f"update binding inputs: {str(exc)[:100]}")
 
         from .sketch import verify_coordinate_opening
-        from .update_binding import map_update_coordinate
+        from .update_binding import layouts_have_no_buffers, map_update_coordinate
+
+        global_state: list[float] | None = None
+        global_findings: list[AuditFinding] = []
+        if self._global_model is not None and layouts_have_no_buffers(layouts):
+            try:
+                global_state = list(
+                    self._global_model(
+                        task_id=task_id, epoch=epoch, shard_index=shard_index
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - unavailability, not guilt
+                global_findings = [
+                    AuditFinding(
+                        FINDING_GLOBAL_MODEL_UNAVAILABLE, detail=str(exc)[:120]
+                    )
+                ]
 
         def mismatch(detail: str, step: int = -1) -> list[AuditFinding]:
             return [
@@ -927,6 +954,32 @@ class TranscriptAuditor:
             )
             if start is None or final is None:
                 return mismatch(f"coordinate {index} state openings are invalid", index)
+            if global_state is not None:
+                if not 0 <= target.full_index < len(global_state):
+                    global_findings = [
+                        AuditFinding(
+                            FINDING_GLOBAL_MODEL_UNAVAILABLE,
+                            detail="global model shorter than the update layout",
+                        )
+                    ]
+                    global_state = None
+                else:
+                    expected_start = int(
+                        round(global_state[target.full_index] * 2 ** int(scale_log2))
+                    )
+                    # One unit of slack for fleet float32 rounding; a round
+                    # started from another model differs by far more.
+                    if abs(start - expected_start) > 1:
+                        return [
+                            AuditFinding(
+                                FINDING_START_STATE_MISMATCH,
+                                step=index,
+                                detail=(
+                                    f"coordinate {index}: start {start} != "
+                                    f"canonical global {expected_start}"
+                                ),
+                            )
+                        ]
             expected_value = clip_scale * (final - start) * theta_unit
             if abs(value * update_unit - expected_value) > tolerance:
                 return mismatch(
@@ -937,7 +990,7 @@ class TranscriptAuditor:
             checked += 1
         if checked == 0:
             return unavailable("no sampled coordinate maps onto the parameter state")
-        return []
+        return global_findings
 
     def _resolve_policy(
         self,

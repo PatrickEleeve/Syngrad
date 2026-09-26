@@ -50,6 +50,15 @@ Version tags use the `vX.Y.Z` format.
   a missing skeleton, beacon or update opening is a FAIL, not an abstention,
   and a v1 transcript under a calibrated policy is off-profile.
 
+- Workers no longer take the global model on the aggregator's word
+  (ADR 0046). Each epoch's starting model is rebuilt from the chain
+  (`FinalizedEpochRounds`, round outcome, DA manifest hash chain) and loaded
+  as `init + verified delta`. Production skips an epoch it cannot verify.
+  Audits now FAIL a round whose opened start state is not the canonical
+  global model, so starting from a stale or poisoned base model is no longer
+  a way to pass. New production settings: `FLCHAIN_GLOBAL_DA_URL|DIR` for
+  workers; `VERIFIER_DA_*` is now also required for PoTT verifiers.
+
 ### Operations
 
 - `scripts/gcp/fleet_calibration.sh` automates the two-host ε calibration

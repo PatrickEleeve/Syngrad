@@ -19,6 +19,7 @@ from flchain_fl.transcript_audit import (
     FINDING_COMMITMENT_MISMATCH,
     FINDING_CONTEXT_MISMATCH,
     FINDING_EXECUTION_PROFILE_MISMATCH,
+    FINDING_GLOBAL_MODEL_UNAVAILABLE,
     FINDING_LEAF_PATH_INVALID,
     FINDING_MALFORMED,
     FINDING_NO_DATASET_COMMITMENT,
@@ -26,6 +27,7 @@ from flchain_fl.transcript_audit import (
     FINDING_NOT_REEXECUTABLE,
     FINDING_SEED_MISMATCH,
     FINDING_SEED_UNBOUND,
+    FINDING_START_STATE_MISMATCH,
     FINDING_STEP_MISMATCH,
     FINDING_TRAJECTORY_DISCONTINUITY,
     FINDING_TRAJECTORY_ROOT_MISMATCH,
@@ -209,6 +211,8 @@ def _make_round(tmp_path, *, pott_version=None, clip=UPDATE_CLIP):
         "quantized": quantized,
         "salts": salts,
         "update_root": update_root,
+        # θ_0 in update order: what the chain-canonical global model must be.
+        "start_state": before,
     }
 
 
@@ -1363,3 +1367,46 @@ def test_a_missing_binding_with_an_unreadable_context_abstains(honest_round):
     reveal.pop("update_binding")
     result = _audit(honest_round, reveal=reveal)
     assert result.verdict is AuditVerdict.INCONCLUSIVE
+
+
+
+# --- the round starts from the chain-canonical global model (ADR 0046) ---
+
+
+def _global_provider(values=None, *, error=None):
+    def provider(**_scope):
+        if error is not None:
+            raise error
+        return values
+
+    return provider
+
+
+def test_a_round_started_from_the_canonical_global_model_passes(honest_round):
+    from flchain_fl.global_model import global_start_state
+
+    canonical = global_start_state(
+        honest_round["start_state"], [0.0] * len(honest_round["start_state"])
+    )
+    result = _audit(honest_round, global_model=_global_provider(canonical))
+    assert result.verdict is AuditVerdict.PASS, result.findings
+
+
+def test_a_round_started_from_another_model_fails(honest_round):
+    # E.g. a stale local model, or one an aggregator fed the worker: the
+    # trajectory, the update and the binding are all self-consistent.
+    other = [value + 0.05 for value in honest_round["start_state"]]
+    result = _audit(honest_round, global_model=_global_provider(other))
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_START_STATE_MISMATCH]
+
+
+def test_an_unavailable_global_model_abstains(honest_round):
+    from flchain_fl.global_model import GlobalModelUnavailable
+
+    result = _audit(
+        honest_round,
+        global_model=_global_provider(error=GlobalModelUnavailable("DA offline")),
+    )
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert [f.kind for f in result.findings] == [FINDING_GLOBAL_MODEL_UNAVAILABLE]

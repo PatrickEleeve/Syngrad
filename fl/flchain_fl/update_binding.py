@@ -24,9 +24,25 @@ from typing import Any
 
 __all__ = [
     "CoordinateTarget",
+    "layouts_have_no_buffers",
     "map_update_coordinate",
     "model_layouts",
 ]
+
+
+def layouts_have_no_buffers(layouts: Any) -> bool:
+    """True when `state_dict()` holds exactly the parameters.
+
+    Only then is the update order also the trainable-parameter order the
+    worker's global-model pull uses, so a global-model coordinate can be
+    compared with a PoTT state coordinate (ADR 0046).
+    """
+    try:
+        parameters = {str(n): int(k) for n, k in layouts["parameters"]}
+        state = {str(n): int(k) for n, k in layouts["state"]}
+    except (KeyError, TypeError, ValueError):
+        return False
+    return parameters == state
 
 
 def model_layouts(model: Any) -> dict[str, list[list[Any]]]:
@@ -55,6 +71,9 @@ class CoordinateTarget:
 
     kind: str
     state_index: int = -1
+    #: Index in the full-length update order (`state_dict()` sorted by
+    #: name) — the order the global model's `accumulated_delta` uses.
+    full_index: int = -1
 
 
 def map_update_coordinate(
@@ -99,6 +118,6 @@ def map_update_coordinate(
             inner = full_index - cursor
             if name not in parameter_offset or parameter_size[name] != count:
                 return CoordinateTarget("unbound")
-            return CoordinateTarget("state", parameter_offset[name] + inner)
+            return CoordinateTarget("state", parameter_offset[name] + inner, full_index)
         cursor += count
     return CoordinateTarget("unbound")  # pragma: no cover - full_index < full_len

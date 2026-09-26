@@ -193,6 +193,44 @@ def _derive_local_runtime_fingerprint(
     return bytes.fromhex(runtime_profile_fingerprint(profile))
 
 
+def _build_global_model_provider(chain, trainer, *, deployment_mode):
+    """ADR 0046: the float32 model an audited round had to start from.
+
+    `init` is this verifier's own deterministic build (the same seeded model
+    zoo the worker uses); the delta is the chain-anchored DA checkpoint read
+    from the verifier's independent replica. Development without a DA store
+    skips the start-state comparison; production refuses to run without it.
+    """
+    from flchain_fl.global_model import canonical_global_delta, global_start_state
+    from flchain_fl.model_vector import flatten_trainable_state
+    from flchain_fl.verifier import DAFetcher
+
+    fetcher = DAFetcher.from_env()
+    if fetcher is None:
+        if deployment_mode == "production":
+            raise RuntimeError(
+                "production PoTT verifiers need VERIFIER_DA_URL or VERIFIER_DA_DIR "
+                "to check that audited rounds started from the global model"
+            )
+        return None
+    init, _manifest = flatten_trainable_state(trainer.model)
+    cache: dict[tuple[int, int], list[float]] = {}
+
+    def provider(*, task_id, epoch, shard_index):
+        del shard_index  # the global model spans every shard window
+        key = (int(task_id), int(epoch))
+        if key not in cache:
+            delta = canonical_global_delta(
+                chain, fetcher, task_id=int(task_id), epoch=int(epoch), length=len(init)
+            )
+            if len(cache) >= 4:
+                cache.pop(next(iter(cache)))
+            cache[key] = global_start_state(init, delta)
+        return cache[key]
+
+    return provider
+
+
 def build_audit_voter(chain):
     """This account's commit-reveal audit voter, or `None` if PoTT is off.
 
@@ -340,6 +378,11 @@ def build_audit_voter(chain):
         chain,
         reexecutor=TorchStepReexecutor(factory),
         epsilon=epsilon_provider,
+        global_model=_build_global_model_provider(
+            chain,
+            profile_trainer,
+            deployment_mode=deployment_mode,
+        ),
     )
     return AuditCommitteeVoter(
         chain,

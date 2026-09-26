@@ -49,6 +49,7 @@ RUNTIME_SOURCE_FILES = (
     "fl/flchain_fl/data_loader.py",
     "fl/flchain_fl/dp.py",
     "fl/flchain_fl/dp_audit.py",
+    "fl/flchain_fl/global_model.py",
     "fl/flchain_fl/gradient_quantizer.py",
     "fl/flchain_fl/loss_eval.py",
     "fl/flchain_fl/model_sharding.py",

@@ -424,6 +424,26 @@ def calibrated_profile_findings(
     for key in required_pott_flags:
         if env.get(key) != "1":
             findings.append(f"calibrated production mode requires {key}=1")
+    if worker_enabled:
+        # ADR 0046: an audit FAILs a round that did not start from the
+        # chain-anchored global model, so the worker must be able to verify it.
+        if not (
+            env.get("FLCHAIN_GLOBAL_DA_URL", "").strip()
+            or env.get("FLCHAIN_GLOBAL_DA_DIR", "").strip()
+        ):
+            findings.append(
+                "calibrated production worker requires FLCHAIN_GLOBAL_DA_URL or "
+                "FLCHAIN_GLOBAL_DA_DIR (global-model checkpoint replica)"
+            )
+        if env.get("FLCHAIN_PULL_GLOBAL", "1").strip().lower() in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }:
+            findings.append(
+                "calibrated production worker cannot disable FLCHAIN_PULL_GLOBAL"
+            )
 
     worker_model = env.get("WORKER_MODEL", "").strip()
     verifier_model = env.get("VERIFIER_EVAL_MODEL", "").strip()

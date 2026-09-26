@@ -6929,6 +6929,105 @@ def _trainer_update_vector_length(trainer: Any) -> int:
 
 
 
+def _global_model_fetcher() -> Any:
+    """DA store holding the chain-anchored round checkpoints (ADR 0046).
+
+    Workers read the same kind of independently operated replica verifiers
+    use (`VERIFIER_DA_*`), configured under their own names.
+    """
+    from .verifier import DAFetcher
+
+    return DAFetcher.from_env(
+        {
+            "VERIFIER_DA_URL": os.getenv("FLCHAIN_GLOBAL_DA_URL", ""),
+            "VERIFIER_DA_DIR": os.getenv("FLCHAIN_GLOBAL_DA_DIR", ""),
+            "VERIFIER_DA_BACKEND": os.getenv("FLCHAIN_GLOBAL_DA_BACKEND", ""),
+        }
+    )
+
+
+def require_verified_global_model_source(
+    *,
+    deployment_mode: str,
+    pott_on: bool,
+    task_profile: str,
+    has_baseline: bool,
+    fetcher: Any,
+) -> None:
+    """Production PoTT workers must be able to start from the verified model."""
+    if deployment_mode != "production" or not pott_on or task_profile != "V2Sketch":
+        return
+    if not has_baseline:
+        raise RuntimeError(
+            "production PoTT workers must start every round from the global "
+            "model; FLCHAIN_PULL_GLOBAL cannot be disabled"
+        )
+    if fetcher is None:
+        raise RuntimeError(
+            "production PoTT workers need FLCHAIN_GLOBAL_DA_URL or "
+            "FLCHAIN_GLOBAL_DA_DIR to verify the global model against the chain"
+        )
+
+
+def _load_verified_global_model(
+    trainer: Any,
+    chain_client: Any,
+    fetcher: Any,
+    *,
+    task_id: int,
+    epoch: int,
+    baseline: tuple[list[float], Any],
+    deployment_mode: str,
+) -> bool:
+    """Load ``init + canonical delta`` for `epoch` into the trainer.
+
+    Always loads, including the zero delta of a task's first epoch, so a
+    round never starts from whatever this process trained last. Returns
+    ``False`` when the canonical model cannot be verified: production then
+    skips the epoch, while development keeps the current model and says so.
+    """
+    from .global_model import GlobalModelUnavailable, canonical_global_delta
+    from .model_vector import unflatten
+
+    base, manifest = baseline
+    try:
+        delta = canonical_global_delta(
+            chain_client, fetcher, task_id=task_id, epoch=epoch, length=manifest.total
+        )
+    except GlobalModelUnavailable as exc:
+        print(
+            json.dumps(
+                {
+                    "event": "global_model_unverifiable",
+                    "epoch": epoch,
+                    "error": str(exc)[:200],
+                    "action": "skip_epoch"
+                    if deployment_mode == "production"
+                    else "train_on_current_model",
+                }
+            ),
+            flush=True,
+        )
+        return deployment_mode != "production"
+    import torch
+
+    state = unflatten([base[i] + delta[i] for i in range(manifest.total)], manifest)
+    trainer.model.load_state_dict(
+        {key: torch.tensor(value) for key, value in state.items()}, strict=False
+    )
+    print(
+        json.dumps(
+            {
+                "event": "global_model_verified",
+                "epoch": epoch,
+                "nonzero_coordinates": sum(1 for value in delta if value),
+            }
+        ),
+        flush=True,
+    )
+    return True
+
+
 #: `scripts/check_prod_spec.py::SEED_MODEL_RUNTIME_FINGERPRINT` — the
 #: public-testnet placeholder, never a real runtime's fingerprint.
 _SEED_POLICY_FINGERPRINT = b"\x01" * 32
@@ -7417,6 +7516,19 @@ def main() -> int:
                 ),
                 flush=True,
             )
+    # ADR 0046: the base model comes from the chain-anchored DA checkpoint,
+    # not the aggregator's word. An audit FAILs a round that did not start
+    # from it, so a production PoTT worker must be able to verify it.
+    global_da_fetcher = _global_model_fetcher()
+    from .pott_session import pott_enabled as _pott_on
+
+    require_verified_global_model_source(
+        deployment_mode=deployment_mode,
+        pott_on=_pott_on(),
+        task_profile=task_profile,
+        has_baseline=global_baseline is not None,
+        fetcher=global_da_fetcher,
+    )
 
     # Without an explicit SHARD_INDEX, follow the on-chain shard assignment for
     # this signer (fl-pow rejects commitments for shards the worker is not
@@ -7944,7 +8056,22 @@ def main() -> int:
                         raise
                 registered_epoch = epoch
 
-                if global_baseline is not None:
+                if global_baseline is not None and global_da_fetcher is not None:
+                    if not _load_verified_global_model(
+                        trainer,
+                        chain_client,
+                        global_da_fetcher,
+                        task_id=int(config.chain.task_id),
+                        epoch=int(epoch),
+                        baseline=global_baseline,
+                        deployment_mode=deployment_mode,
+                    ):
+                        # Unverifiable base model: training on it would be
+                        # an audit FAIL. Sit the epoch out and retry; like a
+                        # re-key refusal this does NOT mark it processed.
+                        time.sleep(max(round_interval_seconds, 3.0))
+                        continue
+                elif global_baseline is not None:
                     try:
                         rounds, delta = aggregator_client.fetch_global_model(
                             worker_id=config.worker.worker_id,

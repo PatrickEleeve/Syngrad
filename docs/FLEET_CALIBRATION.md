@@ -412,6 +412,8 @@ AWS_SECRET_ACCESS_KEY=<secret-manager supplied secret key>
 # This is the aggregate-checkpoint replica, not the protocol-5 audit-reveal
 # store below. The verifier must read an independently operated replica.
 VERIFIER_DA_URL=https://independent-da-replica.example/flchain
+# ADR 0046: the worker verifies each epoch's starting model against the chain.
+FLCHAIN_GLOBAL_DA_URL=https://independent-da-replica.example/flchain
 CHAIN_ALLOW_DEV_KEYS=0
 FLCHAIN_ALLOW_INSECURE_GRPC=0
 USE_RUST_VSS=1

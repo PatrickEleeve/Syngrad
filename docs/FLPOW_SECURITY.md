@@ -435,8 +435,11 @@ committed update and of the start/final states, and the auditor requires
 `update ≈ clip · (θ_k − θ_0)` there, so the submitted update must be this
 trajectory's result. For v2 transcripts every one of these openings is
 mandatory (a missing one is FAIL), and the chain-pinned profile makes a v1
-transcript off-profile. Still open: optimizer-state continuity and binding
-`model_root` to the round's canonical checkpoint.
+transcript off-profile. The round's start state must also be the
+chain-canonical global model (ADR 0046). Workers rebuild it from
+`FinalizedEpochRounds` and the DA hash chain rather than trusting the
+aggregator, and the auditor compares the opened `θ_0` coordinates with it.
+Still open: optimizer-state continuity.
 
 **Verdict.** `TranscriptAuditor` runs checks 0–4 and returns a three-state
 `AuditVerdict`: `PASS` only when every selected step was re-executed within

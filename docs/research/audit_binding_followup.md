@@ -11,9 +11,10 @@
 版本、叶格式、SCALE 和签名域均未改变。ADR 0045（PoTT v2）把状态承诺改为
 可按坐标打开的分块 Merkle 根。审计从 beacon 选出 16 个坐标，要求提交的更新
 满足 `update ≈ clip·(θ_k − θ_0)`，结束状态与提交更新因此被绑定。v2 下缺少
-任一打开材料都是 FAIL。以下仍未关闭：优化器状态连续性、`model_root` 与本轮
-规范 checkpoint 的绑定，以及下文要求的真实 admission / V5 envelope / 开发链
-证据。因此外部安全结论仍不扩大。
+任一打开材料都是 FAIL。ADR 0046 让 worker 从链上 `FinalizedEpochRounds` 和
+DA 哈希链重建每个 epoch 的起始全局模型，不再信任聚合器的副本；审计也把
+打开的 `θ_0` 坐标与之比对。以下仍未关闭：优化器状态连续性，以及下文要求的
+真实 admission / V5 envelope / 开发链证据。因此外部安全结论仍不扩大。
 
 ## 要解决的具体问题
 
