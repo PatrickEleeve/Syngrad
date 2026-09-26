@@ -93,10 +93,27 @@ def test_private_bundles_never_leave_the_vms(tmp_path):
         "calibration-manifest.json",
         "audit-policy-candidate.json",
     ]
-    calibrate = _run("calibrate", tmp_path).stdout
-    # Bundles move only VM->VM through the relay, both directions.
-    assert "relay flchain-cal-cpu-v1-a:" in calibrate
-    assert "relay flchain-cal-cpu-v1-b:" in calibrate
+    for phase in ("calibrate", "validate"):
+        out = _run(phase, tmp_path).stdout
+        # Bundles move VM->VM through the staging bucket, both directions,
+        # verified and deleted; the operator relay carries none of them.
+        assert "transfer flchain-cal-cpu-v1-a:" in out
+        assert "transfer flchain-cal-cpu-v1-b:" in out
+        assert "(sha256-verified, then deleted)" in out
+        for line in out.splitlines():
+            if line.startswith("+ relay"):
+                assert "private/" not in line
+
+
+def test_staging_bucket_is_private_scoped_and_destroyed(tmp_path):
+    out = _run("calibrate", tmp_path).stdout
+    assert "--uniform-bucket-level-access --public-access-prevention" in out
+    # Access is granted on the campaign bucket only, never project-wide.
+    (grant,) = [line for line in out.splitlines() if "roles/storage.objectAdmin" in line]
+    assert "buckets add-iam-policy-binding gs://demo-project-flchain-cal-cpu-v1" in grant
+    assert "projects add-iam-policy-binding" not in out
+    down = _run("down", tmp_path).stdout
+    assert "storage rm --recursive gs://demo-project-flchain-cal-cpu-v1" in down
 
 
 def _rendered_build_config(tmp_path: Path, **env: str) -> str:
@@ -121,3 +138,19 @@ def test_image_build_uses_the_default_pool_and_sets_targetarch(tmp_path):
 def test_image_build_machine_type_is_opt_in(tmp_path):
     config = _rendered_build_config(tmp_path, BUILD_MACHINE_TYPE="E2_HIGHCPU_8")
     assert "options:\n  machineType: E2_HIGHCPU_8\n" in config
+
+
+def test_a_rerun_phase_skips_completed_shards_and_reports(tmp_path):
+    # The tool refuses to overwrite an artifact, so a phase resumed after a
+    # dropped operator connection must skip what already exists.
+    out = _run("calibrate", tmp_path).stdout.replace("\\", "")
+    assert "test -s /home/flchain-cal/cpu-v1/private/calibration-a/host-a-{}.json.gz || exec" in out
+    assert "test -s /home/flchain-cal/cpu-v1/reports/calibration/$name.report.json || exec" in out
+
+
+def test_plan_estimate_uses_the_smaller_hosts_vcpus(tmp_path):
+    out = _run(
+        "plan", tmp_path, MACHINE_A="n2-standard-4", MACHINE_B="n2d-standard-4"
+    ).stdout
+    assert "4 vCPUs per host" in out
+    assert "16 vCPUs" not in out

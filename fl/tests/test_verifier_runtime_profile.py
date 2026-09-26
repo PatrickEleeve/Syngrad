@@ -228,3 +228,39 @@ def test_runtime_fingerprint_binds_digest_qualified_container_image(monkeypatch)
     second = verifier_loop._derive_local_runtime_fingerprint("demo", 8, 10.0, 16)
 
     assert first != second
+
+
+@pytest.mark.parametrize("capability", ["AVX512", "AVX2", "DEFAULT"])
+def test_build_fingerprint_ignores_host_detected_cpu_capability(monkeypatch, capability):
+    # One image must fingerprint identically on Intel AVX-512 and AMD AVX2
+    # hosts: torch reports the SIMD level it detected on the running CPU in
+    # its build description, which is a host fact, not a build fact.
+    import torch
+
+    from flchain_fl import runtime_profile
+
+    build = (
+        "PyTorch built with:\n"
+        "  - GCC 11.2\n"
+        f"  - CPU capability usage: {capability}\n"
+        "  - Build settings: BLAS_INFO=mkl, USE_MKLDNN=ON\n"
+    )
+    monkeypatch.setattr(torch.__config__, "show", lambda: build)
+    baseline = build.replace(f"  - CPU capability usage: {capability}\n", "")
+    import hashlib
+
+    assert (
+        runtime_profile.torch_facts()["build_config_sha256"]
+        == hashlib.sha256(baseline.encode()).hexdigest()
+    )
+
+
+def test_build_fingerprint_still_binds_real_build_settings(monkeypatch):
+    import torch
+
+    from flchain_fl import runtime_profile
+
+    monkeypatch.setattr(torch.__config__, "show", lambda: "  - Build settings: USE_MKLDNN=ON\n")
+    on = runtime_profile.torch_facts()["build_config_sha256"]
+    monkeypatch.setattr(torch.__config__, "show", lambda: "  - Build settings: USE_MKLDNN=OFF\n")
+    assert runtime_profile.torch_facts()["build_config_sha256"] != on
