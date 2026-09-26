@@ -269,6 +269,109 @@ Re-run: set `FLCHAIN_REF` to the new commit and start again from `image`.
 
 ---
 
+## 6. `fit` BLOCKED by the pre-committed ceiling on `e6d6919`
+
+The campaign reached `fit` with a clean calibration corpus and **stopped
+there**. The ceiling was not raised. `validate` was not run, and no manifest
+or policy exists.
+
+### The corpus was sound
+
+All 40 reports (20 per direction) on the fixed image
+`@sha256:f60f1320…` from `e6d6919`:
+
+- `runtime_compatible: true` — 40/40 (was 0/40 before the fix)
+- `production_evidence_ready: true` — 40/40
+- `distinct_host_ids: true` — 40/40
+- `inconclusive_rounds: 0` — total across all 40
+- `(emit, audit)` pairs: `(host-a, host-b)` ×20 and `(host-b, host-a)` ×20
+- one `model_runtime_fingerprint` across all 40: `b37952207cbe…`
+- 16,000 summed rounds; 2,400 step observations
+
+Cross-family audits (Intel AVX512 ↔ AMD AVX2) are therefore determinate, which
+is what `e6d6919` set out to restore.
+
+### The blocker
+
+```
+epsilon          0.001879      (= ceil(8 × 2.348e-4) at scale 6)
+epsilon_ceiling  0.0005
+selection_ready  false
+blockers         ["candidate epsilon 0.001879 exceeds safety ceiling 0.0005"]
+```
+
+`fit` selects `max` over per-shard recommendations, and that maximum is driven
+by **one step observation out of 2,400**:
+
+| | max L-inf deviation |
+|---|---|
+| 2,399 of 2,400 observations | ≤ 1.79e-7 (median **2.98e-8**) |
+| `host-b-8`, round 88, step 19 | **2.348e-4** |
+
+That single sample is ~4 orders of magnitude above the median and ~1,300× the
+next largest. Emission is deterministic in `(campaign, phase, round)`, so it
+is a **reproducible property of this profile, not flakiness**.
+
+### Why the block is correct on the merits, not merely procedural
+
+§1 fixed the ceiling at `5.0e-4` because the weakest genuine single training
+step measured `3.43e-3` in L-inf, and a skipped step is the cheapest
+fabrication the audit exists to catch. An ε of `1.879e-3` sits only **1.8×**
+below that weakest genuine step, so a worker that performed no update on a
+probed step would be nearly indistinguishable from an honest one. Accepting it
+would keep the false-positive gate happy while gutting the detection the gate
+is supposed to protect — exactly the failure mode an operator-precommitted
+ceiling exists to prevent.
+
+The ceiling was therefore left at `5.0e-4` and `fit` left blocked.
+
+### The real finding
+
+This profile's honest and adversarial signals are too close together:
+
+```
+honest cross-family tail   2.348e-4
+minimum fabrication        3.43e-3     (~15× apart)
+conventional margin        8×          → no ε satisfies both
+```
+
+With a margin of 8, **no ε is simultaneously false-positive-safe and
+detection-sensitive** for mixed AVX512/AVX2 hosts at `mnist-cnn`, k=50,
+batch=8, fp32, `deterministic_algorithms: false`. Note the corpus found
+exactly one such event in 2,400 observations, so the true tail is
+uncharacterised — it may be worse.
+
+### Open options (operator decision, not taken here)
+
+1. **Shrink the honest tail.** The profile currently records
+   `deterministic_algorithms: false`. Enabling deterministic algorithms,
+   pinning reduction order, or raising working precision could remove the
+   outlier. Any of these changes the runtime fingerprint, so it requires a
+   fresh image and a full recalibration.
+2. **Characterise the tail first.** One event in 2,400 observations does not
+   bound the distribution. More calibration rounds would establish what ε has
+   to cover before any ε is chosen.
+3. **Investigate round 88 / step 19 specifically.** If one operation is
+   responsible, pinning that op may fix the tail without a blanket determinism
+   change.
+4. **Re-derive the detection threshold from the attacker model.** If the
+   deployment genuinely only intends to catch larger fabrications (multi-step
+   skips), a higher ceiling can be justified — but that is a deliberate,
+   documented weakening of the security claim, it must be argued from the
+   attacker model rather than from a desire to pass, and it is **post-hoc**
+   relative to this corpus. The honest form is a fresh pre-committed ceiling
+   and a fresh validation corpus, recorded as such.
+
+### Teardown
+
+`fetch` saved the public artifacts (40 reports + the blocked
+`epsilon-candidate.json`) to this directory; no private file was copied
+(verified: no `*.json.gz`, no `SHA256SUMS`, no `.transferred`). `down` then
+deleted both VMs, their disks and the staging bucket — confirmed 0 instances,
+0 disks, bucket removed. The private reveal bundles died with the disks.
+
+---
+
 ## 4b. First calibration corpus voided — host-detected CPU capability in the build hash
 
 The first complete calibration corpus on `2431d07` (40 cross-audited reports,
