@@ -269,6 +269,69 @@ Re-run: set `FLCHAIN_REF` to the new commit and start again from `image`.
 
 ---
 
+## 4b. First calibration corpus voided — host-detected CPU capability in the build hash
+
+The first complete calibration corpus on `2431d07` (40 cross-audited reports,
+20 per direction) is **void and was deleted**. It was never used for `fit`.
+
+**Symptom.** `calibrate` failed with xargs status 123 (a child exited
+non-zero). All 40 reports were written but every one carried
+`runtime_compatible: false` and `production_evidence_ready: false`, with
+`distinct_host_ids: true` and `inconclusive_rounds: 0`.
+
+**Cause.** Diffing the two hosts' `runtime_profile` showed exactly one
+differing field, `torch.build_config_sha256`. Printing
+`torch.__config__.show()` inside the same image digest on each host explained
+it:
+
+```
+VM A  n2-standard-4  Intel Xeon @2.80GHz   CPU capability usage: AVX512
+VM B  n2d-standard-4 AMD                   CPU capability usage: AVX2
+```
+
+Every other line of the build description was identical. `show()` ends with
+the SIMD level ATen detected on *this* CPU at startup — a host property, not a
+build property — so hashing it made one immutable image fingerprint
+differently on every CPU family. No calibration, verifier or worker could ever
+match across a mixed fleet.
+
+**This was a fingerprint bug, not an evidence-model problem.** It is fixed in
+`e6d6919`, which strips the `CPU capability usage:` line before hashing and
+adds `ATEN_CPU_CAPABILITY` to the recorded numeric environment so a host that
+was *forced* to a dispatch level stays distinguishable from one that detected
+its own. The numeric effect of differing dispatch levels is precisely what
+fleet ε calibration is supposed to measure across machine families, so it
+belongs in the measurement, not in the identity.
+
+Two workarounds were explicitly rejected, because both would have narrowed
+what the campaign can claim in order to satisfy a bug:
+
+- two hosts of the same CPU family — production would then be restricted to a
+  single CPU type;
+- forcing `ATEN_CPU_CAPABILITY` on both hosts — this pins the instruction
+  level rather than measuring across it.
+
+**What the voided corpus did show, for the record** (not admissible as
+evidence, since the fingerprints did not match): cross-family agreement was
+excellent. Over 60 measured samples with 0 inconclusive,
+`max` deviation `5.96e-8`, `p50` `2.98e-8`, `p99` `5.96e-8`, and
+`recommended_epsilon` `1.22e-4` — clamped up to the `8·2^-16` development
+floor, since `8 × 5.96e-8` is far below it. That sits comfortably under the
+pre-committed ceiling of `5.0e-4`, so the AVX512-vs-AVX2 numerical spread was
+never the problem; the identity check was.
+
+**Redone on `e6d6919`.** `runtime_profile.py` is itself in
+`RUNTIME_SOURCE_FILES`, so the fix changes the source-inventory hash and hence
+the fingerprint: the old image, bundles and reports could not be reused under
+any reading. Both VMs were reused, but `private/calibration-a`,
+`private/calibration-b` and `reports/calibration` were deleted on each host
+first (3.1 GB + 3.1 GB + 484 KB per host, including the `.transferred`
+markers) — otherwise the `test -s` resume guards would have skipped the very
+work that had to be redone. `e6d6919` touches no training-dynamics file, so
+the §1 ceiling of `0.0005` carries over unchanged.
+
+---
+
 ## 5. Restart on `2431d07`
 
 `FLCHAIN_REF=2431d072bd7f34d4d528d5de958e802b96ba3c76` — "stop verifying VSS
