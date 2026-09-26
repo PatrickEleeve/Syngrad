@@ -167,10 +167,18 @@ the evidence rules of this runbook:
   earlier commit does not carry over.
 - VMs have no external address, are reached only by IAP SSH, and run as a
   dedicated service account that can only pull from the campaign repository.
-- Private bundles move VM→VM through two encrypted SSH legs relayed by the
-  operator, are never written to the operator's disk, and are destroyed by
-  `down`. `fetch` copies only reports, the candidate, the manifest and the
-  policy.
+- Private bundles (about 8 MB per round, tens of GB for validation) move
+  VM→VM through a private staging bucket, `gs://<project>-flchain-cal-<campaign>`:
+  uniform bucket-level access, public access prevented, and object access
+  granted on that bucket only, to the VM identity only. Transfer is TLS with
+  the VM's own token. The receiver verifies every file against the sender's
+  SHA-256 list, then deletes the staged objects; a failed check keeps them
+  for a retry. `down` deletes the bucket with the VMs, and a 3-day lifecycle
+  rule removes anything left if `down` is never run. Bundles never pass
+  through or land on the operator's machine. `fetch` copies only reports, the
+  candidate, the manifest and the policy. (The first design relayed bundles
+  through the operator's SSH session; at validation size that is tens of GB
+  through one workstation and did not survive the first real campaign.)
 - `fit` refuses to run without `EPSILON_CEILING`. `finalize` never supplies
   the two attestations itself: the operator sets them only when the stated
   facts hold.

@@ -21,9 +21,12 @@
 # DRY_RUN=1 prints every cloud command instead of running it.
 #
 # Private reveal bundles hold raw (synthetic-fixture) batches and full model
-# states. They move host→host only through two IAP-tunnelled SSH legs relayed
-# by the operator, are never written to the operator's disk, and are destroyed
-# with the VMs by `down`.
+# states, about 8 MB per round (tens of GB for validation). They move VM→VM
+# through a private, campaign-scoped Cloud Storage bucket over TLS that only
+# the VM identity can use. They never touch the operator's machine, are
+# deleted from the bucket as soon as the receiving VM has verified their
+# SHA-256, and are destroyed with the VMs and the bucket by `down`; a 3-day
+# lifecycle rule removes anything left behind if `down` is never run.
 #
 # Remote phases run for hours, longer than an IAP SSH session survives. Every
 # remote command is therefore started detached on the VM and polled with short
@@ -70,6 +73,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 : "${ATTEST_INDEPENDENT_VALIDATION:=0}"
 : "${ATTEST_PRODUCTION_PROFILE_SCOPE:=0}"
 : "${POLL_SECONDS:=30}"
+: "${TRANSFER_PARALLELISM:=8}"
 : "${DRY_RUN:=0}"
 : "${STATE_DIR:=$REPO_ROOT/deploy/calibration/$CAMPAIGN_ID}"
 
@@ -231,7 +235,102 @@ remote_audit() {
            --report-out $REMOTE_DIR/reports/$out/\$name.report.json'"
 }
 
-# Stream a directory VM→VM through two IAP SSH legs; nothing lands locally.
+bucket() { echo "gs://${GCP_PROJECT}-flchain-cal-${CAMPAIGN_ID}"; }
+
+# Private staging bucket for bundle transfer. Access is granted on this bucket
+# only, to the VM identity only; nothing project-wide.
+ensure_bucket() {
+  local b sa="${VM_SA_NAME}@${GCP_PROJECT}.iam.gserviceaccount.com" lifecycle
+  b="$(bucket)"
+  lifecycle="$(mktemp)"
+  echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":3}}]}' >"$lifecycle"
+  if [[ "$DRY_RUN" == "1" ]] || ! gcloud storage buckets describe "$b" --project "$GCP_PROJECT" >/dev/null 2>&1; then
+    run gcloud storage buckets create "$b" --project "$GCP_PROJECT" --location "$GCP_REGION" \
+      --uniform-bucket-level-access --public-access-prevention --lifecycle-file "$lifecycle"
+  fi
+  run gcloud storage buckets update "$b" --project "$GCP_PROJECT" --lifecycle-file "$lifecycle"
+  rm -f "$lifecycle"
+  run gcloud storage buckets add-iam-policy-binding "$b" --project "$GCP_PROJECT" \
+    --member "serviceAccount:${sa}" --role roles/storage.objectAdmin
+}
+
+# Remote side of transfer(). COS has curl but no gcloud, so these talk to the
+# Cloud Storage JSON API with the VM identity's metadata token, fetched per
+# file so a multi-hour transfer outlives the one-hour token.
+GCS_REMOTE_LIB="$(cat <<'EOF'
+set -euo pipefail
+API=https://storage.googleapis.com
+tok() {
+  curl -sSf -H 'Metadata-Flavor: Google' \
+    http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token \
+    | sed -E 's/.*"access_token":"([^"]+)".*/\1/'
+}
+put() {
+  sudo curl -sSf --retry 5 -X POST -H "Authorization: Bearer $(tok)" \
+    -H 'Content-Type: application/octet-stream' -T "$DIR/$1" \
+    "$API/upload/storage/v1/b/$BUCKET/o?uploadType=media&name=$ENC_PREFIX$1" >/dev/null
+}
+get() {
+  sudo curl -sSf --retry 5 -H "Authorization: Bearer $(tok)" -o "$DIR/$1" \
+    "$API/storage/v1/b/$BUCKET/o/$ENC_PREFIX$1?alt=media"
+}
+del() {
+  curl -sSf --retry 5 -X DELETE -H "Authorization: Bearer $(tok)" \
+    "$API/storage/v1/b/$BUCKET/o/$ENC_PREFIX$1" >/dev/null
+}
+export -f tok put get del
+export API BUCKET DIR ENC_PREFIX
+EOF
+)"
+
+GCS_UPLOAD="$(cat <<'EOF'
+sudo sh -c 'cd "$1" && sha256sum -- *.json.gz' _ "$DIR" > /tmp/flchain-SHA256SUMS
+n=$(wc -l < /tmp/flchain-SHA256SUMS)
+[ "$n" -gt 0 ] || { echo "no bundles in $DIR" >&2; exit 1; }
+sudo cp /tmp/flchain-SHA256SUMS "$DIR/SHA256SUMS"
+awk '{print $2}' /tmp/flchain-SHA256SUMS | xargs -P "$PAR" -n 1 bash -c 'put "$1"' _
+put SHA256SUMS
+echo "uploaded $n bundles"
+EOF
+)"
+
+GCS_DOWNLOAD="$(cat <<'EOF'
+sudo mkdir -p "$DIR"
+get SHA256SUMS
+awk '{print $2}' "$DIR/SHA256SUMS" | xargs -P "$PAR" -n 1 bash -c 'get "$1"' _
+sudo sh -c 'cd "$1" && sha256sum --quiet -c SHA256SUMS && chmod 0600 ./*.json.gz' _ "$DIR"
+awk '{print $2}' "$DIR/SHA256SUMS" | xargs -P "$PAR" -n 1 bash -c 'del "$1"' _
+del SHA256SUMS
+sudo touch "$DIR/.transferred"
+sudo chown -R 10001:10001 "$ROOT"
+echo "verified $(wc -l < "$DIR/SHA256SUMS") bundles; staging objects deleted"
+EOF
+)"
+
+# Move a private bundle directory VM→VM through the staging bucket. The
+# receiver checks every file against the sender's SHA-256 list, then deletes
+# the staged objects. A directory already verified on the receiver is skipped.
+transfer() {
+  local src="$1" dst="$2" path="$3"
+  local b vars
+  b="$(bucket)"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    echo "+ transfer $src:$REMOTE_DIR/$path -> $b/$path/ -> $dst:$REMOTE_DIR/$path (sha256-verified, then deleted)"
+    return
+  fi
+  if [[ "$(iap_ssh "$dst" "$(zone_of "$dst")" \
+      "sudo test -f $REMOTE_DIR/$path/.transferred && echo yes || echo no" | tr -d '\r' | tail -n 1)" == yes ]]; then
+    echo "+ transfer $path: already verified on $dst, skipping"
+    return
+  fi
+  vars="$(printf 'BUCKET=%q\nDIR=%q\nROOT=%q\nENC_PREFIX=%q\nPAR=%q' \
+    "${b#gs://}" "$REMOTE_DIR/$path" "$REMOTE_DIR" "${path//\//%2F}%2F" "$TRANSFER_PARALLELISM")"
+  ssh_vm "$src" "$(zone_of "$src")" "$vars"$'\n'"$GCS_REMOTE_LIB"$'\n'"$GCS_UPLOAD"
+  ssh_vm "$dst" "$(zone_of "$dst")" "$vars"$'\n'"$GCS_REMOTE_LIB"$'\n'"$GCS_DOWNLOAD"
+}
+
+# Stream a small directory or file VM→VM through two IAP SSH legs (reports and
+# the candidate only; private bundles use transfer()).
 relay() {
   local src="$1" dst="$2" path="$3"
   if [[ "$DRY_RUN" == "1" ]]; then
@@ -354,8 +453,9 @@ cmd_calibrate() {
   # distinct (emit, audit) environment strata.
   remote_emit "$VM_A" host-a calibration "$CAL_ROUNDS" 0 "$CAL_SHARDS" calibration-a
   remote_emit "$VM_B" host-b calibration "$CAL_ROUNDS" 0 "$CAL_SHARDS" calibration-b
-  relay "$VM_A" "$VM_B" private/calibration-a
-  relay "$VM_B" "$VM_A" private/calibration-b
+  ensure_bucket
+  transfer "$VM_A" "$VM_B" private/calibration-a
+  transfer "$VM_B" "$VM_A" private/calibration-b
   remote_audit "$VM_B" host-b calibration-a calibration
   remote_audit "$VM_A" host-a calibration-b calibration
   relay "$VM_A" "$VM_B" reports/calibration
@@ -383,8 +483,9 @@ cmd_validate() {
   vrounds="$(validation_rounds)"
   remote_emit "$VM_A" host-a validation "$vrounds" "$VALIDATION_OFFSET" "$VALIDATION_SHARDS" validation-a
   remote_emit "$VM_B" host-b validation "$vrounds" "$VALIDATION_OFFSET" "$VALIDATION_SHARDS" validation-b
-  relay "$VM_A" "$VM_B" private/validation-a
-  relay "$VM_B" "$VM_A" private/validation-b
+  ensure_bucket
+  transfer "$VM_A" "$VM_B" private/validation-a
+  transfer "$VM_B" "$VM_A" private/validation-b
   local bind="--candidate $REMOTE_DIR/epsilon-candidate.json --confidence $CONFIDENCE --max-fp $MAX_FP"
   remote_audit "$VM_B" host-b validation-a validation $bind
   remote_audit "$VM_A" host-a validation-b validation $bind
@@ -431,6 +532,9 @@ cmd_down() {
   require_project
   run gcloud compute instances delete "$VM_A" --project "$GCP_PROJECT" --zone "$GCP_ZONE_A" --quiet --delete-disks=all
   run gcloud compute instances delete "$VM_B" --project "$GCP_PROJECT" --zone "$GCP_ZONE_B" --quiet --delete-disks=all
+  # The staging bucket and anything still in it (normally empty).
+  run gcloud storage rm --recursive "$(bucket)" --project "$GCP_PROJECT" \
+    || echo "fleet_calibration: bucket $(bucket) already gone"
 }
 
 main() {

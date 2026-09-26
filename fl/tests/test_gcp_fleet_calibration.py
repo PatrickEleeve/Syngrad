@@ -93,10 +93,27 @@ def test_private_bundles_never_leave_the_vms(tmp_path):
         "calibration-manifest.json",
         "audit-policy-candidate.json",
     ]
-    calibrate = _run("calibrate", tmp_path).stdout
-    # Bundles move only VM->VM through the relay, both directions.
-    assert "relay flchain-cal-cpu-v1-a:" in calibrate
-    assert "relay flchain-cal-cpu-v1-b:" in calibrate
+    for phase in ("calibrate", "validate"):
+        out = _run(phase, tmp_path).stdout
+        # Bundles move VM->VM through the staging bucket, both directions,
+        # verified and deleted; the operator relay carries none of them.
+        assert "transfer flchain-cal-cpu-v1-a:" in out
+        assert "transfer flchain-cal-cpu-v1-b:" in out
+        assert "(sha256-verified, then deleted)" in out
+        for line in out.splitlines():
+            if line.startswith("+ relay"):
+                assert "private/" not in line
+
+
+def test_staging_bucket_is_private_scoped_and_destroyed(tmp_path):
+    out = _run("calibrate", tmp_path).stdout
+    assert "--uniform-bucket-level-access --public-access-prevention" in out
+    # Access is granted on the campaign bucket only, never project-wide.
+    (grant,) = [line for line in out.splitlines() if "roles/storage.objectAdmin" in line]
+    assert "buckets add-iam-policy-binding gs://demo-project-flchain-cal-cpu-v1" in grant
+    assert "projects add-iam-policy-binding" not in out
+    down = _run("down", tmp_path).stdout
+    assert "storage rm --recursive gs://demo-project-flchain-cal-cpu-v1" in down
 
 
 def _rendered_build_config(tmp_path: Path, **env: str) -> str:
