@@ -199,9 +199,18 @@ State at the halt:
 
 - `main` at `985971e`; no VM was ever created (`instances list` → 0 items);
   no calibration, validation, candidate, manifest or policy artifact exists.
-- The image build attempted on `985971e` is **superseded** and must not be
-  used as evidence. It was allowed to finish only to confirm the two fixes in
-  §3 work, so the re-run does not hit them again.
+- The image build on `985971e` is **superseded and must not be used as
+  evidence.** It was allowed to finish only to confirm the two fixes in §3
+  work, so the re-run does not hit them again. It succeeded, which confirms
+  both: the default build pool is usable, and `TARGETARCH=amd64` carries the
+  `torch==2.10.0` CPU install and its in-Dockerfile version/CUDA assertion.
+  For traceability, the superseded artifact is
+  `us-central1-docker.pkg.dev/flchain-calib-114444/flchain/flchain-worker@sha256:321f4a7c1917d8af98dd9414af84cdfa788043138cd7f910d711123a69f1a3e5`
+  (tag `cal-985971e0ce8c`). It is built from the wrong commit for spec 40 and
+  must be rebuilt, not reused. No `image-digest` file was written locally,
+  because the local build process was killed for host memory pressure while
+  the server-side build continued; this affected only the local status
+  poller, not the build or any campaign state.
 - §1 (`EPSILON_CEILING = 0.0005`) stands and is reused as-is, since spec 40
   touches chain plumbing rather than training dynamics (see §1 scope). If
   spec 40 also changes the trainer, model zoo, data loader or quantization
