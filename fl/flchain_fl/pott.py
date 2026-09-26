@@ -67,10 +67,27 @@ __all__ = [
     "TranscriptStateStore",
     "TrainingTranscript",
     "AUDIT_REVEAL_VERSION",
+    "POTT_VERSION_CURRENT",
+    "STATE_CHUNK",
+    "UPDATE_BINDING_COORDS",
+    "derive_update_coordinates",
+    "state_chunk_opening",
     "trajectory_skeleton",
+    "verify_state_chunk_opening",
 ]
 
 POTT_VERSION = 1
+#: The transcript format new workers commit to (ADR 0045). It is carried as
+#: `pott_version` in the hyper preimage, so it is bound by
+#: `training_commitment` and an auditor knows which state hash to recompute.
+#: Version 2 makes parameter states coordinate-openable (chunked Merkle), which
+#: is what lets an audit bind the final state to the submitted update.
+POTT_VERSION_CURRENT = 2
+#: Coordinates per leaf of a v2 state commitment. Opening one coordinate
+#: discloses its STATE_CHUNK-coordinate chunk to the audit committee.
+STATE_CHUNK = 16
+#: Update coordinates an audit binds to the trajectory's end states.
+UPDATE_BINDING_COORDS = 16
 #: Version of the transcript-opening JSON a worker publishes under audit.
 #: v2 adds the hash-only `trajectory` skeleton (every committed leaf's
 #: preimage) so the auditor can check parameter continuity across ALL `k`
@@ -92,6 +109,9 @@ _COMMIT_DOMAIN = b"flchain-pott-commit-v1"
 _SEED_DOMAIN = b"flchain-pott-seed-v1"
 _BATCH_DOMAIN = b"flchain-pott-batch-v1"
 _AUDIT_STEP_DOMAIN = b"flchain-pott-audit-step-v1"
+_STATE_V2_DOMAIN = b"flchain-pott-state-v2"
+_STATE_CHUNK_DOMAIN = b"flchain-pott-state-chunk-v2"
+_UPDATE_COORD_DOMAIN = b"flchain-pott-update-coord-v1"
 
 
 def _h(*parts: bytes) -> bytes:
@@ -271,11 +291,134 @@ def dataset_root(records: Sequence[Any], *, salt: bytes) -> bytes:
 
 
 def state_hash(
-    values: Sequence[float], *, scale_log2: int = DEFAULT_SCALE_LOG2
+    values: Sequence[float],
+    *,
+    scale_log2: int = DEFAULT_SCALE_LOG2,
+    version: int = POTT_VERSION,
 ) -> bytes:
-    """Hash of a parameter/optimizer state through the fixed-point encoding."""
+    """Hash of a parameter/optimizer state through the fixed-point encoding.
+
+    v1 hashes the whole encoded vector at once. v2 (ADR 0045) hashes it as a
+    Merkle tree of `STATE_CHUNK`-coordinate chunks, bound to the vector
+    length, so one coordinate can be opened against the same digest.
+    """
     quantized = quantize_vector(list(values), scale=1 << int(scale_log2))
-    return _h(_STATE_DOMAIN, encode_int_vector(quantized))
+    if int(version) == 1:
+        return _h(_STATE_DOMAIN, encode_int_vector(quantized))
+    if int(version) != 2:
+        raise ValueError(f"unsupported PoTT version {version}")
+    return _state_v2_digest(len(quantized), merkle_root(_state_chunk_leaves(quantized)))
+
+
+def _state_chunk_leaf(chunk_index: int, chunk: Sequence[int]) -> bytes:
+    return _h(
+        _STATE_CHUNK_DOMAIN,
+        int(chunk_index).to_bytes(8, "big"),
+        encode_int_vector(list(chunk)),
+    )
+
+
+def _state_chunk_leaves(quantized: Sequence[int]) -> list[bytes]:
+    return [
+        _state_chunk_leaf(start // STATE_CHUNK, quantized[start : start + STATE_CHUNK])
+        for start in range(0, len(quantized), STATE_CHUNK)
+    ]
+
+
+def _state_v2_digest(length: int, chunk_root: bytes) -> bytes:
+    return _h(_STATE_V2_DOMAIN, int(length).to_bytes(8, "big"), chunk_root)
+
+
+def state_chunk_opening(
+    values: Sequence[float],
+    coordinate: int,
+    *,
+    scale_log2: int = DEFAULT_SCALE_LOG2,
+) -> dict[str, Any]:
+    """Open the v2 chunk holding `coordinate` of a state vector."""
+    quantized = quantize_vector(list(values), scale=1 << int(scale_log2))
+    if not 0 <= int(coordinate) < len(quantized):
+        raise IndexError("coordinate is outside the state vector")
+    chunk_index = int(coordinate) // STATE_CHUNK
+    start = chunk_index * STATE_CHUNK
+    leaves = _state_chunk_leaves(quantized)
+    return {
+        "length": len(quantized),
+        "chunk_index": chunk_index,
+        "values": [int(v) for v in quantized[start : start + STATE_CHUNK]],
+        "path": [node.hex() for node in merkle_path(leaves, chunk_index)],
+    }
+
+
+def verify_state_chunk_opening(
+    state_digest: bytes, opening: Any, coordinate: int
+) -> int | None:
+    """The quantized value at `coordinate` if `opening` opens `state_digest`.
+
+    `None` for any malformed or non-matching opening. The chunk index, the
+    chunk width and the vector length are all re-derived or bound, so a
+    prover cannot relocate a chunk or change the vector's length.
+    """
+    try:
+        length = int(opening["length"])
+        chunk_index = int(opening["chunk_index"])
+        values = [int(v) for v in opening["values"]]
+        path = [bytes.fromhex(node) for node in opening["path"]]
+        coordinate = int(coordinate)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    if not 0 <= coordinate < length or chunk_index != coordinate // STATE_CHUNK:
+        return None
+    expected_width = min(STATE_CHUNK, length - chunk_index * STATE_CHUNK)
+    if len(values) != expected_width:
+        return None
+    try:
+        leaf = _state_chunk_leaf(chunk_index, values)
+    except (OverflowError, ValueError):
+        return None
+    node = leaf
+    position = chunk_index
+    for sibling in path:
+        if position % 2 == 0:
+            node = _h(_DATASET_NODE_DOMAIN, node, sibling)
+        else:
+            node = _h(_DATASET_NODE_DOMAIN, sibling, node)
+        position //= 2
+    # The path length is implied by the chunk count; a shorter or longer path
+    # would open a different tree shape.
+    chunks = -(-length // STATE_CHUNK)
+    if len(path) != max(0, (chunks - 1).bit_length()):
+        return None
+    if _state_v2_digest(length, node) != bytes(state_digest):
+        return None
+    return values[coordinate - chunk_index * STATE_CHUNK]
+
+
+def derive_update_coordinates(beacon: bytes, vector_len: int, count: int) -> list[int]:
+    """Update coordinates an audit binds, from the DELAYED audit beacon.
+
+    Same construction as `derive_audit_steps` under its own domain, so the
+    committed update cannot be shaped around the coordinates that get checked.
+    """
+    if vector_len <= 0 or count <= 0:
+        return []
+    wanted = min(int(count), int(vector_len))
+    picked: list[int] = []
+    seen: set[int] = set()
+    counter = 0
+    while len(picked) < wanted:
+        digest = _h(_UPDATE_COORD_DOMAIN, bytes(beacon), counter.to_bytes(4, "big"))
+        for offset in range(0, 32, 8):
+            if len(picked) >= wanted:
+                break
+            index = int.from_bytes(digest[offset : offset + 8], "big") % int(vector_len)
+            if index not in seen:
+                seen.add(index)
+                picked.append(index)
+        counter += 1
+        if counter > 4 * vector_len + 64:  # pathological guard
+            break
+    return sorted(picked)
 
 
 def quantize_norm(norm: float, *, scale_log2: int = DEFAULT_SCALE_LOG2) -> int:
@@ -321,9 +464,11 @@ def hyper_hash(
     dp_sigma: float,
     dtype: str,
     scale_log2: int = DEFAULT_SCALE_LOG2,
+    pott_version: int = POTT_VERSION,
 ) -> bytes:
     """Binds every knob that changes the trajectory, including `scale_log2`
-    (the state-hash grid) so it cannot be silently loosened."""
+    (the state-hash grid) so it cannot be silently loosened, and the PoTT
+    format version (absent from v1 preimages, so their bytes are unchanged)."""
     return _h(
         _HYPER_DOMAIN,
         _canonical(
@@ -336,7 +481,7 @@ def hyper_hash(
                 "num_steps": int(num_steps),
                 "optimizer": str(optimizer),
                 "scale_log2": int(scale_log2),
-                "version": POTT_VERSION,
+                "version": int(pott_version),
             }
         ),
     )
@@ -590,6 +735,9 @@ class TranscriptRecorder:
         hyper_params: dict[str, Any] | None = None,
         beacon: bytes | None = None,
     ) -> None:
+        #: State-hash scheme, taken from the committed hyper preimage so the
+        #: recorder can never hash differently from what it committed to.
+        self._pott_version = int((hyper_params or {}).get("pott_version", POTT_VERSION))
         self._transcript = TrainingTranscript(
             task_id=int(task_id),
             epoch=int(epoch),
@@ -628,7 +776,8 @@ class TranscriptRecorder:
         batch_indices: Sequence[int] | None = None,
     ) -> bytes:
         scale = self._transcript.scale_log2
-        before = state_hash(state_before, scale_log2=scale)
+        version = self._pott_version
+        before = state_hash(state_before, scale_log2=scale, version=version)
         # LOW-13: step 0 must depart from the committed model_root. A
         # recorder that starts anywhere else produces a transcript whose first
         # leaf cannot be anchored to the model the task committed, so the
@@ -645,8 +794,8 @@ class TranscriptRecorder:
                 f"transcript chain broken at step {index}: "
                 "state_before does not match the previous state_after"
             )
-        opt_before = state_hash(optimizer_before, scale_log2=scale)
-        after = state_hash(state_after, scale_log2=scale)
+        opt_before = state_hash(optimizer_before, scale_log2=scale, version=version)
+        after = state_hash(state_after, scale_log2=scale, version=version)
         leaf = transcript_leaf(index, before, opt_before, after, grad_norm_quantized)
         self._transcript.leaves.append(leaf)
         if self._state_sink is not None:

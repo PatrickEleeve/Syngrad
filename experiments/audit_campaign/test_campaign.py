@@ -25,7 +25,7 @@ def config():
 def trained(config, tmp_path):
     trainer, session, recorder = f.prepare(config, 500, tmp_path)
     trainer.train_steps(config["k"])
-    chain = f.commit_context(config, 500, session, recorder)
+    chain = f.commit_context(config, 500, session, recorder, trainer)
     profile = f.cal._runtime_profile(
         trainer,
         model_name=config["model"],
@@ -38,7 +38,7 @@ def trained(config, tmp_path):
 
 def test_round_codec_replays_exactly(config, trained):
     _, session, _, chain, fingerprint = trained
-    reveal = session.build_audit_reveal(500, [0, 1, 2])
+    reveal = f.reveal(session, chain, 500, [0, 1, 2])
     result = f.audit(
         config, chain, f.decode_reveal(f.encode_reveal(reveal)), [0, 1, 2], fingerprint
     )
@@ -61,7 +61,7 @@ def test_infrastructure_faults_abstain(config, trained, case):
     result = f.audit(
         config,
         chain,
-        session.build_audit_reveal(500, [0, 1, 2]),
+        f.reveal(session, chain, 500, [0, 1, 2]),
         [0, 1, 2],
         fingerprint,
         case,
@@ -107,7 +107,7 @@ def test_skip_really_avoids_forward_backward_optimizer_and_is_detected(
     handle.remove()
     grad_handle.remove()
     assert counts == {"forward": 3, "backward": 3, "optimizer": 3}
-    chain = f.commit_context(config, 500, session, recorder)
+    chain = f.commit_context(config, 500, session, recorder, trainer)
     profile = f.cal._runtime_profile(
         trainer,
         model_name=config["model"],
@@ -118,7 +118,7 @@ def test_skip_really_avoids_forward_backward_optimizer_and_is_detected(
     result = f.audit(
         config,
         chain,
-        session.build_audit_reveal(500, [0, 1, 2]),
+        f.reveal(session, chain, 500, [0, 1, 2]),
         [0, 1, 2],
         f.cal.runtime_profile_fingerprint(profile),
     )
@@ -133,19 +133,20 @@ def test_splice_is_really_discontinuous_and_has_valid_merkle_paths(
     _, session, recorder, chain, _ = trained
     before = session._states.load(1, 500, 0)
     f.splice(config, session, recorder, chain, 500, optimizer=optimizer)
-    reveal = session.build_audit_reveal(500, [0, 1, 2])
+    reveal = f.reveal(session, chain, 500, [0, 1, 2])
     if optimizer:
         assert before[1]["optimizer_before"] != reveal["steps"][1]["optimizer_before"]
     else:
         assert reveal["steps"][0]["state_after"] != reveal["steps"][1]["state_before"]
     from flchain_fl.pott import state_hash, transcript_leaf, verify_merkle_path
 
+    version = reveal["hyper_params"]["pott_version"]
     for entry in reveal["steps"]:
         leaf = transcript_leaf(
             entry["index"],
-            state_hash(entry["state_before"]),
-            state_hash(entry["optimizer_before"]),
-            state_hash(entry["state_after"]),
+            state_hash(entry["state_before"], version=version),
+            state_hash(entry["optimizer_before"], version=version),
+            state_hash(entry["state_after"], version=version),
             entry["grad_norm_quantized"],
         )
         assert verify_merkle_path(
@@ -166,12 +167,12 @@ def test_splice_is_really_discontinuous_and_has_valid_merkle_paths(
 def test_security_contract_rejects_spliced_trajectory(
     config, trained, optimizer, audited
 ):
-    _, session, recorder, chain, fingerprint = trained
+    trainer, session, recorder, chain, fingerprint = trained
     f.splice(config, session, recorder, chain, 500, optimizer=optimizer)
     result = f.audit(
         config,
         chain,
-        session.build_audit_reveal(500, audited),
+        f.reveal(session, chain, 500, audited),
         audited,
         fingerprint,
     )
@@ -187,7 +188,7 @@ def test_security_contract_rejects_mislabelled_reveal(config, trained, case):
     result = f.audit(
         config,
         chain,
-        session.build_audit_reveal(500, [0, 1, 2]),
+        f.reveal(session, chain, 500, [0, 1, 2]),
         [0, 1, 2],
         fingerprint,
         case,
@@ -203,7 +204,7 @@ def test_security_contract_rejects_replay_into_a_new_epoch(config, trained):
     result = f.audit(
         config,
         chain,
-        session.build_audit_reveal(500, [0, 1, 2]),
+        f.reveal(session, chain, 500, [0, 1, 2]),
         [0, 1, 2],
         fingerprint,
         "replay_new_epoch",
@@ -212,24 +213,20 @@ def test_security_contract_rejects_replay_into_a_new_epoch(config, trained):
     assert [finding.kind for finding in result.findings] == ["round_seed_mismatch"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "open: the final trajectory state is not yet bound to the submitted "
-        "update root; needs a protocol change"
-    ),
-)
 def test_security_contract_rejects_final_update_mismatch(config, trained):
+    # ADR 0045: the committed update is opened at beacon-selected coordinates
+    # and compared with the trajectory's own start/final states.
     _, session, _, chain, fingerprint = trained
     result = f.audit(
         config,
         chain,
-        session.build_audit_reveal(500, [0, 1, 2]),
+        f.reveal(session, chain, 500, [0, 1, 2]),
         [0, 1, 2],
         fingerprint,
         "final_update_mismatch",
     )
     assert result.verdict.value == "fail"
+    assert [finding.kind for finding in result.findings] == ["update_binding_mismatch"]
 
 
 def test_duplicate_missing_and_policy_mix_cannot_be_summarized(config):

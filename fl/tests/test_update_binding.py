@@ -1,0 +1,102 @@
+"""PoTT v2 state openings and update↔state coordinate mapping (ADR 0045)."""
+
+from __future__ import annotations
+
+import pytest
+
+from flchain_fl.pott import (
+    STATE_CHUNK,
+    derive_update_coordinates,
+    state_chunk_opening,
+    state_hash,
+    verify_state_chunk_opening,
+)
+from flchain_fl.update_binding import map_update_coordinate
+
+
+@pytest.mark.parametrize("length", [1, STATE_CHUNK, STATE_CHUNK + 1, 5 * STATE_CHUNK + 3])
+def test_every_coordinate_opens_against_the_v2_state_hash(length):
+    values = [0.001 * (i - length / 2) for i in range(length)]
+    digest = state_hash(values, version=2)
+    for coordinate in range(length):
+        opening = state_chunk_opening(values, coordinate)
+        assert verify_state_chunk_opening(digest, opening, coordinate) == round(
+            values[coordinate] * 2**16
+        )
+
+
+def test_v2_differs_from_v1_and_binds_the_length():
+    values = [0.5] * 20
+    assert state_hash(values, version=2) != state_hash(values, version=1)
+    assert state_hash(values, version=2) != state_hash(values + [0.0], version=2)
+    with pytest.raises(ValueError):
+        state_hash(values, version=3)
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        lambda o: o.update(values=[v + 1 for v in o["values"]]),
+        lambda o: o.update(chunk_index=o["chunk_index"] + 1),
+        lambda o: o.update(length=o["length"] + STATE_CHUNK),
+        lambda o: o.update(path=o["path"][:-1]),
+        lambda o: o.update(path=o["path"] + ["00" * 32]),
+        lambda o: o.update(values=o["values"][:-1]),
+        lambda o: o.pop("path"),
+    ],
+    ids=["values", "relocate", "length", "short-path", "long-path", "width", "missing"],
+)
+def test_a_tampered_opening_is_rejected(tamper):
+    values = [0.01 * i for i in range(4 * STATE_CHUNK + 5)]
+    digest = state_hash(values, version=2)
+    coordinate = 2 * STATE_CHUNK + 3
+    opening = state_chunk_opening(values, coordinate)
+    tamper(opening)
+    assert verify_state_chunk_opening(digest, opening, coordinate) is None
+
+
+def test_an_opening_for_one_coordinate_does_not_open_another():
+    values = [0.01 * i for i in range(3 * STATE_CHUNK)]
+    digest = state_hash(values, version=2)
+    opening = state_chunk_opening(values, 5)
+    assert verify_state_chunk_opening(digest, opening, STATE_CHUNK + 5) is None
+
+
+def test_update_coordinates_are_deterministic_distinct_and_in_range():
+    coords = derive_update_coordinates(b"\x01" * 32, 1000, 16)
+    assert coords == derive_update_coordinates(b"\x01" * 32, 1000, 16)
+    assert coords != derive_update_coordinates(b"\x02" * 32, 1000, 16)
+    assert len(set(coords)) == 16 and all(0 <= c < 1000 for c in coords)
+    assert derive_update_coordinates(b"\x01" * 32, 3, 16) == [0, 1, 2]
+
+
+# Registration order b, a; state_dict sorted a, b; plus a buffer "m".
+LAYOUTS = {
+    "parameters": [["b", 2], ["a", 3]],
+    "state": [["a", 3], ["b", 2], ["m", 1]],
+}
+
+
+def test_sorted_update_order_maps_onto_registration_order():
+    targets = [
+        map_update_coordinate(LAYOUTS, c, vector_len=6, num_shards=1, shard_index=0)
+        for c in range(6)
+    ]
+    # update 0..2 = a -> state 2..4; update 3..4 = b -> state 0..1.
+    assert [t.state_index for t in targets[:5]] == [2, 3, 4, 0, 1]
+    assert targets[5].kind == "unbound"  # buffer: not in the PoTT state
+
+
+def test_shard_windows_offset_and_pad():
+    # full length 6, 4 shards -> window 2; shard 3 covers [6, 8) = padding.
+    t = map_update_coordinate(LAYOUTS, 1, vector_len=2, num_shards=4, shard_index=1)
+    assert (t.kind, t.state_index) == ("state", 0)  # full index 3 -> b[0]
+    padding = map_update_coordinate(LAYOUTS, 0, vector_len=2, num_shards=4, shard_index=3)
+    assert padding.kind == "padding"
+
+
+@pytest.mark.parametrize("vector_len", [4, 7])
+def test_an_unmodelled_layout_is_unbound_not_guessed(vector_len):
+    # e.g. an adapter-only vector: neither the full state nor a shard window.
+    t = map_update_coordinate(LAYOUTS, 0, vector_len=vector_len, num_shards=1, shard_index=0)
+    assert t.kind == "unbound"

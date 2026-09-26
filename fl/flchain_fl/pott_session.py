@@ -27,9 +27,11 @@ import secrets
 from dataclasses import dataclass
 from typing import Any, Sequence
 
+from .update_binding import map_update_coordinate, model_layouts
 from .pott import (
     AUDIT_REVEAL_VERSION,
     DEFAULT_SCALE_LOG2,
+    POTT_VERSION_CURRENT,
     MAX_AUDIT_RECORDS_PER_ROUND,
     RoundStateStore,
     TranscriptRecorder,
@@ -40,6 +42,7 @@ from .pott import (
     derive_round_seed,
     hyper_hash,
     merkle_path,
+    state_chunk_opening,
     state_hash,
     trajectory_skeleton,
 )
@@ -88,6 +91,7 @@ class PottSession:
         self._n_records: int = 0
         self._records: list[Any] | None = None
         self._recent_epochs: list[int] = []
+        self._layouts: dict[int, dict[str, Any]] = {}
         #: Set by `begin_round` when the round's states exceed
         #: `max_state_bytes`. Such a round is unauditable and must not carry a
         #: transcript binding.
@@ -247,7 +251,11 @@ class PottSession:
             )
         batch_size = _infer_batch_size(trainer.data_loader)
         initial_state = LocalTrainer.flatten_parameters(trainer.model)
-        model_root = state_hash(initial_state, scale_log2=self._config.scale_log2)
+        model_root = state_hash(
+            initial_state,
+            scale_log2=self._config.scale_log2,
+            version=POTT_VERSION_CURRENT,
+        )
 
         # Decide retention BEFORE training. An audit's check 1 is an exact
         # hash match, so a round whose states we cannot keep is one we cannot
@@ -277,8 +285,15 @@ class PottSession:
             "dp_sigma": float(dp_sigma),
             "dtype": _dtype(trainer.model),
             "scale_log2": self._config.scale_log2,
+            # Bound through `hyper_hash`: selects the v2 coordinate-openable
+            # state commitment (ADR 0045).
+            "pott_version": POTT_VERSION_CURRENT,
         }
         hyper = hyper_hash(**hyper_params)
+        # The update vector is flattened from `state_dict()` sorted by name,
+        # the PoTT state from `named_parameters()`; the reveal needs both
+        # layouts to open the same coordinate in each.
+        self._layouts[int(epoch)] = model_layouts(trainer.model)
         recorder = TranscriptRecorder(
             task_id=self._config.task_id,
             epoch=epoch,
@@ -327,9 +342,115 @@ class PottSession:
             "scale_log2": transcript.scale_log2,
         }
 
+    # -- the submitted update (ADR 0045) ---------------------------------
+
+    def _update_path(self, epoch: int) -> str:
+        return os.path.join(
+            self._config.state_dir,
+            f"update-t{int(self._config.task_id)}-e{int(epoch)}"
+            f"-s{int(self._config.shard_index)}.json",
+        )
+
+    def record_update(
+        self,
+        epoch: int,
+        *,
+        quantized_values: Sequence[int],
+        salts: Sequence[bytes],
+        clip_scale: float,
+        num_shards: int,
+    ) -> None:
+        """Persist what an audit needs to open the committed update.
+
+        Must run before the commitment is submitted: an audit of a round
+        whose update cannot be opened is one the worker cannot answer. The
+        quantized values and salts are the exact preimages of `update_root`;
+        `clip_scale` is the L2-clip factor `min(1, C/‖Δ‖)` the quantizer
+        applied, revealed so the auditor can compare coordinates.
+        """
+        if len(quantized_values) != len(salts):
+            raise ValueError("quantized_values and salts differ in length")
+        layouts = self._layouts.get(int(epoch))
+        if layouts is None:
+            raise LookupError(f"no model layout recorded for epoch {epoch}")
+        record = {
+            "quantized_values": [int(v) for v in quantized_values],
+            "salts": [bytes(salt).hex() for salt in salts],
+            "clip_scale": float(clip_scale),
+            "num_shards": int(num_shards),
+            "layouts": layouts,
+        }
+        path = self._update_path(epoch)
+        tmp = f"{path}.tmp"
+        with open(tmp, "wb") as handle:
+            handle.write(json.dumps(record, sort_keys=True).encode())
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+
+    def update_vector_len(self, epoch: int) -> int | None:
+        """Length of the committed update recorded for `epoch`, if any."""
+        try:
+            with open(self._update_path(epoch), "rb") as handle:
+                return len(json.loads(handle.read().decode())["quantized_values"])
+        except (FileNotFoundError, KeyError, ValueError):
+            return None
+
+    def _update_binding(
+        self, epoch: int, coordinates: Sequence[int], states: dict[int, Any]
+    ) -> dict[str, Any] | None:
+        from .sketch import coordinate_merkle_proof
+
+        try:
+            with open(self._update_path(epoch), "rb") as handle:
+                record = json.loads(handle.read().decode())
+        except FileNotFoundError:
+            return None
+        values = [int(v) for v in record["quantized_values"]]
+        salts = [bytes.fromhex(salt) for salt in record["salts"]]
+        start_state = states[0]["state_before"]
+        final_state = states[max(states)]["state_after"]
+        scale = self._config.scale_log2
+        entries = []
+        for coordinate in coordinates:
+            coordinate = int(coordinate)
+            if not 0 <= coordinate < len(values):
+                raise LookupError(f"update coordinate {coordinate} is out of range")
+            target = map_update_coordinate(
+                record["layouts"],
+                coordinate,
+                vector_len=len(values),
+                num_shards=int(record["num_shards"]),
+                shard_index=self._config.shard_index,
+            )
+            entry: dict[str, Any] = {
+                "index": coordinate,
+                "value": values[coordinate],
+                "salt": salts[coordinate].hex(),
+                "proof": [
+                    node.hex()
+                    for node in coordinate_merkle_proof(values, salts, coordinate)
+                ],
+            }
+            if target.kind == "state":
+                entry["start"] = state_chunk_opening(
+                    start_state, target.state_index, scale_log2=scale
+                )
+                entry["final"] = state_chunk_opening(
+                    final_state, target.state_index, scale_log2=scale
+                )
+            entries.append(entry)
+        return {"clip_scale": float(record["clip_scale"]), "coordinates": entries}
+
     # -- answering an audit ----------------------------------------------
 
-    def build_audit_reveal(self, epoch: int, steps: Sequence[int]) -> dict[str, Any]:
+    def build_audit_reveal(
+        self,
+        epoch: int,
+        steps: Sequence[int],
+        *,
+        update_coordinates: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
         """The payload a committee needs to re-execute `steps` of this round.
 
         Everything here is what check 0–4 of docs/FLPOW_SECURITY.md S1
@@ -427,7 +548,14 @@ class PottSession:
                 }
             )
 
+        update_binding = (
+            self._update_binding(epoch, update_coordinates, states)
+            if update_coordinates is not None
+            else None
+        )
+
         return {
+            "update_binding": update_binding,
             "version": AUDIT_REVEAL_VERSION,
             "task_id": self._config.task_id,
             "epoch": int(epoch),
@@ -466,6 +594,12 @@ class PottSession:
         keep = self._recent_epochs[-self._config.keep_rounds :]
         if len(keep) != len(self._recent_epochs):
             self._store.prune(keep, self._config.task_id, self._config.shard_index)
+            for old in set(self._recent_epochs) - set(keep):
+                self._layouts.pop(int(old), None)
+                try:
+                    os.remove(self._update_path(old))
+                except FileNotFoundError:
+                    pass
             self._recent_epochs = keep
 
     def transcript_for(self, epoch: int):

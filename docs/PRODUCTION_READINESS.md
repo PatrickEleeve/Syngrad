@@ -94,8 +94,10 @@ No protocol repair or live-chain exploit confirmation is included in that campai
 **Follow-up (ADR 0042/0043, off-chain reveal v2):** the auditor now checks
 parameter-hash continuity across all committed steps and binds the round seed
 to the audited epoch. This closes the splice and cross-epoch replay
-counterexamples at the auditor API. Still open: optimizer-state continuity,
-starting-model (`model_root`) and final-state ↔ update binding, plus the
+counterexamples at the auditor API. PoTT v2 (ADR 0045) additionally binds the
+submitted update to the trajectory's final state, so every campaign contract
+now holds at the auditor API. Still open: optimizer-state continuity, the
+starting-model (`model_root`) ↔ canonical-checkpoint binding, and the
 real-chain admission / V5 envelope evidence named in
 `docs/research/audit_binding_followup.md`.
 

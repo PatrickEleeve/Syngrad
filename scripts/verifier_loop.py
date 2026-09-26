@@ -203,6 +203,7 @@ def build_audit_voter(chain):
     if not POTT:
         return None
     from flchain_fl.audit_committee import AuditCommitteeVoter, DpEnvelopeEvaluator
+    from flchain_fl.pott import POTT_VERSION_CURRENT
     from flchain_fl.step_reexec import TorchStepReexecutor
     from flchain_fl.transcript_audit import TranscriptAuditor
 
@@ -240,6 +241,10 @@ def build_audit_voter(chain):
         "learning_rate": float(
             profile_trainer.optimizer.param_groups[0].get("lr", 0.0)
         ),
+        # The chain fingerprint covers this verifier's PoTT source, so the
+        # calibrated profile also fixes the transcript format: a v1
+        # transcript cannot dodge v2's mandatory openings (ADR 0045).
+        "pott_version": POTT_VERSION_CURRENT,
     }
 
     def factory():

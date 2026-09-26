@@ -8,9 +8,12 @@
 均返回 FAIL。reveal 自身的 task/epoch/shard 标签不符也会 FAIL。ADR 0043
 进一步公开种子的 beacon：auditor 按被审计的 task/epoch/shard 重算种子，并要求
 该 beacon 与 DP 信封中已验证的链 beacon 相同，旧轮次重提交因此 FAIL。协议
-版本、叶格式、SCALE 和签名域均未改变。以下仍未关闭：优化器状态连续性、
-`model_root` 与本轮规范 checkpoint 的绑定、结束状态与提交更新的绑定，以及
-下文要求的真实 admission / V5 envelope / 开发链证据。因此外部安全结论仍不扩大。
+版本、叶格式、SCALE 和签名域均未改变。ADR 0045（PoTT v2）把状态承诺改为
+可按坐标打开的分块 Merkle 根。审计从 beacon 选出 16 个坐标，要求提交的更新
+满足 `update ≈ clip·(θ_k − θ_0)`，结束状态与提交更新因此被绑定。v2 下缺少
+任一打开材料都是 FAIL。以下仍未关闭：优化器状态连续性、`model_root` 与本轮
+规范 checkpoint 的绑定，以及下文要求的真实 admission / V5 envelope / 开发链
+证据。因此外部安全结论仍不扩大。
 
 ## 要解决的具体问题
 

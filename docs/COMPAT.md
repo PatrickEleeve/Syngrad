@@ -127,6 +127,27 @@ should regenerate rather than copying those values into another manifest.
   mismatch or a missing task policy, while `local`/`devnet` and the
   `[1;32]` seed placeholder only log. Rollout: deploy verifiers and workers
   together from the calibrated image.
+- **PoTT v2 transcript format** (ADR 0045; no runtime or protocol bump,
+  versioned in-band). Worker hyper preimages carry `"pott_version": 2`, which
+  `hyper_hash` folds into `"version"`; v1 preimages are unchanged byte for
+  byte. v2 parameter/optimizer state hashes are a `STATE_CHUNK = 16` chunked
+  Merkle root bound to the vector length (`pott.state_hash(..., version=2)`),
+  so every `transcript_root` and `training_commitment` a v2 worker commits
+  differs from what a v1 worker would commit for the same run. The reveal gains
+  `update_binding = {clip_scale, coordinates: [{index, value, salt, proof,
+  start, final}]}` for the 16 coordinates `derive_update_coordinates(beacon,
+  vector_len, 16)` selects. For v2, a missing `trajectory`, `training_beacon`
+  or `update_binding` is FAIL. The chain-bound expected profile includes
+  `pott_version: 2`, so a v1 transcript under a calibrated policy is
+  `execution_profile_mismatch`. New client reads: `audit_beacon_for` and
+  `update_binding_context` (beacon and `update_root` from the finalized v5
+  context, `vector_meta.vector_len`, task `quantization_bits` and shard
+  count; `{"has_update": False}` for a norm-only V1 commitment, which has
+  nothing to bind); new `TorchStepReexecutor.parameter_layouts()`. PoTT now
+  refuses non-dense (`FLCHAIN_COMPRESSION`) updates.
+  `fl/flchain_fl/update_binding.py` joins the runtime-fingerprint sources.
+  Rollout: upgrade workers and verifiers together and regenerate calibration
+  artifacts (the source digest changed).
 
 - Runtime `spec_version`: **38** (`chain/runtime/src/lib.rs`, historical
   boundary).

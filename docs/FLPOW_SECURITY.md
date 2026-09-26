@@ -429,9 +429,14 @@ skeleton is `INCONCLUSIVE`, never `PASS`. The reveal's round labels must match
 the audited scope. The reveal also opens the seed's beacon (ADR 0043). The
 auditor recomputes the seed for the audited task/epoch/shard, and requires the
 beacon to equal the DP envelope's validated chain beacon, so an old round
-cannot be replayed into a new epoch. Still open: optimizer-state continuity,
-binding `model_root` to the round's canonical checkpoint, and binding the
-final state to the submitted update.
+cannot be replayed into a new epoch. PoTT v2 (ADR 0045) makes state hashes
+coordinate-openable. The reveal opens 16 beacon-selected coordinates of the
+committed update and of the start/final states, and the auditor requires
+`update ≈ clip · (θ_k − θ_0)` there, so the submitted update must be this
+trajectory's result. For v2 transcripts every one of these openings is
+mandatory (a missing one is FAIL), and the chain-pinned profile makes a v1
+transcript off-profile. Still open: optimizer-state continuity and binding
+`model_root` to the round's canonical checkpoint.
 
 **Verdict.** `TranscriptAuditor` runs checks 0–4 and returns a three-state
 `AuditVerdict`: `PASS` only when every selected step was re-executed within

@@ -3789,6 +3789,13 @@ class FLWorker:
         """
         from .pott_session import PottConfig, PottSession
 
+        if self._compression_mode != "none":
+            # PoTT v2 audits bind the committed update to clip·(θ_k − θ_0)
+            # (ADR 0045). A top-k/error-feedback vector is not that, so an
+            # honest worker would fail every audit.
+            raise RuntimeError(
+                "PoTT requires dense V2 updates; unset FLCHAIN_COMPRESSION"
+            )
         directory = state_dir or os.getenv(
             "FLCHAIN_POTT_DIR", os.path.join(".flchain", "pott")
         )
@@ -4484,6 +4491,20 @@ class FLWorker:
         if state_file:
             accountant.save_state(state_file)
 
+    def _pott_record_update(
+        self, epoch: int, v2_update: dict[str, Any], *, clip_scale: float
+    ) -> None:
+        session = getattr(self, "pott_session", None)
+        if session is None:
+            return
+        session.record_update(
+            int(epoch),
+            quantized_values=v2_update["quantized_values"],
+            salts=v2_update["salts"],
+            clip_scale=clip_scale,
+            num_shards=len(self.params.crt_primes),
+        )
+
     def _pott_audit_reveal(self, epoch: int, shard_index: int) -> dict[str, Any] | None:
         """The transcript opening for a selected audit, or `None`.
 
@@ -4509,7 +4530,28 @@ class FLWorker:
             )
             if not steps:
                 return None
-            return session.build_audit_reveal(int(epoch), steps)
+            # ADR 0045: the bound update coordinates come from the same pinned
+            # beacon as the steps. Without the beacon there are no steps
+            # either, so a missing binding here is never an infra artefact.
+            coordinates = None
+            beacon_reader = getattr(self.chain_client, "audit_beacon_for", None)
+            if callable(beacon_reader):
+                beacon = beacon_reader(
+                    task_id,
+                    self._audit_worker_identity(),
+                    int(epoch),
+                    int(shard_index),
+                )
+                vector_len = session.update_vector_len(int(epoch))
+                if beacon is not None and vector_len:
+                    from .pott import UPDATE_BINDING_COORDS, derive_update_coordinates
+
+                    coordinates = derive_update_coordinates(
+                        bytes(beacon), vector_len, UPDATE_BINDING_COORDS
+                    )
+            return session.build_audit_reveal(
+                int(epoch), steps, update_coordinates=coordinates
+            )
         except Exception as exc:  # noqa: BLE001
             print(
                 json.dumps(
@@ -4906,6 +4948,7 @@ class FLWorker:
         prepared_payload: dict[str, Any] | None = None,
         payload_preparer: Any = None,
         local_transform: dict[str, Any] | None = None,
+        pott_clip_scale: float | None = None,
     ) -> WorkerResult:
         _require_uint(shard_index, bits=16, name="shard_index")
         if shard_index >= len(self.params.crt_primes):
@@ -4973,6 +5016,15 @@ class FLWorker:
             prepared_payload=prepared_payload,
             local_transform=local_transform,
         )
+        if transcript_meta is not None and pott_clip_scale is not None:
+            # ADR 0045: persisted BEFORE the commitment exists. A failure
+            # aborts the round rather than committing a v2 transcript whose
+            # update binding this worker could not later open.
+            self._pott_record_update(
+                epoch,
+                v2_update,
+                clip_scale=float(pott_clip_scale),
+            )
         return self.process_round(
             gradient_norm=gradient_norm,
             shard_index=shard_index,
@@ -5260,6 +5312,18 @@ class FLWorker:
                 "quantized coordinates"
             )
         transcript_meta = self._pott_finish(recorder)
+        # The factor `quantize_vector(..., clip_norm=C)` applies: the audit
+        # compares committed coordinates with `clip_scale * (θ_k - θ_0)`.
+        # Only the dense path quantizes `delta` directly (ADR 0045).
+        pott_clip_scale = None
+        if compression_candidate is None:
+            delta_norm = math.sqrt(sum(value * value for value in delta))
+            clip_norm = float(self.config.verification.max_l2_norm)
+            pott_clip_scale = (
+                1.0
+                if delta_norm <= clip_norm or delta_norm == 0.0
+                else clip_norm / delta_norm
+            )
         result = self.process_v2_vector_round(
             gradient_norm=train_result.gradient_norm,
             quantized_values=quantized,
@@ -5270,6 +5334,7 @@ class FLWorker:
             loss=train_result.loss,
             transcript_meta=transcript_meta,
             payload_preparer=payload_preparer,
+            pott_clip_scale=pott_clip_scale,
             local_transform={
                 "compression": dict(compression_meta),
                 "adapter_only": adapter_only,

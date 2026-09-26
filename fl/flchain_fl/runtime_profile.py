@@ -67,6 +67,7 @@ RUNTIME_SOURCE_FILES = (
     "fl/flchain_fl/step_reexec.py",
     "fl/flchain_fl/threshold_unmask.py",
     "fl/flchain_fl/trainer.py",
+    "fl/flchain_fl/update_binding.py",
     "fl/flchain_fl/pott.py",
     "fl/flchain_fl/worker.py",
     "fl/flchain_fl/transcript_audit.py",

@@ -65,6 +65,10 @@ from .pott import (
     AUDIT_REVEAL_VERSION,
     DEFAULT_SCALE_LOG2,
     MAX_AUDIT_RECORDS_PER_ROUND,
+    POTT_VERSION_CURRENT,
+    UPDATE_BINDING_COORDS,
+    derive_update_coordinates,
+    verify_state_chunk_opening,
     dataset_leaf,
     derive_batch_indices,
     derive_round_seed,
@@ -114,6 +118,12 @@ FINDING_SEED_MISMATCH = "round_seed_mismatch"
 #: The committed hyperparameters leave the execution profile that the task's
 #: chain policy fingerprint pinned before the task was assigned (ADR 0044).
 FINDING_EXECUTION_PROFILE_MISMATCH = "execution_profile_mismatch"
+#: The committed update disagrees with the transcript's start/final states at
+#: an audited coordinate, or its binding material does not open (ADR 0045).
+FINDING_UPDATE_BINDING_MISMATCH = "update_binding_mismatch"
+#: The verifier cannot evaluate the binding (chain context, model layout, or
+#: every sampled coordinate outside the modelled layout). Soft.
+FINDING_UPDATE_BINDING_UNAVAILABLE = "update_binding_unavailable"
 #: The reveal does not open the seed's beacon (pre-ADR-0043 worker), so the
 #: seed cannot be tied to the audited epoch. Soft, like the above.
 FINDING_SEED_UNBOUND = "round_seed_unbound"
@@ -121,7 +131,12 @@ FINDING_SEED_UNBOUND = "round_seed_unbound"
 #: Findings that describe what the verifier could not determine rather than
 #: what the worker did. Alone they yield INCONCLUSIVE, never FAIL.
 _SOFT_FINDINGS = frozenset(
-    {FINDING_NOT_REEXECUTABLE, FINDING_TRAJECTORY_UNAVAILABLE, FINDING_SEED_UNBOUND}
+    {
+        FINDING_NOT_REEXECUTABLE,
+        FINDING_TRAJECTORY_UNAVAILABLE,
+        FINDING_SEED_UNBOUND,
+        FINDING_UPDATE_BINDING_UNAVAILABLE,
+    }
 )
 
 #: Reveal labels that must name the audited scope when present (v1 reveals
@@ -409,6 +424,7 @@ class TranscriptAuditor:
             chain_num_leaves = int(on_chain["num_leaves"])
             hyper_scale_log2 = int(hyper_params["scale_log2"])
             hyper_num_steps = int(hyper_params["num_steps"])
+            pott_version = hyper_params.get("pott_version", 1)
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             findings.append(
                 AuditFinding(
@@ -419,6 +435,18 @@ class TranscriptAuditor:
             return TranscriptAuditResult(
                 False, 0, findings, 0, 0, 0.0, AuditVerdict.INCONCLUSIVE
             )
+        if isinstance(pott_version, bool) or pott_version not in (
+            1,
+            POTT_VERSION_CURRENT,
+        ):
+            # Bound by `training_commitment`; an unknown format is the
+            # worker's own declaration, not a verifier capability gap.
+            findings.append(
+                AuditFinding(FINDING_MALFORMED, detail=f"pott_version={pott_version!r}")
+            )
+            return TranscriptAuditResult(False, 0, findings)
+        #: v2 declared at commitment time makes every v2 field mandatory.
+        v2 = pott_version == POTT_VERSION_CURRENT
         if (
             scale_log2 != chain_scale_log2
             or scale_log2 != hyper_scale_log2
@@ -478,6 +506,7 @@ class TranscriptAuditor:
             _seed_findings(
                 payload.get("training_beacon"),
                 envelope_beacon,
+                required=v2,
                 seed=seed,
                 task_id=task_id,
                 epoch=epoch,
@@ -488,14 +517,35 @@ class TranscriptAuditor:
         # --- continuity: every step starts where the previous one ended ---
         # Findings accumulate rather than return, so the per-step checks
         # below still report WHICH audited steps were also wrong.
-        findings.extend(
-            _trajectory_findings(
-                payload.get("trajectory"),
-                num_leaves=chain_num_leaves,
-                model_root=model_root,
-                transcript_root=transcript_root,
-            )
+        trajectory_findings = _trajectory_findings(
+            payload.get("trajectory"),
+            num_leaves=chain_num_leaves,
+            model_root=model_root,
+            transcript_root=transcript_root,
+            required=v2,
         )
+        findings.extend(trajectory_findings)
+
+        # --- update binding: the submitted update IS this trajectory's ----
+        if v2:
+            if trajectory_findings:
+                final_state_hash = None
+            else:
+                final_state_hash = bytes.fromhex(
+                    payload["trajectory"][-1]["state_after"]
+                )
+            findings.extend(
+                self._update_binding_findings(
+                    payload.get("update_binding"),
+                    worker=worker,
+                    task_id=task_id,
+                    epoch=epoch,
+                    shard_index=shard_index,
+                    start_state_hash=model_root,
+                    final_state_hash=final_state_hash,
+                    scale_log2=scale_log2,
+                )
+            )
 
         batch_size = int(hyper_params.get("batch_size", 0))
         checked = 0
@@ -607,13 +657,21 @@ class TranscriptAuditor:
             # --- check 1: the revealed states rebuild the COMMITTED leaf --
             try:
                 state_before_hash = state_hash(
-                    entry["state_before"], scale_log2=scale_log2
+                    entry["state_before"], scale_log2=scale_log2, version=pott_version
                 )
                 leaf = transcript_leaf(
                     step,
                     state_before_hash,
-                    state_hash(entry["optimizer_before"], scale_log2=scale_log2),
-                    state_hash(entry["state_after"], scale_log2=scale_log2),
+                    state_hash(
+                        entry["optimizer_before"],
+                        scale_log2=scale_log2,
+                        version=pott_version,
+                    ),
+                    state_hash(
+                        entry["state_after"],
+                        scale_log2=scale_log2,
+                        version=pott_version,
+                    ),
                     int(entry["grad_norm_quantized"]),
                 )
                 path = [bytes.fromhex(node) for node in entry["leaf_path"]]
@@ -751,6 +809,135 @@ class TranscriptAuditor:
         )
 
     # -- chain reads -----------------------------------------------------
+
+    def _update_binding_findings(
+        self,
+        binding: Any,
+        *,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        start_state_hash: bytes,
+        final_state_hash: bytes | None,
+        scale_log2: int,
+    ) -> list[AuditFinding]:
+        """ADR 0045: the committed update equals `clip · (θ_k − θ_0)`.
+
+        Checked on `UPDATE_BINDING_COORDS` coordinates drawn from the delayed
+        audit beacon. Chain facts come from the chain, the layout from this
+        verifier's own model; the reveal supplies only openings.
+        """
+        def unavailable(detail: str) -> list[AuditFinding]:
+            return [AuditFinding(FINDING_UPDATE_BINDING_UNAVAILABLE, detail=detail)]
+
+        # The chain decides whether there is an update to bind at all: a V1
+        # (norm-only) commitment has none, and an unreadable context is this
+        # verifier's problem. Only a context proving a committed vector makes
+        # a missing opening the worker's omission.
+        reader = getattr(self._chain, "update_binding_context", None)
+        if not callable(reader):
+            return unavailable("chain client cannot read the update binding context")
+        try:
+            context = reader(task_id, worker, epoch, shard_index)
+        except Exception as exc:  # noqa: BLE001 - RPC failure is not worker guilt
+            return unavailable(f"update binding context: {str(exc)[:100]}")
+        if not context:
+            return unavailable("chain has no update binding context")
+        if context.get("has_update", True) is False:
+            # Norm-only (V1) commitment: nothing was submitted to bind.
+            return []
+        if binding is None:
+            return [AuditFinding(FINDING_MALFORMED, detail="update_binding missing")]
+        if final_state_hash is None:
+            # The trajectory is already a hard finding; there is no committed
+            # final state to bind against.
+            return []
+        layouts_reader = getattr(self._reexecutor, "parameter_layouts", None)
+        if not callable(layouts_reader):
+            return unavailable("verifier cannot derive the model layout")
+        try:
+            layouts = layouts_reader()
+            beacon = bytes(context["beacon"])
+            update_root = bytes(context["update_root"])
+            vector_len = int(context["vector_len"])
+            bits = int(context["quantization_bits"])
+            num_shards = int(context["num_shards"])
+        except Exception as exc:  # noqa: BLE001
+            return unavailable(f"update binding inputs: {str(exc)[:100]}")
+
+        from .sketch import verify_coordinate_opening
+        from .update_binding import map_update_coordinate
+
+        def mismatch(detail: str, step: int = -1) -> list[AuditFinding]:
+            return [
+                AuditFinding(FINDING_UPDATE_BINDING_MISMATCH, step=step, detail=detail)
+            ]
+
+        expected = derive_update_coordinates(beacon, vector_len, UPDATE_BINDING_COORDS)
+        try:
+            clip_scale = binding["clip_scale"]
+            entries = list(binding["coordinates"])
+            if isinstance(clip_scale, bool) or not isinstance(clip_scale, (int, float)):
+                raise TypeError("clip_scale must be a number")
+            clip_scale = float(clip_scale)
+            indices = [int(entry["index"]) for entry in entries]
+        except (KeyError, TypeError, ValueError) as exc:
+            return [AuditFinding(FINDING_MALFORMED, detail=f"update_binding: {exc}")]
+        if not (math.isfinite(clip_scale) and 0.0 < clip_scale <= 1.0):
+            return mismatch(f"clip_scale {clip_scale!r} outside (0, 1]")
+        if indices != expected:
+            return mismatch("opened coordinates are not the beacon-selected set")
+
+        theta_unit = 2.0 ** -int(scale_log2)
+        update_unit = 2.0 ** -bits
+        # θ_0 and θ_k are each within half a state unit of the true floats,
+        # so their difference is within one; the update adds half its unit.
+        tolerance = clip_scale * theta_unit + update_unit
+        checked = 0
+        for entry in entries:
+            index = int(entry["index"])
+            try:
+                value = int(entry["value"])
+                salt = bytes.fromhex(entry["salt"])
+                proof = [bytes.fromhex(node) for node in entry["proof"]]
+            except (KeyError, TypeError, ValueError) as exc:
+                return [AuditFinding(FINDING_MALFORMED, detail=f"update_binding: {exc}")]
+            if not verify_coordinate_opening(update_root, index, value, salt, proof):
+                return mismatch(f"coordinate {index} does not open update_root", index)
+            target = map_update_coordinate(
+                layouts,
+                index,
+                vector_len=vector_len,
+                num_shards=num_shards,
+                shard_index=shard_index,
+            )
+            if target.kind == "padding":
+                if value != 0:
+                    return mismatch(f"padding coordinate {index} is non-zero", index)
+                checked += 1
+                continue
+            if target.kind != "state":
+                continue
+            start = verify_state_chunk_opening(
+                start_state_hash, entry.get("start"), target.state_index
+            )
+            final = verify_state_chunk_opening(
+                final_state_hash, entry.get("final"), target.state_index
+            )
+            if start is None or final is None:
+                return mismatch(f"coordinate {index} state openings are invalid", index)
+            expected_value = clip_scale * (final - start) * theta_unit
+            if abs(value * update_unit - expected_value) > tolerance:
+                return mismatch(
+                    f"coordinate {index}: update {value * update_unit:.3e} != "
+                    f"clip*(θk-θ0) {expected_value:.3e}",
+                    index,
+                )
+            checked += 1
+        if checked == 0:
+            return unavailable("no sampled coordinate maps onto the parameter state")
+        return []
 
     def _resolve_policy(
         self,
@@ -916,6 +1103,7 @@ def _seed_findings(
     task_id: int,
     epoch: int,
     shard_index: int,
+    required: bool = False,
 ) -> list[AuditFinding]:
     """Tie the revealed batch seed to the audited round (ADR 0043).
 
@@ -928,6 +1116,9 @@ def _seed_findings(
     stops the worker grinding beacons for a convenient batch sequence.
     """
     if training_beacon is None:
+        if required:
+            # A v2 transcript promised this opening when it was committed.
+            return [AuditFinding(FINDING_MALFORMED, detail="training_beacon missing")]
         return [
             AuditFinding(
                 FINDING_SEED_UNBOUND,
@@ -967,6 +1158,7 @@ def _trajectory_findings(
     num_leaves: int,
     model_root: bytes,
     transcript_root: bytes,
+    required: bool = False,
 ) -> list[AuditFinding]:
     """Check the v2 hash-only skeleton against the committed root.
 
@@ -974,6 +1166,8 @@ def _trajectory_findings(
     itself committed, so there is no floating-point tolerance to extend.
     """
     if trajectory is None:
+        if required:
+            return [AuditFinding(FINDING_MALFORMED, detail="trajectory missing")]
         return [
             AuditFinding(
                 FINDING_TRAJECTORY_UNAVAILABLE,
@@ -1063,13 +1257,17 @@ def _execution_profile_mismatch(
         "learning_rate",
         "num_steps",
         "optimizer",
+        "pott_version",
         "scale_log2",
     }
     if not expected or not set(expected).issubset(allowed):
         return "malformed expected execution profile"
     numeric_fields = {"clip_norm", "learning_rate"}
-    integer_fields = {"batch_size", "num_steps", "scale_log2"}
+    integer_fields = {"batch_size", "num_steps", "pott_version", "scale_log2"}
     for name, expected_value in expected.items():
+        if name == "pott_version" and name not in actual:
+            # v1 preimages predate the field; their version is 1.
+            actual = {**actual, "pott_version": 1}
         if name not in actual:
             return f"missing {name}"
         try:

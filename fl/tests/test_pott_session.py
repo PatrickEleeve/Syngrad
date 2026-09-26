@@ -358,11 +358,20 @@ def test_reveal_opens_the_committed_leaf_and_records(tmp_path):
         # The revealed states must hash to the COMMITTED leaf — this is the
         # exact-match check that makes the reveal binding rather than a
         # plausible story told after selection.
+        version = reveal["hyper_params"]["pott_version"]
         leaf = transcript_leaf(
             index,
-            state_hash(entry["state_before"], scale_log2=reveal["scale_log2"]),
-            state_hash(entry["optimizer_before"], scale_log2=reveal["scale_log2"]),
-            state_hash(entry["state_after"], scale_log2=reveal["scale_log2"]),
+            state_hash(
+                entry["state_before"], scale_log2=reveal["scale_log2"], version=version
+            ),
+            state_hash(
+                entry["optimizer_before"],
+                scale_log2=reveal["scale_log2"],
+                version=version,
+            ),
+            state_hash(
+                entry["state_after"], scale_log2=reveal["scale_log2"], version=version
+            ),
             entry["grad_norm_quantized"],
         )
         assert leaf == transcript.leaves[index]

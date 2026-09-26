@@ -41,6 +41,15 @@ Version tags use the `vX.Y.Z` format.
   verifier now returns FAIL, and a production worker refuses to start when
   its runtime fingerprint differs from the task's chain policy.
 
+- The submitted update is now bound to the audited trajectory (PoTT v2,
+  ADR 0045). State hashes become coordinate-openable, and an audit opens 16
+  beacon-selected coordinates of the committed update and of the start/final
+  states, then checks `update ≈ clip · (θ_k − θ_0)`. An honestly trained worker
+  that submits a different update now fails the audit, which closes the
+  campaign's last open contract (`final_update_mismatch`). For v2 transcripts
+  a missing skeleton, beacon or update opening is a FAIL, not an abstention,
+  and a v1 transcript under a calibrated policy is off-profile.
+
 ### Operations
 
 - `scripts/gcp/fleet_calibration.sh` automates the two-host ε calibration

@@ -174,7 +174,7 @@ def one_trial(config, phase, round_id, case, private_dir):
             chain = measured(
                 metrics,
                 "commit_persist",
-                lambda: f.commit_context(config, round_id, session, recorder),
+                lambda: f.commit_context(config, round_id, session, recorder, trainer),
             )
             if case in {"parameter_splice", "optimizer_splice"}:
                 row["mutation"] = measured(
@@ -198,7 +198,7 @@ def one_trial(config, phase, round_id, case, private_dir):
             reveal = measured(
                 metrics,
                 "build_reveal",
-                lambda: session.build_audit_reveal(round_id, steps),
+                lambda: f.reveal(session, chain, round_id, steps),
             )
             result = measured(
                 metrics,
@@ -211,7 +211,7 @@ def one_trial(config, phase, round_id, case, private_dir):
                 # Diagnostic control includes both sides of the forged edge.
                 # It is not counted as an independent trajectory or random sample.
                 edge_steps = [0, 1, 2]
-                edge_reveal = session.build_audit_reveal(round_id, edge_steps)
+                edge_reveal = f.reveal(session, chain, round_id, edge_steps)
                 edge = measured(
                     metrics,
                     "edge_control_verifier",
