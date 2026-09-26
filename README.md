@@ -67,7 +67,7 @@ do not prove every claimed training step or the provenance of every update.
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
 
-The source tree above is the unreleased runtime spec 39 line. The currently
+The source tree above is the unreleased runtime spec 40 line. The currently
 published `v0.4.0` artifacts remain the frozen spec 38 release; ordinary-user
 setup continues to install those artifacts until the next signed release.
 

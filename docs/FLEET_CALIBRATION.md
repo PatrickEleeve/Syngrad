@@ -49,6 +49,11 @@ actually restricted to that calibrated fresh-state profile. Otherwise extend
 the harness/campaign with representative checkpoint inputs first; this remains
 an explicit evidence gap rather than something a hash can solve.
 
+Max-pool windows whose top two inputs are within a few float32 ulps can pick
+a different winner on hosts with different SIMD kernels. Replay enumerates
+those branches and accepts the closest (ADR 0048), so ε covers rounding
+spread, not branch flips.
+
 `MNIST_DATA_DIR` is ignored by the calibration harness. Every private reveal
 bundle contains the exact raw batches plus full model and optimizer states;
 post-hoc redaction would invalidate replay.

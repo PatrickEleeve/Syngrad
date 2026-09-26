@@ -22,12 +22,12 @@ pluggable and benchmark-ready.
   `chain/pallets/dpos/src/weights.rs` (`SubstrateWeight<T>`). They are a safe
   over-estimate — appropriate for the testnet — not machine-measured numbers.
 - The **FL-PoW pallet** (`chain/pallets/fl-pow`) now exposes the same
-  `WeightInfo` trait (`chain/pallets/fl-pow/src/weights.rs`). Its
-  `submit_commitment` weight carries a large conservative `ref_time` for the VSS
-  NIZK verification (tens of 2048-bit modular exponentiations) plus a
-  `proof_size` allowance — replacing the previous hardcoded 2 ms that
-  under-counted the on-chain verification and allowed block-stuffing. This is
-  still a bound pending on-hardware benchmarking, not a measured constant.
+  `WeightInfo` trait (`chain/pallets/fl-pow/src/weights.rs`). Since spec 40
+  (ADR 0047) `submit_commitment` no longer verifies the VSS NIZKs on chain; its
+  non-storage weight is `SUBMIT_VERIFY_REF_TIME` = 20 ms (proof decoding and
+  structural validation, measured ~1.1 ms in wasm32) plus a `proof_size`
+  allowance. This is still a bound pending on-hardware benchmarking, not a
+  measured constant.
 
 > **Why not commit measured numbers?** Weight constants are only meaningful when
 > measured on representative validator hardware. Numbers measured on a CI runner
@@ -41,7 +41,7 @@ and structural validation, measures ~0.5 ms native and ~1.1 ms in wasm32 (the
 "residual" line of the same example). The non-storage weight is now 20 ms.
 The measurement below is kept as the basis for that decision.
 
-`submit_commitment` verifies one range proof and two mod proofs. Measured at
+Before spec 40, `submit_commitment` verified one range proof and two mod proofs. Measured at
 the production 2048-bit modulus width with
 `privacy/examples/verify_cost.rs`:
 
@@ -54,13 +54,14 @@ the production 2048-bit modulus width with
 expected within tens of percent of V8, which should be confirmed on target
 hardware.)
 
-The weight charges `NIZK_VERIFY_REF_TIME` = **120 ms**. The runtime uses
-`frame_system`'s default `BlockWeights`: a **1 s** block ref-time budget, 75 %
-(750 ms) of it for normal extrinsics. So:
+**Pre-spec-40 state (historical).** Up to spec 39 the weight charged
+`NIZK_VERIFY_REF_TIME` = **120 ms**. The runtime uses `frame_system`'s default
+`BlockWeights`: a **1 s** block ref-time budget, 75 % (750 ms) of it for normal
+extrinsics. So, before spec 40:
 
-* **Today, the weight under-counts by about 10×.** A block can admit about
-  6 commitments by weight, which is about 7 s of real execution against a
-  3 s slot. Fees also charge a tenth of the real cost.
+* **The weight under-counted by about 10×.** A block can admit about
+  6 commitments by weight, which was about 7 s of real execution against a
+  3 s slot. Fees also charged a tenth of the real cost.
 * **Correcting only the constant makes admission impossible.** One honestly
   weighted commitment (≥1.25 s) exceeds the whole 750 ms normal-class budget,
   so no block could include it.
