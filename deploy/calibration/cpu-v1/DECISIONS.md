@@ -1,0 +1,210 @@
+# Campaign `cpu-v1` — operator decision record
+
+Status: **PAUSED before the `up` phase.** No VMs were ever created. See
+"Halt" below. The ε ceiling derivation in §1 is complete and pre-committed;
+it is recorded here so it survives the pause and can be reused verbatim by
+the re-run, which must restart from the `image` phase on a new commit.
+
+Campaign: `cpu-v1` · profile `mnist-cnn`, k=50, m=3, batch=8, clip=10.0,
+`scale_log2`=16 · gate `confidence=0.95`, `max_fp=0.001`, `epsilon_scale=6`.
+
+---
+
+## 1. `EPSILON_CEILING = 0.0005` (5.0e-4)
+
+Pre-committed before any validation data existed, as
+`docs/FLEET_CALIBRATION.md` requires ("The operator must choose an ε ceiling
+before looking at validation results"). No validation round had been emitted
+when this value was fixed — the campaign had not passed `up`.
+
+### The rule being applied
+
+The runbook defines the ceiling as an adversarial sensitivity bound: *the
+largest tolerance that still catches the minimum fabricated update the
+deployment intends to detect.*
+
+Audit check 4 (`fl/flchain_fl/transcript_audit.py`) computes
+`deviation = ‖θ_recomputed − θ_claimed‖_∞` and FAILs when
+`deviation > epsilon`. So the ceiling must be expressed in that same L-inf
+metric on the parameter state.
+
+### What the minimum fabricated update is
+
+The unit of fraud in this protocol is a **skipped training step**: the worker
+claims k steps and is paid per admitted commitment, so the cheapest possible
+fabrication is to claim a step and not apply its parameter update. This is
+the threat model the design already states — `CLAUDE.md` §0 bound 1 and
+`docs/FLPOW_SECURITY.md` quantify evasion as "skipping j/k steps evades all m
+probes with probability ((k-j)/k)^m", i.e. fraud is counted in skipped steps.
+
+If a step is claimed but not applied, an honest re-execution of that step
+differs from the claimed `state_after` by exactly that step's genuine
+parameter update. Therefore:
+
+> ε must stay strictly below the L-inf magnitude of one genuine training
+> step, or a worker that does nothing on a probed step passes check 4.
+
+### Measurement (in the exact calibration profile)
+
+`‖θ_after − θ_before‖_∞` was measured for **every** step of full k=50
+trajectories, reusing the emitter's own code path from
+`scripts/calibrate_audit_epsilon.py` — same `build_mnist_trainer`, same
+`PrfIndexLoader`, same `derive_round_seed`/`_round_randomness`, same
+`TranscriptRecorder`, batch=8, clip=10.0, `scale_log2`=16.
+
+Two samples were taken; the larger one governs.
+
+| statistic | 20 rounds / 1000 steps | 60 rounds / 3000 steps |
+|---|---|---|
+| minimum | 5.06e-3 | **3.43e-3** |
+| p0.1 | 6.47e-3 | 4.45e-3 |
+| p1 | 8.16e-3 | 7.15e-3 |
+| p5 | 1.21e-2 | 1.04e-2 |
+| median | 2.84e-2 | 2.61e-2 |
+| maximum | 1.19e-1 | 1.37e-1 |
+
+The weakest genuine step observed over 3000 steps is **3.43e-3**. Widening
+the sample lowered the observed minimum (5.06e-3 → 3.43e-3), so this is a
+sampled lower bound on the tail, not a proven floor; the margin below is
+stated against the 3000-step figure.
+
+### The choice
+
+`EPSILON_CEILING = 5.0e-4`, i.e. about **1/7 of the weakest genuine step**.
+
+- **Detection:** any fabrication whose L-inf signature is ≥ 5.0e-4 is caught
+  when probed. The weakest fully skipped step observed has signature
+  3.43e-3, giving a **~6.9× margin** over the worst of 3000 sampled steps.
+- **Not over-tight:** 5.0e-4 is 32× the quantization unit
+  `2^-16 = 1.53e-5` (below which a perturbation is invisible to the state
+  hash, so a tighter ε buys no detection and only manufactures false
+  positives) and 4× the development floor `8·2^-16 = 1.22e-4`.
+- The ceiling is a **hard upper bound**: `fit` is blocked if the fitted ε
+  from honest cross-machine deviation exceeds it. If that happens, the
+  ceiling must NOT be raised to make `fit` pass — that would defeat the
+  purpose of pre-committing it. A block is a real finding: it would mean
+  honest cross-machine noise is within ~7× of the minimum fabrication
+  signature and this profile lacks adequate separation.
+
+### Scope of this derivation
+
+It depends only on training dynamics, not on chain plumbing. It must be
+re-measured if a future commit changes `model_zoo.py`, `trainer.py`,
+`data_loader.py`, or the `pott.py` quantization scale. A change confined to
+e.g. `chain_client.py` moves the runtime fingerprint but does **not**
+invalidate this number.
+
+---
+
+## 2. Attestations — NOT YET SET
+
+`ATTEST_INDEPENDENT_VALIDATION=1` and
+`ATTEST_PRODUCTION_PROFILE_SCOPE=1` were authorized by the operator for the
+`finalize` phase. `finalize` was never reached, so neither has been applied
+to any artifact. The reasoning below is recorded for the re-run, including
+one unresolved gap that a reader must not miss.
+
+### `ATTEST_INDEPENDENT_VALIDATION=1` — basis
+
+The two hosts are `n2-standard-16` in `us-central1-a` and `n2d-standard-16`
+in `us-central1-b`: different zones and different CPU microarchitectures
+(Intel vs AMD, both x86_64), hence two directed environment strata at the
+Bonferroni-adjusted 3,688 held-out rounds each. Different zones are distinct
+physical hosts, which is what the attestation asserts.
+
+Recorded limit, not covered by the attestation: both VMs come from a single
+cloud provider. The runbook is explicit that this is the campaign's host
+scope and is *not* evidence of independently operated production nodes (B2).
+
+### `ATTEST_PRODUCTION_PROFILE_SCOPE=1` — basis and an open gap
+
+Operator authorization: production will run only the calibrated
+configuration.
+
+**Unresolved gap, stated plainly.** `docs/FLEET_CALIBRATION.md` warns: "Each
+trial currently constructs a fresh trainer before its k-step trajectory. It
+therefore does not establish the numerical spread of later global checkpoints
+or rebased model states... Do not use `--attest-production-profile-scope`
+unless the launch lifecycle is actually restricted to that calibrated
+fresh-state profile."
+
+The deployed worker does **not** match that fresh-state profile. Commit
+`2005759` ("start every round from the chain-verified global model") makes
+every production round begin from a rebased global checkpoint — exactly the
+case the calibration does not cover. So this attestation holds only if the
+launch is operationally restricted to fresh-state rounds, which the current
+worker code contradicts.
+
+Two further restrictions the attestation silently requires:
+
+- **Difficulty:** the campaign establishes the false-positive bound only at
+  k=50. Runtime bounds are 50–500 and there is no consensus flag freezing
+  adaptive difficulty, so production must pin k=50 operationally or a
+  campaign covering the intended range must be approved first.
+- **Data:** the profile is the deterministic synthetic fixture. Task
+  admission does not enforce dataset classification, so private-data tasks
+  need a separate calibrated/data-governance profile.
+
+Setting this flag is an operator commitment to those restrictions, not
+evidence that they hold. Anyone reading the resulting manifest should treat
+the checkpoint-lifecycle item above as an open gap rather than a cleared one.
+
+---
+
+## 3. Local deviations from the checked-in script
+
+Two build-plumbing edits to `scripts/gcp/fleet_calibration.sh` were needed to
+get Cloud Build to run. Both are **local and uncommitted**, and both are
+deliberately still present in the working tree at the halt, because the re-run
+needs them. Neither is part of this directory's artifacts and neither is
+committed to the campaign branch. They should be either upstreamed as a
+proper fix or dropped once the campaign is done.
+
+1. **Removed `options: machineType: E2_HIGHCPU_32`.** Cloud Build returned
+   `FAILED_PRECONDITION: due to quota restrictions, Cloud Build cannot run
+   builds of this machine type in this region` — a fresh project has no quota
+   for custom build machine types. Dropping it falls back to the default
+   build pool.
+2. **Added `--build-arg TARGETARCH=amd64`.** `docker/Dockerfile.worker`
+   declares `ARG TARGETARCH` with no default and BuildKit normally populates
+   it; the `gcr.io/cloud-builders/docker` classic builder leaves it empty, so
+   the build died on `unsupported worker image architecture:`. Both
+   calibration hosts are x86_64, so `amd64` is what BuildKit would have set,
+   and it selects the CPU `torch==2.10.0` wheel the documented profile
+   requires.
+
+Both affect only how the image is built, not what goes into it: the image is
+still built from `git archive <ref>` with the same Dockerfile and the same
+Debian mirror build args, and every phase still consumes it by `@sha256`
+digest. Neither changes the runtime fingerprint, which is computed inside the
+image from the source inventory.
+
+---
+
+## 4. Halt
+
+Paused on operator instruction before `up`, because spec 40 will modify
+`fl/flchain_fl/chain_client.py`.
+
+Verified: `chain_client.py` is a member of `RUNTIME_SOURCE_FILES` in
+`fl/flchain_fl/runtime_profile.py`, and the runtime profile requires an exact
+per-file SHA-256 inventory whose key set must equal that tuple. Editing it
+therefore changes `model_runtime_fingerprint`, which the candidate and
+manifest freeze — so an image and any ε evidence produced from commit
+`985971e` would not match the deployed commit. The runbook states the same
+rule: "The runtime fingerprint covers the replay/auditor source, so calibrate
+the commit you deploy. Evidence from an earlier commit does not carry over."
+
+State at the halt:
+
+- `main` at `985971e`; no VM was ever created (`instances list` → 0 items);
+  no calibration, validation, candidate, manifest or policy artifact exists.
+- The image build attempted on `985971e` is **superseded** and must not be
+  used as evidence. It was allowed to finish only to confirm the two fixes in
+  §3 work, so the re-run does not hit them again.
+- §1 (`EPSILON_CEILING = 0.0005`) stands and is reused as-is, since spec 40
+  touches chain plumbing rather than training dynamics (see §1 scope). If
+  spec 40 also changes the trainer, model zoo, data loader or quantization
+  scale, re-run the §1 measurement first.
+
+Re-run: set `FLCHAIN_REF` to the new commit and start again from `image`.
