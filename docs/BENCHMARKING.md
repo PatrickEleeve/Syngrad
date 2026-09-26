@@ -33,6 +33,46 @@ pluggable and benchmark-ready.
 > measured on representative validator hardware. Numbers measured on a CI runner
 > are not representative and must not be shipped as production weights.
 
+## Measured: on-chain VSS verification exceeds the block (2026-09-26)
+
+`submit_commitment` verifies one range proof and two mod proofs. Measured at
+the production 2048-bit modulus width with
+`privacy/examples/verify_cost.rs`:
+
+| Environment | Range proof | Mod proof ×2 | Total |
+|---|---:|---:|---:|
+| native x86_64, release | ~207 ms | ~2 × 18 ms | **~243 ms** |
+| wasm32 (V8/WASI), release | ~1072 ms | ~2 × 90 ms | **~1252 ms** |
+
+(Best of 5, 4-vCPU cloud container. Substrate's wasmtime/Cranelift executor is
+expected within tens of percent of V8, which should be confirmed on target
+hardware.)
+
+The weight charges `NIZK_VERIFY_REF_TIME` = **120 ms**. The runtime uses
+`frame_system`'s default `BlockWeights`: a **1 s** block ref-time budget, 75 %
+(750 ms) of it for normal extrinsics. So:
+
+* **Today, the weight under-counts by about 10×.** A block can admit about
+  6 commitments by weight, which is about 7 s of real execution against a
+  3 s slot. Fees also charge a tenth of the real cost.
+* **Correcting only the constant makes admission impossible.** One honestly
+  weighted commitment (≥1.25 s) exceeds the whole 750 ms normal-class budget,
+  so no block could include it.
+* **The live smoke never exercised this.** It runs the insecure 143-bit demo
+  parameters, whose modexps are orders of magnitude cheaper.
+
+This is a launch blocker and needs a design decision (verification cost vs.
+block budget), not just a weight update. See PRODUCTION_READINESS §B1.
+
+Reproduce:
+
+```bash
+cargo run -p flchain-privacy --release --example verify_cost
+rustup target add wasm32-wasip1
+cargo build -p flchain-privacy --release --example verify_cost --target wasm32-wasip1
+node scripts/run_wasi.mjs target/wasm32-wasip1/release/examples/verify_cost.wasm
+```
+
 ## Generating production weights
 
 On a representative validator host:

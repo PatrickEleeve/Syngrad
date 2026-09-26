@@ -18,8 +18,13 @@ use core::marker::PhantomData;
 use frame_support::traits::Get;
 use frame_support::weights::Weight;
 
-/// Conservative `ref_time` (in ps; 1 s = 1e12) for one full VSS NIZK
-/// verification. ~120 ms upper bound for tens of 2048-bit WASM modexps.
+/// `ref_time` (in ps; 1 s = 1e12) charged for one full VSS NIZK verification.
+///
+/// NOT an upper bound: measured at the production 2048-bit width the
+/// verification takes about 1.25 s in wasm32 (about 0.24 s natively), which is
+/// more than the whole normal-class block budget. Raising this constant alone
+/// would make every commitment unincludable; see docs/BENCHMARKING.md
+/// ("Measured: on-chain VSS verification exceeds the block").
 const NIZK_VERIFY_REF_TIME: u64 = 120_000_000_000;
 
 /// PoV/proof-size allowance (bytes) for a commitment submission: the bounded
