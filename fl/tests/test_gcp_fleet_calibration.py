@@ -1,0 +1,99 @@
+"""Dry-run contract of scripts/gcp/fleet_calibration.sh.
+
+The script drives real cloud resources, so CI checks only the plan it would
+execute: the statistical design it picks, and the safety properties it must
+never trade for convenience.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "gcp" / "fleet_calibration.sh"
+DIGEST = "reg.example/flchain-worker@sha256:" + "a" * 64
+
+
+def _run(command: str, tmp_path: Path, **env: str) -> subprocess.CompletedProcess:
+    full_env = {
+        **os.environ,
+        "DRY_RUN": "1",
+        "GCP_PROJECT": "demo-project",
+        "FLCHAIN_CAL_IMAGE": DIGEST,
+        "EPSILON_CEILING": "0.001",
+        "STATE_DIR": str(tmp_path / "state"),
+        **env,
+    }
+    return subprocess.run(
+        ["bash", str(SCRIPT), command],
+        env=full_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_distinct_machine_families_plan_two_bonferroni_strata(tmp_path):
+    out = _run("plan", tmp_path).stdout
+    assert "3688 rounds x 2 directions" in out
+    assert "2 directed" in out
+
+
+def test_one_machine_family_plans_one_stratum(tmp_path):
+    out = _run(
+        "plan", tmp_path, MACHINE_A="n2-standard-8", MACHINE_B="n2-standard-16"
+    ).stdout
+    assert "2995 rounds x 2 directions" in out
+    assert "1 (same machine family)" in out
+
+
+@pytest.mark.parametrize("image", ["reg.example/flchain-worker:latest", "x@sha256:abc"])
+def test_an_unpinned_image_is_refused(tmp_path, image):
+    result = _run("calibrate", tmp_path, FLCHAIN_CAL_IMAGE=image)
+    assert result.returncode == 2
+    assert "pinned by digest" in result.stderr
+
+
+def test_fit_requires_a_precommitted_ceiling(tmp_path):
+    result = _run("fit", tmp_path, EPSILON_CEILING="")
+    assert result.returncode == 2
+    assert "EPSILON_CEILING" in result.stderr
+
+
+def test_finalize_never_attests_on_the_operators_behalf(tmp_path):
+    out = _run("finalize", tmp_path).stdout
+    assert "--attest-independent-validation" not in out
+    assert "--attest-production-profile-scope" not in out
+    attested = _run(
+        "finalize",
+        tmp_path,
+        ATTEST_INDEPENDENT_VALIDATION="1",
+        ATTEST_PRODUCTION_PROFILE_SCOPE="1",
+    ).stdout
+    assert "--attest-independent-validation" in attested
+    assert "--attest-production-profile-scope" in attested
+
+
+def test_vms_get_a_pull_only_identity_and_no_public_address(tmp_path):
+    out = _run("up", tmp_path).stdout
+    assert "--no-address" in out
+    assert "roles/artifactregistry.reader" in out
+    assert "flchain-cal-vm@demo-project.iam.gserviceaccount.com" in out
+
+
+def test_private_bundles_never_leave_the_vms(tmp_path):
+    out = _run("fetch", tmp_path).stdout
+    fetched = out.split("{", 1)[1].split("}", 1)[0].split(",")
+    assert fetched == [
+        "reports",
+        "epsilon-candidate.json",
+        "calibration-manifest.json",
+        "audit-policy-candidate.json",
+    ]
+    calibrate = _run("calibrate", tmp_path).stdout
+    # Bundles move only VM->VM through the relay, both directions.
+    assert "relay flchain-cal-cpu-v1-a:" in calibrate
+    assert "relay flchain-cal-cpu-v1-b:" in calibrate
