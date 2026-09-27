@@ -540,3 +540,25 @@ The frozen ε is ~4× below the pre-committed ceiling and ~28× below the
 weakest genuine single-step update (3.43e-3). The ceiling was fixed before
 any data existed and was never changed. `validate` started against this
 frozen candidate.
+
+### `validate` resumed after the local driver was lost (2026-09-27 04:21 UTC)
+
+The operator-side driver ended with the previous Claude Code session. Nothing
+remote was lost: VM A's detached emit job was still running, with 72/100
+validation-a shards on disk and the newest written at 04:18.
+
+Simply rerunning `validate` at that moment would have started a second emit on
+VM A alongside the still-running job, and the two would compete for the same
+unfinished shards (the tool refuses to overwrite). Instead:
+
+1. VM B's validation-b emit was started immediately with the script's own
+   `remote_emit`, using exactly the arguments `cmd_validate` passes;
+2. the driver waited for VM A's original job to write its exit status;
+3. once both hosts had emitted, `validate` was rerun, and its `test -s`
+   guards skip all 200 emitted shards before the bucket transfers and the
+   cross-audits.
+
+This changes only the order of execution (B's emit overlaps A's tail instead
+of following it). Every in-image command is the one `cmd_validate` issues, so
+the evidence is unaffected. The driver is `.run/resume_validate.sh`, detached
+from the session this time.
