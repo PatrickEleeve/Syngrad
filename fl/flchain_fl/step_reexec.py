@@ -31,20 +31,26 @@ from typing import Any, Sequence
 __all__ = [
     "MAX_TIE_BRANCHES",
     "MAX_TIE_WINDOWS",
-    "TIE_RELATIVE_GAP",
+    "TIE_TOLERANCE",
     "TieOverflowError",
     "TorchStepReexecutor",
 ]
 
 #: A max-pool window is a *near-tie* when its runner-up is within this
-#: fraction of the winner (2^-20, about 8 float32 ulps). Hosts with different
-#: SIMD kernels (AVX-512 vs AVX2) sum convolutions in different orders, so a
-#: window this close can pick a different winner on each host. That routes the
-#: gradient to a different position and moves the parameters by a
-#: learning-rate-sized amount, not a rounding-sized one: the first fleet
-#: calibration saw exactly one such window (gap 1.3e-8) produce a 2.3e-4
-#: deviation, against 1.8e-7 for every other step.
-TIE_RELATIVE_GAP = 2.0**-20
+#: fraction of the largest magnitude in the pool's input tensor. Hosts with
+#: different SIMD kernels (AVX-512 vs AVX2) sum convolutions in different
+#: orders, so a window this close can pick a different winner on each host.
+#: That routes the gradient to a different position and moves the upstream
+#: parameters by a learning-rate-sized amount, not a rounding-sized one.
+#:
+#: The tolerance is absolute (scaled to the tensor), not relative to the
+#: window's own values: a convolution output sums products that largely
+#: cancel, so its rounding error follows the size of the summands, not of the
+#: result. Measured AVX-512 vs AVX2 differences reach 3.6e-7 of the tensor
+#: maximum (up to 1.2e-4 relative to a small element); 2^-17 (7.6e-6) keeps a
+#: 20x margin. A per-element 8-ulp rule (the first version of ADR 0048) missed
+#: a flip with a 1.1e-3 deviation in the first fleet validation corpus.
+TIE_TOLERANCE = 2.0**-17
 
 #: Re-executing every winner assignment costs one step per combination of
 #: near-tied positions. Honest steps almost never have more than one tied
@@ -138,7 +144,7 @@ class TorchStepReexecutor:
     ) -> list[list[float]]:
         """Every honest result of this step, primary first.
 
-        A max-pool window whose top two inputs are within `TIE_RELATIVE_GAP`
+        A max-pool window whose top two inputs are within `TIE_TOLERANCE`
         has no host-independent winner. This re-executes the step once per
         winner assignment of those windows; an honest worker's state matches
         one of them. Each candidate is a genuine execution of the revealed
@@ -323,7 +329,8 @@ def _tie_recorder(
 ) -> Any:
     """Forward pre-hook: note windows whose winner is not host-independent.
 
-    A window is tied when positions within `TIE_RELATIVE_GAP` of its maximum
+    A window is tied when positions within `TIE_TOLERANCE` (times the
+    largest magnitude in the pool input) of its maximum
     lead to different branches. Two positions lead to the same branch only
     when they are the same point of the computation, which shows as equal
     values in *every* channel (flat image background). Bit-equality in the
@@ -351,7 +358,8 @@ def _tie_recorder(
                 same.unsqueeze(1).expand(n, c, spatial, area, area).reshape(-1, area, area)
             )
             top, arg = windows.max(dim=1)
-            close = windows >= (top - TIE_RELATIVE_GAP * top.abs()).unsqueeze(1)
+            tolerance = TIE_TOLERANCE * h.abs().max()
+            close = windows >= (top - tolerance).unsqueeze(1)
             differs = ~same_rows[torch.arange(windows.shape[0]), arg]
             # A window whose maximum is <= 0 sits behind a ReLU that passes no
             # gradient, so which position wins cannot change the update.
@@ -369,9 +377,9 @@ def _tie_recorder(
 def _tie_flipper(pool: Any, flips: Sequence[tuple[int, int]]) -> Any:
     """Forward pre-hook: make a chosen tied position win its window.
 
-    The position is raised just past the window maximum, a change no larger
-    than the tie gap itself, so forward values move by float noise while the
-    gradient takes that position's branch.
+    The position is raised just past the window maximum. Only the pooled
+    output travels downstream, and it moves by a float-noise-sized margin,
+    while the gradient takes that position's branch.
     """
     import torch
 
@@ -380,10 +388,13 @@ def _tie_flipper(pool: Any, flips: Sequence[tuple[int, int]]) -> Any:
         with torch.no_grad():
             windows = _windows(pool, h)
             bump = torch.zeros_like(windows)
+            # Only the pooled output travels downstream, and it becomes the
+            # window maximum plus this margin: a float-noise-sized change.
+            margin = TIE_TOLERANCE * h.abs().max() / 64
             for window, position in flips:
                 top = windows[window].max()
                 lift = top - windows[window, position]
-                bump[window, position] = lift + TIE_RELATIVE_GAP * top.abs() / 4
+                bump[window, position] = lift + margin
         return (h + _unwindow(pool, bump, h),)
 
     return hook
