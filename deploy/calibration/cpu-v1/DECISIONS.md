@@ -571,3 +571,55 @@ the evidence is unaffected. The driver `.run/resume_validate.sh` runs in a
 `tmux` session (`flcal`), so closing the terminal or ending the Claude Code
 session does not stop it. macOS has no `setsid`, and its `/bin/bash` 3.2 lacks
 associative arrays, so the driver avoids both.
+
+### `validate` on `c9d132b`: one false positive; `finalize` BLOCKED
+
+After both hosts passed the idle gate (13:27 UTC: 100/100 shards each,
+`docker ps` empty, both emit jobs exit 0), `validate` was rerun. Both bucket
+transfers verified 100/100 bundles by SHA-256 and deleted the staged objects.
+It finished at 19:41 UTC with exit 0.
+
+The 200 validation reports cover both directions completely: 3,688 distinct
+rounds each (100000–103687), one fingerprint, one ε (`0.000123`), one
+candidate (`df64dd32…`), 0 inconclusive rounds, and 22,128 step observations.
+
+**One round failed.** `host-a-0`, round **102300**, step **36**,
+host-a → host-b, deviation **1.127e-3** (≈9× ε). Its `tie_candidates` is **1**,
+so ADR 0048's replay did not treat this step as a near-tied max-pool window:
+**this divergence is not the case `c9d132b` handles.** The cause has not
+been investigated. One hypothesis, unverified: a different branch point,
+such as a ReLU pre-activation near 0 whose sign the two hosts decide
+differently.
+
+The tail is also heavier than the calibration partition suggested. The
+median is still 2.98e-8, but 8 of 22,128 observations exceed 1e-5 (next
+largest: 6.98e-5 with `tie_candidates=3`, then 4.94e-5, 4.56e-5, 3.07e-5,
+1.96e-5). Calibration's 2,400 observations topped out at 1.8e-7, so they did
+not see this tail.
+
+`finalize` (with both attestations set as authorised) refused:
+
+| stratum | rounds | FP | 97.5 % upper bound | limit | result |
+|---|---|---|---|---|---|
+| host-a → host-b | 3,688 | **1** | **1.51e-3** | 1e-3 | **fail** |
+| host-b → host-a | 3,688 | 0 | 9.997e-4 | 1e-3 | pass |
+
+`audit-policy-candidate.json` is an ineligible tombstone
+(`production_eligible: false`, blocker: "validation stratum does not
+establish the false-positive bound").
+
+**Nothing was tuned to pass.** ε and the ceiling are unchanged, and no
+round was dropped or rerun. Raising ε would not help on the merits: the
+failing deviation 1.127e-3 is about one third of the weakest genuine
+single-step update (3.43e-3), so an ε that covers it with any margin is
+already at the scale of a skipped step.
+
+Artifacts committed: 40 calibration reports, 200 validation reports, the
+candidate, the manifest, and the tombstone policy; no private file. `down`
+deleted both VMs, their disks and the staging bucket. The round 102300
+bundle is not lost for diagnosis: emission is deterministic in
+`(campaign, phase, round)`, so it can be regenerated on an Intel `n2` host.
+
+A `qwen-image` `g2-standard-16` preemptible VM with an external IP, and its
+200 GB disk, were found in the project at teardown. They are not part of
+this campaign and were left untouched.
