@@ -553,12 +553,21 @@ unfinished shards (the tool refuses to overwrite). Instead:
 
 1. VM B's validation-b emit was started immediately with the script's own
    `remote_emit`, using exactly the arguments `cmd_validate` passes;
-2. the driver waited for VM A's original job to write its exit status;
-3. once both hosts had emitted, `validate` was rerun, and its `test -s`
-   guards skip all 200 emitted shards before the bucket transfers and the
-   cross-audits.
+2. `validate` is rerun only once an explicit gate holds on **both** VMs:
+   `private/validation-a` and `private/validation-b` each contain exactly
+   100 `*.json.gz`, and `docker ps` is empty. Waiting only for a job exit code
+   is not enough. Rerunning earlier would start a second emit batch that
+   races the live one for the unfinished shards: the two batches would split
+   the 4 vCPUs, and whichever finished second would fail on the tool's
+   refuse-to-overwrite. If a VM has no containers and its job has written an
+   exit status but holds fewer than 100 shards, the gate stops and reports
+   instead of waiting forever;
+3. the rerun's `test -s` guards then skip all 200 emitted shards and go
+   straight to the bucket transfers and the cross-audits.
 
 This changes only the order of execution (B's emit overlaps A's tail instead
 of following it). Every in-image command is the one `cmd_validate` issues, so
-the evidence is unaffected. The driver is `.run/resume_validate.sh`, detached
-from the session this time.
+the evidence is unaffected. The driver `.run/resume_validate.sh` runs in a
+`tmux` session (`flcal`), so closing the terminal or ending the Claude Code
+session does not stop it. macOS has no `setsid`, and its `/bin/bash` 3.2 lacks
+associative arrays, so the driver avoids both.
