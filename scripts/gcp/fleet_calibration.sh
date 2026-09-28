@@ -15,6 +15,9 @@
 #   validate  emit + cross-audit the frozen held-out partition, both directions
 #   finalize  manifest + audit-policy candidate (needs the two attestations)
 #   fetch     copy PUBLIC artifacts (reports/candidate/manifest/policy) locally
+#   probe     quick bit-identity check: a few rounds emitted on each host and
+#             replayed on the other; prints the largest deviation (0.0 = the two
+#             CPU families compute bit-identically)
 #   down      delete both VMs; their disks, and every private bundle, go with them
 #   all       plan → image → up → calibrate → fit → validate → finalize → fetch
 #
@@ -73,6 +76,12 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 : "${ATTEST_INDEPENDENT_VALIDATION:=0}"
 : "${ATTEST_PRODUCTION_PROFILE_SCOPE:=0}"
 : "${POLL_SECONDS:=30}"
+# PORTABLE_NUMERICS=1 puts every container on the portable kernel path
+# (runtime_profile.PORTABLE_NUMERICS_ENV): same values on both hosts, all of
+# them recorded in the runtime fingerprint.
+: "${PORTABLE_NUMERICS:=0}"
+: "${PROBE_ROUNDS:=40}"
+: "${PROBE_OFFSET:=900000}"
 : "${TRANSFER_PARALLELISM:=8}"
 : "${DRY_RUN:=0}"
 : "${STATE_DIR:=$REPO_ROOT/deploy/calibration/$CAMPAIGN_ID}"
@@ -172,6 +181,12 @@ ssh_vm() {
   (( rc == 0 )) || die "$vm: $job failed with status $rc"
 }
 
+# docker -e flags for the numeric profile; empty unless PORTABLE_NUMERICS=1.
+numeric_env() {
+  [[ "$PORTABLE_NUMERICS" == "1" ]] || return 0
+  printf '%s' "-e FLCHAIN_PORTABLE_NUMERICS=1 -e ATEN_CPU_CAPABILITY=avx2 -e MKL_CBWR=AVX2,STRICT -e MKL_ENABLE_INSTRUCTIONS=AVX2"
+}
+
 zone_of() { [[ "$1" == "$VM_A" ]] && echo "$GCP_ZONE_A" || echo "$GCP_ZONE_B"; }
 
 # Remote helper: one shard per vCPU, each single-threaded as the profile requires.
@@ -186,6 +201,7 @@ remote_calibrate() {
        --user 10001:10001 \
        -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
        -e FLCHAIN_CAL_IMAGE=$image \
+       $(numeric_env) \
        -v $REMOTE_DIR:$REMOTE_DIR --entrypoint python $image \
        /app/scripts/calibrate_audit_epsilon.py $*"
 }
@@ -204,6 +220,7 @@ remote_emit() {
          --user 10001:10001 \
          -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
          -e FLCHAIN_CAL_IMAGE=$image \
+         $(numeric_env) \
          -v $REMOTE_DIR:$REMOTE_DIR --entrypoint python $image \
          /app/scripts/calibrate_audit_epsilon.py \
            --phase $phase --campaign-id $CAMPAIGN_ID --host-id $host_id \
@@ -229,6 +246,7 @@ remote_audit() {
          --user 10001:10001 \
          -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
          -e FLCHAIN_CAL_IMAGE=$image \
+         $(numeric_env) \
          -v $REMOTE_DIR:$REMOTE_DIR --entrypoint python $image \
          /app/scripts/calibrate_audit_epsilon.py --host-id $host_id $* \
            --audit-reveals {} \
@@ -552,6 +570,52 @@ cmd_fetch() {
   echo "public artifacts in $STATE_DIR"
 }
 
+# Summarise the probe reports on host B: every step's replay deviation.
+PROBE_SUMMARY_PY="$(cat <<'EOF'
+import glob, json, sys
+devs, incompatible, inconclusive = [], 0, 0
+for path in sorted(glob.glob(sys.argv[1] + "/*.report.json")):
+    report = json.load(open(path))
+    incompatible += not report.get("runtime_compatible")
+    for obs in report["step_observations"]:
+        if obs["status"] == "measured":
+            devs.append(obs["deviation"])
+        else:
+            inconclusive += 1
+nonzero = [d for d in devs if d != 0.0]
+print(f"probe: {len(devs)} replayed steps, {len(nonzero)} nonzero, "
+      f"max deviation {max(devs, default=float('nan')):.3e}, "
+      f"{inconclusive} inconclusive, {incompatible} runtime-incompatible reports")
+print("BIT-IDENTICAL" if devs and not nonzero and not inconclusive and not incompatible
+      else "NOT bit-identical")
+EOF
+)"
+
+# Quick evidence for or against a numeric profile before a full campaign:
+# PROBE_ROUNDS rounds per host, replayed on the other host, same image and
+# numeric profile. Uses round indices far from calibration and validation.
+cmd_probe() {
+  require_project
+  check_digest
+  on_both_hosts \
+    'remote_emit "$VM_A" host-a calibration "$PROBE_ROUNDS" "$PROBE_OFFSET" "$(vcpus)" probe-a' \
+    'remote_emit "$VM_B" host-b calibration "$PROBE_ROUNDS" "$PROBE_OFFSET" "$(vcpus)" probe-b'
+  ensure_bucket
+  transfer "$VM_A" "$VM_B" private/probe-a
+  transfer "$VM_B" "$VM_A" private/probe-b
+  on_both_hosts \
+    'remote_audit "$VM_B" host-b probe-a probe' \
+    'remote_audit "$VM_A" host-a probe-b probe'
+  relay "$VM_A" "$VM_B" reports/probe
+  local image b64
+  image="$(image_ref)"
+  b64="$(printf '%s' "$PROBE_SUMMARY_PY" | base64 | tr -d '\n')"
+  ssh_vm "$VM_B" "$(zone_of "$VM_B")" \
+    "echo $b64 | base64 -d | sudo tee $REMOTE_DIR/probe_summary.py >/dev/null && \
+     docker run --rm --read-only --user 10001:10001 -v $REMOTE_DIR:$REMOTE_DIR \
+       --entrypoint python $image $REMOTE_DIR/probe_summary.py $REMOTE_DIR/reports/probe"
+}
+
 cmd_down() {
   require_project
   run gcloud compute instances delete "$VM_A" --project "$GCP_PROJECT" --zone "$GCP_ZONE_A" --quiet --delete-disks=all
@@ -572,11 +636,12 @@ main() {
     validate) cmd_validate ;;
     finalize) cmd_finalize ;;
     fetch) cmd_fetch ;;
+    probe) cmd_probe ;;
     down) cmd_down ;;
     all)
       cmd_plan; cmd_image; cmd_up; cmd_calibrate; cmd_fit
       cmd_validate; cmd_finalize; cmd_fetch ;;
-    *) die "unknown command '$cmd' (plan|image|up|calibrate|fit|validate|finalize|fetch|down|all)" ;;
+    *) die "unknown command '$cmd' (plan|image|up|calibrate|fit|validate|finalize|fetch|probe|down|all)" ;;
   esac
 }
 

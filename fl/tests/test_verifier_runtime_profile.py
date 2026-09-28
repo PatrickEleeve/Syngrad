@@ -264,3 +264,32 @@ def test_build_fingerprint_still_binds_real_build_settings(monkeypatch):
     on = runtime_profile.torch_facts()["build_config_sha256"]
     monkeypatch.setattr(torch.__config__, "show", lambda: "  - Build settings: USE_MKLDNN=OFF\n")
     assert runtime_profile.torch_facts()["build_config_sha256"] != on
+
+
+def test_portable_numerics_refuses_a_half_configured_host(monkeypatch):
+    from flchain_fl import runtime_profile
+
+    monkeypatch.setenv("FLCHAIN_PORTABLE_NUMERICS", "1")
+    for key in runtime_profile.PORTABLE_NUMERICS_ENV:
+        monkeypatch.delenv(key, raising=False)
+    with pytest.raises(RuntimeError, match="requires"):
+        runtime_profile.apply_numeric_profile()
+
+
+def test_portable_numerics_disables_onednn_and_is_fingerprinted(monkeypatch):
+    import torch
+
+    from flchain_fl import runtime_profile
+
+    monkeypatch.setenv("FLCHAIN_PORTABLE_NUMERICS", "1")
+    for key, value in runtime_profile.PORTABLE_NUMERICS_ENV.items():
+        monkeypatch.setenv(key, value)
+    previous = torch.backends.mkldnn.enabled
+    try:
+        runtime_profile.apply_numeric_profile()
+        assert torch.backends.mkldnn.enabled is False
+        assert runtime_profile.torch_facts()["mkldnn_enabled"] is False
+    finally:
+        torch.backends.mkldnn.enabled = previous
+    assert set(runtime_profile.PORTABLE_NUMERICS_ENV) <= set(runtime_profile.NUMERIC_ENV_KEYS)
+    assert "FLCHAIN_PORTABLE_NUMERICS" in runtime_profile.NUMERIC_ENV_KEYS
