@@ -700,3 +700,46 @@ UTC by `patrickp2798@gmail.com` (the operator account) via
 `gcloud compute instances create` (gcloud 586.0.0). It was not created by
 this campaign. It is a SPOT `g2-standard-16`, now `TERMINATED`; its 200 GB
 `pd-balanced` disk remains and keeps billing. Left for the operator to decide.
+
+---
+
+## 9. Probe on `929f1dc` (guided tie search) — tie overflow fixed
+
+`929f1dc` (branch `claude/project-review-development-odf5ke`) adds a
+**guided search** for steps whose near-ties exceed the exhaustive replay cap
+(4 windows / 16 branches). It is steered by the worker's claimed state and
+capped at 16 windows / 96 replays. A step it finds is PASS; one it cannot
+find stays INCONCLUSIVE and is never FAIL. The change touches
+fingerprinted source, so the image was rebuilt. The operator approved this
+run in this session: it was requested by a peer session (flchain-17), and
+the permission check held it until the operator confirmed.
+
+Image `@sha256:6ca9b0290777c6f688fe984cfa31dc92c7a8cfe18c3819a2fb1d1d93a60517c2`,
+run with `PORTABLE_NUMERICS=1` (confirmed in the remote job scripts). VM A is
+`n2-standard-4` in `us-east1-b`. VM B is `n2d-standard-4` in **`us-west1-a`**:
+`n2d-standard-4` was out of stock in all four `us-central1` zones and in
+`us-east1-c/d`. Private Google Access is enabled on the `us-east1` and
+`us-west1` default subnets for these hosts.
+
+Probe result, verbatim:
+
+```
+probe: 240 replayed steps, 237 nonzero, max deviation 5.960e-08, 0 inconclusive, 0 runtime-incompatible reports
+NOT bit-identical
+```
+
+The step that overflowed under `dee6f10` (round 900004 / step 11) is now
+measured in both directions via `tie_search: guided`:
+
+| direction | deviation | tie_candidates | tie_search |
+|---|---|---|---|
+| host-a → host-b | 2.98e-8 | 32 | guided |
+| host-b → host-a | 2.98e-8 | 44 | guided |
+
+All three acceptance criteria are met: 0 inconclusive, round 900004 / step 11
+measured with `tie_search=guided`, and the maximum deviation still at the
+1e-7 scale. Bit-identity is not achieved (237 of 240 steps nonzero), so the
+calibrated tolerance remains necessary.
+
+The VMs are kept for the formal campaign, which waits on the go-ahead from
+flchain-17.
