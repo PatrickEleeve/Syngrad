@@ -623,3 +623,80 @@ bundle is not lost for diagnosis: emission is deterministic in
 A `qwen-image` `g2-standard-16` preemptible VM with an external IP, and its
 200 GB disk, were found in the project at teardown. They are not part of
 this campaign and were left untouched.
+
+---
+
+## 8. Bit-identity probe for the portable-numerics profile (option B) — feasibility only
+
+The operator chose option B: pin the numeric path so that the Intel and AMD
+hosts compute bit-identical results, rather than calibrating a tolerance to
+absorb divergence. Before paying for another full campaign, a ~US$2
+feasibility **probe** is run on
+`FLCHAIN_REF=dee6f1080897e56980ea0b40a3921eda7e41224e` (branch
+`claude/project-review-development-odf5ke`, not yet on `main`).
+
+This is **not** a calibration run. No `calibrate`, `fit`, `validate` or
+`finalize`, no attestation, and the ε ceiling is untouched. The sequence is
+`image → up → PORTABLE_NUMERICS=1 probe → down`. `PORTABLE_NUMERICS=1` makes
+every container run with `FLCHAIN_PORTABLE_NUMERICS=1`,
+`ATEN_CPU_CAPABILITY=avx2`, `MKL_CBWR=AVX2,STRICT` and
+`MKL_ENABLE_INSTRUCTIONS=AVX2`. The probe emits 40 rounds
+(offset 900000) on each host, audits them across hosts, and prints one
+summary line with every replayed step's deviation plus a
+`BIT-IDENTICAL` / `NOT bit-identical` verdict. Parameters are in `probe.env`.
+
+**Hosts.** Every `n2` shape (`n2-standard-4`, `n2-highcpu-4`,
+`n2-highmem-4`, `n2-standard-8`) returned `ZONE_RESOURCE_POOL_EXHAUSTED` in
+all four `us-central1` zones (a, b, c, f). This was a stockout, not a quota
+limit: `CPUS_ALL_REGIONS` usage was 4/12. VM A (`n2-standard-4`, Intel)
+was therefore created in **`us-east1-b`**, with Private Google Access
+enabled on the `us-east1` default subnet so it can pull from the
+`us-central1` Artifact Registry without an external address. VM B
+(`n2d-standard-4`, AMD) is in `us-central1-c`. Both were created with the
+same flags `cmd_up` uses. Placement does not bear on a bit-identity
+question, and this probe makes no host-independence claim.
+
+**Image.** `@sha256:cab678aa7e8b3a073a980859cebc73a59debac001c28bdce76e39c2fec91142c`
+(built from `dee6f10`). The four portable-numerics variables were checked in
+the remote job script before the result was trusted.
+
+### Result: NOT bit-identical
+
+The probe's final two lines, verbatim:
+
+```
+probe: 238 replayed steps, 235 nonzero, max deviation 5.960e-08, 2 inconclusive, 0 runtime-incompatible reports
+NOT bit-identical
+```
+
+- Under the portable profile, both hosts derived the same runtime
+  fingerprint (`64b5d630…`, all 8 reports `runtime_compatible: true`), but
+  **235 of 238** replayed steps still differ between Intel and AMD. The
+  largest difference is 5.96e-8, at the float32 last-bit scale. Pinning
+  ATen/MKL to AVX2 with `MKL_CBWR=AVX2,STRICT` shrinks divergence to ulp
+  level but does not remove it.
+- **2 steps were inconclusive**: the same step (round 900004, step 11) in
+  both directions, with
+  `TieOverflowError: 5 near-tied max-pool windows (256 branches) exceed the
+  replay cap of 4 windows / 16 branches`. The ADR 0048 replay treated it
+  correctly as inconclusive rather than a failure, so it is not a false
+  positive. It does show that the cap can be exceeded in practice: here 40
+  rounds × 3 probed steps × 2 directions = 240 probed steps produced 2
+  overflows.
+
+**Operational note.** The first `probe` run exited 123 in the audit phase,
+because the two inconclusive shards exit 1. It therefore never reached the
+summary. It was rerun unchanged, as the script prescribes: the `test -s`
+guards skipped all emitted shards and written reports, then the reports were
+relayed and summarised. No data was re-emitted or re-audited.
+
+**Teardown.** `down` deleted both VMs and the staging bucket. Private Google
+Access, enabled on the `us-east1` default subnet only for VM A, was switched
+back off. The only resource left in the project is the operator's own
+`qwen-image` (see below), which was not touched.
+
+**`qwen-image`.** Cloud Audit Logs show it was created on 2026-09-27 at 18:31
+UTC by `patrickp2798@gmail.com` (the operator account) via
+`gcloud compute instances create` (gcloud 586.0.0). It was not created by
+this campaign. It is a SPOT `g2-standard-16`, now `TERMINATED`; its 200 GB
+`pd-balanced` disk remains and keeps billing. Left for the operator to decide.
