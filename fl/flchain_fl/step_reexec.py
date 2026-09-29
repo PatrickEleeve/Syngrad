@@ -29,6 +29,8 @@ from __future__ import annotations
 from typing import Any, Sequence
 
 __all__ = [
+    "MAX_GUIDED_RUNS",
+    "MAX_GUIDED_WINDOWS",
     "MAX_TIE_BRANCHES",
     "MAX_TIE_WINDOWS",
     "TIE_TOLERANCE",
@@ -60,6 +62,15 @@ TIE_TOLERANCE = 2.0**-17
 MAX_TIE_WINDOWS = 4
 MAX_TIE_BRANCHES = 16
 
+#: Past the exhaustive cap, the auditor searches the branches guided by the
+#: worker's claimed state: one tied window at a time, keep a winner when it
+#: moves the replay closer (L2) to the claim. Cost is linear in the tied
+#: positions, not exponential. The first portable-numerics probe hit an honest
+#: step with 5 tied windows / 256 branches (round 900004, step 11). Both caps
+#: count replays, not seconds, so every verifier reaches the same verdict.
+MAX_GUIDED_WINDOWS = 16
+MAX_GUIDED_RUNS = 96
+
 
 class TieOverflowError(RuntimeError):
     """More near-tied max-pool branches than the auditor will enumerate.
@@ -70,12 +81,25 @@ class TieOverflowError(RuntimeError):
     ``primary`` is branch-independent and still has to match: a worker that
     fabricated its step fails there, so a degenerate all-ties model cannot
     turn an audit into an abstention without doing the work.
+
+    ``candidates`` holds the genuine executions a guided search tried (see
+    `MAX_GUIDED_WINDOWS`). The search can miss the honest branch, so a claim
+    within epsilon of one of them passes, but a claim near none of them is
+    still undecided on the routed coordinates, never a FAIL on its own.
     """
 
-    def __init__(self, message: str, *, primary: list[float], routed: list[bool]):
+    def __init__(
+        self,
+        message: str,
+        *,
+        primary: list[float],
+        routed: list[bool],
+        candidates: Sequence[list[float]] = (),
+    ):
         super().__init__(message)
         self.primary = primary
         self.routed = routed
+        self.candidates = list(candidates)
 
 
 class TorchStepReexecutor:
@@ -141,6 +165,7 @@ class TorchStepReexecutor:
         optimizer_before: Sequence[float],
         batch: Sequence[Any],
         hyper_params: dict[str, Any],
+        claimed: Sequence[float] | None = None,
     ) -> list[list[float]]:
         """Every honest result of this step, primary first.
 
@@ -150,6 +175,9 @@ class TorchStepReexecutor:
         one of them. Each candidate is a genuine execution of the revealed
         step, so accepting the closest one lets a worker choose only among
         honest outcomes: a skipped or fabricated step matches none of them.
+
+        Past the exhaustive cap, ``claimed`` (the worker's state_after)
+        guides a bounded search whose tries ride on the `TieOverflowError`.
         """
         import itertools
 
@@ -163,6 +191,12 @@ class TorchStepReexecutor:
         for _layer, _window, positions in ties:
             branches *= len(positions)
         if len(ties) > MAX_TIE_WINDOWS or branches > MAX_TIE_BRANCHES:
+            searched: list[list[float]] = []
+            if claimed is not None and len(ties) <= MAX_GUIDED_WINDOWS:
+                searched = self._guided_search(
+                    state_before, optimizer_before, batch, hyper_params,
+                    ties=ties, primary=primary, claimed=claimed,
+                )
             raise TieOverflowError(
                 f"{len(ties)} near-tied max-pool windows ({branches} branches) "
                 f"exceed the replay cap of {MAX_TIE_WINDOWS} windows / "
@@ -171,6 +205,7 @@ class TorchStepReexecutor:
                 routed=self._routed_mask(
                     state_before, batch, sorted({layer for layer, *_ in ties})
                 ),
+                candidates=searched,
             )
         # Force every combination of tied winners. Which position the pool
         # itself picks on a tie is an implementation detail, so the primary
@@ -187,6 +222,59 @@ class TorchStepReexecutor:
             if candidate is not None:
                 candidates.append(candidate)
         return candidates
+
+    def _guided_search(
+        self,
+        state_before: Sequence[float],
+        optimizer_before: Sequence[float],
+        batch: Sequence[Any],
+        hyper_params: dict[str, Any],
+        *,
+        ties: list[tuple[int, int, tuple[int, ...]]],
+        primary: list[float],
+        claimed: Sequence[float],
+    ) -> list[list[float]]:
+        """Coordinate search over tied winners toward the claimed state.
+
+        Each tied window routes its gradient into its own positions, so the
+        windows' effects on the update are close to additive: fixing one
+        wrong winner brings the replay closer to the claim whatever the
+        others are. L2, not L-inf, drives the search for that reason: L-inf
+        ignores every window but the one at the largest coordinate. Returns
+        every execution tried, primary first; the auditor applies epsilon.
+        """
+        if len(claimed) != len(primary):
+            return [primary]
+
+        def distance(state: Sequence[float]) -> float:
+            return sum((float(a) - float(b)) ** 2 for a, b in zip(state, claimed, strict=True))
+
+        tried = [primary]
+        best = distance(primary)
+        chosen: dict[int, int] = {}
+        runs = 0
+        improved = True
+        while improved and best > 0.0 and runs < MAX_GUIDED_RUNS:
+            improved = False
+            for index, (_layer, _window, positions) in enumerate(ties):
+                for position in positions:
+                    if chosen.get(index) == position or runs >= MAX_GUIDED_RUNS:
+                        continue
+                    trial = {**chosen, index: position}
+                    forced = [
+                        (ties[i][0], ties[i][1], winner) for i, winner in sorted(trial.items())
+                    ]
+                    runs += 1
+                    candidate = self._run(
+                        state_before, optimizer_before, batch, hyper_params, flips=forced
+                    )
+                    if candidate is None or len(candidate) != len(claimed):
+                        continue
+                    tried.append(candidate)
+                    score = distance(candidate)
+                    if score < best:
+                        best, chosen, improved = score, trial, True
+        return tried
 
     def _run(
         self,

@@ -1010,7 +1010,7 @@ def _audit_with_context(
     bundle: dict[str, Any], *, audit_host_id: str | None
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any], str]:
     """Validate and re-execute each step, preserving inconclusive outcomes."""
-    from flchain_fl.step_reexec import TorchStepReexecutor
+    from flchain_fl.step_reexec import TieOverflowError, TorchStepReexecutor
     from flchain_fl.transcript_audit import recompute_candidates
 
     validate_bundle(bundle)
@@ -1043,13 +1043,23 @@ def _audit_with_context(
         }
         try:
             batch = [_decode_record(record) for record in entry["batch"]]
-            candidates = recompute_candidates(
-                reexecutor,
-                state_before=entry["state_before"],
-                optimizer_before=entry["optimizer_before"],
-                batch=batch,
-                hyper_params=entry["hyper_params"],
-            )
+            try:
+                candidates = recompute_candidates(
+                    reexecutor,
+                    state_before=entry["state_before"],
+                    optimizer_before=entry["optimizer_before"],
+                    batch=batch,
+                    hyper_params=entry["hyper_params"],
+                    claimed=entry["state_after"],
+                )
+            except TieOverflowError as overflow:
+                # Past the exhaustive cap: measure against the guided search's
+                # replays. A search miss shows up as a tail the fit rejects,
+                # never as a silently dropped step.
+                if not overflow.candidates:
+                    raise
+                candidates = overflow.candidates
+                observation["tie_search"] = "guided"
             if not candidates or any(
                 len(candidate) != len(entry["state_after"]) for candidate in candidates
             ):

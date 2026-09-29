@@ -196,3 +196,57 @@ def test_backends_without_enumeration_fall_back_to_one_step():
 
     assert recompute_candidates(Plain(), state_before=[]) == [[1.0, 2.0]]
     assert recompute_candidates(Broken(), state_before=[]) == []
+
+
+def _other_host_branch(replay, step, windows, flipped):
+    """The honest state of a host that broke the given windows' ties the other way."""
+    ties = []
+    replay._run(
+        step["state_before"], step["optimizer_before"], step["batch"],
+        step["hyper_params"], record_ties=ties,
+    )
+    assert len(ties) == windows
+    # In every _tied_image window the pool picks position 0; position 1 is
+    # the one-ulp runner-up another host can round into the lead.
+    forced = [(ties[i][0], ties[i][1], ties[i][2][1]) for i in flipped]
+    return replay._run(
+        step["state_before"], step["optimizer_before"], step["batch"],
+        step["hyper_params"], flips=forced,
+    )
+
+
+def test_past_the_cap_a_guided_search_finds_an_honest_hosts_branch():
+    windows = MAX_TIE_WINDOWS + 1  # 5 windows, 32 branches: over both caps
+    step = _step(windows)
+    replay = TorchStepReexecutor(_factory(windows))
+    honest = _other_host_branch(replay, step, windows, flipped=[0, 2, 3])
+    assert _linf(honest, replay.step(**step)) > 1e-2
+    with pytest.raises(TieOverflowError) as raised:
+        replay.step_candidates(**step, claimed=honest)
+    overflow = raised.value
+    # Linear, not exponential: far fewer replays than the 32 branches.
+    assert 1 < len(overflow.candidates) <= 1 + 2 * windows * 2
+    assert min(_linf(c, honest) for c in overflow.candidates) < 1e-6
+    assert tie_overflow_finding(overflow, honest, epsilon=1e-4, step=3) is None
+
+
+def test_the_guided_search_cannot_turn_a_skipped_step_into_a_pass():
+    windows = MAX_TIE_WINDOWS + 1
+    step = _step(windows)
+    replay = TorchStepReexecutor(_factory(windows))
+    with pytest.raises(TieOverflowError) as raised:
+        replay.step_candidates(**step, claimed=step["state_before"])
+    finding = tie_overflow_finding(
+        raised.value, step["state_before"], epsilon=1e-4, step=3
+    )
+    assert finding is not None and finding.kind == FINDING_STEP_MISMATCH
+
+
+def test_the_audit_path_passes_the_claim_to_the_search():
+    windows = MAX_TIE_WINDOWS + 1
+    step = _step(windows)
+    replay = TorchStepReexecutor(_factory(windows))
+    honest = _other_host_branch(replay, step, windows, flipped=[1, 4])
+    with pytest.raises(TieOverflowError) as raised:
+        recompute_candidates(replay, claimed=honest, **step)
+    assert min(_linf(c, honest) for c in raised.value.candidates) < 1e-6

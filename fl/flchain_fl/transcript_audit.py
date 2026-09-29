@@ -746,13 +746,14 @@ class TranscriptAuditor:
                     optimizer_before=entry["optimizer_before"],
                     batch=[opened["record"] for opened in batch],
                     hyper_params=hyper_params,
+                    claimed=entry["state_after"],
                 )
             except TieOverflowError as overflow:
-                findings.append(
-                    tie_overflow_finding(
-                        overflow, entry["state_after"], epsilon=epsilon, step=step
-                    )
+                finding = tie_overflow_finding(
+                    overflow, entry["state_after"], epsilon=epsilon, step=step
                 )
+                if finding is not None:
+                    findings.append(finding)
                 continue
             except Exception as exc:  # noqa: BLE001
                 findings.append(
@@ -1290,14 +1291,22 @@ def _trajectory_findings(
 
 def tie_overflow_finding(
     overflow: Any, claimed: Sequence[float], *, epsilon: float, step: int
-) -> "AuditFinding":
+) -> "AuditFinding | None":
     """Verdict for a step with more near-tied max-pool branches than replayed.
 
-    The coordinates upstream of the tied pools cannot be decided, so they
+    A claim within epsilon of an execution the guided search tried passes
+    (None): each one is a genuine replay of the step. Otherwise the
+    coordinates upstream of the tied pools cannot be decided, so they
     abstain (invariant 5: undecidable is INCONCLUSIVE, never FAIL). Every
     other coordinate is branch-independent and still decides: a fabricated
     step fails there, so an all-ties model does not buy an abstention.
     """
+    searched = [
+        _max_abs_difference(candidate, claimed)
+        for candidate in getattr(overflow, "candidates", ())
+    ]
+    if searched and min(searched) <= epsilon:
+        return None
     if len(overflow.primary) != len(claimed) or len(overflow.routed) != len(claimed):
         return AuditFinding(FINDING_NOT_REEXECUTABLE, step=step)
     branch_free = max(
@@ -1321,11 +1330,18 @@ def tie_overflow_finding(
     return AuditFinding(FINDING_NOT_REEXECUTABLE, step=step, detail=str(overflow)[:120])
 
 
-def recompute_candidates(reexecutor: Any, **step: Any) -> list[Any]:
+def recompute_candidates(
+    reexecutor: Any, *, claimed: Sequence[float] | None = None, **step: Any
+) -> list[Any]:
     """Every honest result of one step: `step_candidates` when the backend
-    enumerates near-tie branches, else its single `step` result."""
+    enumerates near-tie branches, else its single `step` result.
+
+    ``claimed`` (the worker's state_after) only guides the tie search past
+    the exhaustive cap; it never becomes a candidate itself."""
     enumerate_candidates = getattr(reexecutor, "step_candidates", None)
     if callable(enumerate_candidates):
+        if claimed is not None:
+            return list(enumerate_candidates(**step, claimed=claimed))
         return list(enumerate_candidates(**step))
     recomputed = reexecutor.step(**step)
     return [] if recomputed is None else [recomputed]
