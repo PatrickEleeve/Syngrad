@@ -43,6 +43,7 @@ from flchain_fl.pott import (  # noqa: E402
 )
 from flchain_fl.runtime_profile import (  # noqa: E402
     NUMERIC_ENV_KEYS,
+    PORTABLE_NUMERICS_ENV,
     build_runtime_profile,
     runtime_profile_fingerprint,
     source_digests,
@@ -114,6 +115,18 @@ PRODUCTION_NUMERIC_ENVIRONMENT = {
     "MKL_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
 }
+#: The same single-thread profile plus the opt-in portable-numerics settings
+#: (runtime_profile.apply_numeric_profile). A report records exactly the
+#: environment it ran under, so each supported profile is matched whole.
+PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT = {
+    **PRODUCTION_NUMERIC_ENVIRONMENT,
+    **PORTABLE_NUMERICS_ENV,
+    "FLCHAIN_PORTABLE_NUMERICS": "1",
+}
+PRODUCTION_NUMERIC_ENVIRONMENTS = (
+    PRODUCTION_NUMERIC_ENVIRONMENT,
+    PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT,
+)
 
 
 class ArtifactError(ValueError):
@@ -2017,7 +2030,7 @@ def fit_calibration_candidate(
             blockers.append(f"report {report.get('report_sha256')} is inconclusive")
         if (report.get("runtime_profile") or {}).get(
             "numeric_environment"
-        ) != PRODUCTION_NUMERIC_ENVIRONMENT:
+        ) not in PRODUCTION_NUMERIC_ENVIRONMENTS:
             blockers.append(
                 "calibration runtime profile does not use the supported "
                 "production numerical environment"
@@ -2233,7 +2246,7 @@ def finalize_reports(
             blockers.append(f"report {report.get('report_sha256')} is inconclusive")
         if (report.get("runtime_profile") or {}).get(
             "numeric_environment"
-        ) != PRODUCTION_NUMERIC_ENVIRONMENT:
+        ) not in PRODUCTION_NUMERIC_ENVIRONMENTS:
             blockers.append(
                 "reports do not use the supported production numerical environment"
             )

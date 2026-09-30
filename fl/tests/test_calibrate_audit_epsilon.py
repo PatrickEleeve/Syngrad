@@ -82,6 +82,7 @@ def _fake_report(
     audit_environment_role: str = "audit-environment",
     batch_size: int = 8,
     scale_log2: int = 16,
+    numeric_environment: dict | None = None,
 ) -> dict:
     campaign_id = "campaign-1"
     training_steps = 10
@@ -108,6 +109,8 @@ def _fake_report(
     runtime_profile = _fake_runtime_profile()
     runtime_profile["batch_size"] = batch_size
     runtime_profile["scale_log2"] = scale_log2
+    if numeric_environment is not None:
+        runtime_profile["numeric_environment"] = numeric_environment
     runtime_fingerprint = cal.runtime_profile_fingerprint(runtime_profile)
 
     def host(host_id: str, role: str) -> dict:
@@ -216,6 +219,41 @@ def test_nonproduction_scale_cannot_become_selection_ready(scale_log2):
     candidate = _fit_candidate(report)
     assert candidate["selection_ready"] is False
     assert any("DEFAULT_SCALE_LOG2=16" in blocker for blocker in candidate["blockers"])
+
+
+def _numeric_blockers(candidate: dict) -> list[str]:
+    return [b for b in candidate["blockers"] if "numerical environment" in b]
+
+
+def test_portable_numerics_is_a_supported_production_environment():
+    # A PORTABLE_NUMERICS=1 campaign records the single-thread settings plus
+    # the portable ones; the first cpu-v1 fit rejected exactly this.
+    portable = dict(cal.PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT)
+    assert portable["FLCHAIN_PORTABLE_NUMERICS"] == "1"
+    assert portable["MKL_CBWR"] == "AVX2,STRICT"
+    report = _fake_report(phase="calibration", rounds=10, numeric_environment=portable)
+    assert _numeric_blockers(_fit_candidate(report)) == []
+
+
+@pytest.mark.parametrize(
+    "numeric_environment",
+    [
+        # Portable ISA settings without the flag that disables oneDNN.
+        {
+            key: value
+            for key, value in cal.PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT.items()
+            if key != "FLCHAIN_PORTABLE_NUMERICS"
+        },
+        {**cal.PRODUCTION_NUMERIC_ENVIRONMENT, "MKL_CBWR": "COMPATIBLE"},
+    ],
+)
+def test_a_half_configured_numeric_environment_is_still_blocked(numeric_environment):
+    report = _fake_report(
+        phase="calibration", rounds=10, numeric_environment=numeric_environment
+    )
+    candidate = _fit_candidate(report)
+    assert candidate["selection_ready"] is False
+    assert _numeric_blockers(candidate)
 
 
 def test_emit_produces_a_hashed_self_contained_bundle():
