@@ -790,3 +790,82 @@ enters the fingerprint determines whether `fit` can simply be rerun or
 
 Both VMs are kept, idle, with the private bundles and reports on disk,
 pending the fix and the operator's confirmation.
+
+---
+
+## 11. Formal campaign on `8c55e9a` — PASSED, production-eligible policy
+
+`8c55e9a` (branch `claude/project-review-development-odf5ke`) makes `fit`,
+`finalize` and `check_prod_spec` accept exactly two complete numeric
+environments: the three single-thread variables alone, or those plus
+`PORTABLE_NUMERICS_ENV` and `FLCHAIN_PORTABLE_NUMERICS=1`. A half-configured
+environment is still refused. It touches no fingerprinted runtime source.
+It still required a rebuild: `runtime_profile_fingerprint` hashes the
+**whole** profile including `container_image`, so a new image means a new
+fingerprint. The §10 corpus was therefore void, and `calibrate` was rerun
+rather than reused. Mixing report generations is refused anyway, since
+`finalize` requires a single `container_image`. The operator approved this
+run in-session because the commit was named by a peer session.
+
+**Setup.** Image
+`@sha256:03d19028f03c9f8d1cb430ea0482484d0092cb29cd26d99dc5dbe4e68ac281dd`,
+`PORTABLE_NUMERICS=1`, `EPSILON_CEILING=0.0005`, and the same hosts as §9–10
+(n2 `us-east1-b`, n2d `us-west1-a`). Before `calibrate`, stale
+`private/calibration-*`, `probe-*`, `reports/calibration`, `reports/probe`
+and the blocked `epsilon-candidate.json` were deleted on both VMs, so the
+`test -s` guards could not skip the rerun.
+
+**Calibrate and fit** (02:48–04:25 UTC). All 40 reports are
+`runtime_compatible` with one fingerprint, `984e19feb2e9`. Per stratum:
+host-a → host-b max 1.192e-7, p99.9 8.38e-8, 19 guided tie searches;
+host-b → host-a max 7.82e-8, p99.9 6.71e-8, 20 guided; 0 inconclusive in
+both. The figures match §10 exactly, as they should: the same training code
+and deterministic emission, with only the image identity changed. `fit`:
+ε `0.000123`, `selection_ready: true`, no blockers.
+
+**Validate** (04:27–19:56 UTC). Both transfers verified 100/100 bundles by
+SHA-256. There are 200 reports, all `runtime_compatible`, with one
+fingerprint, one ε and one candidate (`6829c890…`).
+
+| stratum | rounds | FP | inconclusive | max deviation | p99.9 | guided |
+|---|---|---|---|---|---|---|
+| host-a → host-b | 3,688 (100000–103687) | **0** | 0 | **8.874e-5** | 1.19e-7 | 159 |
+| host-b → host-a | 3,688 (100000–103687) | **0** | 0 | 2.98e-7 | 1.19e-7 | 160 |
+
+**Finalize** (both attestations as authorised): both strata **passed**, each
+with 0 false positives in 3,688 rounds and a 97.5 % upper bound of
+9.997e-4 < 1e-3. `calibration-manifest.json` and `audit-policy-candidate.json`
+are **`production_eligible: true`** with no blockers: ε `0.000123`
+(quantised 123 at scale 6), ceiling `0.0005`, k=50, m=3, 240 reports, and the
+full portable numeric environment recorded.
+
+### Caveats that travel with this policy
+
+1. **A near-miss.** host-a → host-b, round **101596**, step **17**, deviated
+   by **8.874e-5**, only ~1.4× below ε, and triggered no tie search. It is
+   the only one of 22,128 validation observations above 1e-6; the next
+   largest is 2.98e-7. It did not cross ε, so it is not a false positive, but
+   it points to a divergence mechanism outside the max-pool near-tie replay
+   that comes close to the gate. It is worth investigating before k, the
+   model or the fleet changes.
+2. **Not bit-identical.** The portable profile narrows Intel/AMD divergence
+   to ulp scale but does not remove it (§8–9), so the calibrated tolerance is
+   load-bearing.
+3. **Scope carried over from §2.** The profile is `mnist-cnn`, k=50, a
+   synthetic fixture, and fresh-state trials. The
+   `ATTEST_PRODUCTION_PROFILE_SCOPE` gap (production rebases on the global
+   checkpoint; calibration builds a fresh trainer) is still open, and the
+   attestation remains an operator commitment rather than evidence.
+4. **Host placement.** `n2` and `n2d` stockouts put the hosts in two regions
+   (`us-east1-b`, `us-west1-a`). They are distinct physical hosts under one
+   cloud provider, which is the host scope the runbook records; this is not
+   independently operated nodes.
+
+**Teardown.** `fetch` took only public artifacts: 40 calibration reports,
+200 validation reports, the candidate, the manifest and the policy. No
+`*.json.gz`, `SHA256SUMS` or `.transferred` came down. The previous
+(`c9d132b`) local artifacts were removed first and remain in git history.
+`down` deleted both VMs, their disks and the staging bucket. Private Google
+Access on the `us-east1` and `us-west1` default subnets was switched back
+off. The only other resource in the project is the operator's own
+`qwen-image` (TERMINATED, with a 200 GB disk still billing), left untouched.
