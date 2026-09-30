@@ -743,3 +743,50 @@ calibrated tolerance remains necessary.
 
 The VMs are kept for the formal campaign, which waits on the go-ahead from
 flchain-17.
+
+---
+
+## 10. Formal campaign on `929f1dc` — calibrate passed, `fit` blocked by a check that rejects the portable profile
+
+Started 2026-09-30 01:30 UTC on the operator's go-ahead, with the `929f1dc`
+image `@sha256:6ca9b029…` from §9, `PORTABLE_NUMERICS=1` (confirmed in the
+remote job scripts), `EPSILON_CEILING=0.0005`, and the same two hosts
+(n2 `us-east1-b`, n2d `us-west1-a`). Parameters are in `campaign.env`.
+
+**Calibrate passed** (exit 0 at 02:48; both transfers verified 20/20 bundles
+by SHA-256). All 40 reports are `runtime_compatible` and have
+`distinct_host_ids`, and all share fingerprint `2595177c20af`:
+
+| stratum | obs | max | p99.9 | p50 | nonzero | guided | inconclusive |
+|---|---|---|---|---|---|---|---|
+| host-a → host-b | 1,200 | 1.192e-7 | 8.382e-8 | 1.49e-8 | 1,188 | 19 | 0 |
+| host-b → host-a | 1,200 | 7.823e-8 | 6.706e-8 | 1.49e-8 | 1,191 | 20 | 0 |
+
+Every report recommends 1.2207e-4, so the candidate ε is `0.000123`.
+
+**`fit` refused** with `selection_ready: false` and:
+
+```
+calibration runtime profile does not use the supported production numerical environment
+```
+
+The ε ceiling is not involved. In `929f1dc`, `scripts/calibrate_audit_epsilon.py`
+requires each report's `runtime_profile.numeric_environment` to **equal**
+`PRODUCTION_NUMERIC_ENVIRONMENT`, which contains only the three
+thread-count variables. Under `PORTABLE_NUMERICS=1` the reports correctly
+record seven: those three plus `ATEN_CPU_CAPABILITY=avx2`,
+`MKL_CBWR=AVX2,STRICT`, `MKL_ENABLE_INSTRUCTIONS=AVX2` and
+`FLCHAIN_PORTABLE_NUMERICS=1`. A portable-profile campaign therefore can
+never pass `fit`; `finalize` applies the same equality check. The probe
+path never runs `fit`, which is why §8 and §9 did not surface this.
+
+Nothing was changed to get past it: no code, no environment, no ε, no
+ceiling. The fix belongs in the code (flchain-17 has the details). One open
+question decides whether the 40 reports can be reused.
+`calibrate_audit_epsilon.py` is not in `RUNTIME_SOURCE_FILES`, but a fix
+still needs a rebuilt image. Whether the image digest (`container_image`)
+enters the fingerprint determines whether `fit` can simply be rerun or
+`calibrate` must be redone.
+
+Both VMs are kept, idle, with the private bundles and reports on disk,
+pending the fix and the operator's confirmation.
