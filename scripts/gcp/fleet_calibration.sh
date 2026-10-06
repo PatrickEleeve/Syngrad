@@ -242,7 +242,7 @@ bucket() { echo "gs://${GCP_PROJECT}-flchain-cal-${CAMPAIGN_ID}"; }
 ensure_bucket() {
   local b sa="${VM_SA_NAME}@${GCP_PROJECT}.iam.gserviceaccount.com" lifecycle
   b="$(bucket)"
-  lifecycle="$(mktemp)"
+  lifecycle="$(mktemp "${TMPDIR:-/tmp}/flchain-cal-lifecycle.XXXXXX")"
   echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":3}}]}' >"$lifecycle"
   if [[ "$DRY_RUN" == "1" ]] || ! gcloud storage buckets describe "$b" --project "$GCP_PROJECT" >/dev/null 2>&1; then
     run gcloud storage buckets create "$b" --project "$GCP_PROJECT" --location "$GCP_REGION" \
@@ -387,7 +387,7 @@ cmd_image() {
     || run gcloud artifacts repositories create "$AR_REPO" --project "$GCP_PROJECT" \
       --location "$GCP_REGION" --repository-format docker
   local src
-  src="$(mktemp -d)"
+  src="$(mktemp -d "${TMPDIR:-/tmp}/flchain-cal.XXXXXX")"
   run git -C "$REPO_ROOT" archive --format=tar.gz -o "$src/src.tar.gz" "$FLCHAIN_REF"
   local build_options=""
   if [[ -n "$BUILD_MACHINE_TYPE" ]]; then
