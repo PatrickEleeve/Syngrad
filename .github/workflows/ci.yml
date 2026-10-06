@@ -76,7 +76,7 @@ jobs:
         env: { SKIP_WASM_BUILD: "1" }
 
       - name: cargo clippy
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
         env: { SKIP_WASM_BUILD: "1" }
 
       - name: cargo test
