@@ -396,3 +396,62 @@ def decode_reveal(reveal):
         for opened in entry["batch"]:
             opened["record"] = cal._decode_record(opened["record"])
     return decoded
+
+
+#: Per-coordinate drift the momentum forger adds to every forged step, on top
+#: of the plain gradient step. Small enough to stay a plausible update, large
+#: enough that `k` steps move the model far outside the audit tolerance.
+STEER_PER_STEP = 1e-3
+
+
+def _momentum_buffers(trainer, value):
+    """Overwrite (or create) every SGD momentum buffer with a constant."""
+    import torch
+
+    optimizer = trainer.optimizer
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            optimizer.state[param]["momentum_buffer"] = torch.full_like(
+                param, float(value)
+            )
+
+
+def _momentum(trainer):
+    group = trainer.optimizer.param_groups[0]
+    lr, mu = float(group["lr"]), float(group.get("momentum", 0.0))
+    if mu == 0.0 or group.get("dampening", 0) or group.get("nesterov", False):
+        raise ValueError("fixture assumes SGD with plain momentum")
+    return lr, mu
+
+
+def train_with_forged_momentum(trainer, recorder, k, *, steer=STEER_PER_STEP):
+    """Steer every step after 0 by `+steer` per coordinate via the momentum buffer.
+
+    PyTorch SGD does `b' = mu*b + g; theta' = theta - lr*b'`. With the buffer
+    reset to `b = -steer/(lr*mu)` before each step, the step lands on
+    `theta - lr*g + steer`: the honest gradient step plus an attacker-chosen
+    drift. Every step is a real forward/backward on the committed batch (no
+    compute is saved) and parameters chain exactly; only the optimizer state
+    is discontinuous, which no leaf records.
+    """
+    lr, mu = _momentum(trainer)
+    loader = trainer.data_loader
+    for index in range(k):
+        if index > 0:
+            _momentum_buffers(trainer, -steer / (lr * mu))
+        trainer.data_loader = _OneBatch(loader, index)
+        trainer.transcript_recorder = _OffsetRecorder(recorder, index)
+        trainer.train_steps(1)
+    trainer.data_loader, trainer.transcript_recorder = loader, recorder
+
+
+def train_with_injected_initial_momentum(trainer, k, *, value):
+    """Start the round from an attacker-chosen momentum buffer, then train honestly.
+
+    Every step after 0 is the trainer's own continuation, so both parameters
+    and optimizer state chain; the only free choice is `o_0`, which drifts the
+    trajectory by about `lr*value/(1-mu)` per coordinate.
+    """
+    _momentum(trainer)
+    _momentum_buffers(trainer, value)
+    trainer.train_steps(k)
