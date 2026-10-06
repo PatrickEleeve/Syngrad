@@ -562,6 +562,15 @@ provide failover (leader rotates on timeout/challenge). Per aggregator host:
   the devnet insecure exception (`FLCHAIN_ALLOW_INSECURE_GRPC=1`) must be unset.
 - **Run the aggregator** (`docker/Dockerfile.aggregator`) with the shared VSS
   params (`FLCHAIN_PARAMS_FILE`), the round-deadline env, and its signer.
+- **S6b exclusion is fail-closed.** With `FLCHAIN_DEPLOYMENT_MODE=production`
+  the aggregator always removes chain-flagged workers from the fold and
+  refuses to start if `AGGREGATOR_ENFORCE_EXCLUSION` is set to anything other
+  than `1`, if `AGGREGATOR_RECEIPT_CONTEXT=0`, or if
+  `AGGREGATOR_ROUND_ABORT_SECONDS` is not positive. A round whose verdict is
+  still missing after `AGGREGATOR_EXCLUSION_WAIT_SECONDS` is held and, at the
+  abort cap, abandoned instead of folded. Alert on
+  `flchain_rounds_abandoned_exclusion_verdict_missing_total`: a rising value
+  means verdicts are not reaching the aggregator and aggregation is stalling.
 - **Run the verifier sidecar** (`scripts/verifier_loop.py`) — it independently
   re-derives the round seed, fetches the DA manifest from the object store, and
   re-checks the aggregate sketch, submitting `attest_round` votes and

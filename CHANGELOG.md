@@ -18,6 +18,21 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- **Breaking (production aggregators): S6b exclusion is now fail-closed in
+  `FLCHAIN_DEPLOYMENT_MODE=production`.** Enforcement no longer depends on
+  `AGGREGATOR_ENFORCE_EXCLUSION`: production always enforces it, and setting
+  that variable to anything other than `1` is a startup error, as are
+  `AGGREGATOR_RECEIPT_CONTEXT=0` (the refresher is the only writer of the
+  verdict cache) and a non-positive `AGGREGATOR_ROUND_ABORT_SECONDS`. A round
+  whose chain verdict misses `AGGREGATOR_EXCLUSION_WAIT_SECONDS` is no longer
+  folded unexcluded; it keeps waiting and is abandoned at the hard abort cap
+  (new counter `rounds_abandoned_exclusion_verdict_missing`, exported as
+  `flchain_rounds_abandoned_exclusion_verdict_missing_total`). The production
+  aggregator overlay pins both flags to `1`, and
+  `scripts/validate_deployment_env.py` rejects production aggregator envs
+  that disable them. Local/devnet behaviour is unchanged: opt-in, and a late
+  verdict still degrades to observe-only.
+
 - Step replay enumerates near-tied max-pool winners (ADR 0048). A window
   whose top two inputs are a few float32 ulps apart can pick a different
   winner on AVX-512 and AVX2 hosts. This made one honest step in the first

@@ -142,8 +142,11 @@ honest bounds; in brief:
 
 1. **ε has never been measured across heterogeneous hardware** — this is
    B4 below, and it is a launch blocker, not a nicety.
-2. **Exclusion is opt-in and best-effort** (`AGGREGATOR_ENFORCE_EXCLUSION`),
-   degrading to observe-only if the chain verdict is late.
+2. **Exclusion is fail-closed in production, at a liveness cost.** Production
+   aggregators enforce S6b unconditionally and abandon (never fold) a round
+   whose chain verdict misses the abort cap; a persistently late verdict
+   therefore stalls aggregation and must be alerted on
+   (`flchain_rounds_abandoned_exclusion_verdict_missing_total`).
 3. **The public norm is not training-proven.** Spec 39 confines it to labelled
    telemetry; a future exact round-statistic proof would require a new protocol
    design and version.
