@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -138,6 +140,52 @@ def test_compose_defaults_are_secure_by_default():
     entrypoint = (ROOT / "docker" / "entrypoint-node.sh").read_text(encoding="utf-8")
     assert '[ "$chain_spec" != "/spec/chain-raw.json" ]' in entrypoint
     assert "multiple --chain arguments" in entrypoint
+
+
+def test_single_node_example_env_uses_an_authoring_chain_spec():
+    # A lone node on the three-authority `local` spec never authors (0 peers
+    # => offline, force_authoring=false); the single-node example must use dev.
+    example = (ROOT / "docker" / "compose.env.example").read_text(encoding="utf-8")
+    assert "\nFLCHAIN_CHAIN_SPEC=dev\n" in example
+    assert "\nFLCHAIN_CHAIN_SPEC=local\n" not in example
+    # The multi-validator low-memory profile keeps the shared `local` genesis.
+    lowmem = (ROOT / "docker" / "compose.lowmem.env").read_text(encoding="utf-8")
+    assert "\nFLCHAIN_CHAIN_SPEC=local\n" in f"\n{lowmem}"
+
+
+def test_node_container_ports_are_fixed_and_only_host_ports_vary():
+    compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+    for flag, port in (("--rpc-port", "9944"), ("--prometheus-port", "9615"), ("--port", "30333")):
+        assert f'- "{flag}"\n      - "{port}"' in compose
+    for variable in ("FLCHAIN_RPC_PORT", "FLCHAIN_NODE_PROMETHEUS_PORT", "FLCHAIN_P2P_PORT"):
+        assert f'      - "${{{variable}:-' not in compose
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI not installed")
+def test_rendered_compose_maps_custom_host_ports_to_fixed_container_ports():
+    env = {
+        **os.environ,
+        "FLCHAIN_RPC_PORT": "19944",
+        "FLCHAIN_P2P_PORT": "30343",
+        "FLCHAIN_NODE_PROMETHEUS_PORT": "19615",
+    }
+    result = subprocess.run(
+        ["docker", "compose", "-f", "docker/docker-compose.yml", "config", "--format", "json", "node"],
+        cwd=str(ROOT),
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0 and "is not a docker command" in result.stderr:
+        pytest.skip("docker compose plugin not installed")
+    assert result.returncode == 0, result.stderr
+    node = json.loads(result.stdout)["services"]["node"]
+    published = {int(p["target"]): str(p["published"]) for p in node["ports"]}
+    assert published == {9944: "19944", 30333: "30343", 9615: "19615"}
+    command = node["command"]
+    for flag, port in (("--rpc-port", "9944"), ("--prometheus-port", "9615"), ("--port", "30333")):
+        assert command[command.index(flag) + 1] == port
 
 
 def test_calibrated_compose_overlays_pin_production_runtime_roles_to_one_digest():

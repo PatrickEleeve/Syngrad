@@ -311,6 +311,24 @@ jobs:
       - name: Validate default compose config
         run: docker compose -f docker/docker-compose.yml config > /dev/null
 
+      - name: Host port overrides keep fixed container ports
+        env:
+          FLCHAIN_RPC_PORT: "19944"
+          FLCHAIN_P2P_PORT: "30343"
+          FLCHAIN_NODE_PROMETHEUS_PORT: "19615"
+        run: |
+          docker compose -f docker/docker-compose.yml config --format json node \
+            | python3 -c '
+          import json, sys
+          node = json.load(sys.stdin)["services"]["node"]
+          ports = {int(p["target"]): str(p["published"]) for p in node["ports"]}
+          assert ports == {9944: "19944", 30333: "30343", 9615: "19615"}, ports
+          cmd = node["command"]
+          for flag, port in (("--rpc-port", "9944"), ("--prometheus-port", "9615"), ("--port", "30333")):
+              assert cmd[cmd.index(flag) + 1] == port, (flag, cmd)
+          print("node host/container port mapping: OK")
+          '
+
       - name: Validate explicit developer build overlays
         env:
           FLCHAIN_NODE_EXTRA_ARGS: --validator --node-key-file /keys/node.key

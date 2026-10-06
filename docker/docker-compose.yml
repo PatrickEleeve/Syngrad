@@ -169,13 +169,16 @@ services:
       - "--rpc-cors=${FLCHAIN_RPC_CORS:-all}"
       - "--rpc-methods"
       - "${FLCHAIN_RPC_METHODS:-Safe}"
+      # Container-side ports are fixed: in-network clients (ws://node:9944,
+      # the healthcheck, /dns/node/tcp/30333 bootnodes) assume them. The
+      # FLCHAIN_*_PORT variables choose only the host-published port below.
       - "--rpc-port"
-      - "${FLCHAIN_RPC_PORT:-9944}"
+      - "9944"
       - "--prometheus-external"
       - "--prometheus-port"
-      - "${FLCHAIN_NODE_PROMETHEUS_PORT:-9615}"
+      - "9615"
       - "--port"
-      - "${FLCHAIN_P2P_PORT:-30333}"
+      - "30333"
       - "--base-path"
       - "/data"
     environment:
