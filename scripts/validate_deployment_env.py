@@ -1023,6 +1023,27 @@ def main() -> int:
                 findings.append(
                     "production aggregator role requires AGGREGATOR_SIGNER_URI"
                 )
+            if env.get("AGGREGATOR_ENFORCE_EXCLUSION", "").strip() not in ("", "1"):
+                findings.append(
+                    "production aggregator role requires S6b exclusion "
+                    "enforcement (AGGREGATOR_ENFORCE_EXCLUSION unset or 1)"
+                )
+            if env.get("AGGREGATOR_RECEIPT_CONTEXT", "").strip() == "0":
+                findings.append(
+                    "production aggregator role requires "
+                    "AGGREGATOR_RECEIPT_CONTEXT=1 for S6b exclusion verdicts"
+                )
+            try:
+                abort_seconds = float(
+                    env.get("AGGREGATOR_ROUND_ABORT_SECONDS", "").strip() or "600"
+                )
+            except ValueError:
+                abort_seconds = -1.0
+            if abort_seconds <= 0:
+                findings.append(
+                    "production aggregator role requires a positive "
+                    "AGGREGATOR_ROUND_ABORT_SECONDS for fail-closed exclusion"
+                )
             for key in (
                 "FLCHAIN_AGGREGATOR_TLS_CERT_HOST_PATH",
                 "FLCHAIN_AGGREGATOR_TLS_KEY_HOST_PATH",

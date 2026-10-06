@@ -329,7 +329,9 @@ services:
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
       AGGREGATOR_SHARDS: ${AGGREGATOR_SHARDS:-0}
       AGGREGATOR_RECEIPT_CONTEXT: ${AGGREGATOR_RECEIPT_CONTEXT:-1}
-      # S6b enforced exclusion. OFF by default: it needs the chain-backed
+      # S6b enforced exclusion. OFF by default for development (production
+      # forces it on and fail-closed; see docker-compose.aggregator-production.yml
+      # and docs/DEPLOYMENT.md §3): it needs the chain-backed
       # refresher above (CHAIN_RPC_URL + AGGREGATOR_RECEIPT_CONTEXT=1) to
       # publish S6a verdicts, and without them every round reads as "verdict
       # missing" and simply waits the timeout before folding anyway.

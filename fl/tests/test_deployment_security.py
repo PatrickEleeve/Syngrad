@@ -177,6 +177,10 @@ def test_production_data_plane_overlays_split_private_key_from_worker():
     assert "FLCHAIN_AGGREGATOR_ROUND_STATE_FILE:?" in aggregator
     assert "AGGREGATOR_SIGNER_URI:?" in aggregator
     assert "FLCHAIN_DEPLOYMENT_MODE: production" in aggregator
+    # S6b fail-closed: the base file's development default (0) must never
+    # reach a production aggregator, which would refuse to start on it.
+    assert 'AGGREGATOR_ENFORCE_EXCLUSION: "1"' in aggregator
+    assert 'AGGREGATOR_RECEIPT_CONTEXT: "1"' in aggregator
     assert "AGGREGATOR_CA_CERT_PATH" in worker
     assert "AGGREGATOR_AUTH_TOKEN:?" in worker
     assert "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR:?" in worker
@@ -1659,3 +1663,43 @@ def test_a_global_model_directory_also_satisfies_the_worker(tmp_path):
     assert not any(
         "FLCHAIN_GLOBAL_DA" in finding for finding in calibrated_profile_findings(env)
     )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "finding"),
+    [
+        ({"AGGREGATOR_ENFORCE_EXCLUSION": "0"}, "S6b exclusion enforcement"),
+        ({"AGGREGATOR_RECEIPT_CONTEXT": "0"}, "AGGREGATOR_RECEIPT_CONTEXT=1"),
+        ({"AGGREGATOR_ROUND_ABORT_SECONDS": "0"}, "AGGREGATOR_ROUND_ABORT_SECONDS"),
+    ],
+)
+def test_production_aggregator_env_rejects_disabling_s6b(tmp_path, overrides, finding):
+    def findings_for(extra: dict[str, str]) -> str:
+        env = {
+            "FLCHAIN_DEPLOYMENT_MODE": "production",
+            "COMPOSE_PROFILES": "aggregator",
+            **extra,
+        }
+        env_file = tmp_path / "aggregator.env"
+        env_file.write_text(
+            "\n".join(f"{key}={value}" for key, value in env.items()) + "\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "scripts/validate_deployment_env.py",
+                "--mode",
+                "production",
+                str(env_file),
+            ],
+            cwd=str(ROOT),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert "Traceback" not in result.stderr
+        return result.stdout + result.stderr
+
+    assert finding in findings_for(overrides)
+    assert finding not in findings_for({})
