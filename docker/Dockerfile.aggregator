@@ -28,7 +28,21 @@ RUN sed -i 's/\r$//' /usr/local/bin/configure-apt-mirror && \
         protobuf-compiler \
         && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir maturin
+# Opt-in restricted-network knobs; empty (the default) changes nothing.
+ARG FLCHAIN_CARGO_REGISTRY_MIRROR=
+ARG FLCHAIN_CARGO_BUILD_JOBS=
+ARG FLCHAIN_PIP_INDEX_URL=
+COPY docker/configure-cargo-mirror.sh /usr/local/bin/configure-cargo-mirror
+RUN sed -i 's/\r$//' /usr/local/bin/configure-cargo-mirror && \
+    chmod +x /usr/local/bin/configure-cargo-mirror && \
+    configure-cargo-mirror "${FLCHAIN_CARGO_REGISTRY_MIRROR}" "${FLCHAIN_CARGO_BUILD_JOBS}"
+
+RUN case "${FLCHAIN_PIP_INDEX_URL}" in \
+        "") ;; \
+        https://*) export PIP_INDEX_URL="${FLCHAIN_PIP_INDEX_URL}" ;; \
+        *) echo "FLCHAIN_PIP_INDEX_URL must use https://" >&2; exit 1 ;; \
+    esac && \
+    pip install --no-cache-dir maturin
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
@@ -43,6 +57,7 @@ ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
 ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
 ARG FLCHAIN_UID=10001
 ARG FLCHAIN_GID=10001
+ARG FLCHAIN_PIP_INDEX_URL=
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -68,7 +83,12 @@ WORKDIR /app
 COPY --chown=flchain:flchain fl/ fl/
 COPY --from=privacy-builder /dist/*.whl /tmp/privacy/
 
-RUN pip install --no-cache-dir /tmp/privacy/*.whl && \
+RUN case "${FLCHAIN_PIP_INDEX_URL}" in \
+        "") ;; \
+        https://*) export PIP_INDEX_URL="${FLCHAIN_PIP_INDEX_URL}" ;; \
+        *) echo "FLCHAIN_PIP_INDEX_URL must use https://" >&2; exit 1 ;; \
+    esac && \
+    pip install --no-cache-dir /tmp/privacy/*.whl && \
     pip install --no-cache-dir -e './fl[s3,ipfs,substrate]' && \
     pip install --no-cache-dir 'numpy>=2.0'
 
