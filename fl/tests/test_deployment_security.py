@@ -159,6 +159,10 @@ def test_node_container_ports_are_fixed_and_only_host_ports_vary():
         assert f'- "{flag}"\n      - "{port}"' in compose
     for variable in ("FLCHAIN_RPC_PORT", "FLCHAIN_NODE_PROMETHEUS_PORT", "FLCHAIN_P2P_PORT"):
         assert f'      - "${{{variable}:-' not in compose
+    for name in ("docker-compose.yml", "docker-compose.host.yml"):
+        text = (ROOT / "docker" / name).read_text(encoding="utf-8")
+        assert '      AGGREGATOR_PORT: "8080"\n' in text, name
+        assert "AGGREGATOR_PORT: ${FLCHAIN_AGGREGATOR_PORT" not in text, name
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI not installed")
@@ -168,9 +172,10 @@ def test_rendered_compose_maps_custom_host_ports_to_fixed_container_ports():
         "FLCHAIN_RPC_PORT": "19944",
         "FLCHAIN_P2P_PORT": "30343",
         "FLCHAIN_NODE_PROMETHEUS_PORT": "19615",
+        "FLCHAIN_AGGREGATOR_PORT": "18080",
     }
     result = subprocess.run(
-        ["docker", "compose", "-f", "docker/docker-compose.yml", "config", "--format", "json", "node"],
+        ["docker", "compose", "-f", "docker/docker-compose.yml", "config", "--format", "json", "node", "aggregator"],
         cwd=str(ROOT),
         env=env,
         text=True,
@@ -186,6 +191,9 @@ def test_rendered_compose_maps_custom_host_ports_to_fixed_container_ports():
     command = node["command"]
     for flag, port in (("--rpc-port", "9944"), ("--prometheus-port", "9615"), ("--port", "30333")):
         assert command[command.index(flag) + 1] == port
+    aggregator = json.loads(result.stdout)["services"]["aggregator"]
+    assert [(p["target"], str(p["published"])) for p in aggregator["ports"]] == [(8080, "18080")]
+    assert aggregator["environment"]["AGGREGATOR_PORT"] == "8080"
 
 
 def test_calibrated_compose_overlays_pin_production_runtime_roles_to_one_digest():
