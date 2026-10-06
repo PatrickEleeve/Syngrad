@@ -156,6 +156,16 @@ honest bounds; in brief:
    bucket/IAM/KMS policy, retention/versioning and real multi-host failure/soak
    evidence are still missing. The store cannot cryptographically attribute an
    absent object to the worker. See A5.
+7. **Optimizer-state continuity is not audited (P1, decision pending).**
+   The PoTT audit chains parameters but not optimizer state, and does not pin
+   the round's starting state. For stateful optimizers (`mnist-cnn` SGD
+   momentum, `lora` AdamW) a worker can steer its update anywhere while every
+   audited step re-executes exactly. This saves no compute; it is a poisoning
+   channel that S8's `C_round` pricing does not cover. Two strict-xfail
+   contracts in `experiments/audit_campaign/test_campaign.py` pin it. Until
+   ADR 0049 is decided and implemented, only stateless-optimizer profiles
+   (`demo` / `demo-v2`) may receive a production calibration policy. The fix
+   re-pins every runtime fingerprint, so it must be sequenced before B4.
 
 ### A5. Multi-host audit-reveal DA (LAUNCH BLOCKER)
 
