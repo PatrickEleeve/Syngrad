@@ -358,11 +358,20 @@ def test_reveal_opens_the_committed_leaf_and_records(tmp_path):
         # The revealed states must hash to the COMMITTED leaf — this is the
         # exact-match check that makes the reveal binding rather than a
         # plausible story told after selection.
+        version = reveal["hyper_params"]["pott_version"]
         leaf = transcript_leaf(
             index,
-            state_hash(entry["state_before"], scale_log2=reveal["scale_log2"]),
-            state_hash(entry["optimizer_before"], scale_log2=reveal["scale_log2"]),
-            state_hash(entry["state_after"], scale_log2=reveal["scale_log2"]),
+            state_hash(
+                entry["state_before"], scale_log2=reveal["scale_log2"], version=version
+            ),
+            state_hash(
+                entry["optimizer_before"],
+                scale_log2=reveal["scale_log2"],
+                version=version,
+            ),
+            state_hash(
+                entry["state_after"], scale_log2=reveal["scale_log2"], version=version
+            ),
             entry["grad_norm_quantized"],
         )
         assert leaf == transcript.leaves[index]
@@ -421,3 +430,44 @@ def test_reveal_refuses_a_step_beyond_the_transcript(tmp_path):
     session, _recorder, _meta = _trained_session(tmp_path, steps=4)
     with pytest.raises(LookupError, match="beyond the transcript"):
         session.build_audit_reveal(3, [99])
+
+
+def test_reveal_carries_the_whole_trajectory_skeleton(tmp_path):
+    # ADR 0042: the m re-executed steps cannot show that the trajectory joins
+    # up. The v2 reveal opens every leaf's hash-only preimage so the auditor
+    # can rebuild the root and check each boundary.
+    from flchain_fl.pott import AUDIT_REVEAL_VERSION, merkle_root, transcript_leaf
+
+    session, recorder, _meta = _trained_session(tmp_path, steps=4)
+    reveal = session.build_audit_reveal(3, [1])
+    assert reveal["version"] == AUDIT_REVEAL_VERSION == 2
+    trajectory = reveal["trajectory"]
+    assert len(trajectory) == 4
+    # Hashes only: no state vector or record rides along with the skeleton.
+    assert all(
+        set(entry) == {"state_before", "optimizer_before", "state_after",
+                       "grad_norm_quantized"}
+        for entry in trajectory
+    )
+    leaves = [
+        transcript_leaf(
+            index,
+            bytes.fromhex(entry["state_before"]),
+            bytes.fromhex(entry["optimizer_before"]),
+            bytes.fromhex(entry["state_after"]),
+            entry["grad_norm_quantized"],
+        )
+        for index, entry in enumerate(trajectory)
+    ]
+    assert merkle_root(leaves) == recorder.transcript.root()
+    for before, after in zip(trajectory, trajectory[1:]):
+        assert after["state_before"] == before["state_after"]
+
+
+def test_reveal_refuses_hashes_that_do_not_rebuild_the_committed_leaves(tmp_path):
+    session, recorder, _meta = _trained_session(tmp_path, steps=4)
+    transcript = recorder.transcript
+    transcript.steps[2]["state_after_hash"] = "00" * 32
+    session._store.put(transcript)
+    with pytest.raises(LookupError, match="do not rebuild its committed leaf"):
+        session.build_audit_reveal(3, [0])

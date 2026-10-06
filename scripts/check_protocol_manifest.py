@@ -282,9 +282,28 @@ def extract_gradient_norm_contract() -> dict[str, Any]:
             "norm compatibility state must not drive commitment verification: "
             + ", ".join(used)
         )
+    # Spec 40 (ADR 0047): the VSS NIZKs cost ~1.25 s of wasm32 execution at
+    # 2048 bits, more than the block budget, so verify_commitment must not
+    # run them. Reintroducing them needs a new ADR and a benchmarked weight.
+    onchain_nizk = [
+        token
+        for token in (
+            "verify_range_proof_with_context",
+            "verify_mod_proof_with_context",
+            "verify_range_proof(",
+            "verify_mod_proof(",
+        )
+        if token in verify_body
+    ]
+    if onchain_nizk:
+        raise ValueError(
+            "runtime spec 40 does not verify VSS NIZKs on chain (ADR 0047): "
+            + ", ".join(onchain_nizk)
+        )
     return {
         "gradient_norm_semantics": semantics,
         "gradient_norm_security_decisions": False,
+        "vss_nizk_onchain_verification": False,
     }
 
 

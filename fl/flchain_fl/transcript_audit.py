@@ -21,6 +21,20 @@ last — a fabrication usually dies before the expensive step):
 4. one optimizer step is re-executed from `θ_{i-1}` and
    `‖θ_i^recomputed − θ_i‖_∞ ≤ ε`.
 
+Two context checks bracket them (ADR 0042):
+
+* the reveal's own `task_id`/`epoch`/`shard_index` labels must name the
+  scope being audited — a reveal that describes another round is not an
+  answer to this one;
+* **trajectory continuity.** A v2 reveal carries the hash-only preimage of
+  every leaf. The auditor rebuilds `transcript_root` from it, anchors step 0
+  at `model_root`, and requires `H(θ_i)` of step `i` to equal `H(θ_i)` input
+  of step `i+1` for EVERY `i`. Without this a worker that builds its own
+  Merkle tree can commit to individually-valid steps that do not join — a
+  "splice" — and pass every re-execution, including one of adjacent steps.
+  A reveal without the skeleton can never PASS; it is INCONCLUSIVE because
+  pre-v2 workers still run the same FL protocol.
+
 **Why check 4 is tolerant and check 1 is not.** Floating-point reassociation
 makes bit-exact reproduction impossible across hardware, so the recomputation
 is compared with a tolerance. The *claimed* state is still pinned exactly by
@@ -48,16 +62,24 @@ from enum import Enum
 from typing import Any, Sequence
 
 from .pott import (
+    AUDIT_REVEAL_VERSION,
     DEFAULT_SCALE_LOG2,
     MAX_AUDIT_RECORDS_PER_ROUND,
+    POTT_VERSION_CURRENT,
+    UPDATE_BINDING_COORDS,
+    derive_update_coordinates,
+    verify_state_chunk_opening,
     dataset_leaf,
     derive_batch_indices,
+    derive_round_seed,
     hyper_hash,
+    merkle_root,
     state_hash,
     training_commitment,
     transcript_leaf,
     verify_merkle_path,
 )
+from .step_reexec import TieOverflowError
 
 __all__ = [
     "MAX_AUDIT_RECORDS_PER_ROUND",
@@ -87,6 +109,45 @@ FINDING_STEP_MISMATCH = "reexecution_mismatch"
 FINDING_MISSING_STEP = "missing_audited_step"
 FINDING_NOT_REEXECUTABLE = "not_reexecutable"
 FINDING_REVEAL_TOO_LARGE = "reveal_exceeds_privacy_budget"
+FINDING_CONTEXT_MISMATCH = "reveal_context_mismatch"
+FINDING_TRAJECTORY_ROOT_MISMATCH = "trajectory_root_mismatch"
+FINDING_TRAJECTORY_DISCONTINUITY = "trajectory_discontinuity"
+#: A pre-v2 reveal carries no skeleton, so continuity is undetermined. Never
+#: PASS, never worker FAIL on its own (see `_SOFT_FINDINGS`).
+FINDING_TRAJECTORY_UNAVAILABLE = "trajectory_unavailable"
+FINDING_SEED_MISMATCH = "round_seed_mismatch"
+#: The committed hyperparameters leave the execution profile that the task's
+#: chain policy fingerprint pinned before the task was assigned (ADR 0044).
+FINDING_EXECUTION_PROFILE_MISMATCH = "execution_profile_mismatch"
+#: The committed update disagrees with the transcript's start/final states at
+#: an audited coordinate, or its binding material does not open (ADR 0045).
+FINDING_UPDATE_BINDING_MISMATCH = "update_binding_mismatch"
+#: The verifier cannot evaluate the binding (chain context, model layout, or
+#: every sampled coordinate outside the modelled layout). Soft.
+FINDING_UPDATE_BINDING_UNAVAILABLE = "update_binding_unavailable"
+#: The round did not start from the chain-canonical global model (ADR 0046).
+FINDING_START_STATE_MISMATCH = "start_state_not_global"
+#: The canonical global model could not be established. Soft.
+FINDING_GLOBAL_MODEL_UNAVAILABLE = "global_model_unavailable"
+#: The reveal does not open the seed's beacon (pre-ADR-0043 worker), so the
+#: seed cannot be tied to the audited epoch. Soft, like the above.
+FINDING_SEED_UNBOUND = "round_seed_unbound"
+
+#: Findings that describe what the verifier could not determine rather than
+#: what the worker did. Alone they yield INCONCLUSIVE, never FAIL.
+_SOFT_FINDINGS = frozenset(
+    {
+        FINDING_NOT_REEXECUTABLE,
+        FINDING_TRAJECTORY_UNAVAILABLE,
+        FINDING_SEED_UNBOUND,
+        FINDING_UPDATE_BINDING_UNAVAILABLE,
+        FINDING_GLOBAL_MODEL_UNAVAILABLE,
+    }
+)
+
+#: Reveal labels that must name the audited scope when present (v1 reveals
+#: already carried them; v2 requires them).
+_CONTEXT_LABELS = ("task_id", "epoch", "shard_index")
 
 
 def default_epsilon(scale_log2: int = DEFAULT_SCALE_LOG2) -> float:
@@ -231,10 +292,16 @@ class TranscriptAuditor:
         *,
         reexecutor: Any = None,
         epsilon: float | None = None,
+        global_model: Any = None,
     ) -> None:
         self._chain = chain
         self._reexecutor = reexecutor
         self._epsilon = epsilon
+        #: Optional `(task_id=, epoch=, shard_index=) -> list[float]`: the
+        #: float32 model a round of that epoch must start from, in update
+        #: order (ADR 0046). Production verifiers configure it; without it
+        #: the start state is not compared.
+        self._global_model = global_model
 
     def audit(
         self,
@@ -298,9 +365,13 @@ class TranscriptAuditor:
         payload = (
             reveal if isinstance(reveal, dict) else getattr(reveal, "__dict__", None)
         )
+        envelope_beacon: Any = None
         if isinstance(payload, dict) and "transcript" in payload:
             # The worker publishes ONE reveal envelope carrying both the DP
             # material (M7) and the transcript opening (P2b); unwrap ours.
+            # The DP half's `chain_beacon` is validated as canonical by the
+            # DP evaluator, so the round seed must come from the same one.
+            envelope_beacon = payload.get("chain_beacon")
             payload = payload.get("transcript")
         if not isinstance(payload, dict) or "steps" not in payload:
             return TranscriptAuditResult(False, 0, [AuditFinding(FINDING_MALFORMED)])
@@ -365,6 +436,7 @@ class TranscriptAuditor:
             chain_num_leaves = int(on_chain["num_leaves"])
             hyper_scale_log2 = int(hyper_params["scale_log2"])
             hyper_num_steps = int(hyper_params["num_steps"])
+            pott_version = hyper_params.get("pott_version", 1)
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             findings.append(
                 AuditFinding(
@@ -375,6 +447,18 @@ class TranscriptAuditor:
             return TranscriptAuditResult(
                 False, 0, findings, 0, 0, 0.0, AuditVerdict.INCONCLUSIVE
             )
+        if isinstance(pott_version, bool) or pott_version not in (
+            1,
+            POTT_VERSION_CURRENT,
+        ):
+            # Bound by `training_commitment`; an unknown format is the
+            # worker's own declaration, not a verifier capability gap.
+            findings.append(
+                AuditFinding(FINDING_MALFORMED, detail=f"pott_version={pott_version!r}")
+            )
+            return TranscriptAuditResult(False, 0, findings)
+        #: v2 declared at commitment time makes every v2 field mandatory.
+        v2 = pott_version == POTT_VERSION_CURRENT
         if (
             scale_log2 != chain_scale_log2
             or scale_log2 != hyper_scale_log2
@@ -414,6 +498,67 @@ class TranscriptAuditor:
             )
             return TranscriptAuditResult(False, 0, findings)
 
+        # --- context: the reveal must describe THIS audit's round ---------
+        # Deliberately AFTER the chain binding resolved and matched: a
+        # verifier that scoped its query wrongly never gets this far (it
+        # abstains above), so a mismatch here is the worker describing the
+        # committed transcript as some other round's.
+        context_error = _context_mismatch(
+            payload,
+            {"task_id": task_id, "epoch": epoch, "shard_index": shard_index},
+        )
+        if context_error is not None:
+            findings.append(
+                AuditFinding(FINDING_CONTEXT_MISMATCH, detail=context_error)
+            )
+            return TranscriptAuditResult(False, 0, findings)
+
+        # --- seed: derived from the beacon for THIS task/epoch/shard -----
+        findings.extend(
+            _seed_findings(
+                payload.get("training_beacon"),
+                envelope_beacon,
+                required=v2,
+                seed=seed,
+                task_id=task_id,
+                epoch=epoch,
+                shard_index=shard_index,
+            )
+        )
+
+        # --- continuity: every step starts where the previous one ended ---
+        # Findings accumulate rather than return, so the per-step checks
+        # below still report WHICH audited steps were also wrong.
+        trajectory_findings = _trajectory_findings(
+            payload.get("trajectory"),
+            num_leaves=chain_num_leaves,
+            model_root=model_root,
+            transcript_root=transcript_root,
+            required=v2,
+        )
+        findings.extend(trajectory_findings)
+
+        # --- update binding: the submitted update IS this trajectory's ----
+        if v2:
+            if trajectory_findings:
+                final_state_hash = None
+            else:
+                final_state_hash = bytes.fromhex(
+                    payload["trajectory"][-1]["state_after"]
+                )
+            findings.extend(
+                self._update_binding_findings(
+                    payload.get("update_binding"),
+                    worker=worker,
+                    task_id=task_id,
+                    epoch=epoch,
+                    shard_index=shard_index,
+                    start_state_hash=model_root,
+                    final_state_hash=final_state_hash,
+                    scale_log2=scale_log2,
+                )
+            )
+
         batch_size = int(hyper_params.get("batch_size", 0))
         checked = 0
         reexecuted = 0
@@ -424,6 +569,7 @@ class TranscriptAuditor:
                 policy_id,
                 min_reexecuted_steps,
                 expected_hyper_params,
+                profile_chain_bound,
             ) = self._resolve_policy(
                 worker=worker,
                 task_id=task_id,
@@ -449,6 +595,28 @@ class TranscriptAuditor:
         profile_mismatch = _execution_profile_mismatch(
             hyper_params, expected_hyper_params
         )
+        if profile_mismatch is not None and profile_chain_bound:
+            # The chain pinned this profile (policy fingerprint) before the
+            # task was assigned, the worker preflight refuses to run any
+            # other, and `training_commitment` binds the worker to the
+            # hyperparameters it revealed. Training something cheaper than
+            # the calibrated profile is exactly what an audit must slash;
+            # abstaining here would make it free (ADR 0044).
+            findings.append(
+                AuditFinding(
+                    FINDING_EXECUTION_PROFILE_MISMATCH,
+                    detail=f"committed hyperparameters leave the chain profile: {profile_mismatch}",
+                )
+            )
+            return TranscriptAuditResult(
+                passed=False,
+                score_bps=0,
+                findings=findings,
+                verdict=AuditVerdict.FAIL,
+                expected_steps=len(expected_steps),
+                policy_id=policy_id,
+                min_reexecuted_steps=min_reexecuted_steps,
+            )
         if profile_mismatch is not None:
             findings.append(
                 AuditFinding(
@@ -501,13 +669,21 @@ class TranscriptAuditor:
             # --- check 1: the revealed states rebuild the COMMITTED leaf --
             try:
                 state_before_hash = state_hash(
-                    entry["state_before"], scale_log2=scale_log2
+                    entry["state_before"], scale_log2=scale_log2, version=pott_version
                 )
                 leaf = transcript_leaf(
                     step,
                     state_before_hash,
-                    state_hash(entry["optimizer_before"], scale_log2=scale_log2),
-                    state_hash(entry["state_after"], scale_log2=scale_log2),
+                    state_hash(
+                        entry["optimizer_before"],
+                        scale_log2=scale_log2,
+                        version=pott_version,
+                    ),
+                    state_hash(
+                        entry["state_after"],
+                        scale_log2=scale_log2,
+                        version=pott_version,
+                    ),
                     int(entry["grad_norm_quantized"]),
                 )
                 path = [bytes.fromhex(node) for node in entry["leaf_path"]]
@@ -564,12 +740,20 @@ class TranscriptAuditor:
             if self._reexecutor is None:
                 continue
             try:
-                recomputed = self._reexecutor.step(
+                candidates = recompute_candidates(
+                    self._reexecutor,
                     state_before=entry["state_before"],
                     optimizer_before=entry["optimizer_before"],
                     batch=[opened["record"] for opened in batch],
                     hyper_params=hyper_params,
                 )
+            except TieOverflowError as overflow:
+                findings.append(
+                    tie_overflow_finding(
+                        overflow, entry["state_after"], epsilon=epsilon, step=step
+                    )
+                )
+                continue
             except Exception as exc:  # noqa: BLE001
                 findings.append(
                     AuditFinding(
@@ -577,10 +761,16 @@ class TranscriptAuditor:
                     )
                 )
                 continue
-            if recomputed is None:
+            if not candidates:
                 findings.append(AuditFinding(FINDING_NOT_REEXECUTABLE, step=step))
                 continue
-            deviation = _max_abs_difference(recomputed, entry["state_after"])
+            # Every candidate is a genuine execution of this step (the primary
+            # one, plus one per winner assignment of near-tied max-pool
+            # windows); an honest worker's state matches one of them.
+            deviation = min(
+                _max_abs_difference(candidate, entry["state_after"])
+                for candidate in candidates
+            )
             if not math.isfinite(deviation):
                 # A verifier-side NaN/Inf or incompatible model length cannot
                 # prove worker misconduct. It also can never satisfy PASS:
@@ -606,7 +796,7 @@ class TranscriptAuditor:
 
         expected_checked = len(expected_steps)
         hard_findings = [
-            finding for finding in findings if finding.kind != FINDING_NOT_REEXECUTABLE
+            finding for finding in findings if finding.kind not in _SOFT_FINDINGS
         ]
         if hard_findings:
             verdict = AuditVerdict.FAIL
@@ -646,6 +836,177 @@ class TranscriptAuditor:
 
     # -- chain reads -----------------------------------------------------
 
+    def _update_binding_findings(
+        self,
+        binding: Any,
+        *,
+        worker: str,
+        task_id: int,
+        epoch: int,
+        shard_index: int,
+        start_state_hash: bytes,
+        final_state_hash: bytes | None,
+        scale_log2: int,
+    ) -> list[AuditFinding]:
+        """ADR 0045: the committed update equals `clip · (θ_k − θ_0)`.
+
+        Checked on `UPDATE_BINDING_COORDS` coordinates drawn from the delayed
+        audit beacon. Chain facts come from the chain, the layout from this
+        verifier's own model; the reveal supplies only openings.
+        """
+        def unavailable(detail: str) -> list[AuditFinding]:
+            return [AuditFinding(FINDING_UPDATE_BINDING_UNAVAILABLE, detail=detail)]
+
+        # The chain decides whether there is an update to bind at all: a V1
+        # (norm-only) commitment has none, and an unreadable context is this
+        # verifier's problem. Only a context proving a committed vector makes
+        # a missing opening the worker's omission.
+        reader = getattr(self._chain, "update_binding_context", None)
+        if not callable(reader):
+            return unavailable("chain client cannot read the update binding context")
+        try:
+            context = reader(task_id, worker, epoch, shard_index)
+        except Exception as exc:  # noqa: BLE001 - RPC failure is not worker guilt
+            return unavailable(f"update binding context: {str(exc)[:100]}")
+        if not context:
+            return unavailable("chain has no update binding context")
+        if context.get("has_update", True) is False:
+            # Norm-only (V1) commitment: nothing was submitted to bind.
+            return []
+        if binding is None:
+            return [AuditFinding(FINDING_MALFORMED, detail="update_binding missing")]
+        if final_state_hash is None:
+            # The trajectory is already a hard finding; there is no committed
+            # final state to bind against.
+            return []
+        layouts_reader = getattr(self._reexecutor, "parameter_layouts", None)
+        if not callable(layouts_reader):
+            return unavailable("verifier cannot derive the model layout")
+        try:
+            layouts = layouts_reader()
+            beacon = bytes(context["beacon"])
+            update_root = bytes(context["update_root"])
+            vector_len = int(context["vector_len"])
+            bits = int(context["quantization_bits"])
+            num_shards = int(context["num_shards"])
+        except Exception as exc:  # noqa: BLE001
+            return unavailable(f"update binding inputs: {str(exc)[:100]}")
+
+        from .sketch import verify_coordinate_opening
+        from .update_binding import layouts_have_no_buffers, map_update_coordinate
+
+        global_state: list[float] | None = None
+        global_findings: list[AuditFinding] = []
+        if self._global_model is not None and layouts_have_no_buffers(layouts):
+            try:
+                global_state = list(
+                    self._global_model(
+                        task_id=task_id, epoch=epoch, shard_index=shard_index
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - unavailability, not guilt
+                global_findings = [
+                    AuditFinding(
+                        FINDING_GLOBAL_MODEL_UNAVAILABLE, detail=str(exc)[:120]
+                    )
+                ]
+
+        def mismatch(detail: str, step: int = -1) -> list[AuditFinding]:
+            return [
+                AuditFinding(FINDING_UPDATE_BINDING_MISMATCH, step=step, detail=detail)
+            ]
+
+        expected = derive_update_coordinates(beacon, vector_len, UPDATE_BINDING_COORDS)
+        try:
+            clip_scale = binding["clip_scale"]
+            entries = list(binding["coordinates"])
+            if isinstance(clip_scale, bool) or not isinstance(clip_scale, (int, float)):
+                raise TypeError("clip_scale must be a number")
+            clip_scale = float(clip_scale)
+            indices = [int(entry["index"]) for entry in entries]
+        except (KeyError, TypeError, ValueError) as exc:
+            return [AuditFinding(FINDING_MALFORMED, detail=f"update_binding: {exc}")]
+        if not (math.isfinite(clip_scale) and 0.0 < clip_scale <= 1.0):
+            return mismatch(f"clip_scale {clip_scale!r} outside (0, 1]")
+        if indices != expected:
+            return mismatch("opened coordinates are not the beacon-selected set")
+
+        theta_unit = 2.0 ** -int(scale_log2)
+        update_unit = 2.0 ** -bits
+        # θ_0 and θ_k are each within half a state unit of the true floats,
+        # so their difference is within one; the update adds half its unit.
+        tolerance = clip_scale * theta_unit + update_unit
+        checked = 0
+        for entry in entries:
+            index = int(entry["index"])
+            try:
+                value = int(entry["value"])
+                salt = bytes.fromhex(entry["salt"])
+                proof = [bytes.fromhex(node) for node in entry["proof"]]
+            except (KeyError, TypeError, ValueError) as exc:
+                return [AuditFinding(FINDING_MALFORMED, detail=f"update_binding: {exc}")]
+            if not verify_coordinate_opening(update_root, index, value, salt, proof):
+                return mismatch(f"coordinate {index} does not open update_root", index)
+            target = map_update_coordinate(
+                layouts,
+                index,
+                vector_len=vector_len,
+                num_shards=num_shards,
+                shard_index=shard_index,
+            )
+            if target.kind == "padding":
+                if value != 0:
+                    return mismatch(f"padding coordinate {index} is non-zero", index)
+                checked += 1
+                continue
+            if target.kind != "state":
+                continue
+            start = verify_state_chunk_opening(
+                start_state_hash, entry.get("start"), target.state_index
+            )
+            final = verify_state_chunk_opening(
+                final_state_hash, entry.get("final"), target.state_index
+            )
+            if start is None or final is None:
+                return mismatch(f"coordinate {index} state openings are invalid", index)
+            if global_state is not None:
+                if not 0 <= target.full_index < len(global_state):
+                    global_findings = [
+                        AuditFinding(
+                            FINDING_GLOBAL_MODEL_UNAVAILABLE,
+                            detail="global model shorter than the update layout",
+                        )
+                    ]
+                    global_state = None
+                else:
+                    expected_start = int(
+                        round(global_state[target.full_index] * 2 ** int(scale_log2))
+                    )
+                    # One unit of slack for fleet float32 rounding; a round
+                    # started from another model differs by far more.
+                    if abs(start - expected_start) > 1:
+                        return [
+                            AuditFinding(
+                                FINDING_START_STATE_MISMATCH,
+                                step=index,
+                                detail=(
+                                    f"coordinate {index}: start {start} != "
+                                    f"canonical global {expected_start}"
+                                ),
+                            )
+                        ]
+            expected_value = clip_scale * (final - start) * theta_unit
+            if abs(value * update_unit - expected_value) > tolerance:
+                return mismatch(
+                    f"coordinate {index}: update {value * update_unit:.3e} != "
+                    f"clip*(θk-θ0) {expected_value:.3e}",
+                    index,
+                )
+            checked += 1
+        if checked == 0:
+            return unavailable("no sampled coordinate maps onto the parameter state")
+        return global_findings
+
     def _resolve_policy(
         self,
         *,
@@ -654,7 +1015,7 @@ class TranscriptAuditor:
         epoch: int,
         shard_index: int,
         fallback: float,
-    ) -> tuple[float, int | None, int, dict[str, Any] | None]:
+    ) -> tuple[float, int | None, int, dict[str, Any] | None, bool]:
         """Resolve ε and policy identity without trusting a local default.
 
         A fixed float remains supported for deterministic tests and legacy
@@ -665,6 +1026,10 @@ class TranscriptAuditor:
         """
         epsilon = self._epsilon
         expected_hyper_params: dict[str, Any] | None = None
+        # True only when the provider derived `expected_hyper_params` from a
+        # runtime whose fingerprint equals the chain policy's. Only then is
+        # a mismatch the worker's deviation rather than this verifier's.
+        chain_bound = False
         if callable(epsilon):
             try:
                 policy = epsilon(
@@ -697,6 +1062,10 @@ class TranscriptAuditor:
                     ):
                         raise TypeError("expected_hyper_params must be an object")
                     expected_hyper_params = raw_expected
+                    chain_bound = (
+                        raw_expected is not None
+                        and policy.get("expected_hyper_params_chain_bound") is True
+                    )
                 except (KeyError, TypeError, ValueError) as exc:
                     raise AuditPolicyUnavailable(
                         "malformed chain audit-policy snapshot"
@@ -709,7 +1078,7 @@ class TranscriptAuditor:
             policy_id = None
             min_steps = 1
         if epsilon is None:
-            return fallback, policy_id, min_steps, expected_hyper_params
+            return fallback, policy_id, min_steps, expected_hyper_params, chain_bound
         try:
             resolved = float(epsilon)
         except (TypeError, ValueError):
@@ -718,7 +1087,7 @@ class TranscriptAuditor:
             raise AuditPolicyUnavailable(
                 "audit epsilon must be finite and positive"
             )
-        return resolved, policy_id, min_steps, expected_hyper_params
+        return resolved, policy_id, min_steps, expected_hyper_params, chain_bound
 
     def _chain_data_root(
         self, task_id: int, worker: str, epoch: int
@@ -758,6 +1127,210 @@ class TranscriptAuditor:
             return None
 
 
+def _context_mismatch(payload: dict[str, Any], scope: dict[str, int]) -> str | None:
+    """Describe how the reveal's self-labels disagree with the audit scope.
+
+    A v1 reveal may omit a label; from v2 on every label is required. The
+    labels are the worker's own description of the round, so a mismatch is
+    attributable to the worker, not to the verifier.
+    """
+    try:
+        version = int(payload.get("version", 1))
+    except (TypeError, ValueError):
+        return "version"
+    for key in _CONTEXT_LABELS:
+        if key not in payload:
+            if version >= AUDIT_REVEAL_VERSION:
+                return f"{key} missing"
+            continue
+        value = payload[key]
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f"{key} is not an integer"
+        if value != int(scope[key]):
+            return f"{key}={value} but audit scope is {int(scope[key])}"
+    return None
+
+
+def _beacon_bytes(value: Any) -> bytes:
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+    elif isinstance(value, str):
+        raw = bytes.fromhex(value[2:] if value.startswith("0x") else value)
+    else:
+        raise TypeError("beacon must be bytes or hex")
+    if len(raw) != 32:
+        raise ValueError("beacon must be 32 bytes")
+    return raw
+
+
+def _seed_findings(
+    training_beacon: Any,
+    envelope_beacon: Any,
+    *,
+    seed: bytes,
+    task_id: int,
+    epoch: int,
+    shard_index: int,
+    required: bool = False,
+) -> list[AuditFinding]:
+    """Tie the revealed batch seed to the audited round (ADR 0043).
+
+    `training_commitment` binds only `H(seed)`, and nothing on chain binds
+    the seed to an epoch, so without this a worker could re-commit an old
+    round's transcript (roots and all) for a new epoch. Recomputing
+    `derive_round_seed(beacon, task, epoch, shard)` makes that a preimage
+    problem. Requiring the beacon to equal the envelope's DP `chain_beacon`
+    (which the DP evaluator checks is the worker's canonical delayed beacon)
+    stops the worker grinding beacons for a convenient batch sequence.
+    """
+    if training_beacon is None:
+        if required:
+            # A v2 transcript promised this opening when it was committed.
+            return [AuditFinding(FINDING_MALFORMED, detail="training_beacon missing")]
+        return [
+            AuditFinding(
+                FINDING_SEED_UNBOUND,
+                detail="reveal does not open the round seed's beacon",
+            )
+        ]
+    try:
+        beacon = _beacon_bytes(training_beacon)
+    except (TypeError, ValueError) as exc:
+        return [AuditFinding(FINDING_MALFORMED, detail=f"training_beacon: {exc}")]
+    if derive_round_seed(beacon, task_id, epoch, shard_index) != seed:
+        return [
+            AuditFinding(
+                FINDING_SEED_MISMATCH,
+                detail="seed is not derived for this task/epoch/shard",
+            )
+        ]
+    if envelope_beacon is not None:
+        try:
+            dp_beacon = _beacon_bytes(envelope_beacon)
+        except (TypeError, ValueError):
+            # The DP evaluator owns the verdict on malformed DP material.
+            return []
+        if dp_beacon != beacon:
+            return [
+                AuditFinding(
+                    FINDING_SEED_MISMATCH,
+                    detail="training beacon differs from the DP chain beacon",
+                )
+            ]
+    return []
+
+
+def _trajectory_findings(
+    trajectory: Any,
+    *,
+    num_leaves: int,
+    model_root: bytes,
+    transcript_root: bytes,
+    required: bool = False,
+) -> list[AuditFinding]:
+    """Check the v2 hash-only skeleton against the committed root.
+
+    Exact hash comparisons only: every quantity here is a digest the worker
+    itself committed, so there is no floating-point tolerance to extend.
+    """
+    if trajectory is None:
+        if required:
+            return [AuditFinding(FINDING_MALFORMED, detail="trajectory missing")]
+        return [
+            AuditFinding(
+                FINDING_TRAJECTORY_UNAVAILABLE,
+                detail="reveal carries no trajectory skeleton; continuity unchecked",
+            )
+        ]
+    if not isinstance(trajectory, list) or len(trajectory) != num_leaves:
+        return [
+            AuditFinding(
+                FINDING_MALFORMED,
+                detail=f"trajectory must list all {num_leaves} committed steps",
+            )
+        ]
+    parsed: list[tuple[bytes, bytes, bytes, int]] = []
+    try:
+        for entry in trajectory:
+            grad_norm = entry["grad_norm_quantized"]
+            if isinstance(grad_norm, bool) or not isinstance(grad_norm, int):
+                raise TypeError("grad_norm_quantized must be an integer")
+            hashes = tuple(
+                bytes.fromhex(entry[key])
+                for key in ("state_before", "optimizer_before", "state_after")
+            )
+            if any(len(digest) != 32 for digest in hashes):
+                raise ValueError("trajectory hashes must be 32 bytes")
+            parsed.append((*hashes, grad_norm))
+        leaves = [
+            transcript_leaf(index, before, optimizer, after, grad_norm)
+            for index, (before, optimizer, after, grad_norm) in enumerate(parsed)
+        ]
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
+        return [
+            AuditFinding(FINDING_MALFORMED, detail=f"trajectory: {str(exc)[:100]}")
+        ]
+    if merkle_root(leaves) != transcript_root:
+        return [AuditFinding(FINDING_TRAJECTORY_ROOT_MISMATCH)]
+
+    findings: list[AuditFinding] = []
+    if parsed and parsed[0][0] != model_root:
+        findings.append(AuditFinding(FINDING_MODEL_ROOT_MISMATCH, step=0))
+    for index in range(1, len(parsed)):
+        if parsed[index][0] != parsed[index - 1][2]:
+            findings.append(
+                AuditFinding(
+                    FINDING_TRAJECTORY_DISCONTINUITY,
+                    step=index,
+                    detail="state_before differs from the previous state_after",
+                )
+            )
+    return findings
+
+
+def tie_overflow_finding(
+    overflow: Any, claimed: Sequence[float], *, epsilon: float, step: int
+) -> "AuditFinding":
+    """Verdict for a step with more near-tied max-pool branches than replayed.
+
+    The coordinates upstream of the tied pools cannot be decided, so they
+    abstain (invariant 5: undecidable is INCONCLUSIVE, never FAIL). Every
+    other coordinate is branch-independent and still decides: a fabricated
+    step fails there, so an all-ties model does not buy an abstention.
+    """
+    if len(overflow.primary) != len(claimed) or len(overflow.routed) != len(claimed):
+        return AuditFinding(FINDING_NOT_REEXECUTABLE, step=step)
+    branch_free = max(
+        (
+            abs(float(actual) - float(value))
+            for actual, value, routed in zip(
+                overflow.primary, claimed, overflow.routed, strict=True
+            )
+            if not routed
+        ),
+        default=0.0,
+    )
+    if not math.isfinite(branch_free):
+        return AuditFinding(FINDING_NOT_REEXECUTABLE, step=step)
+    if branch_free > epsilon:
+        return AuditFinding(
+            FINDING_STEP_MISMATCH,
+            step=step,
+            detail=f"branch-independent linf={branch_free:.3e}>eps={epsilon:.3e}",
+        )
+    return AuditFinding(FINDING_NOT_REEXECUTABLE, step=step, detail=str(overflow)[:120])
+
+
+def recompute_candidates(reexecutor: Any, **step: Any) -> list[Any]:
+    """Every honest result of one step: `step_candidates` when the backend
+    enumerates near-tie branches, else its single `step` result."""
+    enumerate_candidates = getattr(reexecutor, "step_candidates", None)
+    if callable(enumerate_candidates):
+        return list(enumerate_candidates(**step))
+    recomputed = reexecutor.step(**step)
+    return [] if recomputed is None else [recomputed]
+
+
 def _max_abs_difference(left: Sequence[float], right: Sequence[float]) -> float:
     """`‖left − right‖_∞`, treating a length mismatch as infinitely far.
 
@@ -795,13 +1368,17 @@ def _execution_profile_mismatch(
         "learning_rate",
         "num_steps",
         "optimizer",
+        "pott_version",
         "scale_log2",
     }
     if not expected or not set(expected).issubset(allowed):
         return "malformed expected execution profile"
     numeric_fields = {"clip_norm", "learning_rate"}
-    integer_fields = {"batch_size", "num_steps", "scale_log2"}
+    integer_fields = {"batch_size", "num_steps", "pott_version", "scale_log2"}
     for name, expected_value in expected.items():
+        if name == "pott_version" and name not in actual:
+            # v1 preimages predate the field; their version is 1.
+            actual = {**actual, "pott_version": 1}
         if name not in actual:
             return f"missing {name}"
         try:

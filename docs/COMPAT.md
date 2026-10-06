@@ -3,8 +3,14 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 39 and
-`FL_PROTOCOL_VERSION` 6. Spec 39 keeps the existing norm commitment bytes but
+The current interface boundary is runtime `spec_version` 40 and
+`FL_PROTOCOL_VERSION` 6. Spec 40 stops verifying the VSS range/mod NIZKs on
+chain (ADR 0047): at the production 2048-bit width they cost ~1.25 s of wasm32
+execution per commitment, more than the normal-class block budget, and bound
+only the spec-39 telemetry scalar. The proof bytes, SCALE layout, call index
+and error variants are unchanged; proofs are still decoded and claim-checked
+against the public fields, and `submit_commitment` weight drops from 120 ms to
+20 ms of `ref_time`. Spec 39 keeps the existing norm commitment bytes but
 classifies `gradient_norm_quantized` as untrusted worker telemetry: range/mod
 proofs establish only boundedness and commitment consistency, and the scalar
 no longer drives training/statistical admission, audit selection, rewards, or
@@ -54,7 +60,26 @@ The generated capability inventory includes `audited_steps_per_round` and
 `min_workers_per_shard`, sourced from exported runtime constants; consumers
 should regenerate rather than copying those values into another manifest.
 
-- Runtime `spec_version`: **39** (`chain/runtime/src/lib.rs`).
+- Runtime `spec_version`: **40** (`chain/runtime/src/lib.rs`). Spec 40 changes
+  only `submit_commitment` admission and weight: `verify_commitment` no longer
+  runs `verify_range_proof_with_context`/`verify_mod_proof_with_context`, so a
+  well-formed but cryptographically invalid proof is admitted. Malformed
+  big-integer encodings (`InvalidBigUintEncoding`) and claim mismatches
+  (`RangeProofMismatch`, `ModProofMismatch`, `PublicValueOutOfRange`) are still
+  rejected. `RangeProofInvalid`/`ModProofInvalid` keep their metadata indices
+  and are never returned. `scripts/check_protocol_manifest.py` records
+  `vss_nizk_onchain_verification: false` and fails if `verify_commitment`
+  calls a NIZK verifier again. Python `MIN_SUPPORTED_SPEC_VERSION` and
+  `MAX_SUPPORTED_SPEC_VERSION` are 40.
+
+  **Spec-40 rollout rule:** same drain-and-upgrade as spec 39: stop new
+  admission, let selected audits/challenges settle, then deploy runtime and
+  sidecars together (spec-39 clients refuse spec 40 and vice versa). No
+  storage migration or reset. `chain_client.py` is a fingerprinted runtime
+  source, so existing ε calibration artifacts must be regenerated on the
+  spec-40 image. See ADR 0047.
+
+- Spec 39 (previous boundary):
   `FL_PROTOCOL_VERSION` remains **6**. The SCALE/protobuf
   `gradient_norm_quantized` field, integer commitment, range/mod proofs,
   receipts, signatures, and domain separators do not change. The field is now
@@ -76,7 +101,7 @@ should regenerate rather than copying those values into another manifest.
   quantization, proof preparation, and submission boundaries reject non-finite
   values before privacy spend/publication. RDP sigma, alpha orders and restored
   state are validated, and Torch/Opacus contract tests are mandatory in CI.
-  Python `MIN_SUPPORTED_SPEC_VERSION` and `MAX_SUPPORTED_SPEC_VERSION` are 39;
+  Spec-39 Python clients accepted exactly spec 39;
   unknown newer runtimes fail closed until their policy bounds and commitment
   semantics have been reviewed.
 
@@ -88,6 +113,80 @@ should regenerate rather than copying those values into another manifest.
   would restore security decisions based on that telemetry; pause/drain,
   verify legacy cohort state is empty, and restart the whole fleet, or reset a
   testnet if that cannot be established. See ADR 0041.
+
+- **Off-chain PoTT transcript opening v2** (no runtime or protocol bump;
+  spec stays **39**, `FL_PROTOCOL_VERSION` stays **6**). The JSON a worker
+  places under the reveal envelope's `transcript` key now has `version: 2`
+  and a `trajectory` list: for each of the `num_leaves` committed steps, the
+  hex `state_before`/`optimizer_before`/`state_after` digests and the integer
+  `grad_norm_quantized` that `transcript_leaf` hashes. The leaf bytes,
+  `transcript_root`, `training_commitment`, V5 envelope schema and
+  signature/digest domains are unchanged, so exact signed envelope bytes differ
+  only because the payload content differs. `TranscriptAuditor` rebuilds the
+  root from the skeleton and requires parameter-hash continuity across every
+  step (`trajectory_root_mismatch` / `trajectory_discontinuity` / malformed →
+  FAIL), and requires the reveal's `task_id`/`epoch`/`shard_index` labels to
+  match the audited scope once the chain binding matched
+  (`reveal_context_mismatch` → FAIL). A v1 opening without a skeleton is
+  `trajectory_unavailable` → INCONCLUSIVE (the committee abstains; never
+  PASS). Rollout: upgrade verifiers and workers together. Old workers keep
+  being audited but cannot earn PASS until they upgrade, and old verifiers
+  ignore the extra field. No storage migration or reset. A later protocol bump
+  should make the skeleton mandatory. See ADR 0042.
+  The same v2 opening carries `training_beacon`, the hex beacon the round
+  seed was derived from (ADR 0043). The auditor requires
+  `derive_round_seed(training_beacon, task, epoch, shard) == seed`, and, when
+  the envelope carries the DP `chain_beacon`, equality with it
+  (`round_seed_mismatch` → FAIL). A missing beacon is `round_seed_unbound` →
+  INCONCLUSIVE. Persisted transcripts gain an optional `beacon` field; older
+  files load with `beacon = None`. `InMemoryChainClient.get_dp_noise_beacon`
+  now returns a per-task constant, like production's immutable-key beacon.
+- **Chain-pinned execution profile is enforced at audit** (ADR 0044; no
+  runtime or protocol bump). Verifier policy providers may set
+  `expected_hyper_params_chain_bound: True`; `scripts/verifier_loop.py` does
+  so only when its runtime fingerprint equals the chain policy's. A committed
+  profile outside it is then `execution_profile_mismatch` (FAIL) instead of an
+  abstention. New client read `task_audit_policy(task_id)`
+  (`TaskAuditPolicies` → `DefaultAuditPolicy` → `AuditPolicies`). With PoTT
+  on, the worker runs a startup preflight: production refuses a fingerprint
+  mismatch or a missing task policy, while `local`/`devnet` and the
+  `[1;32]` seed placeholder only log. Rollout: deploy verifiers and workers
+  together from the calibrated image.
+- **PoTT v2 transcript format** (ADR 0045; no runtime or protocol bump,
+  versioned in-band). Worker hyper preimages carry `"pott_version": 2`, which
+  `hyper_hash` folds into `"version"`; v1 preimages are unchanged byte for
+  byte. v2 parameter/optimizer state hashes are a `STATE_CHUNK = 16` chunked
+  Merkle root bound to the vector length (`pott.state_hash(..., version=2)`),
+  so every `transcript_root` and `training_commitment` a v2 worker commits
+  differs from what a v1 worker would commit for the same run. The reveal gains
+  `update_binding = {clip_scale, coordinates: [{index, value, salt, proof,
+  start, final}]}` for the 16 coordinates `derive_update_coordinates(beacon,
+  vector_len, 16)` selects. For v2, a missing `trajectory`, `training_beacon`
+  or `update_binding` is FAIL. The chain-bound expected profile includes
+  `pott_version: 2`, so a v1 transcript under a calibrated policy is
+  `execution_profile_mismatch`. New client reads: `audit_beacon_for` and
+  `update_binding_context` (beacon and `update_root` from the finalized v5
+  context, `vector_meta.vector_len`, task `quantization_bits` and shard
+  count; `{"has_update": False}` for a norm-only V1 commitment, which has
+  nothing to bind); new `TorchStepReexecutor.parameter_layouts()`. PoTT now
+  refuses non-dense (`FLCHAIN_COMPRESSION`) updates.
+- **Verified global model** (ADR 0046; no runtime or protocol bump). New
+  client read `get_finalized_epoch_rounds(task, epoch)` →
+  `Aggregation.FinalizedEpochRounds` at the finalized head (`None` = never
+  written). New `flchain_fl.global_model` and module-level
+  `verifier.fetch_verified_checkpoint` / `fetch_manifest_checkpoint` /
+  `checkpoint_window_is_shards`; `RoundVerifier` delegates to them with
+  unchanged behaviour. New worker env `FLCHAIN_GLOBAL_DA_URL|DIR|BACKEND`,
+  required for calibrated production workers, which also cannot disable
+  `FLCHAIN_PULL_GLOBAL`. Production PoTT verifiers require `VERIFIER_DA_*`.
+  `TranscriptAuditor(global_model=...)` adds `start_state_not_global` (FAIL)
+  and `global_model_unavailable` (soft). `global_model.py` joins the
+  runtime-fingerprint sources. Rollout: provision the worker DA replica
+  before upgrading; a worker that cannot verify its base model sits out
+  epochs.
+  `fl/flchain_fl/update_binding.py` joins the runtime-fingerprint sources.
+  Rollout: upgrade workers and verifiers together and regenerate calibration
+  artifacts (the source digest changed).
 
 - Runtime `spec_version`: **38** (`chain/runtime/src/lib.rs`, historical
   boundary).
@@ -850,8 +949,10 @@ should regenerate rather than copying those values into another manifest.
   threshold-unmask gRPC lifecycle / FL protocol 6; **38** = chain-reachable
   three-worker shard cohorts with no wire-version change; **39** = unproven
   public gradient norm downgraded to telemetry, with finite/RDP fail-closed
-  boundaries and no wire-version change. Specs 35–38 are coordinated reset
-  boundaries; spec 39 uses the drain-and-upgrade rule above.
+  boundaries and no wire-version change; **40** = VSS NIZKs no longer verified
+  on chain (block-budget fix, ADR 0047), no wire-version change. Specs 35–38
+  are coordinated reset boundaries; specs 39 and 40 use the drain-and-upgrade
+  rule above.
 - Runtime `transaction_version`: **1**
 - FL application protocol: `FL_PROTOCOL_VERSION = 6`
   (`chain/runtime/src/lib.rs`). Protocol 6 requires the dual-secret,
@@ -866,11 +967,11 @@ should regenerate rather than copying those values into another manifest.
   `fl/flchain_fl/proto/`, regenerate with grpcio-tools 1.78 / protobuf 6.31.1
   and rewrite imports to relative form).
 - Python client supported runtime window:
-  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 39` and
-  `MAX_SUPPORTED_SPEC_VERSION = 39`
+  `SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION = 40` and
+  `MAX_SUPPORTED_SPEC_VERSION = 40`
   (`fl/flchain_fl/chain_client.py`; the `CHAIN_MIN_SPEC_VERSION` override is
   for controlled development only). The current client requires the
-  spec-39 norm-telemetry security boundary, protocol-6 threshold-unmask
+  spec-40 submission weight, the spec-39 norm-telemetry security boundary, protocol-6 threshold-unmask
   boundary, protocol-5 remote audit binding,
   protocol-4 payload roots and spec-34 backed reward calls 10/11; running it
   against an older or unknown newer runtime is rejected at startup. The client also queries the

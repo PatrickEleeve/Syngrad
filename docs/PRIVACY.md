@@ -368,7 +368,7 @@ committee + loss reporting (spec 14), not as a cryptographic fact.
 |---|---|---|
 | Worker | Own data, own gradient | Untrusted; scalar VSS/policy checks + probabilistic/economic audit |
 | Aggregator | Sum of masked gradients; encrypted share envelopes and authorized reveal material | May be malicious for relay/unmask scheduling; confidentiality relies on AEAD, immutable finalized plans, one-secret-class enforcement and fewer than threshold colluding holders. V2 openings/committee attest aggregate consistency |
-| Blockchain | Commitments + NIZK transcripts | Trustless (Σ-protocol verification on-chain) |
+| Blockchain | Commitments + NIZK transcripts | Trustless for what it checks; the Σ-protocol NIZKs are carried but verified only off chain since spec 40 (ADR 0047) |
 | Other workers | Their encrypted dealer-to-holder shares; plan-authorized plaintext only at reveal | Fewer than the reconstruction threshold may collude with the aggregator; holder state must be private and durable |
 
 ---
@@ -541,6 +541,17 @@ history. There is no chain-enforced disclosure cap.
 For silos that cannot accept this at all, the answer is not a smaller
 number: it is T2 (enclave) or T3 (ZK), both declared in `PrivacyTier` and
 both rejected by `create_task` today because neither has a verifier.
+
+**The update binding discloses part of the audited worker's update**
+(PoTT v2, ADR 0045). To prove that the submitted update is the audited
+trajectory's result, the reveal opens 16 beacon-selected update coordinates
+and the `STATE_CHUNK = 16`-coordinate chunks holding them in the start and
+final model states. The committee therefore sees up to 256 coordinates of
+the worker's unclipped delta, at the `2^-scale_log2` state resolution, in
+every audited round. This bypasses secure aggregation for those coordinates,
+toward the same authorized committee that already receives up to 256 raw
+records. It is counted in neither the record ledger nor ε, for the reason
+above.
 
 ---
 

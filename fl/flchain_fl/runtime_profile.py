@@ -26,7 +26,19 @@ NUMERIC_ENV_KEYS = (
     "NUMEXPR_NUM_THREADS",
     "KMP_AFFINITY",
     "MKL_CBWR",
+    # Forces torch's kernel dispatch level. Recorded when set so a forced
+    # host is distinguishable from one that detected its own capability.
+    "ATEN_CPU_CAPABILITY",
 )
+
+# torch.__config__.show() ends its build description with the SIMD level ATen
+# detected on *this* CPU at startup ("CPU capability usage: AVX512" on an
+# AVX-512 Intel host, "AVX2" on AMD or older Intel). That is a host property,
+# not part of the build: hashing it made one image fingerprint differently on
+# every CPU family, so no calibration, verifier or worker could ever match
+# across a mixed fleet. The numeric effect of different dispatch levels is
+# what fleet ε calibration measures, across machine families.
+_HOST_DETECTED_CONFIG_LINE = re.compile(r"^[ \t-]*CPU capability usage:.*\n?", re.MULTILINE)
 
 # Every source that can materially change model construction, one-step
 # replay, policy resolution, or PASS/FAIL/INCONCLUSIVE classification belongs
@@ -49,6 +61,7 @@ RUNTIME_SOURCE_FILES = (
     "fl/flchain_fl/data_loader.py",
     "fl/flchain_fl/dp.py",
     "fl/flchain_fl/dp_audit.py",
+    "fl/flchain_fl/global_model.py",
     "fl/flchain_fl/gradient_quantizer.py",
     "fl/flchain_fl/loss_eval.py",
     "fl/flchain_fl/model_sharding.py",
@@ -67,6 +80,7 @@ RUNTIME_SOURCE_FILES = (
     "fl/flchain_fl/step_reexec.py",
     "fl/flchain_fl/threshold_unmask.py",
     "fl/flchain_fl/trainer.py",
+    "fl/flchain_fl/update_binding.py",
     "fl/flchain_fl/pott.py",
     "fl/flchain_fl/worker.py",
     "fl/flchain_fl/transcript_audit.py",
@@ -106,7 +120,7 @@ def torch_facts() -> dict[str, Any]:
     """Numerical-library facts that can affect CPU replay."""
     import torch
 
-    config = str(torch.__config__.show())
+    config = _HOST_DETECTED_CONFIG_LINE.sub("", str(torch.__config__.show()))
     return {
         "version": str(torch.__version__),
         "git_version": str(getattr(torch.version, "git_version", "") or ""),

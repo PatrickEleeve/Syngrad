@@ -11,7 +11,7 @@ do not prove every claimed training step or the provenance of every update.
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:START -->
 | Capability | Value |
 |---|---:|
-| Runtime `spec_version` | `39` |
+| Runtime `spec_version` | `40` |
 | FL protocol version | `6` |
 | Consensus | `aura, grandpa` |
 | Validator source | `dpos-session` |
@@ -56,7 +56,7 @@ do not prove every claimed training step or the provenance of every update.
 | Protobuf package | `flchain.v1` |
 | Protobuf `protocol_version` fields | `18` |
 | Protobuf `protocol_version` read defaults | `0` |
-| Python min supported runtime spec | `39` |
+| Python min supported runtime spec | `40` |
 | PoTT required in production | `True` |
 | Payload root required in production | `True` |
 | Default audit policy configured in production | `True` |
@@ -67,7 +67,7 @@ do not prove every claimed training step or the provenance of every update.
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
 
-The source tree above is the unreleased runtime spec 39 line. The currently
+The source tree above is the unreleased runtime spec 40 line. The currently
 published `v0.4.0` artifacts remain the frozen spec 38 release; ordinary-user
 setup continues to install those artifacts until the next signed release.
 

@@ -3807,6 +3807,13 @@ class FLWorker:
         """
         from .pott_session import PottConfig, PottSession
 
+        if self._compression_mode != "none":
+            # PoTT v2 audits bind the committed update to clip·(θ_k − θ_0)
+            # (ADR 0045). A top-k/error-feedback vector is not that, so an
+            # honest worker would fail every audit.
+            raise RuntimeError(
+                "PoTT requires dense V2 updates; unset FLCHAIN_COMPRESSION"
+            )
         directory = state_dir or os.getenv(
             "FLCHAIN_POTT_DIR", os.path.join(".flchain", "pott")
         )
@@ -4502,6 +4509,20 @@ class FLWorker:
         if state_file:
             accountant.save_state(state_file)
 
+    def _pott_record_update(
+        self, epoch: int, v2_update: dict[str, Any], *, clip_scale: float
+    ) -> None:
+        session = getattr(self, "pott_session", None)
+        if session is None:
+            return
+        session.record_update(
+            int(epoch),
+            quantized_values=v2_update["quantized_values"],
+            salts=v2_update["salts"],
+            clip_scale=clip_scale,
+            num_shards=len(self.params.crt_primes),
+        )
+
     def _pott_audit_reveal(self, epoch: int, shard_index: int) -> dict[str, Any] | None:
         """The transcript opening for a selected audit, or `None`.
 
@@ -4527,7 +4548,28 @@ class FLWorker:
             )
             if not steps:
                 return None
-            return session.build_audit_reveal(int(epoch), steps)
+            # ADR 0045: the bound update coordinates come from the same pinned
+            # beacon as the steps. Without the beacon there are no steps
+            # either, so a missing binding here is never an infra artefact.
+            coordinates = None
+            beacon_reader = getattr(self.chain_client, "audit_beacon_for", None)
+            if callable(beacon_reader):
+                beacon = beacon_reader(
+                    task_id,
+                    self._audit_worker_identity(),
+                    int(epoch),
+                    int(shard_index),
+                )
+                vector_len = session.update_vector_len(int(epoch))
+                if beacon is not None and vector_len:
+                    from .pott import UPDATE_BINDING_COORDS, derive_update_coordinates
+
+                    coordinates = derive_update_coordinates(
+                        bytes(beacon), vector_len, UPDATE_BINDING_COORDS
+                    )
+            return session.build_audit_reveal(
+                int(epoch), steps, update_coordinates=coordinates
+            )
         except Exception as exc:  # noqa: BLE001
             print(
                 json.dumps(
@@ -4924,6 +4966,7 @@ class FLWorker:
         prepared_payload: dict[str, Any] | None = None,
         payload_preparer: Any = None,
         local_transform: dict[str, Any] | None = None,
+        pott_clip_scale: float | None = None,
     ) -> WorkerResult:
         _require_uint(shard_index, bits=16, name="shard_index")
         if shard_index >= len(self.params.crt_primes):
@@ -4991,6 +5034,15 @@ class FLWorker:
             prepared_payload=prepared_payload,
             local_transform=local_transform,
         )
+        if transcript_meta is not None and pott_clip_scale is not None:
+            # ADR 0045: persisted BEFORE the commitment exists. A failure
+            # aborts the round rather than committing a v2 transcript whose
+            # update binding this worker could not later open.
+            self._pott_record_update(
+                epoch,
+                v2_update,
+                clip_scale=float(pott_clip_scale),
+            )
         return self.process_round(
             gradient_norm=gradient_norm,
             shard_index=shard_index,
@@ -5278,6 +5330,18 @@ class FLWorker:
                 "quantized coordinates"
             )
         transcript_meta = self._pott_finish(recorder)
+        # The factor `quantize_vector(..., clip_norm=C)` applies: the audit
+        # compares committed coordinates with `clip_scale * (θ_k - θ_0)`.
+        # Only the dense path quantizes `delta` directly (ADR 0045).
+        pott_clip_scale = None
+        if compression_candidate is None:
+            delta_norm = math.sqrt(sum(value * value for value in delta))
+            clip_norm = float(self.config.verification.max_l2_norm)
+            pott_clip_scale = (
+                1.0
+                if delta_norm <= clip_norm or delta_norm == 0.0
+                else clip_norm / delta_norm
+            )
         result = self.process_v2_vector_round(
             gradient_norm=train_result.gradient_norm,
             quantized_values=quantized,
@@ -5288,6 +5352,7 @@ class FLWorker:
             loss=train_result.loss,
             transcript_meta=transcript_meta,
             payload_preparer=payload_preparer,
+            pott_clip_scale=pott_clip_scale,
             local_transform={
                 "compression": dict(compression_meta),
                 "adapter_only": adapter_only,
@@ -6937,6 +7002,193 @@ def _trainer_update_vector_length(trainer: Any) -> int:
     return _require_uint(total, bits=64, name="V2 model vector length", positive=True)
 
 
+
+def _global_model_fetcher() -> Any:
+    """DA store holding the chain-anchored round checkpoints (ADR 0046).
+
+    Workers read the same kind of independently operated replica verifiers
+    use (`VERIFIER_DA_*`), configured under their own names.
+    """
+    from .verifier import DAFetcher
+
+    return DAFetcher.from_env(
+        {
+            "VERIFIER_DA_URL": os.getenv("FLCHAIN_GLOBAL_DA_URL", ""),
+            "VERIFIER_DA_DIR": os.getenv("FLCHAIN_GLOBAL_DA_DIR", ""),
+            "VERIFIER_DA_BACKEND": os.getenv("FLCHAIN_GLOBAL_DA_BACKEND", ""),
+        }
+    )
+
+
+def require_verified_global_model_source(
+    *,
+    deployment_mode: str,
+    pott_on: bool,
+    task_profile: str,
+    has_baseline: bool,
+    fetcher: Any,
+) -> None:
+    """Production PoTT workers must be able to start from the verified model."""
+    if deployment_mode != "production" or not pott_on or task_profile != "V2Sketch":
+        return
+    if not has_baseline:
+        raise RuntimeError(
+            "production PoTT workers must start every round from the global "
+            "model; FLCHAIN_PULL_GLOBAL cannot be disabled"
+        )
+    if fetcher is None:
+        raise RuntimeError(
+            "production PoTT workers need FLCHAIN_GLOBAL_DA_URL or "
+            "FLCHAIN_GLOBAL_DA_DIR to verify the global model against the chain"
+        )
+
+
+def _load_verified_global_model(
+    trainer: Any,
+    chain_client: Any,
+    fetcher: Any,
+    *,
+    task_id: int,
+    epoch: int,
+    baseline: tuple[list[float], Any],
+    deployment_mode: str,
+) -> bool:
+    """Load ``init + canonical delta`` for `epoch` into the trainer.
+
+    Always loads, including the zero delta of a task's first epoch, so a
+    round never starts from whatever this process trained last. Returns
+    ``False`` when the canonical model cannot be verified: production then
+    skips the epoch, while development keeps the current model and says so.
+    """
+    from .global_model import GlobalModelUnavailable, canonical_global_delta
+    from .model_vector import unflatten
+
+    base, manifest = baseline
+    try:
+        delta = canonical_global_delta(
+            chain_client, fetcher, task_id=task_id, epoch=epoch, length=manifest.total
+        )
+    except GlobalModelUnavailable as exc:
+        print(
+            json.dumps(
+                {
+                    "event": "global_model_unverifiable",
+                    "epoch": epoch,
+                    "error": str(exc)[:200],
+                    "action": "skip_epoch"
+                    if deployment_mode == "production"
+                    else "train_on_current_model",
+                }
+            ),
+            flush=True,
+        )
+        return deployment_mode != "production"
+    import torch
+
+    state = unflatten([base[i] + delta[i] for i in range(manifest.total)], manifest)
+    trainer.model.load_state_dict(
+        {key: torch.tensor(value) for key, value in state.items()}, strict=False
+    )
+    print(
+        json.dumps(
+            {
+                "event": "global_model_verified",
+                "epoch": epoch,
+                "nonzero_coordinates": sum(1 for value in delta if value),
+            }
+        ),
+        flush=True,
+    )
+    return True
+
+
+#: `scripts/check_prod_spec.py::SEED_MODEL_RUNTIME_FINGERPRINT` — the
+#: public-testnet placeholder, never a real runtime's fingerprint.
+_SEED_POLICY_FINGERPRINT = b"\x01" * 32
+
+
+def preflight_execution_profile(
+    chain_client: Any,
+    *,
+    task_id: int,
+    trainer: Any,
+    model_name: str,
+    batch_size: int,
+    max_grad_norm: float,
+    scale_log2: int,
+    deployment_mode: str,
+) -> dict[str, Any]:
+    """Refuse to train a profile the task's chain audit policy did not pin.
+
+    The policy's `model_runtime_fingerprint` commits to the whole execution
+    profile (model, optimizer groups, dtype, batch size, clipping, scale,
+    image and replay source), and it is immutable once the task is assigned.
+    A fingerprint-matched verifier treats a transcript whose hyperparameters
+    leave that profile as a worker FAIL (ADR 0044), so an honest worker must
+    find out here, before it trains or commits anything. Production refuses to
+    start; development logs the mismatch and continues.
+    """
+    reader = getattr(chain_client, "task_audit_policy", None)
+    policy = None
+    error = None
+    if callable(reader):
+        try:
+            policy = reader(int(task_id))
+        except Exception as exc:  # noqa: BLE001 - reported below
+            error = str(exc)[:200]
+    if not policy:
+        detail = error or "chain has no audit-execution policy for this task"
+        if deployment_mode == "production":
+            raise RuntimeError(
+                f"execution-profile preflight failed: {detail}; refusing to train "
+                "a round whose audit profile is unknown"
+            )
+        return {"event": "execution_profile_unchecked", "detail": detail}
+
+    expected = bytes(policy.get("model_runtime_fingerprint") or b"")
+    if expected == _SEED_POLICY_FINGERPRINT:
+        # The checked-in public-testnet seed policy calibrates nothing: no
+        # verifier runtime can match it, so every audit abstains and none can
+        # FAIL this worker. Refusing would only halt an uncalibrated testnet.
+        return {
+            "event": "execution_profile_uncalibrated_seed_policy",
+            "policy_id": policy.get("policy_id"),
+        }
+
+    from .runtime_profile import build_runtime_profile, runtime_profile_fingerprint
+
+    local = bytes.fromhex(
+        runtime_profile_fingerprint(
+            build_runtime_profile(
+                trainer,
+                model_name=model_name,
+                batch_size=batch_size,
+                max_grad_norm=max_grad_norm,
+                scale_log2=scale_log2,
+            )
+        )
+    )
+    if local != expected:
+        if deployment_mode == "production":
+            raise RuntimeError(
+                "execution-profile preflight failed: this worker's runtime "
+                f"fingerprint {local.hex()[:16]}… does not match the task's chain "
+                f"policy {expected.hex()[:16]}…; an audit would FAIL this "
+                "profile. Run the calibrated image with the calibrated "
+                "WORKER_MODEL/BATCH_SIZE/MAX_GRADIENT_NORM"
+            )
+        return {
+            "event": "execution_profile_mismatch",
+            "local_fingerprint": local.hex(),
+            "policy_fingerprint": expected.hex(),
+            "policy_id": policy.get("policy_id"),
+        }
+    return {
+        "event": "execution_profile_verified",
+        "fingerprint": local.hex(),
+        "policy_id": policy.get("policy_id"),
+    }
+
 def _validate_v2_model_shape(
     trainer: Any,
     *,
@@ -7338,6 +7590,19 @@ def main() -> int:
                 ),
                 flush=True,
             )
+    # ADR 0046: the base model comes from the chain-anchored DA checkpoint,
+    # not the aggregator's word. An audit FAILs a round that did not start
+    # from it, so a production PoTT worker must be able to verify it.
+    global_da_fetcher = _global_model_fetcher()
+    from .pott_session import pott_enabled as _pott_on
+
+    require_verified_global_model_source(
+        deployment_mode=deployment_mode,
+        pott_on=_pott_on(),
+        task_profile=task_profile,
+        has_baseline=global_baseline is not None,
+        fetcher=global_da_fetcher,
+    )
 
     # Without an explicit SHARD_INDEX, follow the on-chain shard assignment for
     # this signer (fl-pow rejects commitments for shards the worker is not
@@ -7400,6 +7665,21 @@ def main() -> int:
 
     if pott_enabled():
         session = worker.enable_pott(int(shard_index))
+        print(
+            json.dumps(
+                preflight_execution_profile(
+                    chain_client,
+                    task_id=int(config.chain.task_id),
+                    trainer=trainer,
+                    model_name=model_name,
+                    batch_size=int(config.worker.batch_size),
+                    max_grad_norm=float(config.privacy.max_gradient_norm),
+                    scale_log2=int(session._config.scale_log2),
+                    deployment_mode=deployment_mode,
+                )
+            ),
+            flush=True,
+        )
         try:
             print(
                 json.dumps(
@@ -7878,7 +8158,22 @@ def main() -> int:
                         raise
                 registered_epoch = epoch
 
-                if global_baseline is not None:
+                if global_baseline is not None and global_da_fetcher is not None:
+                    if not _load_verified_global_model(
+                        trainer,
+                        chain_client,
+                        global_da_fetcher,
+                        task_id=int(config.chain.task_id),
+                        epoch=int(epoch),
+                        baseline=global_baseline,
+                        deployment_mode=deployment_mode,
+                    ):
+                        # Unverifiable base model: training on it would be
+                        # an audit FAIL. Sit the epoch out and retry; like a
+                        # re-key refusal this does NOT mark it processed.
+                        time.sleep(max(round_interval_seconds, 3.0))
+                        continue
+                elif global_baseline is not None:
                     try:
                         rounds, delta = aggregator_client.fetch_global_model(
                             worker_id=config.worker.worker_id,

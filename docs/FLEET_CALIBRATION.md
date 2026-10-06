@@ -49,6 +49,11 @@ actually restricted to that calibrated fresh-state profile. Otherwise extend
 the harness/campaign with representative checkpoint inputs first; this remains
 an explicit evidence gap rather than something a hash can solve.
 
+Max-pool windows whose top two inputs are within a few float32 ulps can pick
+a different winner on hosts with different SIMD kernels. Replay enumerates
+those branches and accepts the closest (ADR 0048), so ε covers rounding
+spread, not branch flips.
+
 `MNIST_DATA_DIR` is ignored by the calibration harness. Every private reveal
 bundle contains the exact raw batches plus full model and optimizer states;
 post-hoc redaction would invalidate replay.
@@ -130,6 +135,68 @@ fingerprint `(E,E)`, there is only one stratum: run the complete 2,995-round
 range once, or partition that one range without overlap between A→B and B→A.
 Running the same complete range in both directions is correctly rejected as
 duplicate evidence.
+
+### Automated two-host run on Google Compute Engine
+
+`scripts/gcp/fleet_calibration.sh` runs §0–§4 on two temporary GCE VMs. By
+default these are Intel `n2-standard-16` and AMD `n2d-standard-16` in
+different zones: both x86_64 but different microarchitectures, so the two
+directions are two directed strata at 3,688 held-out rounds each. It runs
+both directions (A→B and B→A), one single-threaded shard per vCPU.
+
+Prerequisites: a billing-enabled project with the Compute Engine, Artifact
+Registry, Cloud Build and IAP APIs enabled, plus an operator `gcloud` login
+that can create VMs, service accounts, firewall rules and builds.
+
+```bash
+export GCP_PROJECT=<project-id>
+export FLCHAIN_REF=$(git rev-parse HEAD)   # the exact commit to be deployed
+bash scripts/gcp/fleet_calibration.sh plan
+bash scripts/gcp/fleet_calibration.sh image      # Cloud Build -> pinned digest
+bash scripts/gcp/fleet_calibration.sh up
+bash scripts/gcp/fleet_calibration.sh calibrate
+EPSILON_CEILING=<pre-committed decimal> bash scripts/gcp/fleet_calibration.sh fit
+bash scripts/gcp/fleet_calibration.sh validate
+EPSILON_CEILING=<same> ATTEST_INDEPENDENT_VALIDATION=1 \
+  ATTEST_PRODUCTION_PROFILE_SCOPE=1 bash scripts/gcp/fleet_calibration.sh finalize
+bash scripts/gcp/fleet_calibration.sh fetch      # public artifacts only
+bash scripts/gcp/fleet_calibration.sh down       # deletes VMs, disks and bundles
+```
+
+`DRY_RUN=1` prints every cloud command without running it. The script keeps
+the evidence rules of this runbook:
+
+- The image is built once from `FLCHAIN_REF`, and every phase uses its
+  `@sha256` digest; a tag is refused. The runtime fingerprint covers the
+  replay/auditor source, so calibrate the commit you deploy. Evidence from an
+  earlier commit does not carry over.
+- VMs have no external address, are reached only by IAP SSH, and run as a
+  dedicated service account that can only pull from the campaign repository.
+- Private bundles (about 8 MB per round, tens of GB for validation) move
+  VM→VM through a private staging bucket, `gs://<project>-flchain-cal-<campaign>`:
+  uniform bucket-level access, public access prevented, and object access
+  granted on that bucket only, to the VM identity only. Transfer is TLS with
+  the VM's own token. The receiver verifies every file against the sender's
+  SHA-256 list, then deletes the staged objects; a failed check keeps them
+  for a retry. `down` deletes the bucket with the VMs, and a 3-day lifecycle
+  rule removes anything left if `down` is never run. Bundles never pass
+  through or land on the operator's machine. `fetch` copies only reports, the
+  candidate, the manifest and the policy. (The first design relayed bundles
+  through the operator's SSH session; at validation size that is tens of GB
+  through one workstation and did not survive the first real campaign.)
+- `fit` refuses to run without `EPSILON_CEILING`. `finalize` never supplies
+  the two attestations itself: the operator sets them only when the stated
+  facts hold.
+- A failed shard stops the phase. Rerun it; never drop it.
+- Remote phases run detached on the VM and are polled with short SSH calls,
+  because an IAP SSH session does not survive a multi-hour phase. Rerunning a
+  phase skips shards and reports that already exist (they are written
+  atomically), so an interrupted phase resumes instead of failing on the
+  tool's refusal to overwrite.
+
+GCE VMs in different zones are separate physical hosts, but the provider is a
+single operator. The manifest records that as the campaign's host scope; it
+is not evidence of independently operated production nodes (B2).
 
 ## 1. Emit and audit calibration shards
 
@@ -363,6 +430,8 @@ AWS_SECRET_ACCESS_KEY=<secret-manager supplied secret key>
 # This is the aggregate-checkpoint replica, not the protocol-5 audit-reveal
 # store below. The verifier must read an independently operated replica.
 VERIFIER_DA_URL=https://independent-da-replica.example/flchain
+# ADR 0046: the worker verifies each epoch's starting model against the chain.
+FLCHAIN_GLOBAL_DA_URL=https://independent-da-replica.example/flchain
 CHAIN_ALLOW_DEV_KEYS=0
 FLCHAIN_ALLOW_INSECURE_GRPC=0
 USE_RUST_VSS=1

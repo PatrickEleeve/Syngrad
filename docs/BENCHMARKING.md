@@ -22,16 +22,63 @@ pluggable and benchmark-ready.
   `chain/pallets/dpos/src/weights.rs` (`SubstrateWeight<T>`). They are a safe
   over-estimate — appropriate for the testnet — not machine-measured numbers.
 - The **FL-PoW pallet** (`chain/pallets/fl-pow`) now exposes the same
-  `WeightInfo` trait (`chain/pallets/fl-pow/src/weights.rs`). Its
-  `submit_commitment` weight carries a large conservative `ref_time` for the VSS
-  NIZK verification (tens of 2048-bit modular exponentiations) plus a
-  `proof_size` allowance — replacing the previous hardcoded 2 ms that
-  under-counted the on-chain verification and allowed block-stuffing. This is
-  still a bound pending on-hardware benchmarking, not a measured constant.
+  `WeightInfo` trait (`chain/pallets/fl-pow/src/weights.rs`). Since spec 40
+  (ADR 0047) `submit_commitment` no longer verifies the VSS NIZKs on chain; its
+  non-storage weight is `SUBMIT_VERIFY_REF_TIME` = 20 ms (proof decoding and
+  structural validation, measured ~1.1 ms in wasm32) plus a `proof_size`
+  allowance. This is still a bound pending on-hardware benchmarking, not a
+  measured constant.
 
 > **Why not commit measured numbers?** Weight constants are only meaningful when
 > measured on representative validator hardware. Numbers measured on a CI runner
 > are not representative and must not be shipped as production weights.
+
+## Measured: on-chain VSS verification exceeds the block (2026-09-26)
+
+**Resolved in spec 40 (ADR 0047):** the runtime no longer runs these
+verifications. What `submit_commitment` still does with the proofs, decoding
+and structural validation, measures ~0.5 ms native and ~1.1 ms in wasm32 (the
+"residual" line of the same example). The non-storage weight is now 20 ms.
+The measurement below is kept as the basis for that decision.
+
+Before spec 40, `submit_commitment` verified one range proof and two mod proofs. Measured at
+the production 2048-bit modulus width with
+`privacy/examples/verify_cost.rs`:
+
+| Environment | Range proof | Mod proof ×2 | Total |
+|---|---:|---:|---:|
+| native x86_64, release | ~207 ms | ~2 × 18 ms | **~243 ms** |
+| wasm32 (V8/WASI), release | ~1072 ms | ~2 × 90 ms | **~1252 ms** |
+
+(Best of 5, 4-vCPU cloud container. Substrate's wasmtime/Cranelift executor is
+expected within tens of percent of V8, which should be confirmed on target
+hardware.)
+
+**Pre-spec-40 state (historical).** Up to spec 39 the weight charged
+`NIZK_VERIFY_REF_TIME` = **120 ms**. The runtime uses `frame_system`'s default
+`BlockWeights`: a **1 s** block ref-time budget, 75 % (750 ms) of it for normal
+extrinsics. So, before spec 40:
+
+* **The weight under-counted by about 10×.** A block can admit about
+  6 commitments by weight, which was about 7 s of real execution against a
+  3 s slot. Fees also charged a tenth of the real cost.
+* **Correcting only the constant makes admission impossible.** One honestly
+  weighted commitment (≥1.25 s) exceeds the whole 750 ms normal-class budget,
+  so no block could include it.
+* **The live smoke never exercised this.** It runs the insecure 143-bit demo
+  parameters, whose modexps are orders of magnitude cheaper.
+
+This was a launch blocker that needed a design decision, not just a weight
+update. Spec 40 removed the on-chain verification (ADR 0047).
+
+Reproduce:
+
+```bash
+cargo run -p flchain-privacy --release --example verify_cost
+rustup target add wasm32-wasip1
+cargo build -p flchain-privacy --release --example verify_cost --target wasm32-wasip1
+node scripts/run_wasi.mjs target/wasm32-wasip1/release/examples/verify_cost.wasm
+```
 
 ## Generating production weights
 

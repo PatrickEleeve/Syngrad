@@ -91,6 +91,15 @@ as a research/security gate; the earlier closure classification below does not
 establish continuous training or final-update correctness. See
 [`reports/audit_campaign_v1/README.md`](../reports/audit_campaign_v1/README.md).
 No protocol repair or live-chain exploit confirmation is included in that campaign.
+**Follow-up (ADR 0042/0043, off-chain reveal v2):** the auditor now checks
+parameter-hash continuity across all committed steps and binds the round seed
+to the audited epoch. This closes the splice and cross-epoch replay
+counterexamples at the auditor API. PoTT v2 (ADR 0045) additionally binds the
+submitted update to the trajectory's final state, so every campaign contract
+now holds at the auditor API. ADR 0046 also binds the start state to the
+chain-canonical global model and stops workers trusting the aggregator's
+copy. Still open: optimizer-state continuity and the real-chain admission /
+V5 envelope evidence named in `docs/research/audit_binding_followup.md`.
 
 **Status: core verification mechanism CLOSED in code (spec 24–36); fleet
 measurement and remote-publication acceptance remain launch blockers — see B4
@@ -417,13 +426,14 @@ lifecycle/range or extend the campaign with representative evidence. The
 finalizer requires this scope attestation but cannot prove it cryptographically.
 
 Task/commitment admission also does not yet bind every calibrated execution
-hyperparameter. A self-consistent off-profile transcript forces an honest
-verifier to abstain. The affected task contribution is then withheld without a
-worker slash or reliability penalty; it is not paid with the neutral
-never-audited multiplier. The initial profile nevertheless requires a
-permissioned worker/task allowlist because repeated off-profile submissions can
-still waste audit capacity; open admission is blocked on a chain-level profile
-binding. Likewise, the worker-signed protocol-5 envelope plus chain digest
+hyperparameter. The policy fingerprint does pin the whole profile before
+training. Since ADR 0044, a fingerprint-matched verifier FAILs (slashable) a
+self-consistent off-profile transcript instead of abstaining, and a production
+worker refuses to start off-profile. Previously such work was never slashed
+and was paid whenever unaudited. Off-profile commitments are still paid when
+not selected, like any undetected cheat that S8 prices. The initial profile
+keeps a permissioned worker/task allowlist, and open admission still wants
+admission-time profile binding (a next-protocol candidate). Likewise, the worker-signed protocol-5 envelope plus chain digest
 proves exact content authenticity, but the S3-compatible transport has no
 accountable availability receipt. Missing/unreadable/authentication-invalid
 data therefore remains INCONCLUSIVE rather than being attributed to the
@@ -446,8 +456,22 @@ that historical closure. The B-section work below needs target hardware and
 real machines; B2 now exercises the landed A5 transport as part of acceptance.
 
 ### B1. On-hardware weight benchmarks
-fl-pow and aggregation dispatch weights are hand-tuned conservative
-over-estimates (safe direction, throughput-costing). Before mainnet,
+**2026-09-26 measurement: `submit_commitment` is NOT over-estimated.** At
+the production 2048-bit width its VSS verification (one range proof and two
+mod proofs) takes about 1.25 s in wasm32 and about 0.24 s natively. The weight
+charges 120 ms, and the default normal-class block budget is 750 ms. The
+weight therefore under-counts by about 10×, and an honest weight would not fit
+in any block. The live smoke never saw this because it uses the 143-bit demo
+parameters. See `docs/BENCHMARKING.md` for the numbers and reproduction.
+
+**Resolved in spec 40 (ADR 0047).** The verified scalar has been untrusted
+telemetry since spec 39, so the runtime no longer verifies the NIZKs. It still
+decodes and claim-checks the proof fields (~1.1 ms in wasm32), and the
+submission's non-storage weight is 20 ms. A pallet test holds at least ten
+submissions inside the normal-class budget.
+
+For the other extrinsics: fl-pow and aggregation dispatch weights are
+hand-tuned conservative over-estimates (safe direction, throughput-costing). Before mainnet,
 run `frame-benchmarking` on target hardware and swap the generated
 constants in (the `WeightInfo` traits are already pluggable; dpos is
 already benchmark-generated). See `docs/BENCHMARKING.md`.
