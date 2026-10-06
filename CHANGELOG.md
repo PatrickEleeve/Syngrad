@@ -12,9 +12,13 @@ Version tags use the `vX.Y.Z` format.
   controlled skip/splice/fault fixtures, private reveal replay, and public
   evidence-integrity checks. The initial 20-round honest pilot and 16-case
   counterexample smoke are L0 evidence only. The baseline auditor accepts
-  locally valid spliced trajectories even with their adjacent steps selected;
-  seven explicit expected-failure contracts remain open, not fixed by this
-  research addition. See `reports/audit_campaign_v1/README.md`.
+  locally valid spliced trajectories even with their adjacent steps selected.
+  The seven expected-failure contracts it recorded are now all fixed and run
+  as ordinary regression tests: the splice and error-label contracts by
+  ADR 0042, epoch-bound seeds by ADR 0043 and update-root binding by ADR 0045
+  (`experiments/audit_campaign/test_campaign.py` has no remaining `xfail`).
+  The L0 numbers still describe only the locked `aeb4faa` baseline. See
+  `reports/audit_campaign_v1/README.md`.
 
 ### Security
 
@@ -150,6 +154,13 @@ Version tags use the `vX.Y.Z` format.
   remains available only when selected explicitly.
 
 ## [v0.4.0] - 2026-08-31
+
+> **Not published.** This section was prepared for v0.4.0, but no `v0.4.0`
+> tag, GitHub Release or GHCR image exists yet; the latest published release
+> is `v0.3.0`. Until v0.4.0 is cut, the defaults that point at it (setup
+> scripts, Compose image tags) cannot be used, and the source build in
+> `docs/DEPLOYMENT.md` is the deployment path. The heading format is kept
+> because `release.yml` matches it when the tag is eventually pushed.
 
 ### Distribution
 
