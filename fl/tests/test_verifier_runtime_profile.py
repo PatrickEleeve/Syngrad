@@ -235,7 +235,7 @@ def test_build_fingerprint_ignores_host_detected_cpu_capability(monkeypatch, cap
     # One image must fingerprint identically on Intel AVX-512 and AMD AVX2
     # hosts: torch reports the SIMD level it detected on the running CPU in
     # its build description, which is a host fact, not a build fact.
-    import torch
+    torch = pytest.importorskip("torch")
 
     from flchain_fl import runtime_profile
 
@@ -256,7 +256,7 @@ def test_build_fingerprint_ignores_host_detected_cpu_capability(monkeypatch, cap
 
 
 def test_build_fingerprint_still_binds_real_build_settings(monkeypatch):
-    import torch
+    torch = pytest.importorskip("torch")
 
     from flchain_fl import runtime_profile
 
