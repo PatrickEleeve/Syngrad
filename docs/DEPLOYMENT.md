@@ -13,6 +13,15 @@ provisioning (`author_rotateKeys`/`session.setKeys`), TLS on the aggregator, and
 non-dev worker accounts — all covered in **"Public Testnet Node Operators (M8)"**
 at the end of this document.
 
+> **Release status (2026-10-07): `v0.4.0` is not published.** The compose
+> files and setup scripts default to `v0.4.0`, but no `v0.4.0` tag, GitHub
+> Release or GHCR image exists (the latest Release is `v0.3.0`, which is not a
+> supported fallback). Every `docker compose ... pull` below therefore fails or
+> hangs, and `scripts/setup.sh` exits with "release v0.4.0 is not published".
+> Until a release is cut, build the images on each host as described in
+> [Building from source](#building-from-source-current-deployment-path) and
+> drop `pull` from the commands below.
+
 ## Topology
 
 The reference 3-machine layout:
@@ -37,7 +46,9 @@ download; do not copy an Ubuntu-built raw binary around that check.
 The development stack is Docker-only per host, so mixed operating systems and
 CPU architectures work. Every host pulls the same fixed FLChain release tag;
 the registry selects its arm64 or amd64 image, and the host does not compile
-the project. Do not add the developer build overlay to this deployment. A
+the project. Do not add the developer build overlay to this deployment once a
+release is published; until then it is the only way to obtain images (see
+[Building from source](#building-from-source-current-deployment-path)). A
 calibrated production PoTT profile goes further: production workers and
 verifiers use the same digest-qualified image through the calibrated compose
 overlays described below. A worked development mapping for a
@@ -113,6 +124,92 @@ runtime build regardless of local architecture. If a node already synced
 with a mismatched genesis, wipe its chain data first
 (`docker compose ... down -v` on that host) before restarting with the
 shared spec.
+
+## Building from source (current deployment path)
+
+**The source / local-image build is the currently supported deployment
+path.** No release is published, so every host builds its own images from the
+same checkout with the build overlay. Local builds get `flchain-local-*:dev`
+tags, so they can never shadow a verified release image.
+
+```bash
+# Single host (node + aggregator + worker), from the repository root.
+# Build one image at a time (see the memory note below).
+for service in node aggregator worker; do
+  docker compose --env-file docker/compose.env.example \
+    -f docker/docker-compose.yml -f docker/docker-compose.build.yml \
+    build "$service"
+done
+docker compose --env-file docker/compose.env.example \
+  -f docker/docker-compose.yml -f docker/docker-compose.build.yml \
+  up -d --no-build node aggregator worker
+
+# Multi-host devnet: same idea with the per-host files.
+docker compose -f flchain/docker/docker-compose.host.yml \
+  -f flchain/docker/docker-compose.host.build.yml --env-file .env build
+```
+
+Build the node and Python images one at a time on small Docker VMs: the
+node's release build is the memory peak, and Compose otherwise builds the
+services in parallel. Because a raw spec embeds the runtime WASM, hosts that
+built on different CPU architectures must still share one exported raw chain
+spec (see above).
+
+Notes for the single-host stack:
+
+- **Chain spec.** `docker/compose.env.example` selects `FLCHAIN_CHAIN_SPEC=dev`.
+  The `local` spec has three Aura authorities (Alice/Bob/Charlie) and the node
+  runs with `force_authoring=false`, so a lone `local` node with 0 peers treats
+  itself as offline and never authors (it idles at block #0). Use `local` only
+  with `--profile multi-validator` (or `scripts/local_multinode_lowmem.sh`,
+  whose env file already sets it), where the validators peer with each other.
+- **Ports.** `FLCHAIN_RPC_PORT`, `FLCHAIN_P2P_PORT` and
+  `FLCHAIN_NODE_PROMETHEUS_PORT` choose only the host-published ports; inside
+  the Compose network the node always listens on 9944/30333/9615.
+- **Project name.** Compose names the project after the directory holding the
+  first compose file, which is `docker` for every FLChain checkout. Two
+  checkouts on one machine therefore share containers *and volumes*: an `up`
+  from the second checkout recreates the first one's containers and reuses its
+  chain data. Give each checkout or experiment its own name with
+  `docker compose -p <name> ...` (and the same `-p` on every later command).
+  The default is unchanged so existing deployments keep their volumes.
+
+### Restricted-network image builds
+
+Where Docker Hub, `static.crates.io` or `files.pythonhosted.org` are
+unreachable, three opt-in build arguments point the builds at mirrors. They
+are passed through both build overlays and are **empty by default**; empty
+values write no Cargo config and export no pip index, so default, CI and
+release builds are unchanged.
+
+| Variable | Effect | Format |
+|---|---|---|
+| `FLCHAIN_CARGO_REGISTRY_MIRROR` | Replaces crates.io in the builder stage's `$CARGO_HOME/config.toml` | `sparse+https://…` or `https://…` |
+| `FLCHAIN_CARGO_BUILD_JOBS` | Caps Cargo parallelism (`build.jobs`) to bound builder memory | positive integer |
+| `FLCHAIN_PIP_INDEX_URL` | Exported as `PIP_INDEX_URL` for every `pip install` | `https://…/simple` |
+
+The Cargo settings exist only in builder stages, which never reach a runtime
+image. Debian packages already use the `DEBIAN_MIRROR` /
+`DEBIAN_SECURITY_MIRROR` build arguments. Example with mirrors reachable from
+mainland China (substitute your own):
+
+```bash
+export FLCHAIN_CARGO_REGISTRY_MIRROR=sparse+https://rsproxy.cn/index/
+export FLCHAIN_CARGO_BUILD_JOBS=4
+export FLCHAIN_PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
+for service in node aggregator worker; do
+  docker compose --env-file docker/compose.env.example \
+    -f docker/docker-compose.yml -f docker/docker-compose.build.yml \
+    build "$service"
+done
+```
+
+The base images (`rust:1.96.1-bookworm`, `python:3.13-slim-bookworm`,
+`debian:bookworm-slim`) must still come from a registry the Docker daemon can
+reach. Configure a registry mirror in Docker's daemon settings, or
+`docker pull` / `docker load` them from a host that can. Do not substitute a
+different Rust version: `rust-toolchain.toml` pins 1.96.1 because older
+compilers ICE on the runtime WASM.
 
 ## 1. Generate per-host bundles (one machine, once)
 
