@@ -709,12 +709,29 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         #: S6b: (task, shard) -> (known, {chain account key}). `known=False`
         #: means the chain has not published a verdict for this round yet.
         self._round_exclusion: dict[tuple[int, int], tuple[bool, set[bytes]]] = {}
-        # S6b enforcement is OPT-IN: without a chain-backed refresher feeding
-        # `set_round_exclusion`, every round would look like "verdict missing"
-        # and stall for `_exclusion_wait_seconds` before folding anyway.
-        self._enforce_exclusion = (
-            os.getenv("AGGREGATOR_ENFORCE_EXCLUSION", "0").strip() == "1"
+        production = (
+            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
+            == "production"
         )
+        # S6b enforcement is OPT-IN outside production: without a chain-backed
+        # refresher feeding `set_round_exclusion`, every round would look like
+        # "verdict missing" and stall for `_exclusion_wait_seconds` before
+        # folding anyway.
+        #
+        # Production is FAIL-CLOSED instead. Enforcement is mandatory (an
+        # explicit opt-out is a startup error, not a silent downgrade), and a
+        # verdict that misses the bounded wait no longer folds the round
+        # unexcluded: the round keeps waiting and is abandoned at the hard
+        # abort cap. A value-bearing aggregate never absorbs a worker the
+        # chain may have flagged.
+        enforce_raw = os.getenv("AGGREGATOR_ENFORCE_EXCLUSION", "").strip()
+        if production and enforce_raw not in ("", "1"):
+            raise RuntimeError(
+                "production aggregator requires S6b exclusion enforcement; "
+                "unset AGGREGATOR_ENFORCE_EXCLUSION or set it to 1"
+            )
+        self._enforce_exclusion = production or enforce_raw == "1"
+        self._exclusion_fail_closed = production
         self._exclusion_wait_seconds = float(
             os.getenv("AGGREGATOR_EXCLUSION_WAIT_SECONDS", "45") or 45
         )
@@ -723,10 +740,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         self._max_chunks_per_worker = max(1, int(max_chunks_per_worker))
         self._max_chunk_bytes = max(1, int(max_chunk_bytes))
         self._chain_reader = chain_reader
-        production = (
-            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
-            == "production"
-        )
         self._require_payload_commitment = production or bool(
             require_payload_commitment
         )
@@ -952,6 +965,13 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._v2_round_abort_seconds = max(0.0, float(abort_raw))
         else:
             self._v2_round_abort_seconds = max(0.0, float(v2_round_abort_seconds))
+        if self._exclusion_fail_closed and self._v2_round_abort_seconds <= 0:
+            # Fail-closed exclusion holds a verdict-less round until this cap;
+            # without one, a verdict that never arrives wedges it forever.
+            raise RuntimeError(
+                "production aggregator requires a positive "
+                "AGGREGATOR_ROUND_ABORT_SECONDS for fail-closed S6b exclusion"
+            )
         # One aggregator instance serves one model architecture (model_cid is
         # fixed at construction), so the accumulated global state is a single
         # record even when on-chain tasks rotate per round. Restored from the
@@ -3422,14 +3442,28 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             known, excluded = self._excluded_worker_ids_locked(task_id, epoch, workers)
             if not known:
                 # The chain has not published a verdict for every participating
-                # shard yet. Wait — but BOUNDED: an exclusion that never
-                # arrives must degrade to S6a's observe-only behaviour rather
-                # than wedge the round. Liveness beats enforcement here, and
-                # the reward-side consequence (RoundExcluded feeding P4) is
-                # on-chain and applies either way.
+                # shard yet. Wait — but BOUNDED: outside production an
+                # exclusion that never arrives degrades to S6a's observe-only
+                # behaviour rather than wedge the round. Liveness beats
+                # enforcement there, and the reward-side consequence
+                # (RoundExcluded feeding P4) is on-chain and applies either way.
                 if started is not None and (
                     time.monotonic() - started < self._exclusion_wait_seconds
                 ):
+                    return
+                if self._exclusion_fail_closed:
+                    # Production: never fold an unvetted aggregate. Keep
+                    # waiting for the verdict; past the hard abort cap the
+                    # round is abandoned exactly like a below-quorum one.
+                    if (
+                        started is not None
+                        and time.monotonic() - started
+                        >= self._v2_round_abort_seconds
+                    ):
+                        self._abandon_round_locked(key, epoch, workers)
+                        self._ops_report.increment(
+                            "rounds_abandoned_exclusion_verdict_missing"
+                        )
                     return
                 self._ops_report.increment("exclusion_verdict_missing")
                 excluded = set()
@@ -9370,7 +9404,17 @@ def _build_receipt_context_refresher(
     """Build the chain-backed refresher when the aggregator is configured
     with a chain endpoint; ``None`` (receipts stay unbound) otherwise."""
     rpc_url = os.getenv("CHAIN_RPC_URL", "").strip()
-    if not rpc_url or os.getenv("AGGREGATOR_RECEIPT_CONTEXT", "1").strip() == "0":
+    if os.getenv("AGGREGATOR_RECEIPT_CONTEXT", "1").strip() == "0":
+        if os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower() == "production":
+            # The refresher is the only writer of the S6b verdict cache;
+            # without it fail-closed exclusion abandons every round.
+            raise RuntimeError(
+                "production aggregator requires the chain-backed receipt "
+                "context refresher (AGGREGATOR_RECEIPT_CONTEXT=1) for S6b "
+                "exclusion verdicts"
+            )
+        return None
+    if not rpc_url:
         return None
     shards = [
         int(part)

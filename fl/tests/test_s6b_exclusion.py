@@ -115,3 +115,151 @@ def test_enforcement_is_off_by_default(monkeypatch):
     before folding anyway."""
     monkeypatch.delenv("AGGREGATOR_ENFORCE_EXCLUSION", raising=False)
     assert AggregatorWorkerService()._enforce_exclusion is False
+
+
+# === Production fail-closed (P0-3) ==========================================
+
+import hashlib  # noqa: E402
+import time  # noqa: E402
+
+from flchain_fl import aggregator as aggregator_module  # noqa: E402
+
+
+class _ReceiptSigner:
+    public_key = b"s" * 32
+
+    @staticmethod
+    def sign(digest):
+        return hashlib.sha256(bytes(digest)).digest() * 2
+
+
+class _ChainReader:
+    @staticmethod
+    def get_genesis_hash():
+        return hashlib.sha256(b"s6b-production-genesis").digest()
+
+
+def _production_service(monkeypatch, tmp_path, **kwargs) -> AggregatorWorkerService:
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    monkeypatch.setenv(
+        "FLCHAIN_UNMASK_RELAY_STATE_FILE", str(tmp_path / "relay" / "state.json")
+    )
+    monkeypatch.setenv(
+        "FLCHAIN_AGGREGATOR_ROUND_STATE_FILE",
+        str(tmp_path / "rounds" / "rounds.sqlite3"),
+    )
+    return AggregatorWorkerService(
+        min_steps=1,
+        secure_agg_protocol="dh",
+        state_file=str(tmp_path / "model" / "global-model.json"),
+        chain_reader=_ChainReader(),
+        receipt_signer=_ReceiptSigner(),
+        **kwargs,
+    )
+
+
+def test_production_enforces_exclusion_without_opt_in(monkeypatch, tmp_path):
+    monkeypatch.delenv("AGGREGATOR_ENFORCE_EXCLUSION", raising=False)
+    service = _production_service(monkeypatch, tmp_path)
+    assert service._enforce_exclusion is True
+    assert service._exclusion_fail_closed is True
+
+
+@pytest.mark.parametrize("value", ["0", "false", "off"])
+def test_production_refuses_to_start_with_exclusion_disabled(monkeypatch, value):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    monkeypatch.setenv("AGGREGATOR_ENFORCE_EXCLUSION", value)
+    with pytest.raises(RuntimeError, match="S6b exclusion enforcement"):
+        AggregatorWorkerService(min_steps=1, secure_agg_protocol="dh")
+
+
+def test_production_refuses_an_unbounded_exclusion_hold(monkeypatch, tmp_path):
+    """Fail-closed holds a verdict-less round until the abort cap; with no cap
+    a verdict that never arrives would wedge the round forever."""
+    monkeypatch.delenv("AGGREGATOR_ENFORCE_EXCLUSION", raising=False)
+    with pytest.raises(RuntimeError, match="AGGREGATOR_ROUND_ABORT_SECONDS"):
+        _production_service(monkeypatch, tmp_path, v2_round_abort_seconds=0)
+
+
+def test_production_refuses_to_disable_the_verdict_refresher(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    monkeypatch.setenv("AGGREGATOR_RECEIPT_CONTEXT", "0")
+    with pytest.raises(RuntimeError, match="AGGREGATOR_RECEIPT_CONTEXT=1"):
+        aggregator_module._build_receipt_context_refresher(object(), object())
+
+
+def test_local_mode_keeps_the_refresher_optional(monkeypatch):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+    monkeypatch.setenv("AGGREGATOR_RECEIPT_CONTEXT", "0")
+    assert aggregator_module._build_receipt_context_refresher(object()) is None
+
+
+class _Folded(Exception):
+    """Raised by the stubbed survivor step: the round got past exclusion."""
+
+
+def _arm_verdictless_round(service, monkeypatch, *, age_seconds: float):
+    """One fully uploaded two-worker round whose shard verdict is missing."""
+    key = (7, 1)
+    service._workers_by_epoch[1] = _workers(("w-a", ALICE, 0), ("w-b", BOB, 0))
+    service._chunks_by_round[key] = {"w-a": {}, "w-b": {}}
+    service._v2_first_chunk_at[key] = time.monotonic() - age_seconds
+    service.set_round_exclusion(7, [], shard_index=0, known=False)
+    monkeypatch.setattr(
+        service, "_prepared_round_cohorts_locked", lambda _key: {0: {"w-a", "w-b"}}
+    )
+    monkeypatch.setattr(service, "_worker_chunks_complete", lambda _chunks: True)
+
+    def folded(*_args, **_kwargs):
+        raise _Folded
+
+    monkeypatch.setattr(service, "_demote_unrecoverable_survivors_locked", folded)
+    abandoned: list = []
+    monkeypatch.setattr(
+        service,
+        "_abandon_round_locked",
+        lambda key, epoch, workers: abandoned.append((key, epoch)),
+    )
+    return key, abandoned
+
+
+def test_local_mode_folds_unexcluded_when_the_verdict_is_late(monkeypatch):
+    """Development keeps the historical liveness-first behaviour."""
+    service = _service(monkeypatch, wait="0")
+    assert service._exclusion_fail_closed is False
+    key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=1)
+    with pytest.raises(_Folded):
+        service._maybe_fix_round_seed_locked(key)
+    assert abandoned == []
+
+
+def test_production_holds_a_verdictless_round_instead_of_folding(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("AGGREGATOR_EXCLUSION_WAIT_SECONDS", "0")
+    service = _production_service(monkeypatch, tmp_path, v2_round_abort_seconds=600)
+    key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=1)
+    service._maybe_fix_round_seed_locked(key)  # no _Folded: the round waits
+    assert abandoned == []
+    assert key not in service._round_seed_by_round
+
+
+def test_production_abandons_a_verdictless_round_at_the_abort_cap(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("AGGREGATOR_EXCLUSION_WAIT_SECONDS", "0")
+    service = _production_service(monkeypatch, tmp_path, v2_round_abort_seconds=5)
+    key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=10)
+    service._maybe_fix_round_seed_locked(key)
+    assert abandoned == [(key, 1)]
+    assert key not in service._round_seed_by_round
+
+
+def test_production_folds_once_the_verdict_is_known(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGGREGATOR_EXCLUSION_WAIT_SECONDS", "0")
+    service = _production_service(monkeypatch, tmp_path, v2_round_abort_seconds=600)
+    key, abandoned = _arm_verdictless_round(service, monkeypatch, age_seconds=1)
+    service.set_round_exclusion(7, [ALICE], shard_index=0, known=True)
+    with pytest.raises(_Folded):
+        service._maybe_fix_round_seed_locked(key)
+    assert abandoned == []
