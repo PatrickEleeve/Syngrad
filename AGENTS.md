@@ -126,3 +126,33 @@ DPoS-elected validator set, with Session-driven key rotation. The protocol
 capability manifest is authoritative for audit probability, production flags,
 and supported profiles. For detailed design and residual risks, read
 `docs/CONSENSUS.md`, `docs/FLPOW_SECURITY.md`, and `docs/THREAT_MODEL.md`.
+
+## Cursor Cloud specific instructions
+
+- The Cloud Agent install creates `.venv` at the repo root with
+  `fl[dev,substrate]`, `ruff`, CPU-only `torch==2.10.0` (PyTorch CPU index,
+  not the default PyPI wheel), and `numpy==2.2.6`. Use `.venv/bin/python`.
+- Rust is pinned by `rust-toolchain.toml` (currently 1.96.1) with
+  `wasm32-unknown-unknown` and `wasm32v1-none`. `protobuf-compiler` and
+  `libssl-dev` are required for source builds.
+- Pallet tests on a small VM should set `CARGO_PROFILE_DEV_DEBUG=0`,
+  `CARGO_INCREMENTAL=0`, and `SKIP_WASM_BUILD=1`. A live node or raw chain
+  spec still needs a real runtime WASM build, so do not set
+  `SKIP_WASM_BUILD` for `cargo build -p flchain-node` or
+  `cargo build -p flchain-runtime`.
+- This tree is runtime spec 40. The published v0.4.0 node binary is an older
+  spec and is not a compatible chain for `fl/flchain_fl/chain_client.py`.
+- Day-to-day checks that do not need a live node:
+
+```bash
+.venv/bin/python scripts/check_protocol_manifest.py --check
+.venv/bin/python scripts/update_docs_from_manifest.py --check
+.venv/bin/python scripts/check_prod_spec.py chain/specs/production-genesis-patch.json
+cd fl && ../.venv/bin/python -m pytest tests/ \
+  --ignore=tests/test_e2e.py --ignore=tests/test_ipfs_client.py
+cd fl && ../.venv/bin/ruff check --select F --exclude flchain_fl/proto . ../scripts ../simulation
+```
+
+- A local aggregator does not need a chain process.
+  `FLCHAIN_DEPLOYMENT_MODE=local .venv/bin/flchain-aggregator` listens on
+  `127.0.0.1:8080`. Nothing in this environment starts it on boot.
