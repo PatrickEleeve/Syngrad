@@ -99,7 +99,8 @@ counterexamples at the auditor API. PoTT v2 (ADR 0045) additionally binds the
 submitted update to the trajectory's final state, so every campaign contract
 now holds at the auditor API. ADR 0046 also binds the start state to the
 chain-canonical global model and stops workers trusting the aggregator's
-copy. Still open: optimizer-state continuity and the real-chain admission /
+copy. PoTT v3 (ADR 0049) binds optimizer-state continuity at the auditor
+API. Still open: v3's own calibration (B4) and the real-chain admission /
 V5 envelope evidence named in `docs/research/audit_binding_followup.md`.
 
 **Status: core verification mechanism CLOSED in code (spec 24–36); fleet
@@ -160,16 +161,22 @@ honest bounds; in brief:
    bucket/IAM/KMS policy, retention/versioning and real multi-host failure/soak
    evidence are still missing. The store cannot cryptographically attribute an
    absent object to the worker. See A5.
-7. **Optimizer-state continuity is not audited (P1, decision pending).**
-   The PoTT audit chains parameters but not optimizer state, and does not pin
-   the round's starting state. For stateful optimizers (`mnist-cnn` SGD
-   momentum, `lora` AdamW) a worker can steer its update anywhere while every
-   audited step re-executes exactly. This saves no compute; it is a poisoning
-   channel that S8's `C_round` pricing does not cover. Two strict-xfail
-   contracts in `experiments/audit_campaign/test_campaign.py` pin it. Until
-   ADR 0049 is decided and implemented, only stateless-optimizer profiles
-   (`demo` / `demo-v2`) may receive a production calibration policy. The fix
-   re-pins every runtime fingerprint, so it must be sequenced before B4.
+7. **Optimizer-state continuity: PoTT v3 implemented, calibration pending
+   (P1).** ADR 0049 option (i) was chosen. PoTT v3 starts every round from
+   an empty optimizer state. The audit binds each audited step's successor
+   optimizer state and compares it with re-execution under the policy ε
+   (weighted by `lr`). The campaign's forged-momentum and injected-`o_0`
+   contracts now FAIL as required. Still open:
+   * The launch / calibration profile stays restricted to stateless
+     optimizers (`demo` / `demo-v2`) until B4 runs on the v3 auditor. Only
+     then may `mnist-cnn` (SGD momentum) receive a production policy.
+   * `lora` (AdamW) stays INCONCLUSIVE until optimizer-state quantization is
+     designed.
+   * A forger that touches a single edge is caught only when that edge's
+     preceding step is sampled (≈ m/k per round). No deterrence argument
+     prices this poisoning channel yet.
+   * The `FL_PROTOCOL_VERSION` bump that ADR 0049 requires must land before
+     B4, because it also re-pins every runtime fingerprint.
 
 ### A5. Multi-host audit-reveal DA (LAUNCH BLOCKER)
 

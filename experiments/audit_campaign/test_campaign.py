@@ -229,19 +229,14 @@ def test_security_contract_rejects_final_update_mismatch(config, trained):
     assert [finding.kind for finding in result.findings] == ["update_binding_mismatch"]
 
 
-# Open contract: optimizer-state continuity
-# (docs/research/optimizer_state_continuity.md). A leaf binds the optimizer
-# state BEFORE its step but nothing ties it to the previous step's result or
-# pins the round's starting state, and re-execution trusts the revealed
-# buffer. Neither forgery saves compute -- every step is a real
-# forward/backward on the committed batch -- but each moves the trajectory to
-# an attacker-chosen place while the audit passes, so they are a poisoning /
+# Optimizer-state continuity (ADR 0049, PoTT v3). A leaf binds the optimizer
+# state BEFORE its step; v3 additionally pins the round's starting state to
+# empty and makes the reveal open each audited step's successor state, which
+# the auditor compares with the re-executed one. Neither forgery saves compute
+# -- every step is a real forward/backward on the committed batch -- but each
+# moves the trajectory to an attacker-chosen place, so they are a poisoning /
 # steering channel, not free-riding. The controls below prove each forgery is
-# genuine; the strict xfails are the contract a fix must turn green.
-_OPTIMIZER_CONTRACT = (
-    "open: optimizer-state continuity is not bound "
-    "(docs/research/optimizer_state_continuity.md)"
-)
+# genuine; the contracts after them were strict xfails before v3.
 
 
 def _committed(config, trainer, session, recorder, round_id=500):
@@ -312,7 +307,6 @@ def test_injected_initial_momentum_really_shifts_the_trajectory(
     assert _final_drift(trained, trainer) > 10 * config["epsilon"]
 
 
-@pytest.mark.xfail(strict=True, reason=_OPTIMIZER_CONTRACT)
 @pytest.mark.parametrize("audited", [[0, 1, 2], [0, 2, 3]], ids=["adjacent", "gap"])
 def test_security_contract_rejects_forged_momentum(config, forged_momentum, audited):
     _, session, _, chain, fingerprint = forged_momentum
@@ -320,9 +314,12 @@ def test_security_contract_rejects_forged_momentum(config, forged_momentum, audi
         config, chain, f.reveal(session, chain, 500, audited), audited, fingerprint
     )
     assert result.verdict.value == "fail"
+    # Step 0 is honest; its successor state is the forged buffer of step 1.
+    assert {
+        (finding.kind, finding.step) for finding in result.findings
+    } >= {("optimizer_state_mismatch", 0)}
 
 
-@pytest.mark.xfail(strict=True, reason=_OPTIMIZER_CONTRACT)
 @pytest.mark.parametrize("audited", [[0, 1, 2], [0, 2, 3]], ids=["adjacent", "gap"])
 def test_security_contract_rejects_injected_initial_momentum(
     config, injected_o0, audited
@@ -332,6 +329,9 @@ def test_security_contract_rejects_injected_initial_momentum(
         config, chain, f.reveal(session, chain, 500, audited), audited, fingerprint
     )
     assert result.verdict.value == "fail"
+    assert ("optimizer_state_not_reset", 0) in {
+        (finding.kind, finding.step) for finding in result.findings
+    }
 
 
 def test_duplicate_missing_and_policy_mix_cannot_be_summarized(config):

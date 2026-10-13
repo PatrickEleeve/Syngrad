@@ -25,6 +25,9 @@ from flchain_fl.transcript_audit import (
     FINDING_NO_DATASET_COMMITMENT,
     FINDING_NO_REVEAL,
     FINDING_NOT_REEXECUTABLE,
+    FINDING_OPTIMIZER_NOT_RESET,
+    FINDING_OPTIMIZER_STATE_MISMATCH,
+    FINDING_OPTIMIZER_SUCCESSOR_MISMATCH,
     FINDING_SEED_MISMATCH,
     FINDING_SEED_UNBOUND,
     FINDING_START_STATE_MISMATCH,
@@ -1410,3 +1413,283 @@ def test_an_unavailable_global_model_abstains(honest_round):
     )
     assert result.verdict is AuditVerdict.INCONCLUSIVE
     assert [f.kind for f in result.findings] == [FINDING_GLOBAL_MODEL_UNAVAILABLE]
+
+
+# --- PoTT v3: optimizer-state continuity (ADR 0049) ----------------------
+
+
+class _OptimizerTamperingReexecutor:
+    """Honest re-execution whose reported optimizer state is altered."""
+
+    def __init__(self, inner, alter):
+        self._inner = inner
+        self._alter = alter
+
+    def step_candidates(self, **step):
+        return self._inner.step_candidates(**step)
+
+    def parameter_layouts(self):
+        return self._inner.parameter_layouts()
+
+    def step_candidates_with_optimizer(self, **step):
+        return [
+            (theta, self._alter(optimizer, markers), markers)
+            for theta, optimizer, markers in self._inner.step_candidates_with_optimizer(
+                **step
+            )
+        ]
+
+
+def _shift_buffers(delta):
+    def alter(state, markers):
+        return [
+            value if index in markers else value + delta
+            for index, value in enumerate(state)
+        ]
+
+    return alter
+
+
+def _audit_with(fixture, reexecutor, reveal=_UNSET):
+    return TranscriptAuditor(fixture["chain"], reexecutor=reexecutor).audit(
+        worker="",
+        task_id=TASK,
+        epoch=EPOCH,
+        shard_index=0,
+        steps=fixture["steps"],
+        reveal=fixture["reveal"] if reveal is _UNSET else reveal,
+    )
+
+
+def _non_last(fixture):
+    return [
+        entry
+        for entry in fixture["reveal"]["steps"]
+        if entry["index"] + 1 < fixture["meta"]["num_leaves"]
+    ]
+
+
+def test_v3_round_starts_empty_and_opens_successor_optimizer_state(honest_round):
+    from flchain_fl.pott import state_hash
+
+    reveal = honest_round["reveal"]
+    assert reveal["hyper_params"]["pott_version"] == 3
+    assert reveal["trajectory"][0]["optimizer_before"] == state_hash(
+        [], version=3
+    ).hex()
+    for entry in reveal["steps"]:
+        successor = entry["optimizer_after"]
+        if entry["index"] + 1 < honest_round["meta"]["num_leaves"]:
+            # SGD momentum: every step leaves a buffer behind.
+            assert successor
+            assert (
+                state_hash(successor, version=3).hex()
+                == reveal["trajectory"][entry["index"] + 1]["optimizer_before"]
+            )
+        else:
+            assert successor is None
+    assert _non_last(honest_round), "fixture must audit a step with a successor"
+
+
+def test_v3_missing_successor_opening_fails(honest_round):
+    import copy
+
+    reveal = copy.deepcopy(honest_round["reveal"])
+    victim = next(
+        entry
+        for entry in reveal["steps"]
+        if entry["index"] + 1 < honest_round["meta"]["num_leaves"]
+    )
+    victim["optimizer_after"] = None
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert (FINDING_MALFORMED, victim["index"]) in {
+        (finding.kind, finding.step) for finding in result.findings
+    }
+
+
+def test_v3_successor_opening_must_match_the_next_leaf(honest_round):
+    import copy
+
+    reveal = copy.deepcopy(honest_round["reveal"])
+    victim = next(
+        entry
+        for entry in reveal["steps"]
+        if entry["index"] + 1 < honest_round["meta"]["num_leaves"]
+    )
+    victim["optimizer_after"] = [
+        value + 0.5 for value in victim["optimizer_after"]
+    ]
+    result = _audit(honest_round, reveal=reveal)
+    assert result.verdict is AuditVerdict.FAIL
+    assert (FINDING_OPTIMIZER_SUCCESSOR_MISMATCH, victim["index"]) in {
+        (finding.kind, finding.step) for finding in result.findings
+    }
+
+
+def test_v3_optimizer_state_off_by_more_than_epsilon_over_lr_fails(honest_round):
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    inner = TorchStepReexecutor(_factory(honest_round["torch"]))
+    # lr = 0.1, so a 0.01 buffer error is 1e-3 in parameter units, far above
+    # the default ε of 8 · 2^-16 ≈ 1.2e-4.
+    result = _audit_with(
+        honest_round,
+        _OptimizerTamperingReexecutor(inner, _shift_buffers(0.01)),
+    )
+    assert result.verdict is AuditVerdict.FAIL
+    kinds = {finding.kind for finding in result.findings}
+    assert kinds == {FINDING_OPTIMIZER_STATE_MISMATCH}
+
+
+def test_v3_optimizer_state_within_tolerance_passes(honest_round):
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    inner = TorchStepReexecutor(_factory(honest_round["torch"]))
+    # 1e-4 / lr = 1e-3 buffer units is below ε / lr ≈ 1.2e-3.
+    result = _audit_with(
+        honest_round,
+        _OptimizerTamperingReexecutor(inner, _shift_buffers(1e-4)),
+    )
+    assert result.verdict is AuditVerdict.PASS, result.findings
+
+
+def test_v3_optimizer_layout_mismatch_is_the_workers_failure(honest_round):
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    inner = TorchStepReexecutor(_factory(honest_round["torch"]))
+    result = _audit_with(
+        honest_round,
+        _OptimizerTamperingReexecutor(
+            inner, lambda state, _markers: list(state) + [0.0]
+        ),
+    )
+    assert result.verdict is AuditVerdict.FAIL
+    assert {finding.kind for finding in result.findings} == {
+        FINDING_OPTIMIZER_STATE_MISMATCH
+    }
+
+
+def test_v3_optimizer_position_markers_are_compared_exactly(honest_round):
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    inner = TorchStepReexecutor(_factory(honest_round["torch"]))
+
+    def move_marker(state, markers):
+        moved = list(state)
+        moved[markers[-1]] += 1e-9
+        return moved
+
+    # Far inside ε / lr, but the layout itself differs.
+    result = _audit_with(
+        honest_round,
+        _OptimizerTamperingReexecutor(inner, move_marker),
+    )
+    assert result.verdict is AuditVerdict.FAIL
+    assert {finding.kind for finding in result.findings} == {
+        FINDING_OPTIMIZER_STATE_MISMATCH
+    }
+
+
+def test_v3_reexecutor_without_optimizer_state_abstains(honest_round):
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    class ParametersOnly:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def step_candidates(self, **step):
+            return self._inner.step_candidates(**step)
+
+        def parameter_layouts(self):
+            return self._inner.parameter_layouts()
+
+    result = _audit_with(
+        honest_round,
+        ParametersOnly(TorchStepReexecutor(_factory(honest_round["torch"]))),
+    )
+    assert result.verdict is AuditVerdict.INCONCLUSIVE
+    assert {finding.kind for finding in result.findings} == {
+        FINDING_NOT_REEXECUTABLE
+    }
+
+
+def test_v2_round_needs_no_successor_opening(tmp_path):
+    round_ = _make_round(tmp_path, pott_version=2)
+    assert all(entry["optimizer_after"] is None for entry in round_["reveal"]["steps"])
+    result = _audit(round_)
+    assert result.verdict is AuditVerdict.PASS, result.findings
+
+
+def test_v3_skeleton_must_start_from_an_empty_optimizer_state():
+    from flchain_fl.pott import merkle_root, state_hash, transcript_leaf
+    from flchain_fl.transcript_audit import _trajectory_findings
+
+    model_root = state_hash([1.0, 2.0], version=3)
+    empty = state_hash([], version=3)
+    carried = state_hash([1.0, 0.5, 0.5], version=3)
+    after = state_hash([1.5, 2.5], version=3)
+    trajectory = [
+        {
+            "state_before": model_root.hex(),
+            "optimizer_before": carried.hex(),
+            "state_after": after.hex(),
+            "grad_norm_quantized": 1,
+        }
+    ]
+    root = merkle_root([transcript_leaf(0, model_root, carried, after, 1)])
+    findings = _trajectory_findings(
+        trajectory,
+        num_leaves=1,
+        model_root=model_root,
+        transcript_root=root,
+        required=True,
+        empty_optimizer=empty,
+    )
+    assert [(f.kind, f.step) for f in findings] == [
+        (FINDING_OPTIMIZER_NOT_RESET, 0)
+    ]
+    # v2 has no such rule.
+    assert (
+        _trajectory_findings(
+            trajectory,
+            num_leaves=1,
+            model_root=model_root,
+            transcript_root=root,
+            required=True,
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("hyper", "successor", "epsilon", "unsupported"),
+    [
+        ({"optimizer": "SGD", "learning_rate": 0.1}, [1.0, 0.2], 1e-4, None),
+        ({"optimizer": "AdamW", "learning_rate": 0.1}, [1.0, 0.2], 1e-4, "AdamW"),
+        ({"optimizer": "AdamW", "learning_rate": 0.1}, [], 1e-4, None),
+        ({"optimizer": "SGD", "learning_rate": 0.0}, [1.0, 0.2], 1e-4, "positive"),
+        ({"optimizer": "SGD", "learning_rate": "x"}, [1.0, 0.2], 1e-4, "numeric"),
+    ],
+)
+def test_optimizer_weight_is_decided_for_sgd_only(hyper, successor, epsilon, unsupported):
+    from flchain_fl.transcript_audit import _optimizer_weight
+
+    weight, reason = _optimizer_weight(hyper, successor, epsilon)
+    if unsupported is None:
+        assert reason is None
+        assert weight == (hyper["learning_rate"] if successor else 0.0)
+    else:
+        assert unsupported in reason
+
+
+def test_a_v2_transcript_is_off_a_chain_pinned_v3_profile(tmp_path):
+    # Declaring v2 must not dodge the mandatory v3 optimizer openings.
+    round_ = _make_round(tmp_path, pott_version=2)
+    expected = {
+        "batch_size": round_["reveal"]["hyper_params"]["batch_size"],
+        "pott_version": 3,
+    }
+    result = _audit(round_, epsilon=_profile_policy(expected, chain_bound=True))
+    assert result.verdict is AuditVerdict.FAIL
+    assert [f.kind for f in result.findings] == [FINDING_EXECUTION_PROFILE_MISMATCH]

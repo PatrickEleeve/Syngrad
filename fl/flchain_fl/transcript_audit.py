@@ -65,7 +65,7 @@ from .pott import (
     AUDIT_REVEAL_VERSION,
     DEFAULT_SCALE_LOG2,
     MAX_AUDIT_RECORDS_PER_ROUND,
-    POTT_VERSION_CURRENT,
+    POTT_VERSIONS_SUPPORTED,
     UPDATE_BINDING_COORDS,
     derive_update_coordinates,
     verify_state_chunk_opening,
@@ -132,6 +132,19 @@ FINDING_GLOBAL_MODEL_UNAVAILABLE = "global_model_unavailable"
 #: The reveal does not open the seed's beacon (pre-ADR-0043 worker), so the
 #: seed cannot be tied to the audited epoch. Soft, like the above.
 FINDING_SEED_UNBOUND = "round_seed_unbound"
+#: A v3 round did not start from an empty optimizer state (ADR 0049).
+FINDING_OPTIMIZER_NOT_RESET = "optimizer_state_not_reset"
+#: A v3 reveal's successor optimizer state does not hash to the next leaf's
+#: committed `optimizer_before` (ADR 0049).
+FINDING_OPTIMIZER_SUCCESSOR_MISMATCH = "optimizer_successor_mismatch"
+#: The re-executed optimizer state disagrees with the committed successor
+#: state beyond tolerance, or has a different layout (ADR 0049).
+FINDING_OPTIMIZER_STATE_MISMATCH = "optimizer_state_mismatch"
+
+#: Optimizers whose state the v3 successor check is defined for. AdamW's
+#: second moment `v ≈ g²` sits below the state-hash grid, so its continuity
+#: stays undecided (soft) until it has its own quantization (ADR 0049).
+_OPTIMIZER_CONTINUITY_SUPPORTED = frozenset({"SGD"})
 
 #: Findings that describe what the verifier could not determine rather than
 #: what the worker did. Alone they yield INCONCLUSIVE, never FAIL.
@@ -447,9 +460,9 @@ class TranscriptAuditor:
             return TranscriptAuditResult(
                 False, 0, findings, 0, 0, 0.0, AuditVerdict.INCONCLUSIVE
             )
-        if isinstance(pott_version, bool) or pott_version not in (
-            1,
-            POTT_VERSION_CURRENT,
+        if (
+            isinstance(pott_version, bool)
+            or pott_version not in POTT_VERSIONS_SUPPORTED
         ):
             # Bound by `training_commitment`; an unknown format is the
             # worker's own declaration, not a verifier capability gap.
@@ -458,7 +471,9 @@ class TranscriptAuditor:
             )
             return TranscriptAuditResult(False, 0, findings)
         #: v2 declared at commitment time makes every v2 field mandatory.
-        v2 = pott_version == POTT_VERSION_CURRENT
+        v2 = pott_version >= 2
+        #: v3 adds the optimizer-state openings (ADR 0049).
+        v3 = pott_version >= 3
         if (
             scale_log2 != chain_scale_log2
             or scale_log2 != hyper_scale_log2
@@ -535,8 +550,18 @@ class TranscriptAuditor:
             model_root=model_root,
             transcript_root=transcript_root,
             required=v2,
+            empty_optimizer=(
+                state_hash([], scale_log2=scale_log2, version=pott_version)
+                if v3
+                else None
+            ),
         )
         findings.extend(trajectory_findings)
+        #: The verified skeleton, for the v3 successor check. Without one
+        #: the trajectory is already a hard finding.
+        skeleton = (
+            payload["trajectory"] if v3 and not trajectory_findings else None
+        )
 
         # --- update binding: the submitted update IS this trajectory's ----
         if v2:
@@ -725,6 +750,20 @@ class TranscriptAuditor:
                 findings.append(AuditFinding(FINDING_RECORD_PATH_INVALID, step=step))
                 continue
 
+            # --- check 1b (v3): the successor optimizer state is committed --
+            successor: list[float] | None = None
+            if skeleton is not None and step + 1 < chain_num_leaves:
+                successor, successor_finding = _successor_optimizer_state(
+                    entry.get("optimizer_after"),
+                    committed=skeleton[step + 1]["optimizer_before"],
+                    scale_log2=scale_log2,
+                    version=pott_version,
+                    step=step,
+                )
+                if successor_finding is not None:
+                    findings.append(successor_finding)
+                    continue
+
             # --- check 3: the batch is PRF(seed, i), not one it chose -----
             # MED-9: the PRF's dataset size is the CHAIN's committed n_records,
             # never the reveal's self-reported one — otherwise a worker that
@@ -739,14 +778,42 @@ class TranscriptAuditor:
             # --- check 4: re-execute one step, compare with tolerance -----
             if self._reexecutor is None:
                 continue
-            try:
-                candidates = recompute_candidates(
-                    self._reexecutor,
-                    state_before=entry["state_before"],
-                    optimizer_before=entry["optimizer_before"],
-                    batch=[opened["record"] for opened in batch],
-                    hyper_params=hyper_params,
+            #: Converts optimizer-state deviation into parameter units: a
+            #: buffer error `d` moves the next SGD step by at most `lr · d`,
+            #: so `lr · ‖o' − o‖_∞ ≤ ε` gives the worker no more freedom
+            #: than the parameter tolerance already does (ADR 0049).
+            optimizer_weight = 0.0
+            if successor is not None:
+                optimizer_weight, unsupported = _optimizer_weight(
+                    hyper_params, successor, epsilon
                 )
+                if unsupported is not None:
+                    findings.append(
+                        AuditFinding(
+                            FINDING_NOT_REEXECUTABLE, step=step, detail=unsupported
+                        )
+                    )
+                    continue
+            try:
+                if successor is None:
+                    candidates = [
+                        (parameters, None, ())
+                        for parameters in recompute_candidates(
+                            self._reexecutor,
+                            state_before=entry["state_before"],
+                            optimizer_before=entry["optimizer_before"],
+                            batch=[opened["record"] for opened in batch],
+                            hyper_params=hyper_params,
+                        )
+                    ]
+                else:
+                    candidates = recompute_candidates_with_optimizer(
+                        self._reexecutor,
+                        state_before=entry["state_before"],
+                        optimizer_before=entry["optimizer_before"],
+                        batch=[opened["record"] for opened in batch],
+                        hyper_params=hyper_params,
+                    )
             except TieOverflowError as overflow:
                 findings.append(
                     tie_overflow_finding(
@@ -766,10 +833,50 @@ class TranscriptAuditor:
                 continue
             # Every candidate is a genuine execution of this step (the primary
             # one, plus one per winner assignment of near-tied max-pool
-            # windows); an honest worker's state matches one of them.
+            # windows); an honest worker's state matches one of them. Under
+            # v3 the parameters and the optimizer state must match the SAME
+            # candidate.
+            parameter_deviation = min(
+                _max_abs_difference(theta, entry["state_after"])
+                for theta, _optimizer, _markers in candidates
+            )
+            if successor is not None:
+                candidates = [
+                    candidate
+                    for candidate in candidates
+                    if _same_layout(candidate[1], candidate[2], successor)
+                ]
+            if successor is not None and not candidates:
+                # The verifier's own execution fixes the layout, and the
+                # successor is the worker's committed state: a different
+                # shape is a forged state, never a verifier gap. A wrong
+                # parameter state is reported as such first.
+                if math.isfinite(parameter_deviation) and parameter_deviation > epsilon:
+                    findings.append(
+                        AuditFinding(
+                            FINDING_STEP_MISMATCH,
+                            step=step,
+                            detail=f"linf={parameter_deviation:.3e}>eps={epsilon:.3e}",
+                        )
+                    )
+                else:
+                    findings.append(
+                        AuditFinding(
+                            FINDING_OPTIMIZER_STATE_MISMATCH,
+                            step=step,
+                            detail="optimizer state layout differs from re-execution",
+                        )
+                    )
+                continue
             deviation = min(
-                _max_abs_difference(candidate, entry["state_after"])
-                for candidate in candidates
+                _combined_deviation(
+                    theta,
+                    entry["state_after"],
+                    optimizer,
+                    successor,
+                    optimizer_weight,
+                )
+                for theta, optimizer, _markers in candidates
             )
             if not math.isfinite(deviation):
                 # A verifier-side NaN/Inf or incompatible model length cannot
@@ -785,12 +892,20 @@ class TranscriptAuditor:
                 continue
             max_deviation = max(max_deviation, deviation)
             reexecuted += 1
-            if deviation > epsilon:
+            if parameter_deviation > epsilon:
                 findings.append(
                     AuditFinding(
                         FINDING_STEP_MISMATCH,
                         step=step,
-                        detail=f"linf={deviation:.3e}>eps={epsilon:.3e}",
+                        detail=f"linf={parameter_deviation:.3e}>eps={epsilon:.3e}",
+                    )
+                )
+            elif deviation > epsilon:
+                findings.append(
+                    AuditFinding(
+                        FINDING_OPTIMIZER_STATE_MISMATCH,
+                        step=step,
+                        detail=f"lr*linf={deviation:.3e}>eps={epsilon:.3e}",
                     )
                 )
 
@@ -1227,11 +1342,15 @@ def _trajectory_findings(
     model_root: bytes,
     transcript_root: bytes,
     required: bool = False,
+    empty_optimizer: bytes | None = None,
 ) -> list[AuditFinding]:
     """Check the v2 hash-only skeleton against the committed root.
 
     Exact hash comparisons only: every quantity here is a digest the worker
     itself committed, so there is no floating-point tolerance to extend.
+    `empty_optimizer` (v3) is the digest step 0's optimizer state must have:
+    a round that starts from a chosen momentum is steered from its first
+    step (ADR 0049).
     """
     if trajectory is None:
         if required:
@@ -1276,6 +1395,14 @@ def _trajectory_findings(
     findings: list[AuditFinding] = []
     if parsed and parsed[0][0] != model_root:
         findings.append(AuditFinding(FINDING_MODEL_ROOT_MISMATCH, step=0))
+    if parsed and empty_optimizer is not None and parsed[0][1] != empty_optimizer:
+        findings.append(
+            AuditFinding(
+                FINDING_OPTIMIZER_NOT_RESET,
+                step=0,
+                detail="step 0 optimizer state is not empty",
+            )
+        )
     for index in range(1, len(parsed)):
         if parsed[index][0] != parsed[index - 1][2]:
             findings.append(
@@ -1319,6 +1446,118 @@ def tie_overflow_finding(
             detail=f"branch-independent linf={branch_free:.3e}>eps={epsilon:.3e}",
         )
     return AuditFinding(FINDING_NOT_REEXECUTABLE, step=step, detail=str(overflow)[:120])
+
+
+def _successor_optimizer_state(
+    raw: Any, *, committed: str, scale_log2: int, version: int, step: int
+) -> tuple[list[float] | None, AuditFinding | None]:
+    """Parse the revealed `o_i` and bind it to leaf `i+1` (ADR 0049).
+
+    The successor leaf already commits `H(o_i)` as its `optimizer_before`, so
+    the opening is checked exactly. A v3 worker declared this opening when it
+    committed, so omitting it is the worker's failure, not an abstention.
+    """
+    if raw is None:
+        return None, AuditFinding(
+            FINDING_MALFORMED, step=step, detail="optimizer_after missing"
+        )
+    try:
+        if not isinstance(raw, list) or any(
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            for value in raw
+        ):
+            raise TypeError("optimizer_after must be a list of numbers")
+        values = [float(value) for value in raw]
+        digest = state_hash(values, scale_log2=scale_log2, version=version)
+        expected = bytes.fromhex(committed)
+    except (TypeError, ValueError, OverflowError) as exc:
+        return None, AuditFinding(
+            FINDING_MALFORMED, step=step, detail=f"optimizer_after: {str(exc)[:100]}"
+        )
+    if digest != expected:
+        return None, AuditFinding(
+            FINDING_OPTIMIZER_SUCCESSOR_MISMATCH,
+            step=step,
+            detail="optimizer_after does not open the next leaf's optimizer state",
+        )
+    return values, None
+
+
+def _optimizer_weight(
+    hyper_params: dict[str, Any], successor: Sequence[float], epsilon: float
+) -> tuple[float, str | None]:
+    """`lr`, or why this verifier cannot decide the optimizer state.
+
+    `epsilon` is accepted for symmetry with the caller; the layout markers
+    are compared exactly, so no ε/lr bound is needed to pin them.
+
+    Both reasons are verifier capability gaps (soft). An empty successor
+    needs no weight: it can only match an execution that also leaves no
+    state, and any other layout is a hard mismatch.
+    """
+    if not successor:
+        return 0.0, None
+    optimizer = str(hyper_params.get("optimizer", ""))
+    if optimizer not in _OPTIMIZER_CONTINUITY_SUPPORTED:
+        return 0.0, f"optimizer-state continuity is not defined for {optimizer!r}"
+    try:
+        lr = float(hyper_params["learning_rate"])
+    except (KeyError, TypeError, ValueError):
+        return 0.0, "learning_rate is not numeric"
+    if not (math.isfinite(lr) and lr > 0.0):
+        return 0.0, "learning_rate must be finite and positive"
+    return lr, None
+
+
+def _same_layout(
+    optimizer: Sequence[float],
+    markers: Sequence[int],
+    claimed: Sequence[float],
+) -> bool:
+    """Same length and bit-equal parameter-position markers."""
+    if len(optimizer) != len(claimed):
+        return False
+    return all(
+        0 <= int(index) < len(claimed)
+        and float(claimed[int(index)]) == float(optimizer[int(index)])
+        for index in markers
+    )
+
+
+def _combined_deviation(
+    theta: Sequence[float],
+    claimed_theta: Sequence[float],
+    optimizer: Sequence[float] | None,
+    claimed_optimizer: Sequence[float] | None,
+    optimizer_weight: float,
+) -> float:
+    """`max(‖θ' − θ‖_∞, lr · ‖o' − o‖_∞)` for one candidate execution."""
+    deviation = _max_abs_difference(theta, claimed_theta)
+    if claimed_optimizer is None or optimizer is None:
+        return deviation
+    if not claimed_optimizer:
+        return deviation
+    return max(
+        deviation,
+        optimizer_weight * _max_abs_difference(optimizer, claimed_optimizer),
+    )
+
+
+def recompute_candidates_with_optimizer(reexecutor: Any, **step: Any) -> list[Any]:
+    """Every honest `(θ_i, o_i)` of one step (ADR 0049).
+
+    A backend that cannot report the optimizer state cannot decide a v3
+    step; the caller turns this error into an abstention.
+    """
+    enumerate_candidates = getattr(reexecutor, "step_candidates_with_optimizer", None)
+    if not callable(enumerate_candidates):
+        raise NotImplementedError("re-executor cannot report the optimizer state")
+    candidates = []
+    for candidate in enumerate_candidates(**step):
+        theta, optimizer, *rest = candidate
+        markers = tuple(rest[0]) if rest else ()
+        candidates.append((list(theta), list(optimizer), markers))
+    return candidates
 
 
 def recompute_candidates(reexecutor: Any, **step: Any) -> list[Any]:

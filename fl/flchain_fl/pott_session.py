@@ -286,7 +286,8 @@ class PottSession:
             "dtype": _dtype(trainer.model),
             "scale_log2": self._config.scale_log2,
             # Bound through `hyper_hash`: selects the v2 coordinate-openable
-            # state commitment (ADR 0045).
+            # state commitment (ADR 0045) and makes the v3 optimizer-state
+            # openings mandatory (ADR 0049).
             "pott_version": POTT_VERSION_CURRENT,
         }
         hyper = hyper_hash(**hyper_params)
@@ -309,6 +310,14 @@ class PottSession:
         )
         # Mutate the trainer LAST, after everything that can raise. A partial
         # swap would leave the loader on a seed the recorder never saw.
+        #
+        # ADR 0049: every round starts from an empty optimizer state. The
+        # auditor cannot rebuild a state carried over from earlier rounds, so
+        # a v3 transcript must show `optimizer_before == H([])` at step 0;
+        # momentum warms up again within each round.
+        optimizer_state = getattr(trainer.optimizer, "state", None)
+        if optimizer_state is not None:
+            optimizer_state.clear()
         trainer.data_loader = PrfIndexLoader(
             dataset, seed=seed, batch_size=batch_size, max_steps=None
         )
@@ -512,6 +521,7 @@ class PottSession:
         # hashes cannot rebuild its own leaves is unanswerable, and must not
         # half-publish batch records on the way to finding that out.
         trajectory = trajectory_skeleton(transcript)
+        version = int(transcript.hyper_params.get("pott_version", 1))
 
         revealed: list[dict[str, Any]] = []
         for step in steps:
@@ -524,11 +534,22 @@ class PottSession:
             indices = derive_batch_indices(
                 transcript.seed, step, batch_size, len(self._records)
             )
+            # ADR 0049: the optimizer state this step produced is committed
+            # as the NEXT leaf's `optimizer_before`. Opening its preimage
+            # lets the auditor compare it with the re-executed state. The
+            # last step has no successor leaf, so nothing is opened for it.
+            optimizer_after = None
+            if version >= 3 and step + 1 < len(transcript.leaves):
+                successor = states.get(step + 1)
+                if successor is None:
+                    raise LookupError(f"step {step + 1} state was not retained")
+                optimizer_after = successor["optimizer_before"]
             revealed.append(
                 {
                     "index": step,
                     "state_before": material["state_before"],
                     "optimizer_before": material["optimizer_before"],
+                    "optimizer_after": optimizer_after,
                     "state_after": material["state_after"],
                     "grad_norm_quantized": transcript.steps[step][
                         "grad_norm_quantized"

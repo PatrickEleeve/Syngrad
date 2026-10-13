@@ -68,6 +68,7 @@ __all__ = [
     "TrainingTranscript",
     "AUDIT_REVEAL_VERSION",
     "POTT_VERSION_CURRENT",
+    "POTT_VERSIONS_SUPPORTED",
     "STATE_CHUNK",
     "UPDATE_BINDING_COORDS",
     "derive_update_coordinates",
@@ -82,7 +83,15 @@ POTT_VERSION = 1
 #: `training_commitment` and an auditor knows which state hash to recompute.
 #: Version 2 makes parameter states coordinate-openable (chunked Merkle), which
 #: is what lets an audit bind the final state to the submitted update.
-POTT_VERSION_CURRENT = 2
+#: Version 3 (ADR 0049) keeps the v2 leaf, state hash and root unchanged. It
+#: makes two optimizer-state openings mandatory: every round starts from an
+#: empty optimizer state, and each audited step's reveal carries the preimage
+#: of the next leaf's `optimizer_before`, which the auditor compares with the
+#: re-executed optimizer state.
+POTT_VERSION_CURRENT = 3
+#: Every format an auditor still accepts. v1 and v2 remain auditable, with
+#: their own (weaker) rules, wherever no chain-bound profile pins v3.
+POTT_VERSIONS_SUPPORTED = (1, 2, 3)
 #: Coordinates per leaf of a v2 state commitment. Opening one coordinate
 #: discloses its STATE_CHUNK-coordinate chunk to the audit committee.
 STATE_CHUNK = 16
@@ -300,12 +309,13 @@ def state_hash(
 
     v1 hashes the whole encoded vector at once. v2 (ADR 0045) hashes it as a
     Merkle tree of `STATE_CHUNK`-coordinate chunks, bound to the vector
-    length, so one coordinate can be opened against the same digest.
+    length, so one coordinate can be opened against the same digest. v3
+    (ADR 0049) changes only what a reveal must open, so it hashes like v2.
     """
     quantized = quantize_vector(list(values), scale=1 << int(scale_log2))
     if int(version) == 1:
         return _h(_STATE_DOMAIN, encode_int_vector(quantized))
-    if int(version) != 2:
+    if int(version) not in (2, 3):
         raise ValueError(f"unsupported PoTT version {version}")
     return _state_v2_digest(len(quantized), merkle_root(_state_chunk_leaves(quantized)))
 

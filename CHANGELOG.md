@@ -33,7 +33,25 @@ Version tags use the `vX.Y.Z` format.
   matching model-version root. Missing/extra tensors, schema mismatches,
   unsupported dtypes, NaN/Inf, malformed counts, stale roots, and non-finite
   evaluation values reject the complete client result.
-
+- **PoTT v3 binds optimizer-state continuity (ADR 0049).** Before this, a
+  worker using a stateful optimizer (`mnist-cnn` SGD momentum) could steer
+  its submitted update anywhere while every audited step re-executed
+  exactly. It did this by choosing the momentum buffer before each step, or
+  the round's starting buffer. Workers now clear the optimizer state at the
+  start of every PoTT round, and each audited step's reveal opens the
+  successor optimizer state that the next leaf already commits. The auditor
+  FAILs a round whose step 0 optimizer state is not empty
+  (`optimizer_state_not_reset`), whose successor opening is missing or does
+  not hash to the next leaf (`malformed_reveal`,
+  `optimizer_successor_mismatch`), or whose re-executed optimizer state is
+  off by more than `ε / lr` or has another layout (`optimizer_state_mismatch`).
+  AdamW continuity stays INCONCLUSIVE. Leaf format, roots, SCALE and runtime
+  spec are unchanged. The calibration bundle moves to schema 3, which records
+  the successor state and measures the combined deviation. The two
+  strict-xfail optimizer contracts in `experiments/audit_campaign` now pass.
+  `pott.py`, `pott_session.py`, `step_reexec.py` and `transcript_audit.py`
+  are fingerprinted runtime sources, so every ε calibration must be
+  regenerated on this auditor.
 - **Breaking (production aggregators): S6b exclusion is now fail-closed in
   `FLCHAIN_DEPLOYMENT_MODE=production`.** Enforcement no longer depends on
   `AGGREGATOR_ENFORCE_EXCLUSION`: production always enforces it, and setting

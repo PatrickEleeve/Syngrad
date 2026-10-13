@@ -192,6 +192,25 @@ should regenerate rather than copying those values into another manifest.
   count; `{"has_update": False}` for a norm-only V1 commitment, which has
   nothing to bind); new `TorchStepReexecutor.parameter_layouts()`. PoTT now
   refuses non-dense (`FLCHAIN_COMPRESSION`) updates.
+- **PoTT v3 transcript format** (ADR 0049; versioned in-band, runtime spec
+  unchanged). Worker hyper preimages carry `"pott_version": 3`. State hashes,
+  leaves, `transcript_root` and `training_commitment` are computed exactly as
+  for v2. `PottSession.begin_round` clears the optimizer state, so a v3
+  round's step-0 `optimizer_before` is `state_hash([])`. Every reveal step
+  gains `optimizer_after`: the successor optimizer state (the preimage of
+  leaf `i+1`'s `optimizer_before`) for `i < k−1`, `null` for the last step.
+  For v3 a missing successor opening is FAIL. New
+  `TorchStepReexecutor.step_candidates_with_optimizer()` and
+  `transcript_audit.recompute_candidates_with_optimizer()`. New finding kinds
+  `optimizer_state_not_reset`, `optimizer_successor_mismatch` and
+  `optimizer_state_mismatch` (all FAIL). Verifiers built from this source
+  pin `pott_version: 3`, so v1/v2 transcripts under a chain-bound profile are
+  `execution_profile_mismatch`. Calibration bundles move to schema 3
+  (`optimizer_after` per step); schema-2 bundles are rejected. The signed
+  reveal now carries a mandatory field, which AGENTS.md invariant 9 says
+  needs an `FL_PROTOCOL_VERSION` bump (6 → 7). That bump is not in this
+  change. Rollout: drain admission, deploy workers and verifiers together,
+  then publish v3-calibrated policies (ADR 0049 Compatibility).
 - **Verified global model** (ADR 0046; no runtime or protocol bump). New
   client read `get_finalized_epoch_rounds(task, epoch)` →
   `Aggregation.FinalizedEpochRounds` at the finalized head (`None` = never

@@ -1,8 +1,9 @@
 # 优化器状态连续性：设计说明
 
-状态：设计草案，未实现。基线 `c9d132b`（spec 40 / `FL_PROTOCOL_VERSION` 6 /
-PoTT v2）。承接 `audit_binding_followup.md` 中仍未关闭的“优化器状态连续性”一项。
-两个反例已写成严格 xfail 合约（见 §6），在当前代码上审计结论均为 PASS。
+状态：已决定并实现。运营方于 2026-10-13 选择 ADR 0049 的选项 (i)，§3 的方案
+以 PoTT v3 实现（实现细节见 ADR 0049 的 Implementation 一节）。§6 的两个合约
+已从严格 xfail 变为普通回归测试。下文保留为设计分析，基线 `c9d132b`（spec 40 /
+`FL_PROTOCOL_VERSION` 6 / PoTT v2）。
 
 ## 1. 问题
 
