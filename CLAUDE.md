@@ -118,7 +118,7 @@ flchain/
 │   │   ├── __init__.py
 │   │   ├── worker.py                  # Worker daemon: train loop, gradient commit
 │   │   ├── aggregator.py             # Secure aggregation server
-│   │   ├── strategy.py               # Custom Flower Strategy (FedAvgChain)
+│   │   ├── strategy.py               # Strict Flower 1.27 simulation adapter
 │   │   ├── dp.py                      # Differential privacy wrapper (Opacus)
 │   │   ├── secure_agg.py             # Bonawitz et al. pairwise masking protocol (semi-honest)
 │   │   ├── vss_prover.py             # VSS commitment + NIZK proof generation (wraps Rust via PyO3)
@@ -1083,55 +1083,46 @@ def create_shard_assignments(
 # fl/flchain_fl/strategy.py
 
 """
-FedAvgChain: experimental Flower integration with:
-- A worker-reported-loss permutation heuristic (not the on-chain payout formula
-  and not a model-update Shapley contribution)
-- An on-chain commitment-admission lookup before accepting a result. That lookup
-  does not by itself prove that the delivered model update matches the committed
-  payload.
-- Semi-honest secure aggregation (an explicit trust-model tradeoff)
-- IPFS checkpoint upload after aggregation
+FedAvgChain is a deprecated Flower 1.27 compatibility facade for simulations.
+It is not an alternate production aggregation or chain-verification path.
 """
 
+from flwr.common import ndarrays_to_parameters, parameters_to_ndarrays
 from flwr.server.strategy import FedAvg
 
 class FedAvgChain(FedAvg):
-    def __init__(self, chain_client, dp_config, **kwargs):
-        super().__init__(**kwargs)
-        self.chain_client = chain_client
-        self.dp_config = dp_config
+    def __init__(self, *, initial_parameters, parameter_names,
+                 model_version_root, deployment_mode="local", **kwargs):
+        # Production is rejected. A normal FitRes lacks the salts/openings
+        # needed to reproduce the protocol-6 V2 update_root.
+        ...
 
     def aggregate_fit(self, server_round, results, failures):
-        # 1. Filter by an admitted on-chain commitment. Production use would
-        #    also need to bind the delivered payload to that commitment.
-        verified = []
+        # Read only fit_res.parameters. Validate every tensor position against
+        # the server-owned count/name/shape/dtype/vector-length schema and
+        # require the current model/schema roots echoed in scalar metrics.
+        accepted = []
         for client_proxy, fit_res in results:
-            worker_id = client_proxy.cid
-            if self.chain_client.is_commitment_verified(worker_id, server_round):
-                verified.append((client_proxy, fit_res))
-            else:
-                log.warning(f"Worker {worker_id} commitment not verified, excluding")
+            arrays = parameters_to_ndarrays(fit_res.parameters)
+            accepted.append(strict_validate(arrays))
 
-        # 2. Compute the simulation-only worker-loss heuristic
-        weights = self.compute_shapley_weights(verified)
-
-        # 3. Weighted aggregation
-        aggregated = self.weighted_average(verified, weights)
-
-        # 4. Upload new checkpoint to IPFS
-        new_cid = self.upload_checkpoint(aggregated)
-        self.chain_client.record_checkpoint(server_round, new_cid)
-
-        return aggregated, {}
-
-    def compute_shapley_weights(self, results) -> list[float]:
-        """
-        Permutation heuristic over worker-reported training loss.
-        This is not coalition-model validation and is not security evidence.
-        """
-        # Monte Carlo approximation with 100 permutations
-        ...
+        # Uniform by default, or an explicit server-owned client weight map.
+        # Worker loss and num_examples do not control model weights.
+        aggregated = strict_weighted_average(accepted, server_weights)
+        return ndarrays_to_parameters(aggregated), metrics
 ```
+
+The constructor requires `initial_parameters`, ordered `parameter_names`, and
+a matching `model_version_root`; these freeze one positional model schema.
+Clients receive the current model/schema roots in fit config and must echo them
+in `FitRes.metrics` to prevent accidental stale-round mixing. Those roots are
+simulation consistency guards, not the salted V2 chain commitment. The adapter
+rejects legacy `chain_client`, task/epoch/shard/account mapping, `verified`,
+`update_root`, `commitment_ref`, and metric-carried `model_update` interfaces.
+Install the exact supported line with `flchain-fl[flower]` (`flwr>=1.27,<1.28`).
+Without that optional extra the module remains importable, while construction
+fails with an explicit installation error. Production always uses
+`AggregatorGrpcServer`.
 
 ---
 
@@ -1182,7 +1173,7 @@ malformed verifier input into worker guilt.
 | VSS / commitments | Integer Commitments over QR_N (RSA group) + num-bigint | Rust |
 | NIZK proofs | Σ-protocols (Fiat-Shamir): Boudot range proof + shifted-base mod proof | Rust |
 | Gradient quantization | Fixed-point integer encoding (32-bit) | Python + Rust |
-| FL framework | Native worker/aggregator path; Flower adapter is not yet production-supported | Python |
+| FL framework | Native worker/aggregator path; Flower 1.27 adapter is simulation-only and production-disabled | Python |
 | Training | PyTorch + DeepSpeed ZeRO-3 + Megatron-LM | Python |
 | Differential privacy | Optional Opacus DP-SGD; scalar-policy attestation by default | Python |
 | Secure aggregation | Bonawitz protocol (semi-honest confidentiality model) | Python + Rust |

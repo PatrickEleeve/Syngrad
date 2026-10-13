@@ -22,6 +22,18 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- The Python package (still 0.4.0) removes the Flower adapter's pseudo-verification gate. A
+  normal `FitRes` cannot reproduce the salted V2 update Merkle root, so
+  `FedAvgChain` now rejects production mode, all legacy chain lookup arguments,
+  and worker metrics named `model_update`, `verified`, `update_root`, or
+  `commitment_ref`. Security- and reward-bearing rounds must use the
+  authenticated gRPC aggregator.
+- The simulation adapter freezes a server-owned positional parameter schema
+  from `initial_parameters`, ordered names, shape, dtype, vector length, and a
+  matching model-version root. Missing/extra tensors, schema mismatches,
+  unsupported dtypes, NaN/Inf, malformed counts, stale roots, and non-finite
+  evaluation values reject the complete client result.
+
 - **Breaking (production aggregators): S6b exclusion is now fail-closed in
   `FLCHAIN_DEPLOYMENT_MODE=production`.** Enforcement no longer depends on
   `AGGREGATOR_ENFORCE_EXCLUSION`: production always enforces it, and setting
@@ -147,6 +159,12 @@ Version tags use the `vX.Y.Z` format.
 
 ### Changed
 
+- The `flchain-fl` Flower extra now supports Flower `>=1.27,<1.28` only.
+  The deprecated `FedAvgChain` name remains a concrete `FedAvg` subclass for
+  simulations, reads `FitRes.parameters`, and returns Flower `Parameters`.
+  Fit aggregation is uniform by default or uses an explicit server-owned
+  client-weight map; worker-reported loss and sample counts never choose model
+  weights. A dependency-complete Flower 1.27 CI job enforces this API contract.
 - The honest worker telemetry is defined precisely as the DP-noised,
   fixed-point arithmetic mean of per-optimizer-step post-clipping gradient L2
   norms; it is not sample-weighted and is not proof of full-round training.

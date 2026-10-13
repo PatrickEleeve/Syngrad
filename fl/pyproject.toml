@@ -21,7 +21,7 @@ flchain-ops-health = "flchain_fl.storage_health:main"
 
 [project.optional-dependencies]
 torch = ["torch==2.10.0"]
-flower = ["flwr>=1.0"]
+flower = ["flwr>=1.27,<1.28"]
 substrate = ["substrate-interface>=1.0"]
 ipfs = ["ipfshttpclient>=0.8.0a2,<0.9"]
 privacy = ["opacus>=1.5,<1.6"]
@@ -40,7 +40,7 @@ all = [
     "boto3>=1.35.99",
     "cffi>=1.15",
     "cryptography>=40.0",
-    "flwr>=1.0",
+    "flwr>=1.27,<1.28",
     "grpcio-tools>=1.78",
     "hypothesis>=6.0",
     "ipfshttpclient>=0.8.0a2,<0.9",
