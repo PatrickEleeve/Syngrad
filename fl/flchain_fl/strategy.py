@@ -57,6 +57,8 @@ _FIT_SCHEMA_ROOT_KEY = "flchain_parameter_schema_root"
 _RESERVED_CONFIG_KEYS = frozenset(
     {_FIT_MODEL_ROOT_KEY, _FIT_SCHEMA_ROOT_KEY, "flchain_simulation_only"}
 )
+_SINT64_MIN = -(2**63)
+_SINT64_MAX = 2**63 - 1
 _RESERVED_AGGREGATE_METRICS = frozenset(
     {"num_received", "num_accepted", "num_rejected", "num_failures"}
 )
@@ -180,6 +182,14 @@ def _validate_scalar_metrics(metrics: Any, *, context: str) -> dict[str, Any]:
             )
         if isinstance(value, bool):
             validated[raw_key] = value
+        elif isinstance(value, Integral):
+            # Flower serialises int scalars as protobuf sint64.
+            integer = int(value)
+            if not _SINT64_MIN <= integer <= _SINT64_MAX:
+                raise FlowerContractError(
+                    f"{context} metric {raw_key!r} is outside the sint64 range"
+                )
+            validated[raw_key] = integer
         elif isinstance(value, Real):
             try:
                 numeric = float(value)
@@ -191,7 +201,7 @@ def _validate_scalar_metrics(metrics: Any, *, context: str) -> dict[str, Any]:
                 raise FlowerContractError(
                     f"{context} metric {raw_key!r} must be finite"
                 )
-            validated[raw_key] = value
+            validated[raw_key] = numeric
         elif isinstance(value, (bytes, str)):
             validated[raw_key] = value
         else:

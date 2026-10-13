@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from fractions import Fraction
 from types import SimpleNamespace
 
 import numpy as np
@@ -129,6 +130,28 @@ def test_fit_config_publishes_server_owned_roots(tmp_path):
         "flchain_model_version_root": strategy.model_version_root,
         "flchain_parameter_schema_root": strategy.parameter_schema_root,
     }
+
+
+def test_fit_config_normalises_numbers_to_flower_scalars(tmp_path):
+    strategy = _strategy(
+        tmp_path,
+        on_fit_config_fn=lambda _round: {
+            "lr": Fraction(1, 4),
+            "epochs": np.int64(2),
+            "momentum": np.float32(0.5),
+        },
+    )
+    config = strategy.on_fit_config_fn(1)
+
+    assert type(config["lr"]) is float and config["lr"] == 0.25
+    assert type(config["epochs"]) is int and config["epochs"] == 2
+    assert type(config["momentum"]) is float and config["momentum"] == 0.5
+
+
+def test_fit_config_rejects_integer_outside_sint64(tmp_path):
+    strategy = _strategy(tmp_path, on_fit_config_fn=lambda _round: {"big": 2**63})
+    with pytest.raises(FlowerContractError, match="sint64"):
+        strategy.on_fit_config_fn(1)
 
 
 def test_evaluate_config_validates_callback_and_publishes_roots(tmp_path):
