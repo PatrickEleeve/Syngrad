@@ -1,6 +1,6 @@
 # 优化器状态连续性：设计说明
 
-状态：设计草案，未实现。基线 `c9d132b`（spec 39 / `FL_PROTOCOL_VERSION` 6 /
+状态：设计草案，未实现。基线 `c9d132b`（spec 40 / `FL_PROTOCOL_VERSION` 6 /
 PoTT v2）。承接 `audit_binding_followup.md` 中仍未关闭的“优化器状态连续性”一项。
 两个反例已写成严格 xfail 合约（见 §6），在当前代码上审计结论均为 PASS。
 

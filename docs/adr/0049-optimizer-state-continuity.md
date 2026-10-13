@@ -3,8 +3,9 @@
 ## Status
 
 **Proposed. Awaiting a decision by the operator.** Nothing in this ADR is
-implemented. It changes no runtime, SCALE, gRPC or `FL_PROTOCOL_VERSION`
-surface. Every option below touches fingerprinted runtime sources
+implemented, so as written it changes no runtime, SCALE, gRPC or
+`FL_PROTOCOL_VERSION` surface; implementing option C would bump
+`FL_PROTOCOL_VERSION` (see Compatibility). Every option below touches fingerprinted runtime sources
 (`transcript_audit.py`, `pott_session.py`, `worker.py`, `model_zoo.py`), so
 every option re-pins all runtime fingerprints. The decision therefore has to
 be sequenced against the B4 fleet calibration campaign. Background analysis:
@@ -56,7 +57,7 @@ worker's update.
 | `lora` / AdamW | Uncalibratable | Still open | Stays INCONCLUSIVE until optimizer-state quantization is designed |
 | `demo` / `demo-v2` | Unchanged dynamics | Unchanged dynamics | Unchanged dynamics |
 | Leaf / root / golden vectors | Unchanged | Unchanged | **Unchanged.** `o_i` is already committed as leaf `i+1`'s `optimizer_before`; only the reveal and check 4 grow |
-| Versioning | Policy re-pin | Policy re-pin + worker change | In-band `pott_version = 3` in the hyper preimage, so that the successor preimage is mandatory; the chain is untouched |
+| Versioning | Policy re-pin | Policy re-pin + worker change | In-band `pott_version = 3` in the hyper preimage, so that the successor preimage is mandatory, **plus an `FL_PROTOCOL_VERSION` bump** (the signed reveal grows a mandatory field: AGENTS.md invariant 9); runtime storage and `spec_version` are untouched |
 | Effort | Small | Small | Medium: reveal field, re-executor returns `(θ, o)` candidates including ADR 0048 tie branches, cross-host `ε_opt` calibration |
 
 Putting `H(o_i)` into leaf `i` (a v3 leaf format) was considered and
@@ -95,8 +96,14 @@ statistic already bounds per-round influence, not a patient campaign).
 
 ## Compatibility
 
-* **On chain:** none. `spec_version`, `FL_PROTOCOL_VERSION` and every SCALE
-  layout are unchanged.
+* **On chain:** none. `spec_version` and every SCALE layout are unchanged.
+* **Wire format:** A1 and A2 leave it unchanged. C makes the successor
+  optimizer-state preimage a mandatory part of the signed audit reveal, which
+  is a wire-format change even though leaves, roots and SCALE layouts stay
+  the same. Under AGENTS.md invariant 9 it therefore requires an
+  `FL_PROTOCOL_VERSION` bump (6 → 7) and a `docs/COMPAT.md` entry; the
+  in-band `pott_version = 3` alone would give incompatible reveals the same
+  public protocol version.
 * **In-flight rounds:** a new auditor fingerprint-mismatches old policies, and
   under ADR 0044 it abstains (INCONCLUSIVE, no slash). Rounds admitted under
   an old policy are therefore effectively unaudited until the new policy is
