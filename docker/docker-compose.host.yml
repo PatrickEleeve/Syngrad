@@ -95,7 +95,9 @@ services:
     read_only: true
     environment:
       AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
-      AGGREGATOR_PORT: ${FLCHAIN_AGGREGATOR_PORT:-8080}
+      # Fixed container port (healthcheck and aggregator:8080 clients rely on
+      # it); FLCHAIN_AGGREGATOR_PORT chooses only the host-published port.
+      AGGREGATOR_PORT: "8080"
       # Do not use :? here: Compose interpolates disabled profile services.
       # The generated devnet env and the production preflight/role overlay
       # require this value whenever the aggregator role is actually enabled.

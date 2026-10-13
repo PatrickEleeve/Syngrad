@@ -169,13 +169,16 @@ services:
       - "--rpc-cors=${FLCHAIN_RPC_CORS:-all}"
       - "--rpc-methods"
       - "${FLCHAIN_RPC_METHODS:-Safe}"
+      # Container-side ports are fixed: in-network clients (ws://node:9944,
+      # the healthcheck, /dns/node/tcp/30333 bootnodes) assume them. The
+      # FLCHAIN_*_PORT variables choose only the host-published port below.
       - "--rpc-port"
-      - "${FLCHAIN_RPC_PORT:-9944}"
+      - "9944"
       - "--prometheus-external"
       - "--prometheus-port"
-      - "${FLCHAIN_NODE_PROMETHEUS_PORT:-9615}"
+      - "9615"
       - "--port"
-      - "${FLCHAIN_P2P_PORT:-30333}"
+      - "30333"
       - "--base-path"
       - "/data"
     environment:
@@ -317,7 +320,9 @@ services:
     environment:
       <<: *storage-env
       AGGREGATOR_HOST: ${FLCHAIN_AGGREGATOR_HOST:-0.0.0.0}
-      AGGREGATOR_PORT: ${FLCHAIN_AGGREGATOR_PORT:-8080}
+      # Fixed container port (healthcheck and aggregator:8080 clients rely on
+      # it); FLCHAIN_AGGREGATOR_PORT chooses only the host-published port.
+      AGGREGATOR_PORT: "8080"
       FLCHAIN_ALLOW_INSECURE_GRPC: ${FLCHAIN_ALLOW_INSECURE_GRPC:-0}
       # M4 signed receipts: the aggregator signs chunk/opening receipts with
       # its bonded key when CHAIN_SIGNER_URI is set (empty = no receipts).
@@ -329,7 +334,9 @@ services:
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
       AGGREGATOR_SHARDS: ${AGGREGATOR_SHARDS:-0}
       AGGREGATOR_RECEIPT_CONTEXT: ${AGGREGATOR_RECEIPT_CONTEXT:-1}
-      # S6b enforced exclusion. OFF by default: it needs the chain-backed
+      # S6b enforced exclusion. OFF by default for development (production
+      # forces it on and fail-closed; see docker-compose.aggregator-production.yml
+      # and docs/DEPLOYMENT.md §3): it needs the chain-backed
       # refresher above (CHAIN_RPC_URL + AGGREGATOR_RECEIPT_CONTEXT=1) to
       # publish S6a verdicts, and without them every round reads as "verdict
       # missing" and simply waits the timeout before folding anyway.

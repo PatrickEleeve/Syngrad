@@ -642,6 +642,12 @@ _M8_COUNTER_FIELDS: tuple[tuple[str, str], ...] = (
         "flchain_exclusion_verdict_missing_total",
         "exclusion_verdict_missing",
     ),
+    # Production is fail-closed: a missing verdict abandons the round instead
+    # of folding it, so this is the production-mode alert for the same fault.
+    (
+        "flchain_rounds_abandoned_exclusion_verdict_missing_total",
+        "rounds_abandoned_exclusion_verdict_missing",
+    ),
     ("flchain_reward_accounting_total", "reward_accounting_total"),
     ("flchain_slash_accounting_total", "slash_accounting_total"),
 )

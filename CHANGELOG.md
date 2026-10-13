@@ -12,11 +12,42 @@ Version tags use the `vX.Y.Z` format.
   controlled skip/splice/fault fixtures, private reveal replay, and public
   evidence-integrity checks. The initial 20-round honest pilot and 16-case
   counterexample smoke are L0 evidence only. The baseline auditor accepts
-  locally valid spliced trajectories even with their adjacent steps selected;
-  seven explicit expected-failure contracts remain open, not fixed by this
-  research addition. See `reports/audit_campaign_v1/README.md`.
+  locally valid spliced trajectories even with their adjacent steps selected.
+  The seven expected-failure contracts it recorded are now all fixed and run
+  as ordinary regression tests: the splice and error-label contracts by
+  ADR 0042, epoch-bound seeds by ADR 0043 and update-root binding by ADR 0045
+  (`experiments/audit_campaign/test_campaign.py` has no remaining `xfail`).
+  The L0 numbers still describe only the locked `aeb4faa` baseline. See
+  `reports/audit_campaign_v1/README.md`.
 
 ### Security
+
+- **Breaking (production aggregators): S6b exclusion is now fail-closed in
+  `FLCHAIN_DEPLOYMENT_MODE=production`.** Enforcement no longer depends on
+  `AGGREGATOR_ENFORCE_EXCLUSION`: production always enforces it, and setting
+  that variable to anything other than `1` is a startup error, as are
+  `AGGREGATOR_RECEIPT_CONTEXT=0` (the refresher is the only writer of the
+  verdict cache) and a non-positive `AGGREGATOR_ROUND_ABORT_SECONDS`. A round
+  whose chain verdict misses `AGGREGATOR_EXCLUSION_WAIT_SECONDS` is no longer
+  folded unexcluded; it keeps waiting and is abandoned at the hard abort cap
+  (new counter `rounds_abandoned_exclusion_verdict_missing`, exported as
+  `flchain_rounds_abandoned_exclusion_verdict_missing_total`). The production
+  aggregator overlay pins both flags to `1`, and
+  `scripts/validate_deployment_env.py` rejects production aggregator envs
+  that disable them. Local/devnet behaviour is unchanged: opt-in, and a late
+  verdict still degrades to observe-only.
+
+  The verdict cache is bound to the round attempt it was read for: switching
+  receipt context drops it, and a verdict read for a different attempt is
+  stored as unknown. The refresher reads `RoundExcluded` at the same
+  finalized head as the round/attempt authority (production stays unknown
+  when no finalized head is available), and the hard abort cap is checked
+  before the soft verdict wait, so a wait longer than the cap cannot outlive
+  it. Non-finite abort caps (`inf`, `nan`) are rejected by the aggregator and
+  by the deployment validator. A cohort S6a could not score (`RoundExcluded`
+  absent: fewer than `MinRobustCohort` = 5 workers, while `MinWorkersPerShard`
+  is 3) is still folded, but now counted as `rounds_folded_unscored_cohort`
+  and logged as `exclusion_cohort_unscored`, so the coverage gap is visible.
 
 - Step replay enumerates near-tied max-pool winners (ADR 0048). A window
   whose top two inputs are a few float32 ulps apart can pick a different
@@ -135,6 +166,13 @@ Version tags use the `vX.Y.Z` format.
   remains available only when selected explicitly.
 
 ## [v0.4.0] - 2026-08-31
+
+> **Not published.** This section was prepared for v0.4.0, but no `v0.4.0`
+> tag, GitHub Release or GHCR image exists yet; the latest published release
+> is `v0.3.0`. Until v0.4.0 is cut, the defaults that point at it (setup
+> scripts, Compose image tags) cannot be used, and the source build in
+> `docs/DEPLOYMENT.md` is the deployment path. The heading format is kept
+> because `release.yml` matches it when the tag is eventually pushed.
 
 ### Distribution
 

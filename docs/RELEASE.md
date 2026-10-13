@@ -200,6 +200,11 @@ permission (or via the GitHub UI). Do not attempt to bypass the denial.
 - `v0.3.0` — 2026-07-05: current historical GitHub Release. It predates runtime
   spec 38 / FL protocol 6 and must not be used as a fallback by current setup
   scripts.
-- `v0.4.0` — prepared by this distribution workflow for runtime spec 38 / FL
-  protocol 6. It is not a usable public release until the tag workflow succeeds
-  and the Release/GHCR visibility gate is completed.
+- `v0.4.0` — **not published** (as of 2026-10-07: no tag, GitHub Release or
+  GHCR image). Prepared for runtime spec 38 / FL protocol 6; `main` has since
+  moved to spec 40, so the version to cut next is undecided. The checkout's
+  defaults still name `v0.4.0`, so prebuilt setup fails fast and the
+  documented deployment path is the source build (`docs/DEPLOYMENT.md`,
+  "Building from source"). Known blockers to any release: the repository is
+  private (the workflow requires public), the release testnet variables are
+  unset, and the GHCR packages are not anonymously pullable.

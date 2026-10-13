@@ -20,6 +20,14 @@ RUN sed -i 's/\r$//' /usr/local/bin/configure-apt-mirror && \
 RUN rustup target add wasm32-unknown-unknown wasm32v1-none \
     && rustup component add rust-src
 
+# Opt-in restricted-network knobs; empty (the default) writes no Cargo config.
+ARG FLCHAIN_CARGO_REGISTRY_MIRROR=
+ARG FLCHAIN_CARGO_BUILD_JOBS=
+COPY docker/configure-cargo-mirror.sh /usr/local/bin/configure-cargo-mirror
+RUN sed -i 's/\r$//' /usr/local/bin/configure-cargo-mirror && \
+    chmod +x /usr/local/bin/configure-cargo-mirror && \
+    configure-cargo-mirror "${FLCHAIN_CARGO_REGISTRY_MIRROR}" "${FLCHAIN_CARGO_BUILD_JOBS}"
+
 WORKDIR /build
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY chain/ chain/

@@ -334,8 +334,10 @@ struck-through because the RESIDUALS under each are the part that still
    has to be a drop). Protocol 6 permits the corresponding pairwise-DH
    recovery only after that exclusion appears in the immutable finalized
    unmask plan; a late or merely local verdict cannot authorize it.
-   **Residuals:** enforcement is opt-in (`AGGREGATOR_ENFORCE_EXCLUSION`) and
-   degrades to observe-only if the chain verdict is late; a worker that
+   **Residuals:** outside production enforcement is opt-in
+   (`AGGREGATOR_ENFORCE_EXCLUSION`) and degrades to observe-only if the chain
+   verdict is late; production enforces it and abandons rather than folds a
+   verdict-less round, trading liveness for safety; a worker that
    registered no chain pubkey cannot be joined to a chain account and so can
    never be excluded; and this bounds PER-ROUND influence, never a patient
    sub-threshold campaign.

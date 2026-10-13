@@ -47,6 +47,9 @@ COUNTER_FIELDS = frozenset(
         # V4 dropout: the frozen same-shard cohort fell below its recovery
         # threshold and the round attempt was abandoned.
         "rounds_abandoned_below_quorum",
+        # S6b production fail-closed: the round reached the hard abort cap
+        # without an exclusion verdict and was abandoned rather than folded.
+        "rounds_abandoned_exclusion_verdict_missing",
         "reward_accounting_total",
         "slash_accounting_total",
     }

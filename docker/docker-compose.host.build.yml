@@ -11,6 +11,10 @@ x-common-build-args: &common-build-args
   DEBIAN_SECURITY_MIRROR: ${DEBIAN_SECURITY_MIRROR:-https://mirrors.aliyun.com/debian-security}
   FLCHAIN_UID: ${FLCHAIN_UID:-10001}
   FLCHAIN_GID: ${FLCHAIN_GID:-10001}
+  # Opt-in restricted-network build knobs; empty keeps the default build.
+  FLCHAIN_CARGO_REGISTRY_MIRROR: ${FLCHAIN_CARGO_REGISTRY_MIRROR:-}
+  FLCHAIN_CARGO_BUILD_JOBS: ${FLCHAIN_CARGO_BUILD_JOBS:-}
+  FLCHAIN_PIP_INDEX_URL: ${FLCHAIN_PIP_INDEX_URL:-}
 
 x-node-build: &node-build
   context: ..

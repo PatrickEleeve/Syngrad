@@ -229,6 +229,111 @@ def test_security_contract_rejects_final_update_mismatch(config, trained):
     assert [finding.kind for finding in result.findings] == ["update_binding_mismatch"]
 
 
+# Open contract: optimizer-state continuity
+# (docs/research/optimizer_state_continuity.md). A leaf binds the optimizer
+# state BEFORE its step but nothing ties it to the previous step's result or
+# pins the round's starting state, and re-execution trusts the revealed
+# buffer. Neither forgery saves compute -- every step is a real
+# forward/backward on the committed batch -- but each moves the trajectory to
+# an attacker-chosen place while the audit passes, so they are a poisoning /
+# steering channel, not free-riding. The controls below prove each forgery is
+# genuine; the strict xfails are the contract a fix must turn green.
+_OPTIMIZER_CONTRACT = (
+    "open: optimizer-state continuity is not bound "
+    "(docs/research/optimizer_state_continuity.md)"
+)
+
+
+def _committed(config, trainer, session, recorder, round_id=500):
+    chain = f.commit_context(config, round_id, session, recorder, trainer)
+    profile = f.cal._runtime_profile(
+        trainer,
+        model_name=config["model"],
+        batch_size=config["batch_size"],
+        max_grad_norm=config["max_grad_norm"],
+        scale_log2=config["scale_log2"],
+    )
+    return chain, f.cal.runtime_profile_fingerprint(profile)
+
+
+def _final_drift(trained, trainer):
+    honest = f.LocalTrainer.flatten_parameters(trained[0].model)
+    forged = f.LocalTrainer.flatten_parameters(trainer.model)
+    return max(abs(a - b) for a, b in zip(honest, forged, strict=True))
+
+
+@pytest.fixture
+def forged_momentum(config, tmp_path):
+    trainer, session, recorder = f.prepare(config, 500, tmp_path / "forged")
+    f.train_with_forged_momentum(trainer, recorder, config["k"])
+    chain, fingerprint = _committed(config, trainer, session, recorder)
+    return trainer, session, recorder, chain, fingerprint
+
+
+@pytest.fixture
+def injected_o0(config, tmp_path):
+    trainer, session, recorder = f.prepare(config, 500, tmp_path / "injected")
+    f.train_with_injected_initial_momentum(trainer, config["k"], value=0.05)
+    chain, fingerprint = _committed(config, trainer, session, recorder)
+    return trainer, session, recorder, chain, fingerprint
+
+
+def test_forged_momentum_really_steers_every_step(config, trained, forged_momentum):
+    trainer, session, recorder, chain, _ = forged_momentum
+    states = session._states.load(chain.task_id, 500, chain.shard_index)
+    hyper = recorder.transcript.hyper_params
+    for index in range(1, config["k"]):
+        entry = states[index]
+        assert entry["state_before"] == states[index - 1]["state_after"]
+        batch = [
+            session._records[i]
+            for i in recorder.transcript.steps[index]["batch_indices"]
+        ]
+        # Same state, same batch, no optimizer state: the plain gradient step.
+        plain = f.reexecutor(config).step(
+            state_before=entry["state_before"],
+            optimizer_before=[],
+            batch=batch,
+            hyper_params=hyper,
+        )
+        drift = [a - p for a, p in zip(entry["state_after"], plain, strict=True)]
+        assert max(abs(d - f.STEER_PER_STEP) for d in drift) < 1e-6
+    assert _final_drift(trained, trainer) > 10 * config["epsilon"]
+
+
+def test_injected_initial_momentum_really_shifts_the_trajectory(
+    config, trained, injected_o0
+):
+    trainer, session, _, chain, _ = injected_o0
+    states = session._states.load(chain.task_id, 500, chain.shard_index)
+    assert any(v != 0.0 for v in states[0]["optimizer_before"])
+    for index in range(1, config["k"]):
+        assert states[index]["state_before"] == states[index - 1]["state_after"]
+    assert _final_drift(trained, trainer) > 10 * config["epsilon"]
+
+
+@pytest.mark.xfail(strict=True, reason=_OPTIMIZER_CONTRACT)
+@pytest.mark.parametrize("audited", [[0, 1, 2], [0, 2, 3]], ids=["adjacent", "gap"])
+def test_security_contract_rejects_forged_momentum(config, forged_momentum, audited):
+    _, session, _, chain, fingerprint = forged_momentum
+    result = f.audit(
+        config, chain, f.reveal(session, chain, 500, audited), audited, fingerprint
+    )
+    assert result.verdict.value == "fail"
+
+
+@pytest.mark.xfail(strict=True, reason=_OPTIMIZER_CONTRACT)
+@pytest.mark.parametrize("audited", [[0, 1, 2], [0, 2, 3]], ids=["adjacent", "gap"])
+def test_security_contract_rejects_injected_initial_momentum(
+    config, injected_o0, audited
+):
+    _, session, _, chain, fingerprint = injected_o0
+    result = f.audit(
+        config, chain, f.reveal(session, chain, 500, audited), audited, fingerprint
+    )
+    assert result.verdict.value == "fail"
+
+
 def test_duplicate_missing_and_policy_mix_cannot_be_summarized(config):
     row = {
         "round_id": 1,

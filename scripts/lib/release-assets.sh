@@ -11,6 +11,19 @@ FLCHAIN_DEFAULT_RELEASE_BASE_URL="https://github.com/PatrickEleeve/FLChain/relea
 # sync when either baseline changes.
 FLCHAIN_LINUX_X86_64_MIN_GLIBC="2.35"
 FLCHAIN_LINUX_AARCH64_MIN_GLIBC="2.39"
+# Exit status the fetch helpers use when the pinned GitHub Release (or one of
+# its assets) does not exist, so callers can say so instead of blaming the
+# host platform.
+FLCHAIN_RELEASE_MISSING_RC=3
+
+flchain_report_missing_release() {
+  local url="$1"
+  {
+    echo "FLChain release ${FLCHAIN_VERSION:-$FLCHAIN_DEFAULT_VERSION} is not published: $url returned HTTP 404."
+    echo "This checkout pins a release that has no GitHub Release yet (see docs/RELEASE.md)."
+    echo "Use the developer source build instead (docs/DEPLOYMENT.md, \"Building from source\")."
+  } >&2
+}
 
 flchain_release_version() {
   local version="${FLCHAIN_VERSION:-$FLCHAIN_DEFAULT_VERSION}"
@@ -154,16 +167,27 @@ flchain_download_file() {
   "$python_bin" - "$url" "$destination" <<'PY'
 import pathlib
 import sys
+import urllib.error
 import urllib.request
 
 url, destination = sys.argv[1:]
 request = urllib.request.Request(url, headers={"User-Agent": "FLChain-release-installer/1"})
-with urllib.request.urlopen(request, timeout=60) as response:
-    data = response.read()
+try:
+    with urllib.request.urlopen(request, timeout=60) as response:
+        data = response.read()
+except urllib.error.HTTPError as exc:
+    if exc.code == 404:
+        sys.exit(3)
+    raise SystemExit(f"release download failed (HTTP {exc.code}): {url}")
 if not data:
     raise SystemExit(f"release download was empty: {url}")
 pathlib.Path(destination).write_bytes(data)
 PY
+  local rc=$?
+  if [[ "$rc" == "$FLCHAIN_RELEASE_MISSING_RC" ]]; then
+    flchain_report_missing_release "$url"
+  fi
+  return "$rc"
 }
 
 flchain_download_file_curl() {
@@ -173,11 +197,24 @@ flchain_download_file_curl() {
     echo "curl is required for the Python-free node installer; use the digest-pinned Docker image if curl is unavailable" >&2
     return 1
   fi
-  curl --fail --location --silent --show-error \
+  local status
+  if ! status="$(curl --location --silent --show-error \
     --proto '=https' --tlsv1.2 \
     --connect-timeout 15 --max-time 120 \
     --user-agent 'FLChain-release-installer/1' \
-    --output "$destination" "$url"
+    --write-out '%{http_code}' \
+    --output "$destination" "$url")"; then
+    echo "release download failed: $url" >&2
+    return 1
+  fi
+  if [[ "$status" == "404" ]]; then
+    flchain_report_missing_release "$url"
+    return "$FLCHAIN_RELEASE_MISSING_RC"
+  fi
+  if [[ "$status" != "200" ]]; then
+    echo "release download failed (HTTP $status): $url" >&2
+    return 1
+  fi
   if [[ ! -s "$destination" ]]; then
     echo "release download was empty: $url" >&2
     return 1
@@ -477,14 +514,16 @@ flchain_fetch_release_asset() {
 
   (
     set -euo pipefail
-    local temp_dir manifest_url manifest_path asset_fields asset_name expected_hash
+    # temp_dir is deliberately not local: errexit unwinds function locals
+    # before the subshell's EXIT trap runs. The subshell keeps it private.
+    local manifest_url manifest_path asset_fields asset_name expected_hash
     local asset_url cached_path partial_path
     temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/flchain-release.XXXXXX")"
     trap 'rm -rf "$temp_dir"' EXIT
     manifest_path="$temp_dir/release-manifest.json"
     manifest_url="$release_base/$version/release-manifest.json"
     echo "  downloading release manifest: $version" >&2
-    flchain_download_file "$python_bin" "$manifest_url" "$manifest_path"
+    flchain_download_file "$python_bin" "$manifest_url" "$manifest_path" || exit $?
     asset_fields="$(flchain_manifest_asset "$python_bin" "$root_dir" "$manifest_path" \
       "$version" "$kind" "$os" "$arch" "$python_abi")"
     IFS=$'\t' read -r asset_name expected_hash <<<"$asset_fields"
@@ -502,7 +541,7 @@ flchain_fetch_release_asset() {
       asset_url="$release_base/$version/$asset_name"
       partial_path="$temp_dir/$asset_name"
       echo "  downloading release asset: $asset_name" >&2
-      flchain_download_file "$python_bin" "$asset_url" "$partial_path"
+      flchain_download_file "$python_bin" "$asset_url" "$partial_path" || exit $?
       flchain_verify_sha256 "$partial_path" "$expected_hash"
       mv "$partial_path" "$cached_path"
       echo "  verified SHA-256: $asset_name" >&2
@@ -530,12 +569,13 @@ flchain_fetch_release_checksum_asset() {
 
   (
     set -euo pipefail
-    local temp_dir checksums expected_hash cached_path partial_path
+    # temp_dir is deliberately not local (see flchain_fetch_release_asset).
+    local checksums expected_hash cached_path partial_path
     temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/flchain-node-release.XXXXXX")"
     trap 'rm -rf "$temp_dir"' EXIT
     checksums="$temp_dir/SHA256SUMS"
     echo "  downloading release checksums: $version" >&2
-    flchain_download_file_curl "$release_base/$version/SHA256SUMS" "$checksums"
+    flchain_download_file_curl "$release_base/$version/SHA256SUMS" "$checksums" || exit $?
     expected_hash="$(awk -v target="./$asset_name" '
       $2 == target { count += 1; value = $1 }
       END { if (count == 1) print value; else exit 1 }
@@ -556,7 +596,7 @@ flchain_fetch_release_checksum_asset() {
     else
       partial_path="$temp_dir/$asset_name"
       echo "  downloading release asset: $asset_name" >&2
-      flchain_download_file_curl "$release_base/$version/$asset_name" "$partial_path"
+      flchain_download_file_curl "$release_base/$version/$asset_name" "$partial_path" || exit $?
       flchain_verify_sha256 "$partial_path" "$expected_hash"
       mv "$partial_path" "$cached_path"
       echo "  verified SHA-256: $asset_name" >&2
