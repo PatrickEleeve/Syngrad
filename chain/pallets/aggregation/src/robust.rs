@@ -210,9 +210,7 @@ mod tests {
             .collect();
         // One worker blown far off in most coordinates — the shape a
         // norm-bounded-but-adversarial update leaves in a random projection.
-        for coord in 0..14 {
-            rows[3][coord] = 900_000;
-        }
+        rows[3][..14].fill(900_000);
         assert_eq!(excluded_participants(&refs(&rows), PARAMS), sp_std::vec![3]);
     }
 
@@ -255,9 +253,7 @@ mod tests {
         // ...and with ONE differing worker, the MAD floor (1% of median
         // magnitude) is what decides, rather than a divide-by-zero.
         let mut rows = rows;
-        for coord in 0..12 {
-            rows[2][coord] = 50_000;
-        }
+        rows[2][..12].fill(50_000);
         assert_eq!(excluded_participants(&refs(&rows), PARAMS), sp_std::vec![2]);
     }
 
@@ -269,9 +265,7 @@ mod tests {
         // and let a 1000x outlier through unflagged. The statistic silently
         // did nothing on any small-magnitude projection.
         let mut rows: Vec<Vec<i128>> = (0..6).map(|_| sp_std::vec![50i128; 12]).collect();
-        for coord in 0..12 {
-            rows[4][coord] = 50_000;
-        }
+        rows[4][..12].fill(50_000);
         assert_eq!(excluded_participants(&refs(&rows), PARAMS), sp_std::vec![4]);
     }
 

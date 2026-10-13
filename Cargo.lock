@@ -2377,6 +2377,7 @@ dependencies = [
  "num-traits",
  "parity-scale-codec",
  "pyo3",
+ "pyo3-build-config",
  "sp-core",
 ]
 
