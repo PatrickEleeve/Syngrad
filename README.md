@@ -67,17 +67,26 @@ do not prove every claimed training step or the provenance of every update.
 
 <!-- FLCHAIN-CURRENT-IMPLEMENTATION:END -->
 
-The source tree above is the unreleased runtime spec 40 line. The currently
-published `v0.4.0` artifacts remain the frozen spec 38 release; ordinary-user
-setup continues to install those artifacts until the next signed release.
+The source tree above is the unreleased runtime spec 40 line.
+
+> **Release status (2026-10-07): `v0.4.0` is not published.** The setup
+> scripts and Compose files in this checkout default to `v0.4.0`, but no
+> `v0.4.0` tag, GitHub Release or GHCR image exists yet; the latest GitHub
+> Release is `v0.3.0`, which predates spec 38 and is not a supported fallback.
+> Until a release is cut, the prebuilt paths below stop immediately with
+> "release v0.4.0 is not published", and `docker compose pull` cannot fetch
+> the images. **The source / local-image build is the currently supported
+> deployment path:** see
+> [Developer Source Build](#developer-source-build-explicit-opt-in) and
+> [docs/DEPLOYMENT.md, "Building from source"](docs/DEPLOYMENT.md#building-from-source-current-deployment-path).
 
 ## Project Status
 
 Python FL services are runnable end-to-end: the worker executes a real local
 training loop, the aggregator exposes a gRPC server, and the Rust VSS backend
-submits commitments over gRPC. For ordinary users, the PyO3 bindings are
-distributed as a manifest-verified v0.4.0 wheel built by release CI; `maturin`
-is needed only for an explicit developer source build. The
+submits commitments over gRPC. The PyO3 bindings are designed to ship as a
+manifest-verified wheel built by release CI (not yet published for `v0.4.0`;
+see the release status above); until then `maturin` builds them from source. The
 Substrate client is validated end-to-end against a live dev node: worker
 registration, sudo task/bootstrap calls, task deployment, multi-round worker
 execution, and Rust VSS commitment submission all work against the running
@@ -85,9 +94,12 @@ chain. The dev chain now seeds DPoS delegates at genesis and auto-produces
 blocks from delegate slots, while the Python client waits for inclusion on new
 heads instead of forcing `engine_createBlock` in the default script path. A
 first deployable single-node stack is available through the local deployment
-scripts. Those scripts download and verify the fixed v0.4.0 node release by
-default instead of creating a local Cargo build. The single-node Docker Compose
-path likewise pulls versioned runtime images and is validated end-to-end, with non-root Python
+scripts. By default those scripts download and verify the fixed v0.4.0 node
+release instead of creating a local Cargo build; that release is not published
+yet, so they currently exit with a clear error and the source build is the
+working path. The single-node Docker Compose path is designed to pull
+versioned runtime images (same caveat; build them locally with the developer
+overlay until the release exists), with non-root Python
 containers, privilege dropping for the node, localhost-bound published ports,
 read-only root filesystems for the Python services, bounded container logs, and
 safer RPC defaults.
@@ -286,6 +298,10 @@ scripts/                       Helper scripts (smoke tests)
 
 ## Quick Start
 
+> `v0.4.0` is **not published yet** (see the release status above). The
+> prebuilt commands in this section fail fast until it is; use
+> [Developer Source Build](#developer-source-build-explicit-opt-in) instead.
+
 The ordinary-user path consumes the fixed **v0.4.0** release. It verifies the
 release manifest, runtime/protocol compatibility, and SHA-256 before using any
 node or Python artifact. It never invokes Cargo or `maturin`, never installs an
@@ -393,19 +409,33 @@ wheel, compiler, or mutable release.
 
 ### Developer Source Build (Explicit Opt-In)
 
-Only protocol and image developers should compile locally. This path can create
-many gigabytes of Rust/Substrate output:
+Until a release is published this is also the only working deployment path.
+It can create many gigabytes of Rust/Substrate output; on restricted networks
+(Docker Hub, crates.io or PyPI blocked) see
+[docs/DEPLOYMENT.md, "Restricted-network image builds"](docs/DEPLOYMENT.md#restricted-network-image-builds):
 
 ```bash
 export FLCHAIN_BUILD_FROM_SOURCE=1
 bash scripts/setup.sh --role worker   # installs toolchain and builds the wheel
 bash scripts/local_testnet.sh up      # builds the node into target/
 
-# Developer-only image build.
+# Local-image build (the supported Docker path until a release exists).
+# Build one image at a time on small Docker VMs, then start without pulling.
+for service in node aggregator worker; do
+  docker compose --env-file docker/compose.env.example \
+    -f docker/docker-compose.yml -f docker/docker-compose.build.yml \
+    build "$service"
+done
 docker compose --env-file docker/compose.env.example \
   -f docker/docker-compose.yml \
-  -f docker/docker-compose.build.yml up -d --build
+  -f docker/docker-compose.build.yml up -d --no-build node aggregator worker
 ```
+
+The example env runs the single node on the `dev` spec: a lone node on the
+three-authority `local` spec never authors with 0 peers. Use `local` only for
+the multi-validator profile. See
+[docs/DEPLOYMENT.md, "Building from source"](docs/DEPLOYMENT.md#building-from-source-current-deployment-path)
+for ports, Compose project names (`-p`) and memory notes.
 
 ## Deployment
 
@@ -443,7 +473,9 @@ does not fall back to a compiler.
 blocks; export `CHAIN_AUTO_SEAL=1` only if you want to force legacy
 `engine_createBlock` behavior.
 
-The single-node Docker Compose path is also validated in this environment:
+The single-node Docker Compose path pulls the release images. Until `v0.4.0`
+is published, add `-f docker/docker-compose.build.yml` and `--build` instead
+of `pull` (see [Developer Source Build](#developer-source-build-explicit-opt-in)):
 
 ```bash
 # Pull and start the hardened single-node stack from v0.4.0 images.

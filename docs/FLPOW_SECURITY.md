@@ -55,12 +55,13 @@ What that does and does not buy, precisely:
   deployed fleet. The harness now enforces cross-host calibration, frozen
   candidate and disjoint held-out validation with per-stratum confidence
   bounds, but operators must still run that campaign before rollout.
-* **Byzantine updates are now excluded, opt-in.** S6b removes flagged
-  workers from the aggregate by treating them as DROPPED (pairwise masks
-  cancel only over the exact survivor set, so exclusion has to be a drop).
-  Enforcement is off by default and degrades to observe-only if the chain's
-  verdict does not arrive in time — liveness beats enforcement at the
-  margin, and the reward-side consequence applies either way.
+* **Byzantine updates are excluded; fail-closed in production.** S6b removes
+  flagged workers from the aggregate by treating them as DROPPED (pairwise
+  masks cancel only over the exact survivor set, so exclusion has to be a
+  drop). In production mode enforcement is mandatory and a round whose
+  verdict is late is held and, at the hard abort cap, abandoned rather than
+  folded unvetted. Outside production it stays opt-in and degrades to
+  observe-only if the verdict does not arrive in time.
 * **Data authenticity remains unprovable.** S2 shows the records predate
   audit selection; nothing shows they are real rather than plausible
   synthetic. That is a permanent limit of FL, not a roadmap item.
@@ -122,7 +123,7 @@ the task profile, because it changes what the network promises data owners.
 | DP noise parameters match what was declared | **Yes** — `dp_noise_commitment` pre-commitment + selected reveal | Binds the scalar's noise policy and entropy, not the worker-selected pre-noise scalar to training |
 | **`num_steps` training steps were performed** | **Partly** — P2a/P2b | The transcript binds the whole trajectory and an audit re-executes `m` of `k` steps. Not a proof of *all* `k`: skipping a fraction `j/k` evades all probes with probability `((k−j)/k)^m` |
 | **The update came from the worker's real data** | **Partly** — S2 | `data_root` is pre-committed and audits resolve it from the chain, so records provably predate selection. Cannot show the data is *authentic* rather than plausible synthetic — a permanent limit, see S2 |
-| **The update is not adversarial** | **Yes, opt-in** — S6a+S6b | The chain runs a robust statistic on the opened projection and publishes who it flags; the aggregator drops them from the fold (`AGGREGATOR_ENFORCE_EXCLUSION`). Degrades to observe-only if the verdict is late |
+| **The update is not adversarial** | **Yes** — S6a+S6b (mandatory in production) | The chain runs a robust statistic on the opened projection and publishes who it flags; the aggregator drops them from the fold. Production holds and then abandons a round whose verdict is late; dev (`AGGREGATOR_ENFORCE_EXCLUSION`, opt-in) degrades to observe-only |
 | **The audit verdict reflects re-execution** | **Yes** — P2b | `TranscriptAuditor` re-executes beacon-selected steps; the committee votes that result and commits an evidence hash. Verdicts are challengeable (S3.3) |
 | **The verdict-makers are accountable** | **Yes** — P1 + S3.3 | After seven eligible bonded verifiers remain once the audited worker is excluded and the bootstrap latch closes, 7/7 committees are sampled from that bonded pool rather than block producers; before then active DPoS delegates are the fallback. Votes use commit–reveal and a wrong verdict is slashable via the enumerable second-opinion challenge path. This is role separation, not proof that operators are statistically independent. |
 | **The reward's α-term reflects individual work** | **Yes** — S5 | Leave-one-out alignment scales the round loss delta per worker, so a near-zero update forfeits the performance bonus |
@@ -1035,11 +1036,14 @@ State these plainly; they do not go away.
    too-generous ε silently weakens S1.
 6. **Beacon grinding by consecutive colluding authors** (already documented
    in `THREAT_MODEL.md`) also biases S1's step selection.
-7. **Exclusion is opt-in and best-effort.** With
-   `AGGREGATOR_ENFORCE_EXCLUSION` off, S6b does nothing. With it on, a
-   verdict that misses the bounded wait degrades the round to observe-only.
-   A worker that registered no chain pubkey can never be joined to a chain
-   account and so can never be excluded at all.
+7. **Exclusion trades liveness for safety in production.** Production
+   enforces S6b unconditionally; a verdict that misses the bounded wait holds
+   the round, and the round is abandoned at the hard abort cap, so a chain
+   that stops publishing verdicts stalls aggregation instead of folding
+   unvetted updates. Outside production enforcement is opt-in and a late
+   verdict degrades to observe-only. A worker that registered no chain pubkey
+   can never be joined to a chain account and so can never be excluded at
+   all.
 8. **The bond condition rests on a declared cost.** `expected_round_cost` is
    creator-supplied and unverifiable on-chain; λ = 3 is a convention, not a
    derivation. See docs/TOKENOMICS.md §§1–4.
@@ -1068,8 +1072,8 @@ audit parameters).
 | `AuditVoteDeadlineBlocks` | **200 total** | Reveal interval `[open + 100, open + 200)`; permissionless close starts at `open + 200`. Base and challenge windows use the same split |
 | `ε` (state tolerance) | **8.0 public-testnet seed** | Genesis placeholder only, not production evidence. The separate development replay floor is `8 · 2^-scale_log2` = 1.22e-4; see §6.9 |
 | `MAX_AUDIT_RECORDS_PER_ROUND` | 256 | The REAL T1 leak bound (`m × batch_size`, ~192 deployed). The legacy `AUDIT_SAMPLE_SIZE = 64` never matched the code. DP accounting still outstanding |
-| `AGGREGATOR_ENFORCE_EXCLUSION` | off | S6b enforcement; needs a chain-backed refresher to be useful |
-| `AGGREGATOR_EXCLUSION_WAIT_SECONDS` | 45 | How long a round waits for the chain's verdict before folding unexcluded |
+| `AGGREGATOR_ENFORCE_EXCLUSION` | **forced on in production**; off elsewhere | S6b enforcement; needs a chain-backed refresher to be useful. Production rejects any value other than `1` |
+| `AGGREGATOR_EXCLUSION_WAIT_SECONDS` | 45 | How long a round waits for the chain's verdict. After it, dev folds unexcluded; production keeps holding until `AGGREGATOR_ROUND_ABORT_SECONDS` (600) and then abandons the round |
 | `commit_grace_seconds` / cap | 20 / 180 | Open-phase commit quiescence (S6b-1) |
 | `MaxAuditCommittee` / `MinAuditCommitteeSize` | **7 / 7** | Before seven eligible bonded verifiers remain after excluding the audited worker, active DPoS delegates are the bootstrap fallback; the latch then closes permanently and base committees contain exactly seven eligible non-worker verifiers. This separates roles conditionally but does not prove operator independence. |
 | `MaxChallengeCommittee` / `ChallengeCommitteeMultiplier` | 14 / 2× | Larger disjoint second opinion, enumerated by `OpenAuditChallenges` and voted through calls 16–17 under the challenge key |

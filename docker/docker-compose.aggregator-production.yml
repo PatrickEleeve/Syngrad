@@ -10,6 +10,10 @@ services:
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-ws://node:9944}
       CHAIN_SIGNER_URI: ${AGGREGATOR_SIGNER_URI:?set the bonded production aggregator signer}
       FLCHAIN_THRESHOLD_UNMASK: "1"
+      # S6b is fail-closed in production: pinned here so the base file's
+      # development default (0) cannot reach a production aggregator.
+      AGGREGATOR_ENFORCE_EXCLUSION: "1"
+      AGGREGATOR_RECEIPT_CONTEXT: "1"
       FLCHAIN_UNMASK_RELAY_STATE_FILE: ${FLCHAIN_UNMASK_RELAY_STATE_FILE:?set the absolute private relay-state file path}
       FLCHAIN_AGGREGATOR_ROUND_STATE_FILE: ${FLCHAIN_AGGREGATOR_ROUND_STATE_FILE:?set the absolute private active-round SQLite file path}
       TLS_CERT_PATH: /run/flchain-secrets/aggregator.crt

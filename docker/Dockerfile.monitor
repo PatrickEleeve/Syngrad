@@ -6,6 +6,7 @@ ARG DEBIAN_MIRROR=https://mirrors.aliyun.com/debian
 ARG DEBIAN_SECURITY_MIRROR=https://mirrors.aliyun.com/debian-security
 ARG FLCHAIN_UID=10001
 ARG FLCHAIN_GID=10001
+ARG FLCHAIN_PIP_INDEX_URL=
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -30,7 +31,12 @@ WORKDIR /app
 COPY --chown=flchain:flchain fl/ fl/
 COPY --chown=flchain:flchain scripts/monitor.py scripts/monitor.py
 
-RUN pip install --no-cache-dir -e './fl[substrate,s3,ipfs]'
+RUN case "${FLCHAIN_PIP_INDEX_URL}" in \
+        "") ;; \
+        https://*) export PIP_INDEX_URL="${FLCHAIN_PIP_INDEX_URL}" ;; \
+        *) echo "FLCHAIN_PIP_INDEX_URL must use https://" >&2; exit 1 ;; \
+    esac && \
+    pip install --no-cache-dir -e './fl[substrate,s3,ipfs]'
 
 ENV HOME=/home/flchain \
     PYTHONPATH=/app/fl

@@ -1028,6 +1028,22 @@ class InMemoryChainClient:
             return []
         return list(state.get("excluded", []))
 
+    def get_round_exclusion_verdict(
+        self,
+        task_id: int,
+        *,
+        shard_index: int = 0,
+        block_hash: str | None = None,
+    ) -> tuple[bool, list[str]]:
+        """``(scored, accounts)``: ``scored=False`` means S6a did not run
+        for this round (``RoundExcluded`` absent). ``block_hash`` is accepted
+        for interface parity; the in-memory chain has a single head."""
+        del block_hash
+        state = self.rounds.get((int(task_id), int(shard_index)))
+        if state is None or "excluded" not in state:
+            return False, []
+        return True, list(state["excluded"])
+
     def propose_aggregate(
         self,
         task_id: int,
@@ -2943,6 +2959,29 @@ class SubstrateRPCClient:
             "Aggregation", "RoundExcluded", [task_id, int(shard_index)]
         )
         return [str(account) for account in (stored or [])]
+
+    def get_round_exclusion_verdict(
+        self,
+        task_id: int,
+        *,
+        shard_index: int = 0,
+        block_hash: str | None = None,
+    ) -> tuple[bool, list[str]]:
+        """``(scored, accounts)`` from ``Aggregation.RoundExcluded``, read at
+        ``block_hash`` when given (the receipt authority's finalized head).
+
+        Unlike `get_round_excluded` this keeps ABSENT (``scored=False``: the
+        cohort was too small or ragged, S6a did not run) apart from EMPTY
+        (``scored=True`` with no accounts: S6a ran and flagged nobody)."""
+        stored = self._query_value(
+            "Aggregation",
+            "RoundExcluded",
+            [int(task_id), int(shard_index)],
+            block_hash=block_hash,
+        )
+        if stored is None:
+            return False, []
+        return True, [str(account) for account in stored]
 
     def get_round_openings(
         self, task_id: int, *, shard_index: int = 0

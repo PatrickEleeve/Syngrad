@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -140,6 +142,60 @@ def test_compose_defaults_are_secure_by_default():
     assert "multiple --chain arguments" in entrypoint
 
 
+def test_single_node_example_env_uses_an_authoring_chain_spec():
+    # A lone node on the three-authority `local` spec never authors (0 peers
+    # => offline, force_authoring=false); the single-node example must use dev.
+    example = (ROOT / "docker" / "compose.env.example").read_text(encoding="utf-8")
+    assert "\nFLCHAIN_CHAIN_SPEC=dev\n" in example
+    assert "\nFLCHAIN_CHAIN_SPEC=local\n" not in example
+    # The multi-validator low-memory profile keeps the shared `local` genesis.
+    lowmem = (ROOT / "docker" / "compose.lowmem.env").read_text(encoding="utf-8")
+    assert "\nFLCHAIN_CHAIN_SPEC=local\n" in f"\n{lowmem}"
+
+
+def test_node_container_ports_are_fixed_and_only_host_ports_vary():
+    compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+    for flag, port in (("--rpc-port", "9944"), ("--prometheus-port", "9615"), ("--port", "30333")):
+        assert f'- "{flag}"\n      - "{port}"' in compose
+    for variable in ("FLCHAIN_RPC_PORT", "FLCHAIN_NODE_PROMETHEUS_PORT", "FLCHAIN_P2P_PORT"):
+        assert f'      - "${{{variable}:-' not in compose
+    for name in ("docker-compose.yml", "docker-compose.host.yml"):
+        text = (ROOT / "docker" / name).read_text(encoding="utf-8")
+        assert '      AGGREGATOR_PORT: "8080"\n' in text, name
+        assert "AGGREGATOR_PORT: ${FLCHAIN_AGGREGATOR_PORT" not in text, name
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI not installed")
+def test_rendered_compose_maps_custom_host_ports_to_fixed_container_ports():
+    env = {
+        **os.environ,
+        "FLCHAIN_RPC_PORT": "19944",
+        "FLCHAIN_P2P_PORT": "30343",
+        "FLCHAIN_NODE_PROMETHEUS_PORT": "19615",
+        "FLCHAIN_AGGREGATOR_PORT": "18080",
+    }
+    result = subprocess.run(
+        ["docker", "compose", "-f", "docker/docker-compose.yml", "config", "--format", "json", "node", "aggregator"],
+        cwd=str(ROOT),
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0 and "is not a docker command" in result.stderr:
+        pytest.skip("docker compose plugin not installed")
+    assert result.returncode == 0, result.stderr
+    node = json.loads(result.stdout)["services"]["node"]
+    published = {int(p["target"]): str(p["published"]) for p in node["ports"]}
+    assert published == {9944: "19944", 30333: "30343", 9615: "19615"}
+    command = node["command"]
+    for flag, port in (("--rpc-port", "9944"), ("--prometheus-port", "9615"), ("--port", "30333")):
+        assert command[command.index(flag) + 1] == port
+    aggregator = json.loads(result.stdout)["services"]["aggregator"]
+    assert [(p["target"], str(p["published"])) for p in aggregator["ports"]] == [(8080, "18080")]
+    assert aggregator["environment"]["AGGREGATOR_PORT"] == "8080"
+
+
 def test_calibrated_compose_overlays_pin_production_runtime_roles_to_one_digest():
     main = (ROOT / "docker" / "docker-compose.calibrated.yml").read_text(
         encoding="utf-8"
@@ -177,6 +233,10 @@ def test_production_data_plane_overlays_split_private_key_from_worker():
     assert "FLCHAIN_AGGREGATOR_ROUND_STATE_FILE:?" in aggregator
     assert "AGGREGATOR_SIGNER_URI:?" in aggregator
     assert "FLCHAIN_DEPLOYMENT_MODE: production" in aggregator
+    # S6b fail-closed: the base file's development default (0) must never
+    # reach a production aggregator, which would refuse to start on it.
+    assert 'AGGREGATOR_ENFORCE_EXCLUSION: "1"' in aggregator
+    assert 'AGGREGATOR_RECEIPT_CONTEXT: "1"' in aggregator
     assert "AGGREGATOR_CA_CERT_PATH" in worker
     assert "AGGREGATOR_AUTH_TOKEN:?" in worker
     assert "FLCHAIN_THRESHOLD_UNMASK_STATE_DIR:?" in worker
@@ -1659,3 +1719,44 @@ def test_a_global_model_directory_also_satisfies_the_worker(tmp_path):
     assert not any(
         "FLCHAIN_GLOBAL_DA" in finding for finding in calibrated_profile_findings(env)
     )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "finding"),
+    [
+        ({"AGGREGATOR_ENFORCE_EXCLUSION": "0"}, "S6b exclusion enforcement"),
+        ({"AGGREGATOR_RECEIPT_CONTEXT": "0"}, "AGGREGATOR_RECEIPT_CONTEXT=1"),
+        ({"AGGREGATOR_ROUND_ABORT_SECONDS": "0"}, "AGGREGATOR_ROUND_ABORT_SECONDS"),
+        ({"AGGREGATOR_ROUND_ABORT_SECONDS": "inf"}, "AGGREGATOR_ROUND_ABORT_SECONDS"),
+    ],
+)
+def test_production_aggregator_env_rejects_disabling_s6b(tmp_path, overrides, finding):
+    def findings_for(extra: dict[str, str]) -> str:
+        env = {
+            "FLCHAIN_DEPLOYMENT_MODE": "production",
+            "COMPOSE_PROFILES": "aggregator",
+            **extra,
+        }
+        env_file = tmp_path / "aggregator.env"
+        env_file.write_text(
+            "\n".join(f"{key}={value}" for key, value in env.items()) + "\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "scripts/validate_deployment_env.py",
+                "--mode",
+                "production",
+                str(env_file),
+            ],
+            cwd=str(ROOT),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert "Traceback" not in result.stderr
+        return result.stdout + result.stderr
+
+    assert finding in findings_for(overrides)
+    assert finding not in findings_for({})

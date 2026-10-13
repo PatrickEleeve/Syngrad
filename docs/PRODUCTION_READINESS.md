@@ -17,9 +17,10 @@ protocol-6 threshold unmasking and WeightInfo-backed dispatch weights. Spec 38
 adds a deterministic three-distinct-workers-per-shard assignment rule so the
 threshold path is reachable from ordinary chain assignment. The earlier
 two-worker smoke predates that rule and is not evidence for a protocol-6
-cohort. A current-revision green single-host smoke remains required; even when
-green, multiple accounts and processes on one machine prove functional
-reachability, not independent operators, holders or failure domains.
+cohort. A current-revision green single-host smoke is now recorded (B3:
+Live smoke run 37449075352 on `c9d132b`); even so, multiple accounts and
+processes on one machine prove functional reachability, not independent
+operators, holders or failure domains.
 Spec 39 additionally removes the worker-selected public norm from admission,
 audit, reward and slashing decisions; it remains compatibility telemetry, not
 evidence of training.
@@ -142,8 +143,11 @@ honest bounds; in brief:
 
 1. **ε has never been measured across heterogeneous hardware** — this is
    B4 below, and it is a launch blocker, not a nicety.
-2. **Exclusion is opt-in and best-effort** (`AGGREGATOR_ENFORCE_EXCLUSION`),
-   degrading to observe-only if the chain verdict is late.
+2. **Exclusion is fail-closed in production, at a liveness cost.** Production
+   aggregators enforce S6b unconditionally and abandon (never fold) a round
+   whose chain verdict misses the abort cap; a persistently late verdict
+   therefore stalls aggregation and must be alerted on
+   (`flchain_rounds_abandoned_exclusion_verdict_missing_total`).
 3. **The public norm is not training-proven.** Spec 39 confines it to labelled
    telemetry; a future exact round-statistic proof would require a new protocol
    design and version.
@@ -313,9 +317,9 @@ reconciled during deployment acceptance.
 
 **Status: implementation and targeted process-restart recovery landed in FL
 protocol 4 / runtime spec 35; protocol 6 / spec 37 added completion evidence,
-and spec 38 makes the required same-shard cohort chain-reachable. A green
-current-revision live smoke plus real multi-host restart/partition validation
-remain.** Production genesis sets `RequirePayloadRoot=true`, so every new vector
+and spec 38 makes the required same-shard cohort chain-reachable. The
+current-revision single-host live smoke is green (B3); real multi-host
+restart/partition validation remains.** Production genesis sets `RequirePayloadRoot=true`, so every new vector
 commitment must contain valid vector metadata and a non-zero `payload_root`.
 Dev/test genesis may explicitly disable the flag. The on-chain metadata field
 remains `Option<Hash>` to preserve the historical SCALE layout; that
@@ -371,8 +375,8 @@ remasked or spent again. The aggregator persists admitted inputs and round
 phase before acknowledgement, and its global-model checkpoint records an
 applied-round marker before the active journal retires the inputs. Targeted
 unit/integration restart and fault-injection tests cover both crash windows.
-The current spec-39 cohort-enabled live process smoke still needs a green
-current-revision run, and real multi-host partition/restart acceptance remains
+The current spec-39 cohort-enabled live process smoke is green on the current
+revision (B3); real multi-host partition/restart acceptance remains
 unmeasured.
 
 Production `submit_commitment` does not return after best-head inclusion alone.
@@ -385,9 +389,8 @@ worker failure.
 This item protects the masked worker-to-aggregator payload. Protocol 5's A5
 path separately transports selected audit material; it does not replace A7's
 masked-payload recovery. Current evidence includes targeted unit/integration
-coverage and historical single-host payload smoke. The cohort-enabled spec-39
-matrix must turn green before this document claims current-revision live
-coverage; no real multi-machine result is claimed.
+coverage and the green current-revision cohort-enabled spec-39 single-host
+matrix (B3); no real multi-machine result is claimed.
 
 ### A4-followup / B4. Fleet ε calibration (LAUNCH BLOCKER)
 The audit's tolerance ε is what separates "floating-point reassociation
@@ -517,11 +520,20 @@ possibly zero `completion_v6` value is not acceptance. Worker prepared-payload
 replay and aggregator admitted-input/two-phase-fold recovery have targeted
 process-restart tests.
 
-GitHub Actions is currently launching and running these jobs; recent ten-minute
-timeouts are therefore not a billing/quota or no-runner exemption. **Remaining:**
-obtain a green current-revision spec-39 matrix with the assignment and receipt
-assertions above, retain its logs, and complete B2. A green single-host matrix
-closes functional regression coverage only, not fleet or operator-independence
+**Recorded (2026-10-07):** the spec-39 matrix is green on `c9d132b`. Live
+smoke run
+[37449075352](https://github.com/PatrickEleeve/FLChain/actions/runs/37449075352)
+(scheduled, 2026-10-06) passed all four jobs — `default`, `streaming`,
+`shard-ranges` and the in-memory 3-worker e2e — and the nightly has been green
+for six consecutive days on that revision (2026-10-01 through 2026-10-06; the
+2026-09-29/30 nightlies failed). `scripts/three_daemon_smoke.sh` at that
+revision asserts three-account finalized cohorts per shard and, per worker, a
+payload-root-bound protocol-6 completion receipt whose sr25519 signature
+verifies; the `smoke-logs-*` artifacts are retained until 2027-01-04.
+Re-record this evidence when the runtime spec or FL protocol changes.
+
+**Remaining:** complete B2. The green matrix is one CI host: it closes
+functional regression coverage only, not fleet or operator-independence
 evidence.
 
 ## C. Launch-shape dependent
@@ -566,10 +578,16 @@ does not satisfy B2 or prove independent operators/failure domains.
 
 ## Operational prerequisites (no development)
 
-* Record a green current-revision GitHub Actions run for every spec-39 smoke
-  variant and retain the logs. Actions currently allocates runners and executes
-  the smoke; a timeout or assertion failure is a product/harness result, not a
-  billing/quota waiver.
+* ~~Record a green current-revision GitHub Actions run for every spec-39 smoke
+  variant and retain the logs.~~ Done for `c9d132b` (B3, run 37449075352);
+  repeat on every spec/protocol bump. A timeout or assertion failure is a
+  product/harness result, not a billing/quota waiver.
+* The per-push `CI` workflow shows red from `c9d132b` onward because of GitHub
+  billing, not code: every job in run 36258715381 reports "The job was not
+  started because recent account payments have failed or your spending limit
+  needs to be increased". Those runs carry no test signal either way; re-run
+  CI once billing is restored before treating any of those commits as
+  CI-verified.
 * Public testnet genesis + bootnode infrastructure, external security
   review, key-management runbooks (`docs/RELEASE.md` checklist).
 * For the spec-34 testnet reset, issue completion requests, stop admission,
@@ -610,8 +628,9 @@ does not satisfy B2 or prove independent operators/failure domains.
 Historical A1/A2/A3/A4/A6/C1 implementation work and A7 targeted restart
 recovery are landed. The current release order is:
 
-1. obtain a green spec-39 default/streaming/shard-range nightly with complete
-   three-account cohorts and mandatory protocol-6 completion-receipt checks →
+1. ~~obtain a green spec-39 default/streaming/shard-range nightly with complete
+   three-account cohorts and mandatory protocol-6 completion-receipt checks~~
+   — done on `c9d132b` (B3; single host only) →
 2. complete A5 IAM/KMS/retention review and protocol-5 multi-host acceptance →
 3. run B1 target-hardware weights and B4 held-out fleet ε calibration →
 4. run B2 real multi-machine acceptance, then finish external review,

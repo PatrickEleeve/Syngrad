@@ -401,6 +401,19 @@ install_source_python_dependencies() {
   ok "editable FL source + $ROLE dependencies installed (developer mode)"
 }
 
+# Report a failed release fetch and exit. A missing Release (HTTP 404) is not
+# a host-compatibility problem, so it gets its own message instead of $2.
+fail_release_fetch() {
+  local rc="$1" message="$2"
+  if [[ "$rc" == "$FLCHAIN_RELEASE_MISSING_RC" ]]; then
+    bad "release $FLCHAIN_VERSION is not published; nothing was installed"
+    warn "build from source instead: FLCHAIN_BUILD_FROM_SOURCE=1 (docs/DEPLOYMENT.md)"
+  else
+    bad "$message"
+  fi
+  exit 1
+}
+
 resolve_prebuilt_node() {
   if [[ -n "${FLCHAIN_NODE_BIN:-}" ]]; then
     if [[ ! -x "$FLCHAIN_NODE_BIN" ]]; then
@@ -417,13 +430,14 @@ resolve_prebuilt_node() {
     exit 1
   fi
 
-  local platform release_os release_arch asset_name node_bin
+  local platform release_os release_arch asset_name node_bin rc=0
   platform="$(flchain_release_platform)"
   IFS=$'\t' read -r release_os release_arch <<<"$platform"
   asset_name="$(flchain_node_asset_name "$release_os" "$release_arch")"
-  if ! node_bin="$(flchain_fetch_release_checksum_asset "$asset_name")"; then
-    bad "no compatible, release-checksummed $FLCHAIN_VERSION node is available for $release_os/$release_arch"
-    exit 1
+  node_bin="$(flchain_fetch_release_checksum_asset "$asset_name")" || rc=$?
+  if [[ "$rc" != 0 ]]; then
+    fail_release_fetch "$rc" \
+      "no compatible, release-checksummed $FLCHAIN_VERSION node is available for $release_os/$release_arch"
   fi
   chmod 0755 "$node_bin"
   if [[ ! -x "$node_bin" ]]; then
@@ -436,10 +450,10 @@ resolve_prebuilt_node() {
 
 resolve_prebuilt_fl_wheel() {
   local vpy="$VENV_DIR/bin/python"
-  local wheel expected_name
-  if ! wheel="$(flchain_fetch_release_asset "$vpy" "$ROOT_DIR" fl-wheel any any -)"; then
-    bad "the verified $FLCHAIN_VERSION FL Python package wheel is unavailable"
-    exit 1
+  local wheel expected_name rc=0
+  wheel="$(flchain_fetch_release_asset "$vpy" "$ROOT_DIR" fl-wheel any any -)" || rc=$?
+  if [[ "$rc" != 0 ]]; then
+    fail_release_fetch "$rc" "the verified $FLCHAIN_VERSION FL Python package wheel is unavailable"
   fi
   expected_name="flchain_fl-${FLCHAIN_VERSION#v}-py3-none-any.whl"
   if [[ "$(basename "$wheel")" != "$expected_name" ]]; then
@@ -452,12 +466,15 @@ resolve_prebuilt_fl_wheel() {
 
 resolve_prebuilt_privacy_wheel() {
   local vpy="$VENV_DIR/bin/python"
-  local py_tag platform release_os release_arch wheel
+  local py_tag platform release_os release_arch wheel rc=0
   py_tag="$("$vpy" -c 'import sysconfig; print("cp" + sysconfig.get_config_var("py_version_nodot"))')"
   platform="$(flchain_python_release_platform "$vpy")"
   IFS=$'\t' read -r release_os release_arch <<<"$platform"
-  if ! wheel="$(flchain_fetch_release_asset "$vpy" "$ROOT_DIR" privacy-wheel \
-    "$release_os" "$release_arch" "$py_tag")"; then
+  wheel="$(flchain_fetch_release_asset "$vpy" "$ROOT_DIR" privacy-wheel \
+    "$release_os" "$release_arch" "$py_tag")" || rc=$?
+  if [[ "$rc" == "$FLCHAIN_RELEASE_MISSING_RC" ]]; then
+    fail_release_fetch "$rc" ""
+  elif [[ "$rc" != 0 ]]; then
     bad "no compatible, verified $FLCHAIN_VERSION privacy wheel is available for $release_os/$release_arch/$py_tag"
     warn "use the prebuilt Docker images for unsupported host/Python combinations"
     exit 1
@@ -475,10 +492,10 @@ resolve_prebuilt_privacy_wheel() {
 
 resolve_prebuilt_python_lock() {
   local vpy="$VENV_DIR/bin/python"
-  local lock expected_name
-  if ! lock="$(flchain_fetch_release_asset "$vpy" "$ROOT_DIR" python-lock any any -)"; then
-    bad "the verified $FLCHAIN_VERSION native Python dependency lock is unavailable"
-    exit 1
+  local lock expected_name rc=0
+  lock="$(flchain_fetch_release_asset "$vpy" "$ROOT_DIR" python-lock any any -)" || rc=$?
+  if [[ "$rc" != 0 ]]; then
+    fail_release_fetch "$rc" "the verified $FLCHAIN_VERSION native Python dependency lock is unavailable"
   fi
   expected_name="flchain-native-python-lock-${FLCHAIN_VERSION}.toml"
   if [[ "$(basename "$lock")" != "$expected_name" ]]; then
