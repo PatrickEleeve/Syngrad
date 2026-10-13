@@ -85,14 +85,16 @@ def _evaluate(
     num_examples: int,
     loss: float,
     metrics: dict,
+    strategy: FedAvgChain | None = None,
 ):
+    """Build an evaluation result; ``strategy`` adds the echoed server roots."""
     return (
         SimpleNamespace(cid=client_id),
         EvaluateRes(
             status=STATUS,
             loss=loss,
             num_examples=num_examples,
-            metrics=metrics,
+            metrics=metrics if strategy is None else _fit_metrics(strategy, **metrics),
         ),
     )
 
@@ -313,6 +315,12 @@ def test_production_environment_is_rejected(tmp_path, monkeypatch):
         _strategy(tmp_path)
 
 
+def test_production_environment_overrides_explicit_local_mode(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLCHAIN_DEPLOYMENT_MODE", "production")
+    with pytest.raises(FlowerContractError, match="disabled in production"):
+        _strategy(tmp_path, deployment_mode="local")
+
+
 def test_server_weight_total_must_be_finite(tmp_path):
     with pytest.raises(FlowerContractError, match="sum of server_weights"):
         _strategy(tmp_path, server_weights={"a": 1e308, "b": 1e308})
@@ -425,8 +433,14 @@ def test_aggregate_evaluate_requires_positive_finite_uniform_schema(tmp_path):
     loss, metrics = strategy.aggregate_evaluate(
         1,
         [
-            _evaluate("a", num_examples=1, loss=1.0, metrics={"accuracy": 0.5}),
-            _evaluate("b", num_examples=3, loss=3.0, metrics={"accuracy": 0.75}),
+            _evaluate(
+                "a", num_examples=1, loss=1.0, metrics={"accuracy": 0.5},
+                strategy=strategy,
+            ),
+            _evaluate(
+                "b", num_examples=3, loss=3.0, metrics={"accuracy": 0.75},
+                strategy=strategy,
+            ),
         ],
         [],
     )
@@ -441,9 +455,18 @@ def test_duplicate_evaluation_client_ids_are_all_rejected(tmp_path):
     loss, metrics = strategy.aggregate_evaluate(
         1,
         [
-            _evaluate("duplicate", num_examples=1, loss=1.0, metrics={"accuracy": 0.1}),
-            _evaluate("valid", num_examples=1, loss=2.0, metrics={"accuracy": 0.5}),
-            _evaluate("duplicate", num_examples=1, loss=3.0, metrics={"accuracy": 0.9}),
+            _evaluate(
+                "duplicate", num_examples=1, loss=1.0, metrics={"accuracy": 0.1},
+                strategy=strategy,
+            ),
+            _evaluate(
+                "valid", num_examples=1, loss=2.0, metrics={"accuracy": 0.5},
+                strategy=strategy,
+            ),
+            _evaluate(
+                "duplicate", num_examples=1, loss=3.0, metrics={"accuracy": 0.9},
+                strategy=strategy,
+            ),
         ],
         [],
     )
@@ -462,8 +485,14 @@ def test_evaluate_opposite_overflow_is_a_contract_error(tmp_path):
         strategy.aggregate_evaluate(
             1,
             [
-                _evaluate("a", num_examples=2, loss=largest, metrics={}),
-                _evaluate("b", num_examples=2, loss=-largest, metrics={}),
+                _evaluate(
+                    "a", num_examples=2, loss=largest, metrics={},
+                    strategy=strategy,
+                ),
+                _evaluate(
+                    "b", num_examples=2, loss=-largest, metrics={},
+                    strategy=strategy,
+                ),
             ],
             [],
         )
@@ -472,7 +501,8 @@ def test_evaluate_opposite_overflow_is_a_contract_error(tmp_path):
 def test_evaluate_requires_raw_nonempty_string_client_id(tmp_path):
     strategy = _strategy(tmp_path, evaluation_metric_names=("accuracy",))
     _proxy, evaluate_res = _evaluate(
-        "placeholder", num_examples=1, loss=1.0, metrics={"accuracy": 0.5}
+        "placeholder", num_examples=1, loss=1.0, metrics={"accuracy": 0.5},
+        strategy=strategy,
     )
 
     loss, metrics = strategy.aggregate_evaluate(
@@ -496,9 +526,18 @@ def test_evaluate_requires_raw_nonempty_string_client_id(tmp_path):
 )
 def test_malformed_evaluation_result_is_excluded(tmp_path, bad_result):
     strategy = _strategy(tmp_path, evaluation_metric_names=("accuracy",))
-    valid = _evaluate("valid", num_examples=2, loss=2.0, metrics={"accuracy": 0.75})
+    valid = _evaluate(
+        "valid", num_examples=2, loss=2.0, metrics={"accuracy": 0.75}, strategy=strategy
+    )
+    proxy, bad = bad_result
+    echoed = EvaluateRes(
+        status=bad.status,
+        loss=bad.loss,
+        num_examples=bad.num_examples,
+        metrics=_fit_metrics(strategy, **bad.metrics),
+    )
 
-    loss, metrics = strategy.aggregate_evaluate(1, [bad_result, valid], [])
+    loss, metrics = strategy.aggregate_evaluate(1, [(proxy, echoed), valid], [])
     assert loss == 2.0
     assert metrics["accuracy"] == 0.75
     assert metrics["num_rejected"] == 1
@@ -523,9 +562,40 @@ def test_non_ok_fit_status_is_rejected(tmp_path):
 def test_non_ok_evaluate_status_is_excluded(tmp_path):
     strategy = _strategy(tmp_path, evaluation_metric_names=("accuracy",))
     proxy, evaluate_res = _evaluate(
-        "not-ok", num_examples=1, loss=1.0, metrics={"accuracy": 0.5}
+        "not-ok", num_examples=1, loss=1.0, metrics={"accuracy": 0.5},
+        strategy=strategy,
     )
     evaluate_res.status = Status(code=Code.EVALUATE_NOT_IMPLEMENTED, message="no")
     loss, metrics = strategy.aggregate_evaluate(1, [(proxy, evaluate_res)], [])
     assert loss is None
     assert metrics["num_rejected"] == 1
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"flchain_model_version_root": "0" * 64},
+        {"flchain_parameter_schema_root": "0" * 64},
+    ],
+)
+def test_evaluation_must_echo_current_roots(tmp_path, override):
+    strategy = _strategy(tmp_path, evaluation_metric_names=("accuracy",))
+    stale = _evaluate(
+        "stale", num_examples=1, loss=1.0, metrics={"accuracy": 0.5}, strategy=strategy
+    )
+    stale[1].metrics.update(override)
+    missing = _evaluate("missing", num_examples=1, loss=1.0, metrics={"accuracy": 0.5})
+    valid = _evaluate(
+        "valid", num_examples=2, loss=2.0, metrics={"accuracy": 0.75}, strategy=strategy
+    )
+
+    loss, metrics = strategy.aggregate_evaluate(1, [stale, missing, valid], [])
+    assert loss == 2.0
+    assert metrics["num_rejected"] == 2
+
+
+def test_evaluation_metric_names_cannot_shadow_root_keys(tmp_path):
+    with pytest.raises(FlowerContractError, match="reserved"):
+        _strategy(
+            tmp_path, evaluation_metric_names=("flchain_model_version_root",)
+        )

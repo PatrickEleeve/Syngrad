@@ -346,12 +346,17 @@ class FedAvgChain(_FlowerFedAvg):
             unknown = ", ".join(sorted(compatibility_kwargs))
             raise TypeError(f"unexpected FedAvgChain argument(s): {unknown}")
 
-        mode = normalize_deployment_mode(
-            deployment_mode
-            if deployment_mode is not None
-            else os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local")
+        # The process environment is authoritative: an explicit non-production
+        # argument cannot override FLCHAIN_DEPLOYMENT_MODE=production.
+        environment_mode = normalize_deployment_mode(
+            os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local")
         )
-        if mode == "production":
+        mode = (
+            normalize_deployment_mode(deployment_mode)
+            if deployment_mode is not None
+            else environment_mode
+        )
+        if "production" in (mode, environment_mode):
             raise FlowerContractError(
                 "FedAvgChain is simulation-only and is disabled in production; "
                 "use flchain_fl.aggregator.AggregatorGrpcServer"
@@ -394,7 +399,11 @@ class FedAvgChain(_FlowerFedAvg):
             )
         if len(set(metric_names)) != len(metric_names):
             raise FlowerContractError("evaluation_metric_names must be unique")
-        collisions = sorted(_RESERVED_AGGREGATE_METRICS.intersection(metric_names))
+        collisions = sorted(
+            (_RESERVED_AGGREGATE_METRICS | _RESERVED_CONFIG_KEYS).intersection(
+                metric_names
+            )
+        )
         if collisions:
             raise FlowerContractError(
                 "evaluation_metric_names contains reserved key(s): "
@@ -875,7 +884,18 @@ class FedAvgChain(_FlowerFedAvg):
         raw_metrics = getattr(evaluate_res, "metrics", None)
         if not isinstance(raw_metrics, Mapping):
             raise FlowerContractError("EvaluateRes.metrics must be a mapping")
-        if set(raw_metrics) != set(self.evaluation_metric_names):
+        if raw_metrics.get(_FIT_MODEL_ROOT_KEY) != self.model_version_root:
+            raise FlowerContractError(
+                f"EvaluateRes.metrics[{_FIT_MODEL_ROOT_KEY!r}] must echo the current "
+                "server root"
+            )
+        if raw_metrics.get(_FIT_SCHEMA_ROOT_KEY) != self.parameter_schema_root:
+            raise FlowerContractError(
+                f"EvaluateRes.metrics[{_FIT_SCHEMA_ROOT_KEY!r}] must echo the server "
+                "schema root"
+            )
+        declared = set(raw_metrics) - {_FIT_MODEL_ROOT_KEY, _FIT_SCHEMA_ROOT_KEY}
+        if declared != set(self.evaluation_metric_names):
             raise FlowerContractError(
                 "EvaluateRes.metrics keys do not match evaluation_metric_names"
             )
