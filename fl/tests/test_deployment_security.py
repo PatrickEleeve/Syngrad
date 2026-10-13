@@ -1727,6 +1727,7 @@ def test_a_global_model_directory_also_satisfies_the_worker(tmp_path):
         ({"AGGREGATOR_ENFORCE_EXCLUSION": "0"}, "S6b exclusion enforcement"),
         ({"AGGREGATOR_RECEIPT_CONTEXT": "0"}, "AGGREGATOR_RECEIPT_CONTEXT=1"),
         ({"AGGREGATOR_ROUND_ABORT_SECONDS": "0"}, "AGGREGATOR_ROUND_ABORT_SECONDS"),
+        ({"AGGREGATOR_ROUND_ABORT_SECONDS": "inf"}, "AGGREGATOR_ROUND_ABORT_SECONDS"),
     ],
 )
 def test_production_aggregator_env_rejects_disabling_s6b(tmp_path, overrides, finding):

@@ -709,6 +709,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         #: S6b: (task, shard) -> (known, {chain account key}). `known=False`
         #: means the chain has not published a verdict for this round yet.
         self._round_exclusion: dict[tuple[int, int], tuple[bool, set[bytes]]] = {}
+        #: S6b: (task, shard) whose current verdict is "S6a did not run"
+        #: (`RoundExcluded` absent: cohort below `MinRobustCohort`). Folded
+        #: like an empty verdict, but counted, so the coverage gap is visible.
+        self._round_exclusion_unscored: set[tuple[int, int]] = set()
         production = (
             os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local").strip().lower()
             == "production"
@@ -965,11 +969,15 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             self._v2_round_abort_seconds = max(0.0, float(abort_raw))
         else:
             self._v2_round_abort_seconds = max(0.0, float(v2_round_abort_seconds))
-        if self._exclusion_fail_closed and self._v2_round_abort_seconds <= 0:
+        if self._exclusion_fail_closed and not (
+            math.isfinite(self._v2_round_abort_seconds)
+            and self._v2_round_abort_seconds > 0
+        ):
             # Fail-closed exclusion holds a verdict-less round until this cap;
-            # without one, a verdict that never arrives wedges it forever.
+            # without one (or with `inf`), a verdict that never arrives wedges
+            # it forever.
             raise RuntimeError(
-                "production aggregator requires a positive "
+                "production aggregator requires a positive, finite "
                 "AGGREGATOR_ROUND_ABORT_SECONDS for fail-closed S6b exclusion"
             )
         # One aggregator instance serves one model architecture (model_cid is
@@ -1638,6 +1646,13 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             # tombstone so workers can upload again (Codex P1).
             if previous is not None and previous != new_ctx:
                 self._clear_abandoned_results_locked(int(task_id))
+            # S6b: a cached exclusion verdict belongs to the attempt it was
+            # read for. Drop it atomically with the context switch, so a
+            # concurrent fold can never read the previous attempt's
+            # `known=True` verdict as this attempt's (Codex P1 on #96).
+            if previous != new_ctx:
+                self._round_exclusion[key] = (False, set())
+                self._round_exclusion_unscored.discard(key)
 
     def receipt_context_tasks(self) -> set[int]:
         """Task ids this server has seen registrations for — the set the
@@ -1780,6 +1795,8 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
         *,
         shard_index: int = 0,
         known: bool = True,
+        round_context: "tuple[int, int] | None" = None,
+        scored: bool = True,
     ) -> None:
         """Publish S6a's on-chain exclusion set for ``(task, shard)``.
 
@@ -1789,12 +1806,26 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
 
         ``known=False`` records "the chain has not decided yet", which is
         NOT the same as an empty exclusion set — the difference decides
-        whether the aggregator waits or folds."""
+        whether the aggregator waits or folds.
+
+        ``round_context`` is the ``(round_id, attempt)`` the verdict was read
+        for. When it no longer matches the live receipt context, the verdict
+        is stale and is recorded as unknown instead."""
         with self._lock:
-            self._round_exclusion[(int(task_id), int(shard_index))] = (
+            key = (int(task_id), int(shard_index))
+            if known and round_context is not None:
+                current = self._receipt_context.get(key)
+                if current is None or tuple(current[:2]) != tuple(round_context):
+                    known = False
+                    accounts = []
+            self._round_exclusion[key] = (
                 bool(known),
-                {_account_key(account) for account in accounts},
+                {_account_key(account) for account in accounts} if known else set(),
             )
+            if known and not scored:
+                self._round_exclusion_unscored.add(key)
+            else:
+                self._round_exclusion_unscored.discard(key)
 
     def _excluded_worker_ids_locked(
         self, task_id: int, epoch: int, workers: dict[str, RegisteredWorker]
@@ -3447,10 +3478,6 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                 # behaviour rather than wedge the round. Liveness beats
                 # enforcement there, and the reward-side consequence
                 # (RoundExcluded feeding P4) is on-chain and applies either way.
-                if started is not None and (
-                    time.monotonic() - started < self._exclusion_wait_seconds
-                ):
-                    return
                 if self._exclusion_fail_closed:
                     # Production: never fold an unvetted aggregate. Keep
                     # waiting for the verdict; past the hard abort cap the
@@ -3464,6 +3491,10 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
                         self._ops_report.increment(
                             "rounds_abandoned_exclusion_verdict_missing"
                         )
+                    return
+                if started is not None and (
+                    time.monotonic() - started < self._exclusion_wait_seconds
+                ):
                     return
                 self._ops_report.increment("exclusion_verdict_missing")
                 excluded = set()
@@ -3505,6 +3536,15 @@ class AggregatorWorkerService(worker_pb2_grpc.WorkerServiceServicer if worker_pb
             return
         if excluded:
             self._ops_report.increment("workers_excluded", len(excluded))
+        if self._enforce_exclusion and any(
+            (int(task_id), int(self._expected_shard_for(record)))
+            in self._round_exclusion_unscored
+            for record in workers.values()
+        ):
+            # S6a could not score this cohort (too small or ragged), so the
+            # fold carries no outlier check at all. Policy, not a fault: the
+            # chain's own `MinWorkersPerShard` is below `MinRobustCohort`.
+            self._ops_report.increment("rounds_folded_unscored_cohort")
         dropped = round_worker_ids - survivors
         round_seed = os.urandom(32)
         fixed_wall_at = time.time()
@@ -9339,8 +9379,26 @@ class ReceiptContextRefresher:
                 task_id, [], shard_index=shard, known=False
             )
             return
+        # Read the verdict at the SAME finalized head the round/attempt came
+        # from. A best-head read can observe an unfinalized retry that has
+        # already removed `RoundExcluded`, and cache the finalized attempt as
+        # clean (Codex P1 on #93).
+        finalized_head = state.get("finalized_head")
+        verdict_reader = getattr(self._chain, "get_round_exclusion_verdict", None)
+        fail_closed = bool(getattr(self._server, "_exclusion_fail_closed", False))
+        if fail_closed and (finalized_head is None or not callable(verdict_reader)):
+            self._server.set_round_exclusion(
+                task_id, [], shard_index=shard, known=False
+            )
+            return
         try:
-            accounts = self._chain.get_round_excluded(task_id, shard_index=shard)
+            if callable(verdict_reader):
+                scored, accounts = verdict_reader(
+                    task_id, shard_index=shard, block_hash=finalized_head
+                )
+            else:
+                scored = True
+                accounts = self._chain.get_round_excluded(task_id, shard_index=shard)
         except Exception as exc:  # noqa: BLE001 - never break the data plane
             print(
                 json.dumps(
@@ -9357,8 +9415,24 @@ class ReceiptContextRefresher:
                 task_id, [], shard_index=shard, known=False
             )
             return
+        if not scored:
+            print(
+                json.dumps(
+                    {
+                        "event": "exclusion_cohort_unscored",
+                        "task_id": int(task_id),
+                        "shard_index": int(shard),
+                    }
+                ),
+                flush=True,
+            )
         self._server.set_round_exclusion(
-            task_id, list(accounts), shard_index=shard, known=True
+            task_id,
+            list(accounts),
+            shard_index=shard,
+            known=True,
+            round_context=(int(state["round_id"]), int(state["attempt"])),
+            scored=bool(scored),
         )
 
     def _run(self) -> None:

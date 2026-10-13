@@ -177,7 +177,7 @@ Notes for the single-host stack:
 ### Restricted-network image builds
 
 Where Docker Hub, `static.crates.io` or `files.pythonhosted.org` are
-unreachable, three opt-in build arguments point the builds at mirrors. They
+unreachable, these opt-in build arguments point the builds at mirrors. They
 are passed through both build overlays and are **empty by default**; empty
 values write no Cargo config and export no pip index, so default, CI and
 release builds are unchanged.
@@ -187,6 +187,7 @@ release builds are unchanged.
 | `FLCHAIN_CARGO_REGISTRY_MIRROR` | Replaces crates.io in the builder stage's `$CARGO_HOME/config.toml` | `sparse+https://…` or `https://…` |
 | `FLCHAIN_CARGO_BUILD_JOBS` | Caps Cargo parallelism (`build.jobs`) to bound builder memory | positive integer |
 | `FLCHAIN_PIP_INDEX_URL` | Exported as `PIP_INDEX_URL` for every `pip install` | `https://…/simple` |
+| `PYTORCH_EXTRA_INDEX_URL` | Index for the amd64 CPU Torch wheel, which `FLCHAIN_PIP_INDEX_URL` does **not** cover (that install passes `--index-url` explicitly). Default `https://download.pytorch.org/whl/cpu`; set it to a reachable mirror of that index when the host is blocked | `https://…/whl/cpu` |
 
 The Cargo settings exist only in builder stages, which never reach a runtime
 image. Debian packages already use the `DEBIAN_MIRROR` /

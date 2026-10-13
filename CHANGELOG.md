@@ -37,6 +37,18 @@ Version tags use the `vX.Y.Z` format.
   that disable them. Local/devnet behaviour is unchanged: opt-in, and a late
   verdict still degrades to observe-only.
 
+  The verdict cache is bound to the round attempt it was read for: switching
+  receipt context drops it, and a verdict read for a different attempt is
+  stored as unknown. The refresher reads `RoundExcluded` at the same
+  finalized head as the round/attempt authority (production stays unknown
+  when no finalized head is available), and the hard abort cap is checked
+  before the soft verdict wait, so a wait longer than the cap cannot outlive
+  it. Non-finite abort caps (`inf`, `nan`) are rejected by the aggregator and
+  by the deployment validator. A cohort S6a could not score (`RoundExcluded`
+  absent: fewer than `MinRobustCohort` = 5 workers, while `MinWorkersPerShard`
+  is 3) is still folded, but now counted as `rounds_folded_unscored_cohort`
+  and logged as `exclusion_cohort_unscored`, so the coverage gap is visible.
+
 - Step replay enumerates near-tied max-pool winners (ADR 0048). A window
   whose top two inputs are a few float32 ulps apart can pick a different
   winner on AVX-512 and AVX2 hosts. This made one honest step in the first

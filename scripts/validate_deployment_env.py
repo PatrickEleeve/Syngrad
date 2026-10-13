@@ -1039,9 +1039,9 @@ def main() -> int:
                 )
             except ValueError:
                 abort_seconds = -1.0
-            if abort_seconds <= 0:
+            if not math.isfinite(abort_seconds) or abort_seconds <= 0:
                 findings.append(
-                    "production aggregator role requires a positive "
+                    "production aggregator role requires a positive, finite "
                     "AGGREGATOR_ROUND_ABORT_SECONDS for fail-closed exclusion"
                 )
             for key in (
