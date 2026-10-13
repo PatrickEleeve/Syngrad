@@ -34,8 +34,11 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 Use a new output name on every run. A normal E0 run performs 20 complete
 k=50 trajectories, each with paired B0 and m=3 audit. E2 performs one fresh
 trajectory per listed case; it is a counterexample smoke, not an attack-rate
-estimate. The seven strict expected failures in adapter tests intentionally
-expose open security contracts on this baseline. They are **not passes**.
+estimate. The strict expected failures in adapter tests intentionally expose
+open security contracts. The seven from the locked baseline are closed at the
+auditor API (ADR 0042-0045); the four open today are optimizer-state
+continuity (forged momentum, injected initial momentum; see
+`docs/research/optimizer_state_continuity.md`). They are **not passes**.
 
 To display the failing assertions directly, replace `-q -ra` with
 `--runxfail -k security_contract -q`; a non-zero exit is expected before a
