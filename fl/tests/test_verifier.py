@@ -591,8 +591,9 @@ def test_verifier_reports_loss_from_v2_da_checkpoint(tmp_path):
     )
     verdict = verifier.run_once()
     assert verdict.approve is True
-    # committee_size=1: the vote finalized the round, so the report used the
-    # post-finalize window and folded straight into the outcome.
+    # The report lands BEFORE the vote (live Attesting window); the vote
+    # (committee_size=1) then finalizes the round and folds the median into
+    # the outcome.
     round_id = int(verdict.round_id)
     assert client.round_loss_reports[(0, 0, round_id)] == {"in-memory-verifier": 321}
     assert client.round_loss_validation[(0, 0, round_id)] == b"\x55" * 32
@@ -602,6 +603,186 @@ def test_verifier_reports_loss_from_v2_da_checkpoint(tmp_path):
     assert seen.accumulated_delta == [0.5, -0.25]
     assert seen.round_delta == [0.5, -0.25]
     assert seen.model == "demo"
+
+
+def test_verifier_loss_report_survives_settlement_racing_the_vote(tmp_path):
+    """Regression (nightly shard-ranges smoke, 2026-09-22): the vote that
+    completes quorum finalizes the round, and the permissionless operator
+    settles it on its next pass. When settlement won the race against the
+    post-vote DA fetch + evaluation, the report was refused
+    (LossReportWindowClosed), swallowed, and never retried — the round
+    settled with no committee loss and the smoke timed out."""
+    from flchain_fl.verifier import DAFetcher
+
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    round_id = int(state["round_id"])
+    manifest = _publish_da_with_checkpoint(
+        tmp_path,
+        0,
+        round_id,
+        int(state["attempt"]),
+        _v2_checkpoint_bytes([0.5, -0.25], [0.5, -0.25]),
+    )
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=manifest.manifest_hash(),
+    )
+    vote = client.attest_round
+
+    def vote_then_operator_settles(*args, **kwargs):
+        result = vote(*args, **kwargs)
+        # The operator's settle lands before the verifier's next statement.
+        assert client.get_round(0)["phase"] == "Finalized"
+        client.settle_round(0, round_id)
+        return result
+
+    client.attest_round = vote_then_operator_settles
+    verifier = RoundVerifier(
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=_RecordingEvaluator(),
+    )
+    verdict = verifier.run_once()
+    assert verdict.approve is True
+    assert client.round_outcomes[(0, 0, round_id)]["phase"] == "Settled"
+    assert client.round_loss_reports[(0, 0, round_id)] == {"in-memory-verifier": 321}
+    assert client.round_outcomes[(0, 0, round_id)]["loss_report"] == (
+        321,
+        b"\x55" * 32,
+    )
+    # Exactly one report: the post-vote fallback does not resubmit.
+    assert verifier.run_once() is None
+
+
+def _proposed_v2_round(tmp_path):
+    client = InMemoryChainClient()
+    sketch_hash = _drive_to_openings_verified(client)
+    state = client.get_round(0)
+    manifest = _publish_da_with_checkpoint(
+        tmp_path,
+        0,
+        int(state["round_id"]),
+        int(state["attempt"]),
+        _v2_checkpoint_bytes([0.5, -0.25], [0.5, -0.25]),
+    )
+    client.propose_aggregate(
+        0,
+        participant_root=participant_root_from_accounts(["w1"]),
+        transcript_root=b"\x02" * 32,
+        aggregate_sketch_hash=sketch_hash,
+        checkpoint_cid=b"bafy-checkpoint",
+        da_manifest_hash=manifest.manifest_hash(),
+    )
+    return client, int(state["round_id"])
+
+
+def _record_order(client, events):
+    vote, report = client.attest_round, client.report_round_loss
+
+    def attest(*args, **kwargs):
+        events.append("vote")
+        return vote(*args, **kwargs)
+
+    def loss(*args, **kwargs):
+        events.append("report")
+        return report(*args, **kwargs)
+
+    client.attest_round, client.report_round_loss = attest, loss
+
+
+def test_fast_loss_evaluation_reports_before_the_vote(tmp_path):
+    from flchain_fl.verifier import DAFetcher
+
+    client, round_id = _proposed_v2_round(tmp_path)
+    events: list[str] = []
+    _record_order(client, events)
+    verifier = RoundVerifier(
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=_RecordingEvaluator(),
+    )
+    assert verifier.run_once().approve is True
+    assert events == ["report", "vote"]
+    assert client.round_outcomes[(0, 0, round_id)]["loss_report"][0] == 321
+
+
+def test_slow_loss_evaluation_never_holds_the_vote_past_its_budget(tmp_path):
+    """Codex P1 on #88: a slow DA fetch / model evaluation must not delay
+    the vote until the Attesting deadline (a cranked expiry would archive
+    the attempt as Challenged). The vote goes out at the budget; the report
+    follows when the evaluation finishes."""
+    import threading
+    import time
+
+    from flchain_fl.verifier import DAFetcher
+
+    release = threading.Event()
+
+    class _SlowEvaluator(_RecordingEvaluator):
+        def evaluate(self, checkpoint):
+            release.wait(10)
+            return super().evaluate(checkpoint)
+
+    client, round_id = _proposed_v2_round(tmp_path)
+    events: list[str] = []
+    _record_order(client, events)
+    vote = client.attest_round
+
+    def attest_then_release(*args, **kwargs):
+        result = vote(*args, **kwargs)
+        release.set()  # the evaluation only finishes AFTER the vote
+        return result
+
+    client.attest_round = attest_then_release
+    verifier = RoundVerifier(
+        client,
+        0,
+        da_fetcher=DAFetcher(base_dir=str(tmp_path)),
+        loss_evaluator=_SlowEvaluator(),
+        prevote_report_budget_seconds=0.2,
+    )
+    started = time.monotonic()
+    assert verifier.run_once().approve is True
+    assert time.monotonic() - started < 5  # did not wait out the evaluator
+    assert events == ["vote", "report"]
+    # Finalized (not yet settled): the post-vote report is still accepted.
+    assert client.round_loss_reports[(0, 0, round_id)] == {"in-memory-verifier": 321}
+
+
+def test_prevote_budget_is_clipped_by_the_attesting_deadline():
+    class _Chain:
+        def __init__(self, height):
+            self.height = height
+
+        def get_block_number(self):
+            return self.height
+
+    def budget(height, deadline, **kwargs):
+        verifier = RoundVerifier(
+            _Chain(height),
+            0,
+            da_fetcher=None,
+            loss_evaluator=_RecordingEvaluator(),
+            **kwargs,
+        )
+        return verifier._prevote_budget_seconds(deadline)
+
+    # Plenty of phase left: the configured cap applies.
+    assert budget(100, 140, prevote_report_budget_seconds=15.0) == 15.0
+    # 10 blocks left, 4 reserved for the report + vote inclusions: 6 * 3s.
+    assert budget(130, 140, prevote_report_budget_seconds=60.0) == 18.0
+    # Inside the safety margin: vote immediately, report afterwards.
+    assert budget(138, 140) == 0.0
+    # No deadline information: the cap alone.
+    assert budget(138, None, prevote_report_budget_seconds=7.0) == 7.0
 
 
 def test_verifier_eval_skips_v1_metadata_checkpoint(tmp_path):

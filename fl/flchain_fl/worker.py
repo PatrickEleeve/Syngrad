@@ -1153,12 +1153,30 @@ class AggregatorClient:
                 request.key_binding_signature = bytes(
                     signer(_threshold_key_binding_digest(request))
                 )
-            response = self._call_with_retry(
-                "prepare_threshold_unmask",
-                lambda request=request: self._stub.PrepareThresholdUnmask(
-                    request, **self._rpc_call_kwargs()
-                ),
-            )
+            try:
+                response = self._call_with_retry(
+                    "prepare_threshold_unmask",
+                    lambda request=request: self._stub.PrepareThresholdUnmask(
+                        request, **self._rpc_call_kwargs()
+                    ),
+                )
+            except grpc.RpcError as exc:
+                # The aggregator re-polls its finalized authority on an
+                # interval, so right after a round opens its view and ours
+                # can differ by one refresh. Nothing was recorded for this
+                # rejected request: re-read our finalized view and retry
+                # within the setup deadline rather than discarding the
+                # already-trained round.
+                if (
+                    not _is_finalized_authority_skew(exc)
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                self._sleep(max(0.01, float(poll_interval)))
+                genesis_hash, chain_round_id, attempt = self._threshold_chain_fields(
+                    task_id, shard_index
+                )
+                continue
             if response.ready:
                 break
             if time.monotonic() >= deadline:
@@ -6480,6 +6498,25 @@ def _aggregator_registration_lost(exc: Exception) -> bool:
     return "not registered" in details
 
 
+#: Aggregator FAILED_PRECONDITION details that only mean its finalized
+#: round/epoch authority and the worker's differ by one refresh interval.
+_FINALIZED_AUTHORITY_SKEW_DETAILS = (
+    "request epoch is not the current finalized chain task epoch",
+    "threshold setup does not match the current chain round attempt",
+)
+
+
+def _is_finalized_authority_skew(exc: Exception) -> bool:
+    """Whether a rejection is transient finalized-view skew, not a fault."""
+    if grpc is None or not isinstance(exc, grpc.RpcError):
+        return False
+    code = exc.code() if callable(getattr(exc, "code", None)) else None
+    if code is not grpc.StatusCode.FAILED_PRECONDITION:
+        return False
+    details = exc.details() if callable(getattr(exc, "details", None)) else ""
+    return (details or "") in _FINALIZED_AUTHORITY_SKEW_DETAILS
+
+
 def _resolve_chain_leader_endpoint(
     chain_client: Any, task_id: int, shard_index: int = 0
 ) -> str | None:
@@ -6587,6 +6624,43 @@ def _resolve_round_epoch(chain_client, task_id: int, fallback_epoch: int) -> int
         if chain_epoch >= 1:
             return chain_epoch
     return fallback_epoch
+
+
+def _finalized_round_wait_reason(
+    chain_client, task_id: int, shard_index: int, epoch: int
+) -> str | None:
+    """Why this shard's round for ``epoch`` is not yet workable, or ``None``.
+
+    ``_resolve_round_epoch`` follows the BEST head, but the aggregator binds
+    every data-plane RPC to the GRANDPA-finalized receipt authority, which
+    keeps reporting the previous round's archived epoch until the NEXT
+    round's ``Open`` is itself finalized. Starting in that window trained a
+    full round only to have ``PrepareThresholdUnmask`` reject it with
+    FAILED_PRECONDITION "request epoch is not the current finalized chain
+    task epoch"; the retrain then desynchronised the shard's threshold cohort
+    past its ACK barrier and stranded the round across attempt restarts
+    (nightly shard-ranges smoke, 2026-09-22).
+
+    Returns ``None`` once the finalized authority is a LIVE round of
+    ``epoch`` — exactly the state the aggregator accepts. Backends without a
+    finalized authority reader keep the previous (ungated) behaviour. A
+    failed read is a reason to wait, never a round failure.
+    """
+    reader = getattr(chain_client, "get_finalized_receipt_authority", None)
+    if not callable(reader):
+        return None
+    try:
+        authority = reader(int(task_id), shard_index=int(shard_index))
+    except Exception as exc:  # noqa: BLE001 - transient: wait and re-poll
+        return f"finalized round authority unavailable: {str(exc)[:120]}"
+    if not authority:
+        return "round not opened at the finalized head"
+    if authority.get("authority_source", "live") != "live":
+        return "finalized head still shows the previous round"
+    finalized_epoch = authority.get("task_epoch")
+    if type(finalized_epoch) is not int or finalized_epoch != int(epoch):
+        return f"finalized task epoch is {finalized_epoch}, not {int(epoch)}"
+    return None
 
 
 def _submit_v2_data_plane(
@@ -7780,6 +7854,11 @@ def main() -> int:
     # ever delivering the data plane.
     pending_round: tuple[int, Any] | None = None
     base_local_steps = config.worker.local_steps
+    # Finality pacing: poll faster than the idle round interval so a worker
+    # starts within ~one block of the round's Open being finalized, keeping
+    # the shard's threshold cohort inside its setup window.
+    finality_poll_seconds = max(0.5, min(float(round_interval_seconds), 1.0))
+    finality_wait_logged: tuple[int, str] | None = None
 
     try:
         while max_rounds <= 0 or round_index < max_rounds:
@@ -7947,6 +8026,29 @@ def main() -> int:
                     ),
                     flush=True,
                 )
+            if resumed is None and task_profile == "V2Sketch":
+                # Wait for finality BEFORE arming the watchdog or training:
+                # this is protocol pacing, not a round failure, so it emits
+                # no round_error and spends no DP budget or training time.
+                wait_reason = _finalized_round_wait_reason(
+                    chain_client, config.chain.task_id, shard_index, epoch
+                )
+                if wait_reason is not None:
+                    if finality_wait_logged != (epoch, wait_reason):
+                        finality_wait_logged = (epoch, wait_reason)
+                        print(
+                            json.dumps(
+                                {
+                                    "event": "round_waiting_for_finality",
+                                    "epoch": int(epoch),
+                                    "shard_index": int(shard_index),
+                                    "reason": wait_reason,
+                                }
+                            ),
+                            flush=True,
+                        )
+                    time.sleep(finality_poll_seconds)
+                    continue
             if resumed is None:
                 try:
                     worker.require_round_submission_safe(epoch, shard_index)

@@ -31,6 +31,9 @@ COUNTER_FIELDS = frozenset(
         "aggregator_slashes",
         "sketch_mismatches",
         "loss_reports_submitted",
+        # Spec 14: the pre-vote loss evaluation outlived its time budget, so
+        # the vote went first and the report raced settlement.
+        "loss_reports_deferred",
         "leader_rounds_proposed",
         "leader_dropped_openers",
         # S6b: the Open-phase commit window hit its hard cap instead of going
