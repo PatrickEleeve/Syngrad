@@ -145,12 +145,13 @@ jobs:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: fl/pyproject.toml
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,flower]"
       - name: Test Python components
         run: |
           python -m pytest tests/ -v \
             --ignore=tests/test_e2e.py \
             --ignore=tests/test_ipfs_client.py
+          python -m pytest contract_tests/test_strategy_flower.py -v
 
   phase4-ops:
     name: Phase 4 operations (release gate)

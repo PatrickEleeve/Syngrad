@@ -79,6 +79,28 @@ should regenerate rather than copying those values into another manifest.
   source, so existing ε calibration artifacts must be regenerated on the
   spec-40 image. See ADR 0047.
 
+- Python package API (`flchain-fl` stays **0.4.0**; Python-only API break):
+  the optional Flower compatibility surface is pinned to `flwr>=1.27,<1.28`; older/newer Flower APIs are unsupported until
+  their contract job is updated. `FedAvgChain` remains import-compatible but
+  is deprecated and simulation-only. Construction requires Flower plus
+  server-owned `initial_parameters`, ordered `parameter_names`, and a matching
+  model-version root. The adapter inherits concrete `FedAvg`, consumes only
+  `FitRes.parameters`, returns `Parameters`, and freezes tensor count, order,
+  shape, dtype, and vector length. Accepted parameter dtypes are float16,
+  float32, and float64; non-finite and non-floating tensors are rejected. It
+  uses uniform fit weights unless the server supplies a positive finite
+  client-weight map. Worker-reported loss and `num_examples` are not fit
+  weights.
+
+  Legacy `chain_client`, `task_id`, `epoch`, `shard_index`, `worker_accounts`,
+  and Shapley-heuristic constructor arguments are rejected. So are result
+  metrics named `model_update`, `verified`, `update_root`, or
+  `commitment_ref`. A normal Flower result cannot reconstruct the salted V2
+  update root and therefore cannot be called chain-verified. Production mode
+  rejects this adapter and continues to require the authenticated gRPC
+  aggregator. This Python-only compatibility break changes no SCALE/protobuf
+  field, runtime spec, or `FL_PROTOCOL_VERSION`.
+
 - Spec 39 (previous boundary):
   `FL_PROTOCOL_VERSION` remains **6**. The SCALE/protobuf
   `gradient_norm_quantized` field, integer commitment, range/mod proofs,
