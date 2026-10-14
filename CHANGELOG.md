@@ -93,6 +93,13 @@ Version tags use the `vX.Y.Z` format.
   is 3) is still folded, but now counted as `rounds_folded_unscored_cohort`
   and logged as `exclusion_cohort_unscored`, so the coverage gap is visible.
 
+- Past the exhaustive tie cap (4 windows / 16 branches), step replay runs a
+  bounded search guided by the worker's claimed state (up to 16 windows,
+  96 replays; ADR 0048). The portable-numerics probe hit an honest step
+  with 5 tied windows / 256 branches twice in 240 audited steps. A claim
+  within epsilon of any replay tried passes (under PoTT v3 with the
+  optimizer state of that same replay) and counts as re-executed; a search
+  miss still abstains and never fails. Changes fingerprinted replay sources: recalibrate.
 - Step replay enumerates near-tied max-pool winners (ADR 0048). A window
   whose top two inputs are a few float32 ulps apart can pick a different
   winner on AVX-512 and AVX2 hosts. This made one honest step in the first

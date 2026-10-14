@@ -154,3 +154,21 @@ def test_plan_estimate_uses_the_smaller_hosts_vcpus(tmp_path):
     ).stdout
     assert "4 vCPUs per host" in out
     assert "16 vCPUs" not in out
+
+
+def test_portable_numerics_is_opt_in_and_reaches_every_container(tmp_path):
+    flags = "-e FLCHAIN_PORTABLE_NUMERICS=1 -e ATEN_CPU_CAPABILITY=avx2"
+    assert "FLCHAIN_PORTABLE_NUMERICS" not in _run("calibrate", tmp_path).stdout
+    out = _run("calibrate", tmp_path, PORTABLE_NUMERICS="1").stdout.replace("\\", "")
+    # Both emits and both audits carry the same profile.
+    assert out.count(flags) == 4
+    fit = _run("fit", tmp_path, PORTABLE_NUMERICS="1").stdout.replace("\\", "")
+    assert flags in fit
+
+
+def test_probe_replays_each_hosts_rounds_on_the_other(tmp_path):
+    out = _run("probe", tmp_path, PORTABLE_NUMERICS="1").stdout.replace("\\", "")
+    assert "--round-offset 900000" in out
+    assert "transfer flchain-cal-cpu-v1-a:/home/flchain-cal/cpu-v1/private/probe-a" in out
+    assert "transfer flchain-cal-cpu-v1-b:/home/flchain-cal/cpu-v1/private/probe-b" in out
+    assert "probe_summary.py" in out

@@ -29,7 +29,64 @@ NUMERIC_ENV_KEYS = (
     # Forces torch's kernel dispatch level. Recorded when set so a forced
     # host is distinguishable from one that detected its own capability.
     "ATEN_CPU_CAPABILITY",
+    "MKL_ENABLE_INSTRUCTIONS",
+    "ONEDNN_MAX_CPU_ISA",
+    "FLCHAIN_PORTABLE_NUMERICS",
 )
+
+#: Portable-numerics profile: every host takes the same kernel path, so a
+#: step replays bit-for-bit on Intel and AMD alike instead of within a
+#: rounding tolerance. Without it, AVX-512 and AVX2 kernels sum convolutions
+#: in different orders, and near-tied max-pool or ReLU branches can resolve
+#: differently on each host (ADR 0048), moving parameters by a
+#: learning-rate-sized amount. The profile:
+#:
+#: * disables oneDNN, whose convolution kernels are chosen per CPU, so
+#:   convolutions go through im2col + MKL GEMM;
+#: * pins MKL to its AVX2 conditional-numerical-reproducibility branch, the
+#:   mode MKL documents as bitwise reproducible across processors that
+#:   support it;
+#: * pins ATen's own vectorised kernels (pooling, activations, reductions)
+#:   to AVX2.
+#:
+#: The environment must be set before torch loads, so the launcher sets it
+#: and this module only verifies it. Every value is recorded in the runtime
+#: fingerprint.
+PORTABLE_NUMERICS_ENV = {
+    "ATEN_CPU_CAPABILITY": "avx2",
+    "MKL_CBWR": "AVX2,STRICT",
+    "MKL_ENABLE_INSTRUCTIONS": "AVX2",
+}
+
+
+def portable_numerics_requested() -> bool:
+    return os.environ.get("FLCHAIN_PORTABLE_NUMERICS", "0") == "1"
+
+
+def apply_numeric_profile() -> None:
+    """Put this process on the portable-numerics kernel path when requested.
+
+    Called before any model is built, by workers, verifiers and the
+    calibration harness alike. Refuses to run a half-configured profile: a
+    host that asked for portable numerics but loaded torch with a different
+    dispatch level would fingerprint as portable while computing natively.
+    """
+    if not portable_numerics_requested():
+        return
+    wrong = {
+        key: os.environ.get(key)
+        for key, value in PORTABLE_NUMERICS_ENV.items()
+        if os.environ.get(key) != value
+    }
+    if wrong:
+        raise RuntimeError(
+            "FLCHAIN_PORTABLE_NUMERICS=1 requires "
+            + ", ".join(f"{key}={value}" for key, value in PORTABLE_NUMERICS_ENV.items())
+            + f" before torch loads; got {wrong}"
+        )
+    import torch
+
+    torch.backends.mkldnn.enabled = False
 
 # torch.__config__.show() ends its build description with the SIMD level ATen
 # detected on *this* CPU at startup ("CPU capability usage: AVX512" on an
@@ -131,6 +188,9 @@ def torch_facts() -> dict[str, Any]:
             torch.are_deterministic_algorithms_enabled()
         ),
         "default_dtype": str(torch.get_default_dtype()),
+        # oneDNN picks convolution kernels per CPU; portable numerics turns
+        # it off (see PORTABLE_NUMERICS_ENV).
+        "mkldnn_enabled": bool(torch.backends.mkldnn.enabled),
         "cuda_build": str(getattr(torch.version, "cuda", None) or ""),
     }
 

@@ -61,6 +61,19 @@ That changes forward values by no more than the tie gap. The auditor (check
   abstains. A worker cannot turn audits into abstentions by training a
   degenerate all-ties model without doing the step's work (for `mnist-cnn`
   about 97% of the parameters sit downstream of both pools).
+- **Guided search past the cap.** The first portable-numerics probe hit an
+  honest step with 5 tied windows / 256 branches (round 900004, step 11),
+  twice in 240 audited steps. Up to `MAX_GUIDED_WINDOWS` = 16 windows the
+  auditor now searches the branches using the worker's claimed state: one
+  window at a time, it keeps a winner when the replay moves closer (L2) to
+  the claim, capped at `MAX_GUIDED_RUNS` = 96 replays. Each window routes
+  gradient into its own positions, so their effects are close to additive
+  and the search is linear, not exponential. Every replay tried is a genuine
+  execution, so a claim within ε of one passes; the claim only steers which
+  honest branches are tried. A search miss falls back to the rule above
+  (abstain on routed coordinates, FAIL only on branch-independent ones), so
+  it can never turn into a FAIL. Caps count replays, not seconds, so every
+  verifier reaches the same verdict.
 - **Cost.** One extra step per branch on the rare steps that have a
   near-tie; none otherwise.
 

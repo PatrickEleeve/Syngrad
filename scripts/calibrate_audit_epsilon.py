@@ -43,6 +43,7 @@ from flchain_fl.pott import (  # noqa: E402
 )
 from flchain_fl.runtime_profile import (  # noqa: E402
     NUMERIC_ENV_KEYS,
+    PORTABLE_NUMERICS_ENV,
     build_runtime_profile,
     runtime_profile_fingerprint,
     source_digests,
@@ -117,6 +118,18 @@ PRODUCTION_NUMERIC_ENVIRONMENT = {
     "MKL_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
 }
+#: The same single-thread profile plus the opt-in portable-numerics settings
+#: (runtime_profile.apply_numeric_profile). A report records exactly the
+#: environment it ran under, so each supported profile is matched whole.
+PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT = {
+    **PRODUCTION_NUMERIC_ENVIRONMENT,
+    **PORTABLE_NUMERICS_ENV,
+    "FLCHAIN_PORTABLE_NUMERICS": "1",
+}
+PRODUCTION_NUMERIC_ENVIRONMENTS = (
+    PRODUCTION_NUMERIC_ENVIRONMENT,
+    PORTABLE_PRODUCTION_NUMERIC_ENVIRONMENT,
+)
 
 
 class ArtifactError(ValueError):
@@ -1029,8 +1042,9 @@ def _audit_with_context(
     bundle: dict[str, Any], *, audit_host_id: str | None
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any], str]:
     """Validate and re-execute each step, preserving inconclusive outcomes."""
-    from flchain_fl.step_reexec import TorchStepReexecutor
+    from flchain_fl.step_reexec import TieOverflowError, TorchStepReexecutor
     from flchain_fl.transcript_audit import (
+        overflow_candidates,
         recompute_candidates,
         recompute_candidates_with_optimizer,
     )
@@ -1070,6 +1084,7 @@ def _audit_with_context(
                 "optimizer_before": entry["optimizer_before"],
                 "batch": batch,
                 "hyper_params": entry["hyper_params"],
+                "claimed": entry["state_after"],
             }
             successor = entry.get("optimizer_after")
             # Same weight as the production auditor: an optimizer-state
@@ -1079,15 +1094,24 @@ def _audit_with_context(
                 if successor
                 else 0.0
             )
-            if successor is None:
-                candidates = [
-                    (candidate, None, ())
-                    for candidate in recompute_candidates(reexecutor, **step_inputs)
-                ]
-            else:
-                candidates = recompute_candidates_with_optimizer(
-                    reexecutor, **step_inputs
-                )
+            try:
+                if successor is None:
+                    candidates = [
+                        (candidate, None, ())
+                        for candidate in recompute_candidates(reexecutor, **step_inputs)
+                    ]
+                else:
+                    candidates = recompute_candidates_with_optimizer(
+                        reexecutor, **step_inputs
+                    )
+            except TieOverflowError as overflow:
+                # Past the exhaustive cap: measure against the guided search's
+                # replays. A search miss shows up as a tail the fit rejects,
+                # never as a silently dropped step.
+                if not overflow.candidates:
+                    raise
+                candidates = overflow_candidates(overflow)
+                observation["tie_search"] = "guided"
             if not candidates or any(
                 len(theta) != len(entry["state_after"])
                 or (optimizer is not None and len(optimizer) != len(successor))
@@ -2058,7 +2082,7 @@ def fit_calibration_candidate(
             blockers.append(f"report {report.get('report_sha256')} is inconclusive")
         if (report.get("runtime_profile") or {}).get(
             "numeric_environment"
-        ) != PRODUCTION_NUMERIC_ENVIRONMENT:
+        ) not in PRODUCTION_NUMERIC_ENVIRONMENTS:
             blockers.append(
                 "calibration runtime profile does not use the supported "
                 "production numerical environment"
@@ -2274,7 +2298,7 @@ def finalize_reports(
             blockers.append(f"report {report.get('report_sha256')} is inconclusive")
         if (report.get("runtime_profile") or {}).get(
             "numeric_environment"
-        ) != PRODUCTION_NUMERIC_ENVIRONMENT:
+        ) not in PRODUCTION_NUMERIC_ENVIRONMENTS:
             blockers.append(
                 "reports do not use the supported production numerical environment"
             )

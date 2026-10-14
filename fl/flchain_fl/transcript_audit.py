@@ -805,6 +805,7 @@ class TranscriptAuditor:
                             optimizer_before=entry["optimizer_before"],
                             batch=[opened["record"] for opened in batch],
                             hyper_params=hyper_params,
+                            claimed=entry["state_after"],
                         )
                     ]
                 else:
@@ -814,13 +815,30 @@ class TranscriptAuditor:
                         optimizer_before=entry["optimizer_before"],
                         batch=[opened["record"] for opened in batch],
                         hyper_params=hyper_params,
+                        claimed=entry["state_after"],
                     )
             except TieOverflowError as overflow:
-                findings.append(
-                    tie_overflow_finding(
-                        overflow, entry["state_after"], epsilon=epsilon, step=step
-                    )
+                finding = tie_overflow_finding(
+                    overflow,
+                    entry["state_after"],
+                    epsilon=epsilon,
+                    step=step,
+                    successor=successor,
+                    optimizer_weight=optimizer_weight,
                 )
+                if finding is not None:
+                    findings.append(finding)
+                    continue
+                # A guided replay matched: a genuine execution of this step,
+                # so it counts as re-executed exactly like an enumerated one.
+                guided = guided_overflow_deviation(
+                    overflow,
+                    entry["state_after"],
+                    successor=successor,
+                    optimizer_weight=optimizer_weight,
+                )
+                max_deviation = max(max_deviation, guided)
+                reexecuted += 1
                 continue
             except Exception as exc:  # noqa: BLE001
                 findings.append(
@@ -1417,15 +1435,29 @@ def _trajectory_findings(
 
 
 def tie_overflow_finding(
-    overflow: Any, claimed: Sequence[float], *, epsilon: float, step: int
-) -> "AuditFinding":
+    overflow: Any,
+    claimed: Sequence[float],
+    *,
+    epsilon: float,
+    step: int,
+    successor: Sequence[float] | None = None,
+    optimizer_weight: float = 0.0,
+) -> "AuditFinding | None":
     """Verdict for a step with more near-tied max-pool branches than replayed.
 
-    The coordinates upstream of the tied pools cannot be decided, so they
+    A claim within epsilon of an execution the guided search tried passes
+    (None): each one is a genuine replay of the step. Under v3 the optimizer
+    state must match the same replay (`guided_overflow_deviation`). Otherwise
+    the coordinates upstream of the tied pools cannot be decided, so they
     abstain (invariant 5: undecidable is INCONCLUSIVE, never FAIL). Every
     other coordinate is branch-independent and still decides: a fabricated
     step fails there, so an all-ties model does not buy an abstention.
     """
+    guided = guided_overflow_deviation(
+        overflow, claimed, successor=successor, optimizer_weight=optimizer_weight
+    )
+    if guided is not None and guided <= epsilon:
+        return None
     if len(overflow.primary) != len(claimed) or len(overflow.routed) != len(claimed):
         return AuditFinding(FINDING_NOT_REEXECUTABLE, step=step)
     branch_free = max(
@@ -1447,6 +1479,53 @@ def tie_overflow_finding(
             detail=f"branch-independent linf={branch_free:.3e}>eps={epsilon:.3e}",
         )
     return AuditFinding(FINDING_NOT_REEXECUTABLE, step=step, detail=str(overflow)[:120])
+
+
+def overflow_candidates(overflow: Any) -> list[tuple[list[float], Any, tuple[int, ...]]]:
+    """The guided search's replays as `(θ, o | None, markers)` triples.
+
+    `step_candidates` reports bare parameter vectors and
+    `step_candidates_with_optimizer` reports triples; both normalise here.
+    """
+    normalised = []
+    for candidate in getattr(overflow, "candidates", ()):
+        if isinstance(candidate, tuple):
+            theta, optimizer, *rest = candidate
+            markers = tuple(rest[0]) if rest else ()
+            normalised.append(
+                (list(theta), None if optimizer is None else list(optimizer), markers)
+            )
+        else:
+            normalised.append((list(candidate), None, ()))
+    return normalised
+
+
+def guided_overflow_deviation(
+    overflow: Any,
+    claimed: Sequence[float],
+    *,
+    successor: Sequence[float] | None = None,
+    optimizer_weight: float = 0.0,
+) -> float | None:
+    """Check 4's deviation against the closest guided replay, or None.
+
+    Same rule as an enumerated step: under v3 a replay must have the claimed
+    optimizer layout and θ and `o` are taken from that one replay (ADR 0049).
+    """
+    deviations = []
+    for theta, optimizer, markers in overflow_candidates(overflow):
+        if len(theta) != len(claimed):
+            continue
+        if successor is not None and (
+            optimizer is None or not _same_layout(optimizer, markers, successor)
+        ):
+            continue
+        deviation = _combined_deviation(
+            theta, claimed, optimizer, successor, optimizer_weight
+        )
+        if math.isfinite(deviation):
+            deviations.append(deviation)
+    return min(deviations) if deviations else None
 
 
 def _successor_optimizer_state(
@@ -1544,15 +1623,21 @@ def _combined_deviation(
     )
 
 
-def recompute_candidates_with_optimizer(reexecutor: Any, **step: Any) -> list[Any]:
+def recompute_candidates_with_optimizer(
+    reexecutor: Any, *, claimed: Sequence[float] | None = None, **step: Any
+) -> list[Any]:
     """Every honest `(θ_i, o_i)` of one step (ADR 0049).
 
     A backend that cannot report the optimizer state cannot decide a v3
-    step; the caller turns this error into an abstention.
+    step; the caller turns this error into an abstention. ``claimed`` only
+    guides the tie search past the exhaustive cap, as in
+    `recompute_candidates`.
     """
     enumerate_candidates = getattr(reexecutor, "step_candidates_with_optimizer", None)
     if not callable(enumerate_candidates):
         raise NotImplementedError("re-executor cannot report the optimizer state")
+    if claimed is not None:
+        step = {**step, "claimed": claimed}
     candidates = []
     for candidate in enumerate_candidates(**step):
         theta, optimizer, *rest = candidate
@@ -1561,11 +1646,18 @@ def recompute_candidates_with_optimizer(reexecutor: Any, **step: Any) -> list[An
     return candidates
 
 
-def recompute_candidates(reexecutor: Any, **step: Any) -> list[Any]:
+def recompute_candidates(
+    reexecutor: Any, *, claimed: Sequence[float] | None = None, **step: Any
+) -> list[Any]:
     """Every honest result of one step: `step_candidates` when the backend
-    enumerates near-tie branches, else its single `step` result."""
+    enumerates near-tie branches, else its single `step` result.
+
+    ``claimed`` (the worker's state_after) only guides the tie search past
+    the exhaustive cap; it never becomes a candidate itself."""
     enumerate_candidates = getattr(reexecutor, "step_candidates", None)
     if callable(enumerate_candidates):
+        if claimed is not None:
+            return list(enumerate_candidates(**step, claimed=claimed))
         return list(enumerate_candidates(**step))
     recomputed = reexecutor.step(**step)
     return [] if recomputed is None else [recomputed]

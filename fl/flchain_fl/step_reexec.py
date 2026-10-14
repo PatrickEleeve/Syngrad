@@ -30,22 +30,30 @@ from __future__ import annotations
 from typing import Any, Sequence
 
 __all__ = [
+    "MAX_GUIDED_RUNS",
+    "MAX_GUIDED_WINDOWS",
     "MAX_TIE_BRANCHES",
     "MAX_TIE_WINDOWS",
-    "TIE_RELATIVE_GAP",
+    "TIE_TOLERANCE",
     "TieOverflowError",
     "TorchStepReexecutor",
 ]
 
 #: A max-pool window is a *near-tie* when its runner-up is within this
-#: fraction of the winner (2^-20, about 8 float32 ulps). Hosts with different
-#: SIMD kernels (AVX-512 vs AVX2) sum convolutions in different orders, so a
-#: window this close can pick a different winner on each host. That routes the
-#: gradient to a different position and moves the parameters by a
-#: learning-rate-sized amount, not a rounding-sized one: the first fleet
-#: calibration saw exactly one such window (gap 1.3e-8) produce a 2.3e-4
-#: deviation, against 1.8e-7 for every other step.
-TIE_RELATIVE_GAP = 2.0**-20
+#: fraction of the largest magnitude in the pool's input tensor. Hosts with
+#: different SIMD kernels (AVX-512 vs AVX2) sum convolutions in different
+#: orders, so a window this close can pick a different winner on each host.
+#: That routes the gradient to a different position and moves the upstream
+#: parameters by a learning-rate-sized amount, not a rounding-sized one.
+#:
+#: The tolerance is absolute (scaled to the tensor), not relative to the
+#: window's own values: a convolution output sums products that largely
+#: cancel, so its rounding error follows the size of the summands, not of the
+#: result. Measured AVX-512 vs AVX2 differences reach 3.6e-7 of the tensor
+#: maximum (up to 1.2e-4 relative to a small element); 2^-17 (7.6e-6) keeps a
+#: 20x margin. A per-element 8-ulp rule (the first version of ADR 0048) missed
+#: a flip with a 1.1e-3 deviation in the first fleet validation corpus.
+TIE_TOLERANCE = 2.0**-17
 
 #: Re-executing every winner assignment costs one step per combination of
 #: near-tied positions. Honest steps almost never have more than one tied
@@ -54,6 +62,15 @@ TIE_RELATIVE_GAP = 2.0**-20
 #: from becoming an abstention a worker can buy).
 MAX_TIE_WINDOWS = 4
 MAX_TIE_BRANCHES = 16
+
+#: Past the exhaustive cap, the auditor searches the branches guided by the
+#: worker's claimed state: one tied window at a time, keep a winner when it
+#: moves the replay closer (L2) to the claim. Cost is linear in the tied
+#: positions, not exponential. The first portable-numerics probe hit an honest
+#: step with 5 tied windows / 256 branches (round 900004, step 11). Both caps
+#: count replays, not seconds, so every verifier reaches the same verdict.
+MAX_GUIDED_WINDOWS = 16
+MAX_GUIDED_RUNS = 96
 
 
 class TieOverflowError(RuntimeError):
@@ -65,12 +82,25 @@ class TieOverflowError(RuntimeError):
     ``primary`` is branch-independent and still has to match: a worker that
     fabricated its step fails there, so a degenerate all-ties model cannot
     turn an audit into an abstention without doing the work.
+
+    ``candidates`` holds the genuine executions a guided search tried (see
+    `MAX_GUIDED_WINDOWS`). The search can miss the honest branch, so a claim
+    within epsilon of one of them passes, but a claim near none of them is
+    still undecided on the routed coordinates, never a FAIL on its own.
     """
 
-    def __init__(self, message: str, *, primary: list[float], routed: list[bool]):
+    def __init__(
+        self,
+        message: str,
+        *,
+        primary: list[float],
+        routed: list[bool],
+        candidates: Sequence[list[float]] = (),
+    ):
         super().__init__(message)
         self.primary = primary
         self.routed = routed
+        self.candidates = list(candidates)
 
 
 class TorchStepReexecutor:
@@ -144,17 +174,25 @@ class TorchStepReexecutor:
         optimizer_before: Sequence[float],
         batch: Sequence[Any],
         hyper_params: dict[str, Any],
+        claimed: Sequence[float] | None = None,
     ) -> list[list[float]]:
-        """Every honest parameter result of this step, primary first."""
-        return [
-            parameters
-            for parameters, *_optimizer in self.step_candidates_with_optimizer(
+        """Every honest parameter result of this step, primary first.
+
+        A `TieOverflowError` carries bare parameter vectors here, like the
+        candidates themselves.
+        """
+        try:
+            candidates = self.step_candidates_with_optimizer(
                 state_before=state_before,
                 optimizer_before=optimizer_before,
                 batch=batch,
                 hyper_params=hyper_params,
+                claimed=claimed,
             )
-        ]
+        except TieOverflowError as overflow:
+            overflow.candidates = [parameters for parameters, *_ in overflow.candidates]
+            raise
+        return [parameters for parameters, *_optimizer in candidates]
 
     def step_candidates_with_optimizer(
         self,
@@ -163,6 +201,7 @@ class TorchStepReexecutor:
         optimizer_before: Sequence[float],
         batch: Sequence[Any],
         hyper_params: dict[str, Any],
+        claimed: Sequence[float] | None = None,
     ) -> list[tuple[list[float], list[float], tuple[int, ...]]]:
         """Every honest `(θ_i, o_i, markers)` result of this step, primary first.
 
@@ -174,12 +213,16 @@ class TorchStepReexecutor:
         so a near-tie branch (ADR 0048) yields one consistent pair: a worker
         cannot take θ from one branch and the momentum from another (ADR 0049).
 
-        A max-pool window whose top two inputs are within `TIE_RELATIVE_GAP`
+        A max-pool window whose top two inputs are within `TIE_TOLERANCE`
         has no host-independent winner. This re-executes the step once per
         winner assignment of those windows; an honest worker's state matches
         one of them. Each candidate is a genuine execution of the revealed
         step, so accepting the closest one lets a worker choose only among
         honest outcomes: a skipped or fabricated step matches none of them.
+
+        Past the exhaustive cap, ``claimed`` (the worker's state_after)
+        guides a bounded search whose tries ride on the `TieOverflowError`
+        as `(θ_i, o_i, markers)` triples from one execution each.
         """
         import itertools
 
@@ -198,6 +241,12 @@ class TorchStepReexecutor:
         for _layer, _window, positions in ties:
             branches *= len(positions)
         if len(ties) > MAX_TIE_WINDOWS or branches > MAX_TIE_BRANCHES:
+            searched: list[Any] = []
+            if claimed is not None and len(ties) <= MAX_GUIDED_WINDOWS:
+                searched = self._guided_search(
+                    state_before, optimizer_before, batch, hyper_params,
+                    ties=ties, primary=primary, claimed=claimed,
+                )
             raise TieOverflowError(
                 f"{len(ties)} near-tied max-pool windows ({branches} branches) "
                 f"exceed the replay cap of {MAX_TIE_WINDOWS} windows / "
@@ -206,6 +255,7 @@ class TorchStepReexecutor:
                 routed=self._routed_mask(
                     state_before, batch, sorted({layer for layer, *_ in ties})
                 ),
+                candidates=searched,
             )
         # Force every combination of tied winners. Which position the pool
         # itself picks on a tie is an implementation detail, so the primary
@@ -227,6 +277,66 @@ class TorchStepReexecutor:
             if candidate is not None:
                 candidates.append(candidate)
         return candidates
+
+    def _guided_search(
+        self,
+        state_before: Sequence[float],
+        optimizer_before: Sequence[float],
+        batch: Sequence[Any],
+        hyper_params: dict[str, Any],
+        *,
+        ties: list[tuple[int, int, tuple[int, ...]]],
+        primary: tuple[list[float], list[float], tuple[int, ...]],
+        claimed: Sequence[float],
+    ) -> list[tuple[list[float], list[float], tuple[int, ...]]]:
+        """Coordinate search over tied winners toward the claimed state.
+
+        Each tied window routes its gradient into its own positions, so the
+        windows' effects on the update are close to additive: fixing one
+        wrong winner brings the replay closer to the claim whatever the
+        others are. L2, not L-inf, drives the search for that reason: L-inf
+        ignores every window but the one at the largest coordinate. Returns
+        every execution tried, primary first, each with its own optimizer
+        state; the auditor applies epsilon. Only the parameters steer the
+        search, since the claim being matched is `state_after`.
+        """
+        if len(claimed) != len(primary[0]):
+            return [primary]
+
+        def distance(state: Sequence[float]) -> float:
+            return sum((float(a) - float(b)) ** 2 for a, b in zip(state, claimed, strict=True))
+
+        tried = [primary]
+        best = distance(primary[0])
+        chosen: dict[int, int] = {}
+        runs = 0
+        improved = True
+        while improved and best > 0.0 and runs < MAX_GUIDED_RUNS:
+            improved = False
+            for index, (_layer, _window, positions) in enumerate(ties):
+                for position in positions:
+                    if chosen.get(index) == position or runs >= MAX_GUIDED_RUNS:
+                        continue
+                    trial = {**chosen, index: position}
+                    forced = [
+                        (ties[i][0], ties[i][1], winner) for i, winner in sorted(trial.items())
+                    ]
+                    runs += 1
+                    candidate = self._run(
+                        state_before,
+                        optimizer_before,
+                        batch,
+                        hyper_params,
+                        flips=forced,
+                        with_optimizer=True,
+                    )
+                    if candidate is None or len(candidate[0]) != len(claimed):
+                        continue
+                    tried.append(candidate)
+                    score = distance(candidate[0])
+                    if score < best:
+                        best, chosen, improved = score, trial, True
+        return tried
 
     def _run(
         self,
@@ -377,7 +487,8 @@ def _tie_recorder(
 ) -> Any:
     """Forward pre-hook: note windows whose winner is not host-independent.
 
-    A window is tied when positions within `TIE_RELATIVE_GAP` of its maximum
+    A window is tied when positions within `TIE_TOLERANCE` (times the
+    largest magnitude in the pool input) of its maximum
     lead to different branches. Two positions lead to the same branch only
     when they are the same point of the computation, which shows as equal
     values in *every* channel (flat image background). Bit-equality in the
@@ -405,7 +516,8 @@ def _tie_recorder(
                 same.unsqueeze(1).expand(n, c, spatial, area, area).reshape(-1, area, area)
             )
             top, arg = windows.max(dim=1)
-            close = windows >= (top - TIE_RELATIVE_GAP * top.abs()).unsqueeze(1)
+            tolerance = TIE_TOLERANCE * h.abs().max()
+            close = windows >= (top - tolerance).unsqueeze(1)
             differs = ~same_rows[torch.arange(windows.shape[0]), arg]
             # A window whose maximum is <= 0 sits behind a ReLU that passes no
             # gradient, so which position wins cannot change the update.
@@ -423,9 +535,9 @@ def _tie_recorder(
 def _tie_flipper(pool: Any, flips: Sequence[tuple[int, int]]) -> Any:
     """Forward pre-hook: make a chosen tied position win its window.
 
-    The position is raised just past the window maximum, a change no larger
-    than the tie gap itself, so forward values move by float noise while the
-    gradient takes that position's branch.
+    The position is raised just past the window maximum. Only the pooled
+    output travels downstream, and it moves by a float-noise-sized margin,
+    while the gradient takes that position's branch.
     """
     import torch
 
@@ -434,10 +546,13 @@ def _tie_flipper(pool: Any, flips: Sequence[tuple[int, int]]) -> Any:
         with torch.no_grad():
             windows = _windows(pool, h)
             bump = torch.zeros_like(windows)
+            # Only the pooled output travels downstream, and it becomes the
+            # window maximum plus this margin: a float-noise-sized change.
+            margin = TIE_TOLERANCE * h.abs().max() / 64
             for window, position in flips:
                 top = windows[window].max()
                 lift = top - windows[window, position]
-                bump[window, position] = lift + TIE_RELATIVE_GAP * top.abs() / 4
+                bump[window, position] = lift + margin
         return (h + _unwindow(pool, bump, h),)
 
     return hook

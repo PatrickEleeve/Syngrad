@@ -24,7 +24,9 @@ from flchain_fl.trainer import LocalTrainer  # noqa: E402
 from flchain_fl.transcript_audit import (  # noqa: E402
     FINDING_NOT_REEXECUTABLE,
     FINDING_STEP_MISMATCH,
+    guided_overflow_deviation,
     recompute_candidates,
+    recompute_candidates_with_optimizer,
     tie_overflow_finding,
 )
 
@@ -196,3 +198,113 @@ def test_backends_without_enumeration_fall_back_to_one_step():
 
     assert recompute_candidates(Plain(), state_before=[]) == [[1.0, 2.0]]
     assert recompute_candidates(Broken(), state_before=[]) == []
+
+
+def _other_host_branch(replay, step, windows, flipped):
+    """The honest state of a host that broke the given windows' ties the other way."""
+    ties = []
+    replay._run(
+        step["state_before"], step["optimizer_before"], step["batch"],
+        step["hyper_params"], record_ties=ties,
+    )
+    assert len(ties) == windows
+    # In every _tied_image window the pool picks position 0; position 1 is
+    # the one-ulp runner-up another host can round into the lead.
+    forced = [(ties[i][0], ties[i][1], ties[i][2][1]) for i in flipped]
+    return replay._run(
+        step["state_before"], step["optimizer_before"], step["batch"],
+        step["hyper_params"], flips=forced,
+    )
+
+
+def test_past_the_cap_a_guided_search_finds_an_honest_hosts_branch():
+    windows = MAX_TIE_WINDOWS + 1  # 5 windows, 32 branches: over both caps
+    step = _step(windows)
+    replay = TorchStepReexecutor(_factory(windows))
+    honest = _other_host_branch(replay, step, windows, flipped=[0, 2, 3])
+    assert _linf(honest, replay.step(**step)) > 1e-2
+    with pytest.raises(TieOverflowError) as raised:
+        replay.step_candidates(**step, claimed=honest)
+    overflow = raised.value
+    # Linear, not exponential: far fewer replays than the 32 branches.
+    assert 1 < len(overflow.candidates) <= 1 + 2 * windows * 2
+    assert min(_linf(c, honest) for c in overflow.candidates) < 1e-6
+    assert tie_overflow_finding(overflow, honest, epsilon=1e-4, step=3) is None
+
+
+def test_the_guided_search_cannot_turn_a_skipped_step_into_a_pass():
+    windows = MAX_TIE_WINDOWS + 1
+    step = _step(windows)
+    replay = TorchStepReexecutor(_factory(windows))
+    with pytest.raises(TieOverflowError) as raised:
+        replay.step_candidates(**step, claimed=step["state_before"])
+    finding = tie_overflow_finding(
+        raised.value, step["state_before"], epsilon=1e-4, step=3
+    )
+    assert finding is not None and finding.kind == FINDING_STEP_MISMATCH
+
+
+def test_the_audit_path_passes_the_claim_to_the_search():
+    windows = MAX_TIE_WINDOWS + 1
+    step = _step(windows)
+    replay = TorchStepReexecutor(_factory(windows))
+    honest = _other_host_branch(replay, step, windows, flipped=[1, 4])
+    with pytest.raises(TieOverflowError) as raised:
+        recompute_candidates(replay, claimed=honest, **step)
+    assert min(_linf(c, honest) for c in raised.value.candidates) < 1e-6
+
+
+def _momentum_factory(windows: int):
+    def build():
+        model, _optimizer, loss_fn = _factory(windows)()
+        return model, torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9), loss_fn
+
+    return build
+
+
+def test_v3_guided_search_keeps_parameters_and_momentum_from_one_replay():
+    """PoTT v3 (ADR 0049) past the cap: each guided replay is a (θ, o) pair."""
+    windows = MAX_TIE_WINDOWS + 1
+    step = {**_step(windows), "hyper_params": {"optimizer": "SGD", "learning_rate": 0.1}}
+    replay = TorchStepReexecutor(_momentum_factory(windows))
+    ties = []
+    replay._run(
+        step["state_before"], step["optimizer_before"], step["batch"],
+        step["hyper_params"], record_ties=ties,
+    )
+    forced = [(ties[i][0], ties[i][1], ties[i][2][1]) for i in (0, 2, 3)]
+    theta, momentum, _markers = replay._run(
+        step["state_before"], step["optimizer_before"], step["batch"],
+        step["hyper_params"], flips=forced, with_optimizer=True,
+    )
+    with pytest.raises(TieOverflowError) as raised:
+        recompute_candidates_with_optimizer(replay, claimed=theta, **step)
+    overflow = raised.value
+    assert all(isinstance(candidate, tuple) for candidate in overflow.candidates)
+    deviation = guided_overflow_deviation(
+        overflow, theta, successor=momentum, optimizer_weight=0.1
+    )
+    assert deviation is not None and deviation < 1e-6
+    assert tie_overflow_finding(
+        overflow, theta, epsilon=1e-4, step=3, successor=momentum, optimizer_weight=0.1
+    ) is None
+
+    # The honest branch's θ with another branch's momentum matches no replay.
+    _theta, primary_momentum, _ = replay._run(
+        step["state_before"], step["optimizer_before"], step["batch"],
+        step["hyper_params"], with_optimizer=True,
+    )
+    assert tie_overflow_finding(
+        overflow, theta, epsilon=1e-4, step=3,
+        successor=primary_momentum, optimizer_weight=0.1,
+    ) is not None
+
+
+def test_the_parameter_api_reports_bare_vectors_on_overflow():
+    windows = MAX_TIE_WINDOWS + 1
+    step = _step(windows)
+    replay = TorchStepReexecutor(_momentum_factory(windows))
+    with pytest.raises(TieOverflowError) as raised:
+        replay.step_candidates(**step, claimed=step["state_before"])
+    assert raised.value.candidates
+    assert all(isinstance(candidate, list) for candidate in raised.value.candidates)
