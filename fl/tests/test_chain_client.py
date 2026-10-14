@@ -200,7 +200,12 @@ def test_task_epoch_settlement_query_uses_task_scoped_marker():
     ]
 
 
-def test_submit_round_challenge_encodes_protocol_6_completion_evidence():
+@pytest.mark.parametrize("protocol_version", [6, 7])
+def test_submit_round_challenge_encodes_protocol_6_completion_evidence(
+    protocol_version,
+):
+    # Protocol 7 keeps the protocol-6 completion meaning, so a receipt
+    # journaled before the upgrade stays submittable (runtime accepts 6 | 7).
     calls = []
 
     class _Substrate:
@@ -222,7 +227,7 @@ def test_submit_round_challenge_encodes_protocol_6_completion_evidence():
         {
             "SelectiveOmissionV3": {
                 "worker": "5Worker",
-                "protocol_version": 7,
+                "protocol_version": protocol_version,
                 "payload_root": payload_root,
                 "chunk_index": (1 << 32) - 1,
                 "chunk_hash": masked_payload_hash,
@@ -242,7 +247,7 @@ def test_submit_round_challenge_encodes_protocol_6_completion_evidence():
                 "evidence": {
                     "SelectiveOmissionV3": {
                         "worker": "resolved:5Worker",
-                        "protocol_version": 7,
+                        "protocol_version": protocol_version,
                         "payload_root": list(payload_root),
                         "chunk_index": (1 << 32) - 1,
                         "chunk_hash": list(masked_payload_hash),
@@ -281,6 +286,7 @@ def _validation_only_challenge_client():
         ("protocol_version", 6.0),
         ("protocol_version", "6"),
         ("protocol_version", 5),
+        ("protocol_version", 8),
         ("chunk_index", True),
         ("chunk_index", float((1 << 32) - 1)),
         ("chunk_index", str((1 << 32) - 1)),

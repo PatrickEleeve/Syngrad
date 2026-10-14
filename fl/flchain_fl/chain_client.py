@@ -15,7 +15,7 @@ from ._encoding import mapping_get as _mapping_get
 from .config import normalize_deployment_mode
 from .receipts import (
     COMPLETION_RECEIPT_INDEX,
-    COMPLETION_RECEIPT_PROTOCOL_VERSION,
+    COMPLETION_RECEIPT_PROTOCOL_VERSIONS,
 )
 from .vss_prover import CommitmentBundle, PublicParams
 
@@ -2742,10 +2742,10 @@ class SubstrateRPCClient:
                 protocol_version, int
             ):
                 raise TypeError("SelectiveOmissionV3 protocol_version must be an int")
-            if protocol_version != COMPLETION_RECEIPT_PROTOCOL_VERSION:
+            if protocol_version not in COMPLETION_RECEIPT_PROTOCOL_VERSIONS:
                 raise ValueError(
-                    "SelectiveOmissionV3 protocol_version must be the protocol-6 "
-                    "completion-receipt version"
+                    "SelectiveOmissionV3 protocol_version must be a protocol-6 "
+                    "or protocol-7 completion-receipt version"
                 )
             chunk_index = payload["chunk_index"]
             if isinstance(chunk_index, bool) or not isinstance(chunk_index, int):
