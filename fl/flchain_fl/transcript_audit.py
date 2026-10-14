@@ -79,6 +79,7 @@ from .pott import (
     transcript_leaf,
     verify_merkle_path,
 )
+from .runtime_profile import AUDITABLE_OPTIMIZERS
 from .step_reexec import TieOverflowError
 
 __all__ = [
@@ -144,7 +145,7 @@ FINDING_OPTIMIZER_STATE_MISMATCH = "optimizer_state_mismatch"
 #: Optimizers whose state the v3 successor check is defined for. AdamW's
 #: second moment `v ≈ g²` sits below the state-hash grid, so its continuity
 #: stays undecided (soft) until it has its own quantization (ADR 0049).
-_OPTIMIZER_CONTINUITY_SUPPORTED = frozenset({"SGD"})
+_OPTIMIZER_CONTINUITY_SUPPORTED = AUDITABLE_OPTIMIZERS
 
 #: Findings that describe what the verifier could not determine rather than
 #: what the worker did. Alone they yield INCONCLUSIVE, never FAIL.

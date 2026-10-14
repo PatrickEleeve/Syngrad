@@ -22,6 +22,12 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- The `lora` model family now trains with SGD with momentum instead of
+  AdamW, so PoTT v3 can audit its optimizer-state continuity (ADR 0049).
+  The default learning rate moves from `5e-4` to `3e-2`. A runtime profile
+  that names any optimizer outside `AUDITABLE_OPTIMIZERS` (`SGD`) is
+  rejected, so no calibration policy can be issued for AdamW. A production
+  worker whose optimizer is not auditable refuses to train.
 - The Python package (still 0.4.0) removes the Flower adapter's pseudo-verification gate. A
   normal `FitRes` cannot reproduce the salted V2 update Merkle root, so
   `FedAvgChain` now rejects production mode, all legacy chain lookup arguments,

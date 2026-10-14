@@ -54,7 +54,7 @@ worker's update.
 | Closes per-step forgery | Yes (by forbidding state) | **No** | Yes for every forged edge adjacent to an audited step (≈ m/k per edge) |
 | Closes `o_0` forgery | Yes | Yes | Yes |
 | `mnist-cnn` | Uncalibratable unless momentum is set to 0 (dynamics change) | Dynamics change (per-round reset) | Dynamics change (per-round reset) |
-| `lora` / AdamW | Uncalibratable | Still open | Stays INCONCLUSIVE until optimizer-state quantization is designed |
+| `lora` / AdamW | Uncalibratable | Still open | Stays INCONCLUSIVE until optimizer-state quantization is designed (follow-up: `lora` now uses SGD momentum, and runtime profiles reject AdamW) |
 | `demo` / `demo-v2` | Unchanged dynamics | Unchanged dynamics | Unchanged dynamics |
 | Leaf / root / golden vectors | Unchanged | Unchanged | **Unchanged.** `o_i` is already committed as leaf `i+1`'s `optimizer_before`; only the reveal and check 4 grow |
 | Versioning | Policy re-pin | Policy re-pin + worker change | In-band `pott_version = 3` in the hyper preimage, so that the successor preimage is mandatory, **plus an `FL_PROTOCOL_VERSION` bump** (the signed reveal grows a mandatory field: AGENTS.md invariant 9); runtime storage and `spec_version` are untouched |

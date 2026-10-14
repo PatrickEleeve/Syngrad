@@ -128,6 +128,8 @@ def test_lora_trainer_adapter_only_update_vector(monkeypatch):
         pytest.skip(f"LoRA base model unavailable: {exc}")
 
     assert trainer.adapter_only is True
+    # PoTT v3 audits SGD optimizer-state continuity, never AdamW (ADR 0049).
+    assert type(trainer.optimizer).__name__ == "SGD"
     adapter_vec, manifest = flatten_trainable_state(trainer.model)
     total_params = sum(p.numel() for p in trainer.model.parameters())
     # The committed update space is the adapter only — a small fraction of

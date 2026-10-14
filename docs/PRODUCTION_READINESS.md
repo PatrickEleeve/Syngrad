@@ -170,8 +170,11 @@ honest bounds; in brief:
    * The launch / calibration profile stays restricted to stateless
      optimizers (`demo` / `demo-v2`) until B4 runs on the v3 auditor. Only
      then may `mnist-cnn` (SGD momentum) receive a production policy.
-   * `lora` (AdamW) stays INCONCLUSIVE until optimizer-state quantization is
-     designed.
+   * `lora` trains with SGD with momentum, so it falls under the same v3
+     check as `mnist-cnn`. AdamW stays INCONCLUSIVE, and
+     `validate_runtime_profile` rejects it, so no AdamW task can receive a
+     calibration policy until a separate optimizer-state quantization ADR
+     exists.
    * A forger that touches a single edge is caught only when that edge's
      preceding step is sampled (≈ m/k per round). No deterrence argument
      prices this poisoning channel yet.

@@ -249,7 +249,7 @@ def build_lora_trainer(
     base_model: str | None = None,
     lora_r: int | None = None,
     lora_alpha: int | None = None,
-    learning_rate: float = 5e-4,
+    learning_rate: float = 3e-2,
     seed: int = 0,
 ) -> LocalTrainer:
     """A LocalTrainer over a PEFT LoRA-wrapped causal LM (M6 adapter path).
@@ -265,6 +265,8 @@ def build_lora_trainer(
     * The returned trainer carries ``adapter_only=True``; set
       ``FLCHAIN_LORA_DENSE=1`` to keep the dense full-state delta
       (benchmarks only).
+    * The optimizer is SGD with momentum so PoTT v3 can audit its state
+      continuity; AdamW is not auditable (ADR 0049).
     """
     transformers, peft = _require_lora_deps()
     torch.manual_seed(seed)
@@ -291,7 +293,9 @@ def build_lora_trainer(
     samples = synthetic_lm_batches(vocab_size, seed=seed)
     loader = TorchDataLoader(samples, batch_size=batch_size, shuffle=True)
     trainable = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=learning_rate)
+    # SGD with momentum, not AdamW: PoTT v3 can audit SGD optimizer-state
+    # continuity, while AdamW audits are always INCONCLUSIVE (ADR 0049).
+    optimizer = torch.optim.SGD(trainable, lr=learning_rate, momentum=0.9)
 
     trainer = LocalTrainer(
         model=model,

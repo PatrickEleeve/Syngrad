@@ -7157,17 +7157,30 @@ def preflight_execution_profile(
 
     from .runtime_profile import build_runtime_profile, runtime_profile_fingerprint
 
-    local = bytes.fromhex(
-        runtime_profile_fingerprint(
-            build_runtime_profile(
-                trainer,
-                model_name=model_name,
-                batch_size=batch_size,
-                max_grad_norm=max_grad_norm,
-                scale_log2=scale_log2,
+    try:
+        local = bytes.fromhex(
+            runtime_profile_fingerprint(
+                build_runtime_profile(
+                    trainer,
+                    model_name=model_name,
+                    batch_size=batch_size,
+                    max_grad_norm=max_grad_norm,
+                    scale_log2=scale_log2,
+                )
             )
         )
-    )
+    except ValueError as exc:
+        # e.g. a non-auditable optimizer (AdamW): no policy can match it.
+        if deployment_mode == "production":
+            raise RuntimeError(
+                f"execution-profile preflight failed: {exc}; refusing to train "
+                "a round no audit could decide"
+            ) from exc
+        return {
+            "event": "execution_profile_unauditable",
+            "detail": str(exc),
+            "policy_id": policy.get("policy_id"),
+        }
     if local != expected:
         if deployment_mode == "production":
             raise RuntimeError(
