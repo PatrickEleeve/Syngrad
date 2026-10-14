@@ -34,9 +34,11 @@ __all__ = [
     "MAX_GUIDED_WINDOWS",
     "MAX_TIE_BRANCHES",
     "MAX_TIE_WINDOWS",
+    "GATE_KEEP",
     "TIE_TOLERANCE",
     "TieOverflowError",
     "TorchStepReexecutor",
+    "gate_open",
 ]
 
 #: A max-pool window is a *near-tie* when its runner-up is within this
@@ -71,6 +73,29 @@ MAX_TIE_BRANCHES = 16
 #: count replays, not seconds, so every verifier reaches the same verdict.
 MAX_GUIDED_WINDOWS = 16
 MAX_GUIDED_RUNS = 96
+
+#: Gate ties (ReLU feeding a max-pool). A pool window whose every input is a
+#: ReLU-zeroed value passes no gradient on this host, so it is not a winner
+#: tie. But when one of those ReLU inputs sits within `TIE_TOLERANCE` (of the
+#: ReLU input's largest magnitude) of zero, another host's summation order can
+#: put it on the positive side: there it passes the ReLU, wins the window and
+#: routes the full upstream gradient into the layer below. The second fleet
+#: calibration hit exactly this (cpu-v2, round 100246 step 46: pre-activation
+#: +9.3e-8 on Intel, -7.5e-8 on AMD, deviation 1.97e-4 with every max-pool
+#: branch replayed). Such a window is recorded with these position codes:
+#: `GATE_KEEP` replays it as this host computed it (closed), and
+#: `gate_open(p)` forces position `p` to pass its ReLU and win the window.
+GATE_KEEP = -1
+
+
+def gate_open(position: int) -> int:
+    """Position code that opens the ReLU gate at `position` (see GATE_KEEP)."""
+    return -2 - int(position)
+
+
+def _gate_position(code: int) -> int | None:
+    """The window position a gate-open code forces, else None."""
+    return -2 - code if code <= -2 else None
 
 
 class TieOverflowError(RuntimeError):
@@ -315,7 +340,7 @@ class TorchStepReexecutor:
             improved = False
             for index, (_layer, _window, positions) in enumerate(ties):
                 for position in positions:
-                    if chosen.get(index) == position or runs >= MAX_GUIDED_RUNS:
+                    if chosen.get(index, GATE_KEEP) == position or runs >= MAX_GUIDED_RUNS:
                         continue
                     trial = {**chosen, index: position}
                     forced = [
@@ -358,17 +383,33 @@ class TorchStepReexecutor:
             if isinstance(module, torch.nn.MaxPool2d) and _tileable(module)
         ]
         handles = []
+        # ReLU output -> its input, so a pool can see whether a zero it pools
+        # is a near-zero pre-activation (a gate tie). Holding the tensors keeps
+        # their ids from being reused within this one execution.
+        relu_inputs: dict[int, tuple[Any, Any]] = {}
+        if record_ties is not None or flips:
+            for module in model.modules():
+                if isinstance(module, torch.nn.ReLU) and not module.inplace:
+                    handles.append(
+                        module.register_forward_hook(
+                            lambda _m, args, output: relu_inputs.__setitem__(
+                                id(output), (output, args[0])
+                            )
+                        )
+                    )
         for layer, pool in enumerate(pools):
             if record_ties is not None:
                 handles.append(
                     pool.register_forward_pre_hook(
-                        _tie_recorder(layer, pool, record_ties)
+                        _tie_recorder(layer, pool, record_ties, relu_inputs)
                     )
                 )
             layer_flips = [(window, runner) for (lyr, window, runner) in flips if lyr == layer]
             if layer_flips:
                 handles.append(
-                    pool.register_forward_pre_hook(_tie_flipper(pool, layer_flips))
+                    pool.register_forward_pre_hook(
+                        _tie_flipper(pool, layer_flips, relu_inputs)
+                    )
                 )
         try:
             return self._execute(
@@ -482,8 +523,21 @@ def _unwindow(pool: Any, windows: Any, like: Any) -> Any:
     )
 
 
+def _relu_input(relu_inputs: dict[int, tuple[Any, Any]] | None, h: Any) -> Any:
+    """The pre-activation of a pool input that is a ReLU output, else None."""
+    if not relu_inputs:
+        return None
+    entry = relu_inputs.get(id(h))
+    if entry is None or entry[0] is not h or entry[1].shape != h.shape:
+        return None
+    return entry[1]
+
+
 def _tie_recorder(
-    layer: int, pool: Any, ties: list[tuple[int, int, tuple[int, ...]]]
+    layer: int,
+    pool: Any,
+    ties: list[tuple[int, int, tuple[int, ...]]],
+    relu_inputs: dict[int, tuple[Any, Any]] | None = None,
 ) -> Any:
     """Forward pre-hook: note windows whose winner is not host-independent.
 
@@ -516,7 +570,14 @@ def _tie_recorder(
                 same.unsqueeze(1).expand(n, c, spatial, area, area).reshape(-1, area, area)
             )
             top, arg = windows.max(dim=1)
-            tolerance = TIE_TOLERANCE * h.abs().max()
+            # Behind a ReLU the rounding error comes from the pre-activation,
+            # whose magnitude can exceed what survives the ReLU; scale by it,
+            # so a near-zero winner over dead positions on this host is the
+            # same tie that a host on the other side of zero records as a
+            # gate tie below.
+            x = _relu_input(relu_inputs, h)
+            scale = h.abs().max() if x is None else torch.maximum(h.abs().max(), x.abs().max())
+            tolerance = TIE_TOLERANCE * scale
             close = windows >= (top - tolerance).unsqueeze(1)
             differs = ~same_rows[torch.arange(windows.shape[0]), arg]
             # A window whose maximum is <= 0 sits behind a ReLU that passes no
@@ -528,32 +589,72 @@ def _tie_recorder(
                     if not any(bool(same_rows[window, position, kept]) for kept in chosen):
                         chosen.append(position)
                 ties.append((layer, int(window), tuple(chosen)))
+            # Gate ties: an all-zero window behind a ReLU whose input is
+            # within tolerance of zero at some position (see GATE_KEEP).
+            if x is not None:
+                gate_windows = _windows(pool, x)
+                near = (gate_windows.abs() <= tolerance) & (gate_windows <= 0)
+                gated = (top <= 0) & near.any(dim=1)
+                for window in gated.nonzero().flatten().tolist():
+                    opens = tuple(
+                        gate_open(position)
+                        for position in near[window].nonzero().flatten().tolist()
+                    )
+                    ties.append((layer, int(window), (GATE_KEEP, *opens)))
 
     return hook
 
 
-def _tie_flipper(pool: Any, flips: Sequence[tuple[int, int]]) -> Any:
+def _tie_flipper(
+    pool: Any,
+    flips: Sequence[tuple[int, int]],
+    relu_inputs: dict[int, tuple[Any, Any]] | None = None,
+) -> Any:
     """Forward pre-hook: make a chosen tied position win its window.
 
     The position is raised just past the window maximum. Only the pooled
     output travels downstream, and it moves by a float-noise-sized margin,
     while the gradient takes that position's branch.
+
+    A gate-open code (see `GATE_KEEP`) additionally lets the gradient through
+    that position's ReLU: `x - x.detach()` is zero in value but carries the
+    pre-activation's gradient, as on a host where it was positive.
+    `GATE_KEEP` leaves the window as this host computed it.
     """
     import torch
 
     def hook(_module: Any, args: tuple[Any, ...]) -> tuple[Any, ...]:
         h = args[0]
+        x = _relu_input(relu_inputs, h)
+        gates = []
         with torch.no_grad():
             windows = _windows(pool, h)
             bump = torch.zeros_like(windows)
+            gate_mask = torch.zeros_like(windows)
             # Only the pooled output travels downstream, and it becomes the
             # window maximum plus this margin: a float-noise-sized change.
             margin = TIE_TOLERANCE * h.abs().max() / 64
-            for window, position in flips:
+            if not margin > 0:
+                margin = torch.finfo(h.dtype).tiny
+            for window, code in flips:
+                if code == GATE_KEEP:
+                    continue
+                position = _gate_position(code)
+                if position is not None:
+                    gates.append((window, position))
+                else:
+                    position = code
                 top = windows[window].max()
                 lift = top - windows[window, position]
                 bump[window, position] = lift + margin
-        return (h + _unwindow(pool, bump, h),)
+            for window, position in gates:
+                gate_mask[window, position] = 1.0
+        out = h + _unwindow(pool, bump, h)
+        if gates:
+            if x is None:
+                raise RuntimeError("gate tie replayed without its ReLU input")
+            out = out + _unwindow(pool, gate_mask, h) * (x - x.detach())
+        return (out,)
 
     return hook
 

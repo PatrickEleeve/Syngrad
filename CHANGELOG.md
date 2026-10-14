@@ -22,6 +22,14 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- Step replay enumerates *gate ties* (ADR 0048): an all-zero max-pool
+  window behind a ReLU whose input is within tolerance of zero is replayed
+  both as computed and with that position passing its ReLU and winning.
+  The `cpu-v2` fleet validation failed one honest round on exactly this
+  (Intel +9.3e-8 vs AMD −7.5e-8 pre-activation, deviation 1.97e-4 > ε
+  1.23e-4). Behind a ReLU the tie tolerance now scales with the larger of
+  the pool input and the pre-activation. Changes fingerprinted replay
+  sources: recalibrate.
 - The `lora` model family now trains with SGD with momentum instead of
   AdamW, so PoTT v3 can audit its optimizer-state continuity (ADR 0049).
   The default learning rate moves from `5e-4` to `3e-2`. A runtime profile

@@ -74,15 +74,37 @@ That changes forward values by no more than the tie gap. The auditor (check
   (abstain on routed coordinates, FAIL only on branch-independent ones), so
   it can never turn into a FAIL. Caps count replays, not seconds, so every
   verifier reaches the same verdict.
+- **Gate ties (ReLU feeding a pool).** The `cpu-v2` validation corpus failed
+  one honest round (Intel → AMD, round 100246, step 46, deviation 1.97e-4
+  against ε 1.23e-4) with all 16 winner branches replayed. A two-VM
+  reproduction on the same CPU models pinned it down: one conv2
+  pre-activation was +9.3e-8 on Intel and −7.5e-8 on AMD. On Intel it passed
+  the ReLU and won a max-pool window whose other three inputs were ReLU
+  zeros, routing the full gradient into conv2 channel 4; on AMD the window
+  was all zeros and was skipped as gradient-free. The auditor now records an
+  all-zero window behind a ReLU as a *gate tie* when one of its ReLU inputs
+  is within tolerance of zero. Its branches are `GATE_KEEP` (as computed)
+  and `gate_open(p)`, which makes `p` win and adds `x − x.detach()` (zero in
+  value, the pre-activation's gradient) so the gradient passes that ReLU as
+  on the other host. Gate ties share the winner-tie caps and guided search.
+  For a pool behind a ReLU the tie tolerance now scales with the larger of
+  the pool input and the pre-activation, so the host on the positive side
+  records the same window as an ordinary winner tie. Every branch is still a
+  genuine execution of the revealed step.
 - **Cost.** One extra step per branch on the rare steps that have a
-  near-tie; none otherwise.
+  near-tie; none otherwise. On 120 locally audited `mnist-cnn` steps the
+  wider ReLU-scaled tolerance and gate ties raised the mean from 3.1 to 4.1
+  replays per audited step, with no new overflows.
 
 ## Limits
 
-- ReLU inputs within a few ulps of zero can flip the same way. No such event
-  appeared in the 2,400 observations: the smallest ReLU margins were about
-  5e-6, and a ReLU flip moves one unit's contribution, not a whole window's.
-  It is left to calibration evidence rather than enumerated.
+- A ReLU sign flip is enumerated only where a max-pool follows it (gate
+  ties). A near-zero unit in a ReLU with no pool after it (`mnist-cnn`'s
+  classifier ReLU) still moves one unit's contribution when it flips; no
+  such event has appeared in calibration evidence, and the classifier
+  deviations in the `cpu-v2` reproduction were about 2e-8.
+- Gate ties assume the ReLU module directly feeds the pool (as in
+  `nn.Sequential`); an in-place or functional ReLU is not seen.
 - Two different points whose values coincide in every channel are treated
   as the same point. That needs all channels to collide at once.
 - With gradient clipping active, a branch flip changes the global norm and so
