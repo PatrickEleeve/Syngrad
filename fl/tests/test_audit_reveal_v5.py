@@ -22,7 +22,7 @@ from flchain_fl.settlement import AuditReveal
 
 def _context(**changes):
     values = {
-        "protocol_version": 6,
+        "protocol_version": 7,
         "finalized_block_hash": "0x" + "99" * 32,
         "genesis_hash": bytes.fromhex("01" * 32),
         "worker_account": bytes.fromhex("02" * 32),
@@ -91,7 +91,7 @@ def test_v5_round_trip_binds_exact_digest_signature_and_context():
 
     payload = json.loads(encoded)
     assert payload["schema"] == AUDIT_REVEAL_V5_SCHEMA
-    assert payload["protocol_version"] == 6
+    assert payload["protocol_version"] == 7
     assert payload["context"] == canonical_audit_reveal_v5_context(context)
     assert "finalized_block_hash" not in payload["context"]
     assert decode_audit_reveal_envelope_v5(
@@ -155,7 +155,7 @@ def test_v5_rejects_tamper_even_when_caller_supplies_tampered_digest():
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
-        ({"protocol_version": 5}, "FL protocol 6"),
+        ({"protocol_version": 5}, "FL protocol 7"),
         ({"genesis_hash": b"x" * 31}, "genesis_hash"),
         ({"worker_account": b"\0" * 32}, "worker_account"),
         ({"num_leaves": 0}, "num_leaves"),
@@ -181,5 +181,5 @@ def test_v5_signature_domain_and_canonical_bytes_are_pinned():
     # reveal includes one tagged bytes value in its transcript, exercising
     # both the V5 wrapper and the inherited finite transport codec.
     assert audit_reveal_v5_digest(encoded).hex() == (
-        "4eb4c97dfd0d6677f7cdc98ac01853b4280c4c492a59160c4848dbb76cace850"
+        "cf3fec0e8913dc755755c56d81c1ce078d48e6f1df03942c05e8170a64ac87e0"
     )

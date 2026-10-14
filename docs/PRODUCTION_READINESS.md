@@ -175,8 +175,8 @@ honest bounds; in brief:
    * A forger that touches a single edge is caught only when that edge's
      preceding step is sampled (≈ m/k per round). No deterrence argument
      prices this poisoning channel yet.
-   * The `FL_PROTOCOL_VERSION` bump that ADR 0049 requires must land before
-     B4, because it also re-pins every runtime fingerprint.
+   * The `FL_PROTOCOL_VERSION` 6 → 7 bump (runtime spec 41) ships with
+     PoTT v3, so B4 runs on the final fingerprints.
 
 ### A5. Multi-host audit-reveal DA (LAUNCH BLOCKER)
 

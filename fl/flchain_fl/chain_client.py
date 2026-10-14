@@ -1753,11 +1753,11 @@ class SubstrateRPCClient:
     #: submission layout is unchanged, but an older runtime spends ~1.25 s of
     #: block execution per commitment while charging 120 ms, which a
     #: production block cannot sustain.
-    MIN_SUPPORTED_SPEC_VERSION = 40
+    MIN_SUPPORTED_SPEC_VERSION = 41
     #: Newer runtimes may change DP-policy bounds or commitment semantics.
     #: Refuse unknown versions until this client has been reviewed against
     #: their capability manifest.
-    MAX_SUPPORTED_SPEC_VERSION = 40
+    MAX_SUPPORTED_SPEC_VERSION = 41
 
     def _check_runtime_capability(self) -> None:
         mode = normalize_deployment_mode(os.getenv("FLCHAIN_DEPLOYMENT_MODE", "local"))

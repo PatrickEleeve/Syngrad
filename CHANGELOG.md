@@ -52,6 +52,14 @@ Version tags use the `vX.Y.Z` format.
   `pott.py`, `pott_session.py`, `step_reexec.py` and `transcript_audit.py`
   are fingerprinted runtime sources, so every ε calibration must be
   regenerated on this auditor.
+- **Breaking: `FL_PROTOCOL_VERSION` 7, runtime spec 41.** The v3 reveal's
+  mandatory `optimizer_after` field would make a v6 auditor FAIL an honest
+  v3 worker as `malformed_reveal`, so the protocol version moves with it and
+  v6/v7 peers now refuse each other. Completion receipts, threshold-unmask
+  messages and audit reveals are stamped 7; the Python client supports only
+  spec 41. The aggregation pallet accepts `SelectiveOmissionV3` completion
+  evidence under protocol 7 with its protocol-6 meaning; protocol 8+ still
+  fails closed.
 - **Breaking (production aggregators): S6b exclusion is now fail-closed in
   `FLCHAIN_DEPLOYMENT_MODE=production`.** Enforcement no longer depends on
   `AGGREGATOR_ENFORCE_EXCLUSION`: production always enforces it, and setting

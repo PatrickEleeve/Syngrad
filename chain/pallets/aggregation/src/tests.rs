@@ -3494,8 +3494,19 @@ fn omission_v3_rejects_ambiguous_commitment_bindings() {
 
 #[test]
 fn protocol_6_omission_requires_complete_payload_sentinel_and_exact_opening() {
+    assert_completion_omission_semantics(6);
+}
+
+#[test]
+fn protocol_7_keeps_protocol_6_completion_semantics() {
+    // Protocol 7 changes only the PoTT audit reveal; the V3 omission
+    // evidence keeps exactly the protocol-6 meaning.
+    assert_completion_omission_semantics(7);
+}
+
+fn assert_completion_omission_semantics(version: u32) {
     new_test_ext().execute_with(|| {
-        FlProtocolVersionForTest::set(6);
+        FlProtocolVersionForTest::set(version);
         let task = setup_v2_task();
         let epoch = TaskRegistry::tasks(task).unwrap().epoch;
         let payload_root = [0x22u8; 32];
@@ -3554,7 +3565,7 @@ fn protocol_6_omission_requires_complete_payload_sentinel_and_exact_opening() {
         let evidence = |index: u32, hash: [u8; 32], signature: [u8; 64]| {
             crate::RoundChallengeEvidence::SelectiveOmissionV3 {
                 worker: 2,
-                protocol_version: 6,
+                protocol_version: version,
                 payload_root,
                 chunk_index: index,
                 chunk_hash: hash,
@@ -3562,7 +3573,7 @@ fn protocol_6_omission_requires_complete_payload_sentinel_and_exact_opening() {
             }
         };
         let completion_digest = Aggregation::receipt_digest_v3(
-            6,
+            version,
             &2u64,
             task,
             0,
@@ -3577,7 +3588,7 @@ fn protocol_6_omission_requires_complete_payload_sentinel_and_exact_opening() {
         // A correctly signed individual chunk is not completion evidence.
         let chunk_index = 0;
         let chunk_digest = Aggregation::receipt_digest_v3(
-            6,
+            version,
             &2u64,
             task,
             0,
@@ -3604,7 +3615,7 @@ fn protocol_6_omission_requires_complete_payload_sentinel_and_exact_opening() {
         // The sentinel must carry the commitment's full ordered payload hash.
         let wrong_full_hash = [0x44u8; 32];
         let wrong_hash_digest = Aggregation::receipt_digest_v3(
-            6,
+            version,
             &2u64,
             task,
             0,
@@ -3747,7 +3758,7 @@ fn protocol_6_omission_requires_complete_payload_sentinel_and_exact_opening() {
 #[test]
 fn future_protocol_cannot_inherit_protocol_6_completion_semantics() {
     new_test_ext().execute_with(|| {
-        FlProtocolVersionForTest::set(7);
+        FlProtocolVersionForTest::set(8);
         let task = setup_v2_task();
         let epoch = TaskRegistry::tasks(task).unwrap().epoch;
         let payload_root = [0x22u8; 32];
@@ -3775,7 +3786,7 @@ fn future_protocol_cannot_inherit_protocol_6_completion_semantics() {
             BoundedVec::<u64, ConstU32<8>>::try_from(vec![1u64]).unwrap(),
         );
         let digest = Aggregation::receipt_digest_v3(
-            7,
+            8,
             &2u64,
             task,
             0,
@@ -3792,7 +3803,7 @@ fn future_protocol_cannot_inherit_protocol_6_completion_semantics() {
                 task,
                 crate::RoundChallengeEvidence::SelectiveOmissionV3 {
                     worker: 2,
-                    protocol_version: 7,
+                    protocol_version: 8,
                     payload_root,
                     chunk_index: crate::RECEIPT_V6_COMPLETION_INDEX,
                     chunk_hash: masked_payload_hash,

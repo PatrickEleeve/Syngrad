@@ -225,7 +225,7 @@ def test_receipt_v3_is_field_sensitive_and_v2_stays_verifiable():
     )
 
 
-def test_completion_receipt_v6_golden_and_reserved_layout():
+def test_completion_receipt_v7_golden_and_reserved_layout():
     worker = bytes(range(32))
     payload_root = bytes(range(32, 64))
     masked_payload_hash = b"\xa6" * 32
@@ -240,12 +240,12 @@ def test_completion_receipt_v6_golden_and_reserved_layout():
     )
     assert (
         digest.hex()
-        == "bcd6587ae25cfab6dfd8e3d65cc5e5a690393c39e7aae9f205c7005a42b1da0d"
+        == "0b9fb5d9a7836798ca860b1189c38ea4734db6aa33bd8be8fbb0fc7250eb13ff"
     )
-    assert COMPLETION_RECEIPT_PROTOCOL_VERSION == 6
+    assert COMPLETION_RECEIPT_PROTOCOL_VERSION == 7
     assert COMPLETION_RECEIPT_INDEX == (1 << 32) - 1
     assert digest == receipt_digest_v3(
-        6,
+        7,
         worker,
         0x0102030405060708,
         0x090A,

@@ -3,8 +3,13 @@
 Baseline snapshot for the production-testnet program (M0). **Every PR that
 changes an interface listed here must update this file in the same commit.**
 
-The current interface boundary is runtime `spec_version` 40 and
-`FL_PROTOCOL_VERSION` 6. Spec 40 stops verifying the VSS range/mod NIZKs on
+The current interface boundary is runtime `spec_version` 41 and
+`FL_PROTOCOL_VERSION` 7. Spec 41 changes no storage, SCALE layout, call or
+event; it carries protocol 7, whose signed audit reveal gains the mandatory
+PoTT v3 `optimizer_after` field (ADR 0049). v6 and v7 peers refuse each other
+instead of a v6 auditor failing an honest v3 transcript as malformed, and the
+aggregation pallet's `SelectiveOmissionV3` completion evidence keeps exactly
+its protocol-6 meaning under protocol 7. Spec 40 stops verifying the VSS range/mod NIZKs on
 chain (ADR 0047): at the production 2048-bit width they cost ~1.25 s of wasm32
 execution per commitment, more than the normal-class block budget, and bound
 only the spec-39 telemetry scalar. The proof bytes, SCALE layout, call index
@@ -193,7 +198,7 @@ should regenerate rather than copying those values into another manifest.
   nothing to bind); new `TorchStepReexecutor.parameter_layouts()`. PoTT now
   refuses non-dense (`FLCHAIN_COMPRESSION`) updates.
 - **PoTT v3 transcript format** (ADR 0049; versioned in-band, runtime spec
-  unchanged). Worker hyper preimages carry `"pott_version": 3`. State hashes,
+  41, `FL_PROTOCOL_VERSION` 7). Worker hyper preimages carry `"pott_version": 3`. State hashes,
   leaves, `transcript_root` and `training_commitment` are computed exactly as
   for v2. `PottSession.begin_round` clears the optimizer state, so a v3
   round's step-0 `optimizer_before` is `state_hash([])`. Every reveal step
@@ -207,9 +212,12 @@ should regenerate rather than copying those values into another manifest.
   pin `pott_version: 3`, so v1/v2 transcripts under a chain-bound profile are
   `execution_profile_mismatch`. Calibration bundles move to schema 3
   (`optimizer_after` per step); schema-2 bundles are rejected. The signed
-  reveal now carries a mandatory field, which AGENTS.md invariant 9 says
-  needs an `FL_PROTOCOL_VERSION` bump (6 → 7). That bump is not in this
-  change. Rollout: drain admission, deploy workers and verifiers together,
+  reveal now carries a mandatory field, so AGENTS.md invariant 9 bumps
+  `FL_PROTOCOL_VERSION` 6 → 7 and the runtime to spec 41 in the same change.
+  The Python constants that carry the protocol (`audit_reveal_v5`
+  `FL_PROTOCOL_VERSION`, `COMPLETION_RECEIPT_PROTOCOL_VERSION`, the
+  threshold-unmask `protocol_version`) move to 7, and `SubstrateRPCClient`
+  supports exactly spec 41. Rollout: drain admission, deploy workers and verifiers together,
   then publish v3-calibrated policies (ADR 0049 Compatibility).
 - **Verified global model** (ADR 0046; no runtime or protocol bump). New
   client read `get_finalized_epoch_rounds(task, epoch)` →

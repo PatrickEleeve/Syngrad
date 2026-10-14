@@ -5,9 +5,9 @@
 **Accepted: option (i), decided by the operator on 2026-10-13.** Option C is
 implemented as PoTT v3 (see Implementation). The launch / calibration profile
 stays restricted to stateless optimizers until B4 has run on the v3 auditor
-(`docs/PRODUCTION_READINESS.md`). The `FL_PROTOCOL_VERSION` bump that
-Compatibility requires is not part of the PoTT v3 change; B4 must not start
-before it lands, because both re-pin the runtime fingerprints. Background
+(`docs/PRODUCTION_READINESS.md`). The `FL_PROTOCOL_VERSION` 6 → 7 bump that
+Compatibility requires ships in the same change as PoTT v3 (runtime spec 41),
+so no v6 auditor can be asked to judge a v3 transcript. Background
 analysis: `docs/research/optimizer_state_continuity.md`. Regression
 contracts: `experiments/audit_campaign/test_campaign.py`
 (`test_security_contract_rejects_forged_momentum`,

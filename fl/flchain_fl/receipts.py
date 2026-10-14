@@ -80,7 +80,7 @@ SCOPE_OPENING = 1
 #: but reserve ``u32::MAX`` in the chunk-index position for the complete
 #: masked vector. Ordinary protocol-5 per-chunk transport receipts keep their
 #: real chunk indices and are not completion/slashing evidence.
-COMPLETION_RECEIPT_PROTOCOL_VERSION = 6
+COMPLETION_RECEIPT_PROTOCOL_VERSION = 7
 COMPLETION_RECEIPT_INDEX = (1 << 32) - 1
 
 _RECEIPT_THREAD_LOCKS: dict[str, threading.RLock] = {}

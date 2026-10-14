@@ -157,7 +157,7 @@ def _sample_context(
         "recovery_complete": False,
     }
     transport_context = UnmaskRoundContext(
-        protocol_version=6,
+        protocol_version=7,
         genesis_hash=genesis_hash,
         task_id=round_key[0],
         epoch=round_key[1],
@@ -533,7 +533,7 @@ def test_new_threshold_plan_projects_cross_shard_survivor_union(
             task_id=task_id,
             epoch=state["round_key"][1],
             shard_index=state["round_key"][2],
-            protocol_version=6,
+            protocol_version=7,
             context_id=state["context_id"],
         )
         return state, plan, request
@@ -590,7 +590,7 @@ def test_immutable_threshold_plan_replay_projects_cross_shard_survivor_union(
         task_id=state["round_key"][0],
         epoch=state["round_key"][1],
         shard_index=state["round_key"][2],
-        protocol_version=6,
+        protocol_version=7,
         context_id=state["context_id"],
     )
     round_key = tuple(state["round_key"][:2])
@@ -689,7 +689,7 @@ def test_exchange_frozen_account_signature_blocks_shared_bearer_impersonation(
         task_id=state["round_key"][0],
         epoch=state["round_key"][1],
         shard_index=state["round_key"][2],
-        protocol_version=6,
+        protocol_version=7,
         context_id=state["context_id"],
         fetch_pending=False,
     )
@@ -757,7 +757,7 @@ def test_setup_randomized_signatures_are_idempotent_and_restart_keeps_roster(
             task_id=801,
             epoch=17,
             shard_index=0,
-            protocol_version=6,
+            protocol_version=7,
             dh_public_key=hashlib.sha256(f"dh:{worker_id}".encode()).digest(),
             identity_public_key=hashlib.sha256(
                 f"identity:{worker_id}".encode()
@@ -901,7 +901,7 @@ def test_prepare_threshold_unmask_replays_frozen_setup_for_current_attempt(
             task_id=frozen["round_key"][0],
             epoch=frozen["round_key"][1],
             shard_index=frozen["round_key"][2],
-            protocol_version=6,
+            protocol_version=7,
             dh_public_key=own["dh_public_key"],
             identity_public_key=own["identity_public_key"],
             relay_public_key=own["relay_public_key"],
@@ -1080,7 +1080,7 @@ def test_production_threshold_setup_without_receipt_context_is_unavailable(
         task_id=901,
         epoch=19,
         shard_index=0,
-        protocol_version=6,
+        protocol_version=7,
         dh_public_key=b"d" * 32,
         identity_public_key=b"i" * 32,
         relay_public_key=b"r" * 32,
