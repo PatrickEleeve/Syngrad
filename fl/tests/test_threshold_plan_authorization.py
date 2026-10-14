@@ -22,7 +22,7 @@ def _round_state():
     }
     return {
         "context": UnmaskRoundContext(
-            protocol_version=6,
+            protocol_version=7,
             genesis_hash=b"g" * 32,
             task_id=7,
             epoch=9,

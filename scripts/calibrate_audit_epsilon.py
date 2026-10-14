@@ -60,7 +60,10 @@ REPORT_ARTIFACT = "flchain-pott-audit-report"
 CANDIDATE_ARTIFACT = "flchain-pott-epsilon-candidate"
 MANIFEST_ARTIFACT = "flchain-pott-calibration-manifest"
 POLICY_ARTIFACT = "flchain-pott-audit-policy-candidate"
-BUNDLE_SCHEMA_VERSION = 2
+#: Schema 3 adds each audited step's successor optimizer state
+#: (`optimizer_after`), so the measured deviation is the one the PoTT v3
+#: auditor compares: `max(‖θ' − θ‖_∞, lr · ‖o' − o‖_∞)` (ADR 0049).
+BUNDLE_SCHEMA_VERSION = 3
 REPORT_SCHEMA_VERSION = 1
 CANDIDATE_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
@@ -591,6 +594,9 @@ def emit(
                 optimizer_before,
                 state_after,
             ):
+                # Step i's optimizer state is step i+1's `optimizer_before`.
+                if captured and captured[-1]["index"] == int(index) - 1:
+                    captured[-1]["optimizer_after"] = list(optimizer_before)
                 if int(index) not in selected_step_set:
                     return
                 captured.append(
@@ -598,6 +604,8 @@ def emit(
                         "index": int(index),
                         "state_before": list(state_before),
                         "optimizer_before": list(optimizer_before),
+                        # The last step has no successor leaf (ADR 0049).
+                        "optimizer_after": None,
                         "state_after": list(state_after),
                     }
                 )
@@ -925,6 +933,17 @@ def validate_bundle(bundle: dict[str, Any]) -> None:
                 raise ArtifactError(f"steps[{position}].{field} must be a list")
             for item in values:
                 _finite_number(item, field=f"steps[{position}].{field}")
+        successor = entry.get("optimizer_after", "missing")
+        is_last = entry.get("index") == training_steps - 1
+        if is_last != (successor is None) or not (
+            successor is None or isinstance(successor, list)
+        ):
+            raise ArtifactError(
+                f"steps[{position}].optimizer_after must be a list, and null "
+                "only for the last training step"
+            )
+        for item in successor or []:
+            _finite_number(item, field=f"steps[{position}].optimizer_after")
         if not entry["state_before"] or len(entry["state_before"]) != len(
             entry["state_after"]
         ):
@@ -1011,7 +1030,10 @@ def _audit_with_context(
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any], str]:
     """Validate and re-execute each step, preserving inconclusive outcomes."""
     from flchain_fl.step_reexec import TorchStepReexecutor
-    from flchain_fl.transcript_audit import recompute_candidates
+    from flchain_fl.transcript_audit import (
+        recompute_candidates,
+        recompute_candidates_with_optimizer,
+    )
 
     validate_bundle(bundle)
     model_name = str(bundle["model"])
@@ -1043,31 +1065,50 @@ def _audit_with_context(
         }
         try:
             batch = [_decode_record(record) for record in entry["batch"]]
-            candidates = recompute_candidates(
-                reexecutor,
-                state_before=entry["state_before"],
-                optimizer_before=entry["optimizer_before"],
-                batch=batch,
-                hyper_params=entry["hyper_params"],
+            step_inputs = {
+                "state_before": entry["state_before"],
+                "optimizer_before": entry["optimizer_before"],
+                "batch": batch,
+                "hyper_params": entry["hyper_params"],
+            }
+            successor = entry.get("optimizer_after")
+            # Same weight as the production auditor: an optimizer-state
+            # error `d` moves the next step by at most `lr · d` (ADR 0049).
+            weight = (
+                float(entry["hyper_params"].get("learning_rate", 0.0))
+                if successor
+                else 0.0
             )
+            if successor is None:
+                candidates = [
+                    (candidate, None, ())
+                    for candidate in recompute_candidates(reexecutor, **step_inputs)
+                ]
+            else:
+                candidates = recompute_candidates_with_optimizer(
+                    reexecutor, **step_inputs
+                )
             if not candidates or any(
-                len(candidate) != len(entry["state_after"]) for candidate in candidates
+                len(theta) != len(entry["state_after"])
+                or (optimizer is not None and len(optimizer) != len(successor))
+                or any(optimizer[i] != successor[i] for i in markers)
+                for theta, optimizer, markers in candidates
             ):
                 observation["reason"] = "reexecutor returned an incompatible state"
+            elif successor and str(entry["hyper_params"].get("optimizer")) != "SGD":
+                observation["reason"] = (
+                    "optimizer-state continuity is calibrated for SGD only"
+                )
             else:
                 # Same rule as the production auditor: the closest genuine
-                # execution (near-tied max-pool branches enumerated).
+                # execution (near-tied max-pool branches enumerated), with
+                # parameters and optimizer state taken from the same one.
                 deviation = min(
                     max(
-                        (
-                            abs(float(actual) - float(claimed))
-                            for actual, claimed in zip(
-                                candidate, entry["state_after"], strict=True
-                            )
-                        ),
-                        default=0.0,
+                        _linf(theta, entry["state_after"]),
+                        weight * _linf(optimizer or [], successor or []),
                     )
-                    for candidate in candidates
+                    for theta, optimizer, _markers in candidates
                 )
                 observation["tie_candidates"] = len(candidates)
                 if math.isfinite(deviation):
@@ -1079,6 +1120,16 @@ def _audit_with_context(
             observation["reason"] = f"{type(exc).__name__}: {str(exc)[:120]}"
         observations.append(observation)
     return observations, local_profile, audit_host, local_fingerprint
+
+
+def _linf(actual: Sequence[float], claimed: Sequence[float]) -> float:
+    return max(
+        (
+            abs(float(left) - float(right))
+            for left, right in zip(actual, claimed, strict=True)
+        ),
+        default=0.0,
+    )
 
 
 def audit(bundle: dict[str, Any]) -> list[float]:

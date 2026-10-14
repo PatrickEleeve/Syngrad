@@ -225,7 +225,7 @@ def test_receipt_v3_is_field_sensitive_and_v2_stays_verifiable():
     )
 
 
-def test_completion_receipt_v6_golden_and_reserved_layout():
+def test_completion_receipt_v7_golden_and_reserved_layout():
     worker = bytes(range(32))
     payload_root = bytes(range(32, 64))
     masked_payload_hash = b"\xa6" * 32
@@ -240,12 +240,12 @@ def test_completion_receipt_v6_golden_and_reserved_layout():
     )
     assert (
         digest.hex()
-        == "bcd6587ae25cfab6dfd8e3d65cc5e5a690393c39e7aae9f205c7005a42b1da0d"
+        == "0b9fb5d9a7836798ca860b1189c38ea4734db6aa33bd8be8fbb0fc7250eb13ff"
     )
-    assert COMPLETION_RECEIPT_PROTOCOL_VERSION == 6
+    assert COMPLETION_RECEIPT_PROTOCOL_VERSION == 7
     assert COMPLETION_RECEIPT_INDEX == (1 << 32) - 1
     assert digest == receipt_digest_v3(
-        6,
+        7,
         worker,
         0x0102030405060708,
         0x090A,
@@ -318,7 +318,12 @@ def _receipt(index: int) -> Receipt:
     )
 
 
-def _completion_receipt(*, task_id: int = 7, epoch: int = 9) -> Receipt:
+def _completion_receipt(
+    *,
+    task_id: int = 7,
+    epoch: int = 9,
+    protocol_version: int = COMPLETION_RECEIPT_PROTOCOL_VERSION,
+) -> Receipt:
     return Receipt(
         worker_id="worker-complete",
         task_id=task_id,
@@ -331,7 +336,7 @@ def _completion_receipt(*, task_id: int = 7, epoch: int = 9) -> Receipt:
         payload_hash="dd" * 32,
         signature="ee" * 64,
         signer="ff" * 32,
-        protocol_version=COMPLETION_RECEIPT_PROTOCOL_VERSION,
+        protocol_version=protocol_version,
         payload_root="cc" * 32,
     )
 
@@ -456,6 +461,29 @@ def test_completion_prune_is_exact_task_epoch_and_positive_settlement(tmp_path):
         (8, 9),
         (0, 4),
     ]
+
+
+def test_completion_prune_retires_settled_protocol_6_receipts_after_upgrade(
+    tmp_path,
+):
+    # Receipts journaled under protocol 6 stay protected from compaction, so
+    # they must remain prunable once finalized or the journal grows forever.
+    store = ReceiptStore(str(tmp_path), max_records=1)
+    store.append(_completion_receipt(task_id=7, epoch=9, protocol_version=6))
+    store.append(_completion_receipt(task_id=8, epoch=9))
+
+    removed = store.prune_settled_completion_receipts(lambda _task, _epoch: True)
+
+    assert removed == 2
+    assert store.load() == []
+
+
+def test_completion_prune_retains_future_protocol_receipts(tmp_path):
+    store = ReceiptStore(str(tmp_path), max_records=1)
+    store.append(_completion_receipt(protocol_version=8))
+
+    assert store.prune_settled_completion_receipts(lambda _task, _epoch: True) == 0
+    assert [receipt.protocol_version for receipt in store.load()] == [8]
 
 
 @pytest.mark.parametrize("result", [False, None, "yes", 1])

@@ -3,7 +3,8 @@
 Rebuilds the worker's model + optimizer from the task's declared
 architecture, loads the *revealed* `θ_{i-1}` and `optimizer_{i-1}` into it,
 runs exactly one forward/backward/step on the revealed batch, and hands back
-the resulting parameter vector for the auditor's tolerance comparison.
+the resulting parameter vector (and, for PoTT v3, the optimizer state) for
+the auditor's tolerance comparison.
 
 **Cost is the entire point.** One step, not `k` — with `k = 500, m = 3` an
 audit costs 0.6% of the round it audits, which is what makes a high audit
@@ -104,7 +105,8 @@ class TorchStepReexecutor:
         optimizer_before: Sequence[float],
         batch: Sequence[Any],
         hyper_params: dict[str, Any],
-    ) -> list[float]:
+        with_optimizer: bool = False,
+    ) -> Any:
         import torch
 
         _load_flat(model, state_before)
@@ -126,7 +128,14 @@ class TorchStepReexecutor:
 
         from .trainer import LocalTrainer
 
-        return LocalTrainer.flatten_parameters(model)
+        parameters = LocalTrainer.flatten_parameters(model)
+        if with_optimizer:
+            return (
+                parameters,
+                LocalTrainer.flatten_optimizer_state(optimizer),
+                _optimizer_markers(optimizer),
+            )
+        return parameters
 
     def step_candidates(
         self,
@@ -136,7 +145,34 @@ class TorchStepReexecutor:
         batch: Sequence[Any],
         hyper_params: dict[str, Any],
     ) -> list[list[float]]:
-        """Every honest result of this step, primary first.
+        """Every honest parameter result of this step, primary first."""
+        return [
+            parameters
+            for parameters, *_optimizer in self.step_candidates_with_optimizer(
+                state_before=state_before,
+                optimizer_before=optimizer_before,
+                batch=batch,
+                hyper_params=hyper_params,
+            )
+        ]
+
+    def step_candidates_with_optimizer(
+        self,
+        *,
+        state_before: Sequence[float],
+        optimizer_before: Sequence[float],
+        batch: Sequence[Any],
+        hyper_params: dict[str, Any],
+    ) -> list[tuple[list[float], list[float], tuple[int, ...]]]:
+        """Every honest `(θ_i, o_i, markers)` result of this step, primary first.
+
+        `markers` are the indices of `o_i` that hold parameter-position
+        markers rather than buffer values. They encode the layout, so the
+        auditor compares them exactly instead of within a tolerance.
+
+        The optimizer state comes from the same execution as the parameters,
+        so a near-tie branch (ADR 0048) yields one consistent pair: a worker
+        cannot take θ from one branch and the momentum from another (ADR 0049).
 
         A max-pool window whose top two inputs are within `TIE_RELATIVE_GAP`
         has no host-independent winner. This re-executes the step once per
@@ -149,7 +185,12 @@ class TorchStepReexecutor:
 
         ties: list[tuple[int, int, tuple[int, ...]]] = []
         primary = self._run(
-            state_before, optimizer_before, batch, hyper_params, record_ties=ties
+            state_before,
+            optimizer_before,
+            batch,
+            hyper_params,
+            record_ties=ties,
+            with_optimizer=True,
         )
         if primary is None or not ties:
             return [] if primary is None else [primary]
@@ -161,7 +202,7 @@ class TorchStepReexecutor:
                 f"{len(ties)} near-tied max-pool windows ({branches} branches) "
                 f"exceed the replay cap of {MAX_TIE_WINDOWS} windows / "
                 f"{MAX_TIE_BRANCHES} branches",
-                primary=primary,
+                primary=primary[0],
                 routed=self._routed_mask(
                     state_before, batch, sorted({layer for layer, *_ in ties})
                 ),
@@ -176,7 +217,12 @@ class TorchStepReexecutor:
                 for (layer, window, _positions), winner in zip(ties, winners, strict=True)
             ]
             candidate = self._run(
-                state_before, optimizer_before, batch, hyper_params, flips=forced
+                state_before,
+                optimizer_before,
+                batch,
+                hyper_params,
+                flips=forced,
+                with_optimizer=True,
             )
             if candidate is not None:
                 candidates.append(candidate)
@@ -191,7 +237,8 @@ class TorchStepReexecutor:
         *,
         record_ties: list[tuple[int, int, tuple[int, ...]]] | None = None,
         flips: Sequence[tuple[int, int, int]] = (),
-    ) -> list[float] | None:
+        with_optimizer: bool = False,
+    ) -> Any:
         import torch
 
         model, optimizer, loss_fn = self._factory()
@@ -215,7 +262,14 @@ class TorchStepReexecutor:
                 )
         try:
             return self._execute(
-                model, optimizer, loss_fn, state_before, optimizer_before, batch, hyper_params
+                model,
+                optimizer,
+                loss_fn,
+                state_before,
+                optimizer_before,
+                batch,
+                hyper_params,
+                with_optimizer,
             )
         finally:
             for handle in handles:
@@ -489,6 +543,31 @@ def _prime_optimizer_state(model: Any, optimizer: Any, flat: Sequence[float]) ->
                         raise ValueError("optimizer state is shorter than the layout")
                     state[key] = type(entry)(values[cursor])
                     cursor += 1
+
+
+def _optimizer_markers(optimizer: Any) -> tuple[int, ...]:
+    """Indices of the position markers in `flatten_optimizer_state`'s output.
+
+    Same walk as `LocalTrainer.flatten_optimizer_state`.
+    """
+    import torch
+
+    markers: list[int] = []
+    cursor = 0
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            state = optimizer.state.get(param)
+            if not state:
+                continue
+            markers.append(cursor)
+            cursor += 1
+            for key in sorted(state, key=str):
+                value = state[key]
+                if isinstance(value, torch.Tensor):
+                    cursor += value.numel()
+                elif isinstance(value, (int, float)):
+                    cursor += 1
+    return tuple(markers)
 
 
 def _materialise_state(model: Any, optimizer: Any) -> None:

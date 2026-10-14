@@ -210,6 +210,9 @@ context bind current `protocol_version=6`. Therefore its exact signed bytes and
 digest are not protocol-5-compatible: the pinned digest changes from
 `393deaec61476a5dc3e4b4791bc83dbaaaab3d49855ed70c8df1d0a82ecc0694` to
 `4eb4c97dfd0d6677f7cdc98ac01853b4280c4c492a59160c4848dbb76cace850`.
+Runtime spec 41 binds `protocol_version=7` (PoTT v3, ADR 0049) with the same
+schema and domain, so the pinned digest rolls again to
+`cf3fec0e8913dc755755c56d81c1ce078d48e6f1df03942c05e8170a64ac87e0`.
 
 The Python chain clients expose:
 

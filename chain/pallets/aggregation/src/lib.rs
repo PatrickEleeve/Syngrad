@@ -2922,9 +2922,14 @@ pub mod pallet {
                         // this append-only V3 evidence layout. The sentinel
                         // says `chunk_hash` is the complete ordered masked
                         // payload hash, not the hash of an individual chunk.
-                        // Future protocols fail closed until they define their
-                        // own semantics instead of inheriting v6 implicitly.
-                        ensure!(protocol_version == 6, Error::<T>::ChallengeInvalid);
+                        // Protocol 7 (PoTT v3 audit reveals, ADR 0049) leaves
+                        // aggregation unchanged and explicitly adopts the same
+                        // meaning. Later protocols fail closed until they
+                        // define their own semantics instead of inheriting it.
+                        ensure!(
+                            matches!(protocol_version, 6 | 7),
+                            Error::<T>::ChallengeInvalid
+                        );
                         ensure!(
                             chunk_index == RECEIPT_V6_COMPLETION_INDEX,
                             Error::<T>::ChallengeInvalid

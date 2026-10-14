@@ -2,17 +2,17 @@
 
 ## Status
 
-**Proposed. Awaiting a decision by the operator.** Nothing in this ADR is
-implemented, so as written it changes no runtime, SCALE, gRPC or
-`FL_PROTOCOL_VERSION` surface; implementing option C would bump
-`FL_PROTOCOL_VERSION` (see Compatibility). Every option below touches fingerprinted runtime sources
-(`transcript_audit.py`, `pott_session.py`, `worker.py`, `model_zoo.py`), so
-every option re-pins all runtime fingerprints. The decision therefore has to
-be sequenced against the B4 fleet calibration campaign. Background analysis:
-`docs/research/optimizer_state_continuity.md`. Open contracts:
-`experiments/audit_campaign/test_campaign.py`
+**Accepted: option (i), decided by the operator on 2026-10-13.** Option C is
+implemented as PoTT v3 (see Implementation). The launch / calibration profile
+stays restricted to stateless optimizers until B4 has run on the v3 auditor
+(`docs/PRODUCTION_READINESS.md`). The `FL_PROTOCOL_VERSION` 6 → 7 bump that
+Compatibility requires ships in the same change as PoTT v3 (runtime spec 41),
+so no v6 auditor can be asked to judge a v3 transcript. Background
+analysis: `docs/research/optimizer_state_continuity.md`. Regression
+contracts: `experiments/audit_campaign/test_campaign.py`
 (`test_security_contract_rejects_forged_momentum`,
-`test_security_contract_rejects_injected_initial_momentum`, strict xfail).
+`test_security_contract_rejects_injected_initial_momentum`), which were
+strict xfails before v3 and now pass.
 
 ## Problem
 
@@ -115,14 +115,55 @@ statistic already bounds per-round influence, not a patient campaign).
   together at a coordinated boundary.
 * **Calibration (B4 / P0-4):** see Recommendation 2. Sequence C before B4.
 
-## Decision required
+## Decision
 
-The operator chooses between:
+The operator chose **(i)**: Recommendation 1 now, plus C before B4. The
+alternatives were (ii) A2 now and C later, which costs a second fingerprint
+re-pin and calibration pass, and (iii) A1 permanently, a stateless-only
+network.
 
-* **(i)** Recommendation 1 now plus C before B4 (recommended);
-* **(ii)** A2 now (closes only `o_0`) and C later, accepting a second
-  fingerprint re-pin and a second calibration pass;
-* **(iii)** A1 permanently (stateless-only network).
+## Implementation (PoTT v3)
 
-Until the decision, the two contracts stay strict xfail and the risk is listed
-in `docs/PRODUCTION_READINESS.md`.
+* `POTT_VERSION_CURRENT = 3`, carried as `pott_version` in the hyper
+  preimage. Leaf format, `state_hash`, `transcript_root`, golden vectors and
+  every on-chain encoding are unchanged. The auditor still accepts v1 and v2
+  with their own rules wherever no chain-bound profile pins v3; under a
+  v3-pinned profile they are `execution_profile_mismatch` (FAIL).
+* **Worker.** `PottSession.begin_round` clears the optimizer state, so every
+  round starts from `o_0 = []`. Each audited step `i < k−1` of the reveal
+  carries `optimizer_after`, the retained preimage of leaf `i+1`'s
+  `optimizer_before`. The last step carries `null`.
+* **A2 check.** The skeleton's step-0 `optimizer_before` must equal
+  `state_hash([])`. Otherwise `optimizer_state_not_reset` (FAIL).
+* **Successor binding.** A missing `optimizer_after` is `malformed_reveal`.
+  One that does not hash to leaf `i+1`'s `optimizer_before` is
+  `optimizer_successor_mismatch`. Both are FAIL, because the worker declared
+  v3 when it committed.
+* **Successor comparison.** `TorchStepReexecutor.step_candidates_with_optimizer`
+  returns `(θ_i, o_i)` pairs, one per ADR 0048 tie branch, each taken from a
+  single execution. The audit takes the closest candidate under
+  `max(‖θ' − θ_i‖_∞, lr · ‖o' − o_i‖_∞)` and compares it with the policy ε.
+  The `lr` weight converts a buffer error into parameter units: an SGD buffer
+  error `d` moves the next step by at most `lr · d`. One calibrated ε
+  therefore bounds both, and no new policy field is needed. On an edge whose
+  preceding step is audited, a forged buffer can shift the next step by at
+  most `μ · ε`, no more than the parameter tolerance already allows. Edges
+  next to unaudited steps are caught only when sampled (see Residual risk
+  under C). A parameter deviation
+  above ε is still `reexecution_mismatch`. A parameter match with an
+  optimizer deviation above ε is `optimizer_state_mismatch`. An optimizer
+  state whose layout differs from re-execution (another length, or any
+  parameter-position marker not bit-equal) is also
+  `optimizer_state_mismatch`: the verifier's own execution fixes the layout,
+  so a different shape is a forged state, not a verifier gap.
+* **Undecidable cases stay soft.** A non-SGD optimizer with a non-empty
+  successor state (AdamW, `lora`) is `not_reexecutable` (INCONCLUSIVE), per
+  Recommendation 4. So is a non-positive or non-finite `lr`, and a
+  re-executor that cannot report optimizer state.
+* **Calibration.** Bundle schema 3 (`scripts/calibrate_audit_epsilon.py`)
+  records each audited step's successor state and measures the same combined
+  deviation. B4 evidence collected under schema 2 cannot calibrate a v3
+  policy.
+* **Disclosure.** For SGD without weight decay `o_i = (θ_{i−1} − θ_i) / lr`,
+  which the committee can already compute from the revealed states. The
+  extra opening adds no new information about training data.

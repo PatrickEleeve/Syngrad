@@ -440,7 +440,12 @@ transcript off-profile. The round's start state must also be the
 chain-canonical global model (ADR 0046). Workers rebuild it from
 `FinalizedEpochRounds` and the DA hash chain rather than trusting the
 aggregator, and the auditor compares the opened `θ_0` coordinates with it.
-Still open: optimizer-state continuity.
+PoTT v3 (ADR 0049) binds optimizer state. Every round starts from an empty
+optimizer state, which the skeleton's step 0 must show. Each audited step
+`i < k−1` also opens the successor state that leaf `i+1` commits, and the
+auditor requires `max(‖θ' − θ_i‖_∞, lr · ‖o' − o_i‖_∞) ≤ ε` for one
+re-executed candidate. This is decided for SGD only; AdamW stays
+INCONCLUSIVE.
 
 **Verdict.** `TranscriptAuditor` runs checks 0–4 and returns a three-state
 `AuditVerdict`: `PASS` only when every selected step was re-executed within

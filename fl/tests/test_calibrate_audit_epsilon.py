@@ -1106,3 +1106,41 @@ def test_cli_artifact_chain_writes_ineligible_tombstone_for_small_corpus(tmp_pat
     assert manifest["validation"]["production_profile_scope_attested"] is True
     assert tombstone["production_eligible"] is False
     assert tombstone["policy"] is None
+
+
+def test_bundle_records_successor_optimizer_state_for_v3_calibration():
+    _torch()
+    bundle = cal.emit(**{**EMIT_KW, "rounds": 1, "steps": 4}, audited_steps=4)
+    cal.validate_bundle(bundle)
+    for entry in bundle["steps"]:
+        if entry["index"] == bundle["training_steps_per_round"] - 1:
+            assert entry["optimizer_after"] is None
+        else:
+            # demo uses stateless SGD, so the successor state is empty.
+            assert entry["optimizer_after"] == []
+
+    tampered = json.loads(json.dumps(bundle))
+    tampered["steps"][0]["optimizer_after"] = None
+    tampered.pop("bundle_sha256")
+    cal._attach_digest(tampered, "bundle_sha256")
+    with pytest.raises(cal.ArtifactError, match="optimizer_after"):
+        cal.validate_bundle(tampered)
+
+
+def test_momentum_calibration_measures_the_combined_deviation():
+    _torch()
+    bundle = cal.emit(
+        **{**EMIT_KW, "model_name": "mnist-cnn", "rounds": 1, "steps": 3},
+        audited_steps=3,
+    )
+    assert any(entry["optimizer_after"] for entry in bundle["steps"])
+    assert cal.audit(json.loads(json.dumps(bundle))) == [0.0, 0.0, 0.0]
+
+    shifted = json.loads(json.dumps(bundle))
+    first = next(entry for entry in shifted["steps"] if entry["optimizer_after"])
+    first["optimizer_after"][1] += 1.0
+    shifted.pop("bundle_sha256")
+    cal._attach_digest(shifted, "bundle_sha256")
+    deviations = cal.audit(shifted)
+    lr = first["hyper_params"]["learning_rate"]
+    assert max(deviations) == pytest.approx(lr * 1.0)

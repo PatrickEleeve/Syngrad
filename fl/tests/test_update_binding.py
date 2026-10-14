@@ -29,8 +29,10 @@ def test_v2_differs_from_v1_and_binds_the_length():
     values = [0.5] * 20
     assert state_hash(values, version=2) != state_hash(values, version=1)
     assert state_hash(values, version=2) != state_hash(values + [0.0], version=2)
+    # v3 (ADR 0049) changes only the reveal, so it hashes exactly like v2.
+    assert state_hash(values, version=3) == state_hash(values, version=2)
     with pytest.raises(ValueError):
-        state_hash(values, version=3)
+        state_hash(values, version=4)
 
 
 @pytest.mark.parametrize(

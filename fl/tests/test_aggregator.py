@@ -1043,7 +1043,7 @@ def test_threshold_setup_bootstraps_nonzero_task_receipt_polling(monkeypatch):
         task_id=77,
         epoch=1,
         shard_index=0,
-        protocol_version=6,
+        protocol_version=7,
         dh_public_key=b"d" * 32,
         identity_public_key=b"i" * 32,
         relay_public_key=b"r" * 32,

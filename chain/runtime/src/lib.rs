@@ -91,7 +91,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // more than the normal-class block budget, and bound only the spec-39
     // telemetry scalar. Proof bytes keep their SCALE layout and are still
     // decoded and claim-checked; the submission weight drops accordingly.
-    spec_version: 40,
+    // 41: FL_PROTOCOL_VERSION 7 (PoTT v3 audit reveals, ADR 0049). Storage,
+    // SCALE layouts and extrinsics are unchanged; the bump makes v6 and v7
+    // peers refuse each other instead of mis-auditing v3 transcripts.
+    spec_version: 41,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     transaction_version: 1,
@@ -126,7 +129,13 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 /// for excluded dealers; included workers release only their independent
 /// self-mask seed, preventing the coordinator from opening an individual
 /// submitted update by falsely labelling it dropped.
-pub const FL_PROTOCOL_VERSION: u32 = 6;
+///
+/// v7: PoTT v3 audit reveals open the successor optimizer state of every
+/// audited step, and workers clear optimizer state at round start (ADR 0049).
+/// A v6 auditor would reject such a reveal as malformed and FAIL an honest
+/// worker, so mixed v6/v7 peers must refuse each other. Aggregation evidence
+/// keeps its protocol-6 meaning.
+pub const FL_PROTOCOL_VERSION: u32 = 7;
 
 /// A one-block post-settlement boundary keeps reward settlement and maturity
 /// independently observable. Audit/challenge finality is enforced before

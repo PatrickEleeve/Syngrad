@@ -59,7 +59,7 @@ def test_cohort_hash_is_identical_across_worker_aggregator_and_relay():
 
     assert worker_hash == aggregator_hash == relay_hash
     assert worker_hash.hex() == (
-        "9d44bdf226e38c696401c7757164596dca2e43ba3a9ccc15f825169adf52fc21"
+        "569118004513db76831e2b374c0040b968cfc708ad5d618e259694b0d4f1082d"
     )
 
 
@@ -76,7 +76,7 @@ def test_plan_hash_is_identical_across_worker_aggregator_and_relay():
     dropped = {"worker-b"}
     finality_reference = bytes(range(32, 64))
     context = UnmaskRoundContext(
-        protocol_version=6,
+        protocol_version=7,
         genesis_hash=genesis_hash,
         task_id=round_key[0],
         epoch=round_key[1],
@@ -99,7 +99,7 @@ def test_plan_hash_is_identical_across_worker_aggregator_and_relay():
 
     assert worker_hash == aggregator_hash == relay_hash
     assert worker_hash.hex() == (
-        "4fdd76b60e090073db90280f0d9ee3f136eb44004122873a598b1742a11c6653"
+        "2114a037a852b413d43c906bb4946c7e7a3cdccebde1aed37018ee4fa94341b9"
     )
 
 
@@ -117,7 +117,7 @@ def test_exchange_and_self_mask_digests_are_shared_golden_vectors():
         task_id=round_key[0],
         epoch=round_key[1],
         shard_index=round_key[2],
-        protocol_version=6,
+        protocol_version=7,
         context_id=context_id,
         fetch_pending=True,
     )
@@ -138,7 +138,7 @@ def test_exchange_and_self_mask_digests_are_shared_golden_vectors():
     )
     assert worker_exchange == aggregator_exchange
     assert worker_exchange.hex() == (
-        "983e06d53306b36548afd926c126a60c2d92c6a5eb400c574974f06226fa78f9"
+        "d48170f2100c906b894f12e037b4994459998dcc2807a7f60edb4c7642e306fe"
     )
 
     seed = bytes(range(255, 223, -1))

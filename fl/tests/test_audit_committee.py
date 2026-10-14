@@ -94,7 +94,7 @@ ME = b"verifier-1".ljust(32, b"\x00")
 
 def test_v5_reader_requires_finalized_chain_digest_and_context():
     context = SimpleNamespace(
-        protocol_version=6,
+        protocol_version=7,
         finalized_block_hash="0x" + "99" * 32,
         genesis_hash=b"g" * 32,
         worker_account=b"w" * 32,

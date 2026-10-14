@@ -200,7 +200,12 @@ def test_task_epoch_settlement_query_uses_task_scoped_marker():
     ]
 
 
-def test_submit_round_challenge_encodes_protocol_6_completion_evidence():
+@pytest.mark.parametrize("protocol_version", [6, 7])
+def test_submit_round_challenge_encodes_protocol_6_completion_evidence(
+    protocol_version,
+):
+    # Protocol 7 keeps the protocol-6 completion meaning, so a receipt
+    # journaled before the upgrade stays submittable (runtime accepts 6 | 7).
     calls = []
 
     class _Substrate:
@@ -222,7 +227,7 @@ def test_submit_round_challenge_encodes_protocol_6_completion_evidence():
         {
             "SelectiveOmissionV3": {
                 "worker": "5Worker",
-                "protocol_version": 6,
+                "protocol_version": protocol_version,
                 "payload_root": payload_root,
                 "chunk_index": (1 << 32) - 1,
                 "chunk_hash": masked_payload_hash,
@@ -242,7 +247,7 @@ def test_submit_round_challenge_encodes_protocol_6_completion_evidence():
                 "evidence": {
                     "SelectiveOmissionV3": {
                         "worker": "resolved:5Worker",
-                        "protocol_version": 6,
+                        "protocol_version": protocol_version,
                         "payload_root": list(payload_root),
                         "chunk_index": (1 << 32) - 1,
                         "chunk_hash": list(masked_payload_hash),
@@ -259,7 +264,7 @@ def _protocol_6_completion_evidence():
     return {
         "SelectiveOmissionV3": {
             "worker": "5WorkerAddressThatIsLongEnoughForResolution",
-            "protocol_version": 6,
+            "protocol_version": 7,
             "payload_root": b"p" * 32,
             "chunk_index": (1 << 32) - 1,
             "chunk_hash": b"h" * 32,
@@ -281,6 +286,7 @@ def _validation_only_challenge_client():
         ("protocol_version", 6.0),
         ("protocol_version", "6"),
         ("protocol_version", 5),
+        ("protocol_version", 8),
         ("chunk_index", True),
         ("chunk_index", float((1 << 32) - 1)),
         ("chunk_index", str((1 << 32) - 1)),
@@ -1707,17 +1713,17 @@ def test_rpc_audit_reveal_digest_read_is_finalized_and_commit_shape_is_strict():
         client.commit_audit_reveal_digest(7, "5Worker", 9, 2, b"short")
 
 
-def test_protocol_v6_chain_client_requires_runtime_spec_40():
-    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 40
-    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 40
+def test_protocol_v7_chain_client_requires_runtime_spec_41():
+    assert SubstrateRPCClient.MIN_SUPPORTED_SPEC_VERSION == 41
+    assert SubstrateRPCClient.MAX_SUPPORTED_SPEC_VERSION == 41
 
 
 @pytest.mark.parametrize(
     ("spec_version", "error"),
     [
-        (39, "older than"),
-        (40, None),
-        (41, "newer than"),
+        (40, "older than"),
+        (41, None),
+        (42, "newer than"),
     ],
 )
 def test_runtime_capability_enforces_exact_supported_window(

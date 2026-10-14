@@ -41,7 +41,7 @@ from flchain_fl.worker import AggregatorClient
 
 def _context(**changes) -> UnmaskRoundContext:
     fields = {
-        "protocol_version": 6,
+        "protocol_version": 7,
         "genesis_hash": bytes.fromhex("42" * 32),
         "task_id": 73,
         "epoch": 9,
@@ -193,7 +193,7 @@ def test_ciphertext_and_digest_tampering_are_rejected():
         ("epoch", 10),
         ("task_id", 74),
         ("shard_id", 3),
-        ("protocol_version", 7),
+        ("protocol_version", 8),
         ("genesis_hash", bytes.fromhex("24" * 32)),
     ],
 )
@@ -294,7 +294,7 @@ def test_scalar_self_mask_domain_golden_vector():
             context=_context(),
             worker_id="worker-a",
         )
-        == 3717763389796350282
+        == 7620889172755280898
     )
 
 
