@@ -162,6 +162,14 @@ def source_digests() -> dict[str, str]:
     return result
 
 
+#: Optimizers whose step-to-step state the PoTT v3 audit can decide (ADR
+#: 0049). AdamW's second moment sits below the state-hash grid, so an AdamW
+#: audit is always INCONCLUSIVE and can never FAIL a forged optimizer state.
+#: A runtime profile naming any other optimizer is rejected, so no
+#: calibration policy can be issued for it.
+AUDITABLE_OPTIMIZERS = frozenset({"SGD"})
+
+
 def normalise_model_name(model_name: str) -> str:
     name = (model_name or "").strip().lower()
     return "mnist-cnn" if name == "mnist" else name
@@ -257,6 +265,11 @@ def validate_runtime_profile(profile: Any) -> None:
     for field in ("architecture", "model", "optimizer", "dtype"):
         if not isinstance(profile.get(field), str) or not profile[field]:
             raise ValueError(f"runtime profile {field} must be non-empty")
+    if profile["optimizer"] not in AUDITABLE_OPTIMIZERS:
+        raise ValueError(
+            f"runtime profile optimizer {profile['optimizer']!r} is not auditable; "
+            f"allowed: {sorted(AUDITABLE_OPTIMIZERS)} (ADR 0049)"
+        )
     for field in ("model_structure_sha256",):
         if not _is_sha256(profile.get(field)):
             raise ValueError(f"runtime profile {field} must be SHA-256 hex")

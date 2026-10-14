@@ -98,3 +98,34 @@ def test_the_uncalibrated_seed_policy_neither_blocks_nor_verifies():
     # audit can FAIL this worker under it; halting would only stop the net.
     event = _preflight(_chain(b"\x01" * 32), _trainer(batch_size=1), "production", batch_size=1)
     assert event["event"] == "execution_profile_uncalibrated_seed_policy"
+
+
+def _adamw_trainer():
+    trainer = _trainer()
+    trainer.optimizer = torch.optim.AdamW(trainer.model.parameters(), lr=1e-3)
+    return trainer
+
+
+def test_production_refuses_an_unauditable_optimizer():
+    # PoTT v3 cannot decide AdamW state continuity (ADR 0049), so no policy
+    # can cover it and an honest production worker must not train it.
+    with pytest.raises(RuntimeError, match="not auditable"):
+        _preflight(_chain(b"\x02" * 32), _adamw_trainer(), "production")
+
+
+def test_development_reports_an_unauditable_optimizer():
+    event = _preflight(_chain(b"\x02" * 32), _adamw_trainer(), "devnet")
+    assert event["event"] == "execution_profile_unauditable"
+    assert "AdamW" in event["detail"]
+
+
+def test_runtime_profile_rejects_a_non_auditable_optimizer_name():
+    from flchain_fl.runtime_profile import build_runtime_profile, validate_runtime_profile
+
+    profile = build_runtime_profile(
+        _trainer(), model_name="demo", batch_size=8, max_grad_norm=10.0, scale_log2=16
+    )
+    validate_runtime_profile(profile)
+    profile["optimizer"] = "AdamW"
+    with pytest.raises(ValueError, match="not auditable"):
+        validate_runtime_profile(profile)
