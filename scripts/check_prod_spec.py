@@ -67,7 +67,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fl"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from flchain_fl.pott import DEFAULT_SCALE_LOG2  # noqa: E402
-from flchain_fl.runtime_profile import validate_runtime_profile  # noqa: E402
+from flchain_fl.runtime_profile import (  # noqa: E402
+    PORTABLE_NUMERICS_ENV,
+    validate_runtime_profile,
+)
 from flchain_fl.transcript_audit import (  # noqa: E402
     MAX_AUDIT_RECORDS_PER_ROUND,
 )
@@ -194,6 +197,15 @@ PRODUCTION_NUMERIC_ENVIRONMENT = {
     "MKL_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
 }
+PRODUCTION_NUMERIC_ENVIRONMENTS = (
+    PRODUCTION_NUMERIC_ENVIRONMENT,
+    # The opt-in portable-numerics profile (runtime_profile.PORTABLE_NUMERICS_ENV).
+    {
+        **PRODUCTION_NUMERIC_ENVIRONMENT,
+        **PORTABLE_NUMERICS_ENV,
+        "FLCHAIN_PORTABLE_NUMERICS": "1",
+    },
+)
 
 
 def _current_audited_steps_per_round() -> int:
@@ -798,12 +810,12 @@ def _manifest_policy_fields(
             )
         if (
             runtime_profile.get("numeric_environment")
-            != PRODUCTION_NUMERIC_ENVIRONMENT
+            not in PRODUCTION_NUMERIC_ENVIRONMENTS
         ):
             violations.append(
                 "calibration manifest runtime_profile.numeric_environment "
-                "must exactly equal the production single-thread profile "
-                f"{PRODUCTION_NUMERIC_ENVIRONMENT!r}"
+                "must exactly equal a supported production profile "
+                f"{list(PRODUCTION_NUMERIC_ENVIRONMENTS)!r}"
             )
         batch_size = runtime_profile.get("batch_size")
         if (

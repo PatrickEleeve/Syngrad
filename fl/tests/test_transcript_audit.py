@@ -1693,3 +1693,66 @@ def test_a_v2_transcript_is_off_a_chain_pinned_v3_profile(tmp_path):
     result = _audit(round_, epsilon=_profile_policy(expected, chain_bound=True))
     assert result.verdict is AuditVerdict.FAIL
     assert [f.kind for f in result.findings] == [FINDING_EXECUTION_PROFILE_MISMATCH]
+
+
+class _GuidedOverflowReexecutor:
+    """Reports every step as past the tie cap, with the honest execution
+    among the guided replays (as `step_reexec` does after a search hit)."""
+
+    def __init__(self, inner, alter=None):
+        self._inner = inner
+        self._alter = alter
+
+    def parameter_layouts(self):
+        return self._inner.parameter_layouts()
+
+    def step_candidates(self, *, claimed=None, **step):
+        # The last leaf has no successor state: parameters only.
+        from flchain_fl.step_reexec import TieOverflowError
+
+        assert claimed is not None, "the auditor must pass the claim to the search"
+        replays = self._inner.step_candidates(**step)
+        raise TieOverflowError(
+            "forced overflow",
+            primary=replays[0],
+            routed=[True] * len(replays[0]),
+            candidates=replays,
+        )
+
+    def step_candidates_with_optimizer(self, *, claimed=None, **step):
+        from flchain_fl.step_reexec import TieOverflowError
+
+        assert claimed is not None, "the auditor must pass the claim to the search"
+        replays = [
+            (theta, self._alter(optimizer, markers) if self._alter else optimizer, markers)
+            for theta, optimizer, markers in self._inner.step_candidates_with_optimizer(
+                **step
+            )
+        ]
+        raise TieOverflowError(
+            "forced overflow",
+            primary=replays[0][0],
+            routed=[True] * len(replays[0][0]),
+            candidates=replays,
+        )
+
+
+def test_v3_guided_replay_hit_counts_as_reexecuted(honest_round):
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    inner = TorchStepReexecutor(_factory(honest_round["torch"]))
+    result = _audit_with(honest_round, _GuidedOverflowReexecutor(inner))
+    assert result.verdict is AuditVerdict.PASS, result.findings
+    assert result.steps_reexecuted == result.expected_steps
+
+
+def test_v3_guided_replay_with_wrong_momentum_does_not_pass(honest_round):
+    from flchain_fl.step_reexec import TorchStepReexecutor
+
+    inner = TorchStepReexecutor(_factory(honest_round["torch"]))
+    result = _audit_with(
+        honest_round, _GuidedOverflowReexecutor(inner, alter=_shift_buffers(1.0))
+    )
+    # Every coordinate is "routed" here, so nothing is branch-independent:
+    # the step abstains rather than passing on θ alone.
+    assert result.verdict is AuditVerdict.INCONCLUSIVE, result.findings

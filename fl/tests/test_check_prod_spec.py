@@ -1117,6 +1117,15 @@ def test_strict_provenance_bounds_disclosed_records_per_round(
             "OPENBLAS_NUM_THREADS": "1",
             "MKL_CBWR": "COMPATIBLE",
         },
+        # Portable ISA settings without FLCHAIN_PORTABLE_NUMERICS=1.
+        {
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "ATEN_CPU_CAPABILITY": "avx2",
+            "MKL_CBWR": "AVX2,STRICT",
+            "MKL_ENABLE_INSTRUCTIONS": "AVX2",
+        },
     ],
 )
 def test_strict_provenance_requires_exact_numeric_environment(
@@ -1135,6 +1144,24 @@ def test_strict_provenance_requires_exact_numeric_environment(
         and "exactly equal" in item
         for item in violations
     )
+
+
+def test_strict_provenance_accepts_the_portable_numerics_profile():
+    manifest, candidate, policy = _valid_provenance(
+        numeric_environment={
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "ATEN_CPU_CAPABILITY": "avx2",
+            "MKL_CBWR": "AVX2,STRICT",
+            "MKL_ENABLE_INSTRUCTIONS": "AVX2",
+            "FLCHAIN_PORTABLE_NUMERICS": "1",
+        }
+    )
+    violations = check_calibration_provenance(
+        _provenance_patch_spec(policy), manifest, candidate
+    )
+    assert not any("numeric_environment" in item for item in violations)
 
 
 def test_archived_report_corpus_is_deep_validated_and_exactly_bound():

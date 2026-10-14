@@ -316,6 +316,11 @@ def build_trainer(
     max_grad_norm: float,
 ) -> LocalTrainer:
     """Build the worker's trainer by registry name (``WORKER_MODEL``)."""
+    from .runtime_profile import apply_numeric_profile
+
+    # Workers, verifiers and the calibration harness all build models here,
+    # so they all take the same kernel path.
+    apply_numeric_profile()
     # The protocol's V2 sketch floor is 64 coordinates. Keep the 9-parameter
     # model available for legacy unit/smoke callers, but make the 256-parameter
     # fixture the safe default for an unspecified daemon model.
