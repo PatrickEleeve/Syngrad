@@ -556,9 +556,33 @@ vectors) — a LoRA-first production launch does not need per-shard
 rounds at all, and phase 1 (mixed-window rejection) already fails the
 unsupported case loudly instead of corrupting state.
 
-**DECIDED (operator, 2026-07): dense 7B pipeline-parallel launch.**
-C1 is elevated to top priority: phases 2-5 of
-docs/PER_SHARD_ROUNDS.md are the active track — phase 2 (aggregator
+**DECIDED (operator, 2026-10-14): LoRA-first launch; dense 7B
+pipeline-parallel is an experimental profile, not the launch shape.**
+This supersedes the 2026-07 "dense 7B pipeline-parallel launch" decision,
+which contradicted the code: `TaskProfile::HorizontalAdapterFL` is the only
+production-claimed data-plane profile (`ModelParallelExperimental` carries a
+weaker privacy claim), and the B4 calibration scope is CPU-only. The launch
+profile is therefore `HorizontalAdapterFL` with one condition attached:
+
+* **Production LoRA tasks use SGD with momentum, not AdamW, until an AdamW
+  optimizer-state quantization is designed.** PoTT v3 (ADR 0049, #101)
+  defines optimizer-state continuity only for SGD; for AdamW the second
+  moment `v ≈ g²` sits below the `2^-16` state-hash grid, so its audit can
+  only ever return INCONCLUSIVE, never FAIL. An inconclusive audit makes the
+  contribution non-payable, so an AdamW LoRA worker would forfeit ~25% of
+  payouts (the audit rate) with no deterrence in return. The `lora` profile
+  currently builds AdamW (`fl/flchain_fl/model_zoo.py`); a follow-up PR
+  after #101 switches it to SGD with momentum and makes the chain-pinned
+  execution profile (ADR 0044) refuse a production calibration policy for
+  AdamW, so the restriction is enforced rather than conventional.
+* B4 then calibrates `lora` + SGD-momentum as its own stratum (one more
+  ~2,995 zero-failure held-out rounds at 95%), CPU-only like the rest of the
+  first profile.
+* AdamW auditing remains a tracked research item (ADR 0049 follow-up); it
+  does not block launch.
+
+Per-shard rounds (phases 2-5 of docs/PER_SHARD_ROUNDS.md) are landed and
+stay maintained for the experimental profile — phase 2 (aggregator
 per-shard masking groups, LANDED), phase 3 (in-memory per-shard rounds +
 daemon loops, LANDED), phase 4 (chain-keyed rounds + epoch barrier,
 spec 21, LANDED), phase 5 (shard DA layout + windowed checkpoints +
@@ -592,12 +616,12 @@ does not satisfy B2 or prove independent operators/failure domains.
   variant and retain the logs.~~ Done for `c9d132b` (B3, run 37449075352);
   repeat on every spec/protocol bump. A timeout or assertion failure is a
   product/harness result, not a billing/quota waiver.
-* The per-push `CI` workflow shows red from `c9d132b` onward because of GitHub
-  billing, not code: every job in run 36258715381 reports "The job was not
-  started because recent account payments have failed or your spending limit
-  needs to be increased". Those runs carry no test signal either way; re-run
-  CI once billing is restored before treating any of those commits as
-  CI-verified.
+* GitHub Actions has twice stopped starting jobs for billing reasons (run
+  36258715381 after `c9d132b`: "recent account payments have failed or your
+  spending limit needs to be increased"; again from 2026-10-14 01:54 UTC).
+  Such runs carry no test signal either way; re-run CI once billing is
+  restored before treating any affected commit as CI-verified. The per-push
+  CI on `main` was green again on 2026-10-13 (run 38476928357).
 * Public testnet genesis + bootnode infrastructure, external security
   review, key-management runbooks (`docs/RELEASE.md` checklist).
 * For the spec-34 testnet reset, issue completion requests, stop admission,
