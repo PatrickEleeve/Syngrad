@@ -308,3 +308,98 @@ def test_the_parameter_api_reports_bare_vectors_on_overflow():
         replay.step_candidates(**step, claimed=step["state_before"])
     assert raised.value.candidates
     assert all(isinstance(candidate, list) for candidate in raised.value.candidates)
+
+
+# --- Gate ties: a near-zero ReLU input in an all-zero pool window ---------
+
+
+class _GateNet(torch.nn.Module):
+    """1x1 conv -> ReLU -> 2x2 max-pool -> linear head (the MnistCNN shape)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = torch.nn.Conv2d(1, 1, kernel_size=1)
+        self.relu = torch.nn.ReLU()
+        self.pool = torch.nn.MaxPool2d(2)
+        # The head bias always learns, so even a closed-gate step moves.
+        self.head = torch.nn.Linear(1, 1)
+        with torch.no_grad():
+            self.conv.weight.fill_(1.0)
+            self.conv.bias.fill_(-1.0)
+            self.head.weight.fill_(1.0)
+            self.head.bias.fill_(0.0)
+
+    def forward(self, input, target=None):  # noqa: A002 - matches record keys
+        return self.head(self.pool(self.relu(self.conv(input))).flatten(1))
+
+
+def _gate_factory(host_shift: float = 0.0):
+    """`host_shift` stands in for another host's summation order: it moves
+    the conv output by a rounding-sized amount, never the parameters."""
+
+    def build():
+        model = _GateNet()
+        if host_shift:
+            model.conv.register_forward_hook(lambda _m, _a, out: out + host_shift)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+
+        def loss_fn(output, batch):
+            return ((output.squeeze(1) - batch["target"]) ** 2).mean()
+
+        return model, optimizer, loss_fn
+
+    return build
+
+
+def _gate_step():
+    # conv output = image - 1: three positions are clearly dead (-1) and one
+    # sits at -7.5e-8, as in cpu-v2 round 100246 step 46 on the AMD host.
+    image = torch.tensor([[[0.0, 0.0], [0.0, 1.0 - 7.5e-8]]])
+    model, _optimizer, _loss = _gate_factory()()
+    return {
+        "state_before": LocalTrainer.flatten_parameters(model),
+        "optimizer_before": [],
+        "batch": [{"input": image, "target": 1.0}],
+        "hyper_params": {"optimizer": "SGD", "learning_rate": 0.1},
+    }
+
+
+def test_a_near_zero_relu_gate_is_replayed_open_and_closed():
+    step = _gate_step()
+    here = TorchStepReexecutor(_gate_factory())
+    # The other host lands on the positive side: its ReLU passes, the
+    # position wins the window and the conv receives the full gradient.
+    there = TorchStepReexecutor(_gate_factory(host_shift=1.7e-7))
+    claimed, claimed_momentum, _ = there.step_candidates_with_optimizer(**step)[0]
+    primary = here.step(**step)
+    assert _linf(primary, claimed) > 1e-2  # without gate ties: a false positive
+
+    candidates = here.step_candidates_with_optimizer(**step)
+    assert len(candidates) == 1 + 2  # primary, gate kept, gate opened
+    assert min(_linf(theta, claimed) for theta, *_ in candidates) < 1e-5
+    # θ and momentum still come from one replay (ADR 0049).
+    assert min(
+        max(_linf(theta, claimed), 0.1 * _linf(momentum, claimed_momentum))
+        for theta, momentum, _ in candidates
+    ) < 1e-5
+
+
+def test_the_open_host_still_replays_the_closed_branch():
+    """The reverse direction is an ordinary winner tie (window max > 0)."""
+    step = _gate_step()
+    here = TorchStepReexecutor(_gate_factory(host_shift=1.7e-7))
+    claimed = TorchStepReexecutor(_gate_factory()).step(**step)
+    candidates = here.step_candidates(**step)
+    assert min(_linf(theta, claimed) for theta in candidates) < 1e-5
+
+
+def test_a_gate_tie_cannot_pass_a_skipped_step():
+    step = _gate_step()
+    candidates = TorchStepReexecutor(_gate_factory()).step_candidates(**step)
+    assert min(_linf(theta, step["state_before"]) for theta in candidates) > 1e-2
+
+
+def test_a_dead_window_far_from_zero_is_not_a_gate_tie():
+    step = _gate_step()
+    step["batch"] = [{"input": torch.tensor([[[0.0, 0.0], [0.0, 0.5]]]), "target": 1.0}]
+    assert len(TorchStepReexecutor(_gate_factory()).step_candidates(**step)) == 1
