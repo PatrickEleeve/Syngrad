@@ -321,6 +321,50 @@ def build_trainer(
     # Workers, verifiers and the calibration harness all build models here,
     # so they all take the same kernel path.
     apply_numeric_profile()
+    trainer = _build_named_trainer(
+        model_name, batch_size=batch_size, max_grad_norm=max_grad_norm
+    )
+    return finish_trainer(
+        trainer,
+        key=((model_name or "demo-v2").strip().lower(), batch_size, max_grad_norm),
+    )
+
+
+#: Trainer configurations that already passed the CUDA determinism self-test
+#: in this process. Verifiers build a fresh trainer for every audit; one
+#: passing run per configuration is enough.
+_SELF_TESTED: set[tuple[Any, ...]] = set()
+
+
+def finish_trainer(trainer: LocalTrainer, *, key: tuple[Any, ...]) -> LocalTrainer:
+    """Move a built trainer onto the execution device and prove it deterministic.
+
+    Every trainer a worker, verifier or calibration run uses goes through
+    here after `runtime_profile.apply_numeric_profile`. On CUDA the first
+    trainer of each configuration must pass
+    `runtime_profile.determinism_self_test`, or the process refuses to go
+    on. CPU trainers are left as built: their replay is covered by the CPU
+    calibration evidence (ADR 0048).
+    """
+    from .runtime_profile import (
+        determinism_self_test,
+        execution_device,
+        place_on_execution_device,
+    )
+
+    place_on_execution_device(trainer)
+    if execution_device() == "cuda" and key not in _SELF_TESTED:
+        determinism_self_test(trainer)
+        _SELF_TESTED.add(key)
+    return trainer
+
+
+def _build_named_trainer(
+    model_name: str,
+    *,
+    batch_size: int,
+    max_grad_norm: float,
+) -> LocalTrainer:
     # The protocol's V2 sketch floor is 64 coordinates. Keep the 9-parameter
     # model available for legacy unit/smoke callers, but make the 256-parameter
     # fixture the safe default for an unspecified daemon model.

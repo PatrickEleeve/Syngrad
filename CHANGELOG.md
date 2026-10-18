@@ -22,6 +22,23 @@ Version tags use the `vX.Y.Z` format.
 
 ### Security
 
+- The runtime profile supports a deterministic CUDA execution device
+  (ADR 0050 CUDA section, first target NVIDIA L4). `FLCHAIN_EXECUTION_DEVICE`
+  (`cpu` default, or `cuda`) chooses the device; it is never auto-detected and
+  a `cuda` host without a GPU refuses to start. On CUDA every process turns
+  on `torch.use_deterministic_algorithms`, cuDNN deterministic/no-benchmark,
+  TF32 off for matmul and cuDNN and `highest` float32 matmul precision, and
+  needs `CUBLAS_WORKSPACE_CONFIG=:4096:8`. The fingerprint records the exact
+  GPU name (not only its compute capability), CUDA and cuDNN versions and the
+  driver major version, and `validate_runtime_profile` rejects a CUDA profile
+  with any of those switches off. The first trainer of each configuration
+  runs one step twice from the same state and must match bit for bit.
+  CPU profiles keep their previous shape. LoRA profiles bind their base
+  model identity (`model_identity`).
+- The calibration harness now applies the numeric profile for every model.
+  It used to build `mnist-cnn` without it, so under portable numerics the
+  harness ran with oneDNN on while workers and verifiers ran with it off.
+  Changes fingerprinted sources: recalibrate.
 - Step replay also enumerates *standalone gate ties* (ADR 0048): an
   element of a ReLU input within tolerance of zero, in a ReLU no max-pool
   follows, is replayed both as computed and with its gate on the other side
