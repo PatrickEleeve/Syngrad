@@ -1202,7 +1202,7 @@ pub mod pallet {
 
         #[pallet::call_index(3)]
         #[pallet::weight(T::WeightInfo::assign_task(T::MaxAssignmentsPerTask::get())
-            .saturating_add(Pallet::<T>::runtime_fingerprint_filter_weight()))]
+            .saturating_add(Pallet::<T>::runtime_fingerprint_filter_weight(1)))]
         pub fn assign_task(origin: OriginFor<T>, task_id: TaskId) -> DispatchResult {
             Self::ensure_root_or_task_creator(origin, task_id)?;
 
@@ -1464,7 +1464,9 @@ pub mod pallet {
                 *max_tasks,
                 T::MaxAssignmentsPerTask::get(),
             )
-            .saturating_add(Pallet::<T>::runtime_fingerprint_filter_weight())
+            .saturating_add(Pallet::<T>::runtime_fingerprint_filter_weight(
+                (*max_tasks).min(T::MaxAssignmentsPerTask::get()).max(1),
+            ))
         })]
         /// Permissionless bounded assignment crank: anybody may push pending
         /// tasks of `epoch` through the deterministic scheduler.
@@ -2326,11 +2328,13 @@ pub mod pallet {
 
         /// ADR 0050: extra weight of the fingerprint filter on top of the
         /// benchmarked assignment weight: one fingerprint read per active
-        /// worker, plus the policy resolution and pin (3 reads, 1 write).
-        pub(crate) fn runtime_fingerprint_filter_weight() -> Weight {
+        /// worker (read once per call), plus, for each of `tasks` tasks, the
+        /// policy resolution and pin (3 reads, 1 write).
+        pub(crate) fn runtime_fingerprint_filter_weight(tasks: u32) -> Weight {
+            let tasks = u64::from(tasks);
             T::DbWeight::get().reads_writes(
-                u64::from(T::MaxAssignmentsPerTask::get()).saturating_add(3),
-                1,
+                u64::from(T::MaxAssignmentsPerTask::get()).saturating_add(tasks.saturating_mul(3)),
+                tasks,
             )
         }
 

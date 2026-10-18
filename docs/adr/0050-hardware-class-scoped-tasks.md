@@ -105,6 +105,11 @@ policy; new releases need a new calibrated policy, as today.
   `verifier_loop` declares one fingerprint per `VERIFIER_SCALE_LOG2S` scale
   (default `16`) when its account is pooled. In production both refuse to
   start when the declaration fails.
+- Seed policy: verifiers never declare the public-testnet seed placeholder,
+  because no replay can match it. Seed-policy audits therefore draw no
+  pooled committee (`AuditCommitteeUnavailable`, or the delegate fallback
+  while the latch is open). Before spec 42 such a committee was drawn but
+  every member abstained, so the outcome, no verdict, is the same.
 
 ## Platform notes
 
